@@ -1,0 +1,329 @@
+import React, { useState, useEffect } from 'react';
+import { ExecutionReview } from '../types';
+import { Bot, Check, Copy, RotateCw, Play, Edit3, Lightbulb, Pause } from 'lucide-react';
+
+export interface AiReviewBlockProps {
+  id: string;
+  review: ExecutionReview;
+  goal?: string;
+  isAgentMode?: boolean;
+  agentStep?: number;
+  autoApprove?: boolean;
+  isLatest?: boolean;
+  onReExecute?: (command: string) => void;
+  onApproveNext?: (command: string) => void;
+  onFillInNext?: (command: string) => void;
+}
+
+export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
+  review,
+  isAgentMode = false,
+  agentStep = 1,
+  autoApprove = false,
+  isLatest = true,
+  onReExecute,
+  onApproveNext,
+  onFillInNext,
+}) => {
+  const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
+  const [copiedReview, setCopiedReview] = useState<boolean>(false);
+  const [isNextExecuted, setIsNextExecuted] = useState<boolean>(false);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [countdown, setCountdown] = useState<number>(2);
+
+  // 免审批模式下：仅当处于最新的活动诊断卡片（!isLatest 视为已过去的历史记录，严禁自动执行）且未达成目标时自动执行下一步
+  useEffect(() => {
+    if (isNextExecuted || isPaused || review.is_goal_met || !review.next_command || !onApproveNext || !isLatest) {
+      return;
+    }
+
+    if (autoApprove) {
+      setCountdown(2);
+      const timer = setInterval(() => {
+        setCountdown((prev) => {
+          if (prev <= 1) {
+            clearInterval(timer);
+            setIsNextExecuted(true);
+            onApproveNext(review.next_command!);
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+
+      return () => clearInterval(timer);
+    }
+  }, [autoApprove, isLatest, isNextExecuted, isPaused, review, onApproveNext]);
+
+  const handleCopyCommand = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!review.next_command) return;
+    navigator.clipboard.writeText(review.next_command);
+    setCopiedCmd(true);
+    setTimeout(() => setCopiedCmd(false), 1500);
+  };
+
+  const handleCopyReview = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const text = [
+      `【AI 诊断结论】${review.summary}`,
+      review.analysis?.length ? `\n分析详情:\n${review.analysis.map((a) => `• ${a}`).join('\n')}` : '',
+      review.recommendation ? `\n建议: ${review.recommendation}` : '',
+      review.next_command ? `\n推荐命令: ${review.next_command}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    navigator.clipboard.writeText(text);
+    setCopiedReview(true);
+    setTimeout(() => setCopiedReview(false), 1500);
+  };
+
+  const handleReRun = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (onReExecute && review.executed_command) {
+      onReExecute(review.executed_command);
+    }
+  };
+
+  return (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="w-full my-2 bg-[#101726] border border-blue-900/60 rounded-lg shadow-xl overflow-hidden text-slate-100 text-xs select-text pointer-events-auto transition-all"
+    >
+      {/* Header aligned with Alibaba Cloud Workbench: 诊断结论与建议 (✓ 目标已达成) */}
+      <div className="flex items-center justify-between px-3 py-2 bg-[#142034] border-b border-blue-800/40 select-none">
+        <div className="flex items-center gap-2 min-w-0">
+          <Bot className="w-4 h-4 text-[#02adf1] flex-shrink-0" />
+          <span className="font-semibold text-slate-200">
+            诊断结论与建议
+          </span>
+          {review.is_goal_met ? (
+            <span className="text-emerald-400 font-semibold text-xs flex items-center gap-1">
+              (✓ 目标已达成)
+            </span>
+          ) : (
+            <span className="text-amber-400 font-semibold text-xs flex items-center gap-1">
+              (● 发现异常 / 排查中)
+            </span>
+          )}
+        </div>
+
+        {isAgentMode && (
+          <span className="text-[11px] font-medium text-indigo-300 bg-indigo-950/80 border border-indigo-700/50 px-2 py-0.5 rounded">
+            Agent 第 {agentStep} 步
+          </span>
+        )}
+      </div>
+
+      <div className="p-3 flex flex-col gap-2.5 select-text">
+        {/* Summary text */}
+        <div className="text-slate-200 text-xs font-medium leading-relaxed pl-0.5 select-text selection:bg-cyan-950/80">
+          {review.summary}
+        </div>
+
+        {/* Structured HTML Table (Navy themed, identical to Alibaba Cloud Workbench screenshot) */}
+        {review.table_headers && review.table_headers.length > 0 && review.table_rows && review.table_rows.length > 0 && (
+          <div className="overflow-x-auto rounded border border-slate-700/80 bg-[#0c1422] shadow-sm my-1 select-text">
+            <table className="w-full text-left text-xs border-collapse select-text">
+              <thead>
+                <tr className="bg-[#162742] text-slate-200 font-semibold border-b border-slate-700/80 select-text">
+                  {review.table_headers.map((header, idx) => (
+                    <th
+                      key={idx}
+                      className="px-3 py-1.5 border-r border-slate-700/50 last:border-r-0 whitespace-nowrap select-text"
+                    >
+                      {header}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="select-text">
+                {review.table_rows.map((row, rowIdx) => (
+                  <tr
+                    key={rowIdx}
+                    className="border-b border-slate-800/80 hover:bg-slate-800/40 transition-colors last:border-b-0 select-text"
+                  >
+                    {row.map((cell, cellIdx) => (
+                      <td
+                        key={cellIdx}
+                        className={`px-3 py-1.5 border-r border-slate-800/60 last:border-r-0 font-mono whitespace-nowrap select-text ${
+                          cellIdx === 0
+                            ? 'font-medium text-slate-200'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        {cell}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Diagnostic Analysis Bullet Points */}
+        {review.analysis && review.analysis.length > 0 && (
+          <div className="flex flex-col gap-1 pl-1 select-text">
+            {review.analysis.map((bullet, idx) => (
+              <div key={idx} className="flex items-start gap-1.5 text-slate-300 text-xs leading-relaxed select-text">
+                <span className="text-cyan-400 font-bold select-none">•</span>
+                <span className="select-text">{bullet}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Recommendation Box - Cyan/Emerald alert theme */}
+        {review.recommendation && (
+          <div className="bg-cyan-950/30 border border-cyan-800/40 rounded p-2.5 text-xs text-cyan-200 leading-relaxed flex items-start gap-2 select-text">
+            <Lightbulb className="w-4 h-4 text-cyan-400 flex-shrink-0 mt-0.5 select-none" />
+            <div className="flex-1 select-text">
+              <span className="font-semibold text-cyan-300 select-text">建议：</span>
+              <span className="select-text">{review.recommendation}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Next Recommended Command Block (if goal not met and next_command exists) */}
+        {!review.is_goal_met && review.next_command && (
+          <div className="mt-1 pt-2 border-t border-slate-800/80 flex flex-col gap-2 select-text">
+            <div className="flex items-center justify-between select-none">
+              <span className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
+                推荐下一步排查命令：
+              </span>
+
+              <div className="flex items-center gap-2">
+                {autoApprove && isLatest && !isNextExecuted && !isPaused && (
+                  <span className="text-[11px] text-cyan-300 bg-cyan-950/80 border border-cyan-700/60 px-2 py-0.5 rounded flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
+                    <span>免审批已开启: <strong>{countdown}s</strong> 后自动执行</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setIsPaused(true);
+                      }}
+                      className="ml-1 px-1.5 py-0.2 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-600 rounded text-[10px] cursor-pointer flex items-center gap-0.5"
+                    >
+                      <Pause className="w-2.5 h-2.5" />
+                      <span>暂停</span>
+                    </button>
+                  </span>
+                )}
+
+                {isNextExecuted ? (
+                  <span className="flex items-center gap-1 text-[11px] font-semibold text-emerald-400 bg-emerald-950/80 border border-emerald-600/50 px-2 py-0.5 rounded">
+                    <Check className="w-3 h-3 stroke-[3]" />
+                    已执行下一步
+                  </span>
+                ) : (
+                  onApproveNext && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setIsNextExecuted(true);
+                        onApproveNext(review.next_command!);
+                      }}
+                      className="flex items-center gap-1 px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded shadow transition-all cursor-pointer text-xs"
+                      title="立即执行此推荐命令"
+                    >
+                      <Play className="w-3 h-3 fill-current" />
+                      <span>执行下一步</span>
+                      <span className="text-[10px] text-blue-200/80 font-normal">↵</span>
+                    </button>
+                  )
+                )}
+
+                {!isNextExecuted && onFillInNext && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setIsPaused(true);
+                      onFillInNext(review.next_command!);
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded transition-all cursor-pointer text-xs"
+                    title="填入命令行手动修改"
+                  >
+                    <Edit3 className="w-3 h-3 text-slate-400" />
+                    <span>修改</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Monospace Code Box */}
+            <div className="bg-[#090d18] border border-slate-800 rounded p-2.5 flex items-start justify-between gap-3">
+              <code className="font-mono text-xs text-amber-300 select-text leading-relaxed whitespace-pre-wrap break-all flex-1 min-w-0">
+                {review.next_command}
+              </code>
+
+              <button
+                type="button"
+                onClick={handleCopyCommand}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer text-[11px] flex-shrink-0"
+                title="复制命令"
+              >
+                {copiedCmd ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-400" />
+                    <span className="text-emerald-400">已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3" />
+                    <span>复制</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Footer toolbar: Re-execute & Copy diagnostics */}
+        <div className="flex items-center justify-between pt-1 border-t border-slate-800/60 mt-0.5">
+          <div className="flex items-center gap-2">
+            {onReExecute && review.executed_command && (
+              <button
+                type="button"
+                onClick={handleReRun}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer text-[11px]"
+                title="重新执行此命令"
+              >
+                <RotateCw className="w-3 h-3" />
+                <span>重新执行</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleCopyReview}
+              className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer text-[11px]"
+              title="复制诊断结论"
+            >
+              {copiedReview ? (
+                <>
+                  <Check className="w-3 h-3 text-emerald-400" />
+                  <span className="text-emerald-400">已复制诊断</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" />
+                  <span>复制诊断</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <span className="text-[10px] text-slate-500">
+            AI 终端智能助手 · 诊断完成
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};
