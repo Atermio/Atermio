@@ -1,12 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult } from '../types';
+import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, TabCompletionResult } from '../types';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent } from '../utils/aiIntent';
 import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
 import { invoke } from '@tauri-apps/api/core';
-import { Bot, Loader2, RotateCcw, XCircle } from 'lucide-react';
+import { Bot, Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, Sparkles, Folder, Terminal as TerminalIcon } from 'lucide-react';
 
 interface AgentStreamViewProps {
   session: Session;
@@ -43,10 +43,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [autoReview, setAutoReview] = useState<boolean>(aiConfig.autoReviewResult ?? true);
   const [agentStep, setAgentStep] = useState<number>(1);
 
-  // 免审批模式开关 (恢复右下角控制，支持 localStorage 持久化)
-  const [autoApprove, setAutoApprove] = useState<boolean>(() => {
-    return localStorage.getItem('aiterminal_auto_approve') === 'true';
+  // 互斥审批模式 ('manual' | 'safe' | 'full')
+  const [approvalMode, setApprovalMode] = useState<ApprovalMode>(() => {
+    const saved = localStorage.getItem('aiterminal_approval_mode') as ApprovalMode | null;
+    if (saved === 'safe' || saved === 'full' || saved === 'manual') {
+      return saved;
+    }
+    return localStorage.getItem('aiterminal_auto_approve') === 'true' ? 'full' : 'manual';
   });
+
+  // Tab 补全候选项与浮层状态
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [suggestionIndex, setSuggestionIndex] = useState<number>(0);
+  const [showSuggestions, setShowSuggestions] = useState<boolean>(false);
+  const [suggestionRange, setSuggestionRange] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
 
   // Context Menu state
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
@@ -383,10 +393,148 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
+  // 切换安全免审批模式（互斥：开启时关闭全免审批，再次点击返回手动）
+  const handleToggleSafeApproval = () => {
+    const nextMode: ApprovalMode = approvalMode === 'safe' ? 'manual' : 'safe';
+    setApprovalMode(nextMode);
+    localStorage.setItem('aiterminal_approval_mode', nextMode);
+    localStorage.setItem('aiterminal_auto_approve', 'false');
+  };
+
+  // 切换全免审批模式（互斥：开启时关闭安全免审批，再次点击返回手动）
+  const handleToggleFullApproval = () => {
+    const nextMode: ApprovalMode = approvalMode === 'full' ? 'manual' : 'full';
+    setApprovalMode(nextMode);
+    localStorage.setItem('aiterminal_approval_mode', nextMode);
+    localStorage.setItem('aiterminal_auto_approve', nextMode === 'full' ? 'true' : 'false');
+  };
+
+  // 应用 Tab 补全候选词
+  const applyCandidate = (candidate: string, range?: { start: number; end: number }) => {
+    const targetRange = range || suggestionRange;
+    const nextInput = input.slice(0, targetRange.start) + candidate + input.slice(targetRange.end);
+    setInput(nextInput);
+    setShowSuggestions(false);
+    setSuggestions([]);
+
+    const newPos = targetRange.start + candidate.length;
+    setTimeout(() => {
+      if (inputRef.current) {
+        inputRef.current.focus({ preventScroll: true });
+        inputRef.current.setSelectionRange(newPos, newPos);
+      }
+    }, 10);
+  };
+
+  // 触发 Tab 补全请求 (支持 SSH 主机、系统路径、命令与子命令)
+  const handleTabCompletion = async () => {
+    const cursorPos = inputRef.current?.selectionStart ?? input.length;
+    try {
+      const res: TabCompletionResult = await invoke('get_tab_completions', {
+        input,
+        cursorPos,
+        cwd: null,
+      });
+
+      if (!res.candidates || res.candidates.length === 0) {
+        setShowSuggestions(false);
+        setSuggestions([]);
+        return;
+      }
+
+      if (res.candidates.length === 1) {
+        // 唯一定位，直接完成替换
+        applyCandidate(res.candidates[0], { start: res.replace_start, end: res.replace_end });
+        return;
+      }
+
+      // 多个候选项：若有共同前缀且大于原输入 token，先填充公共前缀
+      let commonPrefix = res.candidates[0];
+      for (let i = 1; i < res.candidates.length; i++) {
+        while (!res.candidates[i].toLowerCase().startsWith(commonPrefix.toLowerCase())) {
+          commonPrefix = commonPrefix.slice(0, -1);
+          if (!commonPrefix) break;
+        }
+      }
+
+      if (commonPrefix && commonPrefix.length > res.token.length) {
+        const nextInput = input.slice(0, res.replace_start) + commonPrefix + input.slice(res.replace_end);
+        setInput(nextInput);
+        const newPos = res.replace_start + commonPrefix.length;
+        setSuggestionRange({ start: res.replace_start, end: newPos });
+        setTimeout(() => {
+          if (inputRef.current) {
+            inputRef.current.setSelectionRange(newPos, newPos);
+          }
+        }, 10);
+      } else {
+        setSuggestionRange({ start: res.replace_start, end: res.replace_end });
+      }
+
+      setSuggestions(res.candidates);
+      setSuggestionIndex(0);
+      setShowSuggestions(true);
+    } catch (err) {
+      console.error('Tab completion error:', err);
+    }
+  };
+
   // 键盘快捷键处理
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    // 1. 如果补全候选菜单处于打开状态，由补全菜单拦截导航按键
+    if (showSuggestions && suggestions.length > 0) {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        // 循环轮询切换下一个建议并即时填入
+        const nextIndex = (suggestionIndex + 1) % suggestions.length;
+        setSuggestionIndex(nextIndex);
+        const cand = suggestions[nextIndex];
+        const nextInput = input.slice(0, suggestionRange.start) + cand + input.slice(suggestionRange.end);
+        setInput(nextInput);
+        setSuggestionRange({ start: suggestionRange.start, end: suggestionRange.start + cand.length });
+        const newPos = suggestionRange.start + cand.length;
+        setTimeout(() => {
+          if (inputRef.current) {
+            inputRef.current.setSelectionRange(newPos, newPos);
+          }
+        }, 0);
+        return;
+      } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        const nextIndex = (suggestionIndex + 1) % suggestions.length;
+        setSuggestionIndex(nextIndex);
+        return;
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const prevIndex = (suggestionIndex - 1 + suggestions.length) % suggestions.length;
+        setSuggestionIndex(prevIndex);
+        return;
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        // 确认当前高亮的候选词，不提交整行命令执行
+        applyCandidate(suggestions[suggestionIndex]);
+        return;
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowSuggestions(false);
+        return;
+      }
+    }
+
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      handleTabCompletion();
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      setShowSuggestions(false);
+      return;
+    }
+
     if (e.key === 'Enter') {
       e.preventDefault();
+      setShowSuggestions(false);
       handleSubmit();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
@@ -407,6 +555,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setInput('');
       }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
+      setShowSuggestions(false);
       if (isExecuting && runningExecutionIdRef.current) {
         e.preventDefault();
         handleCancelExecution(runningExecutionIdRef.current);
@@ -431,6 +580,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'l' || e.key === 'L')) {
       e.preventDefault();
+      setShowSuggestions(false);
       handleClearHistory();
     }
   };
@@ -546,7 +696,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     suggestion={block.data.suggestion}
                     goal={block.data.goal}
                     status={block.data.status}
-                    autoApprove={autoApprove && isLatestActiveApproval}
+                    autoApprove={approvalMode === 'full' && isLatestActiveApproval}
+                    approvalMode={isLatestActiveApproval ? approvalMode : 'manual'}
                     onApprove={(cmd) => handleApproveBlock(block.id, cmd, block.data.goal)}
                     onFillIn={(cmd) => {
                       setInput(cmd);
@@ -603,7 +754,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     goal={block.data.goal}
                     isAgentMode={isAgentActive}
                     agentStep={block.data.agentStep}
-                    autoApprove={autoApprove}
+                    autoApprove={approvalMode === 'full'}
+                    approvalMode={approvalMode}
                     isLatest={isLatestActiveReview}
                     onReExecute={(cmd) => executeCommand(cmd, block.data.goal, true)}
                     onApproveNext={(cmd) => {
@@ -646,6 +798,49 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
+        {/* Tab 自动补全候选浮层 */}
+        {showSuggestions && suggestions.length > 0 && (
+          <div className="mb-2 p-2 bg-[#0c1322]/95 border border-cyan-700/60 rounded-lg shadow-2xl backdrop-blur-md select-none animate-in fade-in duration-150">
+            <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-cyan-900/40 text-[11px] text-cyan-400 font-mono">
+              <div className="flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                <span className="font-semibold text-slate-200">Tab 补全建议 ({suggestions.length})</span>
+              </div>
+              <span className="text-[10px] text-slate-400">
+                按 <kbd className="px-1 bg-slate-800 text-cyan-300 rounded text-[9px]">Tab</kbd> / <kbd className="px-1 bg-slate-800 text-cyan-300 rounded text-[9px]">← →</kbd> 切换 · <kbd className="px-1 bg-slate-800 text-cyan-300 rounded text-[9px]">Enter</kbd> 选中 · <kbd className="px-1 bg-slate-800 text-cyan-300 rounded text-[9px]">Esc</kbd> 关闭
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto custom-scrollbar">
+              {suggestions.map((cand, idx) => {
+                const isSelected = idx === suggestionIndex;
+                const isDir = cand.endsWith('/') || cand.endsWith('\\');
+                const isSsh = cand.includes('@') || cand.includes('.');
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => applyCandidate(cand)}
+                    onMouseEnter={() => setSuggestionIndex(idx)}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-mono transition-all cursor-pointer ${
+                      isSelected
+                        ? 'bg-cyan-600 text-white font-medium shadow-md shadow-cyan-950 scale-[1.02]'
+                        : 'bg-slate-900/80 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-800/50'
+                    }`}
+                  >
+                    {isDir ? (
+                      <Folder className={`w-3 h-3 ${isSelected ? 'text-white' : 'text-amber-400'}`} />
+                    ) : isSsh ? (
+                      <TerminalIcon className={`w-3 h-3 ${isSelected ? 'text-white' : 'text-cyan-400'}`} />
+                    ) : null}
+                    <span>{cand}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* 终端原生命令行输入光标 */}
         <div
           className="flex items-center gap-2 pt-1 pb-4 min-w-0"
@@ -664,7 +859,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               ref={inputRef}
               type="text"
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                setInput(e.target.value);
+                if (showSuggestions) {
+                  setShowSuggestions(false);
+                }
+              }}
               onKeyDown={handleKeyDown}
               disabled={isBusy}
               className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60"
@@ -676,8 +876,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   : isAiReviewing
                   ? 'AI 正在复盘诊断执行结果与生成指标...'
                   : isAgentActive
-                  ? '输入运维目标（如：当前内存占用情况）或直接输入 Shell 命令...'
-                  : 'Shell 模式：输入命令直接执行...'
+                  ? '输入运维目标（如：当前内存占用情况）或直接输入 Shell 命令 (支持 Tab 补全)...'
+                  : 'Shell 模式：输入命令直接执行 (支持 Tab 补全)...'
               }
               autoFocus
               spellCheck={false}
@@ -731,7 +931,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       {/* 超薄底部状态栏 (24px，无输入框，纯状态与快捷模式开关) */}
       <div className="h-6 bg-[#070b14] border-t border-slate-800/60 px-3 flex items-center justify-between text-[11px] text-slate-500 select-none flex-shrink-0">
         <div className="flex items-center gap-3">
-          <span>按 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> 执行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑ / ↓</kbd> 历史</span>
+          <span>按 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> 补全 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> 执行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑ / ↓</kbd> 历史</span>
           <button
             type="button"
             onClick={handleClearHistory}
@@ -759,23 +959,37 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          {/* 免审批模式开关 (开启后 AI 规划的命令自动执行，无需手动点击立即执行) */}
+          {/* 互斥开关 1: 安全免审批 */}
           {isAgentActive && (
             <button
               type="button"
-              onClick={() => {
-                const next = !autoApprove;
-                setAutoApprove(next);
-                localStorage.setItem('aiterminal_auto_approve', String(next));
-              }}
-              className={`px-1.5 py-0.2 rounded border text-[10px] transition-colors cursor-pointer ${
-                autoApprove
-                  ? 'bg-emerald-950/80 border-emerald-600/70 text-emerald-300 font-medium'
+              onClick={handleToggleSafeApproval}
+              className={`px-1.5 py-0.2 rounded border text-[10px] transition-colors cursor-pointer flex items-center gap-1 ${
+                approvalMode === 'safe'
+                  ? 'bg-blue-950/80 border-blue-600/70 text-blue-300 font-medium shadow-sm'
                   : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-400'
               }`}
-              title="开启后 AI 规划的命令无需手动点击审批，直接自动授权执行"
+              title="安全免审批：只读与安全命令自动执行，破坏性及高危命令自动暂停并等待人工审批（与全免审批互斥）"
             >
-              免审批执行: {autoApprove ? '开' : '关'}
+              <ShieldCheck className="w-2.5 h-2.5 text-blue-400" />
+              <span>安全免审批: {approvalMode === 'safe' ? '开' : '关'}</span>
+            </button>
+          )}
+
+          {/* 互斥开关 2: 全免审批 */}
+          {isAgentActive && (
+            <button
+              type="button"
+              onClick={handleToggleFullApproval}
+              className={`px-1.5 py-0.2 rounded border text-[10px] transition-colors cursor-pointer flex items-center gap-1 ${
+                approvalMode === 'full'
+                  ? 'bg-emerald-950/80 border-emerald-600/70 text-emerald-300 font-medium shadow-sm'
+                  : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-400'
+              }`}
+              title="全免审批执行：除极高危命令外全部自动连续执行，无需任何手动点击审批（与安全免审批互斥）"
+            >
+              <ShieldAlert className="w-2.5 h-2.5 text-emerald-400" />
+              <span>全免审批: {approvalMode === 'full' ? '开' : '关'}</span>
             </button>
           )}
 

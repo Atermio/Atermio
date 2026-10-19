@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod completion;
 pub mod pty;
 
 use ai::{AiEngine, AiSuggestion, ExecutionReview, RiskLevel};
@@ -261,6 +262,15 @@ fn cancel_system_command(
     Ok(state.cancel(&execution_id))
 }
 
+#[tauri::command]
+fn get_tab_completions(
+    input: String,
+    cursor_pos: usize,
+    cwd: Option<String>,
+) -> completion::TabCompletionResult {
+    completion::complete_input(&input, cursor_pos, cwd)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let pty_manager = PtyManager::new();
@@ -282,7 +292,8 @@ pub fn run() {
             assess_command_risk,
             test_ai_connection,
             execute_system_command,
-            cancel_system_command
+            cancel_system_command,
+            get_tab_completions
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

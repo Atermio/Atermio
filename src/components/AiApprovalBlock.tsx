@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AiSuggestion } from '../types';
+import { AiSuggestion, ApprovalMode } from '../types';
 import { Bot, Check, Copy, Edit3, X, RotateCw, AlertTriangle, ShieldAlert } from 'lucide-react';
 
 export interface AiApprovalBlockProps {
@@ -9,6 +9,7 @@ export interface AiApprovalBlockProps {
   status: 'pending' | 'approved' | 'rejected';
   isAgentMode?: boolean;
   autoApprove?: boolean;
+  approvalMode?: ApprovalMode;
   onApprove: (command: string) => void;
   onFillIn?: (command: string) => void;
   onCancel?: () => void;
@@ -19,6 +20,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
   suggestion,
   status = 'pending',
   autoApprove = false,
+  approvalMode = 'manual',
   onApprove,
   onFillIn,
   onCancel,
@@ -26,17 +28,28 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
 }) => {
   const [copied, setCopied] = useState<boolean>(false);
 
-  // 仅在明确开启免审批且非高危命令时自动执行
+  // 依据审批模式 (全免审批 / 安全免审批 / 手动审批) 执行自动流转
   useEffect(() => {
     if (status !== 'pending') return;
 
-    if (autoApprove && suggestion.risk_level !== 'critical') {
+    // 1. 全免审批模式：只要不是 critical 高风险命令，自动执行
+    const isFullAuto = (approvalMode === 'full' || (autoApprove && approvalMode === 'manual')) && suggestion.risk_level !== 'critical';
+
+    // 2. 安全免审批模式：严格仅当 risk_level === 'safe' 时才自动执行；中高危必须人工确认
+    const isSafeAuto = approvalMode === 'safe' && suggestion.risk_level === 'safe';
+
+    if (isFullAuto) {
       const t = setTimeout(() => {
         onApprove(suggestion.command);
       }, 300);
       return () => clearTimeout(t);
+    } else if (isSafeAuto) {
+      const t = setTimeout(() => {
+        onApprove(suggestion.command);
+      }, 600);
+      return () => clearTimeout(t);
     }
-  }, [status, autoApprove, suggestion, onApprove]);
+  }, [status, autoApprove, approvalMode, suggestion, onApprove]);
 
   const handleCopy = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -87,7 +100,13 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
           ) : (
             <span className="flex items-center gap-1 text-[11px] font-semibold text-amber-300 bg-amber-950/80 border border-amber-600/50 px-2 py-0.5 rounded">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-              {autoApprove && suggestion.risk_level !== 'critical'
+              {approvalMode === 'full' && suggestion.risk_level !== 'critical'
+                ? '全免审批自动执行中...'
+                : approvalMode === 'safe' && suggestion.risk_level === 'safe'
+                ? '安全命令自动执行中...'
+                : approvalMode === 'safe' && suggestion.risk_level !== 'safe'
+                ? '待手动审批 (非安全命令)'
+                : autoApprove && suggestion.risk_level !== 'critical'
                 ? '免审批自动执行中...'
                 : '待手动审批'}
             </span>

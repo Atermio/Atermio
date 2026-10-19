@@ -1,6 +1,40 @@
 import React, { useState, useEffect } from 'react';
-import { ExecutionReview } from '../types';
+import { ExecutionReview, ApprovalMode } from '../types';
 import { Bot, Check, Copy, RotateCw, Play, Edit3, Lightbulb, Pause } from 'lucide-react';
+
+/**
+ * 判断推荐命令是否属于安全只读命令（无破坏性、不修改系统与数据）
+ */
+function isCommandSafe(cmd: string): boolean {
+  const lower = cmd.toLowerCase().trim();
+  const dangerousPatterns = [
+    /\brm\b/i,
+    /\bremove-item\b/i,
+    /\bdel\b/i,
+    /\bformat\b/i,
+    /\bkill\b/i,
+    /\btaskkill\b/i,
+    /\bstop-process\b/i,
+    /\breboot\b/i,
+    /\bshutdown\b/i,
+    /\bdiskpart\b/i,
+    /\bchmod\b/i,
+    /\bchown\b/i,
+    /\bmv\b/i,
+    /\bmove-item\b/i,
+    /\btruncate\b/i,
+    /\bdrop\b/i,
+    /\bdelete\b/i,
+    />\s*[^&]/, // 重定向覆写文件
+  ];
+
+  for (const pattern of dangerousPatterns) {
+    if (pattern.test(lower)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export interface AiReviewBlockProps {
   id: string;
@@ -9,6 +43,7 @@ export interface AiReviewBlockProps {
   isAgentMode?: boolean;
   agentStep?: number;
   autoApprove?: boolean;
+  approvalMode?: ApprovalMode;
   isLatest?: boolean;
   onReExecute?: (command: string) => void;
   onApproveNext?: (command: string) => void;
@@ -20,6 +55,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
   isAgentMode = false,
   agentStep = 1,
   autoApprove = false,
+  approvalMode = 'manual',
   isLatest = true,
   onReExecute,
   onApproveNext,
@@ -31,29 +67,36 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [countdown, setCountdown] = useState<number>(2);
 
-  // 免审批模式下：仅当处于最新的活动诊断卡片（!isLatest 视为已过去的历史记录，严禁自动执行）且未达成目标时自动执行下一步
+  const isNextSafe = review.next_command ? isCommandSafe(review.next_command) : false;
+  const isAutoAllowed =
+    isLatest &&
+    !isNextExecuted &&
+    !isPaused &&
+    !review.is_goal_met &&
+    Boolean(review.next_command) &&
+    (approvalMode === 'full' || (approvalMode === 'safe' && isNextSafe) || (autoApprove && approvalMode === 'manual'));
+
+  // 免审批模式下：仅当处于最新的活动诊断卡片（!isLatest 视为已过去的历史记录，严禁自动执行）且满足安全策略时自动执行下一步
   useEffect(() => {
-    if (isNextExecuted || isPaused || review.is_goal_met || !review.next_command || !onApproveNext || !isLatest) {
+    if (!isAutoAllowed || !review.next_command || !onApproveNext) {
       return;
     }
 
-    if (autoApprove) {
-      setCountdown(2);
-      const timer = setInterval(() => {
-        setCountdown((prev) => {
-          if (prev <= 1) {
-            clearInterval(timer);
-            setIsNextExecuted(true);
-            onApproveNext(review.next_command!);
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
+    setCountdown(2);
+    const timer = setInterval(() => {
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          clearInterval(timer);
+          setIsNextExecuted(true);
+          onApproveNext(review.next_command!);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
 
-      return () => clearInterval(timer);
-    }
-  }, [autoApprove, isLatest, isNextExecuted, isPaused, review, onApproveNext]);
+    return () => clearInterval(timer);
+  }, [isAutoAllowed, review.next_command, onApproveNext]);
 
   const handleCopyCommand = (e: React.MouseEvent) => {
     e.stopPropagation();

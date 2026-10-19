@@ -63,4 +63,13 @@ export interface StreamBlock {
   data: any;
 }
 
+export type ApprovalMode = 'manual' | 'safe' | 'full';
+
+export interface TabCompletionResult {
+  token: string;
+  replace_start: number;
+  replace_end: number;
+  candidates: string[];
+}
+
 
