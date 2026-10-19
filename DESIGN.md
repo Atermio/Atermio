@@ -232,7 +232,17 @@ sequenceDiagram
 
 ## 六、未来演进与路线图 (Roadmap)
 
-- [ ] **多会话分屏支持 (Split Panes)**：支持横向、纵向多窗格会话对比操作；
-- [ ] **SSH / 堡垒机安全协议直连**：内置 SSH2 客户端协议栈，支持远程 Linux 服务器集群一键运维；
-- [ ] **本地 RAG 运维知识库增强**：支持挂载企业内网 Runbook、应急排障手册，让 Agent 依据企业规范输出精准指令；
-- [ ] **端到端审计日志导出**：支持将完整排障轨迹（含 AI 推理步骤与系统真实输出）一键导出为 Markdown / PDF 报告。
+- [ ] **Serial 串口 (Console) 直连与网络设备 CLI 智能引擎**：
+  - 基于 Rust `serialport` 异步库实现跨平台串口通讯（Windows `COM1..N` 与 Linux `/dev/ttyUSB*` 自动枚举）；
+  - 支持网络设备（Cisco IOS / 华为 VRP / H3C Comware）原生特性：<kbd>Tab</kbd> 自动补全、<kbd>?</kbd> 实时语法帮助（无需回车）、无歧义命令缩写执行；
+  - AI 网络排障与配置生成：自然语言转网络配置（VLAN、Trunk、静态路由、ACL），并对 `reload`、`write erase` 等高危网络指令提供审批拦截。
+- [ ] **SSH / 堡垒机安全协议直连 (Remote SSH Engine)**：
+  - 内置 Rust 异步 SSH 客户端，支持远程 Linux 服务器集群一键直连、PTY 交互流透传、密钥对认证与 SFTP 文件快速管理；
+- [ ] **Telnet 远程会话协议支持**：
+  - 适配局域网环境、工控设备与老旧网络设备的带内管理；
+- [ ] **多会话分屏支持 (Split Panes)**：
+  - 支持横向、纵向多窗格会话对比与协同排障；
+- [ ] **本地 RAG 运维知识库增强**：
+  - 支持挂载企业内网 Runbook、网络拓扑与应急排障手册，让 Agent 依据企业规范输出精准指令；
+- [ ] **端到端审计日志导出**：
+  - 支持将完整排障轨迹（含 AI 推理步骤与系统真实输出）一键导出为 Markdown / PDF 报告。

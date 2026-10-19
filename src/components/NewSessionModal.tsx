@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Session, SessionType } from '../types';
-import { X, Terminal as TermIcon, Network, Monitor, Server, Plus } from 'lucide-react';
+import { X, Terminal as TermIcon, Network, Monitor, Server, Cpu, Plus } from 'lucide-react';
 
 interface NewSessionModalProps {
   isOpen: boolean;
@@ -18,6 +18,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [host, setHost] = useState('127.0.0.1');
   const [port, setPort] = useState(22);
   const [user, setUser] = useState('root');
+  const [serialPort, setSerialPort] = useState('COM1');
+  const [baudRate, setBaudRate] = useState(9600);
 
   if (!isOpen) return null;
 
@@ -35,6 +37,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         setName(`Telnet: ${host}`);
         setPort(23);
         break;
+      case 'serial':
+        setName(`Serial: ${serialPort} (${baudRate})`);
+        break;
       case 'rdp':
         setName(`RDP: ${host}`);
         setPort(3389);
@@ -47,9 +52,14 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     onCreate({
       name,
       type,
-      host: type !== 'local' ? host : undefined,
-      port: type !== 'local' ? port : undefined,
-      user: type !== 'local' ? user : undefined,
+      host: (type === 'ssh' || type === 'telnet' || type === 'rdp') ? host : undefined,
+      port: (type === 'ssh' || type === 'telnet' || type === 'rdp') ? port : undefined,
+      user: (type === 'ssh' || type === 'telnet' || type === 'rdp') ? user : undefined,
+      serialPort: type === 'serial' ? serialPort : undefined,
+      baudRate: type === 'serial' ? baudRate : undefined,
+      dataBits: type === 'serial' ? 8 : undefined,
+      stopBits: type === 'serial' ? 1 : undefined,
+      parity: type === 'serial' ? 'none' : undefined,
     });
     onClose();
   };
@@ -77,11 +87,12 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
           {/* Protocol Type Selector */}
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-5 gap-1.5">
             {[
               { type: 'local' as SessionType, label: '本地终端', icon: TermIcon },
               { type: 'ssh' as SessionType, label: 'SSH', icon: Server },
               { type: 'telnet' as SessionType, label: 'Telnet', icon: Network },
+              { type: 'serial' as SessionType, label: '串口 Console', icon: Cpu },
               { type: 'rdp' as SessionType, label: 'RDP 桌面', icon: Monitor },
             ].map((item) => {
               const Icon = item.icon;
@@ -91,14 +102,14 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   key={item.type}
                   type="button"
                   onClick={() => handleTypeSelect(item.type)}
-                  className={`flex flex-col items-center justify-center py-2.5 px-2 rounded-lg border text-xs font-medium transition-all ${
+                  className={`flex flex-col items-center justify-center py-2 px-1 rounded-lg border text-[11px] font-medium transition-all ${
                     isSelected
                       ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
                       : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
                   }`}
                 >
-                  <Icon className="w-4 h-4 mb-1.5" />
-                  {item.label}
+                  <Icon className="w-3.5 h-3.5 mb-1" />
+                  <span className="truncate">{item.label}</span>
                 </button>
               );
             })}
@@ -116,7 +127,45 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             />
           </div>
 
-          {type !== 'local' && (
+          {/* 串口配置表单 */}
+          {type === 'serial' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-xs font-medium text-slate-300 mb-1 block">串口端口 (Port / COM)</label>
+                  <input
+                    type="text"
+                    value={serialPort}
+                    onChange={(e) => setSerialPort(e.target.value)}
+                    required
+                    placeholder="COM1 或 /dev/ttyUSB0"
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-300 mb-1 block">波特率 (Baud Rate)</label>
+                  <select
+                    value={baudRate}
+                    onChange={(e) => setBaudRate(Number(e.target.value))}
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value={9600}>9600 (交换机/路由器默认)</option>
+                    <option value={115200}>115200 (常用/单板调试)</option>
+                    <option value={19200}>19200</option>
+                    <option value={38400}>38400</option>
+                    <option value={57600}>57600</option>
+                  </select>
+                </div>
+              </div>
+              <div className="flex items-center justify-between px-3 py-2 bg-slate-950/60 border border-slate-800 rounded-lg text-[11px] text-slate-400 font-mono">
+                <span>参数规范: 8 数据位 · 1 停止位 · 无校验 (8-N-1)</span>
+                <span className="text-amber-400/80">无流控</span>
+              </div>
+            </div>
+          )}
+
+          {/* SSH / Telnet / RDP 远程网络配置表单 */}
+          {type !== 'local' && type !== 'serial' && (
             <>
               {/* Host and Port */}
               <div className="grid grid-cols-3 gap-2">

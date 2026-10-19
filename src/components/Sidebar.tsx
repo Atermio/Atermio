@@ -1,6 +1,6 @@
 import React from 'react';
 import { Session } from '../types';
-import { Terminal, Server, Network, Monitor, Plus, Settings, Sparkles } from 'lucide-react';
+import { Terminal, Server, Network, Monitor, Cpu, Plus, Settings, Sparkles } from 'lucide-react';
 
 interface SidebarProps {
   sessions: Session[];
@@ -27,6 +27,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         return <Server className="w-4 h-4 text-indigo-400" />;
       case 'telnet':
         return <Network className="w-4 h-4 text-amber-400" />;
+      case 'serial':
+        return <Cpu className="w-4 h-4 text-rose-400" />;
       case 'rdp':
         return <Monitor className="w-4 h-4 text-cyan-400" />;
     }

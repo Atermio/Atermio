@@ -4,7 +4,7 @@ import { Sidebar } from './components/Sidebar';
 import { TerminalView } from './components/TerminalView';
 import { NewSessionModal } from './components/NewSessionModal';
 import { SettingsModal } from './components/SettingsModal';
-import { Terminal as TermIcon, Server, Network, Monitor, X, Plus } from 'lucide-react';
+import { Terminal as TermIcon, Server, Network, Monitor, Cpu, X, Plus } from 'lucide-react';
 import './App.css';
 
 export function App() {
@@ -78,6 +78,8 @@ export function App() {
         return <Server className="w-3.5 h-3.5 text-indigo-400" />;
       case 'telnet':
         return <Network className="w-3.5 h-3.5 text-amber-400" />;
+      case 'serial':
+        return <Cpu className="w-3.5 h-3.5 text-rose-400" />;
       case 'rdp':
         return <Monitor className="w-3.5 h-3.5 text-cyan-400" />;
     }

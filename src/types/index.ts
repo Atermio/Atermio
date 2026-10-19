@@ -1,4 +1,4 @@
-export type SessionType = 'local' | 'ssh' | 'telnet' | 'rdp';
+export type SessionType = 'local' | 'ssh' | 'telnet' | 'serial' | 'rdp';
 
 export interface Session {
   id: string;
@@ -7,6 +7,11 @@ export interface Session {
   host?: string;
   port?: number;
   user?: string;
+  serialPort?: string;
+  baudRate?: number;
+  dataBits?: number;
+  stopBits?: number;
+  parity?: 'none' | 'even' | 'odd';
   active: boolean;
 }
 
