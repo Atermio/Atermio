@@ -52,10 +52,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return localStorage.getItem('aiterminal_auto_approve') === 'true' ? 'full' : 'manual';
   });
 
-  // 补全风格：'linux' (默认，按一次Tab无歧义或补全公共前缀，500ms内连按两次Tab在终端输出区列出所有候选) vs 'powershell' (Tab轮流替换)
-  const [completionStyle, setCompletionStyle] = useState<'linux' | 'powershell'>(() => {
-    return (localStorage.getItem('aiterminal_completion_style') as 'linux' | 'powershell') || 'linux';
-  });
 
   // 连续按 Tab 计时与候选词缓存
   const lastTabTimeRef = useRef<number>(0);
@@ -398,20 +394,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 切换安全免审批模式（互斥：开启时关闭全免审批，再次点击返回手动）
-  const handleToggleSafeApproval = () => {
-    const nextMode: ApprovalMode = approvalMode === 'safe' ? 'manual' : 'safe';
-    setApprovalMode(nextMode);
-    localStorage.setItem('aiterminal_approval_mode', nextMode);
-    localStorage.setItem('aiterminal_auto_approve', 'false');
-  };
-
-  // 切换全免审批模式（互斥：开启时关闭安全免审批，再次点击返回手动）
-  const handleToggleFullApproval = () => {
-    const nextMode: ApprovalMode = approvalMode === 'full' ? 'manual' : 'full';
-    setApprovalMode(nextMode);
-    localStorage.setItem('aiterminal_approval_mode', nextMode);
-    localStorage.setItem('aiterminal_auto_approve', nextMode === 'full' ? 'true' : 'false');
+  // 切换审批模式（手动 / 安全免审批 / 全免审批 互斥模式）
+  const handleSetApprovalMode = (mode: ApprovalMode) => {
+    setApprovalMode(mode);
+    localStorage.setItem('aiterminal_approval_mode', mode);
+    localStorage.setItem('aiterminal_auto_approve', mode === 'full' ? 'true' : 'false');
   };
 
   // 将补全候选项格式化为终端原生整齐对齐的多列文本
@@ -431,15 +418,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return rows.join('\n');
   };
 
-  // 触发 Tab 补全（支持 Linux 双击列出风格 与 PowerShell 轮换风格）
+  // 触发 Tab 补全（根据 session.type 自动识别：local 为本地 PowerShell 轮换交互，ssh/telnet 为 Linux/网络设备双击列出交互）
   const handleTabPress = async (e: React.KeyboardEvent<HTMLInputElement>) => {
     e.preventDefault();
     const now = Date.now();
     const isDoubleTab = (now - lastTabTimeRef.current) < 500;
     const cursorPos = inputRef.current?.selectionStart ?? input.length;
+    // 自动识别环境：本地终端为 PowerShell 原生交互，远程会话为 Linux / 网络设备交互
+    const isPowerShell = session.type === 'local';
 
-    // 1. 双击 Tab (Linux 原生体验：如果有多个不确定补全，连按两次在终端输出区列出所有候选)
-    if (isDoubleTab && lastTabCandidatesRef.current.length > 1) {
+    // 1. Linux/SSH/网络设备风格：双击 Tab (连按两次在终端输出区列出所有候选)
+    if (!isPowerShell && isDoubleTab && lastTabCandidatesRef.current.length > 1) {
       lastTabTimeRef.current = 0;
       const listOutput = formatTerminalColumns(lastTabCandidatesRef.current);
       setBlocks((prev) => [
@@ -459,8 +448,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // 2. PowerShell 轮流替换风格：如果处于 powershell 风格且已有候选项，继续按 Tab 轮换下一个
-    if (completionStyle === 'powershell' && lastTabCandidatesRef.current.length > 1 && (now - lastTabTimeRef.current) < 1500) {
+    // 2. PowerShell 轮流替换风格：如果处于本地 PowerShell 环境且已有候选项，继续按 Tab 轮换下一个
+    if (isPowerShell && lastTabCandidatesRef.current.length > 1 && (now - lastTabTimeRef.current) < 1500) {
       const cands = lastTabCandidatesRef.current;
       const nextIdx = (tabCycleIndexRef.current + (e.shiftKey ? -1 : 1) + cands.length) % cands.length;
       tabCycleIndexRef.current = nextIdx;
@@ -529,8 +518,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           inputRef.current?.setSelectionRange(newPos, newPos);
         }, 0);
       } else {
-        // 没有更长的公共前缀（存在歧义）：按一次 Tab 不补全，等待双击 Tab 或后续按键
-        if (completionStyle === 'powershell') {
+        // 没有更长的公共前缀（存在歧义）：
+        if (isPowerShell) {
           // PowerShell 风格：将第一个候选项填入并允许轮换
           const cand = res.candidates[0];
           const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
@@ -541,6 +530,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             inputRef.current?.setSelectionRange(pos, pos);
           }, 0);
         }
+        // Linux / SSH 风格：按一次 Tab 不产生变化，等待双击 Tab 列出候选
       }
     } catch (err) {
       console.error('Tab completion error:', err);
@@ -607,6 +597,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
       handleClearHistory();
+    } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'i' || e.key === 'I')) {
+      e.preventDefault();
+      onToggleAgent?.();
     }
   };
 
@@ -908,90 +901,74 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         />
       )}
 
-      {/* 超薄底部状态栏 (24px，无输入框，纯状态与快捷模式开关) */}
-      <div className="h-6 bg-[#070b14] border-t border-slate-800/60 px-3 flex items-center justify-between text-[11px] text-slate-500 select-none flex-shrink-0">
-        <div className="flex items-center gap-3">
-          <span>按 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> 补全 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> 执行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑ / ↓</kbd> 历史</span>
+      {/* 超薄底部状态栏 (28px，纯状态与快捷模式开关，无折行拥挤) */}
+      <div className="h-7 bg-[#070b14] border-t border-slate-800/70 px-3 flex items-center justify-between text-xs text-slate-400 select-none flex-shrink-0 whitespace-nowrap overflow-x-auto">
+        <div className="flex items-center gap-3 whitespace-nowrap flex-shrink-0">
+          <span className="text-[11px] text-slate-500 whitespace-nowrap flex-shrink-0">
+            按 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> 补全 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> 执行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑/↓</kbd> 历史
+          </span>
           <button
             type="button"
             onClick={handleClearHistory}
-            className="flex items-center gap-1 text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
+            className="flex items-center gap-1 text-slate-500 hover:text-slate-300 transition-colors cursor-pointer text-[11px] whitespace-nowrap flex-shrink-0"
             title="清屏 (Ctrl+L)"
           >
             <RotateCcw className="w-2.5 h-2.5" />
             <span>清屏</span>
           </button>
-          {onToggleAgent && (
-            <button
-              type="button"
-              onClick={onToggleAgent}
-              className={`flex items-center gap-1 px-1.5 py-0.2 rounded transition-colors cursor-pointer text-[10px] ${
-                isAgentActive
-                  ? 'text-cyan-400 bg-cyan-950/40 hover:bg-cyan-900/40'
-                  : 'text-slate-400 bg-slate-800/60 hover:bg-slate-700/60'
-              }`}
-              title="切换 Shell 与 Agent 模式 (Ctrl+Shift+I)"
-            >
-              <Bot className="w-2.5 h-2.5 text-cyan-400" />
-              <span>模式: {isAgentActive ? 'Agent 模式' : 'Shell 模式'}</span>
-            </button>
-          )}
         </div>
 
-        <div className="flex items-center gap-2">
-          {/* 互斥开关 1: 安全免审批 */}
+        <div className="flex items-center gap-2.5 whitespace-nowrap flex-shrink-0">
+          {/* 审批模式一体化切换胶囊 (手动 / 安全免审批 / 全免审批 互斥联动) */}
           {isAgentActive && (
-            <button
-              type="button"
-              onClick={handleToggleSafeApproval}
-              className={`px-1.5 py-0.2 rounded border text-[10px] transition-colors cursor-pointer flex items-center gap-1 ${
-                approvalMode === 'safe'
-                  ? 'bg-blue-950/80 border-blue-600/70 text-blue-300 font-medium shadow-sm'
-                  : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-400'
-              }`}
-              title="安全免审批：只读与安全命令自动执行，破坏性及高危命令自动暂停并等待人工审批（与全免审批互斥）"
-            >
-              <ShieldCheck className="w-2.5 h-2.5 text-blue-400" />
-              <span>安全免审批: {approvalMode === 'safe' ? '开' : '关'}</span>
-            </button>
+            <div className="flex items-center bg-slate-900/90 rounded border border-slate-800/80 p-0.5 text-[11px] whitespace-nowrap flex-shrink-0 leading-none">
+              <span className="text-slate-500 px-1.5 text-[10px] whitespace-nowrap flex-shrink-0">审批:</span>
+              <button
+                type="button"
+                onClick={() => handleSetApprovalMode('manual')}
+                className={`px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
+                  approvalMode === 'manual'
+                    ? 'bg-slate-700 text-slate-100 font-medium shadow-xs'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+                title="手动审批：所有命令需人工确认方可执行"
+              >
+                手动
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetApprovalMode('safe')}
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
+                  approvalMode === 'safe'
+                    ? 'bg-blue-600/90 text-white font-medium shadow-xs'
+                    : 'text-slate-400 hover:text-blue-300'
+                }`}
+                title="安全免审批：只读与安全命令自动执行，破坏性及高危命令等待人工审批"
+              >
+                <ShieldCheck className="w-2.5 h-2.5 text-blue-300" />
+                <span>安全免审批</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetApprovalMode('full')}
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
+                  approvalMode === 'full'
+                    ? 'bg-emerald-600/90 text-white font-medium shadow-xs'
+                    : 'text-slate-400 hover:text-emerald-300'
+                }`}
+                title="全免审批：除极高危命令外全部自动连续执行"
+              >
+                <ShieldAlert className="w-2.5 h-2.5 text-emerald-300" />
+                <span>全免审批</span>
+              </button>
+            </div>
           )}
-
-          {/* 互斥开关 2: 全免审批 */}
-          {isAgentActive && (
-            <button
-              type="button"
-              onClick={handleToggleFullApproval}
-              className={`px-1.5 py-0.2 rounded border text-[10px] transition-colors cursor-pointer flex items-center gap-1 ${
-                approvalMode === 'full'
-                  ? 'bg-emerald-950/80 border-emerald-600/70 text-emerald-300 font-medium shadow-sm'
-                  : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-400'
-              }`}
-              title="全免审批执行：除极高危命令外全部自动连续执行，无需任何手动点击审批（与安全免审批互斥）"
-            >
-              <ShieldAlert className="w-2.5 h-2.5 text-emerald-400" />
-              <span>全免审批: {approvalMode === 'full' ? '开' : '关'}</span>
-            </button>
-          )}
-
-          {/* 补全交互风格切换：Linux风格(单次补公共前缀，双击Tab列出候选) vs PowerShell风格(Tab轮流替换) */}
-          <button
-            type="button"
-            onClick={() => {
-              const next = completionStyle === 'linux' ? 'powershell' : 'linux';
-              setCompletionStyle(next);
-              localStorage.setItem('aiterminal_completion_style', next);
-            }}
-            className="px-1.5 py-0.2 rounded border border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200 text-[10px] transition-colors cursor-pointer"
-            title="点击切换补全交互：Linux环境 (单次Tab补全无歧义或公共前缀，双击Tab列出候选) vs PowerShell环境 (Tab直接轮换候选项)"
-          >
-            补全: {completionStyle === 'linux' ? 'Linux (双击Tab列出)' : 'PowerShell (Tab轮换)'}
-          </button>
 
           {isAgentActive && (
             <button
               type="button"
               onClick={() => setAutoReview(!autoReview)}
-              className={`px-1.5 py-0.2 rounded border text-[10px] transition-colors cursor-pointer ${
+              className={`px-2 py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
                 autoReview
                   ? 'bg-cyan-950/60 border-cyan-700/60 text-cyan-300'
                   : 'bg-slate-900 border-slate-800 text-slate-500'
@@ -1005,7 +982,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           <button
             type="button"
             onClick={onOpenSettings}
-            className="flex items-center gap-1 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer text-[10px] ml-1"
+            className="flex items-center gap-1 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer text-[10px] whitespace-nowrap flex-shrink-0 ml-0.5"
+            title="AI 设置与状态"
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
