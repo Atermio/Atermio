@@ -6,7 +6,7 @@ import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent } from '../utils/aiIntent';
 import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
 import { invoke } from '@tauri-apps/api/core';
-import { Bot, Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, Sparkles, Folder, Terminal as TerminalIcon } from 'lucide-react';
+import { Bot, Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert } from 'lucide-react';
 
 interface AgentStreamViewProps {
   session: Session;
@@ -52,11 +52,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return localStorage.getItem('aiterminal_auto_approve') === 'true' ? 'full' : 'manual';
   });
 
-  // Tab 补全候选项与浮层状态
-  const [suggestions, setSuggestions] = useState<string[]>([]);
-  const [suggestionIndex, setSuggestionIndex] = useState<number>(0);
-  const [showSuggestions, setShowSuggestions] = useState<boolean>(false);
-  const [suggestionRange, setSuggestionRange] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
+  // 补全风格：'linux' (默认，按一次Tab无歧义或补全公共前缀，500ms内连按两次Tab在终端输出区列出所有候选) vs 'powershell' (Tab轮流替换)
+  const [completionStyle, setCompletionStyle] = useState<'linux' | 'powershell'>(() => {
+    return (localStorage.getItem('aiterminal_completion_style') as 'linux' | 'powershell') || 'linux';
+  });
+
+  // 连续按 Tab 计时与候选词缓存
+  const lastTabTimeRef = useRef<number>(0);
+  const lastTabCandidatesRef = useRef<string[]>([]);
+  const tabCycleIndexRef = useRef<number>(0);
+  const tabReplaceRangeRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
 
   // Context Menu state
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
@@ -409,26 +414,70 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     localStorage.setItem('aiterminal_auto_approve', nextMode === 'full' ? 'true' : 'false');
   };
 
-  // 应用 Tab 补全候选词
-  const applyCandidate = (candidate: string, range?: { start: number; end: number }) => {
-    const targetRange = range || suggestionRange;
-    const nextInput = input.slice(0, targetRange.start) + candidate + input.slice(targetRange.end);
-    setInput(nextInput);
-    setShowSuggestions(false);
-    setSuggestions([]);
-
-    const newPos = targetRange.start + candidate.length;
-    setTimeout(() => {
-      if (inputRef.current) {
-        inputRef.current.focus({ preventScroll: true });
-        inputRef.current.setSelectionRange(newPos, newPos);
-      }
-    }, 10);
+  // 将补全候选项格式化为终端原生整齐对齐的多列文本
+  const formatTerminalColumns = (items: string[], maxLineWidth: number = 84): string => {
+    if (items.length === 0) return '';
+    const displayItems = items.length > 80 ? items.slice(0, 80) : items;
+    const maxLen = Math.max(...displayItems.map((it) => it.length)) + 2;
+    const cols = Math.max(1, Math.floor(maxLineWidth / maxLen));
+    const rows: string[] = [];
+    for (let i = 0; i < displayItems.length; i += cols) {
+      const chunk = displayItems.slice(i, i + cols);
+      rows.push(chunk.map((it) => it.padEnd(maxLen)).join(''));
+    }
+    if (items.length > 80) {
+      rows.push(`... (共 ${items.length} 个候选匹配，仅展示前 80 个)`);
+    }
+    return rows.join('\n');
   };
 
-  // 触发 Tab 补全请求 (支持 SSH 主机、系统路径、命令与子命令)
-  const handleTabCompletion = async () => {
+  // 触发 Tab 补全（支持 Linux 双击列出风格 与 PowerShell 轮换风格）
+  const handleTabPress = async (e: React.KeyboardEvent<HTMLInputElement>) => {
+    e.preventDefault();
+    const now = Date.now();
+    const isDoubleTab = (now - lastTabTimeRef.current) < 500;
     const cursorPos = inputRef.current?.selectionStart ?? input.length;
+
+    // 1. 双击 Tab (Linux 原生体验：如果有多个不确定补全，连按两次在终端输出区列出所有候选)
+    if (isDoubleTab && lastTabCandidatesRef.current.length > 1) {
+      lastTabTimeRef.current = 0;
+      const listOutput = formatTerminalColumns(lastTabCandidatesRef.current);
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `comp-${Date.now()}`,
+          type: 'command_output',
+          timestamp: Date.now(),
+          data: {
+            command: '',
+            output: listOutput,
+            status: 'success',
+          },
+        },
+      ]);
+      scrollToBottom(true);
+      return;
+    }
+
+    // 2. PowerShell 轮流替换风格：如果处于 powershell 风格且已有候选项，继续按 Tab 轮换下一个
+    if (completionStyle === 'powershell' && lastTabCandidatesRef.current.length > 1 && (now - lastTabTimeRef.current) < 1500) {
+      const cands = lastTabCandidatesRef.current;
+      const nextIdx = (tabCycleIndexRef.current + (e.shiftKey ? -1 : 1) + cands.length) % cands.length;
+      tabCycleIndexRef.current = nextIdx;
+      const cand = cands[nextIdx];
+      const range = tabReplaceRangeRef.current;
+      const nextInput = input.slice(0, range.start) + cand + input.slice(range.end);
+      setInput(nextInput);
+      tabReplaceRangeRef.current = { start: range.start, end: range.start + cand.length };
+      lastTabTimeRef.current = now;
+      setTimeout(() => {
+        const pos = range.start + cand.length;
+        inputRef.current?.setSelectionRange(pos, pos);
+      }, 0);
+      return;
+    }
+
+    // 3. 正常请求底层系统/PowerShell 原生补全
     try {
       const res: TabCompletionResult = await invoke('get_tab_completions', {
         input,
@@ -437,18 +486,31 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       });
 
       if (!res.candidates || res.candidates.length === 0) {
-        setShowSuggestions(false);
-        setSuggestions([]);
+        lastTabCandidatesRef.current = [];
+        lastTabTimeRef.current = 0;
         return;
       }
 
+      lastTabCandidatesRef.current = res.candidates;
+      tabReplaceRangeRef.current = { start: res.replace_start, end: res.replace_end };
+      tabCycleIndexRef.current = 0;
+      lastTabTimeRef.current = now;
+
+      // 3.1 没有歧义（唯一匹配）：直接自动补全
       if (res.candidates.length === 1) {
-        // 唯一定位，直接完成替换
-        applyCandidate(res.candidates[0], { start: res.replace_start, end: res.replace_end });
+        const cand = res.candidates[0];
+        const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
+        setInput(nextInput);
+        const pos = res.replace_start + cand.length;
+        setTimeout(() => {
+          inputRef.current?.setSelectionRange(pos, pos);
+        }, 0);
+        lastTabCandidatesRef.current = [];
+        lastTabTimeRef.current = 0;
         return;
       }
 
-      // 多个候选项：若有共同前缀且大于原输入 token，先填充公共前缀
+      // 3.2 多个匹配项：计算公共前缀
       let commonPrefix = res.candidates[0];
       for (let i = 1; i < res.candidates.length; i++) {
         while (!res.candidates[i].toLowerCase().startsWith(commonPrefix.toLowerCase())) {
@@ -458,22 +520,28 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
 
       if (commonPrefix && commonPrefix.length > res.token.length) {
+        // 有更长的公共前缀：自动补全到公共前缀
         const nextInput = input.slice(0, res.replace_start) + commonPrefix + input.slice(res.replace_end);
         setInput(nextInput);
         const newPos = res.replace_start + commonPrefix.length;
-        setSuggestionRange({ start: res.replace_start, end: newPos });
+        tabReplaceRangeRef.current = { start: res.replace_start, end: newPos };
         setTimeout(() => {
-          if (inputRef.current) {
-            inputRef.current.setSelectionRange(newPos, newPos);
-          }
-        }, 10);
+          inputRef.current?.setSelectionRange(newPos, newPos);
+        }, 0);
       } else {
-        setSuggestionRange({ start: res.replace_start, end: res.replace_end });
+        // 没有更长的公共前缀（存在歧义）：按一次 Tab 不补全，等待双击 Tab 或后续按键
+        if (completionStyle === 'powershell') {
+          // PowerShell 风格：将第一个候选项填入并允许轮换
+          const cand = res.candidates[0];
+          const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
+          setInput(nextInput);
+          tabReplaceRangeRef.current = { start: res.replace_start, end: res.replace_start + cand.length };
+          setTimeout(() => {
+            const pos = res.replace_start + cand.length;
+            inputRef.current?.setSelectionRange(pos, pos);
+          }, 0);
+        }
       }
-
-      setSuggestions(res.candidates);
-      setSuggestionIndex(0);
-      setShowSuggestions(true);
     } catch (err) {
       console.error('Tab completion error:', err);
     }
@@ -481,60 +549,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // 键盘快捷键处理
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    // 1. 如果补全候选菜单处于打开状态，由补全菜单拦截导航按键
-    if (showSuggestions && suggestions.length > 0) {
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        // 循环轮询切换下一个建议并即时填入
-        const nextIndex = (suggestionIndex + 1) % suggestions.length;
-        setSuggestionIndex(nextIndex);
-        const cand = suggestions[nextIndex];
-        const nextInput = input.slice(0, suggestionRange.start) + cand + input.slice(suggestionRange.end);
-        setInput(nextInput);
-        setSuggestionRange({ start: suggestionRange.start, end: suggestionRange.start + cand.length });
-        const newPos = suggestionRange.start + cand.length;
-        setTimeout(() => {
-          if (inputRef.current) {
-            inputRef.current.setSelectionRange(newPos, newPos);
-          }
-        }, 0);
-        return;
-      } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-        e.preventDefault();
-        const nextIndex = (suggestionIndex + 1) % suggestions.length;
-        setSuggestionIndex(nextIndex);
-        return;
-      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        const prevIndex = (suggestionIndex - 1 + suggestions.length) % suggestions.length;
-        setSuggestionIndex(prevIndex);
-        return;
-      } else if (e.key === 'Enter') {
-        e.preventDefault();
-        // 确认当前高亮的候选词，不提交整行命令执行
-        applyCandidate(suggestions[suggestionIndex]);
-        return;
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        setShowSuggestions(false);
-        return;
-      }
-    }
-
     if (e.key === 'Tab') {
-      e.preventDefault();
-      handleTabCompletion();
-      return;
-    }
-
-    if (e.key === 'Escape') {
-      setShowSuggestions(false);
+      handleTabPress(e);
       return;
     }
 
     if (e.key === 'Enter') {
       e.preventDefault();
-      setShowSuggestions(false);
+      lastTabTimeRef.current = 0;
+      lastTabCandidatesRef.current = [];
       handleSubmit();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
@@ -555,7 +578,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setInput('');
       }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
-      setShowSuggestions(false);
+      lastTabTimeRef.current = 0;
+      lastTabCandidatesRef.current = [];
       if (isExecuting && runningExecutionIdRef.current) {
         e.preventDefault();
         handleCancelExecution(runningExecutionIdRef.current);
@@ -580,7 +604,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'l' || e.key === 'L')) {
       e.preventDefault();
-      setShowSuggestions(false);
+      lastTabTimeRef.current = 0;
+      lastTabCandidatesRef.current = [];
       handleClearHistory();
     }
   };
@@ -798,49 +823,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
-        {/* Tab 自动补全候选浮层 */}
-        {showSuggestions && suggestions.length > 0 && (
-          <div className="mb-2 p-2 bg-[#0c1322]/95 border border-cyan-700/60 rounded-lg shadow-2xl backdrop-blur-md select-none animate-in fade-in duration-150">
-            <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-cyan-900/40 text-[11px] text-cyan-400 font-mono">
-              <div className="flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-                <span className="font-semibold text-slate-200">Tab 补全建议 ({suggestions.length})</span>
-              </div>
-              <span className="text-[10px] text-slate-400">
-                按 <kbd className="px-1 bg-slate-800 text-cyan-300 rounded text-[9px]">Tab</kbd> / <kbd className="px-1 bg-slate-800 text-cyan-300 rounded text-[9px]">← →</kbd> 切换 · <kbd className="px-1 bg-slate-800 text-cyan-300 rounded text-[9px]">Enter</kbd> 选中 · <kbd className="px-1 bg-slate-800 text-cyan-300 rounded text-[9px]">Esc</kbd> 关闭
-              </span>
-            </div>
-
-            <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto custom-scrollbar">
-              {suggestions.map((cand, idx) => {
-                const isSelected = idx === suggestionIndex;
-                const isDir = cand.endsWith('/') || cand.endsWith('\\');
-                const isSsh = cand.includes('@') || cand.includes('.');
-                return (
-                  <button
-                    key={idx}
-                    type="button"
-                    onClick={() => applyCandidate(cand)}
-                    onMouseEnter={() => setSuggestionIndex(idx)}
-                    className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-mono transition-all cursor-pointer ${
-                      isSelected
-                        ? 'bg-cyan-600 text-white font-medium shadow-md shadow-cyan-950 scale-[1.02]'
-                        : 'bg-slate-900/80 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-800/50'
-                    }`}
-                  >
-                    {isDir ? (
-                      <Folder className={`w-3 h-3 ${isSelected ? 'text-white' : 'text-amber-400'}`} />
-                    ) : isSsh ? (
-                      <TerminalIcon className={`w-3 h-3 ${isSelected ? 'text-white' : 'text-cyan-400'}`} />
-                    ) : null}
-                    <span>{cand}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
         {/* 终端原生命令行输入光标 */}
         <div
           className="flex items-center gap-2 pt-1 pb-4 min-w-0"
@@ -861,9 +843,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               value={input}
               onChange={(e) => {
                 setInput(e.target.value);
-                if (showSuggestions) {
-                  setShowSuggestions(false);
-                }
+                lastTabTimeRef.current = 0;
               }}
               onKeyDown={handleKeyDown}
               disabled={isBusy}
@@ -992,6 +972,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               <span>全免审批: {approvalMode === 'full' ? '开' : '关'}</span>
             </button>
           )}
+
+          {/* 补全交互风格切换：Linux风格(单次补公共前缀，双击Tab列出候选) vs PowerShell风格(Tab轮流替换) */}
+          <button
+            type="button"
+            onClick={() => {
+              const next = completionStyle === 'linux' ? 'powershell' : 'linux';
+              setCompletionStyle(next);
+              localStorage.setItem('aiterminal_completion_style', next);
+            }}
+            className="px-1.5 py-0.2 rounded border border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200 text-[10px] transition-colors cursor-pointer"
+            title="点击切换补全交互：Linux环境 (单次Tab补全无歧义或公共前缀，双击Tab列出候选) vs PowerShell环境 (Tab直接轮换候选项)"
+          >
+            补全: {completionStyle === 'linux' ? 'Linux (双击Tab列出)' : 'PowerShell (Tab轮换)'}
+          </button>
 
           {isAgentActive && (
             <button

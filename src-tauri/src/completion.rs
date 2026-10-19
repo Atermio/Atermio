@@ -9,6 +9,33 @@ pub struct TabCompletionResult {
     pub candidates: Vec<String>,
 }
 
+/// 标准库轻量 Base64 编码，用于在进程间安全传递包含引号和特殊字符的输入
+fn to_base64(bytes: &[u8]) -> String {
+    const CHARSET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+
+        out.push(CHARSET[(b0 >> 2) as usize] as char);
+        out.push(CHARSET[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(CHARSET[(((b1 & 0xf) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(CHARSET[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
 /// 获取用户主目录 (~/ or C:\Users\Username)
 fn get_user_home_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
@@ -29,7 +56,7 @@ fn get_user_home_dir() -> Option<PathBuf> {
     None
 }
 
-/// 从 ~/.ssh/known_hosts 和 ~/.ssh/config 中解析提取已知 SSH 主机与 IP
+/// 从 ~/.ssh/known_hosts 和 ~/.ssh/config 中解析提取真实已记录的 SSH 主机与 IP
 pub fn get_ssh_hosts() -> Vec<String> {
     let mut hosts = Vec::new();
 
@@ -44,7 +71,6 @@ pub fn get_ssh_hosts() -> Vec<String> {
                 if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('@') {
                     continue;
                 }
-                // 每行第一列为主机名列表 (可能以逗号分隔，或用中括号指定端口 [host]:port)
                 if let Some(first_field) = trimmed.split_whitespace().next() {
                     for h in first_field.split(',') {
                         let mut clean_h = h.trim();
@@ -55,7 +81,7 @@ pub fn get_ssh_hosts() -> Vec<String> {
                             }
                         }
                         if !clean_h.is_empty()
-                            && !clean_h.starts_with('|') // 忽略加盐哈希条目 |1|...
+                            && !clean_h.starts_with('|') // 忽略哈希条目
                             && !hosts.contains(&clean_h.to_string())
                         {
                             hosts.push(clean_h.to_string());
@@ -90,44 +116,14 @@ pub fn get_ssh_hosts() -> Vec<String> {
     hosts
 }
 
-/// 常见终端命令及子命令词典 (支持 Linux, PowerShell, Git, Docker, Systemctl 等)
-const COMMON_ROOT_COMMANDS: &[&str] = &[
-    "ssh", "scp", "sftp", "curl", "wget", "git", "docker", "pnpm", "npm", "yarn", "cargo",
-    "systemctl", "journalctl", "service", "netstat", "ss", "ping", "traceroute", "nslookup",
-    "ipconfig", "ifconfig", "cat", "tail", "head", "grep", "find", "ls", "dir", "cd", "mkdir",
-    "rm", "cp", "mv", "chmod", "chown", "ps", "top", "htop", "df", "du", "kill", "taskkill",
-    "Get-Process", "Get-Service", "Get-ChildItem", "Get-Content", "Get-CimInstance",
-    "Set-Location", "Restart-Service", "Stop-Service", "Start-Service", "Test-Path", "Remove-Item"
-];
-
-const GIT_SUBCOMMANDS: &[&str] = &[
-    "status", "commit", "push", "pull", "checkout", "branch", "diff", "log", "merge", "fetch",
-    "rebase", "stash", "clone", "add", "reset", "remote", "tag", "show"
-];
-
-const DOCKER_SUBCOMMANDS: &[&str] = &[
-    "ps", "run", "build", "stop", "start", "restart", "exec", "logs", "images", "compose",
-    "rm", "rmi", "pull", "push", "network", "volume", "inspect"
-];
-
-const SYSTEMCTL_SUBCOMMANDS: &[&str] = &[
-    "status", "start", "stop", "restart", "enable", "disable", "reload", "is-active", "is-enabled"
-];
-
-const PNPM_SUBCOMMANDS: &[&str] = &[
-    "install", "build", "dev", "run", "test", "add", "remove", "start", "lint", "tauri"
-];
-
 /// 路径补全：基于当前工作目录解析文件与文件夹
 fn get_path_completions(cwd: &Path, raw_token: &str) -> Vec<String> {
     let mut results = Vec::new();
     let token_clean = raw_token.trim_matches('\'').trim_matches('"');
 
-    // 解析出目标目录与文件名搜索前缀
     let (search_dir, prefix, is_relative_or_abs) = if token_clean.contains('/') || token_clean.contains('\\') {
         let path = PathBuf::from(token_clean);
         if token_clean.ends_with('/') || token_clean.ends_with('\\') {
-            // 列出整个目录内部
             let resolved_dir = if path.is_absolute() {
                 path
             } else {
@@ -163,7 +159,6 @@ fn get_path_completions(cwd: &Path, raw_token: &str) -> Vec<String> {
                         candidate.push(if use_backslash { '\\' } else { '/' });
                     }
 
-                    // 重新组合前缀路径
                     if is_relative_or_abs {
                         if token_clean.ends_with('/') || token_clean.ends_with('\\') {
                             results.push(format!("{}{}", token_clean, candidate));
@@ -187,7 +182,101 @@ fn get_path_completions(cwd: &Path, raw_token: &str) -> Vec<String> {
     results
 }
 
-/// 计算公共前缀
+#[derive(Deserialize)]
+struct PsCompletionOutput {
+    #[serde(rename = "ReplacementIndex")]
+    replacement_index: Option<i32>,
+    #[serde(rename = "ReplacementLength")]
+    replacement_length: Option<usize>,
+    #[serde(rename = "Matches")]
+    matches: Option<Vec<String>>,
+}
+
+/// Windows 环境：直接调用底层真实 PowerShell 的 CommandCompletion 原生补全引擎
+/// 绝非静态规则，而是由系统 PowerShell 动态计算真实的 Cmdlet、参数、本地文件与环境变量！
+#[cfg(target_os = "windows")]
+fn get_powershell_native_completions(input: &str, cursor_pos: usize, cwd: &Path) -> Option<TabCompletionResult> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let b64 = to_base64(input.as_bytes());
+    let script = format!(
+        "$b=[System.Convert]::FromBase64String('{}');$inp=[System.Text.Encoding]::UTF8.GetString($b);$c=[System.Management.Automation.CommandCompletion]::CompleteInput($inp, {}, [hashtable]@{{}});[PSCustomObject]@{{ ReplacementIndex=$c.ReplacementIndex; ReplacementLength=$c.ReplacementLength; Matches=@($c.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) }} | ConvertTo-Json -Compress",
+        b64, cursor_pos
+    );
+
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(&["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+    cmd.current_dir(cwd);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if stdout_str.is_empty() {
+        return None;
+    }
+
+    let parsed: PsCompletionOutput = serde_json::from_str(&stdout_str).ok()?;
+    let matches = parsed.matches.unwrap_or_default();
+    if matches.is_empty() {
+        return None;
+    }
+
+    let rep_idx = parsed.replacement_index.unwrap_or(0);
+    let rep_len = parsed.replacement_length.unwrap_or(0);
+    let start = if rep_idx >= 0 { rep_idx as usize } else { 0 };
+    let end = (start + rep_len).min(input.len());
+    let token = if start <= end && end <= input.len() {
+        input[start..end].to_string()
+    } else {
+        String::new()
+    };
+
+    Some(TabCompletionResult {
+        token,
+        replace_start: start,
+        replace_end: end,
+        candidates: matches,
+    })
+}
+
+/// Linux/Unix 环境：调用底层 bash compgen 原生补全引擎
+#[cfg(not(target_os = "windows"))]
+fn get_unix_native_completions(token: &str, cwd: &Path) -> Option<Vec<String>> {
+    use std::process::Command;
+
+    let output = Command::new("bash")
+        .args(&["-c", &format!("compgen -c '{}'", token)])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let mut candidates: Vec<String> = stdout_str
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+
+    if candidates.is_empty() {
+        None
+    } else {
+        Some(candidates)
+    }
+}
+
+/// 计算公共前缀 (Linux/Bash 风格补全关键依赖)
 pub fn get_common_prefix(strs: &[String]) -> String {
     if strs.is_empty() {
         return String::new();
@@ -210,7 +299,7 @@ pub fn get_common_prefix(strs: &[String]) -> String {
     first.chars().take(len).collect()
 }
 
-/// 主 Tab 补全调度器
+/// 统一原生 Tab 补全调度器
 pub fn complete_input(input_line: &str, cursor_pos: usize, cwd_opt: Option<String>) -> TabCompletionResult {
     let cursor = cursor_pos.min(input_line.len());
     let before_cursor = &input_line[..cursor];
@@ -223,16 +312,14 @@ pub fn complete_input(input_line: &str, cursor_pos: usize, cwd_opt: Option<Strin
     let replace_start = before_cursor.rfind(' ').map(|idx| idx + 1).unwrap_or(0);
     let raw_token = &before_cursor[replace_start..];
     let token_lower = raw_token.to_lowercase();
-
     let words: Vec<&str> = before_cursor.split_whitespace().collect();
-    let mut candidates = Vec::new();
 
-    // 1. 针对 SSH / SCP 环境的专门补全 (支持已知主机、IP、用户名@主机)
+    // 1. 针对 SSH / SCP 运维环境的真实配置感知 (来自真实的 known_hosts 和 config 文件)
     if words.first().map(|w| *w == "ssh" || *w == "scp" || *w == "sftp").unwrap_or(false) {
         let ssh_hosts = get_ssh_hosts();
+        let mut candidates = Vec::new();
 
         if raw_token.contains('@') {
-            // 如: root@192.168 -> 保持用户名前缀，补全主机部分
             let mut parts = raw_token.splitn(2, '@');
             let user_part = parts.next().unwrap_or("root");
             let host_part = parts.next().unwrap_or("").to_lowercase();
@@ -243,13 +330,11 @@ pub fn complete_input(input_line: &str, cursor_pos: usize, cwd_opt: Option<Strin
                 }
             }
         } else {
-            // 直接匹配已知的主机名或 IP
             for host in &ssh_hosts {
                 if host.to_lowercase().starts_with(&token_lower) {
                     candidates.push(host.clone());
                 }
             }
-            // 补充常见默认前缀，如 root@<host>
             if candidates.is_empty() && !ssh_hosts.is_empty() {
                 for host in &ssh_hosts {
                     if host.to_lowercase().starts_with(&token_lower) {
@@ -258,56 +343,48 @@ pub fn complete_input(input_line: &str, cursor_pos: usize, cwd_opt: Option<Strin
                 }
             }
         }
-    }
 
-    // 2. 子命令匹配 (git, docker, systemctl, pnpm 等)
-    if candidates.is_empty() && words.len() >= 1 {
-        let first_cmd = words[0].to_lowercase();
-        let is_second_word = words.len() == 2 && !before_cursor.ends_with(' ')
-            || words.len() == 1 && before_cursor.ends_with(' ');
-
-        if is_second_word {
-            let sub_list = match first_cmd.as_str() {
-                "git" => Some(GIT_SUBCOMMANDS),
-                "docker" => Some(DOCKER_SUBCOMMANDS),
-                "systemctl" => Some(SYSTEMCTL_SUBCOMMANDS),
-                "pnpm" | "npm" => Some(PNPM_SUBCOMMANDS),
-                _ => None,
+        if !candidates.is_empty() {
+            candidates.sort();
+            candidates.dedup();
+            return TabCompletionResult {
+                token: raw_token.to_string(),
+                replace_start,
+                replace_end: cursor,
+                candidates,
             };
+        }
+    }
 
-            if let Some(list) = sub_list {
-                for sub in list {
-                    if sub.starts_with(&token_lower) {
-                        candidates.push(sub.to_string());
-                    }
-                }
+    // 2. Windows 环境：优先调用底层真实 PowerShell 的原生 CommandCompletion 引擎
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(res) = get_powershell_native_completions(input_line, cursor, &cwd) {
+            if !res.candidates.is_empty() {
+                return res;
             }
         }
     }
 
-    // 3. 文件系统与路径补全 (支持包含斜杠路径，或输入文件名/文件夹)
-    if candidates.is_empty() {
-        let path_matches = get_path_completions(&cwd, raw_token);
-        if !path_matches.is_empty() {
-            candidates.extend(path_matches);
+    // 3. Linux/Unix 环境：调用 compgen 原生补全引擎
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(candidates) = get_unix_native_completions(raw_token, &cwd) {
+            return TabCompletionResult {
+                token: raw_token.to_string(),
+                replace_start,
+                replace_end: cursor,
+                candidates,
+            };
         }
     }
 
-    // 4. 首命令自动补全 (如用户输入 gi -> git, sys -> systemctl, Get-Pr -> Get-Process)
-    if candidates.is_empty() && words.len() <= 1 && !raw_token.is_empty() {
-        for cmd in COMMON_ROOT_COMMANDS {
-            if cmd.to_lowercase().starts_with(&token_lower) {
-                candidates.push(cmd.to_string());
-            }
-        }
-    }
-
-    candidates.dedup();
-
+    // 4. 回退保障：真实文件系统路径补全
+    let path_matches = get_path_completions(&cwd, raw_token);
     TabCompletionResult {
         token: raw_token.to_string(),
         replace_start,
         replace_end: cursor,
-        candidates,
+        candidates: path_matches,
     }
 }

@@ -122,21 +122,26 @@ const isLatestActiveReview =
 
 ---
 
-### 5. 智能 Tab 补全引擎 (Tab Completion Engine)
+### 5. 原生环境驱动 Tab 补全引擎 (Native Environment-Driven Completion Engine)
 
-针对日常高频运维操作（特别是 SSH 远程运维、路径探索与指令输入），AITerminal 提供了底层加速的原生补全引擎：
+针对日常高频运维操作（特别是 SSH 远程运维、PowerShell 自动化与网络设备排障），AITerminal 彻底摒弃了“硬编码静态规则字典”的伪补全方案，全面接入底层系统与环境的原生补全机制：
 
-1. **SSH 与远程主机感知**：
-   - 自动扫描并解析当前用户的 `~/.ssh/known_hosts`（支持 IP、域名提取、逗号多重别名和 `[host]:port` 端口去除）以及 `~/.ssh/config`（`Host <alias>` 提取）；
-   - 支持 `ssh <Tab>` 触发所有已知目标主机、支持 `ssh root@<Tab>` 保留用户名前缀智能匹配；
-2. **跨平台文件与目录补全**：
-   - 支持基于当前工作目录（CWD）的相对路径与绝对路径补全；
-   - 目录自动追加斜杠（`/` 或 `\`），支持连续补全子目录；
-3. **常见 CLI 指令与子命令补全词典**：
-   - 内置 Linux / PowerShell 常用运维命令及高频工具子命令（Git, Docker, Systemctl, PNPM 等）；
-4. **流式交互与公共前缀即时填充**：
-   - 若候选词拥有长于当前 Token 的公共前缀，立即补全该公共前缀；
-   - 多候选词时浮出深色玻璃拟态补全卡片，支持按 <kbd>Tab</kbd> / <kbd>←</kbd> <kbd>→</kbd> / <kbd>↑</kbd> <kbd>↓</kbd> 循环轮转，按 <kbd>Enter</kbd> 选中，按 <kbd>Esc</kbd> 关闭。
+1. **PowerShell 真实引擎直连 (Windows)**：
+   - 底层由 Rust 动态驱动 PowerShell 官方 `[System.Management.Automation.CommandCompletion]::CompleteInput` 核心接口；
+   - 100% 真实动态解析当前主机上安装的所有 Cmdlet、别名、环境变量、函数以及细粒度参数（如 `-Path`, `-Filter`, `-Recurse`, `-pv` 等），杜绝人工维护字典的遗漏与滞后；
+2. **SSH 真实配置感知 (Linux & 网络设备运维)**：
+   - 动态解析当前用户的 `~/.ssh/known_hosts`（支持提取 IP、域名、去除端口 `[host]:port` 与多重逗号别名）与 `~/.ssh/config`（`Host <alias>` 提取）；
+   - 支持 `ssh <Tab>` 触发所有已知目标主机、支持 `ssh root@<Tab>` 保留用户名前缀匹配；
+3. **真实文件系统与路径补全**：
+   - 基于工作目录（CWD）解析真实磁盘文件与目录，目录自动追加斜杠（`/` 或 `\`），支持多级路径连续补全；
+4. **Linux / Readline 原生补全交互哲学**：
+   - **按一次 Tab**：
+     - 若**无歧义**（唯一匹配）：直接自动补全！
+     - 若有多个不确定候选项且存在更长的**公共前缀**：自动补齐到最长公共前缀；
+     - 若已经位于公共前缀（**存在歧义**）：**则不补全**，绝不弹出多余的浮层打扰用户输入；
+   - **连按两次 Tab (Double Tab, 500ms 内)**：
+     - 触发原生 Bash / Linux 终端行为，**在终端输出区以整齐的多列网格列出所有可用补全**，用户当前输入行与光标原样保留，随时继续按字符过滤或按 Tab 补全；
+   - **双风格自由切换**：底部状态栏提供 `Linux (双击Tab列出)` 与 `PowerShell (Tab轮换)` 风格一键切换，兼顾各种环境的运维习惯。
 
 ---
 
