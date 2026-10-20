@@ -6,39 +6,252 @@ import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent } from '../utils/aiIntent';
 import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
 import { invoke } from '@tauri-apps/api/core';
-import { Bot, Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, FileCode, RefreshCw, AlertTriangle } from 'lucide-react';
+import { RemoteStatusBar } from './RemoteStatusBar';
+import { SnippetsModal } from './SnippetsModal';
 
 interface AgentStreamViewProps {
   session: Session;
   aiConfig: AiConfig;
+  isActive?: boolean;
   isAgentActive?: boolean;
   onToggleAgent?: () => void;
   onOpenSettings?: () => void;
+  onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
+  onUpdateSessionCredentials?: (user?: string, pass?: string) => void;
 }
 
 export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   session,
   aiConfig,
+  isActive = true,
   isAgentActive = true,
   onToggleAgent,
   onOpenSettings,
+  onUpdateSessionStatus,
+  onUpdateSessionCredentials,
 }) => {
-  const [blocks, setBlocks] = useState<StreamBlock[]>([
-    {
-      id: 'welcome-block',
-      type: 'user_prompt',
-      timestamp: Date.now(),
-      data: {
-        promptText: '欢迎使用 AITerminal 终端 (已就绪)',
-        isAiIntent: true,
-        isWelcome: true,
-      },
-    },
-  ]);
+  const [blocks, setBlocks] = useState<StreamBlock[]>([]);
 
   const [input, setInput] = useState<string>('');
+  const [isSnippetsOpen, setIsSnippetsOpen] = useState<boolean>(false);
   const [isAiThinking, setIsAiThinking] = useState<boolean>(false);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
+  const [showPendingBar, setShowPendingBar] = useState<boolean>(false);
+  const [executionElapsedSeconds, setExecutionElapsedSeconds] = useState<number>(0);
+
+  // 远程终端登录提示阶段 ('idle': 正常执行状态; 'need_user': 等待输入用户名; 'need_password': 等待输入密码; 'authenticating': 正在认证中)
+  type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'authenticating';
+
+  // 动态运行时用户名与密码（支持远程连接时无凭据动态输入）
+  const [runtimeUser, setRuntimeUser] = useState<string>(() => (session.user || '').trim());
+  const [runtimePassword, setRuntimePassword] = useState<string>(() => session.password || '');
+  const [loginPromptStage, setLoginPromptStage] = useState<LoginPromptStage>(() => {
+    if (session.type === 'ssh' || session.type === 'telnet') {
+      if (!session.user?.trim()) return 'need_user';
+      if (session.authType !== 'key' && !session.password) return 'need_password';
+    }
+    return 'idle';
+  });
+
+  // 命令取消防重锁与单次自动就绪连接锁
+  const isCancellingRef = useRef<boolean>(false);
+  const hasConnectedOnceRef = useRef<boolean>(false);
+  const lastConnectNonceRef = useRef<number | undefined>(session.connectNonce);
+
+  // 保证终端取消提示为唯一的 ^C，且若底层流中已在中断位置（如 ping 统计信息上方）输出了 ^C，则保持原生位置不再在末尾重复追加
+  const appendCtrlC = (currentText: string | undefined): string => {
+    const trimmed = (currentText || '').replace(/^\r?\n+/, '').trimEnd();
+    if (!trimmed) return '^C';
+    if (trimmed.endsWith('^C') || /(?:^|\n)\^C(?:\n|$)/.test(trimmed)) return trimmed;
+    return `${trimmed}\n^C`;
+  };
+
+  // 当前工作目录与远程主机名（支持 cd 目录持久化及原生 [user@hostname dir]# 提示符）
+  const [currentCwd, setCurrentCwd] = useState<string>('~');
+  const [remoteHostname, setRemoteHostname] = useState<string>('');
+  const [disconnectReason, setDisconnectReason] = useState<string | null>(null);
+  const [isReconnecting, setIsReconnecting] = useState<boolean>(false);
+  const [reconnectTrigger, setReconnectTrigger] = useState<number>(0);
+  const hasAppendedTimeoutNoticeRef = useRef<boolean>(false);
+
+  // 标签页激活切换时，自动回滚到底部并聚焦输入框
+  useEffect(() => {
+    if (isActive) {
+      scrollToBottom(true);
+      setTimeout(() => {
+        inputRef.current?.focus({ preventScroll: true });
+      }, 50);
+    }
+  }, [isActive]);
+
+  useEffect(() => {
+    if (lastConnectNonceRef.current !== session.connectNonce) {
+      lastConnectNonceRef.current = session.connectNonce;
+      hasConnectedOnceRef.current = false;
+    }
+    setCurrentCwd('~');
+    setRemoteHostname('');
+    setDisconnectReason(null);
+    setIsReconnecting(false);
+    hasAppendedTimeoutNoticeRef.current = false;
+    isCancellingRef.current = false;
+
+    const initialUser = (session.user || '').trim();
+    const initialPass = session.password || '';
+    setRuntimeUser(initialUser);
+    setRuntimePassword(initialPass);
+
+    if (session.type === 'ssh' || session.type === 'telnet') {
+      if (!initialUser) {
+        // 未填写登录用户名时绝不默认填 root，而是交由终端标准 login as: 提示符由用户输入
+        setLoginPromptStage('need_user');
+        onUpdateSessionStatus?.('connecting');
+        return;
+      }
+      const needsPass = session.authType !== 'key' && !initialPass;
+      if (needsPass) {
+        // 未提供密码，等待用户在终端中输入密码（由远方原生格式作为提示符，不自造多余文字）
+        setLoginPromptStage('need_password');
+        onUpdateSessionStatus?.('connecting');
+        return;
+      }
+
+      // 已配置密码或密钥认证的会话：在打开或编辑保存并连接时自动连接并输出官方就绪横幅
+      if (!hasConnectedOnceRef.current) {
+        hasConnectedOnceRef.current = true;
+        setLoginPromptStage('idle');
+        connectWithCredentials(initialUser, initialPass);
+      }
+      return;
+    }
+
+    setLoginPromptStage('idle');
+    loadNativeCommandHistory(null);
+  }, [session.id, session.connectNonce]);
+
+  // 全局监听 Ctrl+C：确保在流式命令持续执行期间（如持续 ping、tail -f、长耗时任务），无论焦点在何处按 Ctrl+C 都能立即中断命令并保留已输出内容！
+  useEffect(() => {
+    if (!isExecuting) return;
+    const onGlobalKeyDown = (ev: KeyboardEvent) => {
+      if ((ev.ctrlKey || ev.metaKey) && (ev.key === 'c' || ev.key === 'C')) {
+        const sel = window.getSelection()?.toString() || '';
+        // 如果用户没有选中文本要复制，则 Ctrl+C 立即作为终端 SIGINT 中断当前运行中的命令
+        if (!sel && runningExecutionIdRef.current && !isCancellingRef.current) {
+          ev.preventDefault();
+          handleCancelExecution(runningExecutionIdRef.current);
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [isExecuting]);
+
+  // 实时监听底层流式命令输出事件 (command-output-chunk)，实现如 ping、top、tail、ls 等命令逐行即时回显
+  useEffect(() => {
+    let unlistenFn: (() => void) | null = null;
+    let isMounted = true;
+
+    listen<{ execution_id: string; line: string }>('command-output-chunk', (event) => {
+      if (!isMounted) return;
+      const { execution_id, line } = event.payload;
+      if (!execution_id) return;
+
+      setBlocks((prev) =>
+        prev.map((b) => {
+          if (b.id !== execution_id || b.type !== 'command_output' || b.data.status !== 'running') return b;
+          const prevOut = b.data.output || '';
+          if (!prevOut && !line.trim()) return b;
+          const nextOut = prevOut ? `${prevOut}\n${line}` : line;
+          return {
+            ...b,
+            data: {
+              ...b.data,
+              output: nextOut,
+            },
+          };
+        })
+      );
+    }).then((unlisten) => {
+      if (isMounted) {
+        unlistenFn = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+
+    return () => {
+      isMounted = false;
+      if (unlistenFn) unlistenFn();
+    };
+  }, []);
+
+  // 格式化标准终端左侧提示符（如 [root@v8-nginx ~]# 或 [root@v8-nginx home]#，或未登录时的交互式提示符）
+  const getFormattedPrompt = (cwdOverride?: string, hostOverride?: string): string => {
+    if (loginPromptStage === 'need_user') {
+      return 'login as: ';
+    }
+    if (loginPromptStage === 'need_password') {
+      const u = runtimeUser || session.user || 'root';
+      const h = hostOverride || remoteHostname || session.host || '127.0.0.1';
+      return `${u}@${h}'s password: `;
+    }
+    if (loginPromptStage === 'authenticating') {
+      return 'Authenticating... ';
+    }
+
+    const dirRaw = cwdOverride ?? currentCwd ?? '~';
+    const user = runtimeUser || session.user || (session.type === 'ssh' ? 'root' : 'baiyong');
+
+    if (session.type === 'ssh') {
+      const host = hostOverride || remoteHostname || session.host || 'localhost';
+      let shortDir = '~';
+      if (dirRaw === '~' || dirRaw === `/root` || dirRaw === `/home/${user}`) {
+        shortDir = '~';
+      } else if (dirRaw === '/') {
+        shortDir = '/';
+      } else {
+        const parts = dirRaw.replace(/\/+$/, '').split('/').filter(Boolean);
+        shortDir = parts.length > 0 ? parts[parts.length - 1] : '~';
+      }
+      const promptChar = user === 'root' ? '#' : '$';
+      return `[${user}@${host} ${shortDir}]${promptChar}`;
+    }
+
+    if (session.type === 'telnet') {
+      const host = hostOverride || remoteHostname || session.host || 'telnet';
+      return `[${user}@${host}]>`;
+    }
+
+    if (session.type === 'serial') {
+      return `[${session.serialPort || 'COM1'}]>`;
+    }
+
+    // 本地终端：显示用户名、主机名（若有）与当前目录名
+    let shortLocalDir = '~';
+    if (dirRaw && dirRaw !== '~') {
+      const norm = dirRaw.replace(/\\/g, '/').replace(/\/+$/, '');
+      const parts = norm.split('/').filter(Boolean);
+      shortLocalDir = parts.length > 0 ? parts[parts.length - 1] : norm;
+    }
+    const localHost = hostOverride || remoteHostname;
+    return localHost ? `[${user}@${localHost} ${shortLocalDir}]❯` : `${user} ${shortLocalDir} ❯`;
+  };
+
+  // 动态计时器：命令执行时按 100ms 刷新真实耗时
+  useEffect(() => {
+    if (!isExecuting) {
+      setExecutionElapsedSeconds(0);
+      return;
+    }
+    const startTime = Date.now();
+    const timer = setInterval(() => {
+      setExecutionElapsedSeconds((Date.now() - startTime) / 1000);
+    }, 100);
+    return () => clearInterval(timer);
+  }, [isExecuting]);
+
   const [isAiReviewing, setIsAiReviewing] = useState<boolean>(false);
   const [autoReview, setAutoReview] = useState<boolean>(aiConfig.autoReviewResult ?? true);
   const [agentStep, setAgentStep] = useState<number>(1);
@@ -56,20 +269,68 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   // 连续按 Tab 计时与候选词缓存
   const lastTabTimeRef = useRef<number>(0);
   const lastTabCandidatesRef = useRef<string[]>([]);
-  const tabCycleIndexRef = useRef<number>(0);
+  const tabCycleIndexRef = useRef<number>(-1);
   const tabReplaceRangeRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const isTabFetchingRef = useRef<boolean>(false);
+  const pendingDoubleTabRef = useRef<boolean>(false);
+  const [activeTabCandidates, setActiveTabCandidates] = useState<string[]>([]);
+  const [selectedCandidateIndex, setSelectedCandidateIndex] = useState<number>(-1);
 
   // Context Menu state
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const candidatesListRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const activeGoalRef = useRef<string>('');
   const runningExecutionIdRef = useRef<string | null>(null);
 
-  // Command history stack for Up/Down arrows
+  // Command history stack for Up/Down arrows (synced with native OS / Remote Linux history)
   const historyRef = useRef<string[]>([]);
-  const historyIndexRef = useRef<number>(-1);
+  const historyIndexRef = useRef<number>(0);
+  const draftInputRef = useRef<string>('');
+
+  // 从本机 PowerShell/Bash 或远端 Linux (~/.bash_history / ~/.zsh_history) 加载真实系统历史命令
+  const loadNativeCommandHistory = async (remoteSessObj: any | null) => {
+    try {
+      const nativeHist: string[] = await invoke('get_session_command_history', {
+        session: remoteSessObj,
+      });
+      if (Array.isArray(nativeHist) && nativeHist.length > 0) {
+        const merged: string[] = [];
+        for (const item of [...nativeHist, ...historyRef.current]) {
+          const trimmed = item.trim();
+          if (!trimmed) continue;
+          if (merged.length === 0 || merged[merged.length - 1] !== trimmed) {
+            merged.push(trimmed);
+          }
+        }
+        historyRef.current = merged;
+        historyIndexRef.current = merged.length;
+      }
+    } catch (e) {
+      console.warn('Failed to load native command history:', e);
+    }
+  };
+
+  // 精准识别当前终端目标环境并同步给 AI 大模型（彻底杜绝远程 Linux 环境被误判为 PowerShell）
+  const getEnvironmentDescription = (): string => {
+    if (session.type === 'ssh') {
+      const u = runtimeUser || session.user || 'root';
+      return `Linux (Bash/sh, 远程 SSH 主机: ${session.host || '127.0.0.1'}:${session.port || 22}, 用户: ${u})`;
+    }
+    if (session.type === 'telnet') {
+      return `Linux / 网络设备控制台 (Telnet, 远程主机: ${session.host || '127.0.0.1'}:${session.port || 23})`;
+    }
+    if (session.type === 'serial') {
+      return `串口网络/嵌入式设备控制台 (Serial COM: ${session.serialPort || 'COM1'}, 波特率: ${session.baudRate || 9600})`;
+    }
+    const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent);
+    if (isWindows) {
+      return 'Windows 11 (PowerShell UTF-8)';
+    }
+    return 'Linux / macOS (Bash/Zsh)';
+  };
 
   useEffect(() => {
     if (aiConfig.autoReviewResult !== undefined) {
@@ -83,17 +344,50 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (!force && sel && sel.toString().length > 0) {
       return;
     }
+    requestAnimationFrame(() => {
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+      }
+    });
     setTimeout(() => {
       if (scrollContainerRef.current) {
         scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
       }
-    }, 25);
+    }, 35);
   };
 
   // 当 blocks 发生任何变更或内容刷新时自动滚动
   useEffect(() => {
     scrollToBottom();
   }, [blocks]);
+
+  // 关键需求 4: 当输入光标在底部且弹出 Tab 补全候选框时，终端区域自动滚动到底部，杜绝候选框或输入行被遮盖
+  useEffect(() => {
+    if (activeTabCandidates.length > 1) {
+      scrollToBottom(true);
+    }
+  }, [activeTabCandidates]);
+
+  // 关键需求 3: 补全候选列表的内部滚动条实时跟随当前选中焦点自动滚动，确保高亮项始终完整可见
+  useEffect(() => {
+    if (selectedCandidateIndex < 0 || !candidatesListRef.current) return;
+    const container = candidatesListRef.current;
+    const activeBtn = container.querySelector<HTMLButtonElement>(
+      `button[data-cand-idx="${selectedCandidateIndex}"]`
+    );
+    if (activeBtn) {
+      const btnTop = activeBtn.offsetTop;
+      const btnBottom = btnTop + activeBtn.offsetHeight;
+      const viewTop = container.scrollTop;
+      const viewBottom = viewTop + container.clientHeight;
+
+      if (btnTop < viewTop + 4) {
+        container.scrollTop = Math.max(0, btnTop - 4);
+      } else if (btnBottom > viewBottom - 4) {
+        container.scrollTop = btnBottom - container.clientHeight + 4;
+      }
+    }
+  }, [selectedCandidateIndex, activeTabCandidates]);
 
   // 当执行、思考或复盘结束时，确保视口完全滚动到底部并安全聚焦
   useEffect(() => {
@@ -108,12 +402,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
    * 只有在未选中文本且未点击按钮时，才安全聚焦输入框，绝不触发意外滚动
    */
   const handleContainerClick = (e: React.MouseEvent) => {
+    if (isSnippetsOpen) return;
     const sel = window.getSelection();
     if (sel && sel.toString().length > 0) {
       return;
     }
     const target = e.target as HTMLElement;
-    if (target.closest('button') || target.closest('input') || target.closest('[role="menu"]')) {
+    if (
+      target.closest('button') ||
+      target.closest('input') ||
+      target.closest('select') ||
+      target.closest('[role="menu"]') ||
+      target.closest('[role="dialog"]')
+    ) {
       return;
     }
     inputRef.current?.focus({ preventScroll: true });
@@ -130,35 +431,303 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     });
   };
 
-  // 手动取消正在执行的命令，防止进程卡死
+  // 手动取消正在执行的命令，通过 SIGINT 让远程进程 (如 ping) 输出统计信息后再优雅终止
   const handleCancelExecution = async (blockId: string) => {
+    if (isCancellingRef.current) return;
+    isCancellingRef.current = true;
+    // 按下 Ctrl+C 瞬间立即隐藏“正在持续输出/正在执行”状态条，杜绝残留显示
+    setShowPendingBar(false);
+
     try {
       await invoke('cancel_system_command', { executionId: blockId });
     } catch (err) {
       console.error('Cancel command error:', err);
     }
 
-    setBlocks((prev) =>
-      prev.map((b) =>
-        b.id === blockId
-          ? {
-              ...b,
-              data: {
-                ...b.data,
-                status: 'cancelled',
-                output: b.data.output
-                  ? `${b.data.output}\n(命令已被用户手动终止)`
-                  : '(命令已被用户手动终止)',
-              },
-            }
-          : b
-      )
-    );
+    // 兜底保护：若极端情况下底层超时未返回退出码 130 则强制收尾
+    setTimeout(() => {
+      if (isCancellingRef.current) {
+        setShowPendingBar(false);
+        setIsExecuting(false);
+        runningExecutionIdRef.current = null;
+        isCancellingRef.current = false;
+        setBlocks((prev) =>
+          prev.map((b) =>
+            b.id === blockId && b.data.status === 'running'
+              ? {
+                  ...b,
+                  data: {
+                    ...b.data,
+                    status: 'cancelled',
+                    output: appendCtrlC(b.data.output),
+                  },
+                }
+              : b
+          )
+        );
+        scrollToBottom(true);
+      }
+    }, 1800);
+  };
 
-    setIsExecuting(false);
-    runningExecutionIdRef.current = null;
-    scrollToBottom(true);
-    inputRef.current?.focus({ preventScroll: true });
+  // 交互式输入用户名或密码后建立远程连接
+  const connectWithCredentials = async (userToUse: string, passToUse: string) => {
+    setIsReconnecting(true);
+    onUpdateSessionStatus?.('connecting');
+
+    try {
+      const remoteSession = {
+        id: session.id,
+        name: session.name,
+        session_type: session.type,
+        host: session.host || null,
+        port: session.port || null,
+        user: userToUse || null,
+        password: passToUse || null,
+        key_path: session.keyPath || null,
+        jump_host: session.jumpHost || null,
+        serial_port: session.serialPort || null,
+        baud_rate: session.baudRate || null,
+        data_bits: session.dataBits || null,
+        stop_bits: session.stopBits || null,
+        parity: session.parity || null,
+      };
+
+      if (session.type === 'ssh') {
+        const res: any = await invoke('reconnect_ssh_session', {
+          session: remoteSession,
+          cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
+        });
+
+        const detectedHn = res?.hostname || remoteHostname || session.host || 'localhost';
+        if (res?.hostname) {
+          setRemoteHostname(res.hostname);
+        }
+        setDisconnectReason(null);
+        hasAppendedTimeoutNoticeRef.current = false;
+        setReconnectTrigger((prev) => prev + 1);
+        onUpdateSessionStatus?.('connected');
+        onUpdateSessionCredentials?.(userToUse, passToUse);
+        setLoginPromptStage('idle');
+        loadNativeCommandHistory(remoteSession);
+
+        const targetStr = `${userToUse}@${session.host || '127.0.0.1'}:${session.port || 22}`;
+        const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
+
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `connected-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: '',
+              output: `[SSH SESSION ESTABLISHED] 远程安全终端会话已就绪 | Target: ${targetStr} | Host: ${detectedHn} | OS: ${osStr}`,
+              bannerInfo: {
+                protocol: 'SSH',
+                target: targetStr,
+                hostname: detectedHn,
+                osInfo: osStr,
+                isReconnect: false,
+              },
+              status: 'success',
+            },
+          },
+        ]);
+      } else {
+        const res: CommandOutputResult = await invoke('execute_session_command', {
+          session: remoteSession,
+          executionId: `init-${Date.now()}`,
+          command: 'echo ok',
+          cwd: null,
+        });
+        if (res.exit_code === 0) {
+          onUpdateSessionStatus?.('connected');
+          onUpdateSessionCredentials?.(userToUse, passToUse);
+          setLoginPromptStage('idle');
+          const targetStr = `${userToUse ? `${userToUse}@` : ''}${session.host || '127.0.0.1'}:${session.port || 23}`;
+          setBlocks((prev) => [
+            ...prev,
+            {
+              id: `connected-${Date.now()}`,
+              type: 'command_output',
+              timestamp: Date.now(),
+              data: {
+                command: '',
+                output: `[${session.type.toUpperCase()} SESSION ESTABLISHED] 远程终端会话已就绪 | Target: ${targetStr}`,
+                bannerInfo: {
+                  protocol: session.type.toUpperCase(),
+                  target: targetStr,
+                  hostname: session.host || 'Remote Host',
+                  osInfo: 'Remote Console',
+                  isReconnect: false,
+                },
+                status: 'success',
+              },
+            },
+          ]);
+        } else {
+          throw new Error(res.stderr || res.stdout || '连接失败');
+        }
+      }
+    } catch (err) {
+      const errMsg = String(err);
+      const isAuthErr = /permission denied|authentication failed|password/i.test(errMsg);
+      if (isAuthErr) {
+        setLoginPromptStage('need_password');
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `auth-fail-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: '',
+              output: `Permission denied, please try again.`,
+              status: 'error',
+            },
+          },
+        ]);
+      } else {
+        setLoginPromptStage('idle');
+        setDisconnectReason(errMsg);
+        onUpdateSessionStatus?.('error');
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `connect-fail-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: '',
+              output: `Error: 远程连接失败: ${errMsg}`,
+              status: 'error',
+            },
+          },
+        ]);
+      }
+    } finally {
+      setIsReconnecting(false);
+      scrollToBottom(true);
+      setTimeout(() => {
+        inputRef.current?.focus({ preventScroll: true });
+      }, 50);
+    }
+  };
+
+  // 在终端流内追加会话超时/断开提示（避免重复刷屏）
+  const notifySessionTimeoutInTerminal = (reason: string) => {
+    setDisconnectReason(reason);
+    onUpdateSessionStatus?.('error');
+    if (!hasAppendedTimeoutNoticeRef.current) {
+      hasAppendedTimeoutNoticeRef.current = true;
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `timeout-notice-${Date.now()}`,
+          type: 'command_output',
+          timestamp: Date.now(),
+          data: {
+            command: '',
+            output: `Error: [连接已超时或断开] 远程会话 (${session.host || session.name}) 连接中断: ${reason}`,
+            status: 'error',
+          },
+        },
+      ]);
+      scrollToBottom(true);
+    }
+  };
+
+  // 手动重连远程 SSH 会话
+  const handleManualReconnect = async () => {
+    if (isReconnecting || session.type === 'local') return;
+    setIsReconnecting(true);
+    onUpdateSessionStatus?.('connecting');
+
+    try {
+      const effectiveUser = runtimeUser || session.user;
+      const effectivePass = runtimePassword || session.password;
+      const remoteSession = {
+        id: session.id,
+        name: session.name,
+        session_type: session.type,
+        host: session.host || null,
+        port: session.port || null,
+        user: effectiveUser || null,
+        password: effectivePass || null,
+        key_path: session.keyPath || null,
+        jump_host: session.jumpHost || null,
+        serial_port: session.serialPort || null,
+        baud_rate: session.baudRate || null,
+        data_bits: session.dataBits || null,
+        stop_bits: session.stopBits || null,
+        parity: session.parity || null,
+      };
+
+      const res: any = await invoke('reconnect_ssh_session', {
+        session: remoteSession,
+        cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
+      });
+
+      const detectedHn = res?.hostname || remoteHostname || session.host || 'localhost';
+      if (res?.hostname) {
+        setRemoteHostname(res.hostname);
+      }
+      setDisconnectReason(null);
+      hasAppendedTimeoutNoticeRef.current = false;
+      setReconnectTrigger((prev) => prev + 1);
+      onUpdateSessionStatus?.('connected');
+      loadNativeCommandHistory(remoteSession);
+
+      const targetStr = `${effectiveUser || 'root'}@${session.host || '127.0.0.1'}:${session.port || 22}`;
+      const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
+
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `reconnected-${Date.now()}`,
+          type: 'command_output',
+          timestamp: Date.now(),
+          data: {
+            command: '',
+            output: `[SSH SESSION RESTORED] 远程安全终端会话已恢复连接 | Target: ${targetStr} | Host: ${detectedHn} | OS: ${osStr}`,
+            bannerInfo: {
+              protocol: 'SSH',
+              target: targetStr,
+              hostname: detectedHn,
+              osInfo: osStr,
+              isReconnect: true,
+            },
+            status: 'success',
+          },
+        },
+      ]);
+      scrollToBottom(true);
+      inputRef.current?.focus({ preventScroll: true });
+    } catch (err) {
+      const errMsg = String(err);
+      if (/permission denied|authentication failed/i.test(errMsg)) {
+        setLoginPromptStage('need_password');
+      }
+      setDisconnectReason(errMsg);
+      onUpdateSessionStatus?.('error');
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `reconnect-fail-${Date.now()}`,
+          type: 'command_output',
+          timestamp: Date.now(),
+          data: {
+            command: '',
+            output: `Error: 手动重连失败: ${errMsg}`,
+            status: 'error',
+          },
+        },
+      ]);
+      scrollToBottom(true);
+    } finally {
+      setIsReconnecting(false);
+    }
   };
 
   /**
@@ -186,40 +755,139 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     setBlocks((prev) => [...prev, newOutputBlock]);
     setIsExecuting(true);
-    scrollToBottom(true);
+    // 毫秒级极速命令 (持久化 SSH 通道 <30ms) 绝不闪烁“正在执行”等待条，仅耗时 >400ms 的命令才渐显等待条与取消按钮
+    const pendingTimer = setTimeout(() => {
+      if (!isCancellingRef.current) {
+        setShowPendingBar(true);
+      }
+    }, 400);
 
     try {
-      // 通过 Rust 后端执行器运行（强制 UTF-8 编码，消除乱码，支持按 ID 终止取消）
-      const res: CommandOutputResult = await invoke('execute_system_command', {
+      const effectiveUser = runtimeUser || session.user;
+      const effectivePass = runtimePassword || session.password;
+      const remoteSession = session.type !== 'local' ? {
+        id: session.id,
+        name: session.name,
+        session_type: session.type,
+        host: session.host || null,
+        port: session.port || null,
+        user: effectiveUser || null,
+        password: effectivePass || null,
+        key_path: session.keyPath || null,
+        jump_host: session.jumpHost || null,
+        serial_port: session.serialPort || null,
+        baud_rate: session.baudRate || null,
+        data_bits: session.dataBits || null,
+        stop_bits: session.stopBits || null,
+        parity: session.parity || null,
+      } : null;
+
+      let actualCmd = command;
+      // 针对 SSH 远程环境：智能展开经典别名 ll / la，并为 ls 命令自动注入 --color=always 与 -C 横向多列网格排版（确保非 TTY 管道下依然输出原生 ANSI 色彩）
+      if (session.type === 'ssh') {
+        const trimmed = command.trim();
+        if (/^ll(\s+.*)?$/.test(trimmed)) {
+          actualCmd = trimmed.replace(/^ll\b/, 'ls -l --color=always');
+        } else if (/^la(\s+.*)?$/.test(trimmed)) {
+          actualCmd = trimmed.replace(/^la\b/, 'ls -A --color=always');
+        } else {
+          const isPureLs = /^ls(\s+-[a-zA-Z0-9]*)*(\s+.*)?$/.test(trimmed);
+          const hasCustomFormat = /\b-[a-zA-Z0-9]*[l1mx][a-zA-Z0-9]*\b/.test(trimmed);
+          if (isPureLs && !trimmed.includes('--color')) {
+            if (!hasCustomFormat && !trimmed.includes('-C')) {
+              actualCmd = trimmed.replace(/^ls\b/, 'ls -C --color=always');
+            } else {
+              actualCmd = trimmed.replace(/^ls\b/, 'ls --color=always');
+            }
+          }
+        }
+      }
+
+      // 通过 Rust 后端执行器运行（支持本地系统、串口、Telnet 与 SSH 远程控制）
+      const res: CommandOutputResult = await invoke('execute_session_command', {
+        session: remoteSession,
         executionId: outputBlockId,
-        command,
-        cwd: null,
+        command: actualCmd,
+        cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
       });
 
-      // 如果已被用户取消
+      // 实时同步命令执行后的工作目录 (如 cd /home) 与远程主机名 (如 v8-nginx)
+      if (res.cwd) {
+        setCurrentCwd(res.cwd);
+      }
+      if (res.hostname) {
+        setRemoteHostname(res.hostname);
+      }
+
+      // 如果已被用户取消，保留已流式输出的全部内容（含 ping 等命令收到 SIGINT 后打印的统计信息）并保证唯一显示 ^C
       if (res.exit_code === 130) {
+        isCancellingRef.current = false;
+        setShowPendingBar(false);
         setBlocks((prev) =>
-          prev.map((b) =>
-            b.id === outputBlockId
-              ? {
-                  ...b,
-                  data: {
-                    ...b.data,
-                    output: res.stderr || '(命令已被用户手动终止)',
-                    status: 'cancelled',
-                    exitCode: 130,
-                    durationMs: res.duration_ms,
-                  },
-                }
-              : b
-          )
+          prev.map((b) => {
+            if (b.id !== outputBlockId) return b;
+            const rustOut = (res.stdout || '').replace(/^\r?\n+/, '').trimEnd();
+            const streamOut = (b.data.output || '').replace(/^\r?\n+/, '').replace(/\n?\^C$/, '').trimEnd();
+            const completeOut = rustOut.length >= streamOut.length ? rustOut : streamOut;
+            return {
+              ...b,
+              data: {
+                ...b.data,
+                output: appendCtrlC(completeOut),
+                status: 'cancelled',
+                exitCode: 130,
+                durationMs: res.duration_ms,
+              },
+            };
+          })
         );
         scrollToBottom(true);
         return;
       }
 
       const fullOutput = res.stdout + (res.stderr ? (res.stdout ? '\n' : '') + res.stderr : '');
-      const cleanOutput = fullOutput.trim() || '(命令执行完成，无输出)';
+      let cleanOutput = fullOutput.trim();
+
+      // 满足需求 1 & 4: 远程会话连接状态精准联动
+      if (session.type !== 'local') {
+        const isNetworkErr = /connection timed out|connection refused|no route to host|host key verification failed|会话连接已超时或断开/i.test(cleanOutput);
+        const isAuthErr = /permission denied|authentication failed/i.test(cleanOutput);
+        if (isAuthErr) {
+          setLoginPromptStage('need_password');
+          setRuntimePassword('');
+        }
+        if (res.exit_code === 255 || isNetworkErr) {
+          onUpdateSessionStatus?.('error');
+          setDisconnectReason(cleanOutput || 'SSH 连接已超时或断开');
+          hasAppendedTimeoutNoticeRef.current = true;
+        } else if (res.exit_code === 0) {
+          onUpdateSessionStatus?.('connected');
+          setDisconnectReason(null);
+          hasAppendedTimeoutNoticeRef.current = false;
+        }
+      }
+
+      // 关键优化：对于像 cd /home、clear、export 等成功执行且原生无任何回显的纯目录/环境切换命令，不打印“(命令执行完成，无输出)”提示，完全还原原生 Linux 终端体验！
+      const isSilentSuccessCmd =
+        res.exit_code === 0 &&
+        !cleanOutput &&
+        /^(cd|pushd|popd|export|alias|unalias|true|:)(\s+.*)?$/.test(command.trim());
+
+      if (isSilentSuccessCmd) {
+        setBlocks((prev) => prev.filter((b) => b.id !== outputBlockId));
+        scrollToBottom(true);
+        return;
+      }
+
+      if (!cleanOutput) {
+        if (res.exit_code === 255) {
+          cleanOutput = '[SSH 连接中断或远程主机拒绝连接 (退出码 255)]';
+        } else if (res.exit_code !== 0) {
+          cleanOutput = `[命令执行异常，退出码: ${res.exit_code}]`;
+        } else {
+          cleanOutput = '(命令执行完成，无输出)';
+        }
+      }
 
       // 更新输出结果
       setBlocks((prev) =>
@@ -256,6 +924,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             baseUrl: aiConfig.baseUrl ? aiConfig.baseUrl.trim() : null,
             model: aiConfig.model ? aiConfig.model.trim() : null,
             systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
+            environment: getEnvironmentDescription(),
           });
 
           // 添加 5 列指标表格与诊断建议卡片
@@ -282,6 +951,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
     } catch (cmdErr) {
+      const errStr = String(cmdErr);
+      if (session.type !== 'local') {
+        onUpdateSessionStatus?.('error');
+        setDisconnectReason(errStr);
+        hasAppendedTimeoutNoticeRef.current = true;
+      }
       setBlocks((prev) =>
         prev.map((b) =>
           b.id === outputBlockId
@@ -289,7 +964,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 ...b,
                 data: {
                   ...b.data,
-                  output: `执行失败: ${cmdErr}`,
+                  output: b.data.output
+                    ? `${b.data.output}\nError: [连接已超时或异常断开] ${errStr}`
+                    : `Error: [连接已超时或异常断开] ${errStr}`,
                   status: 'error',
                 },
               }
@@ -298,6 +975,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       );
       scrollToBottom(true);
     } finally {
+      clearTimeout(pendingTimer);
+      setShowPendingBar(false);
       setIsExecuting(false);
       runningExecutionIdRef.current = null;
       setTimeout(() => {
@@ -309,21 +988,106 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // 提交输入
   const handleSubmit = async () => {
-    const raw = input.trim();
-    if (!raw || isExecuting || isAiThinking || isAiReviewing) return;
+    if (isExecuting || isAiThinking || isAiReviewing || loginPromptStage === 'authenticating') return;
 
-    // 存入历史记录
-    historyRef.current.push(raw);
+    // 交互式登录：输入用户名阶段
+    if (loginPromptStage === 'need_user') {
+      const enteredUser = input.trim();
+      if (!enteredUser) return;
+      setInput('');
+      setRuntimeUser(enteredUser);
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `login-user-${Date.now()}`,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: enteredUser,
+            promptPrefix: 'login as: ',
+            isAiIntent: false,
+          },
+        },
+      ]);
+      scrollToBottom(true);
+
+      const needsPass = session.authType !== 'key' && !runtimePassword && !session.password;
+      if (needsPass) {
+        setLoginPromptStage('need_password');
+        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      } else {
+        setLoginPromptStage('authenticating');
+        connectWithCredentials(enteredUser, runtimePassword || session.password || '');
+      }
+      return;
+    }
+
+    // 交互式登录：输入密码阶段
+    if (loginPromptStage === 'need_password') {
+      const enteredPass = input;
+      setInput('');
+      setRuntimePassword(enteredPass);
+      const effectiveU = runtimeUser || session.user || 'root';
+      const promptPrefix = `${effectiveU}@${remoteHostname || session.host || '127.0.0.1'}'s password: `;
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `login-pass-${Date.now()}`,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: '',
+            promptPrefix: promptPrefix,
+            isAiIntent: false,
+          },
+        },
+      ]);
+      scrollToBottom(true);
+      setLoginPromptStage('authenticating');
+      connectWithCredentials(effectiveU, enteredPass);
+      return;
+    }
+
+    const raw = input.trim();
+    const promptSnapshot = getFormattedPrompt();
+
+    // 关键需求 1: 不输入内容直接按回车时，像原生终端一样输出一行当前提示符并向下推进，方便多次回车分割屏幕！
+    if (!raw) {
+      setInput('');
+      setActiveTabCandidates([]);
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `empty-prompt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: '',
+            promptPrefix: promptSnapshot,
+            isAiIntent: false,
+          },
+        },
+      ]);
+      scrollToBottom(true);
+      return;
+    }
+
+    // 存入历史记录（与原生系统历史保持一致，连续相同命令不重复堆叠）
+    if (historyRef.current[historyRef.current.length - 1] !== raw) {
+      historyRef.current.push(raw);
+    }
     historyIndexRef.current = historyRef.current.length;
+    draftInputRef.current = '';
 
     setInput('');
+    setActiveTabCandidates([]);
     const promptBlockId = `prompt-${Date.now()}`;
 
     // 如果处于纯 Shell 模式，所有输入一律作为标准 Shell 命令执行，绝不触发 AI 拦截！
     // 只有在 Agent 模式下，自然语言输入或携带 # ? @ai 前缀才视为 AI 意图！
     const isAi = isAgentActive && isAiIntent(raw);
 
-    // 1. 将命令/输入行直接呈现在终端流中
+    // 1. 将命令/输入行直接呈现在终端流中（锁定执行瞬间的 [user@hostname dir]# 提示符快照）
     setBlocks((prev) => [
       ...prev,
       {
@@ -332,6 +1096,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         timestamp: Date.now(),
         data: {
           promptText: raw,
+          promptPrefix: promptSnapshot,
           isAiIntent: isAi,
         },
       },
@@ -352,6 +1117,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           baseUrl: aiConfig.baseUrl ? aiConfig.baseUrl.trim() : null,
           model: aiConfig.model ? aiConfig.model.trim() : null,
           systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
+          environment: getEnvironmentDescription(),
         });
 
         // 嵌入 AI 审批卡片
@@ -394,6 +1160,49 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
+  // 监听“统一命令同时执行”广播事件：支持本地终端与远程会话多分屏/多会话同时执行命令（含模板变量替换后的结果）
+  const broadcastHandlerRef = useRef<(cmdToRun: string) => void>(() => {});
+  broadcastHandlerRef.current = (cmdToRun: string) => {
+    const trimmed = cmdToRun.trim();
+    if (!trimmed || loginPromptStage !== 'idle' || isExecuting) return;
+
+    if (historyRef.current[historyRef.current.length - 1] !== trimmed) {
+      historyRef.current.push(trimmed);
+    }
+    historyIndexRef.current = historyRef.current.length;
+    draftInputRef.current = '';
+
+    const promptSnapshot = getFormattedPrompt();
+    const promptBlockId = `broadcast-prompt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setBlocks((prev) => [
+      ...prev,
+      {
+        id: promptBlockId,
+        type: 'user_prompt',
+        timestamp: Date.now(),
+        data: {
+          promptText: trimmed,
+          promptPrefix: promptSnapshot,
+          isAiIntent: false,
+        },
+      },
+    ]);
+    scrollToBottom(true);
+    executeCommand(trimmed, trimmed, false);
+  };
+
+  useEffect(() => {
+    const onBroadcast = (e: Event) => {
+      const customEv = e as CustomEvent<{ commandsBySessionId?: Record<string, string> }>;
+      const cmdForThisSession = customEv.detail?.commandsBySessionId?.[session.id];
+      if (cmdForThisSession !== undefined) {
+        broadcastHandlerRef.current(cmdForThisSession);
+      }
+    };
+    window.addEventListener('aiterminal-broadcast-command', onBroadcast);
+    return () => window.removeEventListener('aiterminal-broadcast-command', onBroadcast);
+  }, [session.id]);
+
   // 切换审批模式（手动 / 安全免审批 / 全免审批 互斥模式）
   const handleSetApprovalMode = (mode: ApprovalMode) => {
     setApprovalMode(mode);
@@ -418,41 +1227,55 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return rows.join('\n');
   };
 
-  // 触发 Tab 补全（根据 session.type 自动识别：local 为本地 PowerShell 轮换交互，ssh/telnet 为 Linux/网络设备双击列出交互）
+  // 触发 Tab 补全（支持单按弹出候选浮层+公共前缀、双击在终端完整打印多列列表、连续按 Tab 或方向键顺畅轮换填入）
   const handleTabPress = async (e: React.KeyboardEvent<HTMLInputElement>) => {
     e.preventDefault();
-    const now = Date.now();
-    const isDoubleTab = (now - lastTabTimeRef.current) < 500;
-    const cursorPos = inputRef.current?.selectionStart ?? input.length;
-    // 自动识别环境：本地终端为 PowerShell 原生交互，远程会话为 Linux / 网络设备交互
-    const isPowerShell = session.type === 'local';
-
-    // 1. Linux/SSH/网络设备风格：双击 Tab (连按两次在终端输出区列出所有候选)
-    if (!isPowerShell && isDoubleTab && lastTabCandidatesRef.current.length > 1) {
-      lastTabTimeRef.current = 0;
-      const listOutput = formatTerminalColumns(lastTabCandidatesRef.current);
-      setBlocks((prev) => [
-        ...prev,
-        {
-          id: `comp-${Date.now()}`,
-          type: 'command_output',
-          timestamp: Date.now(),
-          data: {
-            command: '',
-            output: listOutput,
-            status: 'success',
-          },
-        },
-      ]);
-      scrollToBottom(true);
+    if (loginPromptStage !== 'idle') return;
+    if (isTabFetchingRef.current) {
+      pendingDoubleTabRef.current = true;
       return;
     }
+    const now = Date.now();
+    const isDoubleTab = (now - lastTabTimeRef.current) < 850;
+    const cursorPos = inputRef.current?.selectionStart ?? input.length;
+    const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent);
+    const isPowerShell = isWindows && session.type === 'local';
 
-    // 2. PowerShell 轮流替换风格：如果处于本地 PowerShell 环境且已有候选项，继续按 Tab 轮换下一个
-    if (isPowerShell && lastTabCandidatesRef.current.length > 1 && (now - lastTabTimeRef.current) < 1500) {
-      const cands = lastTabCandidatesRef.current;
-      const nextIdx = (tabCycleIndexRef.current + (e.shiftKey ? -1 : 1) + cands.length) % cands.length;
+    // 1. 如果当前已有候选项列表展示中：
+    if (activeTabCandidates.length > 1 || lastTabCandidatesRef.current.length > 1) {
+      const cands = activeTabCandidates.length > 0 ? activeTabCandidates : lastTabCandidatesRef.current;
+
+      // 1.1 如果是快速双击 Tab (850ms 内第二次按下)，在终端流中整齐打印完整多列候选列表
+      if (isDoubleTab && !pendingDoubleTabRef.current) {
+        pendingDoubleTabRef.current = true; // 标记本轮已打印多列列表，后续再按 Tab 则进入轮换填入
+        lastTabTimeRef.current = now;
+        const listOutput = formatTerminalColumns(cands);
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `comp-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: '',
+              output: listOutput,
+              status: 'success',
+            },
+          },
+        ]);
+        scrollToBottom(true);
+        return;
+      }
+
+      // 1.2 再次按 Tab：在候选项中顺畅轮流替换填入输入框
+      const nextIdx =
+        tabCycleIndexRef.current < 0
+          ? e.shiftKey
+            ? cands.length - 1
+            : 0
+          : (tabCycleIndexRef.current + (e.shiftKey ? -1 : 1) + cands.length) % cands.length;
       tabCycleIndexRef.current = nextIdx;
+      setSelectedCandidateIndex(nextIdx);
       const cand = cands[nextIdx];
       const range = tabReplaceRangeRef.current;
       const nextInput = input.slice(0, range.start) + cand + input.slice(range.end);
@@ -466,26 +1289,49 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // 3. 正常请求底层系统/PowerShell 原生补全
+    // 2. 首次按下 Tab：请求底层系统 / 远程 Linux 原生补全（含命令、- 与 -- 参数选项、文件路径）
+    isTabFetchingRef.current = true;
+    pendingDoubleTabRef.current = false;
     try {
+      const effectiveUser = runtimeUser || session.user;
+      const effectivePass = runtimePassword || session.password;
+      const remoteSession = session.type === 'ssh' ? {
+        id: session.id,
+        name: session.name,
+        session_type: session.type,
+        host: session.host || null,
+        port: session.port || null,
+        user: effectiveUser || null,
+        password: effectivePass || null,
+        key_path: session.keyPath || null,
+        jump_host: session.jumpHost || null,
+        serial_port: null,
+        baud_rate: null,
+        data_bits: null,
+        stop_bits: null,
+        parity: null,
+      } : null;
+
       const res: TabCompletionResult = await invoke('get_tab_completions', {
         input,
         cursorPos,
-        cwd: null,
+        cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
+        session: remoteSession,
       });
+
+      const finishedAt = Date.now();
 
       if (!res.candidates || res.candidates.length === 0) {
         lastTabCandidatesRef.current = [];
         lastTabTimeRef.current = 0;
+        setActiveTabCandidates([]);
+        setSelectedCandidateIndex(-1);
         return;
       }
 
-      lastTabCandidatesRef.current = res.candidates;
       tabReplaceRangeRef.current = { start: res.replace_start, end: res.replace_end };
-      tabCycleIndexRef.current = 0;
-      lastTabTimeRef.current = now;
 
-      // 3.1 没有歧义（唯一匹配）：直接自动补全
+      // 2.1 没有歧义（唯一匹配）：直接自动补全
       if (res.candidates.length === 1) {
         const cand = res.candidates[0];
         const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
@@ -496,10 +1342,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }, 0);
         lastTabCandidatesRef.current = [];
         lastTabTimeRef.current = 0;
+        setActiveTabCandidates([]);
+        setSelectedCandidateIndex(-1);
         return;
       }
 
-      // 3.2 多个匹配项：计算公共前缀
+      // 2.2 多个匹配项：计算最长公共前缀
       let commonPrefix = res.candidates[0];
       for (let i = 1; i < res.candidates.length; i++) {
         while (!res.candidates[i].toLowerCase().startsWith(commonPrefix.toLowerCase())) {
@@ -508,75 +1356,283 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
 
-      if (commonPrefix && commonPrefix.length > res.token.length) {
-        // 有更长的公共前缀：自动补全到公共前缀
+      // 关键需求 1: 与原生 Linux 环境 100% 对齐——当存在更长的公共前缀时（例如输入 "netstat -" 按 Tab，所有长选项公共前缀为 "--"），
+      // 首次按 Tab 仅自动补全为 "netstat --"，不提前弹出候选列表；待再次按 Tab（此时已处于 "netstat --"）才展示全部候选！
+      if (commonPrefix && commonPrefix.length > res.token.length && !pendingDoubleTabRef.current) {
         const nextInput = input.slice(0, res.replace_start) + commonPrefix + input.slice(res.replace_end);
         setInput(nextInput);
         const newPos = res.replace_start + commonPrefix.length;
         tabReplaceRangeRef.current = { start: res.replace_start, end: newPos };
+        lastTabCandidatesRef.current = [];
+        lastTabTimeRef.current = 0;
+        tabCycleIndexRef.current = -1;
+        setActiveTabCandidates([]);
+        setSelectedCandidateIndex(-1);
         setTimeout(() => {
           inputRef.current?.setSelectionRange(newPos, newPos);
         }, 0);
-      } else {
-        // 没有更长的公共前缀（存在歧义）：
-        if (isPowerShell) {
-          // PowerShell 风格：将第一个候选项填入并允许轮换
-          const cand = res.candidates[0];
-          const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
+        return;
+      }
+
+      lastTabCandidatesRef.current = res.candidates;
+      setActiveTabCandidates(res.candidates);
+      lastTabTimeRef.current = finishedAt;
+
+      // 2.3 如果用户在异步请求期间快速连按了两次 Tab，立即把多列候选打印到终端
+      if (pendingDoubleTabRef.current) {
+        if (commonPrefix && commonPrefix.length > res.token.length) {
+          const nextInput = input.slice(0, res.replace_start) + commonPrefix + input.slice(res.replace_end);
           setInput(nextInput);
-          tabReplaceRangeRef.current = { start: res.replace_start, end: res.replace_start + cand.length };
+          const newPos = res.replace_start + commonPrefix.length;
+          tabReplaceRangeRef.current = { start: res.replace_start, end: newPos };
           setTimeout(() => {
-            const pos = res.replace_start + cand.length;
-            inputRef.current?.setSelectionRange(pos, pos);
+            inputRef.current?.setSelectionRange(newPos, newPos);
           }, 0);
         }
-        // Linux / SSH 风格：按一次 Tab 不产生变化，等待双击 Tab 列出候选
+        const listOutput = formatTerminalColumns(res.candidates);
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `comp-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: '',
+              output: listOutput,
+              status: 'success',
+            },
+          },
+        ]);
+        scrollToBottom(true);
       }
+
+      if (isPowerShell && !res.token.startsWith('-')) {
+        // Windows PowerShell 本地常规词：填入第一个候选项并高亮
+        const cand = res.candidates[0];
+        const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
+        setInput(nextInput);
+        tabReplaceRangeRef.current = { start: res.replace_start, end: res.replace_start + cand.length };
+        tabCycleIndexRef.current = 0;
+        setSelectedCandidateIndex(0);
+        setTimeout(() => {
+          const pos = res.replace_start + cand.length;
+          inputRef.current?.setSelectionRange(pos, pos);
+        }, 0);
+      } else {
+        // Linux / SSH 环境或命令参数选项 (- / --)：保持当前已输入前缀不被篡改，弹出候选浮层，支持方向键/Tab 选择或双击打印
+        tabCycleIndexRef.current = -1;
+        setSelectedCandidateIndex(-1);
+      }
+      scrollToBottom(true);
     } catch (err) {
       console.error('Tab completion error:', err);
+    } finally {
+      isTabFetchingRef.current = false;
     }
+  };
+
+  // 将选中的补全候选项同步填入命令行输入框
+  const applyCandidateSelection = (targetIdx: number) => {
+    if (activeTabCandidates.length === 0) return;
+    const clampedIdx = (targetIdx + activeTabCandidates.length) % activeTabCandidates.length;
+    setSelectedCandidateIndex(clampedIdx);
+    tabCycleIndexRef.current = clampedIdx;
+    const cand = activeTabCandidates[clampedIdx];
+    const range = tabReplaceRangeRef.current;
+    const nextInput = input.slice(0, range.start) + cand + input.slice(range.end);
+    setInput(nextInput);
+    tabReplaceRangeRef.current = { start: range.start, end: range.start + cand.length };
+    setTimeout(() => {
+      const pos = range.start + cand.length;
+      inputRef.current?.setSelectionRange(pos, pos);
+    }, 0);
+  };
+
+  // 关键需求 2: 基于候选列表真实二维视觉坐标 (offsetTop / offsetLeft) 计算上下键 (↑/↓) 对应的跨行目标项
+  const findVerticalCandidateIndex = (currentIdx: number, direction: 1 | -1): number => {
+    const container = candidatesListRef.current;
+    const total = activeTabCandidates.length;
+    if (total === 0) return -1;
+    if (currentIdx < 0) {
+      return direction === 1 ? 0 : total - 1;
+    }
+    if (!container) {
+      return (currentIdx + direction + total) % total;
+    }
+
+    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-cand-idx]'));
+    const currBtn = buttons[currentIdx];
+    if (!currBtn) {
+      return (currentIdx + direction + total) % total;
+    }
+
+    const currTop = currBtn.offsetTop;
+    const currCenterX = currBtn.offsetLeft + currBtn.offsetWidth / 2;
+    const rowTolerance = 6;
+
+    // 按视觉行 (offsetTop) 聚类所有候选按钮
+    const rows: { top: number; items: { idx: number; centerX: number }[] }[] = [];
+    buttons.forEach((btn, idx) => {
+      const top = btn.offsetTop;
+      const centerX = btn.offsetLeft + btn.offsetWidth / 2;
+      let row = rows.find((r) => Math.abs(r.top - top) <= rowTolerance);
+      if (!row) {
+        row = { top, items: [] };
+        rows.push(row);
+      }
+      row.items.push({ idx, centerX });
+    });
+
+    rows.sort((a, b) => a.top - b.top);
+    const currRowIdx = rows.findIndex((r) => Math.abs(r.top - currTop) <= rowTolerance);
+    if (currRowIdx === -1 || rows.length <= 1) {
+      return (currentIdx + direction + total) % total;
+    }
+
+    // 上下移动至相邻视觉行（首尾行无缝循环）
+    const targetRowIdx = (currRowIdx + direction + rows.length) % rows.length;
+    const targetRow = rows[targetRowIdx];
+
+    // 在目标行中寻找水平中心 X 距离当前按钮最近的候选项
+    let bestIdx = targetRow.items[0].idx;
+    let minDiffX = Math.abs(targetRow.items[0].centerX - currCenterX);
+    for (let i = 1; i < targetRow.items.length; i++) {
+      const diff = Math.abs(targetRow.items[i].centerX - currCenterX);
+      if (diff < minDiffX) {
+        minDiffX = diff;
+        bestIdx = targetRow.items[i].idx;
+      }
+    }
+    return bestIdx;
   };
 
   // 键盘快捷键处理
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    // 关键需求 2: 当候选浮动条展示时，←/→ 左右逐个切换，↑/↓ 按真实视觉行上下移动！
+    if (activeTabCandidates.length > 1) {
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const nextIdx = selectedCandidateIndex < 0 ? 0 : (selectedCandidateIndex + 1) % activeTabCandidates.length;
+        applyCandidateSelection(nextIdx);
+        return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const prevIdx =
+          selectedCandidateIndex <= 0
+            ? activeTabCandidates.length - 1
+            : (selectedCandidateIndex - 1 + activeTabCandidates.length) % activeTabCandidates.length;
+        applyCandidateSelection(prevIdx);
+        return;
+      }
+
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        const downIdx = findVerticalCandidateIndex(selectedCandidateIndex, 1);
+        applyCandidateSelection(downIdx);
+        return;
+      }
+
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        const upIdx = findVerticalCandidateIndex(selectedCandidateIndex, -1);
+        applyCandidateSelection(upIdx);
+        return;
+      }
+    }
+
     if (e.key === 'Tab') {
       handleTabPress(e);
       return;
+    }
+
+    if (e.key === 'Escape') {
+      if (activeTabCandidates.length > 0) {
+        setActiveTabCandidates([]);
+        lastTabCandidatesRef.current = [];
+        e.preventDefault();
+        return;
+      }
     }
 
     if (e.key === 'Enter') {
       e.preventDefault();
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
+      setActiveTabCandidates([]);
       handleSubmit();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (historyRef.current.length === 0) return;
-      if (historyIndexRef.current > 0) {
-        historyIndexRef.current -= 1;
-        setInput(historyRef.current[historyIndexRef.current]);
-      } else if (historyIndexRef.current === 0) {
-        setInput(historyRef.current[0]);
+      setActiveTabCandidates([]);
+      const total = historyRef.current.length;
+      if (total === 0) return;
+      if (historyIndexRef.current < 0 || historyIndexRef.current > total) {
+        historyIndexRef.current = total;
       }
+      if (historyIndexRef.current === total) {
+        draftInputRef.current = input;
+      }
+      const nextIdx = Math.max(0, historyIndexRef.current - 1);
+      historyIndexRef.current = nextIdx;
+      const nextCmd = historyRef.current[nextIdx] || '';
+      setInput(nextCmd);
+      setTimeout(() => {
+        inputRef.current?.setSelectionRange(nextCmd.length, nextCmd.length);
+      }, 0);
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
-      if (historyIndexRef.current < historyRef.current.length - 1) {
+      setActiveTabCandidates([]);
+      const total = historyRef.current.length;
+      if (total === 0) return;
+      if (historyIndexRef.current < total - 1) {
         historyIndexRef.current += 1;
-        setInput(historyRef.current[historyIndexRef.current]);
+        const nextCmd = historyRef.current[historyIndexRef.current] || '';
+        setInput(nextCmd);
+        setTimeout(() => {
+          inputRef.current?.setSelectionRange(nextCmd.length, nextCmd.length);
+        }, 0);
       } else {
-        historyIndexRef.current = historyRef.current.length;
-        setInput('');
+        historyIndexRef.current = total;
+        const restored = draftInputRef.current || '';
+        setInput(restored);
+        setTimeout(() => {
+          inputRef.current?.setSelectionRange(restored.length, restored.length);
+        }, 0);
       }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
+      setActiveTabCandidates([]);
+      if (loginPromptStage === 'need_user' || loginPromptStage === 'need_password') {
+        e.preventDefault();
+        e.stopPropagation();
+        setInput('');
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `cancelled-login-${Date.now()}`,
+            type: 'user_prompt',
+            timestamp: Date.now(),
+            data: {
+              promptText: '^C',
+              promptPrefix: getFormattedPrompt(),
+              isAiIntent: false,
+            },
+          },
+        ]);
+        scrollToBottom(true);
+        return;
+      }
       if (isExecuting && runningExecutionIdRef.current) {
         e.preventDefault();
+        e.stopPropagation();
         handleCancelExecution(runningExecutionIdRef.current);
         return;
       }
       if (input) {
         e.preventDefault();
+        e.stopPropagation();
         setBlocks((prev) => [
           ...prev,
           {
@@ -585,6 +1641,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             timestamp: Date.now(),
             data: {
               promptText: `${input}^C`,
+              promptPrefix: getFormattedPrompt(),
               isAiIntent: false,
             },
           },
@@ -680,24 +1737,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           return blocks.map((block, idx) => {
             if (block.type === 'user_prompt') {
               if (block.data.isWelcome) {
-                return (
-                  <div
-                    key={block.id}
-                    className="flex items-center gap-2 p-2 bg-blue-950/20 border border-blue-800/30 rounded text-xs text-blue-300 select-none mb-1"
-                  >
-                    <Bot className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0" />
-                    <span>{block.data.promptText}</span>
-                  </div>
-                );
+                return null;
               }
 
+              const prefixText = block.data.promptPrefix || getFormattedPrompt();
+
               return (
-                <div key={block.id} className="flex items-start gap-2 pt-1 pb-0.5 select-text">
-                  <div className="flex items-center gap-1.5 flex-shrink-0 text-slate-400 font-semibold text-xs select-none">
-                    <span className="text-amber-400 font-bold">{session.user || 'baiyong'}</span>
-                    <span className="text-cyan-400 font-bold">❯</span>
+                <div key={block.id} className="flex items-start gap-2 pt-0.5 pb-0.5 select-text">
+                  <div className="flex items-center flex-shrink-0 font-mono text-xs select-text">
+                    <span className="text-emerald-400 font-semibold">{prefixText}</span>
                   </div>
-                  <div className="text-slate-100 text-xs font-mono font-medium leading-relaxed break-all select-text">
+                  <div className="text-slate-100 text-xs font-mono font-medium leading-relaxed break-all select-text min-h-[18px]">
                     {block.data.promptText}
                   </div>
                 </div>
@@ -728,31 +1778,79 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               );
             }
 
-            // 常规命令输出：不加任何方框背景包裹，纯原生终端文本流输出！
+            // 常规命令输出：不加任何方框背景包裹，支持运行中逐行实时流式回显与色彩渲染！
             if (block.type === 'command_output') {
               return (
                 <div key={block.id} className="py-0.5 select-text">
-                  {block.data.status === 'running' ? (
-                    <div className="flex items-center justify-between py-1.5 px-3 my-1 rounded bg-[#101726] border border-cyan-800/60 shadow-md text-xs font-mono select-none">
-                      <div className="flex items-center gap-2 text-cyan-400 min-w-0">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
-                        <span className="text-slate-200 font-semibold flex-shrink-0">正在执行中...</span>
-                        {block.data.command && (
-                          <span className="text-slate-400 text-[11px] truncate max-w-[420px]">
-                            {block.data.command}
+                  {block.data.bannerInfo ? (
+                    <div className="my-0.5 inline-flex flex-col min-w-[420px] max-w-full rounded border border-emerald-500/35 border-l-[3px] border-l-emerald-400 bg-gradient-to-r from-emerald-950/25 via-[#0c1524]/95 to-[#0b1220]/90 px-3 py-1.5 font-mono text-xs shadow-sm select-text">
+                      <div className="flex items-center justify-between gap-4 leading-snug">
+                        <div className="flex items-center gap-2 text-emerald-400 font-semibold">
+                          <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />
+                          <span>
+                            [{block.data.bannerInfo.protocol} SESSION {block.data.bannerInfo.isReconnect ? 'RESTORED' : 'ESTABLISHED'}]
                           </span>
+                          <span className="text-slate-200 font-medium">
+                            {block.data.bannerInfo.isReconnect ? '远程安全终端会话已恢复连接' : '远程安全终端会话已就绪'}
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.2 rounded font-medium">
+                          Connected
+                        </span>
+                      </div>
+                      <div className="flex items-center flex-wrap gap-x-2.5 gap-y-0.5 mt-1 pt-1 border-t border-slate-800/80 text-[11px] text-slate-300 leading-snug">
+                        <span>
+                          <span className="text-slate-500">Target: </span>
+                          <span className="text-cyan-300 font-medium">{block.data.bannerInfo.target}</span>
+                        </span>
+                        <span className="text-slate-700">│</span>
+                        <span>
+                          <span className="text-slate-500">Host: </span>
+                          <span className="text-slate-200 font-medium">{block.data.bannerInfo.hostname}</span>
+                        </span>
+                        {block.data.bannerInfo.osInfo && (
+                          <>
+                            <span className="text-slate-700">│</span>
+                            <span>
+                              <span className="text-slate-500">System: </span>
+                              <span className="text-slate-300">{block.data.bannerInfo.osInfo}</span>
+                            </span>
+                          </>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleCancelExecution(block.id)}
-                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-600/70 text-rose-300 hover:text-white text-xs font-medium cursor-pointer transition-colors shadow-sm ml-2 flex-shrink-0"
-                        title="手动取消并终止此命令 (支持快捷键 Ctrl+C)"
-                      >
-                        <XCircle className="w-3.5 h-3.5 text-rose-400" />
-                        <span>取消执行</span>
-                      </button>
                     </div>
+                  ) : block.data.status === 'running' ? (
+                    <>
+                      {/* 只要有流式输出到达（如 ping、top、tail），立即实时渲染终端文本！ */}
+                      {block.data.output && renderTerminalColorizedOutput(block.data.output)}
+                      {showPendingBar ? (
+                        <div className="flex items-center justify-between py-1 px-2.5 my-1 rounded bg-[#101726]/90 border border-cyan-800/50 shadow-sm text-xs font-mono select-none">
+                          <div className="flex items-center gap-2 text-cyan-400 min-w-0">
+                            <Loader2 className="w-3 h-3 animate-spin flex-shrink-0" />
+                            <span className="text-slate-300 font-medium flex-shrink-0">
+                              {block.data.output ? '正在持续输出:' : '正在执行:'}
+                            </span>
+                            {block.data.command && (
+                              <code className="px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 font-mono text-[11px] border border-slate-700 font-semibold truncate max-w-[380px]">
+                                {block.data.command}
+                              </code>
+                            )}
+                            <span className="text-slate-400 text-[11px] font-mono flex-shrink-0">
+                              ({executionElapsedSeconds.toFixed(1)}s)
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleCancelExecution(block.id)}
+                            className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-600/70 text-rose-300 hover:text-white text-[11px] font-medium cursor-pointer transition-colors shadow-xs ml-2 flex-shrink-0"
+                            title="手动停止此命令 (支持快捷键 Ctrl+C)"
+                          >
+                            <XCircle className="w-3 h-3 text-rose-400" />
+                            <span>停止 (Ctrl+C)</span>
+                          </button>
+                        </div>
+                      ) : null}
+                    </>
                   ) : (
                     renderTerminalColorizedOutput(block.data.output)
                   )}
@@ -816,33 +1914,128 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
+        {/* Tab 候选项快速选择浮动条 (即时呈现匹配项，支持方向键上下左右与 Tab 挑选，滚动条自动跟随选中项) */}
+        {activeTabCandidates.length > 1 && (
+          <div className="flex flex-col py-1.5 px-2.5 mb-2 bg-[#09101d]/95 border border-cyan-800/80 rounded-md text-xs select-none shadow-2xl backdrop-blur-md">
+            <div className="flex items-center justify-between pb-1.5 mb-1 border-b border-slate-800/80">
+              <span className="text-cyan-400 font-semibold text-[11px] flex items-center gap-1 flex-shrink-0">
+                <span>⚡ 补全候选 ({activeTabCandidates.length}):</span>
+              </span>
+              <div className="flex items-center gap-2 flex-shrink-0">
+                <span className="text-[10px] text-slate-400 select-none hidden sm:inline">
+                  支持 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[9px]">←/→</kbd> 左右 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[9px]">↑/↓</kbd> 上下 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[9px]">Tab</kbd> 切换
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTabCandidates([]);
+                    lastTabCandidatesRef.current = [];
+                    setSelectedCandidateIndex(-1);
+                  }}
+                  className="text-[11px] text-slate-500 hover:text-slate-200 px-1 cursor-pointer font-bold"
+                  title="关闭 (Esc)"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+            <div
+              ref={candidatesListRef}
+              className="relative flex items-center gap-1.5 flex-wrap max-h-36 overflow-y-auto pr-1 py-0.5 scroll-smooth"
+            >
+              {activeTabCandidates.map((cand, idx) => (
+                <button
+                  key={`${cand}-${idx}`}
+                  data-cand-idx={idx}
+                  type="button"
+                  onClick={() => {
+                    const range = tabReplaceRangeRef.current;
+                    const nextInput = input.slice(0, range.start) + cand + input.slice(range.end);
+                    setInput(nextInput);
+                    tabReplaceRangeRef.current = { start: range.start, end: range.start + cand.length };
+                    setActiveTabCandidates([]);
+                    lastTabCandidatesRef.current = [];
+                    setSelectedCandidateIndex(-1);
+                    setTimeout(() => {
+                      const pos = range.start + cand.length;
+                      inputRef.current?.setSelectionRange(pos, pos);
+                      inputRef.current?.focus({ preventScroll: true });
+                    }, 0);
+                  }}
+                  className={`px-2 py-0.5 rounded text-[11px] font-mono transition-all cursor-pointer ${
+                    selectedCandidateIndex === idx
+                      ? 'bg-cyan-500 text-slate-950 font-bold shadow-[0_0_8px_rgba(6,182,212,0.8)] ring-1 ring-cyan-200 scale-105'
+                      : 'bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 border border-slate-700/60'
+                  }`}
+                  title="点击填入，或按 ←/→/↑/↓ 键与 Tab 快速切换"
+                >
+                  {cand}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 满足需求 4: 终端内会话超时/断开提示与一键手动重连操作栏 */}
+        {disconnectReason && session.type !== 'local' && (
+          <div className="flex items-center justify-between gap-3 py-2 px-3 my-2 rounded-md bg-rose-950/40 border border-rose-600/60 text-xs font-mono select-none shadow-lg">
+            <div className="flex items-center gap-2 text-rose-300 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0 animate-pulse" />
+              <div className="truncate">
+                <span className="font-semibold text-rose-200">当前远程会话已超时或断开连接</span>
+                <span className="text-rose-400/90 ml-2 text-[11px]">({disconnectReason})</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleManualReconnect}
+              disabled={isReconnecting}
+              className="flex items-center gap-1.5 px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer transition-colors shadow-sm flex-shrink-0"
+              title="点击重新建立 SSH 会话连接"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isReconnecting ? 'animate-spin' : ''}`} />
+              <span>{isReconnecting ? '正在重连...' : '手动重连'}</span>
+            </button>
+          </div>
+        )}
+
         {/* 终端原生命令行输入光标 */}
         <div
-          className="flex items-center gap-2 pt-1 pb-4 min-w-0"
+          className="flex items-center gap-2 pt-0.5 pb-6 min-w-0"
           onClick={(e) => {
             e.stopPropagation();
             inputRef.current?.focus({ preventScroll: true });
           }}
         >
-          <div className="flex items-center gap-1.5 flex-shrink-0 text-slate-400 font-semibold text-xs select-none">
-            <span className="text-amber-400 font-bold">{session.user || 'baiyong'}</span>
-            <span className="text-cyan-400 font-bold">❯</span>
+          <div className="flex items-center flex-shrink-0 font-mono text-xs select-none">
+            <span className="text-emerald-400 font-semibold">{getFormattedPrompt()}</span>
           </div>
 
           <div className="flex-1 relative flex items-center min-w-0">
             <input
               ref={inputRef}
-              type="text"
+              type={loginPromptStage === 'need_password' ? 'password' : 'text'}
               value={input}
               onChange={(e) => {
+                if (isBusy || loginPromptStage === 'authenticating') return;
                 setInput(e.target.value);
                 lastTabTimeRef.current = 0;
+                lastTabCandidatesRef.current = [];
+                pendingDoubleTabRef.current = false;
+                setActiveTabCandidates([]);
+                setSelectedCandidateIndex(-1);
               }}
               onKeyDown={handleKeyDown}
-              disabled={isBusy}
+              readOnly={isBusy || loginPromptStage === 'authenticating'}
               className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60"
               placeholder={
-                isAiThinking
+                loginPromptStage === 'need_user'
+                  ? '请输入远程登录用户名 (例如 root)...'
+                  : loginPromptStage === 'need_password'
+                  ? '请输入登录密码...'
+                  : loginPromptStage === 'authenticating'
+                  ? '正在验证身份并连接远程主机...'
+                  : isAiThinking
                   ? 'AI 正在思考推理并规划命令...'
                   : isExecuting
                   ? '命令正在执行中 (支持点击取消或按 Ctrl+C)...'
@@ -901,8 +2094,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         />
       )}
 
-      {/* 超薄底部状态栏 (28px，纯状态与快捷模式开关，无折行拥挤) */}
-      <div className="h-7 bg-[#070b14] border-t border-slate-800/70 px-3 flex items-center justify-between text-xs text-slate-400 select-none flex-shrink-0 whitespace-nowrap overflow-x-auto">
+      {/* 类似 MobaXterm 的远程 Linux / 本机系统监控状态栏 (CPU、内存、磁盘、网络、系统版本) */}
+      <RemoteStatusBar
+        session={session}
+        onUpdateSessionStatus={onUpdateSessionStatus}
+        onHostnameDetected={(hn) => setRemoteHostname((prev) => prev || hn)}
+        onSessionDisconnected={(reason) => notifySessionTimeoutInTerminal(reason)}
+        onManualReconnect={handleManualReconnect}
+        reconnectTrigger={reconnectTrigger}
+        runtimeUser={runtimeUser}
+        runtimePassword={runtimePassword}
+      />
+
+      {/* 超薄底部状态栏 (28px，纯状态与快捷模式开关，无折行拥挤，杜绝纵向滚动条) */}
+      <div className="h-7 bg-[#070b14] border-t border-slate-800/70 px-3 flex items-center justify-between text-xs text-slate-400 select-none flex-shrink-0 whitespace-nowrap overflow-x-auto overflow-y-hidden custom-scrollbar">
         <div className="flex items-center gap-3 whitespace-nowrap flex-shrink-0">
           <span className="text-[11px] text-slate-500 whitespace-nowrap flex-shrink-0">
             按 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> 补全 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> 执行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑/↓</kbd> 历史
@@ -915,6 +2120,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           >
             <RotateCcw className="w-2.5 h-2.5" />
             <span>清屏</span>
+          </button>
+
+          {/* Termius 经典功能：常用运维脚本片段库 (Snippets) */}
+          <button
+            type="button"
+            onClick={() => setIsSnippetsOpen(true)}
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 hover:text-amber-200 transition-colors cursor-pointer text-[11px] whitespace-nowrap flex-shrink-0"
+            title="打开常用运维脚本片段库 (Snippets)"
+          >
+            <FileCode className="w-3 h-3 text-amber-400" />
+            <span>代码片段</span>
           </button>
         </div>
 
@@ -994,6 +2210,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* 常用运维脚本片段模态框 */}
+      <SnippetsModal
+        isOpen={isSnippetsOpen}
+        onClose={() => setIsSnippetsOpen(false)}
+        onInsertCommand={(cmd) => {
+          setInput(cmd);
+          inputRef.current?.focus({ preventScroll: true });
+        }}
+        onExecuteCommand={(cmd) => {
+          executeCommand(cmd, '执行脚本片段');
+        }}
+      />
     </div>
   );
 };

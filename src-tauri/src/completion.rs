@@ -1,5 +1,118 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+static REMOTE_TAB_CACHE: Mutex<Option<HashMap<String, (Vec<String>, Instant)>>> = Mutex::new(None);
+static REMOTE_HOST_COMMANDS: Mutex<Option<HashMap<String, (Vec<String>, Instant)>>> = Mutex::new(None);
+static LOCAL_WINDOWS_COMMANDS: Mutex<Option<(Vec<String>, Instant)>> = Mutex::new(None);
+
+/// 预热指定远程 SSH 会话的全量系统命令缓存（连接建立后在后台静默执行，使首次按 Tab 零延迟）
+pub fn prewarm_remote_host_commands(sess: &crate::remote::RemoteSessionConfig) {
+    if sess.session_type != "ssh" {
+        return;
+    }
+    let host = match sess.host.as_deref() {
+        Some(h) if !h.is_empty() => h,
+        _ => return,
+    };
+    let port = sess.port.unwrap_or(22);
+    let user = sess.user.as_deref().unwrap_or("root");
+    let host_cache_key = format!("{}:{}:{}", host, port, user);
+
+    if let Ok(guard) = REMOTE_HOST_COMMANDS.lock() {
+        if let Some(ref map) = *guard {
+            if let Some((_, instant)) = map.get(&host_cache_key) {
+                if instant.elapsed() < Duration::from_secs(600) {
+                    return;
+                }
+            }
+        }
+    }
+
+    let probe = "compgen -c 2>/dev/null || (echo $PATH | tr ':' '\\n' | xargs -I@ ls -1 @ 2>/dev/null)";
+    if let Ok(stdout) = crate::remote::run_ssh_quick_probe(sess, probe, None) {
+        let mut cmds: Vec<String> = stdout
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && !l.contains("__AITERMINAL_"))
+            .collect();
+        for builtin in LINUX_COMMON_COMMANDS {
+            cmds.push((*builtin).to_string());
+        }
+        cmds.sort();
+        cmds.dedup();
+        if !cmds.is_empty() {
+            if let Ok(mut guard) = REMOTE_HOST_COMMANDS.lock() {
+                let map = guard.get_or_insert_with(HashMap::new);
+                map.insert(host_cache_key, (cmds, Instant::now()));
+            }
+        }
+    }
+}
+
+/// 获取本地 Windows 环境下的全量可执行命令与 PowerShell 常用 Cmdlet/别名（纯内存 + PATH 扫描，<1ms 极速响应）
+fn get_local_windows_commands() -> Vec<String> {
+    if let Ok(guard) = LOCAL_WINDOWS_COMMANDS.lock() {
+        if let Some((ref cmds, instant)) = *guard {
+            if instant.elapsed() < Duration::from_secs(600) {
+                return cmds.clone();
+            }
+        }
+    }
+
+    let mut cmds: Vec<String> = vec![
+        "cd", "dir", "ls", "ll", "la", "cat", "type", "echo", "clear", "cls", "pwd", "cp", "copy",
+        "mv", "move", "rm", "del", "mkdir", "md", "rmdir", "rd", "ps", "kill", "curl", "wget",
+        "ping", "ipconfig", "netstat", "tracert", "nslookup", "arp", "route", "ssh", "scp", "sftp",
+        "tar", "git", "docker", "kubectl", "node", "npm", "npx", "pnpm", "yarn", "python", "pip",
+        "cargo", "rustc", "go", "java", "javac", "mvn", "code", "notepad", "explorer", "tasklist",
+        "taskkill", "systeminfo", "whoami", "hostname", "where", "findstr", "sc", "net", "winget",
+        "choco", " scoop", "wsl", "powershell", "pwsh", "cmd", "history", "exit",
+        "Get-ChildItem", "Set-Location", "Get-Location", "Get-Content", "Set-Content", "Add-Content",
+        "Select-String", "Get-Process", "Stop-Process", "Get-Service", "Start-Service", "Stop-Service",
+        "Restart-Service", "Invoke-WebRequest", "Invoke-RestMethod", "Test-Connection", "Test-NetConnection",
+        "Get-NetTCPConnection", "Get-NetIPAddress", "Get-NetAdapter", "Get-Command", "Get-Help",
+        "Get-History", "Clear-History", "Where-Object", "ForEach-Object", "Select-Object", "Sort-Object",
+        "Measure-Object", "Group-Object", "Out-File", "Out-String", "ConvertTo-Json", "ConvertFrom-Json",
+        "New-Item", "Remove-Item", "Copy-Item", "Move-Item", "Rename-Item", "Clear-Host",
+    ]
+    .into_iter()
+    .map(|s| s.trim().to_string())
+    .collect();
+
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir_str in path_var.split(';') {
+            let trimmed = dir_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(trimmed) {
+                for entry in entries.flatten() {
+                    if let Ok(name) = entry.file_name().into_string() {
+                        let lower = name.to_lowercase();
+                        for ext in &[".exe", ".cmd", ".bat", ".ps1", ".msc"] {
+                            if lower.ends_with(ext) && name.len() > ext.len() {
+                                let stem = &name[..name.len() - ext.len()];
+                                cmds.push(stem.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    cmds.sort();
+    cmds.dedup();
+
+    if let Ok(mut guard) = LOCAL_WINDOWS_COMMANDS.lock() {
+        *guard = Some((cmds.clone(), Instant::now()));
+    }
+    cmds
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabCompletionResult {
@@ -299,11 +412,291 @@ pub fn get_common_prefix(strs: &[String]) -> String {
     first.chars().take(len).collect()
 }
 
+#[allow(dead_code)]
+const LINUX_COMMON_COMMANDS: &[&str] = &[
+    "apt", "apt-get", "apt-cache", "dpkg", "yum", "dnf", "rpm", "pacman", "zypper", "apk",
+    "ls", "cat", "more", "less", "head", "tail", "grep", "egrep", "fgrep", "awk", "sed",
+    "find", "locate", "which", "whereis", "file", "stat", "touch", "mkdir", "rmdir", "cp",
+    "mv", "rm", "ln", "chmod", "chown", "chgrp", "tar", "gzip", "gunzip", "bzip2", "bunzip2",
+    "zip", "unzip", "xz", "unxz", "df", "du", "free", "top", "htop", "iotop", "ps", "pstree",
+    "kill", "killall", "pkill", "pgrep", "nice", "renice", "nohup", "screen", "tmux",
+    "systemctl", "journalctl", "service", "init", "hostnamectl", "timedatectl", "localectl",
+    "loginctl", "sysctl", "dmesg", "uname", "uptime", "whoami", "id", "groups", "w", "who",
+    "last", "lastlog", "useradd", "userdel", "usermod", "groupadd", "groupdel", "passwd",
+    "su", "sudo", "visudo", "chsh", "chfn", "crontab", "at", "batch",
+    "ip", "ifconfig", "netstat", "ss", "route", "ping", "ping6", "traceroute", "tracepath",
+    "mtr", "nslookup", "dig", "host", "arp", "ethtool", "tcpdump", "iptables", "ip6tables",
+    "nft", "ufw", "firewall-cmd", "ssh", "scp", "sftp", "rsync", "wget", "curl", "nc", "ncat",
+    "netcat", "socat", "telnet", "ftp", "lsof", "fuser",
+    "mount", "umount", "fdisk", "gdisk", "parted", "lsblk", "blkid", "mkfs", "fsck", "tune2fs",
+    "dd", "sync", "swapon", "swapoff", "mdadm", "pvcreate", "vgcreate", "lvcreate", "lvs", "vgs", "pvs",
+    "echo", "printf", "clear", "reset", "history", "alias", "unalias", "export", "env", "printenv",
+    "source", "eval", "exec", "exit", "logout", "read", "type", "hash", "help",
+    "cut", "paste", "join", "sort", "uniq", "wc", "tr", "col", "column", "expand", "unexpand",
+    "diff", "cmp", "comm", "patch", "tee", "xargs", "yes", "seq", "basename", "dirname",
+    "envsubst", "expr", "test", "true", "false",
+    "git", "svn", "docker", "docker-compose", "podman", "kubectl", "helm", "crictl", "containerd",
+    "nginx", "apache2", "httpd", "caddy", "mysql", "mysqldump", "psql", "pg_dump", "redis-cli",
+    "mongod", "mongosh", "sqlite3", "python", "python3", "pip", "pip3", "node", "npm", "npx",
+    "pnpm", "yarn", "bun", "deno", "cargo", "rustc", "rustup", "go", "java", "javac", "mvn",
+    "gradle", "php", "composer", "ruby", "gem", "perl", "lua", "make", "cmake", "gcc", "g++",
+    "clang", "clang++", "gdb", "valgrind", "strace", "ltrace", "vim", "vi", "nano", "emacs",
+    "reboot", "shutdown", "poweroff", "halt", "ll", "la"
+];
+
+/// 从命令的 --help 或 -h 输出文本中动态提取所有短参数 (-x) 与长参数 (--xxx)
+fn extract_options_from_help_text(text: &str) -> Vec<String> {
+    let mut opts = Vec::new();
+    for token in text.split(|c: char| {
+        c.is_whitespace()
+            || c == ','
+            || c == '['
+            || c == ']'
+            || c == '('
+            || c == ')'
+            || c == '|'
+            || c == ';'
+            || c == ':'
+            || c == '<'
+            || c == '>'
+            || c == '"'
+            || c == '\''
+    }) {
+        let trimmed = token.trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-" || trimmed == "--" {
+            continue;
+        }
+        let opt_part = trimmed.split('=').next().unwrap_or(trimmed);
+        if opt_part.starts_with("--") && opt_part.len() > 2 {
+            let name = &opt_part[2..];
+            if name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && name.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+            {
+                opts.push(opt_part.to_string());
+            }
+        } else if opt_part.starts_with('-') && !opt_part.starts_with("--") && opt_part.len() >= 2 && opt_part.len() <= 4 {
+            let name = &opt_part[1..];
+            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '?') {
+                opts.push(opt_part.to_string());
+            }
+        }
+    }
+    opts.sort();
+    opts.dedup();
+    opts
+}
+
+/// 常见命令的高频短/长参数内建库（与远端 --help 实时解析结果融合，确保零延迟且 100% 覆盖 netstat 等工具）
+fn get_builtin_command_options(cmd: &str) -> Vec<&'static str> {
+    match cmd {
+        "netstat" => vec![
+            "-a", "-t", "-u", "-n", "-l", "-p", "-r", "-i", "-s", "-c", "-e", "-o", "-g", "-M", "-v", "-W", "-T", "-Z", "-F", "-C", "-N", "-h", "-V", "-4", "-6",
+            "-tulnp", "-antp", "-anp", "-tlpn", "-rn",
+            "--all", "--listening", "--numeric", "--numeric-hosts", "--numeric-ports", "--numeric-users",
+            "--symbolic", "--route", "--groups", "--interfaces", "--masquerade", "--statistics",
+            "--verbose", "--wide", "--notrim", "--continuous", "--extend", "--timers", "--program",
+            "--processes", "--tcp", "--udp", "--udplite", "--sctp", "--raw", "--unix", "--inet",
+            "--inet6", "--fib", "--cache", "--context", "--help", "--version",
+        ],
+        "ss" => vec![
+            "-a", "-l", "-t", "-u", "-w", "-x", "-n", "-r", "-p", "-e", "-m", "-o", "-i", "-s", "-4", "-6", "-0", "-Z", "-z", "-H", "-h", "-V",
+            "-tulnp", "-antp", "-anp",
+            "--all", "--listening", "--tcp", "--udp", "--raw", "--unix", "--numeric", "--resolve",
+            "--processes", "--extended", "--memory", "--options", "--info", "--summary", "--ipv4",
+            "--ipv6", "--packet", "--context", "--no-header", "--help", "--version",
+        ],
+        "ls" | "ll" | "la" => vec![
+            "-a", "-A", "-l", "-h", "-r", "-t", "-S", "-R", "-d", "-i", "-1", "-C", "-m", "-p", "-F", "-Z",
+            "-la", "-lh", "-ltr", "-alh",
+            "--all", "--almost-all", "--long", "--human-readable", "--reverse", "--recursive",
+            "--directory", "--inode", "--classify", "--color", "--full-time", "--sort", "--time-style",
+            "--help", "--version",
+        ],
+        "systemctl" => vec![
+            "-a", "-t", "-l", "-f", "-n", "-q", "-H", "--all", "--type", "--state", "--full",
+            "--follow", "--lines", "--quiet", "--now", "--system", "--user", "--no-pager",
+            "--no-legend", "--failed", "--help", "--version",
+        ],
+        "journalctl" => vec![
+            "-u", "-f", "-n", "-r", "-k", "-b", "-p", "-o", "-x", "-e", "--unit", "--follow",
+            "--lines", "--reverse", "--dmesg", "--boot", "--priority", "--output", "--catalog",
+            "--pager-end", "--since", "--until", "--disk-usage", "--vacuum-size", "--vacuum-time",
+            "--no-pager", "--help", "--version",
+        ],
+        "grep" | "egrep" | "fgrep" => vec![
+            "-i", "-v", "-r", "-R", "-n", "-l", "-L", "-c", "-E", "-F", "-P", "-w", "-x", "-o", "-q", "-s", "-A", "-B", "-C", "-e", "-f",
+            "--ignore-case", "--invert-match", "--recursive", "--line-number", "--files-with-matches",
+            "--count", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--word-regexp",
+            "--only-matching", "--quiet", "--after-context", "--before-context", "--context",
+            "--exclude", "--include", "--exclude-dir", "--color", "--help", "--version",
+        ],
+        "find" => vec![
+            "-name", "-iname", "-type", "-size", "-mtime", "-mmin", "-atime", "-ctime", "-user",
+            "-group", "-perm", "-maxdepth", "-mindepth", "-empty", "-exec", "-delete", "-print",
+            "-print0", "-prune", "--help", "--version",
+        ],
+        "ps" => vec![
+            "-e", "-f", "-F", "-l", "-u", "-p", "-C", "-o", "-H", "-T", "aux", "-ef",
+            "--forest", "--sort", "--pid", "--ppid", "--user", "--group", "--tty", "--format",
+            "--no-headers", "--headers", "--help", "--version",
+        ],
+        "df" => vec![
+            "-h", "-H", "-T", "-i", "-a", "-l", "-k", "-m", "-t", "-x",
+            "--human-readable", "--si", "--print-type", "--inodes", "--all", "--local",
+            "--type", "--exclude-type", "--total", "--help", "--version",
+        ],
+        "free" => vec![
+            "-b", "-k", "-m", "-g", "-h", "-t", "-s", "-c", "-w",
+            "--bytes", "--kibi", "--mebi", "--gibi", "--human", "--total", "--seconds", "--count",
+            "--wide", "--help", "--version",
+        ],
+        "du" => vec![
+            "-h", "-s", "-a", "-c", "-d", "-k", "-m", "-x",
+            "--human-readable", "--summarize", "--all", "--total", "--max-depth",
+            "--one-file-system", "--exclude", "--apparent-size", "--help", "--version",
+        ],
+        "tar" => vec![
+            "-c", "-x", "-t", "-v", "-f", "-z", "-j", "-J", "-C", "-p", "-h",
+            "-czvf", "-xzvf", "-tf", "-cjvf", "-xjvf",
+            "--create", "--extract", "--list", "--verbose", "--file", "--gzip", "--bzip2", "--xz",
+            "--directory", "--preserve-permissions", "--exclude", "--strip-components", "--help", "--version",
+        ],
+        "curl" => vec![
+            "-i", "-I", "-L", "-s", "-S", "-v", "-k", "-X", "-H", "-d", "-F", "-o", "-O", "-u", "-x", "-A", "-m",
+            "--include", "--head", "--location", "--silent", "--show-error", "--verbose", "--insecure",
+            "--request", "--header", "--data", "--data-raw", "--data-binary", "--form", "--output",
+            "--remote-name", "--user", "--proxy", "--user-agent", "--max-time", "--connect-timeout",
+            "--compressed", "--fail", "--help", "--version",
+        ],
+        "wget" => vec![
+            "-q", "-v", "-O", "-P", "-c", "-b", "-r", "-m", "-N", "-S", "-t", "-T",
+            "--quiet", "--verbose", "--output-document", "--directory-prefix", "--continue",
+            "--background", "--recursive", "--mirror", "--timestamping", "--server-response",
+            "--tries", "--timeout", "--no-check-certificate", "--header", "--user-agent",
+            "--help", "--version",
+        ],
+        "ip" => vec![
+            "-4", "-6", "-s", "-d", "-l", "-c", "-o", "-r", "-br", "-j", "-p", "-n", "-V", "-h",
+            "--stats", "--details", "--color", "--oneline", "--resolve", "--brief", "--json",
+            "--pretty", "--netns", "--Version", "--help",
+        ],
+        "docker" => vec![
+            "-v", "-H", "-D", "-l", "--version", "--host", "--debug", "--log-level", "--tls",
+            "--tlsverify", "--config", "--context", "--help",
+        ],
+        "git" => vec![
+            "-v", "-C", "-c", "-p", "-P", "--version", "--help", "--C", "--git-dir",
+            "--work-tree", "--namespace", "--bare", "--no-pager",
+        ],
+        "ssh" => vec![
+            "-p", "-i", "-l", "-v", "-vv", "-vvv", "-N", "-f", "-L", "-R", "-D", "-J", "-o", "-X", "-Y", "-t", "-T", "-q", "-C", "-4", "-6", "-V",
+        ],
+        "scp" => vec![
+            "-P", "-i", "-r", "-p", "-q", "-v", "-C", "-l", "-J", "-o", "-4", "-6",
+        ],
+        "ping" => vec![
+            "-c", "-i", "-s", "-t", "-W", "-w", "-q", "-v", "-n", "-4", "-6", "-I", "-f", "-a",
+            "--help", "--version",
+        ],
+        "lsof" => vec![
+            "-i", "-p", "-u", "-c", "-n", "-P", "-t", "-a", "-R", "-L", "+D", "+d", "-h", "-v",
+        ],
+        "top" | "htop" => vec![
+            "-d", "-p", "-u", "-U", "-n", "-b", "-H", "-c", "-i", "-s", "-v", "-h",
+            "--delay", "--pid", "--user", "--no-color", "--tree", "--sort-key", "--help", "--version",
+        ],
+        "rm" => vec![
+            "-r", "-f", "-rf", "-i", "-v", "-d", "--recursive", "--force", "--interactive",
+            "--verbose", "--dir", "--no-preserve-root", "--help", "--version",
+        ],
+        "cp" => vec![
+            "-r", "-R", "-f", "-i", "-v", "-p", "-a", "-u", "-l", "-s", "--recursive", "--force",
+            "--interactive", "--verbose", "--preserve", "--archive", "--update", "--help", "--version",
+        ],
+        "mv" => vec![
+            "-f", "-i", "-v", "-n", "-u", "--force", "--interactive", "--verbose",
+            "--no-clobber", "--update", "--help", "--version",
+        ],
+        "mkdir" => vec![
+            "-p", "-v", "-m", "--parents", "--verbose", "--mode", "--help", "--version",
+        ],
+        "chmod" => vec![
+            "-R", "-v", "-c", "-f", "--recursive", "--verbose", "--changes", "--silent", "--help", "--version",
+        ],
+        "chown" => vec![
+            "-R", "-v", "-c", "-f", "-h", "--recursive", "--verbose", "--changes", "--silent",
+            "--no-dereference", "--help", "--version",
+        ],
+        "tail" | "head" => vec![
+            "-n", "-f", "-F", "-c", "-q", "-v", "-s", "--lines", "--follow", "--bytes",
+            "--quiet", "--verbose", "--sleep-interval", "--help", "--version",
+        ],
+        "cat" => vec![
+            "-n", "-b", "-s", "-E", "-T", "-v", "-A", "--number", "--number-nonblank",
+            "--squeeze-blank", "--show-ends", "--show-tabs", "--show-all", "--help", "--version",
+        ],
+        _ => vec![
+            "-a", "-h", "-l", "-n", "-v", "-f", "-r", "-q",
+            "--help", "--version", "--verbose", "--quiet", "--all", "--force",
+        ],
+    }
+}
+
+fn has_builtin_command_options(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "netstat"
+            | "ss"
+            | "ls"
+            | "ll"
+            | "la"
+            | "systemctl"
+            | "journalctl"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "find"
+            | "ps"
+            | "df"
+            | "free"
+            | "du"
+            | "tar"
+            | "curl"
+            | "wget"
+            | "ip"
+            | "docker"
+            | "git"
+            | "ssh"
+            | "scp"
+            | "ping"
+            | "lsof"
+            | "top"
+            | "htop"
+            | "rm"
+            | "cp"
+            | "mv"
+            | "mkdir"
+            | "chmod"
+            | "chown"
+            | "tail"
+            | "head"
+            | "cat"
+    )
+}
+
 /// 统一原生 Tab 补全调度器
-pub fn complete_input(input_line: &str, cursor_pos: usize, cwd_opt: Option<String>) -> TabCompletionResult {
+pub fn complete_input(
+    input_line: &str,
+    cursor_pos: usize,
+    cwd_opt: Option<String>,
+    session_opt: Option<&crate::remote::RemoteSessionConfig>,
+) -> TabCompletionResult {
     let cursor = cursor_pos.min(input_line.len());
     let before_cursor = &input_line[..cursor];
 
+    let remote_cwd_str = cwd_opt.clone().unwrap_or_default();
     let cwd = cwd_opt
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -314,8 +707,250 @@ pub fn complete_input(input_line: &str, cursor_pos: usize, cwd_opt: Option<Strin
     let token_lower = raw_token.to_lowercase();
     let words: Vec<&str> = before_cursor.split_whitespace().collect();
 
-    // 1. 针对 SSH / SCP 运维环境的真实配置感知 (来自真实的 known_hosts 和 config 文件)
-    if words.first().map(|w| *w == "ssh" || *w == "scp" || *w == "sftp").unwrap_or(false) {
+    // 提取当前命令行中的主命令名（自动跳过 sudo）
+    let base_cmd_opt: Option<String> = if !words.is_empty() {
+        let idx = if words[0] == "sudo" && words.len() > 1 { 1 } else { 0 };
+        words.get(idx).map(|w| {
+            w.rsplit(|c| c == '/' || c == '\\')
+                .next()
+                .unwrap_or(w)
+                .trim_end_matches(".exe")
+                .to_lowercase()
+        })
+    } else {
+        None
+    };
+
+    // 1. 如果当前处于 SSH 远程会话，执行针对远程 Linux 的原生补全 (命令 + 参数选项 + 文件路径)
+    if let Some(sess) = session_opt {
+        if sess.session_type == "ssh" {
+            let ends_with_space = before_cursor.ends_with(' ');
+            let is_command = !ends_with_space
+                && (words.len() <= 1)
+                && !raw_token.contains('/')
+                && !raw_token.contains('~')
+                && !raw_token.starts_with('.');
+
+            let clean_token = raw_token.replace('\'', "").replace('"', "");
+
+            if is_command {
+                // 1.1 针对远程 Linux 环境的真实全量命令补全 (优先读取预热缓存，未命中时走持久化通道毫秒级查询)
+                if let Some(ref host) = sess.host {
+                    let port = sess.port.unwrap_or(22);
+                    let user = sess.user.as_deref().unwrap_or("root");
+                    let host_cache_key = format!("{}:{}:{}", host, port, user);
+                    let mut all_commands: Option<Vec<String>> = None;
+
+                    if let Ok(guard) = REMOTE_HOST_COMMANDS.lock() {
+                        if let Some(ref map) = *guard {
+                            if let Some((cmds, instant)) = map.get(&host_cache_key) {
+                                if instant.elapsed() < Duration::from_secs(600) {
+                                    all_commands = Some(cmds.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    // 尚未缓存时：复用持久化 SSH 通道发起毫秒级 compgen -c 探测（避免新开 ssh.exe 造成 1s 卡顿）
+                    if all_commands.is_none() {
+                        let probe = "compgen -c 2>/dev/null || (echo $PATH | tr ':' '\\n' | xargs -I@ ls -1 @ 2>/dev/null)";
+                        if let Ok(stdout) = crate::remote::run_ssh_quick_probe(sess, probe, None) {
+                            let mut cmds: Vec<String> = stdout
+                                .lines()
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty() && !l.contains("__AITERMINAL_"))
+                                .collect();
+                            for builtin in LINUX_COMMON_COMMANDS {
+                                cmds.push((*builtin).to_string());
+                            }
+                            cmds.sort();
+                            cmds.dedup();
+                            if !cmds.is_empty() {
+                                if let Ok(mut guard) = REMOTE_HOST_COMMANDS.lock() {
+                                    let map = guard.get_or_insert_with(HashMap::new);
+                                    map.insert(host_cache_key, (cmds.clone(), Instant::now()));
+                                }
+                                all_commands = Some(cmds);
+                            }
+                        } else {
+                            // 瞬时回退到内建高频 Linux 命令集，绝不阻塞
+                            let mut cmds: Vec<String> = LINUX_COMMON_COMMANDS
+                                .iter()
+                                .map(|s| (*s).to_string())
+                                .collect();
+                            cmds.sort();
+                            cmds.dedup();
+                            all_commands = Some(cmds);
+                        }
+                    }
+
+                    if let Some(cmds) = all_commands {
+                        let mut candidates: Vec<String> = cmds
+                            .iter()
+                            .filter(|cmd| cmd.to_lowercase().starts_with(&token_lower))
+                            .cloned()
+                            .collect();
+
+                        candidates.sort();
+                        candidates.dedup();
+
+                        return TabCompletionResult {
+                            token: raw_token.to_string(),
+                            replace_start,
+                            replace_end: cursor,
+                            candidates,
+                        };
+                    }
+                }
+
+                return TabCompletionResult {
+                    token: raw_token.to_string(),
+                    replace_start,
+                    replace_end: cursor,
+                    candidates: Vec::new(),
+                };
+            } else if clean_token.starts_with('-') {
+                // 1.2 命令参数与选项补全 (例如 netstat -, netstat --, ls -, systemctl -- 等)
+                if let Some(ref base_cmd) = base_cmd_opt {
+                    let mut all_opts: Vec<String> = get_builtin_command_options(base_cmd)
+                        .into_iter()
+                        .map(|s| s.to_string())
+                        .collect();
+
+                    // 若内建库已完整涵盖该命令，直接零延迟返回；仅对未知命令通过持久化通道执行毫秒级 --help 解析
+                    if !has_builtin_command_options(base_cmd) {
+                        if let Some(ref host) = sess.host {
+                            let opt_cache_key = format!("{}:opts:{}", host, base_cmd);
+                            let mut cached_opts: Option<Vec<String>> = None;
+
+                            if let Ok(guard) = REMOTE_TAB_CACHE.lock() {
+                                if let Some(ref map) = *guard {
+                                    if let Some((items, instant)) = map.get(&opt_cache_key) {
+                                        if instant.elapsed() < Duration::from_secs(600) {
+                                            cached_opts = Some(items.clone());
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(cached) = cached_opts {
+                                all_opts = cached;
+                            } else if base_cmd
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                            {
+                                let help_probe = format!(
+                                    "LC_ALL=C {} --help 2>&1; LC_ALL=C {} -h 2>&1",
+                                    base_cmd, base_cmd
+                                );
+                                if let Ok(stdout) = crate::remote::run_ssh_quick_probe(sess, &help_probe, None) {
+                                    let parsed_opts = extract_options_from_help_text(&stdout);
+                                    all_opts.extend(parsed_opts);
+                                    all_opts.sort();
+                                    all_opts.dedup();
+                                    if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
+                                        let map = guard.get_or_insert_with(HashMap::new);
+                                        map.insert(opt_cache_key, (all_opts.clone(), Instant::now()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let has_long_opts = all_opts.iter().any(|opt| opt.starts_with("--"));
+                    let mut candidates: Vec<String> = all_opts
+                        .into_iter()
+                        .filter(|opt| {
+                            if clean_token == "--" || (clean_token == "-" && has_long_opts) {
+                                opt.starts_with("--")
+                            } else if clean_token == "-" {
+                                opt.starts_with('-')
+                            } else {
+                                opt.to_lowercase().starts_with(&clean_token.to_lowercase())
+                            }
+                        })
+                        .collect();
+
+                    candidates.sort();
+                    candidates.dedup();
+
+                    return TabCompletionResult {
+                        token: raw_token.to_string(),
+                        replace_start,
+                        replace_end: cursor,
+                        candidates,
+                    };
+                }
+            } else {
+                // 1.3 远程路径与文件补全：复用持久化 SSH 通道，~15ms 内极速返回
+                if let Some(ref host) = sess.host {
+                    let cache_key = format!("{}:path:{}:{}", host, remote_cwd_str, clean_token);
+                    let mut cached_result: Option<Vec<String>> = None;
+
+                    if let Ok(guard) = REMOTE_TAB_CACHE.lock() {
+                        if let Some(ref map) = *guard {
+                            if let Some((items, instant)) = map.get(&cache_key) {
+                                if instant.elapsed() < Duration::from_secs(30) {
+                                    cached_result = Some(items.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(cached) = cached_result {
+                        return TabCompletionResult {
+                            token: raw_token.to_string(),
+                            replace_start,
+                            replace_end: cursor,
+                            candidates: cached,
+                        };
+                    }
+
+                    let probe_cmd = if clean_token.is_empty() {
+                        "ls -1 -a -p 2>/dev/null | grep -v '^\\./$' | grep -v '^\\.\\./$' | head -n 80".to_string()
+                    } else if clean_token.ends_with('/') {
+                        format!(
+                            "ls -1 -a -p '{0}' 2>/dev/null | grep -v '^\\./$' | grep -v '^\\.\\./$' | sed 's|^|{0}|' | head -n 80",
+                            clean_token
+                        )
+                    } else {
+                        format!(
+                            "ls -1 -d -p '{0}'* 2>/dev/null || compgen -f -- '{0}' 2>/dev/null | head -n 80",
+                            clean_token
+                        )
+                    };
+
+                    if let Ok(stdout) = crate::remote::run_ssh_quick_probe(sess, &probe_cmd, Some(&remote_cwd_str)) {
+                        let mut candidates: Vec<String> = stdout
+                            .lines()
+                            .map(|l| l.trim().to_string())
+                            .filter(|l| !l.is_empty() && l != "." && l != ".." && !l.contains("__AITERMINAL_"))
+                            .collect();
+
+                        candidates.sort();
+                        candidates.dedup();
+
+                        if !candidates.is_empty() {
+                            if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
+                                let map = guard.get_or_insert_with(HashMap::new);
+                                map.insert(cache_key, (candidates.clone(), Instant::now()));
+                            }
+
+                            return TabCompletionResult {
+                                token: raw_token.to_string(),
+                                replace_start,
+                                replace_end: cursor,
+                                candidates,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 针对本地 SSH / SCP 连接命令的主机感知 (来自真实的 known_hosts 和 config 文件)
+    if words.first().map(|w| *w == "ssh" || *w == "scp" || *w == "sftp").unwrap_or(false) && !raw_token.starts_with('-') {
         let ssh_hosts = get_ssh_hosts();
         let mut candidates = Vec::new();
 
@@ -356,17 +991,82 @@ pub fn complete_input(input_line: &str, cursor_pos: usize, cwd_opt: Option<Strin
         }
     }
 
-    // 2. Windows 环境：优先调用底层真实 PowerShell 的原生 CommandCompletion 引擎
+    // 2.5 本地命令参数选项补全支持 (如在本地输入 netstat -, netstat --, curl -, git -- 等外部命令选项)
+    if raw_token.starts_with('-') && words.len() >= 2 {
+        if let Some(ref base_cmd) = base_cmd_opt {
+            if !base_cmd.contains('-') {
+                let builtin_opts = get_builtin_command_options(base_cmd);
+                let has_long_opts = builtin_opts.iter().any(|opt| opt.starts_with("--"));
+                let mut candidates: Vec<String> = builtin_opts
+                    .into_iter()
+                    .filter(|opt| {
+                        if raw_token == "--" || (raw_token == "-" && has_long_opts) {
+                            opt.starts_with("--")
+                        } else if raw_token == "-" {
+                            opt.starts_with('-')
+                        } else {
+                            opt.to_lowercase().starts_with(&token_lower)
+                        }
+                    })
+                    .map(|s| s.to_string())
+                    .collect();
+
+                candidates.sort();
+                candidates.dedup();
+
+                if !candidates.is_empty() {
+                    return TabCompletionResult {
+                        token: raw_token.to_string(),
+                        replace_start,
+                        replace_end: cursor,
+                        candidates,
+                    };
+                }
+            }
+        }
+    }
+
+    // 3. 本地 Windows 环境：采用纯内存 + PATH 扫描极速引擎 (<1ms)，彻底告别冷启动 powershell.exe 造成的 ~1s 卡顿
     #[cfg(target_os = "windows")]
     {
-        if let Some(res) = get_powershell_native_completions(input_line, cursor, &cwd) {
+        let ends_with_space = before_cursor.ends_with(' ');
+        let is_local_cmd = !ends_with_space
+            && (words.len() <= 1)
+            && !raw_token.contains('/')
+            && !raw_token.contains('\\')
+            && !raw_token.starts_with('.');
+
+        if is_local_cmd {
+            let mut candidates: Vec<String> = get_local_windows_commands()
+                .into_iter()
+                .filter(|c| c.to_lowercase().starts_with(&token_lower))
+                .collect();
+            let path_matches = get_path_completions(&cwd, raw_token);
+            candidates.extend(path_matches);
+            candidates.sort();
+            candidates.dedup();
+            return TabCompletionResult {
+                token: raw_token.to_string(),
+                replace_start,
+                replace_end: cursor,
+                candidates,
+            };
+        } else if !raw_token.starts_with('-') {
+            let path_matches = get_path_completions(&cwd, raw_token);
+            return TabCompletionResult {
+                token: raw_token.to_string(),
+                replace_start,
+                replace_end: cursor,
+                candidates: path_matches,
+            };
+        } else if let Some(res) = get_powershell_native_completions(input_line, cursor, &cwd) {
             if !res.candidates.is_empty() {
                 return res;
             }
         }
     }
 
-    // 3. Linux/Unix 环境：调用 compgen 原生补全引擎
+    // 4. 本地 Linux/Unix 环境：调用 compgen 原生补全引擎
     #[cfg(not(target_os = "windows"))]
     {
         if let Some(candidates) = get_unix_native_completions(raw_token, &cwd) {
@@ -379,7 +1079,7 @@ pub fn complete_input(input_line: &str, cursor_pos: usize, cwd_opt: Option<Strin
         }
     }
 
-    // 4. 回退保障：真实文件系统路径补全
+    // 5. 回退保障：真实文件系统路径补全
     let path_matches = get_path_completions(&cwd, raw_token);
     TabCompletionResult {
         token: raw_token.to_string(),
@@ -388,3 +1088,4 @@ pub fn complete_input(input_line: &str, cursor_pos: usize, cwd_opt: Option<Strin
         candidates: path_matches,
     }
 }
+

@@ -1,18 +1,44 @@
 export type SessionType = 'local' | 'ssh' | 'telnet' | 'serial' | 'rdp';
 
+export interface SessionGroup {
+  id: string;
+  name: string;
+  isDefault?: boolean;
+  collapsed?: boolean;
+}
+
 export interface Session {
   id: string;
   name: string;
   type: SessionType;
+  groupId?: string;
   host?: string;
   port?: number;
   user?: string;
+  password?: string;
+  authType?: 'password' | 'key';
+  keyPath?: string;
+  jumpHost?: string; // 堡垒机 / 跳板机 (ProxyJump)
   serialPort?: string;
   baudRate?: number;
   dataBits?: number;
   stopBits?: number;
   parity?: 'none' | 'even' | 'odd';
   active: boolean;
+  connectionStatus?: 'connected' | 'connecting' | 'disconnected' | 'error';
+  connectNonce?: number;
+}
+
+export interface SavedSession extends Omit<Session, 'active'> {
+  savedAt: number;
+}
+
+export interface Snippet {
+  id: string;
+  title: string;
+  category: string;
+  command: string;
+  description?: string;
 }
 
 export type RiskLevel = 'safe' | 'warning' | 'critical';
@@ -53,6 +79,8 @@ export interface CommandOutputResult {
   stderr: string;
   exit_code: number;
   duration_ms: number;
+  cwd?: string;
+  hostname?: string;
 }
 
 export type StreamBlockType =

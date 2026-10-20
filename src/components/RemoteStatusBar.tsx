@@ -1,0 +1,835 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Session } from '../types';
+import { invoke } from '@tauri-apps/api/core';
+import {
+  Cpu,
+  Activity,
+  HardDrive,
+  Clock,
+  RefreshCw,
+  ArrowUp,
+  ArrowDown,
+  AlertTriangle,
+  Copy,
+  Check,
+} from 'lucide-react';
+
+interface RemoteStatusBarProps {
+  session: Session;
+  onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
+  onHostnameDetected?: (hostname: string) => void;
+  onSessionDisconnected?: (reason: string) => void;
+  onManualReconnect?: () => void;
+  reconnectTrigger?: number;
+  runtimeUser?: string;
+  runtimePassword?: string;
+}
+
+interface DiskMountInfo {
+  filesystem: string;
+  mount_point: string;
+  used_gb: number;
+  total_gb: number;
+  percent: number;
+}
+
+interface SystemMetrics {
+  os_name: string;
+  os_kernel?: string;
+  hostname?: string;
+  cpu_usage: number;
+  cpu_cores: number;
+  memory_used_mb: number;
+  memory_total_mb: number;
+  memory_percent: number;
+  disk_used_gb: number;
+  disk_total_gb: number;
+  disk_percent: number;
+  disks?: DiskMountInfo[];
+  uptime: string;
+  ip: string;
+  net_upload_speed: string;
+  net_download_speed: string;
+}
+
+// 针对不同操作系统类型输出专属原生品牌图标
+const getOsIcon = (osName: string) => {
+  const lower = (osName || '').toLowerCase();
+  if (lower.includes('ubuntu')) {
+    // Ubuntu 经典橙色白圈三节点标志
+    return (
+      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="10" fill="#E95420" />
+        <circle cx="12" cy="5.2" r="1.5" fill="#fff" />
+        <circle cx="6.1" cy="15.4" r="1.5" fill="#fff" />
+        <circle cx="17.9" cy="15.4" r="1.5" fill="#fff" />
+        <path d="M12 8.2 A 3.8 3.8 0 0 0 8.2 12" stroke="#fff" strokeWidth="1.2" strokeLinecap="round" />
+        <path d="M14.7 13.6 A 3.8 3.8 0 0 0 10.3 15.3" stroke="#fff" strokeWidth="1.2" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (lower.includes('debian')) {
+    // Debian 经典绛红螺旋图标
+    return (
+      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="10" fill="#A80030" />
+        <path d="M11 6 C 15 6, 17 9, 16 13 C 15 17, 12 17, 10 16 C 9 14, 10 12, 12 12" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (lower.includes('centos') || lower.includes('red hat') || lower.includes('rhel') || lower.includes('rocky') || lower.includes('alma')) {
+    // Red Hat / CentOS 品牌红方标
+    return (
+      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
+        <rect width="20" height="20" x="2" y="2" rx="4" fill="#EE0000" />
+        <path d="M6 14 C 8 13, 10 11, 12 11 C 14 11, 16 13, 18 14 C 17 17, 15 18, 12 18 C 9 18, 7 17, 6 14 Z" fill="#fff" />
+        <circle cx="12" cy="8.8" r="2.2" fill="#fff" />
+      </svg>
+    );
+  }
+  if (lower.includes('alpine')) {
+    // Alpine 经典深蓝雪山顶标
+    return (
+      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
+        <rect width="20" height="20" x="2" y="2" rx="4" fill="#0D597F" />
+        <path d="M5 18 L12 7 L15 12 L17 9 L20 18 Z" fill="#fff" />
+      </svg>
+    );
+  }
+  if (lower.includes('arch')) {
+    // Arch Linux 极简天蓝尖角折线
+    return (
+      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
+        <rect width="20" height="20" x="2" y="2" rx="4" fill="#1793D1" />
+        <path d="M12 4 L5 18 L8 18 L10 14 L14 14 L16 18 L19 18 Z M12 9 L13.5 12.5 L10.5 12.5 Z" fill="#fff" />
+      </svg>
+    );
+  }
+  if (lower.includes('fedora')) {
+    // Fedora 经典深蓝图标
+    return (
+      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="10" fill="#294172" />
+        <path d="M8 12 C 8 9, 11 9, 12 9 L 16 9 M12 9 L12 17" stroke="#fff" strokeWidth="2" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (lower.includes('windows')) {
+    // Windows 四色微蓝视窗网格
+    return (
+      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
+        <path d="M3 5.5 L10.5 4.5 V11 H3 Z M11.5 4.3 L21 3 V11 H11.5 Z M3 12 H10.5 V18.5 L3 17.5 Z M11.5 12 H21 V20 L11.5 18.7 Z" fill="#00A4EF" />
+      </svg>
+    );
+  }
+  if (lower.includes('mac') || lower.includes('darwin') || lower.includes('apple')) {
+    // Apple macOS 银白苹果标
+    return (
+      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
+        <path d="M18.7 15.3 C 18 16.3 17.3 17.4 16 17.4 C 14.8 17.4 14.4 16.7 13 16.7 C 11.6 16.7 11.2 17.4 10 17.4 C 8.7 17.4 8 16.2 7.3 15.2 C 5.8 13.1 4.7 9.8 6.2 7.2 C 7 5.9 8.3 5.1 9.8 5.1 C 11 5.1 11.8 5.8 12.7 5.8 C 13.5 5.8 14.2 5.1 15.6 5.1 C 16.9 5.1 18 5.7 18.8 6.7 C 16.4 8.1 16.9 11.7 19.3 12.6 C 18.8 13.7 18.2 14.6 17.5 15.5 M14.8 4.7 C 15.3 4.1 15.7 3.2 15.6 2.3 C 14.8 2.3 13.8 2.9 13.3 3.5 C 12.8 4 12.4 5 12.5 5.9 C 13.4 6 14.3 5.3 14.8 4.7 Z" fill="#E2E8F0" />
+      </svg>
+    );
+  }
+  // Linux 通用经典企鹅 Tux 图标
+  return (
+    <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
+      <ellipse cx="12" cy="14" rx="6" ry="7" fill="#F8FAFC" stroke="#0F172A" strokeWidth="1.5" />
+      <circle cx="12" cy="7" r="4.5" fill="#0F172A" />
+      <circle cx="10.5" cy="6.5" r="0.8" fill="#F8FAFC" />
+      <circle cx="13.5" cy="6.5" r="0.8" fill="#F8FAFC" />
+      <polygon points="12,8 10.5,10 13.5,10" fill="#F59E0B" />
+      <ellipse cx="9" cy="20" rx="2.5" ry="1.2" fill="#F59E0B" />
+      <ellipse cx="15" cy="20" rx="2.5" ry="1.2" fill="#F59E0B" />
+    </svg>
+  );
+};
+
+// 生成 MobaXterm 风格平滑折线波形与填充区域路径
+const generateSparklinePaths = (data: number[], width: number, height: number, padding = 2) => {
+  if (data.length === 0) return { linePath: '', areaPath: '', lastX: 0, lastY: height / 2 };
+
+  const innerWidth = width - padding * 2;
+  const innerHeight = height - padding * 2;
+  const maxIdx = Math.max(data.length - 1, 1);
+
+  const points = data.map((val, idx) => {
+    const clamped = Math.max(0, Math.min(100, val));
+    const x = padding + (idx / maxIdx) * innerWidth;
+    const y = padding + innerHeight - (clamped / 100) * innerHeight;
+    return { x, y };
+  });
+
+  const linePath = points.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+  const lastPoint = points[points.length - 1];
+  const firstPoint = points[0];
+  const bottomY = height - padding;
+  const areaPath = `${linePath} L ${lastPoint.x.toFixed(1)} ${bottomY.toFixed(1)} L ${firstPoint.x.toFixed(1)} ${bottomY.toFixed(1)} Z`;
+
+  return { linePath, areaPath, lastX: lastPoint.x, lastY: lastPoint.y };
+};
+
+export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
+  session,
+  onUpdateSessionStatus,
+  onHostnameDetected,
+  onSessionDisconnected,
+  onManualReconnect,
+  reconnectTrigger = 0,
+  runtimeUser,
+  runtimePassword,
+}) => {
+  const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
+  const [cpuHistory, setCpuHistory] = useState<number[]>([]);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [showOsTooltip, setShowOsTooltip] = useState<boolean>(false);
+  const [showCpuTooltip, setShowCpuTooltip] = useState<boolean>(false);
+  const [showDiskTooltip, setShowDiskTooltip] = useState<boolean>(false);
+  const [osPopupLeft, setOsPopupLeft] = useState<number>(12);
+  const [cpuPopupLeft, setCpuPopupLeft] = useState<number>(120);
+  const [diskPopupLeft, setDiskPopupLeft] = useState<number>(320);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const outerBarRef = useRef<HTMLDivElement>(null);
+  const osCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cpuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const diskCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const computePopupLeft = (triggerEl: HTMLElement | null, popupWidth: number): number => {
+    if (!triggerEl || !outerBarRef.current) return 12;
+    const barRect = outerBarRef.current.getBoundingClientRect();
+    const trigRect = triggerEl.getBoundingClientRect();
+    const rawLeft = trigRect.left - barRect.left;
+    const maxLeft = Math.max(12, barRect.width - popupWidth - 12);
+    return Math.max(8, Math.min(rawLeft, maxLeft));
+  };
+
+  const openOsPopup = (e?: React.MouseEvent<HTMLElement>) => {
+    if (osCloseTimerRef.current) clearTimeout(osCloseTimerRef.current);
+    if (e?.currentTarget && e.currentTarget.dataset.trigger === 'os') {
+      setOsPopupLeft(computePopupLeft(e.currentTarget, 320));
+    }
+    setShowOsTooltip(true);
+  };
+  const closeOsPopupDelayed = () => {
+    if (osCloseTimerRef.current) clearTimeout(osCloseTimerRef.current);
+    osCloseTimerRef.current = setTimeout(() => setShowOsTooltip(false), 220);
+  };
+
+  const openCpuPopup = (e?: React.MouseEvent<HTMLElement>) => {
+    if (cpuCloseTimerRef.current) clearTimeout(cpuCloseTimerRef.current);
+    if (e?.currentTarget && e.currentTarget.dataset.trigger === 'cpu') {
+      setCpuPopupLeft(computePopupLeft(e.currentTarget, 260));
+    }
+    setShowCpuTooltip(true);
+  };
+  const closeCpuPopupDelayed = () => {
+    if (cpuCloseTimerRef.current) clearTimeout(cpuCloseTimerRef.current);
+    cpuCloseTimerRef.current = setTimeout(() => setShowCpuTooltip(false), 220);
+  };
+
+  const openDiskPopup = (e?: React.MouseEvent<HTMLElement>) => {
+    if (diskCloseTimerRef.current) clearTimeout(diskCloseTimerRef.current);
+    if (e?.currentTarget && e.currentTarget.dataset.trigger === 'disk') {
+      setDiskPopupLeft(computePopupLeft(e.currentTarget, 350));
+    }
+    setShowDiskTooltip(true);
+  };
+  const closeDiskPopupDelayed = () => {
+    if (diskCloseTimerRef.current) clearTimeout(diskCloseTimerRef.current);
+    diskCloseTimerRef.current = setTimeout(() => setShowDiskTooltip(false), 220);
+  };
+
+  const handleCopyText = (key: string, text: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1500);
+  };
+  const isFetchingRef = useRef<boolean>(false);
+  const sessionRef = useRef<Session>(session);
+  const runtimeUserRef = useRef<string | undefined>(runtimeUser);
+  const runtimePasswordRef = useRef<string | undefined>(runtimePassword);
+  const onUpdateStatusRef = useRef(onUpdateSessionStatus);
+  const onHostnameRef = useRef(onHostnameDetected);
+  const onDisconnectedRef = useRef(onSessionDisconnected);
+  const hadConnectedOnceRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    sessionRef.current = session;
+    runtimeUserRef.current = runtimeUser;
+    runtimePasswordRef.current = runtimePassword;
+    onUpdateStatusRef.current = onUpdateSessionStatus;
+    onHostnameRef.current = onHostnameDetected;
+    onDisconnectedRef.current = onSessionDisconnected;
+  }, [session, runtimeUser, runtimePassword, onUpdateSessionStatus, onHostnameDetected, onSessionDisconnected]);
+
+  // 会话切换时重置指标和波形历史
+  useEffect(() => {
+    setMetrics(null);
+    setCpuHistory([]);
+    setFetchError(null);
+    hadConnectedOnceRef.current = false;
+  }, [session.id, session.connectNonce]);
+
+  const fetchMetrics = useCallback(async () => {
+    const curSession = sessionRef.current;
+    // 仅在本地或 SSH 终端环境查询系统资源信息
+    if (curSession.type !== 'ssh' && curSession.type !== 'local') {
+      return;
+    }
+
+    const effectiveUser = runtimeUserRef.current || curSession.user;
+    const effectivePass = runtimePasswordRef.current || curSession.password;
+
+    // 远程 SSH 若未配置用户名或密码（且非私钥认证），等待用户在终端内完成交互式登录后再开启后台探测
+    if (curSession.type === 'ssh' && (!effectiveUser || (curSession.authType !== 'key' && !effectivePass))) {
+      return;
+    }
+
+    if (isFetchingRef.current) {
+      return;
+    }
+    isFetchingRef.current = true;
+    setLoading(true);
+
+    try {
+      const remoteSession = curSession.type === 'ssh' ? {
+        id: curSession.id,
+        name: curSession.name,
+        session_type: curSession.type,
+        host: curSession.host || null,
+        port: curSession.port || null,
+        user: effectiveUser || null,
+        password: effectivePass || null,
+        key_path: curSession.keyPath || null,
+        jump_host: curSession.jumpHost || null,
+        serial_port: null,
+        baud_rate: null,
+        data_bits: null,
+        stop_bits: null,
+        parity: null,
+      } : null;
+
+      const res = await invoke<SystemMetrics>('get_session_system_metrics', {
+        session: remoteSession,
+      });
+      setMetrics(res);
+      if (res.hostname) {
+        onHostnameRef.current?.(res.hostname);
+      }
+      setCpuHistory((prev) => {
+        if (prev.length === 0) {
+          return Array(16).fill(res.cpu_usage);
+        }
+        const next = [...prev, res.cpu_usage];
+        return next.slice(-24); // 保留最近 24 个采样点 (~48秒)
+      });
+      setFetchError(null);
+      if (curSession.type === 'local' || (res.uptime !== '连接中' && res.cpu_cores > 0 && !res.os_name.includes('就绪'))) {
+        hadConnectedOnceRef.current = true;
+        onUpdateStatusRef.current?.('connected');
+      } else {
+        onUpdateStatusRef.current?.('connecting');
+      }
+    } catch (err) {
+      const errStr = String(err);
+      if (errStr.includes('正在连接远程主机')) {
+        onUpdateStatusRef.current?.('connecting');
+        return;
+      }
+      console.warn('获取系统监控状态超时或会话断开:', err);
+      setFetchError(errStr);
+      if (curSession.type !== 'local') {
+        onUpdateStatusRef.current?.('error');
+        onDisconnectedRef.current?.(errStr);
+      }
+    } finally {
+      setLoading(false);
+      isFetchingRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    setFetchError(null);
+    fetchMetrics();
+    // 采用稳定 2.0 秒心跳节拍，配合底层 EMA 指数平滑与死区防抖，杜绝数值高频跳变
+    const interval = setInterval(fetchMetrics, 2000);
+    return () => clearInterval(interval);
+  }, [session.id, session.type, session.host, session.connectNonce, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics]);
+
+  // 如果连接中断或探测失败，展示明确的告警栏并联动红灯提示
+  if (fetchError) {
+    return (
+      <div className="h-7 bg-[#140b10] border-t border-rose-900/60 px-3 flex items-center justify-between text-[11px] text-rose-300 font-mono select-none flex-shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <AlertTriangle className="w-3.5 h-3.5 text-rose-400 animate-pulse flex-shrink-0" />
+          <span className="font-medium text-rose-200 flex-shrink-0">远程会话已超时或连接断开</span>
+          <span className="text-rose-400/80 text-[10px] hidden sm:inline truncate max-w-[320px]">
+            [{fetchError}]
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            if (onManualReconnect) {
+              onManualReconnect();
+            } else {
+              fetchMetrics();
+            }
+          }}
+          className="flex items-center gap-1 px-2.5 py-0.5 rounded bg-rose-950/90 hover:bg-rose-800 border border-rose-500 text-rose-100 text-xs font-medium cursor-pointer transition-colors shadow-xs flex-shrink-0"
+          title="点击立即手动重连远程服务器"
+        >
+          <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+          <span>手动重连</span>
+        </button>
+      </div>
+    );
+  }
+
+  if (!metrics) {
+    return (
+      <div className="h-7 bg-[#080d1a] border-t border-slate-800/80 px-3 flex items-center justify-between text-[11px] text-slate-400 font-mono select-none flex-shrink-0">
+        <div className="flex items-center gap-2">
+          <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+          <span>正在探针远程系统运行状态...</span>
+        </div>
+        <RefreshCw className="w-3 h-3 animate-spin text-slate-500" />
+      </div>
+    );
+  }
+
+  // 计算 CPU 历史峰值、平均值与波形路径
+  const cpuValues = cpuHistory.length > 0 ? cpuHistory : [metrics.cpu_usage];
+  const cpuPeak = Math.max(...cpuValues);
+  const cpuAvg = cpuValues.reduce((a, b) => a + b, 0) / cpuValues.length;
+  const miniSparkline = generateSparklinePaths(cpuValues, 64, 18, 2);
+  const largeSparkline = generateSparklinePaths(cpuValues, 220, 52, 2);
+
+  const cpuColorStyle =
+    metrics.cpu_usage > 85
+      ? { stroke: '#f43f5e', dot: '#fda4af', text: 'text-rose-400' }
+      : metrics.cpu_usage > 60
+      ? { stroke: '#f59e0b', dot: '#fde68a', text: 'text-amber-400' }
+      : { stroke: '#06b6d4', dot: '#a5f3fc', text: 'text-cyan-400' };
+
+  // 内存颜色阈值
+  const memColor =
+    metrics.memory_percent > 85
+      ? 'bg-rose-500'
+      : metrics.memory_percent > 70
+      ? 'bg-amber-500'
+      : 'bg-emerald-500';
+
+  // 磁盘颜色阈值
+  const diskColor =
+    metrics.disk_percent > 85
+      ? 'bg-rose-500'
+      : metrics.disk_percent > 70
+      ? 'bg-amber-500'
+      : 'bg-indigo-500';
+
+  return (
+    <div
+      ref={outerBarRef}
+      className="relative z-30 h-7 bg-[#080d1a] border-t border-slate-800/80 text-[11px] text-slate-300 font-mono select-none flex-shrink-0 overflow-visible"
+    >
+      {/* 内部横向可滚动容器：保留横向滚动条 (overflow-x-auto) 并坚决禁止纵向滚动条 (overflow-y-hidden) */}
+      <div className="w-full h-full px-3 flex items-center justify-between whitespace-nowrap overflow-x-auto overflow-y-hidden custom-scrollbar gap-4">
+        {/* 1. 系统版本：专属系统图标 */}
+        <div
+          data-trigger="os"
+          className="flex items-center gap-1.5 flex-shrink-0 cursor-pointer group py-0.5"
+          onMouseEnter={openOsPopup}
+          onMouseLeave={closeOsPopupDelayed}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="p-0.5 rounded bg-slate-800/80 border border-slate-700/80 group-hover:border-cyan-500/60 transition-colors shadow-xs">
+            {getOsIcon(metrics.os_name)}
+          </div>
+          <span className="text-slate-300 font-medium group-hover:text-cyan-300 transition-colors truncate max-w-[130px]">
+            {metrics.os_name.split(' ')[0]}
+          </span>
+        </div>
+
+        {/* 2. CPU 使用率：MobaXterm 风格波形图与实时动态折线 */}
+        <div
+          data-trigger="cpu"
+          className="flex items-center gap-1.5 flex-shrink-0 cursor-pointer group py-0.5"
+          onMouseEnter={openCpuPopup}
+          onMouseLeave={closeCpuPopupDelayed}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <Cpu className={`w-3.5 h-3.5 ${cpuColorStyle.text}`} />
+          <span className="text-slate-400">CPU:</span>
+          <span className="text-slate-200 font-semibold group-hover:text-cyan-300 transition-colors">
+            {metrics.cpu_usage.toFixed(1)}%
+          </span>
+          <span className="text-slate-500 text-[10px]">[{metrics.cpu_cores}核]</span>
+
+          {/* MobaXterm 迷你实时折线波形图 */}
+          <div className="relative w-16 h-[18px] bg-slate-950/90 border border-slate-800 group-hover:border-cyan-500/50 rounded overflow-hidden flex items-center shadow-inner transition-colors ml-0.5">
+            <svg className="w-full h-full" viewBox="0 0 64 18" preserveAspectRatio="none">
+              <defs>
+                <linearGradient id={`cpu-grad-${session.id}`} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor={cpuColorStyle.stroke} stopOpacity="0.45" />
+                  <stop offset="100%" stopColor={cpuColorStyle.stroke} stopOpacity="0.02" />
+                </linearGradient>
+              </defs>
+              <line x1="0" y1="9" x2="64" y2="9" stroke="#334155" strokeWidth="0.5" strokeDasharray="2,2" opacity="0.3" />
+              {miniSparkline.areaPath && (
+                <path d={miniSparkline.areaPath} fill={`url(#cpu-grad-${session.id})`} />
+              )}
+              {miniSparkline.linePath && (
+                <path
+                  d={miniSparkline.linePath}
+                  fill="none"
+                  stroke={cpuColorStyle.stroke}
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+              {miniSparkline.linePath && (
+                <circle
+                  cx={miniSparkline.lastX}
+                  cy={miniSparkline.lastY}
+                  r="1.8"
+                  fill={cpuColorStyle.dot}
+                  className="animate-pulse"
+                />
+              )}
+            </svg>
+          </div>
+        </div>
+
+        {/* 3. 内存 (RAM) */}
+        <div className="flex items-center gap-1.5 flex-shrink-0 tabular-nums">
+          <Activity className="w-3.5 h-3.5 text-emerald-400" />
+          <span className="text-slate-400">内存:</span>
+          <span className="text-slate-200 font-medium transition-all duration-500">
+            {(metrics.memory_used_mb / 1024).toFixed(1)}G / {(metrics.memory_total_mb / 1024).toFixed(1)}G
+          </span>
+          <span className="text-slate-400 text-[10px]">({metrics.memory_percent}%)</span>
+          <div className="w-10 h-1.5 bg-slate-800 rounded-full overflow-hidden inline-flex ml-0.5">
+            <div
+              className={`${memColor} h-full transition-all duration-700 ease-out`}
+              style={{ width: `${Math.min(metrics.memory_percent, 100)}%` }}
+            />
+          </div>
+        </div>
+
+        {/* 4. 磁盘 (Disk) */}
+        <div
+          data-trigger="disk"
+          className="flex items-center gap-1.5 flex-shrink-0 tabular-nums cursor-pointer group py-0.5"
+          onMouseEnter={openDiskPopup}
+          onMouseLeave={closeDiskPopupDelayed}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <HardDrive className="w-3.5 h-3.5 text-amber-400" />
+          <span className="text-slate-400">磁盘:</span>
+          <span className="text-slate-200 font-medium group-hover:text-cyan-300 transition-colors">
+            {metrics.disk_used_gb}G / {metrics.disk_total_gb}G
+          </span>
+          <span className="text-slate-400 text-[10px]">({metrics.disk_percent}%)</span>
+          <div className="w-10 h-1.5 bg-slate-800 rounded-full overflow-hidden inline-flex ml-0.5">
+            <div
+              className={`${diskColor} h-full transition-all duration-700 ease-out`}
+              style={{ width: `${Math.min(metrics.disk_percent, 100)}%` }}
+            />
+          </div>
+        </div>
+
+        {/* 5. 实时网络上传与下载流量 */}
+        <div className="flex items-center gap-2 flex-shrink-0" title={`网络主机: ${metrics.ip}`}>
+          <span className="text-slate-400">网络:</span>
+          <div className="flex items-center gap-1.5 text-slate-200">
+            <span className="flex items-center gap-0.5 text-cyan-400 font-semibold" title="实时上传流量">
+              <ArrowUp className="w-3 h-3 text-cyan-400" />
+              <span className="text-[11px]">{metrics.net_upload_speed}</span>
+            </span>
+            <span className="flex items-center gap-0.5 text-emerald-400 font-semibold" title="实时下载流量">
+              <ArrowDown className="w-3 h-3 text-emerald-400" />
+              <span className="text-[11px]">{metrics.net_download_speed}</span>
+            </span>
+          </div>
+        </div>
+
+        {/* 6. Uptime 与刷新按钮 */}
+        <div className="flex items-center gap-2 flex-shrink-0">
+          <div className="flex items-center gap-1">
+            <Clock className="w-3.5 h-3.5 text-purple-400" />
+            <span className="text-slate-400">运行:</span>
+            <span className="text-slate-300">{metrics.uptime}</span>
+          </div>
+          <button
+            onClick={fetchMetrics}
+            className="text-slate-400 hover:text-slate-100 p-1 rounded hover:bg-slate-800 transition-colors cursor-pointer ml-1"
+            title="立即刷新系统监控数据"
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
+          </button>
+        </div>
+      </div>
+
+      {/* 挂载在外层 overflow-visible 容器的悬浮详情窗：既不受内部 overflow-x-auto 滚动条裁切，又支持鼠标移入划词复制与滚动 */}
+      {showOsTooltip && (
+        <div
+          style={{ left: `${osPopupLeft}px` }}
+          onMouseEnter={() => openOsPopup()}
+          onMouseLeave={closeOsPopupDelayed}
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-full pb-2 z-50 pointer-events-auto cursor-auto select-text"
+        >
+          <div className="p-3 bg-[#0b101c] border border-cyan-700/80 rounded-lg shadow-2xl text-[11px] font-mono text-slate-200 min-w-[310px] backdrop-blur-md">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5 mb-2 font-semibold text-cyan-300">
+              <div className="flex items-center gap-2 truncate">
+                {getOsIcon(metrics.os_name)}
+                <span className="truncate">{metrics.os_name}</span>
+              </div>
+              <button
+                type="button"
+                onClick={(e) =>
+                  handleCopyText(
+                    'os',
+                    `系统版本: ${metrics.os_name}\n系统内核: ${metrics.os_kernel || 'Linux Kernel'}\n主机名称: ${metrics.hostname || '-'}\n主机地址: ${metrics.ip || session.host || '127.0.0.1'}`,
+                    e
+                  )
+                }
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-normal cursor-pointer transition-colors flex-shrink-0"
+                title="一键复制系统与内核信息"
+              >
+                {copiedKey === 'os' ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-400" />
+                    <span className="text-emerald-400">已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3 text-cyan-400" />
+                    <span>复制</span>
+                  </>
+                )}
+              </button>
+            </div>
+            <div className="space-y-1.5 text-[10px] whitespace-normal">
+              <div className="flex items-start justify-between gap-3">
+                <span className="text-slate-400 flex-shrink-0 select-none">具体版本:</span>
+                <span className="text-slate-100 font-semibold text-right break-all select-text">
+                  {metrics.os_name}
+                </span>
+              </div>
+              <div className="flex items-start justify-between gap-3">
+                <span className="text-slate-400 flex-shrink-0 select-none">系统内核:</span>
+                <span className="text-emerald-400 font-medium text-right break-all select-text">
+                  {metrics.os_kernel || 'Linux Kernel'}
+                </span>
+              </div>
+              {metrics.hostname && (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400 flex-shrink-0 select-none">主机名称:</span>
+                  <span className="text-cyan-300 font-medium select-text">{metrics.hostname}</span>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-slate-400 flex-shrink-0 select-none">主机地址:</span>
+                <span className="text-amber-300 font-medium select-text">
+                  {metrics.ip || session.host || '127.0.0.1'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-slate-400 flex-shrink-0 select-none">系统架构:</span>
+                <span className="text-slate-200 select-text">
+                  {metrics.os_kernel?.includes('x86_64')
+                    ? 'x86_64 (64位)'
+                    : metrics.os_kernel?.includes('aarch64')
+                    ? 'ARM64 (aarch64)'
+                    : '64-Bit'}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showCpuTooltip && (
+        <div
+          style={{ left: `${cpuPopupLeft}px` }}
+          onMouseEnter={() => openCpuPopup()}
+          onMouseLeave={closeCpuPopupDelayed}
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-full pb-2 z-50 pointer-events-auto cursor-auto select-text"
+        >
+          <div className="p-2.5 bg-[#0b101c] border border-cyan-800/80 rounded-lg shadow-2xl text-[11px] font-mono text-slate-200 min-w-[240px] backdrop-blur-md">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-1.5 mb-2 font-semibold text-cyan-300">
+              <div className="flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5 text-cyan-400" />
+                <span>CPU 负载实时波形</span>
+              </div>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                {metrics.cpu_cores} 物理/逻辑核心
+              </span>
+            </div>
+
+            <div className="relative w-full h-[52px] bg-slate-950/90 border border-slate-800 rounded p-1 mb-2 overflow-hidden shadow-inner">
+              <svg className="w-full h-full" viewBox="0 0 220 52" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id={`cpu-grad-lg-${session.id}`} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={cpuColorStyle.stroke} stopOpacity="0.5" />
+                    <stop offset="100%" stopColor={cpuColorStyle.stroke} stopOpacity="0.03" />
+                  </linearGradient>
+                </defs>
+                <line x1="0" y1="13" x2="220" y2="13" stroke="#334155" strokeWidth="0.5" strokeDasharray="3,3" opacity="0.3" />
+                <line x1="0" y1="26" x2="220" y2="26" stroke="#334155" strokeWidth="0.5" strokeDasharray="3,3" opacity="0.4" />
+                <line x1="0" y1="39" x2="220" y2="39" stroke="#334155" strokeWidth="0.5" strokeDasharray="3,3" opacity="0.3" />
+
+                {largeSparkline.areaPath && (
+                  <path d={largeSparkline.areaPath} fill={`url(#cpu-grad-lg-${session.id})`} />
+                )}
+                {largeSparkline.linePath && (
+                  <path
+                    d={largeSparkline.linePath}
+                    fill="none"
+                    stroke={cpuColorStyle.stroke}
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )}
+                {largeSparkline.linePath && (
+                  <circle
+                    cx={largeSparkline.lastX}
+                    cy={largeSparkline.lastY}
+                    r="2.5"
+                    fill={cpuColorStyle.dot}
+                    className="animate-pulse"
+                  />
+                )}
+              </svg>
+              <div className="absolute right-1.5 top-1 text-[9px] text-slate-500 font-mono">100%</div>
+              <div className="absolute right-1.5 bottom-1 text-[9px] text-slate-500 font-mono">0%</div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-center text-[10px] bg-slate-900/60 p-1.5 rounded border border-slate-800/80">
+              <div>
+                <div className="text-slate-400">当前使用</div>
+                <div className="font-semibold text-slate-100 mt-0.5">{metrics.cpu_usage.toFixed(1)}%</div>
+              </div>
+              <div>
+                <div className="text-slate-400">历史峰值</div>
+                <div className="font-semibold text-rose-400 mt-0.5">{cpuPeak.toFixed(1)}%</div>
+              </div>
+              <div>
+                <div className="text-slate-400">近期均值</div>
+                <div className="font-semibold text-cyan-300 mt-0.5">{cpuAvg.toFixed(1)}%</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showDiskTooltip && (
+        <div
+          style={{ left: `${diskPopupLeft}px` }}
+          onMouseEnter={() => openDiskPopup()}
+          onMouseLeave={closeDiskPopupDelayed}
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-full pb-2 z-50 pointer-events-auto cursor-auto select-text"
+        >
+          <div className="p-3 bg-[#0b101c] border border-cyan-700/80 rounded-lg shadow-2xl text-[11px] font-mono text-slate-200 min-w-[340px] backdrop-blur-md">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-1.5 mb-2 font-semibold text-amber-300">
+              <div className="flex items-center gap-1.5">
+                <HardDrive className="w-3.5 h-3.5 text-amber-400" />
+                <span>磁盘与分区挂载详情</span>
+                <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 font-normal">
+                  共 {metrics.disks && metrics.disks.length > 0 ? metrics.disks.length : 1} 个分区
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  const diskList =
+                    metrics.disks && metrics.disks.length > 0
+                      ? metrics.disks
+                      : [
+                          {
+                            filesystem: session.type === 'local' ? '本地主分区' : '/dev/root',
+                            mount_point: session.type === 'local' ? 'C:\\' : '/',
+                            used_gb: metrics.disk_used_gb,
+                            total_gb: metrics.disk_total_gb,
+                            percent: metrics.disk_percent,
+                          },
+                        ];
+                  const summary = diskList
+                    .map((d) => `${d.mount_point} (${d.filesystem}): ${d.used_gb}G / ${d.total_gb}G (${d.percent}%)`)
+                    .join('\n');
+                  handleCopyText('disk', summary, e);
+                }}
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-normal cursor-pointer transition-colors flex-shrink-0"
+                title="一键复制所有磁盘分区使用详情"
+              >
+                {copiedKey === 'disk' ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-400" />
+                    <span className="text-emerald-400">已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3 text-amber-400" />
+                    <span>复制</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="space-y-1.5 max-h-80 overflow-y-auto pr-1 custom-scrollbar">
+              {(metrics.disks && metrics.disks.length > 0
+                ? metrics.disks
+                : [
+                    {
+                      filesystem: session.type === 'local' ? '本地主分区' : '/dev/root',
+                      mount_point: session.type === 'local' ? 'C:\\' : '/',
+                      used_gb: metrics.disk_used_gb,
+                      total_gb: metrics.disk_total_gb,
+                      percent: metrics.disk_percent,
+                    },
+                  ]
+              ).map((d, i) => {
+                const partColor =
+                  d.percent > 85
+                    ? 'bg-rose-500'
+                    : d.percent > 70
+                    ? 'bg-amber-500'
+                    : 'bg-indigo-500';
+                return (
+                  <div
+                    key={`${d.mount_point}-${i}`}
+                    className="bg-slate-900/70 p-2 rounded border border-slate-800/80 space-y-1 select-text"
+                  >
+                    <div className="flex items-center justify-between gap-3 text-[10px]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-bold text-cyan-300 select-text">{d.mount_point}</span>
+                        <span className="text-slate-400 break-all select-text">({d.filesystem})</span>
+                      </div>
+                      <span className="text-slate-200 font-semibold flex-shrink-0 select-text">
+                        {d.used_gb}G / {d.total_gb}G ({d.percent}%)
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className={`${partColor} h-full transition-all duration-500`}
+                        style={{ width: `${Math.min(d.percent, 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

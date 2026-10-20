@@ -389,6 +389,7 @@ impl AiEngine {
         base_url: Option<String>,
         model: Option<String>,
         custom_system_prompt: Option<String>,
+        environment: Option<String>,
     ) -> Result<AiSuggestion, String> {
         let clean_prompt = prompt
             .trim_start_matches('#')
@@ -416,7 +417,7 @@ impl AiEngine {
         };
 
         // 直接调用大模型进行思考、语义理解与命令生成
-        Self::call_llm(clean_prompt, context, &effective_key, base_url, model, custom_system_prompt).await
+        Self::call_llm(clean_prompt, context, &effective_key, base_url, model, custom_system_prompt, environment).await
     }
 
     /// 真正调用 LLM
@@ -427,37 +428,53 @@ impl AiEngine {
         base_url: Option<String>,
         model: Option<String>,
         custom_system_prompt: Option<String>,
+        environment: Option<String>,
     ) -> Result<AiSuggestion, String> {
         let model_name = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let candidate_urls = Self::get_candidate_chat_urls(base_url);
 
-        let is_win = cfg!(target_os = "windows");
-        let shell_name = if is_win { "Windows PowerShell" } else { "Linux Bash" };
+        let shell_name = match environment {
+            Some(ref env) if !env.trim().is_empty() => env.trim().to_string(),
+            _ => {
+                let is_win = cfg!(target_os = "windows");
+                if is_win { "Windows PowerShell" } else { "Linux Bash" }.to_string()
+            }
+        };
+        let is_target_linux = shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash");
+
+        let env_rules = if is_target_linux {
+            "【极端重要环境限制】：当前执行环境为 Linux 系统！你必须且只能生成标准 Linux Bash 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
+        } else {
+            "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。"
+        };
 
         let system_prompt = match custom_system_prompt {
             Some(ref custom) if !custom.trim().is_empty() => {
                 format!(
-                    "{}\n\n当前宿主终端环境为: {}。\n重要准则：\n1. 命令必须保持简明、直接、高效，尽量使用标准单一命令或简炼管道，杜绝冗长繁琐的多语句脚本拼接。\n2. 确保命令在当前 Shell 中单行无歧义执行并输出清晰结果。\n\n必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：\n{{\n  \"command\": \"生成的标准命令\",\n  \"explanation\": \"简要说明此命令的作用\"\n}}",
+                    "{}\n\n当前宿主终端环境为: {}。\n{}\n重要准则：\n1. 命令必须保持简明、直接、高效，尽量使用标准单一命令或简炼管道，杜绝冗长繁琐的多语句脚本拼接。\n2. 确保命令在当前 Shell 中单行无歧义执行并输出清晰结果。\n\n必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：\n{{\n  \"command\": \"生成的标准命令\",\n  \"explanation\": \"简要说明此命令的作用\"\n}}",
                     custom.trim(),
-                    shell_name
+                    shell_name,
+                    env_rules
                 )
             }
             _ => format!(
                 r#"你是一名精通终端运维的高级系统专家。
 当前宿主操作系统终端环境为: {}。
+{}
 用户在终端输入了一条交互指令或运维需求。
 请根据用户的需求和提供的终端上下文信息，生成一段可直接执行的最佳命令。
 
 重要准则：
-1. 命令必须保持简明、直接、高效，尽量使用操作系统最标准、原生、简洁的单一命令或精炼管道（例如 Windows 下优先使用简洁的 Get-CimInstance、systeminfo、Get-Process 等，Linux 下使用 free -h、find、grep 等）。
+1. 命令必须保持简明、直接、高效，尽量使用操作系统最标准、原生、简洁的单一命令或精炼管道（例如 Linux 下使用 free -h、ps aux、find、grep 等，Windows 下使用简洁的 Get-CimInstance、systeminfo 等）。
 2. 杜绝生成过于冗长、拼接大量变量与分号复合语句的复杂脚本，保证在交互式终端中快速执行且输出格式友好。
-3. 文件搜索性能考量：在 Windows 环境下查找文件时，切忌无限制全盘遍历 C:\ 根目录或直接无条件全量扫描 $HOME（$HOME 下 AppData 包含数十万缓存文件，会严重耗时并卡死）。应优先在当前目录（.\）搜索，或指定常用子目录（如 Desktop、Downloads、Documents），或在 $HOME 搜索时加上 -Depth 3 或排除 AppData，确保在 1-2 秒内敏捷返回。
+3. 文件搜索性能考量：在 Windows 环境下查找文件时，切忌无限制全盘遍历 C:\ 根目录或直接无条件全量扫描 $HOME。应优先在当前目录（.\）搜索，或指定常用子目录；在 Linux 下指定有效目录或使用 find /dir -name ... 2>/dev/null。
 4. 必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：
 {{
   "command": "生成的标准可执行命令",
   "explanation": "简要说明此命令的作用（例如：执行 xxx 命令查看 yyy）"
 }}"#,
-                shell_name
+                shell_name,
+                env_rules
             ),
         };
 
@@ -605,6 +622,7 @@ impl AiEngine {
         base_url: Option<String>,
         model: Option<String>,
         custom_system_prompt: Option<String>,
+        environment: Option<String>,
     ) -> Result<ExecutionReview, String> {
         let endpoint = base_url.clone().unwrap_or_default();
         let is_local_ollama = endpoint.contains("localhost") || endpoint.contains("127.0.0.1") || endpoint.contains("11434");
@@ -613,15 +631,15 @@ impl AiEngine {
             Some(ref k) if !k.trim().is_empty() => k.trim().to_string(),
             _ if is_local_ollama => "ollama".to_string(),
             _ => {
-                return Ok(Self::heuristic_review(goal, command, output));
+                return Ok(Self::heuristic_review(goal, command, output, environment.as_deref()));
             }
         };
 
-        match Self::call_llm_for_review(goal, command, output, &effective_key, base_url, model, custom_system_prompt).await {
+        match Self::call_llm_for_review(goal, command, output, &effective_key, base_url, model, custom_system_prompt, environment.as_deref()).await {
             Ok(rev) => Ok(rev),
             Err(err) => {
                 eprintln!("[AI Review LLM Error] {}. Falling back to heuristic review.", err);
-                let mut fallback = Self::heuristic_review(goal, command, output);
+                let mut fallback = Self::heuristic_review(goal, command, output, environment.as_deref());
                 fallback.analysis.push(format!("(注: 大模型实时复盘连接受限: {}，当前展示基于本地规则的诊断结果)", err));
                 Ok(fallback)
             }
@@ -637,16 +655,34 @@ impl AiEngine {
         base_url: Option<String>,
         model: Option<String>,
         _custom_system_prompt: Option<String>,
+        environment: Option<&str>,
     ) -> Result<ExecutionReview, String> {
         let model_name = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let candidate_urls = Self::get_candidate_chat_urls(base_url);
 
-        let is_win = cfg!(target_os = "windows");
-        let shell_name = if is_win { "Windows PowerShell" } else { "Linux Bash" };
+        let shell_name = match environment {
+            Some(env) if !env.trim().is_empty() => env.trim().to_string(),
+            _ => {
+                let is_win = cfg!(target_os = "windows");
+                if is_win { "Windows PowerShell" } else { "Linux Bash" }.to_string()
+            }
+        };
+        let is_target_linux = shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash");
+        let sample_next_cmd = if is_target_linux {
+            "ps aux --sort=-%mem | head -n 6"
+        } else {
+            "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 Name, @{Name='Memory(MB)';Expression={[math]::Round($_.WorkingSet64/1MB,2)}}"
+        };
+        let env_rules = if is_target_linux {
+            "【极端重要环境限制】：当前执行环境为 Linux 系统！next_command 必须且只能是标准 Linux Bash 命令（如 ps aux, free -h 等），绝对严禁生成任何 Windows PowerShell 命令！"
+        } else {
+            "【环境指示】：当前执行环境为 Windows 系统，next_command 使用 PowerShell 原生指令。"
+        };
 
         let system_prompt = format!(
             r#"你是一名精通终端运维与排障的资深系统专家。
 当前宿主操作系统终端环境为: {}。
+{}
 用户提出的运维总目标："{}"。
 刚刚在终端中执行的命令："{}"。
 终端返回了实际执行输出内容。
@@ -661,14 +697,14 @@ impl AiEngine {
 3. 可能原因及分析 analysis：分析列表，每条说明一个关键因素或原因（支持提取关键数值或路径）。
 4. 总结建议 recommendation：给出给用户的总结行动建议。
 5. 下一步推荐命令 next_command（【极其关键】）：
-   - 如果目标尚未完全达成（或上一条命令报错/失败/无结果），你【必须】根据报错原因或当前缺失的信息进行【自我修正与排障】，提供下一步最佳命令（例如：改用兼容参数、添加 -ErrorAction SilentlyContinue、扩大或缩小检索范围、切换到安全目录等），驱动 Agent 继续自主执行！
+   - 如果目标尚未完全达成（或上一条命令报错/失败/无结果），你【必须】根据报错原因或当前缺失的信息进行【自我修正与排障】，提供下一步最佳命令（例如：改用兼容参数、扩大或缩小检索范围、切换到安全目录等），驱动 Agent 继续自主执行！
    - 只有在总目标【已完全达成】时，next_command 才设为 null。
    - 命令必须严格符合 {} 语法，输出纯命令字符串，严禁包含 markdown 代码块包裹！
 6. 目标是否达成 is_goal_met：布尔值 (true/false)。只有在用户最终目标完全实现时才为 true。
 
 必须严格返回纯 JSON 对象，禁止使用 ```json 等任何 markdown 标记包裹，格式如下：
 {{
-  "summary": "已成功获取当前物理内存与虚拟内存指标",
+  "summary": "已成功获取当前系统指标",
   "table_headers": ["类别 / 项目", "总量", "已用", "空闲 / 可用", "使用率"],
   "table_rows": [
     ["物理内存 (RAM)", "31.68 GB", "28.85 GB", "2.83 GB", "91.1% (高负载)"]
@@ -678,10 +714,10 @@ impl AiEngine {
     "物理内存使用率已达 91.1%，系统处于高负荷状态"
   ],
   "recommendation": "系统可用内存偏低，建议进一步排查占用内存前 5 的高资源消耗进程",
-  "next_command": "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 Name, @{{Name='Memory(MB)';Expression={{[math]::Round($_.WorkingSet64/1MB,2)}}}}",
+  "next_command": "{}",
   "is_goal_met": false
 }}"#,
-            shell_name, goal, command, shell_name
+            shell_name, env_rules, goal, command, shell_name, sample_next_cmd
         );
 
         let output_lines: Vec<&str> = output.lines().collect();
@@ -803,14 +839,14 @@ impl AiEngine {
                 }
             };
 
-            return Self::extract_review_json(raw_content, goal, command, output);
+            return Self::extract_review_json(raw_content, goal, command, output, environment);
         }
 
         Err(format!("大模型复盘调用失败: 所有端点探测未通过。最后错误: {}", last_error))
     }
 
     /// 从模型回复中提取复盘 JSON 结构
-    pub fn extract_review_json(raw: &str, goal: &str, command: &str, output: &str) -> Result<ExecutionReview, String> {
+    pub fn extract_review_json(raw: &str, goal: &str, command: &str, output: &str, environment: Option<&str>) -> Result<ExecutionReview, String> {
         #[derive(Deserialize)]
         struct ReviewJson {
             summary: Option<String>,
@@ -858,7 +894,7 @@ impl AiEngine {
             });
         }
 
-        let mut fallback = Self::heuristic_review(goal, command, output);
+        let mut fallback = Self::heuristic_review(goal, command, output, environment);
         if let Some(first_line) = trimmed.lines().find(|l| !l.trim().is_empty()) {
             fallback.summary = first_line.trim().to_string();
         }
@@ -888,8 +924,12 @@ impl AiEngine {
     }
 
     /// 本地启发式智能诊断与复盘兜底（零依赖、断网也能精准给出建议，具备自动排错与修正能力）
-    pub fn heuristic_review(goal: &str, command: &str, output: &str) -> ExecutionReview {
-        let is_win = cfg!(target_os = "windows");
+    pub fn heuristic_review(goal: &str, command: &str, output: &str, environment: Option<&str>) -> ExecutionReview {
+        let is_linux = match environment {
+            Some(env) => env.to_lowercase().contains("linux") || env.to_lowercase().contains("bash"),
+            None => !cfg!(target_os = "windows"),
+        };
+        let is_win = !is_linux;
         let trimmed_output = output.trim();
         let lower_cmd = command.to_lowercase();
         let lower_goal = goal.to_lowercase();
@@ -1026,7 +1066,11 @@ impl AiEngine {
                     "内存负载处于警戒线 (>90%)，可能导致应用卡顿或触发系统分页换页".to_string(),
                 ],
                 recommendation: Some("系统可用物理内存偏低，建议进一步排查占用物理内存最高的前 5 个进程。".to_string()),
-                next_command: Some("Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 ProcessName, Id, @{Name='Memory(MB)';Expression={[math]::Round($_.WorkingSet64/1MB,2)}}".to_string()),
+                next_command: Some(if is_linux {
+                    "ps aux --sort=-%mem | head -n 6".to_string()
+                } else {
+                    "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 ProcessName, Id, @{Name='Memory(MB)';Expression={[math]::Round($_.WorkingSet64/1MB,2)}}".to_string()
+                }),
                 is_goal_met: false,
             };
         }

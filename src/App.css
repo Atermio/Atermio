@@ -28,19 +28,27 @@ html, body, #root {
 }
 
 /* Custom scrollbars */
+*::-webkit-scrollbar,
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
+*::-webkit-scrollbar-track,
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+*::-webkit-scrollbar-thumb,
 ::-webkit-scrollbar-thumb {
   background: #334155;
   border-radius: 3px;
 }
+*::-webkit-scrollbar-thumb:hover,
 ::-webkit-scrollbar-thumb:hover {
   background: #475569;
+}
+*::-webkit-scrollbar-corner,
+::-webkit-scrollbar-corner {
+  background: transparent !important;
 }
 
 /* xterm decoration container & interactive embedded cards */

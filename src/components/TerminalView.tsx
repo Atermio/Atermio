@@ -1,15 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
-import { Terminal as TerminalIcon, Bot, Sparkles } from 'lucide-react';
+import { Terminal as TerminalIcon, Bot } from 'lucide-react';
 
 interface TerminalViewProps {
   session: Session;
   aiConfig: AiConfig;
+  isActive?: boolean;
   onOpenSettings?: () => void;
+  onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
+  onUpdateSessionCredentials?: (user?: string, pass?: string) => void;
 }
 
-export const TerminalView: React.FC<TerminalViewProps> = ({ session, aiConfig, onOpenSettings }) => {
+export const TerminalView: React.FC<TerminalViewProps> = ({
+  session,
+  aiConfig,
+  isActive = true,
+  onOpenSettings,
+  onUpdateSessionStatus,
+  onUpdateSessionCredentials,
+}) => {
   // Mode switcher: 'agent' (AI features enabled) vs 'shell' (AI features disabled, pure shell)
   // Default to 'agent' mode to offer the full Alibaba Cloud Workbench experience!
   const [activeMode, setActiveMode] = useState<'agent' | 'shell'>('agent');
@@ -28,27 +38,11 @@ export const TerminalView: React.FC<TerminalViewProps> = ({ session, aiConfig, o
 
   return (
     <div className="relative w-full h-full bg-[#090d16] flex flex-col overflow-hidden">
-      {/* Top Dynamic Toolbar matching Alibaba Cloud Workbench */}
-      <div className="h-9 bg-[#0b101c] border-b border-slate-800/80 px-3 flex items-center justify-between text-xs select-none flex-shrink-0 z-20">
-        {/* Left: Tab / Host title & status */}
+      {/* Top Toolbar */}
+      <div className="h-8 bg-[#0b101c] border-b border-slate-800/80 px-3 flex items-center justify-between text-xs select-none flex-shrink-0 z-20">
         <div className="flex items-center gap-2 text-slate-300 font-mono text-xs">
-          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
           <span className="font-semibold text-slate-200">
-            {session.name || `${session.user || 'baiyong'}@localhost`}
-          </span>
-          <span className="text-slate-600">|</span>
-          <span className="text-slate-400 text-[11px] flex items-center gap-1.5">
-            {activeMode === 'agent' ? (
-              <>
-                <Sparkles className="w-3 h-3 text-cyan-400 flex-shrink-0" />
-                <span className="text-cyan-300">Agent 智能终端模式 (AI 助手已就绪)</span>
-              </>
-            ) : (
-              <>
-                <TerminalIcon className="w-3 h-3 text-emerald-400 flex-shrink-0" />
-                <span className="text-slate-400">Shell 原生终端模式 (AI 拦截已关闭)</span>
-              </>
-            )}
+            {session.name}
           </span>
         </div>
 
@@ -94,9 +88,12 @@ export const TerminalView: React.FC<TerminalViewProps> = ({ session, aiConfig, o
         <AgentStreamView
           session={session}
           aiConfig={aiConfig}
+          isActive={isActive}
           isAgentActive={activeMode === 'agent'}
           onToggleAgent={() => setActiveMode((prev) => (prev === 'agent' ? 'shell' : 'agent'))}
           onOpenSettings={onOpenSettings}
+          onUpdateSessionStatus={onUpdateSessionStatus}
+          onUpdateSessionCredentials={onUpdateSessionCredentials}
         />
       </div>
     </div>

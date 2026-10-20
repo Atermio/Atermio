@@ -1,10 +1,11 @@
 pub mod ai;
 pub mod completion;
 pub mod pty;
+pub mod remote;
 
 use ai::{AiEngine, AiSuggestion, ExecutionReview, RiskLevel};
 use pty::{PtyManager, SpawnPtyOptions};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
 fn spawn_pty(
@@ -58,8 +59,9 @@ async fn ask_ai(
     base_url: Option<String>,
     model: Option<String>,
     system_prompt: Option<String>,
+    environment: Option<String>,
 ) -> Result<AiSuggestion, String> {
-    AiEngine::generate_suggestion(&prompt, &context, api_key, base_url, model, system_prompt).await
+    AiEngine::generate_suggestion(&prompt, &context, api_key, base_url, model, system_prompt, environment).await
 }
 
 #[tauri::command]
@@ -71,8 +73,9 @@ async fn review_command_execution(
     base_url: Option<String>,
     model: Option<String>,
     system_prompt: Option<String>,
+    environment: Option<String>,
 ) -> Result<ExecutionReview, String> {
-    AiEngine::review_execution(&goal, &command, &output, api_key, base_url, model, system_prompt).await
+    AiEngine::review_execution(&goal, &command, &output, api_key, base_url, model, system_prompt, environment).await
 }
 
 #[tauri::command]
@@ -172,85 +175,61 @@ pub struct CommandOutputResult {
     pub stderr: String,
     pub exit_code: i32,
     pub duration_ms: u64,
+    pub cwd: Option<String>,
+    pub hostname: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CommandStreamChunk {
+    pub execution_id: String,
+    pub line: String,
 }
 
 #[tauri::command]
 async fn execute_system_command(
+    app: AppHandle,
     state: State<'_, CommandManager>,
     execution_id: Option<String>,
     command: String,
     cwd: Option<String>,
 ) -> Result<CommandOutputResult, String> {
-    let start = std::time::Instant::now();
     let exec_id = execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let exec_id_for_cleanup = exec_id.clone();
     let state_inner = state.inner().clone();
-    let id_for_task = exec_id.clone();
+    let app_for_task = app.clone();
+    let cwd_for_task = cwd.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let mut cmd = if cfg!(target_os = "windows") {
-            let mut c = std::process::Command::new("powershell.exe");
-            let utf8_script = format!(
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {}",
-                command
-            );
-            c.args(&["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &utf8_script]);
-            c
-        } else {
-            let mut c = std::process::Command::new("bash");
-            c.args(&["-c", &command]);
-            c
-        };
-
-        if let Some(ref dir) = cwd {
-            if !dir.is_empty() {
-                cmd.current_dir(dir);
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-
-        let child = cmd.spawn().map_err(|e| format!("执行命令失败: {}", e))?;
-        let pid = child.id();
-        state_inner.register(&id_for_task, pid);
-
-        let output = child.wait_with_output();
-        state_inner.unregister(&id_for_task);
-
-        output.map_err(|e| format!("等待命令输出失败: {}", e))
+        let id_emit = exec_id.clone();
+        let id_cancel = exec_id.clone();
+        remote::run_local_command_streaming(
+            &exec_id,
+            &command,
+            cwd_for_task.as_deref(),
+            |line| {
+                let _ = app_for_task.emit(
+                    "command-output-chunk",
+                    CommandStreamChunk {
+                        execution_id: id_emit.clone(),
+                        line: line.to_string(),
+                    },
+                );
+            },
+            || state_inner.is_cancelled(&id_cancel),
+        )
     })
     .await
     .map_err(|e| format!("执行任务发生异常: {}", e))??;
 
-    let duration_ms = start.elapsed().as_millis() as u64;
-    let was_cancelled = state.is_cancelled(&exec_id);
-    state.clear_cancelled(&exec_id);
-
-    let stdout = String::from_utf8_lossy(&res.stdout).to_string();
-    let mut stderr = String::from_utf8_lossy(&res.stderr).to_string();
-    let mut exit_code = res.status.code().unwrap_or(-1);
-
-    if was_cancelled {
-        exit_code = 130;
-        if stderr.is_empty() {
-            stderr = "(命令已被用户手动终止)".to_string();
-        } else {
-            stderr = format!("{}\n(命令已被用户手动终止)", stderr);
-        }
-    }
+    state.clear_cancelled(&exec_id_for_cleanup);
 
     Ok(CommandOutputResult {
-        stdout,
-        stderr,
-        exit_code,
-        duration_ms,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exit_code: res.exit_code,
+        duration_ms: res.duration_ms,
+        cwd: res.cwd,
+        hostname: res.hostname,
     })
 }
 
@@ -263,18 +242,197 @@ fn cancel_system_command(
 }
 
 #[tauri::command]
-fn get_tab_completions(
+async fn get_tab_completions(
     input: String,
     cursor_pos: usize,
     cwd: Option<String>,
-) -> completion::TabCompletionResult {
-    completion::complete_input(&input, cursor_pos, cwd)
+    session: Option<remote::RemoteSessionConfig>,
+) -> Result<completion::TabCompletionResult, String> {
+    tokio::task::spawn_blocking(move || {
+        completion::complete_input(&input, cursor_pos, cwd, session.as_ref())
+    })
+    .await
+    .map_err(|e| format!("Tab 补全执行失败: {}", e))
+}
+
+#[tauri::command]
+fn list_serial_ports() -> Result<Vec<String>, String> {
+    remote::get_available_serial_ports()
+}
+
+#[tauri::command]
+async fn execute_session_command(
+    app: AppHandle,
+    state: State<'_, CommandManager>,
+    session: Option<remote::RemoteSessionConfig>,
+    execution_id: Option<String>,
+    command: String,
+    cwd: Option<String>,
+) -> Result<CommandOutputResult, String> {
+    if let Some(ref sess) = session {
+        match sess.session_type.as_str() {
+            "serial" => {
+                let port_name = sess.serial_port.clone().unwrap_or_else(|| "COM1".to_string());
+                let baud = sess.baud_rate.unwrap_or(9600);
+                let data_bits = sess.data_bits.unwrap_or(8);
+                let stop_bits = sess.stop_bits.unwrap_or(1);
+                let parity = sess.parity.clone().unwrap_or_else(|| "none".to_string());
+                let res = tokio::task::spawn_blocking(move || {
+                    remote::run_serial_command(
+                        &port_name,
+                        baud,
+                        data_bits,
+                        stop_bits,
+                        &parity,
+                        &command,
+                        5000,
+                    )
+                })
+                .await
+                .map_err(|e| format!("串口异步任务执行失败: {}", e))??;
+
+                return Ok(CommandOutputResult {
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    exit_code: res.exit_code,
+                    duration_ms: res.duration_ms,
+                    cwd: res.cwd,
+                    hostname: res.hostname,
+                });
+            }
+            "telnet" => {
+                let host = sess.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+                let port = sess.port.unwrap_or(23);
+                let user = sess.user.clone();
+                let pass = sess.password.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    remote::run_telnet_command(
+                        &host,
+                        port,
+                        user.as_deref(),
+                        pass.as_deref(),
+                        &command,
+                        5000,
+                    )
+                })
+                .await
+                .map_err(|e| format!("Telnet 异步任务执行失败: {}", e))??;
+
+                return Ok(CommandOutputResult {
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    exit_code: res.exit_code,
+                    duration_ms: res.duration_ms,
+                    cwd: res.cwd,
+                    hostname: res.hostname,
+                });
+            }
+            "ssh" => {
+                let sess_clone = sess.clone();
+                let exec_id = execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let exec_id_for_cleanup = exec_id.clone();
+                let state_inner = state.inner().clone();
+                let app_for_ssh = app.clone();
+                let cwd_for_ssh = cwd.clone();
+
+                let res = tokio::task::spawn_blocking(move || {
+                    let id_emit = exec_id.clone();
+                    let id_cancel = exec_id.clone();
+                    remote::run_ssh_command_streaming(
+                        &sess_clone,
+                        &exec_id,
+                        &command,
+                        cwd_for_ssh.as_deref(),
+                        |line| {
+                            let _ = app_for_ssh.emit(
+                                "command-output-chunk",
+                                CommandStreamChunk {
+                                    execution_id: id_emit.clone(),
+                                    line: line.to_string(),
+                                },
+                            );
+                        },
+                        || state_inner.is_cancelled(&id_cancel),
+                    )
+                })
+                .await
+                .map_err(|e| format!("SSH 异步任务执行失败: {}", e))??;
+
+                state.clear_cancelled(&exec_id_for_cleanup);
+
+                return Ok(CommandOutputResult {
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    exit_code: res.exit_code,
+                    duration_ms: res.duration_ms,
+                    cwd: res.cwd,
+                    hostname: res.hostname,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // 本地默认直接走 execute_system_command
+    execute_system_command(app, state, execution_id, command, cwd).await
+}
+
+#[tauri::command]
+async fn get_session_system_metrics(
+    session: Option<remote::RemoteSessionConfig>,
+) -> Result<remote::SystemMetrics, String> {
+    if let Some(sess) = session {
+        if sess.session_type == "ssh" {
+            let sess_clone = sess.clone();
+            return tokio::task::spawn_blocking(move || {
+                remote::get_or_create_session_metrics(&sess_clone)
+            })
+            .await
+            .map_err(|e| format!("查询系统监控异常: {}", e))?;
+        }
+    }
+    Ok(remote::get_local_system_metrics())
+}
+
+#[tauri::command]
+async fn stop_session_monitor(session_id: String) -> Result<(), String> {
+    remote::stop_session_monitor(&session_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn reconnect_ssh_session(
+    session: remote::RemoteSessionConfig,
+    cwd: Option<String>,
+) -> Result<remote::SystemMetrics, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::reconnect_ssh_session(&session, cwd.as_deref())
+    })
+    .await
+    .map_err(|e| format!("重连任务执行异常: {}", e))?
+}
+
+#[tauri::command]
+async fn get_session_command_history(
+    session: Option<remote::RemoteSessionConfig>,
+) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::get_session_command_history(session.as_ref())
+    })
+    .await
+    .map_err(|e| format!("读取原生历史命令失败: {}", e))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let pty_manager = PtyManager::new();
     let command_manager = CommandManager::new();
+
+    // 应用启动时即刻在后台预热本地常驻 PowerShell / Bash 交互通道与 Tab 补全缓存，使命令执行与 Tab 补全零延迟响应
+    std::thread::spawn(|| {
+        let _ = completion::complete_input("", 0, None, None);
+        remote::prewarm_persistent_local_shell(None);
+    });
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -293,7 +451,13 @@ pub fn run() {
             test_ai_connection,
             execute_system_command,
             cancel_system_command,
-            get_tab_completions
+            get_tab_completions,
+            list_serial_ports,
+            execute_session_command,
+            get_session_system_metrics,
+            stop_session_monitor,
+            reconnect_ssh_session,
+            get_session_command_history
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

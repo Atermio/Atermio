@@ -1,13 +1,19 @@
 import React from 'react';
 
 /**
- * 根据文件名后缀获取终端高亮配色
+ * 根据文件名后缀或名称获取终端高亮配色
  */
 function getFileNameColor(fileName: string): string {
   const lower = fileName.toLowerCase().trim();
 
+  // 目录 (以 / 结尾)
+  if (lower.endsWith('/')) {
+    return 'text-cyan-300 font-bold';
+  }
+
   // 可执行文件与系统脚本：鲜明翡翠绿
   if (
+    lower.endsWith('*') ||
     lower.endsWith('.exe') ||
     lower.endsWith('.cmd') ||
     lower.endsWith('.bat') ||
@@ -15,7 +21,9 @@ function getFileNameColor(fileName: string): string {
     lower.endsWith('.sh') ||
     lower.endsWith('.vbs') ||
     lower.endsWith('.bin') ||
-    lower.endsWith('.dll')
+    lower.endsWith('.dll') ||
+    lower.endsWith('.so') ||
+    lower.endsWith('.AppImage')
   ) {
     return 'text-emerald-400 font-semibold';
   }
@@ -37,7 +45,8 @@ function getFileNameColor(fileName: string): string {
     lower.endsWith('.html') ||
     lower.endsWith('.css') ||
     lower.endsWith('.scss') ||
-    lower.endsWith('.vue')
+    lower.endsWith('.vue') ||
+    lower.endsWith('.sql')
   ) {
     return 'text-sky-300 font-medium';
   }
@@ -53,6 +62,9 @@ function getFileNameColor(fileName: string): string {
     lower.endsWith('.env') ||
     lower.endsWith('.config') ||
     lower.endsWith('.conf') ||
+    lower.endsWith('.cfg') ||
+    lower.endsWith('.service') ||
+    lower.endsWith('.repo') ||
     lower.endsWith('.properties')
   ) {
     return 'text-amber-300 font-medium';
@@ -71,20 +83,25 @@ function getFileNameColor(fileName: string): string {
     return 'text-indigo-300';
   }
 
-  // 依赖锁定、压缩包与包管理工件：浅玫红 / 珊瑚橙
+  // 依赖锁定、压缩包与镜像包：浅玫红 / 珊瑚橙
   if (
     lower.endsWith('.lock') ||
     lower.endsWith('.zip') ||
     lower.endsWith('.tar') ||
     lower.endsWith('.gz') ||
+    lower.endsWith('.xz') ||
+    lower.endsWith('.bz2') ||
     lower.endsWith('.7z') ||
     lower.endsWith('.rar') ||
-    lower.endsWith('.tgz')
+    lower.endsWith('.tgz') ||
+    lower.endsWith('.rpm') ||
+    lower.endsWith('.deb') ||
+    lower.endsWith('.iso')
   ) {
-    return 'text-rose-300';
+    return 'text-rose-400 font-medium';
   }
 
-  // 隐藏文件与项目元数据配置 (.gitignore, .npmrc 等)：优雅柔和斜体
+  // 隐藏文件与项目元数据配置 (.gitignore, .bashrc 等)：柔和斜体
   if (lower.startsWith('.')) {
     return 'text-slate-400 italic';
   }
@@ -96,28 +113,47 @@ function getFileNameColor(fileName: string): string {
  * ANSI 标准 16 色与属性映射表
  */
 const ANSI_COLOR_MAP: Record<number, string> = {
-  30: 'text-slate-800',
+  30: 'text-slate-500',
   31: 'text-rose-400 font-medium',
   32: 'text-emerald-400 font-medium',
   33: 'text-amber-400 font-medium',
-  34: 'text-blue-400 font-medium',
+  34: 'text-cyan-400 font-semibold', // Linux ls 默认目录色 34 (深蓝在暗黑背景下升级为高对比青蓝)
   35: 'text-purple-400 font-medium',
-  36: 'text-cyan-400 font-medium',
+  36: 'text-cyan-300 font-medium',
   37: 'text-slate-200',
   90: 'text-slate-500',
-  91: 'text-rose-300',
-  92: 'text-emerald-300',
-  93: 'text-amber-300',
-  94: 'text-sky-300',
-  95: 'text-purple-300',
-  96: 'text-cyan-300',
+  91: 'text-rose-300 font-medium',
+  92: 'text-emerald-300 font-semibold',
+  93: 'text-amber-300 font-medium',
+  94: 'text-sky-300 font-bold',
+  95: 'text-purple-300 font-medium',
+  96: 'text-cyan-300 font-semibold',
   97: 'text-white font-semibold',
 };
 
 /**
- * 解析带有原生 ANSI 转义色彩序列的行 (Cargo, Git, Vite, Docker 等)
+ * 256 色常用索引映射表
  */
-function parseAnsiLine(line: string): React.ReactNode[] | null {
+function mapAnsi256Color(idx: number): string {
+  if (idx === 0) return 'text-slate-500';
+  if (idx === 1 || idx === 9 || idx === 160 || idx === 196) return 'text-rose-400 font-medium';
+  if (idx === 2 || idx === 10 || idx === 34 || idx === 40 || idx === 46 || idx === 82) return 'text-emerald-400 font-semibold';
+  if (idx === 3 || idx === 11 || idx === 178 || idx === 214 || idx === 220 || idx === 226) return 'text-amber-300 font-medium';
+  if (idx === 4 || idx === 12 || idx === 27 || idx === 33 || idx === 39 || idx === 45 || idx === 75) return 'text-cyan-300 font-bold';
+  if (idx === 5 || idx === 13 || idx === 135 || idx === 141 || idx === 201) return 'text-purple-300 font-medium';
+  if (idx === 6 || idx === 14 || idx === 44 || idx === 51 || idx === 87) return 'text-cyan-300 font-medium';
+  if (idx >= 232 && idx <= 246) return 'text-slate-400';
+  return 'text-sky-300';
+}
+
+/**
+ * 解析带有原生 ANSI 转义色彩序列的行 (ls --color=always, grep --color=always, Cargo, Git, Docker 等)
+ */
+function parseAnsiLine(rawLine: string): React.ReactNode[] | null {
+  if (!rawLine.includes('\x1b[')) return null;
+
+  // 清理非色彩类的控制序列 (如 \x1b[K 清除行尾、\x1b[?25h 光标控制等)
+  const line = rawLine.replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, '');
   if (!line.includes('\x1b[')) return null;
 
   const regex = /\x1b\[([0-9;]*)m/g;
@@ -136,7 +172,7 @@ function parseAnsiLine(line: string): React.ReactNode[] | null {
       const classes = [
         currentColor || 'text-slate-200',
         isBold ? 'font-bold' : '',
-        isDim ? 'opacity-70' : '',
+        isDim ? 'opacity-75' : '',
         isItalic ? 'italic' : '',
         isUnderline ? 'underline' : '',
       ]
@@ -150,26 +186,43 @@ function parseAnsiLine(line: string): React.ReactNode[] | null {
       );
     }
 
-    const codeStr = match[1] || '0';
-    const codes = codeStr.split(';').map((c) => parseInt(c, 10));
-
-    for (const code of codes) {
-      if (code === 0) {
-        currentColor = undefined;
-        isBold = false;
-        isDim = false;
-        isItalic = false;
-        isUnderline = false;
-      } else if (code === 1) {
-        isBold = true;
-      } else if (code === 2) {
-        isDim = true;
-      } else if (code === 3) {
-        isItalic = true;
-      } else if (code === 4) {
-        isUnderline = true;
-      } else if (ANSI_COLOR_MAP[code]) {
-        currentColor = ANSI_COLOR_MAP[code];
+    const codeStr = match[1];
+    if (!codeStr || codeStr === '0' || codeStr === '00') {
+      currentColor = undefined;
+      isBold = false;
+      isDim = false;
+      isItalic = false;
+      isUnderline = false;
+    } else {
+      const codes = codeStr.split(';').map((c) => parseInt(c, 10));
+      let i = 0;
+      while (i < codes.length) {
+        const code = codes[i];
+        if (code === 0) {
+          currentColor = undefined;
+          isBold = false;
+          isDim = false;
+          isItalic = false;
+          isUnderline = false;
+        } else if (code === 1) {
+          isBold = true;
+        } else if (code === 2) {
+          isDim = true;
+        } else if (code === 3) {
+          isItalic = true;
+        } else if (code === 4) {
+          isUnderline = true;
+        } else if (code === 38 && codes[i + 1] === 5 && codes[i + 2] !== undefined) {
+          currentColor = mapAnsi256Color(codes[i + 2]);
+          i += 2;
+        } else if (code === 38 && codes[i + 1] === 2) {
+          i += 4;
+        } else if (code === 48 && codes[i + 1] === 5) {
+          i += 2;
+        } else if (ANSI_COLOR_MAP[code]) {
+          currentColor = ANSI_COLOR_MAP[code];
+        }
+        i++;
       }
     }
 
@@ -181,7 +234,7 @@ function parseAnsiLine(line: string): React.ReactNode[] | null {
     const classes = [
       currentColor || 'text-slate-200',
       isBold ? 'font-bold' : '',
-      isDim ? 'opacity-70' : '',
+      isDim ? 'opacity-75' : '',
       isItalic ? 'italic' : '',
       isUnderline ? 'underline' : '',
     ]
@@ -199,10 +252,104 @@ function parseAnsiLine(line: string): React.ReactNode[] | null {
 }
 
 /**
+ * 对一行中特定运维关键字/网络状态/IP/百分比进行无损分词着色（100% 保留原有空格与列对齐）
+ */
+function colorizeTokensInline(line: string): React.ReactNode {
+  const tokenRegex =
+    /(\b(?:LISTEN|LISTENING|ESTABLISHED|ESTAB|CONNECTED|RUNNING|ACTIVE|OK|SUCCESS|ONLINE)\b|\b(?:TIME_WAIT|CLOSE_WAIT|SYN_SENT|SYN_RECV|FIN_WAIT1|FIN_WAIT2|UNCONN|WARNING|WARN)\b|\b(?:FAILED|ERROR|DEAD|INACTIVE|REFUSED|UNREACHABLE|DISCONNECTED|CLOSED)\b|\b(?:tcp6?|udp6?|icmp6?|unix|raw)\b|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?\b|\b\d+(?:\.\d+)?%\b)/gi;
+
+  const parts = line.split(tokenRegex);
+  if (parts.length <= 1) {
+    return line || ' ';
+  }
+
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    const upper = part.toUpperCase();
+    if (
+      upper === 'LISTEN' ||
+      upper === 'LISTENING' ||
+      upper === 'ESTABLISHED' ||
+      upper === 'ESTAB' ||
+      upper === 'CONNECTED' ||
+      upper === 'RUNNING' ||
+      upper === 'ACTIVE' ||
+      upper === 'OK' ||
+      upper === 'SUCCESS' ||
+      upper === 'ONLINE'
+    ) {
+      return (
+        <span key={idx} className="text-emerald-400 font-semibold">
+          {part}
+        </span>
+      );
+    }
+    if (
+      upper === 'TIME_WAIT' ||
+      upper === 'CLOSE_WAIT' ||
+      upper === 'SYN_SENT' ||
+      upper === 'SYN_RECV' ||
+      upper === 'FIN_WAIT1' ||
+      upper === 'FIN_WAIT2' ||
+      upper === 'UNCONN' ||
+      upper === 'WARNING' ||
+      upper === 'WARN'
+    ) {
+      return (
+        <span key={idx} className="text-amber-400 font-medium">
+          {part}
+        </span>
+      );
+    }
+    if (
+      upper === 'FAILED' ||
+      upper === 'ERROR' ||
+      upper === 'DEAD' ||
+      upper === 'INACTIVE' ||
+      upper === 'REFUSED' ||
+      upper === 'UNREACHABLE' ||
+      upper === 'DISCONNECTED' ||
+      upper === 'CLOSED'
+    ) {
+      return (
+        <span key={idx} className="text-rose-400 font-semibold">
+          {part}
+        </span>
+      );
+    }
+    if (/^(tcp6?|udp6?|icmp6?|unix|raw)$/i.test(part)) {
+      return (
+        <span key={idx} className="text-purple-300 font-medium">
+          {part}
+        </span>
+      );
+    }
+    if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?$/.test(part)) {
+      return (
+        <span key={idx} className="text-sky-300 font-medium">
+          {part}
+        </span>
+      );
+    }
+    if (/^\d+(?:\.\d+)?%$/.test(part)) {
+      const val = parseFloat(part);
+      const pctColor =
+        val >= 85 ? 'text-rose-400 font-bold' : val >= 70 ? 'text-amber-400 font-semibold' : 'text-emerald-400 font-medium';
+      return (
+        <span key={idx} className={pctColor}>
+          {part}
+        </span>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+/**
  * 格式化单行通用终端命令输出（100% 绝对保护原生所有空格和对齐）
  */
 function colorizeLine(line: string, index: number): React.ReactNode {
-  // 0. 原生 ANSI 转义序列解析 (支持 Cargo, Vite, Docker, Git 等原生输出)
+  // 0. 原生 ANSI 转义序列解析 (支持 ls --color=always, grep, Cargo, Vite, Docker, Git 等原生输出)
   const ansiElements = parseAnsiLine(line);
   if (ansiElements) {
     return (
@@ -212,7 +359,59 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 1. 目录标题路径: "Directory: C:\..." 或 "目录: C:\..."
+  // 1. Linux ls -l / ll 顶部汇总行: "total 128" 或 "总用量 128"
+  const totalMatch = line.match(/^(\s*(?:total|总用量)\s+)(\d+[KMGTPB]?\s*)$/i);
+  if (totalMatch) {
+    return (
+      <div key={index} className="leading-relaxed whitespace-pre font-mono select-text">
+        <span className="text-slate-400">{totalMatch[1]}</span>
+        <span className="text-amber-300 font-semibold">{totalMatch[2]}</span>
+      </div>
+    );
+  }
+
+  // 2. Linux ls -la / ll 行匹配（支持 SELinux 的 '.' / '+' 标志位、特殊权限位 s/t 及软链接 ->）
+  const linuxLsMatch = line.match(
+    /^([ \t]*([dlcbsp-])[rwxstST-]{9}[.+@]?)([ \t]+\d+[ \t]+\S+[ \t]+\S+[ \t]+)([0-9.,]+[KMGTPB]?[ \t]+)(\S+[ \t]+\S+[ \t]+\S+[ \t]+)(.+)$/
+  );
+  if (linuxLsMatch) {
+    const [, permPart, fileType, ownerPart, sizePart, datePart, namePart] = linuxLsMatch;
+    const isDir = fileType === 'd';
+    const isLink = fileType === 'l';
+    const isExec = !isDir && !isLink && permPart.includes('x');
+
+    const permColor = isDir
+      ? 'text-cyan-400 font-medium'
+      : isLink
+      ? 'text-purple-400 font-medium'
+      : isExec
+      ? 'text-emerald-400'
+      : 'text-slate-400';
+
+    return (
+      <div key={index} className="leading-relaxed whitespace-pre font-mono select-text">
+        <span className={permColor}>{permPart}</span>
+        <span className="text-slate-400">{ownerPart}</span>
+        <span className="text-amber-300">{sizePart}</span>
+        <span className="text-slate-400">{datePart}</span>
+        {isDir ? (
+          <span className="text-cyan-300 font-bold">{namePart}</span>
+        ) : isLink && namePart.includes(' -> ') ? (
+          <>
+            <span className="text-purple-300 font-semibold">{namePart.split(' -> ')[0]}</span>
+            <span className="text-slate-500">{' -> '}</span>
+            <span className="text-cyan-300 font-medium">{namePart.split(' -> ').slice(1).join(' -> ')}</span>
+          </>
+        ) : isExec ? (
+          <span className="text-emerald-400 font-semibold">{namePart}</span>
+        ) : (
+          <span className={getFileNameColor(namePart)}>{namePart}</span>
+        )}
+      </div>
+    );
+  }
+
+  // 3. Windows PowerShell 目录标题路径: "Directory: C:\..." 或 "目录: C:\..."
   const dirHeaderMatch = line.match(/^(\s*)(Directory|目录):\s*(.+)$/i);
   if (dirHeaderMatch) {
     return (
@@ -223,16 +422,26 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 2. 表头行: "Mode   LastWriteTime   Length Name"
-  if (/^\s*Mode\s+LastWriteTime\s+Length\s+Name\s*$/i.test(line)) {
+  // 4. 经典系统监控/网络命令表头行 (df -h, free -h, ps aux, netstat, ss, PowerShell Mode)
+  if (
+    /^\s*Mode\s+LastWriteTime\s+Length\s+Name\s*$/i.test(line) ||
+    /^\s*(?:Filesystem|文件系统)\s+(?:Size|容量|1K-blocks|1M-blocks)/i.test(line) ||
+    /^\s*USER\s+PID\s+%CPU\s+%MEM/i.test(line) ||
+    /^\s*PID\s+USER\s+PR\s+NI\s+VIRT/i.test(line) ||
+    /^\s*total\s+used\s+free\s+shared/i.test(line) ||
+    /^\s*(?:Proto|Netid)\s+(?:Recv-Q|State)\s+/i.test(line)
+  ) {
     return (
-      <div key={index} className="text-slate-400 font-semibold border-b border-slate-700/60 pb-0.5 leading-relaxed whitespace-pre font-mono select-text">
+      <div
+        key={index}
+        className="text-cyan-300 font-semibold border-b border-slate-800/80 pb-0.5 leading-relaxed whitespace-pre font-mono select-text"
+      >
         {line}
       </div>
     );
   }
 
-  // 3. 分割线: "----   -------------   ------ ----"
+  // 5. 分割线: "----   -------------   ------ ----"
   if (/^[-=\s]{10,}$/.test(line)) {
     return (
       <div key={index} className="text-slate-600 select-none leading-tight py-0.5 whitespace-pre font-mono">
@@ -241,8 +450,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 4. PowerShell 目录项: Mode 以 'd' 开头 (如 "d-----", "d-r---", "d----l")
-  // 关键：严格保持 mode 与日期、日期与目录名之间的所有原生空格！
+  // 6. PowerShell 目录项: Mode 以 'd' 开头 (如 "d-----", "d-r---", "d----l")
   const pwshDirMatch = line.match(/^([ \t]*d[a-zA-Z-]{4,6})([ \t]+\d{4}[-/]\d{2}[-/]\d{2}[ \t]+\d{1,2}:\d{2}[ \t]+)(.+)$/);
   if (pwshDirMatch) {
     const [, modePart, datePart, name] = pwshDirMatch;
@@ -255,9 +463,10 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 5. PowerShell 文件项: Mode 以 '-' 开头 (如 "-a----", "-a--s", "la---")
-  // 结构: Mode+空格+日期+空格 + 文件长度 + 空格 + 文件名
-  const pwshFileMatch = line.match(/^([ \t]*-[a-zA-Z-]{4,6}[ \t]+\d{4}[-/]\d{2}[-/]\d{2}[ \t]+\d{1,2}:\d{2}[ \t]+)(\d+)([ \t]+)(.+)$/);
+  // 7. PowerShell 文件项: Mode 以 '-' 开头
+  const pwshFileMatch = line.match(
+    /^([ \t]*-[a-zA-Z-]{4,6}[ \t]+\d{4}[-/]\d{2}[-/]\d{2}[ \t]+\d{1,2}:\d{2}[ \t]+)(\d+)([ \t]+)(.+)$/
+  );
   if (pwshFileMatch) {
     const [, prefixPart, length, spacePart, fileName] = pwshFileMatch;
     const nameColor = getFileNameColor(fileName);
@@ -271,32 +480,92 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 6. Linux ls -la 目录项 (d 开头，保持原有排版格式)
-  const linuxDirMatch = line.match(/^([ \t]*d[rwx-]{9}[ \t]+.+?[ \t]+)([^ \t]+)$/);
-  if (linuxDirMatch) {
-    const [, prefix, dirName] = linuxDirMatch;
+  // 8. Linux / Windows Ping 实时响应与统计高亮 (兼容 Linux "time=0.452 ms" 带小数点与空格格式)
+  if (
+    /\b(?:icmp_seq|ttl|time)=/i.test(line) ||
+    line.includes('时间=') ||
+    line.includes('时间<') ||
+    /^PING\s+\S+/i.test(line) ||
+    /packets transmitted/i.test(line) ||
+    /^rtt min\/avg\/max/i.test(line)
+  ) {
+    const pingParts = line.split(
+      /(time=[0-9.<]+\s*ms|时间[=<][0-9.]+\s*ms|icmp_seq=\d+|ttl=\d+|TTL=\d+|\b\d{1,3}(?:\.\d{1,3}){3}\b|\b\d+(?:\.\d+)?%\s*packet loss)/gi
+    );
     return (
       <div key={index} className="leading-relaxed whitespace-pre font-mono select-text">
-        <span className="text-slate-400">{prefix}</span>
-        <span className="text-cyan-300 font-bold">{dirName}</span>
+        {pingParts.map((p, pIdx) => {
+          if (!p) return null;
+          if (/^(time=[0-9.<]+\s*ms|时间[=<][0-9.]+\s*ms)$/i.test(p)) {
+            return (
+              <span key={pIdx} className="text-emerald-400 font-bold">
+                {p}
+              </span>
+            );
+          }
+          if (/^icmp_seq=\d+$/i.test(p)) {
+            return (
+              <span key={pIdx} className="text-cyan-300 font-medium">
+                {p}
+              </span>
+            );
+          }
+          if (/^ttl=\d+$/i.test(p)) {
+            return (
+              <span key={pIdx} className="text-purple-300 font-medium">
+                {p}
+              </span>
+            );
+          }
+          if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(p)) {
+            return (
+              <span key={pIdx} className="text-amber-300 font-semibold">
+                {p}
+              </span>
+            );
+          }
+          if (/packet loss/i.test(p)) {
+            const isZeroLoss = p.startsWith('0%');
+            return (
+              <span key={pIdx} className={isZeroLoss ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                {p}
+              </span>
+            );
+          }
+          return (
+            <span key={pIdx} className="text-slate-200">
+              {p}
+            </span>
+          );
+        })}
       </div>
     );
   }
 
-  // Linux ls -la 文件项 (- 开头)
-  const linuxFileMatch = line.match(/^([ \t]*-[rwx-]{9}[ \t]+.+?[ \t]+)([^ \t]+)$/);
-  if (linuxFileMatch) {
-    const [, prefix, fileName] = linuxFileMatch;
-    const nameColor = getFileNameColor(fileName);
+  // 9. Linux free -h 内存统计行 (Mem: / Swap: / 内存：/ 交换：)
+  const freeMatch = line.match(/^(\s*(?:Mem|Swap|内存|交换)[:：])(\s+.+)$/i);
+  if (freeMatch) {
+    const [, label, rest] = freeMatch;
+    const valParts = rest.split(/(\b\d+(?:\.\d+)?[BKMGTPEi]+\b)/g);
     return (
       <div key={index} className="leading-relaxed whitespace-pre font-mono select-text">
-        <span className="text-slate-400">{prefix}</span>
-        <span className={nameColor}>{fileName}</span>
+        <span className="text-cyan-400 font-bold">{label}</span>
+        {valParts.map((vp, i) =>
+          /^\d+(?:\.\d+)?[BKMGTPEi]+$/.test(vp) ? (
+            <span key={i} className="text-emerald-300 font-medium">
+              {vp}
+            </span>
+          ) : (
+            <span key={i} className="text-slate-300">
+              {vp}
+            </span>
+          )
+        )}
       </div>
     );
   }
 
-  // 7. Git 命令语义着色 (git status, git branch, git log)
+  // 10. Git 命令语义着色 (git status, git branch, git log)
   if (line.startsWith('On branch ') || line.startsWith('位于分支 ')) {
     const branchName = line.replace(/^(On branch|位于分支)\s*/, '');
     return (
@@ -328,34 +597,14 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 8. 网络命令高亮 (ping, ipconfig, netstat) - 严格保持空格与原有格式
-  if (line.includes('time=') || line.includes('时间=')) {
-    const parts = line.split(/(time=\d+ms|时间=\d+ms)/);
-    return (
-      <div key={index} className="leading-relaxed whitespace-pre font-mono select-text">
-        {parts.map((p, pIdx) => {
-          if (/^time=\d+ms|时间=\d+ms$/.test(p)) {
-            return <span key={pIdx} className="text-emerald-400 font-semibold">{p}</span>;
-          }
-          return <span key={pIdx} className="text-slate-300">{p}</span>;
-        })}
-      </div>
-    );
-  }
-  if (line.includes('LISTENING') || line.includes('ESTABLISHED')) {
-    return (
-      <div key={index} className="leading-relaxed whitespace-pre font-mono select-text">
-        <span className="text-slate-200">{line}</span>
-      </div>
-    );
-  }
-
-  // 9. 异常与报错信息高亮
+  // 11. 异常与报错信息高亮
   if (
     line.includes('Error:') ||
     line.includes('Exception:') ||
     line.includes('CategoryInfo') ||
     line.includes('FullyQualifiedErrorId') ||
+    line.includes('command not found') ||
+    line.includes('No such file or directory') ||
     line.includes('无法将') ||
     line.includes('找不到路径') ||
     line.includes('拒绝访问') ||
@@ -368,19 +617,10 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 10. 成功或强调指示
-  if (line.includes('✓') || line.includes('Success') || line.includes('成功')) {
-    return (
-      <div key={index} className="text-emerald-400 leading-relaxed font-mono whitespace-pre select-text">
-        {line}
-      </div>
-    );
-  }
-
-  // 11. 常规普通文本行（保留 100% 原始缩进与空格）
+  // 12. 通用行内分词着色 (自动高亮网络状态 LISTEN/ESTAB、IP 地址、百分比、systemd 状态等，同时 100% 保护原始空格)
   return (
     <div key={index} className="text-slate-200 leading-relaxed font-mono whitespace-pre select-text">
-      {line || ' '}
+      {colorizeTokensInline(line)}
     </div>
   );
 }

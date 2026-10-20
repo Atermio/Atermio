@@ -162,6 +162,35 @@ const isLatestActiveReview =
 
 ---
 
+### 7. 会话管理器与多协议远程控制引擎 (Session Management & Multi-Protocol Remote Engine)
+
+AITerminal 对标 Xshell、SecureCRT、MobaXterm 构建了企业级会话资产管理器与底层通信架构：
+
+```
++-----------------------------------------------------------------------------------+
+|                            AITerminal 会话与凭据管理中心                           |
+|  - 分组管理 (Session Groups): 默认分组 / Linux 服务器 / 核心交换机 / 串口调试设备   |
+|  - 凭据管理 (Credentials): 用户名 / 密码记忆 / 公私钥文件 (id_rsa) / 8-N-1 串口规范  |
++-----------------------------------------+-----------------------------------------+
+                                          | 分发执行
+               +--------------------------+--------------------------+
+               |                          |                          |
+    [Local PowerShell / Bash]     [SSH / Telnet 远程协议栈]    [Serial 串口通信引擎]
+    - Windows ConPTY / UTF-8     - OpenSSH / TCP IAC 协商    - serialport 跨平台驱动
+    - 本地磁盘路径动态补全         - 远程 Linux 服务器集群      - 物理 COM / USB UART
+```
+
+1. **会话分组与持久化 (Session Tree & Groups)**：
+   - 侧边栏双轨架构：上半区为**工作区活跃标签页 (Active Tabs)**，下半区为**持久化会话树 (Session Tree)**；
+   - 分组支持自由新建、重命名、删除（级联迁移至默认分组）与折叠/展开；
+   - 保存的会话支持单击/双击直连工作区、在线编辑账号密码参数、克隆副本与移除。
+2. **多协议远程控制通信引擎 (Rust Remote Engine)**：
+   - **Serial 串口直连引擎**：底层基于 Rust `serialport` 异步库，提供 `list_serial_ports` 动态扫描宿主机当前可用的物理/虚拟 COM 口，并按 8 数据位、1 停止位、无校验（8-N-1）与自定义波特率（9600、115200 等）向串口发送指令与拉取设备回显；
+   - **Telnet 网络会话引擎**：基于 Rust `TcpStream` 实现网络流控制，内置 Telnet IAC（0xFF）基本协商状态机，自动响应终端模式并支持用户名/密码交互登录与命令下发；
+   - **SSH 远程会话引擎**：集成 OpenSSH 客户端，支持指定端口、私钥路径（`-i`）、免密认证与批处理命令执行，实现远程主机无缝运维。
+
+---
+
 ## 四、核心系统时序流程图 (Sequence Diagram)
 
 ```mermaid
