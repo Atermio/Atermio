@@ -427,11 +427,18 @@ impl PtyManager {
         // 激活目标数据事件路由
         *standby.active_target_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_id.to_string());
 
-        // 发送启动命令：记录历史、切换目录、exec 直接执行目标程序（如 vim / top），避免 clear 发送 \x1b[3J 破坏终端历史滚动回退区
+        // 发送启动命令：设置环境终端尺寸、记录历史、切换目录
+        // 关键：对于包含管道符 `|` 的命令（如 cat file | more），不可使用 exec 破坏管道，使用 `; exit $?` 在管道退出后自动终结通道
+        // 对于单体程序（如 vim / top / ssh / more file），直接 exec 替换进程，秒级响应且零残余进程
         let cd_part = match cwd.map(str::trim) {
             Some(d) if !d.is_empty() && d != "~" => format!("cd '{}' 2>/dev/null; ", d.replace('\'', "'\\''")),
             _ => String::new(),
         };
+        let env_part = format!(
+            "export LINES={} COLUMNS={} TERM=xterm-256color; ",
+            rows.max(5),
+            cols.max(20)
+        );
         let escaped_hist = command.trim().replace('\'', "'\\''");
         let hist_part = if !escaped_hist.is_empty() && !escaped_hist.contains('\n') {
             format!(
@@ -441,7 +448,18 @@ impl PtyManager {
         } else {
             String::new()
         };
-        let exec_cmd = format!("{}{}exec {}\n", cd_part, hist_part, command);
+        let is_nested_session = command.starts_with("ssh ")
+            || command.starts_with("telnet ")
+            || command.starts_with("sftp ")
+            || command.starts_with("ftp ")
+            || command.starts_with("su ")
+            || command == "su";
+        let run_part = if command.contains('|') || is_nested_session {
+            format!("{}; exit $?", command)
+        } else {
+            format!("exec {}", command)
+        };
+        let exec_cmd = format!("{}{}{}{}\n", cd_part, env_part, hist_part, run_part);
         if standby.writer.write_all(exec_cmd.as_bytes()).is_err() {
             return false;
         }

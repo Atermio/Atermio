@@ -90,7 +90,18 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     term.open(host);
     termRef.current = term;
     fitRef.current = fit;
+    // 打开终端后立即强制聚焦，防止焦点遗留在外层输入框或被浏览器抢走
+    const ensureFocus = () => {
+      if (disposed || exited) return;
+      term.focus();
+    };
+    ensureFocus();
+    requestAnimationFrame(ensureFocus);
+    setTimeout(ensureFocus, 50);
+    setTimeout(ensureFocus, 150);
 
+    // 仅针对 top 命令（含 sudo top）预填前序历史输出到 normal buffer，使其支持向上翻滚查看前序历史
+    // 其余程序（more、less、man、ssh、vim、watch 等）绝不注入历史，确保 normal buffer 从第 0 行开始且视口与分页精准
     if (isTop && initialHistory) {
       term.write(initialHistory.replace(/\r?\n/g, '\r\n') + '\r\n\r\n');
     }
@@ -140,6 +151,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
 
     const dataSub = term.onData((data) => {
       if (exited) return;
+      // 关键：用户敲击键盘时（如按空格、回车翻页或输入密码），自动将视口对齐到底部最新输出
+      term.scrollToBottom();
       invoke('write_pty', { id, data }).catch(() => {});
     });
     const resizeSub = term.onResize(({ cols, rows }) => {
@@ -150,9 +163,10 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     const finish = (code: number) => {
       if (exited) return;
       exited = true;
-      const isFullScreen = /^(top|watch|htop|atop|btop|vim|vi|nano|less|more|man)\b/i.test(command.trim());
-      if (isFullScreen) {
-        // 全屏程序退出时与原生 Linux 终端一致，不向终端主滚动视图追加遗留画面
+      // 仅全屏独占且清理屏幕的 TUI 程序（vim/watch/htop）退出时不向终端主滚动视图追加遗留画面
+      // more/less/ssh/man/git/apt 等命令退出后必须完整保留输出内容，与原生终端行为一致
+      const isAlternateScreenExclusive = /^(top|watch|htop|atop|btop|vim|vi|nano|micro|emacs|tmux|screen)\b/i.test(command.trim());
+      if (isAlternateScreenExclusive) {
         onExitRef.current(code, '');
         return;
       }
@@ -203,11 +217,22 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     };
     start();
 
+    // 全局键盘事件兜底：若焦点短暂滑落至 body 或宿主外层，按下任意键自动拉回 xterm 辅助输入区
+    const handleGlobalKeyDown = (_ev: KeyboardEvent) => {
+      if (disposed || exited) return;
+      const active = document.activeElement;
+      if (!active || active === document.body || active === host || active.tagName === 'BODY') {
+        term.focus();
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown, true);
+
     const ro = new ResizeObserver(() => safeFit());
     ro.observe(host);
 
     return () => {
       disposed = true;
+      window.removeEventListener('keydown', handleGlobalKeyDown, true);
       ro.disconnect();
       unlisteners.forEach((u) => u());
       dataSub.dispose();
@@ -239,16 +264,20 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
 
   return (
     <div
-      className="absolute inset-0 z-40 bg-[#090d16] px-2 py-1.5"
-      // 阻止冒泡：避免外层容器点击时把焦点抢回到命令输入框，或弹出外层右键菜单
+      className="absolute inset-0 z-40 bg-[#090d16] px-2 py-1.5 outline-none focus:outline-none"
+      // 阻止冒泡与默认行为：避免外层容器点击时把焦点抢回到命令输入框，或浏览器将焦点挪走
       onClick={(e) => {
         e.stopPropagation();
         termRef.current?.focus();
       }}
-      onMouseDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        termRef.current?.focus();
+      }}
       onWheel={(e) => {
-        if (isTop && termRef.current) {
-          // top 专属滚轮增强：向上滚轮平滑滚动到历史记录，向下滚动返回最新看板
+        if (termRef.current) {
+          // 在普通屏与历史缓冲区中平滑滚动（top, more, less, man, 普通历史命令等）
           e.preventDefault();
           e.stopPropagation();
           const lines = e.deltaY > 0 ? 3 : -3;

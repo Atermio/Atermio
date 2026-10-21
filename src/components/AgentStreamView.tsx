@@ -530,6 +530,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
    * 只有在未选中文本且未点击按钮时，才安全聚焦输入框，绝不触发意外滚动
    */
   const handleContainerClick = (e: React.MouseEvent) => {
+    // 若当前正在运行全屏交互式程序（如 more、ssh、vim、top 等），点击绝不抢夺焦点回输入框！
+    if (activeInteractiveSession) return;
     if (isSnippetsOpen) return;
     const sel = window.getSelection();
     if (sel && sel.toString().length > 0) {
@@ -623,7 +625,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const handleCancelExecution = async (blockId: string) => {
     if (activeInteractiveSession && activeInteractiveSession.id === blockId) {
       try {
-        await invoke('pty_write', { id: blockId, data: '\x03' });
+        await invoke('write_pty', { id: blockId, data: '\x03' });
       } catch (err) {
         console.error('PTY SIGINT error:', err);
       }
@@ -1072,6 +1074,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       const initialHistory = historyLines.join('\r\n');
 
+      inputRef.current?.blur();
       setActiveInteractiveSession({
         id: ptyId,
         command: actualCmd,
@@ -2334,8 +2337,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 ref={inputRef as React.RefObject<HTMLInputElement>}
                 type="password"
                 value={input}
+                disabled={isBusy || !!activeInteractiveSession}
                 onChange={(e) => {
-                  if (isBusy) return;
+                  if (isBusy || !!activeInteractiveSession) return;
                   setInput(e.target.value);
                   lastTabTimeRef.current = 0;
                   lastTabCandidatesRef.current = [];
@@ -2344,7 +2348,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   setSelectedCandidateIndex(-1);
                 }}
                 onKeyDown={handleKeyDown}
-                readOnly={isBusy}
+                readOnly={isBusy || !!activeInteractiveSession}
                 className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 pt-0.5"
                 placeholder="请输入登录密码..."
                 autoFocus
@@ -2355,8 +2359,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 ref={inputRef as React.RefObject<HTMLTextAreaElement>}
                 rows={1}
                 value={input}
+                disabled={isBusy || loginPromptStage === 'authenticating' || !!activeInteractiveSession}
                 onChange={(e) => {
-                  if (isBusy || loginPromptStage === 'authenticating') return;
+                  if (isBusy || loginPromptStage === 'authenticating' || !!activeInteractiveSession) return;
                   setInput(e.target.value);
                   e.target.style.height = 'auto';
                   e.target.style.height = `${e.target.scrollHeight}px`;

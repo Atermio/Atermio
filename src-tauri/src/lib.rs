@@ -156,7 +156,7 @@ fn prewarm_interactive_session(
     if session.session_type == "ssh" {
         let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
             &session,
-            "export TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; (exec bash --norc 2>/dev/null || exec sh 2>/dev/null)",
+            "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; (exec bash -i --norc 2>/dev/null || exec bash --norc 2>/dev/null || exec sh 2>/dev/null)",
         );
         state.prewarm_ssh_pty(app, session.id, prog, args, envs, cleanup);
     }
@@ -202,7 +202,7 @@ fn spawn_interactive_command(
             std::thread::spawn(move || {
                 let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
                     &sess_prewarm,
-                    "export TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; (exec bash --norc 2>/dev/null || exec sh 2>/dev/null)",
+                    "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; (exec bash -i --norc 2>/dev/null || exec bash --norc 2>/dev/null || exec sh 2>/dev/null)",
                 );
                 state_prewarm.prewarm_ssh_pty(app_prewarm, sess_prewarm.id, prog, args, envs, cleanup);
             });
@@ -223,12 +223,23 @@ fn spawn_interactive_command(
         } else {
             String::new()
         };
-        let remote_cmd = format!(
-            "{}{}export TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; exec {}",
-            cd_part,
-            hist_part,
-            command
+        let env_part = format!(
+            "export LINES={} COLUMNS={} TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; ",
+            rows.max(5),
+            cols.max(20)
         );
+        let is_nested_session = command.starts_with("ssh ")
+            || command.starts_with("telnet ")
+            || command.starts_with("sftp ")
+            || command.starts_with("ftp ")
+            || command.starts_with("su ")
+            || command == "su";
+        let run_part = if command.contains('|') || is_nested_session {
+            format!("{}; exit $?", command)
+        } else {
+            format!("exec {}", command)
+        };
+        let remote_cmd = format!("{}{}{}{}", cd_part, hist_part, env_part, run_part);
         let (program, args, envs, cleanup) = build_ssh_pty_args_and_envs(&sess, &remote_cmd);
         return state.spawn_program(app, id, cols, rows, program, args, envs, None, cleanup);
     }
