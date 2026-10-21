@@ -35,12 +35,15 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const isUserScrolledUpRef = useRef(false);
+  const pendingPtyChunksRef = useRef<string[]>([]);
+  const performScrollRef = useRef<(deltaY: number, lineCount?: number) => void>(() => {});
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
 
-  // 仅针对 top 命令（含 sudo top）预填前序历史输出到 normal buffer，使其支持向上翻滚查看前序历史
-  // 其余全屏程序（watch、vim、htop、nano 等）严格遵循原生 Linux 行为，进入独占备用屏幕且不滚动历史
-  const isTop = /^(sudo(\s+-[a-zA-Z]+(\s+\S+)?)*\s+)?top\b/i.test(command.trim());
+  // 仅针对 top/htop 命令（含 sudo top）预填前序历史输出到 normal buffer，使其支持向上翻滚查看前序历史
+  // 其余全屏程序（watch、vim、nano 等）严格遵循原生 Linux 行为，进入独占备用屏幕且不滚动历史
+  const isTop = /^(sudo(\s+-[a-zA-Z]+(\s+\S+)?)*\s+)?(top|htop)\b/i.test(command.trim());
 
   useEffect(() => {
     const host = hostRef.current;
@@ -100,12 +103,6 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     setTimeout(ensureFocus, 50);
     setTimeout(ensureFocus, 150);
 
-    // 仅针对 top 命令（含 sudo top）预填前序历史输出到 normal buffer，使其支持向上翻滚查看前序历史
-    // 其余程序（more、less、man、ssh、vim、watch 等）绝不注入历史，确保 normal buffer 从第 0 行开始且视口与分页精准
-    if (isTop && initialHistory) {
-      term.write(initialHistory.replace(/\r?\n/g, '\r\n') + '\r\n\r\n');
-    }
-
     const safeFit = () => {
       if (!host.clientWidth || !host.clientHeight) return;
       try {
@@ -115,6 +112,47 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       }
     };
     safeFit();
+
+    // 仅针对 top 命令（含 sudo top）预填前序历史输出到 normal buffer，使其支持向上翻滚查看前序历史
+    // 关键机制：在历史末尾追加 term.rows 个换行符，将历史行完整推入 scrollback 缓冲区，
+    // 从而防止 top 启动时的全屏重绘（\x1b[H\x1b[J）覆盖抹除视口内的前序历史行！
+    if (isTop && initialHistory) {
+      const historyFormatted = initialHistory.replace(/\r?\n/g, '\r\n');
+      const padRows = Math.max(term.rows || 24, 30);
+      term.write(historyFormatted + '\r\n' + '\r\n'.repeat(padRows), () => {
+        term.scrollToBottom();
+      });
+    } else {
+      const trimmedCmd = command.trim();
+      const isSshOrShell = /^(sudo(\s+-[a-zA-Z]+(\s+\S+)?)*\s+)?(ssh|sftp|telnet|ftp|su\b|sudo\s+-i|sudo\s+-s)/i.test(trimmedCmd);
+      if (isSshOrShell) {
+        term.write(`\x1b[90mConnecting: ${trimmedCmd} ...\x1b[0m\r\n\r\n`);
+      }
+    }
+
+    // 统一的平滑滚轮/翻页处理核心逻辑（支持 top/htop 顺滑查阅前序命令历史）
+    const performScroll = (deltaY: number, lineCount: number = 3) => {
+      if (!isTop || !termRef.current) return;
+      const term = termRef.current;
+
+      if (deltaY < 0) {
+        // 向上滚轮：向上顺滑翻阅前序命令与输出
+        term.scrollLines(-lineCount);
+        isUserScrolledUpRef.current = term.buffer.active.viewportY < term.buffer.active.baseY;
+      } else {
+        // 向下滚轮：向最新内容方向回滚
+        term.scrollLines(lineCount);
+        if (term.buffer.active.viewportY >= term.buffer.active.baseY) {
+          isUserScrolledUpRef.current = false;
+          // 视口已回到底部，立即刷新积压的最新 top live 画面
+          const chunks = pendingPtyChunksRef.current.splice(0);
+          if (chunks.length) {
+            term.write(chunks.join(''));
+          }
+        }
+      }
+    };
+    performScrollRef.current = performScroll;
 
     // 快捷键处理：Ctrl+C 复制/中断，Ctrl+V 粘贴，PageUp / PageDown 顺滑翻页
     term.attachCustomKeyEventHandler((ev) => {
@@ -136,23 +174,45 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
           .catch(() => {});
         return false;
       }
-      if (key === 'pageup') {
+      if (isTop && (key === 'pageup' || (ev.shiftKey && key === 'pageup'))) {
         ev.preventDefault();
-        term.scrollLines(-15);
+        performScroll(-1, Math.max(1, term.rows - 2));
         return false;
       }
-      if (key === 'pagedown') {
+      if (isTop && (key === 'pagedown' || (ev.shiftKey && key === 'pagedown'))) {
         ev.preventDefault();
-        term.scrollLines(15);
+        performScroll(1, Math.max(1, term.rows - 2));
         return false;
       }
       return true;
     });
 
+    const scrollSub = term.onScroll((newY) => {
+      if (isTop) {
+        isUserScrolledUpRef.current = newY < term.buffer.active.baseY;
+        if (!isUserScrolledUpRef.current && pendingPtyChunksRef.current.length > 0) {
+          const chunks = pendingPtyChunksRef.current.splice(0);
+          if (chunks.length) {
+            term.write(chunks.join(''));
+          }
+        }
+      }
+    });
+
     const dataSub = term.onData((data) => {
       if (exited) return;
-      // 关键：用户敲击键盘时（如按空格、回车翻页或输入密码），自动将视口对齐到底部最新输出
-      term.scrollToBottom();
+      if (isTop && isUserScrolledUpRef.current) {
+        // 用户交互（按键、退出等）：立即拉回底部并刷新最新看板
+        isUserScrolledUpRef.current = false;
+        term.scrollToBottom();
+        const chunks = pendingPtyChunksRef.current.splice(0);
+        if (chunks.length) {
+          term.write(chunks.join(''));
+        }
+      }
+      if (!isTop) {
+        term.scrollToBottom();
+      }
       invoke('write_pty', { id, data }).catch(() => {});
     });
     const resizeSub = term.onResize(({ cols, rows }) => {
@@ -185,14 +245,19 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         await listen<string>(`pty-data-${id}`, (e) => {
           let payload = e.payload;
           if (isTop) {
-            // 仅针对 top 拦截备用屏幕切换，使其停留在普通屏幕缓冲区并支持翻滚历史输出
-            // watch、vim 等命令则保持原生行为，使用备用屏幕，视口锁定
-            payload = payload.replace(/\x1b\[\?(1049|1047|47)[hl]/g, '');
-            // 关键：拦截 \x1b[3J（清空滚动历史回滚区），杜绝任何指令清空终端已注入的前序历史
-            payload = payload.replace(/\x1b\[3J/g, '');
-            // 关键：拦截鼠标捕获序列，确保滚轮始终用于平滑翻滚历史记录，避免被程序捕获为光标乱跳
-            payload = payload.replace(/\x1b\[\?100[0-6][hl]/g, '');
+            // 关键：拦截所有鼠标捕获模式序列，确保滚轮始终用于平滑翻滚历史记录，避免被程序捕获为光标乱跳
+            payload = payload.replace(/\x1b\[\?(?:9|100[0-7]|1015)[hl]/g, '');
+
+            if (isUserScrolledUpRef.current) {
+              // 用户正在主屏翻阅历史，将 top 的刷新帧暂存，切勿写入 normal 历史屏以免污染覆盖
+              pendingPtyChunksRef.current.push(payload);
+              if (pendingPtyChunksRef.current.length > 10) {
+                pendingPtyChunksRef.current.shift();
+              }
+              return;
+            }
           }
+
           term.write(payload);
         })
       );
@@ -227,14 +292,29 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     };
     window.addEventListener('keydown', handleGlobalKeyDown, true);
 
+    // 关键：在 capture 捕获阶段拦截鼠标滚轮，确保在 xterm.js 内部 stopPropagation 之前先行处理
+    // top 专属机制：滚轮向上切换到主屏 (normal buffer) 查阅命令历史，绝不污染重复 top 画面；滚轮向底部自动切回 live top 看板
+    const handleHostWheel = (e: WheelEvent) => {
+      if (isTop && termRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        performScroll(e.deltaY, 3);
+      }
+    };
+    host.addEventListener('wheel', handleHostWheel, { capture: true, passive: false });
+
+
     const ro = new ResizeObserver(() => safeFit());
     ro.observe(host);
 
     return () => {
       disposed = true;
+      host.removeEventListener('wheel', handleHostWheel, { capture: true });
       window.removeEventListener('keydown', handleGlobalKeyDown, true);
       ro.disconnect();
       unlisteners.forEach((u) => u());
+      scrollSub.dispose();
       dataSub.dispose();
       resizeSub.dispose();
       if (!exited) {
@@ -265,24 +345,21 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   return (
     <div
       className="absolute inset-0 z-40 bg-[#090d16] px-2 py-1.5 outline-none focus:outline-none"
-      // 阻止冒泡与默认行为：避免外层容器点击时把焦点抢回到命令输入框，或浏览器将焦点挪走
+      onWheel={(e) => {
+        if (isTop && termRef.current) {
+          e.preventDefault();
+          performScrollRef.current(e.deltaY, 3);
+        }
+      }}
+      // 阻止冒泡：避免外层容器点击时把焦点抢回到命令输入框
       onClick={(e) => {
         e.stopPropagation();
         termRef.current?.focus();
       }}
       onMouseDown={(e) => {
-        e.preventDefault();
+        // 注意：切勿在此调用 e.preventDefault()，否则会导致浏览器滚动条无法被鼠标拖拽！
         e.stopPropagation();
         termRef.current?.focus();
-      }}
-      onWheel={(e) => {
-        if (termRef.current) {
-          // 在普通屏与历史缓冲区中平滑滚动（top, more, less, man, 普通历史命令等）
-          e.preventDefault();
-          e.stopPropagation();
-          const lines = e.deltaY > 0 ? 3 : -3;
-          termRef.current.scrollLines(lines);
-        }
       }}
       onContextMenu={(e) => {
         // 右键：有选中则复制，否则粘贴（与 PuTTY / Xshell / Windows Terminal 一致）

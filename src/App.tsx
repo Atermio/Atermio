@@ -71,6 +71,7 @@ export function App() {
 
   // 优雅过渡启动动画：主窗口在首帧就绪瞬间显示动画，无白屏/黑屏，适度展示后平滑淡出
   useEffect(() => {
+    invoke('log_debug', { msg: '[FRONTEND STARTUP] App component mounted successfully!' }).catch(() => {});
     // 确保主窗口显示（兜底调用）
     invoke('show_main_window').catch(() => {});
 

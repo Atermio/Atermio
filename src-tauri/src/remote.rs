@@ -275,7 +275,7 @@ pub fn spawn_ssh_child(
     let null_host = "/dev/null";
     let known_hosts_arg = format!("UserKnownHostsFile={}", null_host);
 
-    let mut cmd = std::process::Command::new("ssh");
+    let mut cmd = std::process::Command::new(crate::resolve_ssh_binary());
     cmd.args(&[
         "-p",
         &port.to_string(),
@@ -509,7 +509,7 @@ fn spawn_persistent_ssh_shell(
     let null_host = "/dev/null";
     let known_hosts_arg = format!("UserKnownHostsFile={}", null_host);
 
-    let mut cmd = std::process::Command::new("ssh");
+    let mut cmd = std::process::Command::new(crate::resolve_ssh_binary());
     cmd.args(&[
         "-p",
         &port.to_string(),

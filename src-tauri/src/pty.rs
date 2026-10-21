@@ -448,16 +448,10 @@ impl PtyManager {
         } else {
             String::new()
         };
-        let is_nested_session = command.starts_with("ssh ")
-            || command.starts_with("telnet ")
-            || command.starts_with("sftp ")
-            || command.starts_with("ftp ")
-            || command.starts_with("su ")
-            || command == "su";
-        let run_part = if command.contains('|') || is_nested_session {
-            format!("{}; exit $?", command)
+        let run_part = if command.contains('|') {
+            format!("stty sane 2>/dev/null; stty echo 2>/dev/null; {}; exit $?", command)
         } else {
-            format!("exec {}", command)
+            format!("stty sane 2>/dev/null; stty echo 2>/dev/null; exec {}", command)
         };
         let exec_cmd = format!("{}{}{}{}\n", cd_part, env_part, hist_part, run_part);
         if standby.writer.write_all(exec_cmd.as_bytes()).is_err() {

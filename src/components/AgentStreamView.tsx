@@ -1055,7 +1055,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       // 提取前序历史输出，写入 xterm 普通缓冲区，供 top 等命令向上滚动查阅
       const historyLines: string[] = [];
-      const recentBlocks = blocks.slice(-150);
+      const recentBlocks = blocks.slice(-200);
       for (const b of recentBlocks) {
         if (b.type === 'user_prompt') {
           if (!b.data.isWelcome) {
@@ -1063,6 +1063,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             historyLines.push(`${prefix} ${b.data.promptText || ''}`);
           }
         } else if (b.type === 'command_output') {
+          if (b.data.bannerInfo) {
+            historyLines.push(`[${b.data.bannerInfo.protocol} SESSION CONNECTED: ${b.data.bannerInfo.target || session.host || ''}]`);
+          }
           if (b.data.output) {
             historyLines.push(b.data.output.replace(/\r?\n/g, '\r\n'));
           }
@@ -1072,6 +1075,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           }
         }
       }
+      if (historyLines.length === 0) {
+        historyLines.push(
+          `[AITerminal Connected: ${session.name || session.host || session.type}]`,
+          `[Protocol: ${session.type.toUpperCase()} | Terminal: xterm-256color]`
+        );
+      }
+      // 追加当前刚提交执行的 top 命令行
+      historyLines.push(`${getFormattedPrompt()} ${actualCmd}`);
       const initialHistory = historyLines.join('\r\n');
 
       inputRef.current?.blur();

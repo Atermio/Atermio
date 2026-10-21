@@ -18,7 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["image-ico", "image-png"] }
+tauri = { version = "2", features = ["image-ico", "image-png", "custom-protocol"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,6 +29,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 serialport = "4"
 
 [features]
+default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

@@ -35,6 +35,18 @@ pub fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// 解析系统可用的 OpenSSH 客户端完整路径（尤其针对 Windows ConPTY 环境，直接调用系统完整路径杜绝寻址失败）
+pub fn resolve_ssh_binary() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let system_ssh = r"C:\Windows\System32\OpenSSH\ssh.exe";
+        if std::path::Path::new(system_ssh).exists() {
+            return system_ssh.to_string();
+        }
+    }
+    "ssh".to_string()
+}
+
 /// 构建运行交互式 SSH PTY 时的命令行与环境变量
 pub fn build_ssh_pty_args_and_envs(
     sess: &remote::RemoteSessionConfig,
@@ -143,8 +155,9 @@ pub fn build_ssh_pty_args_and_envs(
     args.push(target);
     args.push(remote_cmd.to_string());
 
-    ("ssh".to_string(), args, envs, cleanup)
+    (resolve_ssh_binary(), args, envs, cleanup)
 }
+
 
 /// 后台预热 SSH 交互式 PTY 通道
 #[tauri::command]
@@ -156,7 +169,7 @@ fn prewarm_interactive_session(
     if session.session_type == "ssh" {
         let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
             &session,
-            "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; (exec bash -i --norc 2>/dev/null || exec bash --norc 2>/dev/null || exec sh 2>/dev/null)",
+            "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; if [ -x /bin/bash ]; then exec /bin/bash --norc -i; elif command -v bash >/dev/null 2>&1; then exec bash --norc -i; else exec sh -i; fi",
         );
         state.prewarm_ssh_pty(app, session.id, prog, args, envs, cleanup);
     }
@@ -184,9 +197,28 @@ fn spawn_interactive_command(
     if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
         let session_key = sess.id.clone();
 
-        // 关键性能跃迁：优先申领后台已预热好的活跃 SSH PTY 通道
-        // 零握手延迟、零重新鉴权，实现与 MobaXterm 一致的毫秒级（<15ms）极速响应！
-        if state.try_claim_standby_pty(
+        let trimmed_cmd = command.trim();
+        let is_nested_session = trimmed_cmd == "ssh"
+            || trimmed_cmd.starts_with("ssh ")
+            || trimmed_cmd == "telnet"
+            || trimmed_cmd.starts_with("telnet ")
+            || trimmed_cmd == "sftp"
+            || trimmed_cmd.starts_with("sftp ")
+            || trimmed_cmd == "ftp"
+            || trimmed_cmd.starts_with("ftp ")
+            || trimmed_cmd == "su"
+            || trimmed_cmd.starts_with("su ")
+            || trimmed_cmd == "sudo su"
+            || trimmed_cmd.starts_with("sudo su ")
+            || trimmed_cmd == "sudo -i"
+            || trimmed_cmd.starts_with("sudo -i ")
+            || trimmed_cmd == "sudo -s"
+            || trimmed_cmd.starts_with("sudo -s ")
+            || trimmed_cmd.starts_with("sudo ssh ");
+
+        // 关键性能跃迁：优先申领后台已预热好的活跃 SSH PTY 通道（用于 vim, more, less, top 等本地工具）
+        // 关键安全隔离：对于 ssh / telnet / su 等远程嵌套连接，绝不复用本地预热通道，必须建立独立干净的专有通道直接 exec！
+        if !is_nested_session && state.try_claim_standby_pty(
             app.clone(),
             &session_key,
             &id,
@@ -202,46 +234,59 @@ fn spawn_interactive_command(
             std::thread::spawn(move || {
                 let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
                     &sess_prewarm,
-                    "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; (exec bash -i --norc 2>/dev/null || exec bash --norc 2>/dev/null || exec sh 2>/dev/null)",
+                    "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; if [ -x /bin/bash ]; then exec /bin/bash --norc -i; elif command -v bash >/dev/null 2>&1; then exec bash --norc -i; else exec sh -i; fi",
                 );
                 state_prewarm.prewarm_ssh_pty(app_prewarm, sess_prewarm.id, prog, args, envs, cleanup);
             });
             return Ok(());
         }
 
-        // 兜底分支：若预热通道尚未就绪，走单步直接 exec 通道
-        let cd_part = match cwd.as_deref().map(str::trim) {
-            Some(d) if !d.is_empty() && d != "~" => format!("cd {} 2>/dev/null; ", sh_single_quote(d)),
-            _ => String::new(),
-        };
-        let escaped_hist = command.trim().replace('\'', "'\\''");
-        let hist_part = if !escaped_hist.is_empty() && !escaped_hist.contains('\n') {
-            format!(
-                "history -s '{}' 2>/dev/null; printf '%s\\n' '{}' >> \"${{HISTFILE:-$HOME/.bash_history}}\" 2>/dev/null; ",
-                escaped_hist, escaped_hist
-            )
+        // 嵌套会话或预热未命中分支：直接建立原生独占 PTY 通道直接 exec 执行
+        let remote_cmd = if is_nested_session {
+            // 关键机制：对于 ssh root@10.0.1.14 等嵌套连接，绝不能拼接带有分号的复合语句或 stty 命令，
+            // 否则在非交互子 shell 环境下 inner ssh 无法获得终端前台进程组控制权，引发内核 SIGTTIN/SIGTTOU 导致光标闪烁无任何回显！
+            // 必须直接使用 exec 替换子进程，使 inner ssh 成为当前 PTY 真实的前台进程组长，原生接管密码提示符与全键盘交互！
+            let mut effective_cmd = trimmed_cmd.to_string();
+            // 针对 SSH 命令：若未显式指定 ConnectTimeout，注入 -o ConnectTimeout=15，避免对防火墙丢包或不可达目标静默挂起 130 秒导致黑屏光标盲闪
+            if (trimmed_cmd.starts_with("ssh ") || trimmed_cmd == "ssh" || trimmed_cmd.starts_with("sudo ssh ")) && !trimmed_cmd.contains("ConnectTimeout") {
+                if trimmed_cmd == "ssh" {
+                    effective_cmd = "ssh -o ConnectTimeout=15".to_string();
+                } else if trimmed_cmd.starts_with("ssh ") {
+                    effective_cmd = trimmed_cmd.replacen("ssh ", "ssh -o ConnectTimeout=15 ", 1);
+                } else if trimmed_cmd.starts_with("sudo ssh ") {
+                    effective_cmd = trimmed_cmd.replacen("sudo ssh ", "sudo ssh -o ConnectTimeout=15 ", 1);
+                }
+            }
+
+            match cwd.as_deref().map(str::trim) {
+                Some(d) if !d.is_empty() && d != "~" => format!("cd {} 2>/dev/null; exec {}", sh_single_quote(d), effective_cmd),
+                _ => format!("exec {}", effective_cmd),
+            }
         } else {
-            String::new()
+            let cd_part = match cwd.as_deref().map(str::trim) {
+                Some(d) if !d.is_empty() && d != "~" => format!("cd {} 2>/dev/null; ", sh_single_quote(d)),
+                _ => String::new(),
+            };
+            let escaped_hist = command.trim().replace('\'', "'\\''");
+            let hist_part = if !escaped_hist.is_empty() && !escaped_hist.contains('\n') {
+                format!(
+                    "history -s '{}' 2>/dev/null; printf '%s\\n' '{}' >> \"${{HISTFILE:-$HOME/.bash_history}}\" 2>/dev/null; ",
+                    escaped_hist, escaped_hist
+                )
+            } else {
+                String::new()
+            };
+            let env_part = format!(
+                "export LINES={} COLUMNS={} TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; ",
+                rows.max(5),
+                cols.max(20)
+            );
+            let run_part = format!("exec {}", command);
+            format!("{}{}{}{}", cd_part, hist_part, env_part, run_part)
         };
-        let env_part = format!(
-            "export LINES={} COLUMNS={} TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; ",
-            rows.max(5),
-            cols.max(20)
-        );
-        let is_nested_session = command.starts_with("ssh ")
-            || command.starts_with("telnet ")
-            || command.starts_with("sftp ")
-            || command.starts_with("ftp ")
-            || command.starts_with("su ")
-            || command == "su";
-        let run_part = if command.contains('|') || is_nested_session {
-            format!("{}; exit $?", command)
-        } else {
-            format!("exec {}", command)
-        };
-        let remote_cmd = format!("{}{}{}{}", cd_part, hist_part, env_part, run_part);
         let (program, args, envs, cleanup) = build_ssh_pty_args_and_envs(&sess, &remote_cmd);
         return state.spawn_program(app, id, cols, rows, program, args, envs, None, cleanup);
+
     }
 
     // 本地会话：使用 cmd.exe /c 毫秒级直接执行命令，避免 powershell.exe 冷启动耗时
@@ -671,6 +716,7 @@ async fn get_session_command_history(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    log_debug("[RUST RUN] Entered run()!".to_string());
     let pty_manager = PtyManager::new();
     let command_manager = CommandManager::new();
 
@@ -690,6 +736,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            log_debug("[RUST SETUP] Entered setup hook!".to_string());
             // 显式为每个窗口设置原生窗口与任务栏图标 (WM_SETICON)，解决 Release exe 运行时任务栏不显示图标的问题
             let icon_opt = app
                 .default_window_icon()
@@ -708,12 +755,17 @@ pub fn run() {
                 }
             }
 
-            // 兜底：主窗口以隐藏状态创建，正常情况下由前端首帧渲染后调用 show_main_window 显示；
-            // 若前端异常未能调用，2.5 秒后强制显示，避免窗口永远不可见
+            // 记录启动信息与兜底显示逻辑
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(2500));
                 use tauri::Manager;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if let Some(w) = handle.get_webview_window("main") {
+                    if let Ok(u) = w.url() {
+                        log_debug(format!("[APP STARTUP] Webview window url is: {}", u));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2000));
                 if let Some(w) = handle.get_webview_window("main") {
                     if !w.is_visible().unwrap_or(true) {
                         let _ = w.show();
@@ -752,4 +804,6 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+
 
