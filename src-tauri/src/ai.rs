@@ -55,30 +55,9 @@ impl AiEngine {
             return true;
         }
 
-        // 2. 以问号结尾（中文或英文问号）
-        if trimmed.ends_with('?') || trimmed.ends_with('？') {
-            return true;
-        }
-
-        // 3. 包含中文等自然语言字符
-        let has_cjk = trimmed.chars().any(|c| {
-            matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{3040}'..='\u{30FF}')
-        });
-
-        if has_cjk {
-            // 排除含有中文注释或 git commit 提交信息的常规命令
-            if !trimmed.starts_with("echo") && !trimmed.starts_with("git commit") {
-                return true;
-            }
-        }
-
-        // 4. 英文疑问词、自然语言提问与对话引导前缀
         let lower = trimmed.to_lowercase();
-        let words: Vec<&str> = lower.split_whitespace().collect();
-        if words.is_empty() {
-            return false;
-        }
 
+        // 2. 英文疑问词、自然语言提问与对话引导前缀（优先判定，防止与 where/find 等同名命令冲突）
         let conversational_prefixes = [
             "how to ", "how do i ", "how can i ", "how should i ", "how is ", "how do ", "how can ",
             "where is ", "where are ", "where can i ", "where does ", "where to ", "where do ", "where the ", "where should ",
@@ -101,7 +80,74 @@ impl AiEngine {
             }
         }
 
-        // 5. 英文自然语言语法特征检测（多词且包含介词/系动词）
+        // 3. 命令行工具与系统可执行文件判定
+        let first_word = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+
+        let is_path_or_exec = first_word.starts_with("./")
+            || first_word.starts_with("../")
+            || first_word.starts_with('/')
+            || first_word.starts_with('~')
+            || (first_word.len() >= 3 && first_word.chars().nth(1) == Some(':'));
+
+        const KNOWN_COMMANDS: &[&str] = &[
+            "curl", "wget", "git", "docker", "docker-compose", "podman", "kubectl", "helm",
+            "systemctl", "journalctl", "service", "ssh", "scp", "rsync", "sftp", "ping",
+            "traceroute", "telnet", "nc", "netcat", "netstat", "ss", "ip", "ifconfig", "route",
+            "iptables", "firewall-cmd", "ufw", "ls", "ll", "la", "dir", "cd", "pwd", "cat",
+            "more", "less", "head", "tail", "grep", "egrep", "fgrep", "awk", "sed", "find",
+            "which", "where", "whereis", "type", "echo", "printf", "touch", "mkdir", "rm",
+            "rmdir", "cp", "mv", "ln", "chmod", "chown", "tar", "gzip", "gunzip", "zip",
+            "unzip", "ps", "top", "htop", "kill", "killall", "pkill", "df", "du", "free",
+            "uname", "uptime", "whoami", "id", "useradd", "usermod", "userdel", "passwd",
+            "su", "sudo", "yum", "apt", "apt-get", "dnf", "pacman", "zypper", "rpm", "dpkg",
+            "brew", "pip", "pip3", "npm", "pnpm", "yarn", "npx", "cargo", "rustc", "go",
+            "python", "python3", "node", "java", "javac", "dotnet", "bash", "sh", "zsh",
+            "powershell", "pwsh", "cmd", "vim", "vi", "nano", "export", "set", "env",
+            "alias", "unalias", "source", "history", "clear", "cls", "nslookup", "dig", "host",
+            "tree", "openssl", "tcpdump", "nmap", "strace", "lsof", "jq", "mysql", "psql", "redis-cli"
+        ];
+
+        let is_known = KNOWN_COMMANDS.iter().any(|&cmd| cmd == first_word);
+        let has_cli_flags = trimmed.contains(" --") || trimmed.contains(" -");
+
+        if is_known || is_path_or_exec || has_cli_flags {
+            let is_question = trimmed.contains("怎么")
+                || trimmed.contains("如何")
+                || trimmed.contains("怎样")
+                || trimmed.contains("为什么")
+                || trimmed.contains("啥意思")
+                || trimmed.contains("什么意思")
+                || trimmed.contains("用法")
+                || trimmed.ends_with('?')
+                || trimmed.ends_with('？');
+            if !is_question {
+                return false;
+            }
+        }
+
+        // 4. 以问号结尾（中文或英文问号）
+        if trimmed.ends_with('?') || trimmed.ends_with('？') {
+            return true;
+        }
+
+        // 5. 包含中文等自然语言字符
+        let has_cjk = trimmed.chars().any(|c| {
+            matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{3040}'..='\u{30FF}')
+        });
+
+        if has_cjk {
+            if is_known || is_path_or_exec {
+                return false;
+            }
+            return true;
+        }
+
+        // 6. 英文自然语言语法特征检测（多词且包含介词/系动词）
+        let words: Vec<&str> = lower.split_whitespace().collect();
         if words.len() >= 3 {
             let stopwords = [
                 "is", "are", "the", "of", "in", "to", "for", "with", "from", "about",
@@ -195,7 +241,7 @@ impl AiEngine {
             let without_v1 = trimmed.trim_end_matches("/v1");
             candidates.push(format!("{}/chat/completions", without_v1));
         } else {
-            // 用户输入根域名（如 https://aimodel.szhtp.com）
+            // 用户输入根域名（如 https://api.openai.com）
             // 候选 1：/v1/chat/completions (OpenAI / OneAPI / NewAPI / DeepSeek 标准)
             candidates.push(format!("{}/v1/chat/completions", trimmed));
             // 候选 2：/chat/completions (无 /v1 的私有网关或直接挂载)
@@ -324,8 +370,8 @@ impl AiEngine {
             );
             body_map.insert("max_tokens".to_string(), serde_json::json!(10));
 
-            // 对 deepseek 或 szhtp 渠道增加 think: false
-            if model_name.to_lowercase().contains("deepseek") || url.contains("szhtp") {
+            // 对 deepseek 渠道增加 think: false
+            if model_name.to_lowercase().contains("deepseek") {
                 body_map.insert("think".to_string(), serde_json::Value::Bool(false));
             }
 
@@ -502,7 +548,7 @@ impl AiEngine {
             );
             body_map.insert("stream".to_string(), serde_json::Value::Bool(false));
 
-            if model_name.to_lowercase().contains("deepseek") || url.contains("szhtp") {
+            if model_name.to_lowercase().contains("deepseek") {
                 body_map.insert("think".to_string(), serde_json::Value::Bool(false));
             }
 
@@ -754,7 +800,7 @@ impl AiEngine {
             );
             body_map.insert("stream".to_string(), serde_json::Value::Bool(false));
 
-            if model_name.to_lowercase().contains("deepseek") || url.contains("szhtp") {
+            if model_name.to_lowercase().contains("deepseek") {
                 body_map.insert("think".to_string(), serde_json::Value::Bool(false));
             }
 
@@ -1100,23 +1146,23 @@ mod tests {
     #[test]
     fn test_candidate_urls_resolution() {
         // 1. 用户只输入根域名
-        let candidates1 = AiEngine::get_candidate_chat_urls(Some("https://aimodel.szhtp.com".to_string()));
-        assert_eq!(candidates1[0], "https://aimodel.szhtp.com/v1/chat/completions");
-        assert_eq!(candidates1[1], "https://aimodel.szhtp.com/chat/completions");
+        let candidates1 = AiEngine::get_candidate_chat_urls(Some("https://api.example.com".to_string()));
+        assert_eq!(candidates1[0], "https://api.example.com/v1/chat/completions");
+        assert_eq!(candidates1[1], "https://api.example.com/chat/completions");
 
         // 2. 用户输入包含 /v1
-        let candidates2 = AiEngine::get_candidate_chat_urls(Some("https://aimodel.szhtp.com/v1".to_string()));
-        assert_eq!(candidates2[0], "https://aimodel.szhtp.com/v1/chat/completions");
-        assert_eq!(candidates2[1], "https://aimodel.szhtp.com/chat/completions");
+        let candidates2 = AiEngine::get_candidate_chat_urls(Some("https://api.example.com/v1".to_string()));
+        assert_eq!(candidates2[0], "https://api.example.com/v1/chat/completions");
+        assert_eq!(candidates2[1], "https://api.example.com/chat/completions");
 
         // 3. 用户输入完整路径带 /v1
-        let candidates3 = AiEngine::get_candidate_chat_urls(Some("https://aimodel.szhtp.com/v1/chat/completions".to_string()));
-        assert_eq!(candidates3[0], "https://aimodel.szhtp.com/v1/chat/completions");
+        let candidates3 = AiEngine::get_candidate_chat_urls(Some("https://api.example.com/v1/chat/completions".to_string()));
+        assert_eq!(candidates3[0], "https://api.example.com/v1/chat/completions");
 
         // 4. 用户输入完整路径不带 /v1
-        let candidates4 = AiEngine::get_candidate_chat_urls(Some("https://aimodel.szhtp.com/chat/completions".to_string()));
-        assert_eq!(candidates4[0], "https://aimodel.szhtp.com/chat/completions");
-        assert_eq!(candidates4[1], "https://aimodel.szhtp.com/v1/chat/completions");
+        let candidates4 = AiEngine::get_candidate_chat_urls(Some("https://api.example.com/chat/completions".to_string()));
+        assert_eq!(candidates4[0], "https://api.example.com/chat/completions");
+        assert_eq!(candidates4[1], "https://api.example.com/v1/chat/completions");
     }
 
     #[test]
@@ -1168,34 +1214,10 @@ mod tests {
         assert!(!AiEngine::is_ai_intent("where node"));
         assert!(!AiEngine::is_ai_intent("netstat -ano"));
         assert!(!AiEngine::is_ai_intent("git commit -m \"add feature\""));
-    }
-
-    #[tokio::test]
-    async fn test_live_ai_connection() {
-        let key = "sk-eWr1dnQoniqbbcUoYKr1JZC1Nh7m6SwEumq0DN8ytWV70WOj";
-        // 故意传入没有 /v1 的根域名，验证自动探测与回退
-        let base_url = Some("https://aimodel.szhtp.com".to_string());
-        let model = Some("deepseek-v4-flash".to_string());
-
-        let res = AiEngine::test_connection(key, base_url.clone(), model.clone()).await;
-        println!("Test connection result: {:?}", res);
-        assert!(res.is_ok(), "连通性测试应成功: {:?}", res);
-
-        let suggestion = AiEngine::generate_suggestion(
-            "where is the file of mysql.log",
-            "PS C:\\Users\\baiyong>",
-            Some(key.to_string()),
-            base_url,
-            model,
-            None,
-        )
-        .await;
-
-        println!("Suggestion result: {:?}", suggestion);
-        assert!(suggestion.is_ok(), "AI 建议生成应成功: {:?}", suggestion);
-        let s = suggestion.unwrap();
-        assert!(!s.command.is_empty(), "生成的命令不应为空");
-        println!("Successfully generated command: {}", s.command);
+        // 带有中文参数或 Payload 的正常 Shell 命令绝不误判为 AI 交互
+        assert!(!AiEngine::is_ai_intent("curl --request POST --data '{\"content\": \"写一篇文章\"}'"));
+        assert!(!AiEngine::is_ai_intent("grep \"错误\" /var/log/messages"));
+        assert!(!AiEngine::is_ai_intent("cat \"测试说明.txt\""));
     }
 
     #[test]
@@ -1216,6 +1238,7 @@ mod tests {
             "where is the file of mysql.log",
             "find / -name \"mysql.log\" 2>/dev/null",
             "",
+            None,
         );
         assert!(res.is_ok());
         let review = res.unwrap();
@@ -1227,7 +1250,7 @@ mod tests {
 
     #[test]
     fn test_heuristic_review() {
-        let rev = AiEngine::heuristic_review("where is the file of mysql.log", "find / -name mysql.log", "");
+        let rev = AiEngine::heuristic_review("where is the file of mysql.log", "find / -name mysql.log", "", None);
         assert_eq!(rev.is_goal_met, false);
         assert!(rev.summary.contains("未找到完全匹配的文件") || rev.summary.contains("未输出任何内容"));
         assert!(rev.next_command.is_some());

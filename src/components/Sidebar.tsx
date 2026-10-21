@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Session, SessionGroup, SavedSession } from '../types';
 import {
   Terminal,
@@ -83,6 +83,56 @@ export const Sidebar: React.FC<SidebarProps> = ({
     session?: SavedSession;
   } | null>(null);
 
+  // 需求 1: 会话导航宽度横向拖动调整状态与持久化
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('aiterminal_sidebar_width');
+      if (saved) {
+        const val = parseInt(saved, 10);
+        if (!isNaN(val) && val >= 180 && val <= 600) return val;
+      }
+    } catch {}
+    return 256;
+  });
+
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const dragStartXRef = useRef<number>(0);
+  const dragStartWidthRef = useRef<number>(256);
+
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const handleMouseMove = (e: MouseEvent) => {
+      const deltaX = e.clientX - dragStartXRef.current;
+      const nextWidth = Math.min(Math.max(dragStartWidthRef.current + deltaX, 180), 600);
+      setSidebarWidth(nextWidth);
+    };
+
+    const handleMouseUp = () => {
+      setIsDragging(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+  }, [isDragging]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('aiterminal_sidebar_width', String(sidebarWidth));
+    } catch {}
+  }, [sidebarWidth]);
+
   // 全局点击或 ESC 关闭右键菜单
   useEffect(() => {
     const handleCloseMenu = () => setContextMenu(null);
@@ -128,16 +178,52 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setEditingGroupId(null);
   };
 
+  // 获取当前在主工作区聚焦激活的会话对象
+  const currentActiveSession = activeSessions.find((s) => s.id === activeSessionId);
+
+  // 检查已保存会话是否为当前激活的会话
+  const checkIsSessionActive = (saved: SavedSession) => {
+    if (!currentActiveSession) return false;
+    return Boolean(
+      currentActiveSession.savedId === saved.id ||
+      currentActiveSession.id === saved.id ||
+      (
+        currentActiveSession.name === saved.name &&
+        currentActiveSession.type === saved.type &&
+        currentActiveSession.host === saved.host &&
+        currentActiveSession.port === saved.port &&
+        currentActiveSession.serialPort === saved.serialPort
+      )
+    );
+  };
+
+  // 检查已保存会话是否已在标签页中打开
+  const checkIsSessionOpen = (saved: SavedSession) => {
+    return activeSessions.some(
+      (s) =>
+        s.savedId === saved.id ||
+        s.id === saved.id ||
+        (
+          s.name === saved.name &&
+          s.type === saved.type &&
+          s.host === saved.host &&
+          s.port === saved.port &&
+          s.serialPort === saved.serialPort
+        )
+    );
+  };
+
   return (
-    <div className="w-64 h-full bg-[#0b0f1a] border-r border-slate-800 flex flex-col justify-between select-none">
+    <div
+      style={{ width: `${sidebarWidth}px` }}
+      className="h-full bg-[#0b0f1a] border-r border-slate-800 flex flex-col justify-between select-none relative flex-shrink-0"
+    >
       {/* 顶部标题与快速动作 */}
       <div className="flex-shrink-0">
         <div className="h-11 px-3 border-b border-slate-800/80 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-6 h-6 rounded-md bg-gradient-to-tr from-indigo-600 to-violet-500 flex items-center justify-center text-white shadow-sm font-bold text-xs">
-              AI
-            </div>
-            <span className="font-semibold text-xs text-slate-200 tracking-wide">AITerminal</span>
+          <div className="flex items-center gap-2 text-slate-300">
+            <FolderOpen className="w-4 h-4 text-indigo-400" />
+            <span className="font-semibold text-xs tracking-wide">会话导航</span>
           </div>
           <div className="flex items-center gap-1">
             <button
@@ -260,6 +346,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const groupSessions = savedSessions.filter((s) => s.groupId === group.id);
               const isCollapsed = group.collapsed ?? false;
               const isEditing = editingGroupId === group.id;
+              const hasActiveInGroup = groupSessions.some(checkIsSessionActive);
 
               return (
                 <div key={group.id} className="rounded-lg bg-slate-900/40 border border-slate-800/60 overflow-hidden">
@@ -306,6 +393,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         )}
                         <span className="text-xs font-medium text-slate-300 truncate">{group.name}</span>
                         <span className="text-[10px] text-slate-500 ml-0.5">({groupSessions.length})</span>
+                        {hasActiveInGroup && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-xs shadow-emerald-400/50 ml-1.5 flex-shrink-0 animate-pulse"
+                            title="当前激活的会话在此分组下"
+                          />
+                        )}
                       </div>
                     )}
 
@@ -349,10 +442,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         <div className="text-[10px] text-slate-600 px-3 py-1.5 italic">暂无会话，点击 + 添加</div>
                       ) : (
                         groupSessions.map((session) => {
+                          const isCurrentActive = checkIsSessionActive(session);
+                          const isOpen = checkIsSessionOpen(session);
+
                           return (
                             <div
                               key={session.id}
-                              className="group relative flex items-center justify-between px-2 py-1.5 rounded text-xs text-slate-300 hover:bg-slate-800 hover:text-slate-100 transition-colors cursor-pointer"
+                              className={`group relative flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs transition-all cursor-pointer ${
+                                isCurrentActive
+                                  ? 'bg-indigo-950/70 text-slate-100 font-medium border border-indigo-500/70 shadow-xs shadow-indigo-950/60 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-1 before:bg-indigo-400 before:rounded-r'
+                                  : isOpen
+                                  ? 'text-slate-200 bg-slate-850/50 hover:bg-slate-800 hover:text-white border border-slate-750/60'
+                                  : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200 border border-transparent'
+                              }`}
                               onClick={() => onOpenSavedSession(session)}
                               onContextMenu={(e) => {
                                 e.preventDefault();
@@ -364,13 +466,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                   session,
                                 });
                               }}
-                              title="单击或双击打开并连接此会话 (右键展开菜单)"
+                              title={isCurrentActive ? "当前激活的会话 (右键展开菜单)" : "单击或双击打开并连接此会话 (右键展开菜单)"}
                             >
                               <div className="flex items-center gap-2 truncate flex-1 mr-1">
-                                {getIcon(session.type, 'w-3 h-3')}
+                                {getIcon(session.type, isCurrentActive ? 'w-3.5 h-3.5' : 'w-3 h-3')}
                                 <div className="truncate flex flex-col text-left">
-                                  <span className="truncate text-xs font-medium">{session.name}</span>
-                                  <span className="truncate text-[10px] text-slate-500 font-mono">
+                                  <span className={`truncate text-xs ${isCurrentActive ? 'font-semibold text-white' : 'font-medium'}`}>
+                                    {session.name}
+                                  </span>
+                                  <span className={`truncate text-[10px] font-mono ${isCurrentActive ? 'text-indigo-300/80' : 'text-slate-500'}`}>
                                     {session.type === 'serial'
                                       ? `${session.serialPort || 'COM1'}:${session.baudRate || 9600}`
                                       : session.type === 'local'
@@ -380,41 +484,55 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 </div>
                               </div>
 
-                              {/* 悬浮操作按钮 */}
-                              <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onOpenSavedSession(session);
-                                  }}
-                                  className="p-1 text-slate-400 hover:text-emerald-400 rounded hover:bg-slate-700/60"
-                                  title="打开并连接"
-                                >
-                                  <Play className="w-2.5 h-2.5 fill-current" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onEditSavedSession(session);
-                                  }}
-                                  className="p-1 text-slate-400 hover:text-indigo-300 rounded hover:bg-slate-700/60"
-                                  title="编辑会话与账号密码"
-                                >
-                                  <Edit2 className="w-2.5 h-2.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onDeleteSavedSession(session.id);
-                                  }}
-                                  className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/60"
-                                  title="删除会话"
-                                >
-                                  <Trash2 className="w-2.5 h-2.5" />
-                                </button>
+                              {/* 状态指示器与悬浮操作按钮 */}
+                              <div className="flex items-center gap-1.5 flex-shrink-0">
+                                {isCurrentActive ? (
+                                  <div className="flex items-center gap-1 mr-0.5">
+                                    <span className="px-1.5 py-0.2 text-[9px] rounded font-medium bg-indigo-500/25 text-indigo-300 border border-indigo-500/40">
+                                      激活
+                                    </span>
+                                    <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-xs shadow-emerald-400/60 animate-pulse" title="已连接并激活" />
+                                  </div>
+                                ) : isOpen ? (
+                                  <div className="w-1.5 h-1.5 rounded-full bg-slate-500 mr-0.5" title="已在后台标签页打开" />
+                                ) : null}
+
+                                {/* 悬浮操作按钮 */}
+                                <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onOpenSavedSession(session);
+                                    }}
+                                    className="p-1 text-slate-400 hover:text-emerald-400 rounded hover:bg-slate-700/60"
+                                    title="打开并连接"
+                                  >
+                                    <Play className="w-2.5 h-2.5 fill-current" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onEditSavedSession(session);
+                                    }}
+                                    className="p-1 text-slate-400 hover:text-indigo-300 rounded hover:bg-slate-700/60"
+                                    title="编辑会话与账号密码"
+                                  >
+                                    <Edit2 className="w-2.5 h-2.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onDeleteSavedSession(session.id);
+                                    }}
+                                    className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/60"
+                                    title="删除会话"
+                                  >
+                                    <Trash2 className="w-2.5 h-2.5" />
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           );
@@ -646,6 +764,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </>
       )}
+
+      {/* 需求 1: 侧边栏右侧横向拖动手柄（支持鼠标左右拖动调整宽度，双击快速重置） */}
+      <div
+        onMouseDown={(e) => {
+          e.preventDefault();
+          dragStartXRef.current = e.clientX;
+          dragStartWidthRef.current = sidebarWidth;
+          setIsDragging(true);
+        }}
+        onDoubleClick={() => {
+          setSidebarWidth(256);
+        }}
+        className={`absolute top-0 -right-1 w-2.5 h-full cursor-col-resize z-30 flex items-center justify-center transition-colors group ${
+          isDragging ? 'bg-indigo-500/80 shadow-[0_0_8px_rgba(99,102,241,0.6)]' : 'hover:bg-indigo-500/35'
+        }`}
+        title="按住左右拖动调整导航栏宽度，双击恢复默认"
+      >
+        <div
+          className={`w-0.5 h-7 rounded-full transition-colors ${
+            isDragging ? 'bg-white' : 'bg-slate-600/70 group-hover:bg-indigo-300'
+          }`}
+        />
+      </div>
     </div>
   );
 };

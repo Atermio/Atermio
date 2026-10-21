@@ -1,0 +1,279 @@
+import React, { useEffect, useRef } from 'react';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
+import { invoke } from '@tauri-apps/api/core';
+import { listen, UnlistenFn } from '@tauri-apps/api/event';
+
+interface InteractiveTerminalProps {
+  /** PTY 会话 ID（同时用作事件名后缀） */
+  id: string;
+  /** 远程会话配置（null 表示本地） */
+  remoteSession: any | null;
+  command: string;
+  cwd: string | null;
+  isActive?: boolean;
+  /** 前序历史命令与输出（注入 xterm 普通缓冲区，使用户在运行 top 等命令时可向上自由滚动查看历史） */
+  initialHistory?: string;
+  /** 程序退出：退出码 + 留下的文本 */
+  onExit: (exitCode: number, transcript: string) => void;
+}
+
+/**
+ * 真实伪终端视图：用于 top / htop / watch / vim / less / man / REPL 等全屏或交互式程序。
+ * 键盘输入、窗口尺寸、屏幕缓冲区、鼠标滚动等全部由 xterm.js 原生处理，表现与原生 Linux 终端一致。
+ */
+export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
+  id,
+  remoteSession,
+  command,
+  cwd,
+  isActive = true,
+  initialHistory,
+  onExit,
+}) => {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const onExitRef = useRef(onExit);
+  onExitRef.current = onExit;
+
+  // 仅针对 top 命令（含 sudo top）预填前序历史输出到 normal buffer，使其支持向上翻滚查看前序历史
+  // 其余全屏程序（watch、vim、htop、nano 等）严格遵循原生 Linux 行为，进入独占备用屏幕且不滚动历史
+  const isTop = /^(sudo(\s+-[a-zA-Z]+(\s+\S+)?)*\s+)?top\b/i.test(command.trim());
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
+    let disposed = false;
+    let exited = false;
+    const unlisteners: UnlistenFn[] = [];
+
+    const term = new Terminal({
+      fontFamily: '"Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace',
+      fontSize: 13,
+      lineHeight: 1.15,
+      cursorBlink: true,
+      allowProposedApi: true,
+      scrollback: 10000,
+      scrollSensitivity: 1.5,
+      fastScrollSensitivity: 5,
+      convertEol: false,
+      macOptionIsMeta: true,
+      theme: {
+        background: '#090d16',
+        foreground: '#e2e8f0',
+        cursor: '#34d399',
+        cursorAccent: '#090d16',
+        selectionBackground: '#334155',
+        black: '#1e293b',
+        red: '#f87171',
+        green: '#34d399',
+        yellow: '#fbbf24',
+        blue: '#60a5fa',
+        magenta: '#c084fc',
+        cyan: '#22d3ee',
+        white: '#e2e8f0',
+        brightBlack: '#64748b',
+        brightRed: '#fca5a5',
+        brightGreen: '#6ee7b7',
+        brightYellow: '#fde68a',
+        brightBlue: '#93c5fd',
+        brightMagenta: '#d8b4fe',
+        brightCyan: '#67e8f9',
+        brightWhite: '#ffffff',
+      },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+    termRef.current = term;
+    fitRef.current = fit;
+
+    if (isTop && initialHistory) {
+      term.write(initialHistory.replace(/\r?\n/g, '\r\n') + '\r\n\r\n');
+    }
+
+    const safeFit = () => {
+      if (!host.clientWidth || !host.clientHeight) return;
+      try {
+        fit.fit();
+      } catch {
+        /* 容器尚未布局完成 */
+      }
+    };
+    safeFit();
+
+    // 快捷键处理：Ctrl+C 复制/中断，Ctrl+V 粘贴，PageUp / PageDown 顺滑翻页
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== 'keydown') return true;
+      const key = ev.key.toLowerCase();
+      if ((ev.ctrlKey || ev.metaKey) && key === 'c' && term.hasSelection()) {
+        navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        term.clearSelection();
+        return false;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && key === 'c') {
+        if (term.hasSelection()) navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        return false;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && key === 'v') {
+        navigator.clipboard
+          ?.readText()
+          .then((t) => t && term.paste(t))
+          .catch(() => {});
+        return false;
+      }
+      if (key === 'pageup') {
+        ev.preventDefault();
+        term.scrollLines(-15);
+        return false;
+      }
+      if (key === 'pagedown') {
+        ev.preventDefault();
+        term.scrollLines(15);
+        return false;
+      }
+      return true;
+    });
+
+    const dataSub = term.onData((data) => {
+      if (exited) return;
+      invoke('write_pty', { id, data }).catch(() => {});
+    });
+    const resizeSub = term.onResize(({ cols, rows }) => {
+      if (exited) return;
+      invoke('resize_pty', { id, cols, rows }).catch(() => {});
+    });
+
+    const finish = (code: number) => {
+      if (exited) return;
+      exited = true;
+      const isFullScreen = /^(top|watch|htop|atop|btop|vim|vi|nano|less|more|man)\b/i.test(command.trim());
+      if (isFullScreen) {
+        // 全屏程序退出时与原生 Linux 终端一致，不向终端主滚动视图追加遗留画面
+        onExitRef.current(code, '');
+        return;
+      }
+      const buf = term.buffer.normal;
+      const lines: string[] = [];
+      for (let i = 0; i < buf.length; i++) {
+        lines.push(buf.getLine(i)?.translateToString(true) ?? '');
+      }
+      while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+      while (lines.length && !lines[0].trim()) lines.shift();
+      onExitRef.current(code, lines.join('\n'));
+    };
+
+    const start = async () => {
+      unlisteners.push(
+        await listen<string>(`pty-data-${id}`, (e) => {
+          let payload = e.payload;
+          if (isTop) {
+            // 仅针对 top 拦截备用屏幕切换，使其停留在普通屏幕缓冲区并支持翻滚历史输出
+            // watch、vim 等命令则保持原生行为，使用备用屏幕，视口锁定
+            payload = payload.replace(/\x1b\[\?(1049|1047|47)[hl]/g, '');
+            // 关键：拦截 \x1b[3J（清空滚动历史回滚区），杜绝任何指令清空终端已注入的前序历史
+            payload = payload.replace(/\x1b\[3J/g, '');
+            // 关键：拦截鼠标捕获序列，确保滚轮始终用于平滑翻滚历史记录，避免被程序捕获为光标乱跳
+            payload = payload.replace(/\x1b\[\?100[0-6][hl]/g, '');
+          }
+          term.write(payload);
+        })
+      );
+      unlisteners.push(await listen<number>(`pty-exit-${id}`, (e) => finish(Number(e.payload))));
+      if (disposed) return;
+      safeFit();
+      try {
+        await invoke('spawn_interactive_command', {
+          id,
+          session: remoteSession,
+          command,
+          cwd,
+          cols: term.cols,
+          rows: term.rows,
+        });
+      } catch (err) {
+        term.write(`\r\n\x1b[31m${String(err)}\x1b[0m\r\n`);
+        setTimeout(() => finish(-1), 50);
+        return;
+      }
+      term.focus();
+    };
+    start();
+
+    const ro = new ResizeObserver(() => safeFit());
+    ro.observe(host);
+
+    return () => {
+      disposed = true;
+      ro.disconnect();
+      unlisteners.forEach((u) => u());
+      dataSub.dispose();
+      resizeSub.dispose();
+      if (!exited) {
+        invoke('close_pty', { id }).catch(() => {});
+      }
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+    };
+    // 仅在挂载时启动一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
+  // 切回该标签页 / 分屏时重新适配尺寸并聚焦
+  useEffect(() => {
+    if (!isActive) return;
+    const t = setTimeout(() => {
+      try {
+        fitRef.current?.fit();
+      } catch {
+        /* ignore */
+      }
+      termRef.current?.focus();
+    }, 30);
+    return () => clearTimeout(t);
+  }, [isActive]);
+
+  return (
+    <div
+      className="absolute inset-0 z-40 bg-[#090d16] px-2 py-1.5"
+      // 阻止冒泡：避免外层容器点击时把焦点抢回到命令输入框，或弹出外层右键菜单
+      onClick={(e) => {
+        e.stopPropagation();
+        termRef.current?.focus();
+      }}
+      onMouseDown={(e) => e.stopPropagation()}
+      onWheel={(e) => {
+        if (isTop && termRef.current) {
+          // top 专属滚轮增强：向上滚轮平滑滚动到历史记录，向下滚动返回最新看板
+          e.preventDefault();
+          e.stopPropagation();
+          const lines = e.deltaY > 0 ? 3 : -3;
+          termRef.current.scrollLines(lines);
+        }
+      }}
+      onContextMenu={(e) => {
+        // 右键：有选中则复制，否则粘贴（与 PuTTY / Xshell / Windows Terminal 一致）
+        e.preventDefault();
+        e.stopPropagation();
+        const term = termRef.current;
+        if (!term) return;
+        if (term.hasSelection()) {
+          navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+          term.clearSelection();
+        } else {
+          navigator.clipboard
+            ?.readText()
+            .then((t) => t && term.paste(t))
+            .catch(() => {});
+        }
+        term.focus();
+      }}
+    >
+      <div ref={hostRef} className="w-full h-full" />
+    </div>
+  );
+};

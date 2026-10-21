@@ -526,6 +526,14 @@ fn spawn_persistent_ssh_shell(
         "-o",
         "ServerAliveCountMax=3",
         "-o",
+        "GSSAPIAuthentication=no",
+        "-o",
+        "AddressFamily=inet",
+        "-o",
+        "TCPKeepAlive=yes",
+        "-o",
+        "IPQoS=throughput",
+        "-o",
         "NumberOfPasswordPrompts=1",
         "-o",
         "BatchMode=no",
@@ -819,6 +827,7 @@ pub fn run_ssh_command_streaming<F, C>(
     execution_id: &str,
     command: &str,
     cwd: Option<&str>,
+    term_cols: Option<u16>,
     mut on_chunk: F,
     is_cancelled: C,
 ) -> Result<CommandOutputResult, String>
@@ -875,6 +884,11 @@ where
                 format!("cd '{}' 2>/dev/null;\n", escaped)
             }
             _ => "cd ~ 2>/dev/null;\n".to_string(),
+        };
+        // 同步前端真实可视宽度：ls -C / ps / top -b / systemctl 等命令在非 TTY 下依据 COLUMNS 排版，与原生终端列宽一致
+        let cd_prefix = match term_cols {
+            Some(c) if c >= 20 => format!("export COLUMNS={} 2>/dev/null;\n{}", c, cd_prefix),
+            _ => cd_prefix,
         };
 
         let safe_exec_tag = execution_id.replace('-', "_");
@@ -1087,7 +1101,7 @@ pub fn run_ssh_quick_probe(
             .unwrap_or_default()
             .as_nanos()
     );
-    let res = run_ssh_command_streaming(sess, &probe_id, probe_cmd, cwd, |_| {}, || false)?;
+    let res = run_ssh_command_streaming(sess, &probe_id, probe_cmd, cwd, None, |_| {}, || false)?;
     Ok(res.stdout)
 }
 
@@ -1180,7 +1194,7 @@ pub fn get_local_system_history() -> Vec<String> {
 }
 
 /// 将本地执行的命令同步追加写入系统原生历史文件，使原生终端与 AITerminal 历史保持双向同步
-fn append_local_system_history(command: &str) {
+pub fn append_local_system_history(command: &str) {
     let trimmed = command.trim();
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains("__AITERMINAL_") {
         return;

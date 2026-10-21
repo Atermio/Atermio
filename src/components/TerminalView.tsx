@@ -10,6 +10,10 @@ interface TerminalViewProps {
   onOpenSettings?: () => void;
   onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
   onUpdateSessionCredentials?: (user?: string, pass?: string) => void;
+  onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
+  isSplitMode?: boolean;
+  onCloseSplit?: () => void;
+  onCloseSession?: () => void;
 }
 
 export const TerminalView: React.FC<TerminalViewProps> = ({
@@ -19,6 +23,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   onOpenSettings,
   onUpdateSessionStatus,
   onUpdateSessionCredentials,
+  onSplitScreen,
+  isSplitMode,
+  onCloseSplit,
+  onCloseSession,
 }) => {
   // Mode switcher: 'agent' (AI features enabled) vs 'shell' (AI features disabled, pure shell)
   // Default to 'agent' mode to offer the full Alibaba Cloud Workbench experience!
@@ -94,6 +102,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           onOpenSettings={onOpenSettings}
           onUpdateSessionStatus={onUpdateSessionStatus}
           onUpdateSessionCredentials={onUpdateSessionCredentials}
+          onSplitScreen={onSplitScreen}
+          isSplitMode={isSplitMode}
+          onCloseSplit={onCloseSplit}
+          onCloseSession={onCloseSession}
         />
       </div>
     </div>

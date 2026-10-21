@@ -9,6 +9,7 @@ export interface SessionGroup {
 
 export interface Session {
   id: string;
+  savedId?: string; // 关联的已保存持久化会话 ID
   name: string;
   type: SessionType;
   groupId?: string;
@@ -87,7 +88,8 @@ export type StreamBlockType =
   | 'user_prompt'
   | 'ai_approval'
   | 'command_output'
-  | 'ai_review';
+  | 'ai_review'
+  | 'interactive_output';
 
 export interface StreamBlock {
   id: string;

@@ -5,11 +5,64 @@ import { AiReviewBlock } from './AiReviewBlock';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent } from '../utils/aiIntent';
 import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
+import { isInteractiveCommand } from '../utils/interactiveCommands';
+import { InteractiveTerminal } from './InteractiveTerminal';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, FileCode, RefreshCw, AlertTriangle } from 'lucide-react';
 import { RemoteStatusBar } from './RemoteStatusBar';
 import { SnippetsModal } from './SnippetsModal';
+
+// 独立微组件：耗时秒表仅自刷新自身徽章，杜绝高频刷新导致整个视口全量重渲染与闪屏
+interface RunningCommandBadgeProps {
+  command?: string;
+  hasOutput: boolean;
+  onCancel: () => void;
+}
+
+const RunningCommandBadge: React.FC<RunningCommandBadgeProps> = React.memo(({
+  command,
+  hasOutput,
+  onCancel,
+}) => {
+  const [elapsed, setElapsed] = useState(0);
+
+  useEffect(() => {
+    const startTime = Date.now();
+    const timer = setInterval(() => {
+      setElapsed((Date.now() - startTime) / 1000);
+    }, 100);
+    return () => clearInterval(timer);
+  }, []);
+
+  return (
+    <div className="flex items-center justify-between py-1 px-2.5 my-1 rounded bg-[#101726]/90 border border-cyan-800/50 shadow-sm text-xs font-mono select-none">
+      <div className="flex items-center gap-2 text-cyan-400 min-w-0">
+        <Loader2 className="w-3 h-3 animate-spin flex-shrink-0" />
+        <span className="text-slate-300 font-medium flex-shrink-0">
+          {hasOutput ? '正在持续输出:' : '正在执行:'}
+        </span>
+        {command && (
+          <code className="px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 font-mono text-[11px] border border-slate-700 font-semibold truncate max-w-[380px]">
+            {command}
+          </code>
+        )}
+        <span className="text-slate-400 text-[11px] font-mono flex-shrink-0">
+          ({elapsed.toFixed(1)}s)
+        </span>
+      </div>
+      <button
+        type="button"
+        onClick={onCancel}
+        className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-600/70 text-rose-300 hover:text-white text-[11px] font-medium cursor-pointer transition-colors shadow-xs ml-2 flex-shrink-0"
+        title="手动停止此命令 (支持快捷键 Ctrl+C)"
+      >
+        <XCircle className="w-3 h-3 text-rose-400" />
+        <span>停止 (Ctrl+C)</span>
+      </button>
+    </div>
+  );
+});
 
 interface AgentStreamViewProps {
   session: Session;
@@ -20,6 +73,10 @@ interface AgentStreamViewProps {
   onOpenSettings?: () => void;
   onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
   onUpdateSessionCredentials?: (user?: string, pass?: string) => void;
+  onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
+  isSplitMode?: boolean;
+  onCloseSplit?: () => void;
+  onCloseSession?: () => void;
 }
 
 export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
@@ -31,6 +88,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   onOpenSettings,
   onUpdateSessionStatus,
   onUpdateSessionCredentials,
+  onSplitScreen,
+  isSplitMode,
+  onCloseSplit,
+  onCloseSession,
 }) => {
   const [blocks, setBlocks] = useState<StreamBlock[]>([]);
 
@@ -39,7 +100,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [isAiThinking, setIsAiThinking] = useState<boolean>(false);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
   const [showPendingBar, setShowPendingBar] = useState<boolean>(false);
-  const [executionElapsedSeconds, setExecutionElapsedSeconds] = useState<number>(0);
+
+  // 交互式全屏终端会话状态（如 top, htop, watch, vim, less 等）
+  const [activeInteractiveSession, setActiveInteractiveSession] = useState<{
+    id: string;
+    command: string;
+    remoteSession: any | null;
+    cwd: string | null;
+    promptPrefix: string;
+    initialHistory?: string;
+  } | null>(null);
+
+  const userScrolledUpRef = useRef<boolean>(false);
 
   // 远程终端登录提示阶段 ('idle': 正常执行状态; 'need_user': 等待输入用户名; 'need_password': 等待输入密码; 'authenticating': 正在认证中)
   type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'authenticating';
@@ -148,22 +220,36 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
   }, [isExecuting]);
 
-  // 实时监听底层流式命令输出事件 (command-output-chunk)，实现如 ping、top、tail、ls 等命令逐行即时回显
+  // 实时监听底层流式命令输出事件 (command-output-chunk)，采用 requestAnimationFrame 帧缓冲合并防抖，杜绝高频刷新闪屏
   useEffect(() => {
     let unlistenFn: (() => void) | null = null;
     let isMounted = true;
+    const pendingChunks: Record<string, string[]> = {};
+    let rafId: number | null = null;
 
-    listen<{ execution_id: string; line: string }>('command-output-chunk', (event) => {
-      if (!isMounted) return;
-      const { execution_id, line } = event.payload;
-      if (!execution_id) return;
+    const flushChunks = () => {
+      rafId = null;
+      const entries = Object.entries(pendingChunks);
+      if (entries.length === 0) return;
+
+      const chunkMap = new Map<string, string>();
+      for (const [id, lines] of entries) {
+        if (lines.length > 0) {
+          chunkMap.set(id, lines.join('\n'));
+        }
+      }
+      for (const key of Object.keys(pendingChunks)) {
+        delete pendingChunks[key];
+      }
+      if (chunkMap.size === 0) return;
 
       setBlocks((prev) =>
         prev.map((b) => {
-          if (b.id !== execution_id || b.type !== 'command_output' || b.data.status !== 'running') return b;
+          if (b.type !== 'command_output' || b.data.status !== 'running') return b;
+          const incoming = chunkMap.get(b.id);
+          if (!incoming) return b;
           const prevOut = b.data.output || '';
-          if (!prevOut && !line.trim()) return b;
-          const nextOut = prevOut ? `${prevOut}\n${line}` : line;
+          const nextOut = prevOut ? `${prevOut}\n${incoming}` : incoming;
           return {
             ...b,
             data: {
@@ -173,6 +259,21 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           };
         })
       );
+    };
+
+    listen<{ execution_id: string; line: string }>('command-output-chunk', (event) => {
+      if (!isMounted) return;
+      const { execution_id, line } = event.payload;
+      if (!execution_id) return;
+
+      if (!pendingChunks[execution_id]) {
+        pendingChunks[execution_id] = [];
+      }
+      pendingChunks[execution_id].push(line);
+
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flushChunks);
+      }
     }).then((unlisten) => {
       if (isMounted) {
         unlistenFn = unlisten;
@@ -183,6 +284,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     return () => {
       isMounted = false;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+      }
       if (unlistenFn) unlistenFn();
     };
   }, []);
@@ -239,19 +343,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return localHost ? `[${user}@${localHost} ${shortLocalDir}]❯` : `${user} ${shortLocalDir} ❯`;
   };
 
-  // 动态计时器：命令执行时按 100ms 刷新真实耗时
-  useEffect(() => {
-    if (!isExecuting) {
-      setExecutionElapsedSeconds(0);
-      return;
-    }
-    const startTime = Date.now();
-    const timer = setInterval(() => {
-      setExecutionElapsedSeconds((Date.now() - startTime) / 1000);
-    }, 100);
-    return () => clearInterval(timer);
-  }, [isExecuting]);
-
   const [isAiReviewing, setIsAiReviewing] = useState<boolean>(false);
   const [autoReview, setAutoReview] = useState<boolean>(aiConfig.autoReviewResult ?? true);
   const [agentStep, setAgentStep] = useState<number>(1);
@@ -281,7 +372,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const candidatesListRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
   const activeGoalRef = useRef<string>('');
   const runningExecutionIdRef = useRef<string | null>(null);
 
@@ -338,28 +429,65 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [aiConfig]);
 
-  // 严格安全的自动滚动：有新输出时滚动到底部，但如果用户正在用鼠标选中文本，则不打扰用户
+  // 严格安全的自动滚动：有新输出时自动定位到最后一行，只有在用户主动向上滚动查看历史时才暂停自动滚到底部
   const scrollToBottom = (force: boolean = false) => {
-    const sel = window.getSelection();
-    if (!force && sel && sel.toString().length > 0) {
-      return;
+    if (!force) {
+      const sel = window.getSelection();
+      if (sel && sel.toString().length > 0) {
+        return;
+      }
+      if (userScrolledUpRef.current) {
+        return;
+      }
+    } else {
+      userScrolledUpRef.current = false;
+    }
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
     }
     requestAnimationFrame(() => {
-      if (scrollContainerRef.current) {
+      if (scrollContainerRef.current && (!userScrolledUpRef.current || force)) {
         scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
       }
     });
-    setTimeout(() => {
-      if (scrollContainerRef.current) {
-        scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
-      }
-    }, 35);
+    if (force) {
+      setTimeout(() => {
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+        }
+      }, 35);
+    }
   };
 
   // 当 blocks 发生任何变更或内容刷新时自动滚动
   useEffect(() => {
     scrollToBottom();
   }, [blocks]);
+
+  // 监听用户鼠标滚轮：仅在用户显式向上滚轮查阅上方输出时，才置 userScrolledUpRef 为 true
+  // 杜绝 top -b 或高频流式输出因 DOM 高度增加而误触发滚动锁定！
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      userScrolledUpRef.current = true;
+    } else if (e.deltaY > 0) {
+      if (scrollContainerRef.current) {
+        const { scrollTop, scrollHeight, clientHeight } = scrollContainerRef.current;
+        if (scrollHeight - (scrollTop + clientHeight) <= 60) {
+          userScrolledUpRef.current = false;
+        }
+      }
+    }
+  };
+
+  // 监听容器滚动条：滚回底部附近（<=60px）时立即重置为 false，恢复自动跟随最后一行
+  const handleScroll = () => {
+    if (!scrollContainerRef.current) return;
+    const { scrollTop, scrollHeight, clientHeight } = scrollContainerRef.current;
+    const distanceFromBottom = scrollHeight - (scrollTop + clientHeight);
+    if (distanceFromBottom <= 60) {
+      userScrolledUpRef.current = false;
+    }
+  };
 
   // 关键需求 4: 当输入光标在底部且弹出 Tab 补全候选框时，终端区域自动滚动到底部，杜绝候选框或输入行被遮盖
   useEffect(() => {
@@ -420,10 +548,70 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     inputRef.current?.focus({ preventScroll: true });
   };
 
-  // 右键上下文菜单
-  const handleContextMenu = (e: React.MouseEvent) => {
+  // 需求 2: 自动同步调整命令输入框高度（长命令自动折行时动态撑开高度，无内部滚动条）
+  useEffect(() => {
+    if (inputRef.current && inputRef.current instanceof HTMLTextAreaElement) {
+      inputRef.current.style.height = 'auto';
+      inputRef.current.style.height = `${inputRef.current.scrollHeight}px`;
+    }
+  }, [input]);
+
+  // 粘贴文本至终端输入框（智能光标定位或追加）
+  const pasteTextToInput = (text: string) => {
+    if (!text) return;
+    if (inputRef.current) {
+      const el = inputRef.current;
+      const start = el.selectionStart ?? input.length;
+      const end = el.selectionEnd ?? input.length;
+      const newVal = input.slice(0, start) + text + input.slice(end);
+      setInput(newVal);
+      const newPos = start + text.length;
+      setTimeout(() => {
+        el.focus({ preventScroll: true });
+        el.setSelectionRange(newPos, newPos);
+        scrollToBottom(true);
+      }, 10);
+    } else {
+      setInput((prev) => prev + text);
+      scrollToBottom(true);
+    }
+  };
+
+  // 右键交互处理（完美解决右键上下文菜单与快速粘贴的冲突：智能混合模式、直接快速粘贴与 Shift 强制呼出菜单）
+  const handleContextMenu = async (e: React.MouseEvent) => {
     e.preventDefault();
     const sel = window.getSelection()?.toString()?.trim() || '';
+    const action = localStorage.getItem('aiterminal_right_click_action') || 'smart';
+
+    // 1. 如果用户按住 Shift + 右键，无条件强制唤起完整上下文菜单（供分屏、清屏、AI解析等）
+    if (e.shiftKey) {
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        hasSelection: sel.length > 0,
+      });
+      return;
+    }
+
+    // 2. 判断是否执行快速直接粘贴：
+    // - 智能模式 ('smart'): 当前页面无文本选中时，右键直接粘贴；有文本选中时，弹出菜单供复制/AI诊断
+    // - 快速粘贴模式 ('paste'): 始终直接粘贴剪贴板内容
+    // - 菜单模式 ('menu'): 始终弹出菜单
+    const shouldPasteDirectly = action === 'paste' || (action === 'smart' && sel.length === 0);
+
+    if (shouldPasteDirectly) {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          pasteTextToInput(text);
+          return;
+        }
+      } catch (clipErr) {
+        console.warn('Clipboard readText failed, fallback to context menu:', clipErr);
+      }
+    }
+
+    // 3. 呼出右键上下文菜单
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
@@ -433,6 +621,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // 手动取消正在执行的命令，通过 SIGINT 让远程进程 (如 ping) 输出统计信息后再优雅终止
   const handleCancelExecution = async (blockId: string) => {
+    if (activeInteractiveSession && activeInteractiveSession.id === blockId) {
+      try {
+        await invoke('pty_write', { id: blockId, data: '\x03' });
+      } catch (err) {
+        console.error('PTY SIGINT error:', err);
+      }
+      return;
+    }
+
     if (isCancellingRef.current) return;
     isCancellingRef.current = true;
     // 按下 Ctrl+C 瞬间立即隐藏“正在持续输出/正在执行”状态条，杜绝残留显示
@@ -510,6 +707,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         onUpdateSessionCredentials?.(userToUse, passToUse);
         setLoginPromptStage('idle');
         loadNativeCommandHistory(remoteSession);
+        // 后台预热 SSH 交互式 PTY 通道，使随后运行 vim / top 等命令达到与 MobaXterm 一致的毫秒级极速响应
+        invoke('prewarm_interactive_session', { session: remoteSession }).catch(() => {});
 
         const targetStr = `${userToUse}@${session.host || '127.0.0.1'}:${session.port || 22}`;
         const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
@@ -678,6 +877,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setReconnectTrigger((prev) => prev + 1);
       onUpdateSessionStatus?.('connected');
       loadNativeCommandHistory(remoteSession);
+      // 重连后立即预热交互 PTY，确保后续运行交互命令无握手等待
+      invoke('prewarm_interactive_session', { session: remoteSession }).catch(() => {});
 
       const targetStr = `${effectiveUser || 'root'}@${session.host || '127.0.0.1'}:${session.port || 22}`;
       const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
@@ -730,6 +931,65 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
+  // 根据终端视口像素宽度动态换算字符列宽，传递给远端 COLUMNS 环境变量，保证命令输出完美对齐
+  const calculateTermCols = (): number => {
+    if (scrollContainerRef.current) {
+      const widthPx = scrollContainerRef.current.clientWidth - 32;
+      const cols = Math.floor(widthPx / 7.8);
+      if (cols >= 40 && cols <= 500) {
+        return cols;
+      }
+    }
+    return 120;
+  };
+
+  // 处理全屏交互式命令（如 top / watch / vim / htop 等）退出
+  const handleInteractiveExit = (exitCode: number, transcript: string) => {
+    const sess = activeInteractiveSession;
+    setActiveInteractiveSession(null);
+    runningExecutionIdRef.current = null;
+    setIsExecuting(false);
+
+    // 将交互式命令（如 vim / top / nano）同步追加至历史记录，确保方向键 Up 可立即调阅
+    if (sess?.command) {
+      const trimmedCmd = sess.command.trim();
+      if (trimmedCmd && historyRef.current[historyRef.current.length - 1] !== trimmedCmd) {
+        historyRef.current.push(trimmedCmd);
+        historyIndexRef.current = historyRef.current.length;
+      }
+    }
+
+    // 交互命令退出后，若为 SSH 会话，在后台预热下一条交互通道，为下一次 vim / top 做准备
+    if (sess?.remoteSession && sess.remoteSession.session_type === 'ssh') {
+      invoke('prewarm_interactive_session', { session: sess.remoteSession }).catch(() => {});
+    }
+
+    const cleanTranscript = (transcript || '').replace(/^\r?\n+/, '').trimEnd();
+    if (cleanTranscript) {
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `pty-out-${Date.now()}`,
+          type: 'command_output',
+          timestamp: Date.now(),
+          data: {
+            command: sess?.command,
+            output: cleanTranscript,
+            status: 'completed',
+            exitCode,
+            duration: 0,
+            isWelcome: false,
+          },
+        },
+      ]);
+    }
+
+    scrollToBottom(true);
+    setTimeout(() => {
+      inputRef.current?.focus({ preventScroll: true });
+    }, 50);
+  };
+
   /**
    * 运行终端命令
    * @param command 待执行命令
@@ -738,6 +998,90 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
    */
   const executeCommand = async (command: string, goal: string, isAiTriggered: boolean = false) => {
     if (!command.trim()) return;
+
+    let actualCmd = command;
+    // 智能处理多行命令续行符：兼容 Windows cmd 的 `^` 换行符与 Linux 的 `\` 换行符，合并为连续单条命令发送执行
+    if (actualCmd.includes('\n') || actualCmd.includes('\r')) {
+      actualCmd = actualCmd.replace(/(\^|\\)\s*[\r\n]+\s*/g, ' ').trim();
+    }
+
+    // 针对 SSH 远程环境：智能展开经典别名 ll / la，优化 ls 色彩与网格排版
+    if (session.type === 'ssh') {
+      const trimmed = command.trim();
+      if (/^ll(\s+.*)?$/.test(trimmed)) {
+        actualCmd = trimmed.replace(/^ll\b/, 'ls -l --color=always');
+      } else if (/^la(\s+.*)?$/.test(trimmed)) {
+        actualCmd = trimmed.replace(/^la\b/, 'ls -A --color=always');
+      } else {
+        const isPureLs = /^ls(\s+-[a-zA-Z0-9]*)*(\s+.*)?$/.test(trimmed);
+        const hasCustomFormat = /\b-[a-zA-Z0-9]*[l1mx][a-zA-Z0-9]*\b/.test(trimmed);
+        if (isPureLs && !trimmed.includes('--color')) {
+          if (!hasCustomFormat && !trimmed.includes('-C')) {
+            actualCmd = trimmed.replace(/^ls\b/, 'ls -C --color=always');
+          } else {
+            actualCmd = trimmed.replace(/^ls\b/, 'ls --color=always');
+          }
+        }
+      }
+    }
+
+    const effectiveUser = runtimeUser || session.user;
+    const effectivePass = runtimePassword || session.password;
+    const remoteSession = session.type !== 'local' ? {
+      id: session.id,
+      name: session.name,
+      session_type: session.type,
+      host: session.host || null,
+      port: session.port || null,
+      user: effectiveUser || null,
+      password: effectivePass || null,
+      key_path: session.keyPath || null,
+      jump_host: session.jumpHost || null,
+      serial_port: session.serialPort || null,
+      baud_rate: session.baudRate || null,
+      data_bits: session.dataBits || null,
+      stop_bits: session.stopBits || null,
+      parity: session.parity || null,
+    } : null;
+
+    // 检查是否为全屏交互式命令（如 top, htop, watch, vim, nano, less, REPL 等）：启动真实 PTY
+    if (isInteractiveCommand(actualCmd, session.type)) {
+      const ptyId = `pty-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      runningExecutionIdRef.current = ptyId;
+      setIsExecuting(true);
+      setShowPendingBar(false);
+
+      // 提取前序历史输出，写入 xterm 普通缓冲区，供 top 等命令向上滚动查阅
+      const historyLines: string[] = [];
+      const recentBlocks = blocks.slice(-150);
+      for (const b of recentBlocks) {
+        if (b.type === 'user_prompt') {
+          if (!b.data.isWelcome) {
+            const prefix = b.data.promptPrefix || getFormattedPrompt();
+            historyLines.push(`${prefix} ${b.data.promptText || ''}`);
+          }
+        } else if (b.type === 'command_output') {
+          if (b.data.output) {
+            historyLines.push(b.data.output.replace(/\r?\n/g, '\r\n'));
+          }
+        } else if (b.type === 'interactive_output') {
+          if (b.data.output) {
+            historyLines.push(b.data.output.replace(/\r?\n/g, '\r\n'));
+          }
+        }
+      }
+      const initialHistory = historyLines.join('\r\n');
+
+      setActiveInteractiveSession({
+        id: ptyId,
+        command: actualCmd,
+        remoteSession,
+        cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
+        promptPrefix: getFormattedPrompt(),
+        initialHistory,
+      });
+      return;
+    }
 
     const outputBlockId = `output-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     runningExecutionIdRef.current = outputBlockId;
@@ -763,52 +1107,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }, 400);
 
     try {
-      const effectiveUser = runtimeUser || session.user;
-      const effectivePass = runtimePassword || session.password;
-      const remoteSession = session.type !== 'local' ? {
-        id: session.id,
-        name: session.name,
-        session_type: session.type,
-        host: session.host || null,
-        port: session.port || null,
-        user: effectiveUser || null,
-        password: effectivePass || null,
-        key_path: session.keyPath || null,
-        jump_host: session.jumpHost || null,
-        serial_port: session.serialPort || null,
-        baud_rate: session.baudRate || null,
-        data_bits: session.dataBits || null,
-        stop_bits: session.stopBits || null,
-        parity: session.parity || null,
-      } : null;
-
-      let actualCmd = command;
-      // 针对 SSH 远程环境：智能展开经典别名 ll / la，并为 ls 命令自动注入 --color=always 与 -C 横向多列网格排版（确保非 TTY 管道下依然输出原生 ANSI 色彩）
-      if (session.type === 'ssh') {
-        const trimmed = command.trim();
-        if (/^ll(\s+.*)?$/.test(trimmed)) {
-          actualCmd = trimmed.replace(/^ll\b/, 'ls -l --color=always');
-        } else if (/^la(\s+.*)?$/.test(trimmed)) {
-          actualCmd = trimmed.replace(/^la\b/, 'ls -A --color=always');
-        } else {
-          const isPureLs = /^ls(\s+-[a-zA-Z0-9]*)*(\s+.*)?$/.test(trimmed);
-          const hasCustomFormat = /\b-[a-zA-Z0-9]*[l1mx][a-zA-Z0-9]*\b/.test(trimmed);
-          if (isPureLs && !trimmed.includes('--color')) {
-            if (!hasCustomFormat && !trimmed.includes('-C')) {
-              actualCmd = trimmed.replace(/^ls\b/, 'ls -C --color=always');
-            } else {
-              actualCmd = trimmed.replace(/^ls\b/, 'ls --color=always');
-            }
-          }
-        }
-      }
-
       // 通过 Rust 后端执行器运行（支持本地系统、串口、Telnet 与 SSH 远程控制）
       const res: CommandOutputResult = await invoke('execute_session_command', {
         session: remoteSession,
         executionId: outputBlockId,
         command: actualCmd,
         cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
+        termCols: calculateTermCols(),
       });
 
       // 实时同步命令执行后的工作目录 (如 cd /home) 与远程主机名 (如 v8-nginx)
@@ -846,7 +1151,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
 
       const fullOutput = res.stdout + (res.stderr ? (res.stdout ? '\n' : '') + res.stderr : '');
-      let cleanOutput = fullOutput.trim();
+      // 关键修复：仅去除开头的多余换行符 (\r?\n) 以及末尾空白，绝不能使用 fullOutput.trim()！
+      // 否则会清除如 free -h 等命令第一行的前导缩进对齐空格，导致表头列全线错位
+      let cleanOutput = fullOutput.replace(/^[\r\n]+/, '').trimEnd();
 
       // 满足需求 1 & 4: 远程会话连接状态精准联动
       if (session.type !== 'local') {
@@ -870,7 +1177,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       // 关键优化：对于像 cd /home、clear、export 等成功执行且原生无任何回显的纯目录/环境切换命令，不打印“(命令执行完成，无输出)”提示，完全还原原生 Linux 终端体验！
       const isSilentSuccessCmd =
         res.exit_code === 0 &&
-        !cleanOutput &&
+        !cleanOutput.trim() &&
         /^(cd|pushd|popd|export|alias|unalias|true|:)(\s+.*)?$/.test(command.trim());
 
       if (isSilentSuccessCmd) {
@@ -879,7 +1186,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         return;
       }
 
-      if (!cleanOutput) {
+      if (!cleanOutput.trim()) {
         if (res.exit_code === 255) {
           cleanOutput = '[SSH 连接中断或远程主机拒绝连接 (退出码 255)]';
         } else if (res.exit_code !== 0) {
@@ -1050,6 +1357,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     const raw = input.trim();
     const promptSnapshot = getFormattedPrompt();
+
+    // 原生终端标准交互：输入 exit 或 logout 立即退出/关闭当前终端会话标签页
+    if (/^(exit|logout)\b/i.test(raw)) {
+      setInput('');
+      setActiveTabCandidates([]);
+      if (historyRef.current[historyRef.current.length - 1] !== raw) {
+        historyRef.current.push(raw);
+      }
+      historyIndexRef.current = historyRef.current.length;
+      if (onCloseSession) {
+        onCloseSession();
+      }
+      return;
+    }
+
+    // 执行新命令时重置用户滚动锁定，确保视图立即跟随新命令输出
+    userScrolledUpRef.current = false;
 
     // 关键需求 1: 不输入内容直接按回车时，像原生终端一样输出一行当前提示符并向下推进，方便多次回车分割屏幕！
     if (!raw) {
@@ -1228,7 +1552,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   // 触发 Tab 补全（支持单按弹出候选浮层+公共前缀、双击在终端完整打印多列列表、连续按 Tab 或方向键顺畅轮换填入）
-  const handleTabPress = async (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const handleTabPress = async (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     e.preventDefault();
     if (loginPromptStage !== 'idle') return;
     if (isTabFetchingRef.current) {
@@ -1507,7 +1831,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   // 键盘快捷键处理
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     // 关键需求 2: 当候选浮动条展示时，←/→ 左右逐个切换，↑/↓ 按真实视觉行上下移动！
     if (activeTabCandidates.length > 1) {
       if (e.key === 'ArrowRight') {
@@ -1720,13 +2044,26 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   return (
     <div
-      className="flex-1 min-h-0 flex flex-col bg-[#090d16] text-slate-100 overflow-hidden font-mono select-text"
+      className="flex-1 min-h-0 flex flex-col bg-[#090d16] text-slate-100 overflow-hidden font-mono select-text relative"
       onClick={handleContainerClick}
       onContextMenu={handleContextMenu}
     >
+      {activeInteractiveSession && (
+        <InteractiveTerminal
+          id={activeInteractiveSession.id}
+          remoteSession={activeInteractiveSession.remoteSession}
+          command={activeInteractiveSession.command}
+          cwd={activeInteractiveSession.cwd}
+          isActive={isActive}
+          initialHistory={activeInteractiveSession.initialHistory}
+          onExit={handleInteractiveExit}
+        />
+      )}
       {/* 终端主滚动视口 */}
       <div
         ref={scrollContainerRef}
+        onScroll={handleScroll}
+        onWheel={handleWheel}
         className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5 custom-scrollbar cursor-text"
       >
         {(() => {
@@ -1747,7 +2084,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   <div className="flex items-center flex-shrink-0 font-mono text-xs select-text">
                     <span className="text-emerald-400 font-semibold">{prefixText}</span>
                   </div>
-                  <div className="text-slate-100 text-xs font-mono font-medium leading-relaxed break-all select-text min-h-[18px]">
+                  <div className="text-slate-100 text-xs font-mono font-medium leading-relaxed whitespace-pre-wrap break-all select-text min-h-[18px]">
                     {block.data.promptText}
                   </div>
                 </div>
@@ -1783,7 +2120,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               return (
                 <div key={block.id} className="py-0.5 select-text">
                   {block.data.bannerInfo ? (
-                    <div className="my-0.5 inline-flex flex-col min-w-[420px] max-w-full rounded border border-emerald-500/35 border-l-[3px] border-l-emerald-400 bg-gradient-to-r from-emerald-950/25 via-[#0c1524]/95 to-[#0b1220]/90 px-3 py-1.5 font-mono text-xs shadow-sm select-text">
+                    <div className="my-0.5 inline-flex flex-col min-w-[420px] max-w-full rounded border border-emerald-500/35 bg-[#0c1322] px-3 py-1.5 font-mono text-xs shadow-sm select-text">
                       <div className="flex items-center justify-between gap-4 leading-snug">
                         <div className="flex items-center gap-2 text-emerald-400 font-semibold">
                           <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />
@@ -1824,31 +2161,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                       {/* 只要有流式输出到达（如 ping、top、tail），立即实时渲染终端文本！ */}
                       {block.data.output && renderTerminalColorizedOutput(block.data.output)}
                       {showPendingBar ? (
-                        <div className="flex items-center justify-between py-1 px-2.5 my-1 rounded bg-[#101726]/90 border border-cyan-800/50 shadow-sm text-xs font-mono select-none">
-                          <div className="flex items-center gap-2 text-cyan-400 min-w-0">
-                            <Loader2 className="w-3 h-3 animate-spin flex-shrink-0" />
-                            <span className="text-slate-300 font-medium flex-shrink-0">
-                              {block.data.output ? '正在持续输出:' : '正在执行:'}
-                            </span>
-                            {block.data.command && (
-                              <code className="px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 font-mono text-[11px] border border-slate-700 font-semibold truncate max-w-[380px]">
-                                {block.data.command}
-                              </code>
-                            )}
-                            <span className="text-slate-400 text-[11px] font-mono flex-shrink-0">
-                              ({executionElapsedSeconds.toFixed(1)}s)
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleCancelExecution(block.id)}
-                            className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-600/70 text-rose-300 hover:text-white text-[11px] font-medium cursor-pointer transition-colors shadow-xs ml-2 flex-shrink-0"
-                            title="手动停止此命令 (支持快捷键 Ctrl+C)"
-                          >
-                            <XCircle className="w-3 h-3 text-rose-400" />
-                            <span>停止 (Ctrl+C)</span>
-                          </button>
-                        </div>
+                        <RunningCommandBadge
+                          command={block.data.command}
+                          hasOutput={!!block.data.output}
+                          onCancel={() => handleCancelExecution(block.id)}
+                        />
                       ) : null}
                     </>
                   ) : (
@@ -1999,55 +2316,78 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
-        {/* 终端原生命令行输入光标 */}
+        {/* 终端原生命令行输入光标（需求 2: 支持长命令超宽时自动折行，高度自适应） */}
         <div
-          className="flex items-center gap-2 pt-0.5 pb-6 min-w-0"
+          className="flex items-start gap-2 pt-0.5 pb-6 min-w-0"
           onClick={(e) => {
             e.stopPropagation();
             inputRef.current?.focus({ preventScroll: true });
           }}
         >
-          <div className="flex items-center flex-shrink-0 font-mono text-xs select-none">
+          <div className="flex items-center flex-shrink-0 font-mono text-xs select-none pt-0.5">
             <span className="text-emerald-400 font-semibold">{getFormattedPrompt()}</span>
           </div>
 
-          <div className="flex-1 relative flex items-center min-w-0">
-            <input
-              ref={inputRef}
-              type={loginPromptStage === 'need_password' ? 'password' : 'text'}
-              value={input}
-              onChange={(e) => {
-                if (isBusy || loginPromptStage === 'authenticating') return;
-                setInput(e.target.value);
-                lastTabTimeRef.current = 0;
-                lastTabCandidatesRef.current = [];
-                pendingDoubleTabRef.current = false;
-                setActiveTabCandidates([]);
-                setSelectedCandidateIndex(-1);
-              }}
-              onKeyDown={handleKeyDown}
-              readOnly={isBusy || loginPromptStage === 'authenticating'}
-              className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60"
-              placeholder={
-                loginPromptStage === 'need_user'
-                  ? '请输入远程登录用户名 (例如 root)...'
-                  : loginPromptStage === 'need_password'
-                  ? '请输入登录密码...'
-                  : loginPromptStage === 'authenticating'
-                  ? '正在验证身份并连接远程主机...'
-                  : isAiThinking
-                  ? 'AI 正在思考推理并规划命令...'
-                  : isExecuting
-                  ? '命令正在执行中 (支持点击取消或按 Ctrl+C)...'
-                  : isAiReviewing
-                  ? 'AI 正在复盘诊断执行结果与生成指标...'
-                  : isAgentActive
-                  ? '输入运维目标（如：当前内存占用情况）或直接输入 Shell 命令 (支持 Tab 补全)...'
-                  : 'Shell 模式：输入命令直接执行 (支持 Tab 补全)...'
-              }
-              autoFocus
-              spellCheck={false}
-            />
+          <div className="flex-1 relative flex items-start min-w-0">
+            {loginPromptStage === 'need_password' ? (
+              <input
+                ref={inputRef as React.RefObject<HTMLInputElement>}
+                type="password"
+                value={input}
+                onChange={(e) => {
+                  if (isBusy) return;
+                  setInput(e.target.value);
+                  lastTabTimeRef.current = 0;
+                  lastTabCandidatesRef.current = [];
+                  pendingDoubleTabRef.current = false;
+                  setActiveTabCandidates([]);
+                  setSelectedCandidateIndex(-1);
+                }}
+                onKeyDown={handleKeyDown}
+                readOnly={isBusy}
+                className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 pt-0.5"
+                placeholder="请输入登录密码..."
+                autoFocus
+                spellCheck={false}
+              />
+            ) : (
+              <textarea
+                ref={inputRef as React.RefObject<HTMLTextAreaElement>}
+                rows={1}
+                value={input}
+                onChange={(e) => {
+                  if (isBusy || loginPromptStage === 'authenticating') return;
+                  setInput(e.target.value);
+                  e.target.style.height = 'auto';
+                  e.target.style.height = `${e.target.scrollHeight}px`;
+                  lastTabTimeRef.current = 0;
+                  lastTabCandidatesRef.current = [];
+                  pendingDoubleTabRef.current = false;
+                  setActiveTabCandidates([]);
+                  setSelectedCandidateIndex(-1);
+                }}
+                onKeyDown={handleKeyDown}
+                readOnly={isBusy || loginPromptStage === 'authenticating'}
+                className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none overflow-hidden leading-relaxed whitespace-pre-wrap break-all pt-0.5"
+                placeholder={
+                  loginPromptStage === 'need_user'
+                    ? '请输入远程登录用户名 (例如 root)...'
+                    : loginPromptStage === 'authenticating'
+                    ? '正在验证身份并连接远程主机...'
+                    : isAiThinking
+                    ? 'AI 正在思考推理并规划命令...'
+                    : isExecuting
+                    ? '命令正在执行中 (支持点击取消或按 Ctrl+C)...'
+                    : isAiReviewing
+                    ? 'AI 正在复盘诊断执行结果与生成指标...'
+                    : isAgentActive
+                    ? '输入运维目标（如：当前内存占用情况）或直接输入 Shell 命令 (支持 Tab 补全)...'
+                    : 'Shell 模式：输入命令直接执行 (支持 Tab 补全)...'
+                }
+                autoFocus
+                spellCheck={false}
+              />
+            )}
           </div>
         </div>
       </div>
@@ -2058,6 +2398,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           x={contextMenu.x}
           y={contextMenu.y}
           hasSelection={contextMenu.hasSelection}
+          isSplitMode={isSplitMode}
+          onSplitScreen={onSplitScreen}
+          onCloseSplit={onCloseSplit}
           onCopy={() => {
             const sel = window.getSelection()?.toString() || '';
             if (sel) {
@@ -2068,8 +2411,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             try {
               const text = await navigator.clipboard.readText();
               if (text) {
-                setInput((prev) => prev + text);
-                setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+                pasteTextToInput(text);
               }
             } catch {}
           }}

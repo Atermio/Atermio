@@ -2,13 +2,34 @@
  * 自然语言与 AI 交互意图检测引擎 (与 Rust 后端逻辑完全对齐)
  * 智能区分标准 Shell 运维命令与自然语言交互需求
  */
+
+// 常见标准命令行工具、系统服务及脚本解释器名称集
+const KNOWN_CLI_COMMANDS = new Set([
+  'curl', 'wget', 'git', 'docker', 'docker-compose', 'podman', 'kubectl', 'helm',
+  'systemctl', 'journalctl', 'service', 'ssh', 'scp', 'rsync', 'sftp', 'ping',
+  'traceroute', 'telnet', 'nc', 'netcat', 'netstat', 'ss', 'ip', 'ifconfig', 'route',
+  'iptables', 'firewall-cmd', 'ufw', 'ls', 'll', 'la', 'dir', 'cd', 'pwd', 'cat',
+  'more', 'less', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'awk', 'sed', 'find',
+  'which', 'where', 'whereis', 'type', 'echo', 'printf', 'touch', 'mkdir', 'rm',
+  'rmdir', 'cp', 'mv', 'ln', 'chmod', 'chown', 'tar', 'gzip', 'gunzip', 'zip',
+  'unzip', 'ps', 'top', 'htop', 'kill', 'killall', 'pkill', 'df', 'du', 'free',
+  'uname', 'uptime', 'whoami', 'id', 'useradd', 'usermod', 'userdel', 'passwd',
+  'su', 'sudo', 'yum', 'apt', 'apt-get', 'dnf', 'pacman', 'zypper', 'rpm', 'dpkg',
+  'brew', 'pip', 'pip3', 'npm', 'pnpm', 'yarn', 'npx', 'cargo', 'rustc', 'go',
+  'python', 'python3', 'node', 'java', 'javac', 'dotnet', 'bash', 'sh', 'zsh',
+  'powershell', 'pwsh', 'cmd', 'vim', 'vi', 'nano', 'export', 'set', 'env',
+  'alias', 'unalias', 'source', 'history', 'clear', 'cls', 'nslookup', 'dig', 'host',
+  'tree', 'openssl', 'tcpdump', 'nmap', 'strace', 'lsof', 'iostat', 'vmstat', 'sar',
+  'mysql', 'psql', 'redis-cli', 'mongo', 'mongosh', 'sqlite3', 'ffmpeg', 'jq'
+]);
+
 export function isAiIntent(input: string): boolean {
   const trimmed = input.trim();
   if (!trimmed) {
     return false;
   }
 
-  // 1. 显式前缀: #, ?, @ai, ai, /ai
+  // 1. 显式 AI 提示词前缀: #, ?, @ai, ai, /ai
   if (
     trimmed.startsWith('#') ||
     trimmed.startsWith('?') ||
@@ -19,20 +40,50 @@ export function isAiIntent(input: string): boolean {
     return true;
   }
 
-  // 2. 以中英文问号结尾
+  // 获取首个词（处理换行符、制表符或空格分割）
+  const firstWordMatch = trimmed.match(/^([^\s\r\n]+)/);
+  const firstWord = firstWordMatch ? firstWordMatch[1].toLowerCase() : '';
+
+  // 2. 检查是否为标准 CLI 命令、可执行文件路径或包含明确的命令行标志 (如 -X, --request, --data 等)
+  const isPathOrExecutable =
+    firstWord.startsWith('./') ||
+    firstWord.startsWith('../') ||
+    firstWord.startsWith('/') ||
+    firstWord.startsWith('~') ||
+    /^[a-zA-Z]:[\\/]/.test(firstWord);
+
+  const isKnownCommand = KNOWN_CLI_COMMANDS.has(firstWord);
+  const hasCliFlags = /\s+--?[a-zA-Z0-9_-]+/.test(trimmed);
+
+  // 如果首词是已知标准命令或路径，或者包含明确的命令行标志（如 curl --request POST ...）
+  if (isKnownCommand || isPathOrExecutable || hasCliFlags) {
+    // 检查是否为针对命令的自然语言提问（如 "curl 怎么用？", "docker 如何查看镜像", "git 怎么回退代码"）
+    const isQuestionAboutCommand =
+      /(?:怎么|如何|怎样|为什么|啥意思|什么意思|请问|用法|使用方法)[^a-zA-Z0-9_-]/.test(trimmed) ||
+      trimmed.endsWith('?') ||
+      trimmed.endsWith('？');
+
+    if (!isQuestionAboutCommand) {
+      // 明确是标准命令（即使参数或 JSON 载荷中包含中文，例如 curl POST json 中文、grep "中文"、git commit -m "中文"）
+      return false;
+    }
+  }
+
+  // 3. 以中英文问号结尾
   if (trimmed.endsWith('?') || trimmed.endsWith('？')) {
     return true;
   }
 
-  // 3. 包含中文等自然语言字符 (排除含中文注释的 echo 或 git commit)
+  // 4. 包含中文等自然语言字符 (排除已知命令与路径)
   const hasCjk = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff]/.test(trimmed);
   if (hasCjk) {
-    if (!trimmed.startsWith('echo') && !trimmed.startsWith('git commit')) {
-      return true;
+    if (isKnownCommand || isPathOrExecutable) {
+      return false;
     }
+    return true;
   }
 
-  // 4. 英文自然语言提问与对话引导前缀
+  // 5. 英文自然语言提问与对话引导前缀
   const lower = trimmed.toLowerCase();
   const conversationalPrefixes = [
     'how to ',

@@ -12,11 +12,15 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "AITerminal - 本地 AI 智能运维终端",
         "width": 1100,
         "height": 720,
         "minWidth": 800,
-        "minHeight": 500
+        "minHeight": 500,
+        "theme": "Dark",
+        "visible": false,
+        "backgroundColor": [9, 13, 22, 255]
       }
     ],
     "security": {
