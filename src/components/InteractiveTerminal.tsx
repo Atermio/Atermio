@@ -4,6 +4,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { colorizeStreamPayload } from '../utils/terminalColorizer';
 
 interface InteractiveTerminalProps {
   /** PTY 会话 ID（同时用作事件名后缀） */
@@ -126,7 +127,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       const trimmedCmd = command.trim();
       const isSshOrShell = /^(sudo(\s+-[a-zA-Z]+(\s+\S+)?)*\s+)?(ssh|sftp|telnet|ftp|su\b|sudo\s+-i|sudo\s+-s)/i.test(trimmedCmd);
       if (isSshOrShell) {
-        term.write(`\x1b[90mConnecting: ${trimmedCmd} ...\x1b[0m\r\n\r\n`);
+        term.write(`\x1b[1;38;2;52;211;153m[● NESTED SESSION]\x1b[0m \x1b[38;2;103;232;249m${trimmedCmd}\x1b[0m\r\n\x1b[90mConnecting to remote host with xterm-256color...\x1b[0m\r\n\r\n`);
       }
     }
 
@@ -258,7 +259,13 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
             }
           }
 
-          term.write(payload);
+          let writeData = payload;
+          if (!isTop && termRef.current) {
+            const isAlt = termRef.current.buffer.active.type === 'alternate';
+            writeData = colorizeStreamPayload(payload, isAlt);
+          }
+
+          term.write(writeData);
         })
       );
       unlisteners.push(await listen<number>(`pty-exit-${id}`, (e) => finish(Number(e.payload))));

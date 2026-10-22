@@ -99,12 +99,6 @@ pub fn build_ssh_pty_args_and_envs(
         "CanonicalizeHostname=no".into(),
         "-o".into(),
         "CheckHostIP=no".into(),
-        "-o".into(),
-        "ForwardAgent=no".into(),
-        "-o".into(),
-        "ForwardX11=no".into(),
-        "-o".into(),
-        "ClearAllForwardings=yes".into(),
     ];
     if sess.key_path.is_some() {
         args.push("-o".into());
@@ -245,23 +239,65 @@ fn spawn_interactive_command(
         let remote_cmd = if is_nested_session {
             // 关键机制：对于 ssh root@10.0.1.14 等嵌套连接，绝不能拼接带有分号的复合语句或 stty 命令，
             // 否则在非交互子 shell 环境下 inner ssh 无法获得终端前台进程组控制权，引发内核 SIGTTIN/SIGTTOU 导致光标闪烁无任何回显！
-            // 必须直接使用 exec 替换子进程，使 inner ssh 成为当前 PTY 真实的前台进程组长，原生接管密码提示符与全键盘交互！
+            // 必须直接使用 exec env ... 替换子进程，使 inner ssh 成为当前 PTY 真实的前台进程组长，原生接管密码提示符与全键盘交互！
             let mut effective_cmd = trimmed_cmd.to_string();
-            // 针对 SSH 命令：若未显式指定 ConnectTimeout，注入 -o ConnectTimeout=15，避免对防火墙丢包或不可达目标静默挂起 130 秒导致黑屏光标盲闪
-            if (trimmed_cmd.starts_with("ssh ") || trimmed_cmd == "ssh" || trimmed_cmd.starts_with("sudo ssh ")) && !trimmed_cmd.contains("ConnectTimeout") {
+            // 针对 SSH 命令：注入极速优化参数，避免 GSSAPI/Kerberos 搜寻、DNS 反解超时、DSCP 队列停顿等导致卡顿
+            if trimmed_cmd.starts_with("ssh ") || trimmed_cmd == "ssh" || trimmed_cmd.starts_with("sudo ssh ") {
+                let mut fast_opts = String::new();
+                if !trimmed_cmd.contains("ConnectTimeout") {
+                    fast_opts.push_str(" -o ConnectTimeout=10");
+                }
+                if !trimmed_cmd.contains("GSSAPIAuthentication") {
+                    fast_opts.push_str(" -o GSSAPIAuthentication=no");
+                }
+                if !trimmed_cmd.contains("GSSAPIKeyExchange") {
+                    fast_opts.push_str(" -o GSSAPIKeyExchange=no");
+                }
+                if !trimmed_cmd.contains("AddressFamily") {
+                    fast_opts.push_str(" -o AddressFamily=inet");
+                }
+                if !trimmed_cmd.contains("IPQoS") {
+                    fast_opts.push_str(" -o IPQoS=none");
+                }
+                if !trimmed_cmd.contains("CanonicalizeHostname") {
+                    fast_opts.push_str(" -o CanonicalizeHostname=no");
+                }
+                if !trimmed_cmd.contains("UpdateHostKeys") {
+                    fast_opts.push_str(" -o UpdateHostKeys=no");
+                }
+                if !trimmed_cmd.contains("VerifyHostKeyDNS") {
+                    fast_opts.push_str(" -o VerifyHostKeyDNS=no");
+                }
+                if !trimmed_cmd.contains("ServerAliveInterval") {
+                    fast_opts.push_str(" -o ServerAliveInterval=15");
+                }
+                if !trimmed_cmd.contains("TCPKeepAlive") {
+                    fast_opts.push_str(" -o TCPKeepAlive=yes");
+                }
+
                 if trimmed_cmd == "ssh" {
-                    effective_cmd = "ssh -o ConnectTimeout=15".to_string();
+                    effective_cmd = format!("ssh{}", fast_opts);
                 } else if trimmed_cmd.starts_with("ssh ") {
-                    effective_cmd = trimmed_cmd.replacen("ssh ", "ssh -o ConnectTimeout=15 ", 1);
+                    effective_cmd = trimmed_cmd.replacen("ssh ", &format!("ssh{} ", fast_opts), 1);
                 } else if trimmed_cmd.starts_with("sudo ssh ") {
-                    effective_cmd = trimmed_cmd.replacen("sudo ssh ", "sudo ssh -o ConnectTimeout=15 ", 1);
+                    effective_cmd = trimmed_cmd.replacen("sudo ssh ", &format!("sudo ssh{} ", fast_opts), 1);
                 }
             }
 
-            match cwd.as_deref().map(str::trim) {
-                Some(d) if !d.is_empty() && d != "~" => format!("cd {} 2>/dev/null; exec {}", sh_single_quote(d), effective_cmd),
-                _ => format!("exec {}", effective_cmd),
-            }
+            let cd_part = match cwd.as_deref().map(str::trim) {
+                Some(d) if !d.is_empty() && d != "~" => format!("cd {} 2>/dev/null; ", sh_single_quote(d)),
+                _ => String::new(),
+            };
+            let escaped_hist = command.trim().replace('\'', "'\\''");
+            let hist_part = if !escaped_hist.is_empty() && !escaped_hist.contains('\n') {
+                format!(
+                    "history -s '{}' 2>/dev/null; printf '%s\\n' '{}' >> \"${{HISTFILE:-$HOME/.bash_history}}\" 2>/dev/null; ",
+                    escaped_hist, escaped_hist
+                )
+            } else {
+                String::new()
+            };
+            format!("{}{}exec env TERM=xterm-256color COLORTERM=truecolor {}", cd_part, hist_part, effective_cmd)
         } else {
             let cd_part = match cwd.as_deref().map(str::trim) {
                 Some(d) if !d.is_empty() && d != "~" => format!("cd {} 2>/dev/null; ", sh_single_quote(d)),

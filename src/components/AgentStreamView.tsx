@@ -4,7 +4,7 @@ import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent } from '../utils/aiIntent';
-import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
+import { renderTerminalColorizedOutput, colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi } from '../utils/terminalColorizer';
 import { isInteractiveCommand } from '../utils/interactiveCommands';
 import { InteractiveTerminal } from './InteractiveTerminal';
 import { invoke } from '@tauri-apps/api/core';
@@ -203,9 +203,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     loadNativeCommandHistory(null);
   }, [session.id, session.connectNonce]);
 
-  // 全局监听 Ctrl+C：确保在流式命令持续执行期间（如持续 ping、tail -f、长耗时任务），无论焦点在何处按 Ctrl+C 都能立即中断命令并保留已输出内容！
+  // 全局键盘监听：
+  // 1. Ctrl+C：确保在流式命令持续执行期间（如持续 ping、tail -f、长耗时任务），无论焦点在何处按 Ctrl+C 都能立即中断命令并保留已输出内容！
+  // 2. Ctrl+E / Shift+End：当在终端输出区有选区时，一键快速向后扩展选中到当前块或整个缓冲区末尾！
   useEffect(() => {
-    if (!isExecuting) return;
     const onGlobalKeyDown = (ev: KeyboardEvent) => {
       if ((ev.ctrlKey || ev.metaKey) && (ev.key === 'c' || ev.key === 'C')) {
         const sel = window.getSelection()?.toString() || '';
@@ -214,11 +215,25 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           ev.preventDefault();
           handleCancelExecution(runningExecutionIdRef.current);
         }
+        return;
+      }
+
+      if (
+        ((ev.ctrlKey || ev.metaKey) && (ev.key === 'e' || ev.key === 'E')) ||
+        (ev.shiftKey && ev.key === 'End')
+      ) {
+        const sel = window.getSelection();
+        if (sel && scrollContainerRef.current && sel.anchorNode && scrollContainerRef.current.contains(sel.anchorNode)) {
+          if (document.activeElement !== inputRef.current) {
+            ev.preventDefault();
+            extendSelectionToEnd(scrollContainerRef.current, (ev.shiftKey && ev.ctrlKey) || ev.key === 'End');
+          }
+        }
       }
     };
     window.addEventListener('keydown', onGlobalKeyDown);
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
-  }, [isExecuting]);
+  }, []);
 
   // 实时监听底层流式命令输出事件 (command-output-chunk)，采用 requestAnimationFrame 帧缓冲合并防抖，杜绝高频刷新闪屏
   useEffect(() => {
@@ -526,6 +541,46 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   }, [isExecuting, isAiThinking, isAiReviewing]);
 
   /**
+   * 快速将当前终端输出选区延伸至末尾（支持 Ctrl+E、Shift+End、Ctrl+Shift+End）
+   */
+  const extendSelectionToEnd = (container: HTMLElement, toEntireBuffer: boolean = false) => {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const anchorNode = sel.anchorNode;
+    if (!anchorNode || !container.contains(anchorNode)) return;
+
+    let targetRoot: Node = container;
+    if (!toEntireBuffer) {
+      const anchorEl = anchorNode instanceof HTMLElement ? anchorNode : anchorNode.parentElement;
+      const blockEl = anchorEl?.closest('.select-text') || anchorEl?.closest('[data-block-id]');
+      if (blockEl && container.contains(blockEl)) {
+        targetRoot = blockEl;
+      }
+    }
+
+    const walker = document.createTreeWalker(targetRoot, NodeFilter.SHOW_TEXT, null);
+    let lastTextNode: Node | null = null;
+    while (walker.nextNode()) {
+      lastTextNode = walker.currentNode;
+    }
+
+    if (lastTextNode) {
+      try {
+        const len = lastTextNode.textContent ? lastTextNode.textContent.length : 0;
+        sel.extend(lastTextNode, len);
+      } catch {
+        const range = sel.getRangeAt(0);
+        const newRange = document.createRange();
+        newRange.setStart(range.startContainer, range.startOffset);
+        newRange.setEnd(lastTextNode, lastTextNode.textContent?.length || 0);
+        sel.removeAllRanges();
+        sel.addRange(newRange);
+      }
+      lastTextNode.parentElement?.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  /**
    * 容器点击处理：
    * 只有在未选中文本且未点击按钮时，才安全聚焦输入框，绝不触发意外滚动
    */
@@ -533,6 +588,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     // 若当前正在运行全屏交互式程序（如 more、ssh、vim、top 等），点击绝不抢夺焦点回输入框！
     if (activeInteractiveSession) return;
     if (isSnippetsOpen) return;
+    // Shift+Click 用于跨段连贯选中文本，绝不抢夺焦点
+    if (e.shiftKey) return;
     const sel = window.getSelection();
     if (sel && sel.toString().length > 0) {
       return;
@@ -1053,36 +1110,43 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setIsExecuting(true);
       setShowPendingBar(false);
 
-      // 提取前序历史输出，写入 xterm 普通缓冲区，供 top 等命令向上滚动查阅
+      // 立即将交互式命令（如 ssh root@10.0.2.17, top, vim 等）同步录入历史栈，确保键盘 Up 键可立即调阅
+      if (actualCmd && historyRef.current[historyRef.current.length - 1] !== actualCmd) {
+        historyRef.current.push(actualCmd);
+        historyIndexRef.current = historyRef.current.length;
+      }
+
+      // 提取前序历史输出，转换为带丰富 ANSI 色彩的高对比度格式，写入 xterm 普通缓冲区
+      // 供 top 等命令向上滚动查阅时，呈现与主屏 100% 一致的翠绿提示符、高亮命令与彩色表格数据！
       const historyLines: string[] = [];
       const recentBlocks = blocks.slice(-200);
       for (const b of recentBlocks) {
         if (b.type === 'user_prompt') {
           if (!b.data.isWelcome) {
             const prefix = b.data.promptPrefix || getFormattedPrompt();
-            historyLines.push(`${prefix} ${b.data.promptText || ''}`);
+            historyLines.push(colorizePromptToAnsi(prefix, b.data.promptText || ''));
           }
         } else if (b.type === 'command_output') {
           if (b.data.bannerInfo) {
-            historyLines.push(`[${b.data.bannerInfo.protocol} SESSION CONNECTED: ${b.data.bannerInfo.target || session.host || ''}]`);
+            historyLines.push(colorizeBannerToAnsi(b.data.bannerInfo));
           }
           if (b.data.output) {
-            historyLines.push(b.data.output.replace(/\r?\n/g, '\r\n'));
+            historyLines.push(colorizeOutputToAnsi(b.data.output));
           }
         } else if (b.type === 'interactive_output') {
           if (b.data.output) {
-            historyLines.push(b.data.output.replace(/\r?\n/g, '\r\n'));
+            historyLines.push(colorizeOutputToAnsi(b.data.output));
           }
         }
       }
       if (historyLines.length === 0) {
         historyLines.push(
-          `[AITerminal Connected: ${session.name || session.host || session.type}]`,
-          `[Protocol: ${session.type.toUpperCase()} | Terminal: xterm-256color]`
+          `\x1b[1;38;2;52;211;153m[● AITerminal Connected: ${session.name || session.host || session.type}]\x1b[0m`,
+          `\x1b[38;2;103;232;249m[Protocol: ${session.type.toUpperCase()} | Terminal: xterm-256color | TrueColor: Enabled]\x1b[0m`
         );
       }
-      // 追加当前刚提交执行的 top 命令行
-      historyLines.push(`${getFormattedPrompt()} ${actualCmd}`);
+      // 追加当前刚提交执行的 top 命令行（翠绿提示符 + 高亮命令）
+      historyLines.push(colorizePromptToAnsi(getFormattedPrompt(), actualCmd));
       const initialHistory = historyLines.join('\r\n');
 
       inputRef.current?.blur();
@@ -1992,6 +2056,32 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
       handleClearHistory();
+    } else if ((e.ctrlKey || e.metaKey) && (e.key === 'e' || e.key === 'E')) {
+      // 快捷键 Ctrl+E：若当前在终端输出区有选区，则快速扩展选中至末尾；若在输入框，则跳至命令末尾（Shift+Ctrl+E 选中到末尾）
+      const sel = window.getSelection();
+      const hasTerminalSel = sel && !sel.isCollapsed && scrollContainerRef.current?.contains(sel.anchorNode);
+      if (hasTerminalSel && scrollContainerRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        extendSelectionToEnd(scrollContainerRef.current, e.shiftKey);
+        return;
+      }
+      if (inputRef.current) {
+        e.preventDefault();
+        const start = e.shiftKey ? (inputRef.current.selectionStart ?? 0) : input.length;
+        inputRef.current.setSelectionRange(start, input.length);
+        return;
+      }
+    } else if (e.shiftKey && e.key === 'End') {
+      // 快捷键 Shift+End / Ctrl+Shift+End：在终端输出区选区时扩展至当前块末尾（或整个缓冲区末尾）
+      const sel = window.getSelection();
+      const hasTerminalSel = sel && !sel.isCollapsed && scrollContainerRef.current?.contains(sel.anchorNode);
+      if (hasTerminalSel && scrollContainerRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        extendSelectionToEnd(scrollContainerRef.current, e.ctrlKey);
+        return;
+      }
     } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'i' || e.key === 'I')) {
       e.preventDefault();
       onToggleAgent?.();

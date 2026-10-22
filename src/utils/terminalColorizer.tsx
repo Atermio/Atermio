@@ -654,3 +654,196 @@ export function renderTerminalColorizedOutput(output: string): React.ReactNode {
     </div>
   );
 }
+
+/**
+ * 将提示符与命令渲染为高对比度 ANSI 彩色文本（用于注入 xterm scrollback 历史）
+ */
+export function colorizePromptToAnsi(promptPrefix: string, commandText: string): string {
+  const coloredPrompt = `\x1b[1;38;2;52;211;153m${promptPrefix}\x1b[0m`;
+  const coloredCmd = commandText ? ` \x1b[1;37m${commandText}\x1b[0m` : '';
+  return `${coloredPrompt}${coloredCmd}`;
+}
+
+/**
+ * 将连接横幅渲染为高对比度 ANSI 彩色文本
+ */
+export function colorizeBannerToAnsi(bannerInfo: {
+  protocol?: string;
+  isReconnect?: boolean;
+  target?: string;
+  hostname?: string;
+  osInfo?: string;
+}): string {
+  const statusTag = bannerInfo.isReconnect ? 'RESTORED' : 'ESTABLISHED';
+  const header = `\x1b[1;38;2;52;211;153m[● ${bannerInfo.protocol || 'SSH'} SESSION ${statusTag}]\x1b[0m`;
+  const target = bannerInfo.target ? ` \x1b[38;2;103;232;249mTarget: ${bannerInfo.target}\x1b[0m` : '';
+  const host = bannerInfo.hostname ? ` \x1b[90m│\x1b[0m \x1b[38;2;226;232;240mHost: ${bannerInfo.hostname}\x1b[0m` : '';
+  const system = bannerInfo.osInfo ? ` \x1b[90m│\x1b[0m \x1b[38;2;203;213;225mSystem: ${bannerInfo.osInfo}\x1b[0m` : '';
+  return `${header}${target}${host}${system}`;
+}
+
+/**
+ * 单行 ANSI 文本着色转换
+ */
+export function colorizeLineToAnsi(line: string): string {
+  if (!line || !line.trim()) return line;
+  if (/\x1b\[(?:[0-9;]*;)?(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])m/.test(line)) return line;
+
+  const prefixMatch = line.match(/^((?:\r|\x1b\[[0-9;?]*[a-zA-Z])+)(.*)$/);
+  const prefix = prefixMatch ? prefixMatch[1] : '';
+  const text = prefixMatch ? prefixMatch[2] : line;
+
+  if (!text || !text.trim()) return line;
+
+  // 0. Shell 提示符智能识别与高亮（翠绿加粗提示符 + 高亮命令）
+  const promptMatch = text.match(
+    /^(\[?[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+(?:\s+[^\]#$]+|:[^#$]+)?\]?[#$]|\w+@[a-zA-Z0-9_.-]+:[^#$]+[#$])(\s*)(.*)$/
+  );
+  if (promptMatch) {
+    const [, prompt, space, cmd] = promptMatch;
+    const coloredPrompt = `\x1b[1;38;2;52;211;153m${prompt}\x1b[0m`;
+    const coloredCmd = cmd ? ` \x1b[1;37m${cmd}\x1b[0m` : '';
+    return `${prefix}${coloredPrompt}${space}${coloredCmd}`;
+  }
+
+  // 0.1 密码及认证提示符（琥珀黄加粗）
+  if (/^(?:[a-zA-Z0-9_.-]+@.+['’]s\s+password|Password|Enter passphrase):\s*$/i.test(text.trim())) {
+    return `${prefix}\x1b[1;33m${text}\x1b[0m`;
+  }
+
+  // 0.2 SSH 登录/欢迎信息（暗灰静默）
+  if (/^Last login:\s+/i.test(text)) {
+    return `${prefix}\x1b[90m${text}\x1b[0m`;
+  }
+
+  // 1. Linux ls -l / ll total line
+  const totalMatch = text.match(/^(\s*(?:total|总用量)\s+)(\d+[KMGTPB]?\s*)$/i);
+  if (totalMatch) {
+    return `${prefix}\x1b[90m${totalMatch[1]}\x1b[0m\x1b[1;33m${totalMatch[2]}\x1b[0m`;
+  }
+
+  // 2. Linux ls -la row
+  const linuxLsMatch = text.match(
+    /^([ \t]*([dlcbsp-])[rwxstST-]{9}[.+@]?)([ \t]+\d+[ \t]+\S+[ \t]+\S+[ \t]+)([0-9.,]+[KMGTPB]?[ \t]+)(\S+[ \t]+\S+[ \t]+\S+[ \t]+)(.+)$/
+  );
+  if (linuxLsMatch) {
+    const [, permPart, fileType, ownerPart, sizePart, datePart, namePart] = linuxLsMatch;
+    const isDir = fileType === 'd';
+    const isLink = fileType === 'l';
+    const isExec = !isDir && !isLink && permPart.includes('x');
+    const permColor = isDir ? '\x1b[36m' : isLink ? '\x1b[35m' : isExec ? '\x1b[32m' : '\x1b[90m';
+    const nameColor = isDir ? '\x1b[1;36m' : isLink ? '\x1b[1;35m' : isExec ? '\x1b[1;32m' : '\x1b[37m';
+    return `${prefix}${permColor}${permPart}\x1b[0m\x1b[90m${ownerPart}\x1b[0m\x1b[33m${sizePart}\x1b[0m\x1b[90m${datePart}\x1b[0m${nameColor}${namePart}\x1b[0m`;
+  }
+
+  // 3. System headers (df -h, ps aux, top, free -h, netstat)
+  if (
+    /^\s*(?:Filesystem|文件系统)\s+(?:Size|容量|1K-blocks|1M-blocks)/i.test(text) ||
+    /^\s*USER\s+PID\s+%CPU\s+%MEM/i.test(text) ||
+    /^\s*PID\s+USER\s+PR\s+NI\s+VIRT/i.test(text) ||
+    /^\s*total\s+used\s+free\s+shared/i.test(text) ||
+    /^\s*(?:Proto|Netid)\s+(?:Recv-Q|State)\s+/i.test(text) ||
+    /^\s*Mode\s+LastWriteTime\s+Length\s+Name\s*$/i.test(text)
+  ) {
+    return `${prefix}\x1b[1;36m${text}\x1b[0m`;
+  }
+
+  // 4. Separator line
+  if (/^[-=\s]{10,}$/.test(text)) {
+    return `${prefix}\x1b[90m${text}\x1b[0m`;
+  }
+
+  // 5. Key-value pairs (os-release, configs)
+  const kvMatch = text.match(/^([a-zA-Z_][a-zA-Z0-9_]*=)(.+)$/);
+  if (kvMatch) {
+    return `${prefix}\x1b[36m${kvMatch[1]}\x1b[33m${kvMatch[2]}\x1b[0m`;
+  }
+
+  // 6. Free -h memory summary
+  const freeMatch = text.match(/^(\s*(?:Mem|Swap|内存|交换)[:：])(\s+.+)$/i);
+  if (freeMatch) {
+    const [, label, rest] = freeMatch;
+    const coloredRest = rest.replace(/(\b\d+(?:\.\d+)?[BKMGTPEi]+\b)/g, '\x1b[32m$1\x1b[0m');
+    return `${prefix}\x1b[1;36m${label}\x1b[0m${coloredRest}`;
+  }
+
+  // 7. Git status
+  if (text.startsWith('On branch ') || text.startsWith('位于分支 ')) {
+    return `${prefix}\x1b[90m${text.slice(0, 10)}\x1b[0m\x1b[1;36m${text.slice(10)}\x1b[0m`;
+  }
+  if (text.includes('modified:') || text.includes('修改：')) {
+    return `${prefix}\x1b[31m${text}\x1b[0m`;
+  }
+  if (text.includes('new file:') || text.includes('新文件：') || text.includes('Changes to be committed:')) {
+    return `${prefix}\x1b[32m${text}\x1b[0m`;
+  }
+  if (text.startsWith('commit ') && /^[0-9a-f]{7,40}$/i.test(text.split(' ')[1] || '')) {
+    return `${prefix}\x1b[1;33m${text}\x1b[0m`;
+  }
+
+  // 8. Errors & Exceptions
+  if (
+    text.includes('Error:') ||
+    text.includes('Exception:') ||
+    text.includes('command not found') ||
+    text.includes('No such file or directory') ||
+    text.includes('Permission denied') ||
+    text.includes('拒绝访问')
+  ) {
+    return `${prefix}\x1b[1;31m${text}\x1b[0m`;
+  }
+
+  // 9. General token colorizer: IPs, sizes, percentages, keywords
+  const coloredText = text.replace(
+    /(\b(?:LISTEN|LISTENING|ESTABLISHED|ESTAB|CONNECTED|RUNNING|ACTIVE|OK|SUCCESS|ONLINE|UP|LOWER_UP)\b|\b(?:TIME_WAIT|CLOSE_WAIT|SYN_SENT|SYN_RECV|WARNING|WARN)\b|\b(?:FAILED|ERROR|DEAD|INACTIVE|REFUSED|UNREACHABLE)\b|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?\b|\d+(?:\.\d+)?%|\b\d+(?:\.\d+)?[BKMGTPEi]+\b)/gi,
+    (m) => {
+      const u = m.toUpperCase();
+      if (/LISTEN|ESTABLISHED|ESTAB|CONNECTED|RUNNING|ACTIVE|OK|SUCCESS|ONLINE|UP|LOWER_UP/.test(u)) return `\x1b[1;32m${m}\x1b[0m`;
+      if (/WAIT|WARN/.test(u)) return `\x1b[33m${m}\x1b[0m`;
+      if (/FAIL|ERROR|DEAD|INACTIVE|REFUSED|UNREACHABLE/.test(u)) return `\x1b[1;31m${m}\x1b[0m`;
+      if (/%$/.test(m)) return `\x1b[33m${m}\x1b[0m`;
+      if (/\d[BKMGTPEi]+$/i.test(m)) return `\x1b[32m${m}\x1b[0m`;
+      if (/\d+\.\d+\.\d+\.\d+/.test(m)) return `\x1b[36m${m}\x1b[0m`;
+      return m;
+    }
+  );
+  return `${prefix}${coloredText}`;
+}
+
+/**
+ * 将整段多行命令输出转换为带 ANSI 色彩转义序列的文本（用于注入 xterm 终端历史）
+ */
+/**
+ * 实时终端流着色转换（用于嵌套 SSH / 交互式 Shell 实时会话输出）
+ * 仅在常规屏幕缓冲区且输出未携带 ANSI 格式时做智能语义着色；遇到 TUI 全屏程序（vim/top）时自动直通
+ */
+export function colorizeStreamPayload(payload: string, isAlternate: boolean = false): string {
+  if (!payload || isAlternate) return payload;
+  if (
+    payload.includes('\x1b[?1049') ||
+    payload.includes('\x1b[2J') ||
+    payload.includes('\x1b[H') ||
+    payload.includes('\x1b[r')
+  ) {
+    return payload;
+  }
+
+  const parts = payload.split(/(\r?\n)/);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part === '\r\n' || part === '\n') {
+      out.push(part);
+    } else {
+      out.push(colorizeLineToAnsi(part));
+    }
+  }
+  return out.join('');
+}
+
+export function colorizeOutputToAnsi(output: string): string {
+  if (!output) return '';
+  const lines = output.split(/\r?\n/);
+  return lines.map(colorizeLineToAnsi).join('\r\n');
+}
+
