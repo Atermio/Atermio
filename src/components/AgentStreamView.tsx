@@ -9,9 +9,12 @@ import { isInteractiveCommand } from '../utils/interactiveCommands';
 import { InteractiveTerminal } from './InteractiveTerminal';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, FileCode, RefreshCw, AlertTriangle } from 'lucide-react';
+import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle } from 'lucide-react';
 import { RemoteStatusBar } from './RemoteStatusBar';
-import { SnippetsModal } from './SnippetsModal';
+import { isAutoLogEnabled, appendSessionLog } from '../utils/logging';
+import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
+import { useTheme } from '../utils/theme';
+import { useI18n } from '../utils/i18n';
 
 // 独立微组件：耗时秒表仅自刷新自身徽章，杜绝高频刷新导致整个视口全量重渲染与闪屏
 interface RunningCommandBadgeProps {
@@ -93,10 +96,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   onCloseSplit,
   onCloseSession,
 }) => {
+  const { theme } = useTheme();
+  const { t, lang } = useI18n();
   const [blocks, setBlocks] = useState<StreamBlock[]>([]);
 
   const [input, setInput] = useState<string>('');
-  const [isSnippetsOpen, setIsSnippetsOpen] = useState<boolean>(false);
   const [isAiThinking, setIsAiThinking] = useState<boolean>(false);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
   const [showPendingBar, setShowPendingBar] = useState<boolean>(false);
@@ -587,7 +591,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const handleContainerClick = (e: React.MouseEvent) => {
     // 若当前正在运行全屏交互式程序（如 more、ssh、vim、top 等），点击绝不抢夺焦点回输入框！
     if (activeInteractiveSession) return;
-    if (isSnippetsOpen) return;
     // Shift+Click 用于跨段连贯选中文本，绝不抢夺焦点
     if (e.shiftKey) return;
     const sel = window.getSelection();
@@ -1024,6 +1027,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     const cleanTranscript = (transcript || '').replace(/^\r?\n+/, '').trimEnd();
+    if (isAutoLogEnabled() && sess?.command) {
+      const logText = `[${new Date().toLocaleTimeString()}] $ ${sess.command} (Interactive exit code: ${exitCode})\n${cleanTranscript}\n`;
+      appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+    }
     if (cleanTranscript) {
       setBlocks((prev) => [
         ...prev,
@@ -1206,10 +1213,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (res.exit_code === 130) {
         isCancellingRef.current = false;
         setShowPendingBar(false);
+        const rustOut = (res.stdout || '').replace(/^\r?\n+/, '').trimEnd();
+        if (isAutoLogEnabled()) {
+          const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: 130, Cancelled)\n${rustOut}\n`;
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+        }
         setBlocks((prev) =>
           prev.map((b) => {
             if (b.id !== outputBlockId) return b;
-            const rustOut = (res.stdout || '').replace(/^\r?\n+/, '').trimEnd();
             const streamOut = (b.data.output || '').replace(/^\r?\n+/, '').replace(/\n?\^C$/, '').trimEnd();
             const completeOut = rustOut.length >= streamOut.length ? rustOut : streamOut;
             return {
@@ -1259,6 +1270,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         /^(cd|pushd|popd|export|alias|unalias|true|:)(\s+.*)?$/.test(command.trim());
 
       if (isSilentSuccessCmd) {
+        if (isAutoLogEnabled()) {
+          const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: 0, ${res.duration_ms}ms)\n`;
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+        }
         setBlocks((prev) => prev.filter((b) => b.id !== outputBlockId));
         scrollToBottom(true);
         return;
@@ -1295,22 +1310,34 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       // 关键：命令执行完成后强制滚动到底部，确保完整输出立即可见
       scrollToBottom(true);
 
+      if (isAutoLogEnabled()) {
+        const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: ${res.exit_code}, ${res.duration_ms}ms)\n${cleanOutput}\n`;
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+      }
+
       // AI 复盘诊断：仅在主动调用 AI、自然语言交互或处于 Agent 自动化排障任务时触发！
       // 常规 shell 命令 (dir, ls, ping 等) 绝不触发 AI 复盘！
       if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode)) {
         setIsAiReviewing(true);
         scrollToBottom(true);
         try {
-          const rev: ExecutionReview = await invoke('review_command_execution', {
-            goal: goal || command,
-            command,
-            output: cleanOutput,
+          const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
+          const goalToSend = masker ? masker.mask(goal || command) : (goal || command);
+          const cmdToSend = masker ? masker.mask(command) : command;
+          const outToSend = masker ? masker.mask(cleanOutput) : cleanOutput;
+
+          const rawRev: ExecutionReview = await invoke('review_command_execution', {
+            goal: goalToSend,
+            command: cmdToSend,
+            output: outToSend,
             apiKey: aiConfig.apiKey ? aiConfig.apiKey.trim() : null,
             baseUrl: aiConfig.baseUrl ? aiConfig.baseUrl.trim() : null,
             model: aiConfig.model ? aiConfig.model.trim() : null,
             systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
             environment: getEnvironmentDescription(),
           });
+
+          const rev: ExecutionReview = masker ? masker.restoreReview(rawRev) : rawRev;
 
           // 添加 5 列指标表格与诊断建议卡片
           const reviewBlockId = `review-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1337,6 +1364,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     } catch (cmdErr) {
       const errStr = String(cmdErr);
+      if (isAutoLogEnabled()) {
+        const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Error)\n${errStr}\n`;
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+      }
       if (session.type !== 'local') {
         onUpdateSessionStatus?.('error');
         setDisconnectReason(errStr);
@@ -1512,15 +1543,21 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       // 触发大模型思考与命令规划
       setIsAiThinking(true);
       try {
-        const sug: AiSuggestion = await invoke('ask_ai', {
-          prompt: raw,
-          context: '',
+        const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
+        const promptToSend = masker ? masker.mask(raw) : raw;
+        const contextToSend = masker ? masker.mask(currentCwd ? `CWD: ${currentCwd}` : '') : '';
+
+        const rawSug: AiSuggestion = await invoke('ask_ai', {
+          prompt: promptToSend,
+          context: contextToSend,
           apiKey: aiConfig.apiKey ? aiConfig.apiKey.trim() : null,
           baseUrl: aiConfig.baseUrl ? aiConfig.baseUrl.trim() : null,
           model: aiConfig.model ? aiConfig.model.trim() : null,
           systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
           environment: getEnvironmentDescription(),
         });
+
+        const sug: AiSuggestion = masker ? masker.restoreSuggestion(rawSug) : rawSug;
 
         // 嵌入 AI 审批卡片
         const approvalBlockId = `approval-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1601,8 +1638,21 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         broadcastHandlerRef.current(cmdForThisSession);
       }
     };
+    const onInsert = (e: Event) => {
+      const customEv = e as CustomEvent<{ targetSessionId?: string; command?: string }>;
+      if (customEv.detail?.command !== undefined) {
+        if (!customEv.detail.targetSessionId || customEv.detail.targetSessionId === session.id) {
+          setInput(customEv.detail.command);
+          inputRef.current?.focus({ preventScroll: true });
+        }
+      }
+    };
     window.addEventListener('aiterminal-broadcast-command', onBroadcast);
-    return () => window.removeEventListener('aiterminal-broadcast-command', onBroadcast);
+    window.addEventListener('aiterminal-insert-command', onInsert);
+    return () => {
+      window.removeEventListener('aiterminal-broadcast-command', onBroadcast);
+      window.removeEventListener('aiterminal-insert-command', onInsert);
+    };
   }, [session.id]);
 
   // 切换审批模式（手动 / 安全免审批 / 全免审批 互斥模式）
@@ -2148,7 +2198,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   return (
     <div
-      className="flex-1 min-h-0 flex flex-col bg-[#090d16] text-slate-100 overflow-hidden font-mono select-text relative"
+      className="flex-1 min-h-0 flex flex-col overflow-hidden font-mono select-text relative"
+      style={{
+        backgroundColor: theme.terminal.background,
+        color: theme.terminal.foreground,
+      }}
       onClick={handleContainerClick}
       onContextMenu={handleContextMenu}
     >
@@ -2317,7 +2371,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           <div className="flex items-center gap-2 py-1 text-cyan-400 text-xs select-none">
             <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
             <span className="font-mono text-slate-300">
-              AI 正在结合上下文思考推理并规划命令...
+              {t('ai_thinking_prompt')}
             </span>
           </div>
         )}
@@ -2328,10 +2382,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             <div className="flex items-center gap-2 text-cyan-400">
               <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
               <span className="text-cyan-300 font-semibold">
-                AI 正在对命令输出进行深度复盘诊断与指标分析...
+                {t('ai_reviewing_prompt')}
               </span>
             </div>
-            <span className="text-slate-400 text-[11px]">请稍候</span>
+            <span className="text-slate-400 text-[11px]">{t('ai_waiting_prompt')}</span>
           </div>
         )}
 
@@ -2340,11 +2394,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           <div className="flex flex-col py-1.5 px-2.5 mb-2 bg-[#09101d]/95 border border-cyan-800/80 rounded-md text-xs select-none shadow-2xl backdrop-blur-md">
             <div className="flex items-center justify-between pb-1.5 mb-1 border-b border-slate-800/80">
               <span className="text-cyan-400 font-semibold text-[11px] flex items-center gap-1 flex-shrink-0">
-                <span>⚡ 补全候选 ({activeTabCandidates.length}):</span>
+                <span>⚡ {t('tab_candidates_label')} ({activeTabCandidates.length}):</span>
               </span>
               <div className="flex items-center gap-2 flex-shrink-0">
                 <span className="text-[10px] text-slate-400 select-none hidden sm:inline">
-                  支持 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[9px]">←/→</kbd> 左右 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[9px]">↑/↓</kbd> 上下 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[9px]">Tab</kbd> 切换
+                  {t('tab_candidates_nav')}
                 </span>
                 <button
                   type="button"
@@ -2354,7 +2408,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     setSelectedCandidateIndex(-1);
                   }}
                   className="text-[11px] text-slate-500 hover:text-slate-200 px-1 cursor-pointer font-bold"
-                  title="关闭 (Esc)"
+                  title={t('close_esc')}
                 >
                   ✕
                 </button>
@@ -2451,7 +2505,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 onKeyDown={handleKeyDown}
                 readOnly={isBusy || !!activeInteractiveSession}
                 className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 pt-0.5"
-                placeholder="请输入登录密码..."
+                placeholder={lang === 'zh-CN' ? '请输入登录密码...' : 'Enter login password...'}
                 autoFocus
                 spellCheck={false}
               />
@@ -2477,18 +2531,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none overflow-hidden leading-relaxed whitespace-pre-wrap break-all pt-0.5"
                 placeholder={
                   loginPromptStage === 'need_user'
-                    ? '请输入远程登录用户名 (例如 root)...'
+                    ? (lang === 'zh-CN' ? '请输入远程登录用户名 (例如 root)...' : 'Enter remote username (e.g. root)...')
                     : loginPromptStage === 'authenticating'
-                    ? '正在验证身份并连接远程主机...'
+                    ? (lang === 'zh-CN' ? '正在验证身份并连接远程主机...' : 'Authenticating and connecting to host...')
                     : isAiThinking
-                    ? 'AI 正在思考推理并规划命令...'
+                    ? (lang === 'zh-CN' ? 'AI 正在思考推理并规划命令...' : 'AI is reasoning and planning commands...')
                     : isExecuting
-                    ? '命令正在执行中 (支持点击取消或按 Ctrl+C)...'
+                    ? (lang === 'zh-CN' ? '命令正在执行中 (支持点击取消或按 Ctrl+C)...' : 'Command executing (click Cancel or Ctrl+C)...')
                     : isAiReviewing
-                    ? 'AI 正在复盘诊断执行结果与生成指标...'
+                    ? (lang === 'zh-CN' ? 'AI 正在复盘诊断执行结果与生成指标...' : 'AI is analyzing execution metrics...')
                     : isAgentActive
-                    ? '输入运维目标（如：当前内存占用情况）或直接输入 Shell 命令 (支持 Tab 补全)...'
-                    : 'Shell 模式：输入命令直接执行 (支持 Tab 补全)...'
+                    ? (lang === 'zh-CN' ? '输入运维目标（如：当前内存占用）或直接输入 Shell 命令 (Tab补全)...' : 'Enter task goal or shell command (Tab to autocomplete)...')
+                    : (lang === 'zh-CN' ? 'Shell 模式：输入命令直接执行 (支持 Tab 补全)...' : 'Shell mode: enter command directly (Tab to autocomplete)...')
                 }
                 autoFocus
                 spellCheck={false}
@@ -2555,75 +2609,93 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       />
 
       {/* 超薄底部状态栏 (28px，纯状态与快捷模式开关，无折行拥挤，杜绝纵向滚动条) */}
-      <div className="h-7 bg-[#070b14] border-t border-slate-800/70 px-3 flex items-center justify-between text-xs text-slate-400 select-none flex-shrink-0 whitespace-nowrap overflow-x-auto overflow-y-hidden custom-scrollbar">
+      <div
+        className="h-7 border-t px-3 flex items-center justify-between text-xs select-none flex-shrink-0 whitespace-nowrap overflow-x-auto overflow-y-hidden custom-scrollbar"
+        style={{
+          backgroundColor: theme.ui.topbarBg,
+          borderColor: theme.ui.borderColor,
+          color: theme.ui.textColor,
+        }}
+      >
         <div className="flex items-center gap-3 whitespace-nowrap flex-shrink-0">
           <span className="text-[11px] text-slate-500 whitespace-nowrap flex-shrink-0">
-            按 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> 补全 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> 执行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑/↓</kbd> 历史
+            {lang === 'zh-CN' ? (
+              <>
+                按 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> 补全 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Shift+Enter</kbd> 换行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> 执行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑/↓</kbd> 历史
+              </>
+            ) : (
+              <>
+                <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> Complete · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Shift+Enter</kbd> Newline · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> Run · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑/↓</kbd> History
+              </>
+            )}
           </span>
           <button
             type="button"
             onClick={handleClearHistory}
             className="flex items-center gap-1 text-slate-500 hover:text-slate-300 transition-colors cursor-pointer text-[11px] whitespace-nowrap flex-shrink-0"
-            title="清屏 (Ctrl+L)"
+            title={lang === 'zh-CN' ? '清屏 (Ctrl+L)' : 'Clear Screen (Ctrl+L)'}
           >
             <RotateCcw className="w-2.5 h-2.5" />
-            <span>清屏</span>
-          </button>
-
-          {/* Termius 经典功能：常用运维脚本片段库 (Snippets) */}
-          <button
-            type="button"
-            onClick={() => setIsSnippetsOpen(true)}
-            className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 hover:text-amber-200 transition-colors cursor-pointer text-[11px] whitespace-nowrap flex-shrink-0"
-            title="打开常用运维脚本片段库 (Snippets)"
-          >
-            <FileCode className="w-3 h-3 text-amber-400" />
-            <span>代码片段</span>
+            <span>{t('clear_screen')}</span>
           </button>
         </div>
 
         <div className="flex items-center gap-2.5 whitespace-nowrap flex-shrink-0">
           {/* 审批模式一体化切换胶囊 (手动 / 安全免审批 / 全免审批 互斥联动) */}
           {isAgentActive && (
-            <div className="flex items-center bg-slate-900/90 rounded border border-slate-800/80 p-0.5 text-[11px] whitespace-nowrap flex-shrink-0 leading-none">
-              <span className="text-slate-500 px-1.5 text-[10px] whitespace-nowrap flex-shrink-0">审批:</span>
+            <div
+              className={`flex items-center rounded border p-0.5 text-[11px] whitespace-nowrap flex-shrink-0 leading-none ${
+                theme.isLight ? 'bg-slate-100 border-slate-300' : 'bg-slate-900/90 border-slate-800/80'
+              }`}
+            >
+              <span className={`px-1.5 text-[10px] whitespace-nowrap flex-shrink-0 ${theme.isLight ? 'text-slate-600' : 'text-slate-500'}`}>
+                {t('approval_label')}:
+              </span>
               <button
                 type="button"
                 onClick={() => handleSetApprovalMode('manual')}
                 className={`px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
                   approvalMode === 'manual'
-                    ? 'bg-slate-700 text-slate-100 font-medium shadow-xs'
+                    ? theme.isLight
+                      ? 'bg-white text-slate-800 font-semibold shadow-xs border border-slate-300'
+                      : 'bg-slate-700 text-slate-100 font-medium shadow-xs'
+                    : theme.isLight
+                    ? 'text-slate-600 hover:text-slate-900'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
-                title="手动审批：所有命令需人工确认方可执行"
+                title={lang === 'zh-CN' ? '手动审批：所有命令需人工确认方可执行' : 'Manual: all commands require user approval'}
               >
-                手动
+                {t('approval_manual_short')}
               </button>
               <button
                 type="button"
                 onClick={() => handleSetApprovalMode('safe')}
                 className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
                   approvalMode === 'safe'
-                    ? 'bg-blue-600/90 text-white font-medium shadow-xs'
+                    ? 'bg-blue-600 text-white font-medium shadow-xs'
+                    : theme.isLight
+                    ? 'text-slate-600 hover:text-blue-600'
                     : 'text-slate-400 hover:text-blue-300'
                 }`}
-                title="安全免审批：只读与安全命令自动执行，破坏性及高危命令等待人工审批"
+                title={lang === 'zh-CN' ? '安全免审批：只读与安全命令自动执行，破坏性及高危命令等待人工审批' : 'Safe Auto: read-only commands auto-execute, destructive commands require approval'}
               >
                 <ShieldCheck className="w-2.5 h-2.5 text-blue-300" />
-                <span>安全免审批</span>
+                <span>{t('approval_safe_short')}</span>
               </button>
               <button
                 type="button"
                 onClick={() => handleSetApprovalMode('full')}
                 className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
                   approvalMode === 'full'
-                    ? 'bg-emerald-600/90 text-white font-medium shadow-xs'
+                    ? 'bg-emerald-600 text-white font-medium shadow-xs'
+                    : theme.isLight
+                    ? 'text-slate-600 hover:text-emerald-600'
                     : 'text-slate-400 hover:text-emerald-300'
                 }`}
-                title="全免审批：除极高危命令外全部自动连续执行"
+                title={lang === 'zh-CN' ? '全免审批：除极高危命令外全部自动连续执行' : 'Full Auto: execute commands continuously'}
               >
                 <ShieldAlert className="w-2.5 h-2.5 text-emerald-300" />
-                <span>全免审批</span>
+                <span>{t('approval_full_short')}</span>
               </button>
             </div>
           )}
@@ -2634,12 +2706,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               onClick={() => setAutoReview(!autoReview)}
               className={`px-2 py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
                 autoReview
-                  ? 'bg-cyan-950/60 border-cyan-700/60 text-cyan-300'
+                  ? theme.isLight
+                    ? 'bg-cyan-100 border-cyan-300 text-cyan-900 font-semibold'
+                    : 'bg-cyan-950/60 border-cyan-700/60 text-cyan-300'
+                  : theme.isLight
+                  ? 'bg-slate-100 border-slate-300 text-slate-600'
                   : 'bg-slate-900 border-slate-800 text-slate-500'
               }`}
-              title="是否在自然语言提问后自动生成 5 列复盘诊断表格"
+              title={lang === 'zh-CN' ? '是否在自然语言提问后自动生成 5 列复盘诊断表格' : 'Auto Review & Diagnostics'}
             >
-              AI复盘: {autoReview ? '开' : '关'}
+              {t('review_label')}: {autoReview ? (lang === 'zh-CN' ? '开' : 'ON') : (lang === 'zh-CN' ? '关' : 'OFF')}
             </button>
           )}
 
@@ -2647,30 +2723,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             type="button"
             onClick={onOpenSettings}
             className="flex items-center gap-1 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer text-[10px] whitespace-nowrap flex-shrink-0 ml-0.5"
-            title="AI 设置与状态"
+            title={lang === 'zh-CN' ? 'AI 设置与状态' : 'AI Settings & Status'}
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
                 aiConfig.enabled ? 'bg-emerald-500' : 'bg-slate-500'
               }`}
             />
-            <span>{aiConfig.enabled ? 'AI 就绪' : 'AI 已禁用'}</span>
+            <span>{aiConfig.enabled ? t('ai_status_ready') : t('ai_status_disabled')}</span>
           </button>
         </div>
       </div>
-
-      {/* 常用运维脚本片段模态框 */}
-      <SnippetsModal
-        isOpen={isSnippetsOpen}
-        onClose={() => setIsSnippetsOpen(false)}
-        onInsertCommand={(cmd) => {
-          setInput(cmd);
-          inputRef.current?.focus({ preventScroll: true });
-        }}
-        onExecuteCommand={(cmd) => {
-          executeCommand(cmd, '执行脚本片段');
-        }}
-      />
     </div>
   );
 };

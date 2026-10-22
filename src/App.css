@@ -8,11 +8,177 @@ html, body, #root {
   padding: 0;
   overflow: hidden;
   user-select: none;
-  background-color: #0f172a;
-  color: #f8fafc;
+  background-color: var(--app-bg, #090d16);
+  color: var(--text-color, #e2e8f0);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   tab-size: 8;
   -moz-tab-size: 8;
+}
+
+:root {
+  --app-bg: #090d16;
+  --sidebar-bg: #0b0f19;
+  --topbar-bg: #070b14;
+  --card-bg: #101726;
+  --border-color: #1e293b;
+  --accent-color: #38bdf8;
+  --text-color: #e2e8f0;
+}
+
+.theme-app-bg {
+  background-color: var(--app-bg) !important;
+}
+
+.theme-sidebar-bg {
+  background-color: var(--sidebar-bg) !important;
+}
+
+.theme-topbar-bg {
+  background-color: var(--topbar-bg) !important;
+}
+
+.theme-card-bg {
+  background-color: var(--card-bg) !important;
+}
+
+.theme-border {
+  border-color: var(--border-color) !important;
+}
+
+.theme-text {
+  color: var(--text-color) !important;
+}
+
+.theme-accent {
+  color: var(--accent-color) !important;
+}
+
+/* 亮色模式自动适配 */
+.theme-light-mode {
+  color-scheme: light;
+}
+.theme-light-mode html,
+.theme-light-mode body,
+.theme-light-mode #root {
+  color: #1e293b !important;
+  background-color: var(--app-bg, #ffffff) !important;
+}
+.theme-light-mode .text-slate-100,
+.theme-light-mode .text-slate-200,
+.theme-light-mode .text-white {
+  color: #0f172a !important;
+}
+.theme-light-mode .text-slate-300 {
+  color: #334155 !important;
+}
+.theme-light-mode .text-slate-400 {
+  color: #64748b !important;
+}
+.theme-light-mode .text-slate-500 {
+  color: #94a3b8 !important;
+}
+.theme-light-mode .border-slate-800,
+.theme-light-mode .border-slate-800\/80,
+.theme-light-mode .border-slate-800\/70,
+.theme-light-mode .border-slate-800\/60,
+.theme-light-mode .border-slate-800\/40,
+.theme-light-mode .border-slate-700,
+.theme-light-mode .border-slate-700\/80,
+.theme-light-mode .border-slate-700\/60,
+.theme-light-mode .border-slate-750,
+.theme-light-mode .border-slate-750\/60,
+.theme-light-mode .border-cyan-800\/60,
+.theme-light-mode .border-cyan-800\/80,
+.theme-light-mode .border-blue-900\/60,
+.theme-light-mode .border-blue-800\/40 {
+  border-color: var(--border-color, #d0d7de) !important;
+}
+
+/* 亮色模式下的暗调背景覆盖为纯净浅白/浅灰 */
+.theme-light-mode .bg-\[\#090d16\],
+.theme-light-mode .bg-\[\#070b14\],
+.theme-light-mode .bg-\[\#080d1a\],
+.theme-light-mode .bg-\[\#0b0f19\],
+.theme-light-mode .bg-\[\#0f1523\],
+.theme-light-mode .bg-\[\#101726\],
+.theme-light-mode .bg-\[\#0b101c\],
+.theme-light-mode .bg-\[\#0c1220\],
+.theme-light-mode .bg-\[\#0c1220\]\/95,
+.theme-light-mode .bg-\[\#0c1322\],
+.theme-light-mode .bg-\[\#0c1422\],
+.theme-light-mode .bg-\[\#121927\],
+.theme-light-mode .bg-\[\#142034\],
+.theme-light-mode .bg-\[\#162032\],
+.theme-light-mode .bg-\[\#162742\],
+.theme-light-mode .bg-\[\#090d18\],
+.theme-light-mode .bg-\[\#09101d\],
+.theme-light-mode .bg-\[\#09101d\]\/95,
+.theme-light-mode .bg-\[\#060a14\],
+.theme-light-mode .bg-\[\#10192e\] {
+  background-color: var(--card-bg, #ffffff) !important;
+}
+
+.theme-light-mode .bg-slate-900,
+.theme-light-mode .bg-slate-900\/90,
+.theme-light-mode .bg-slate-900\/80,
+.theme-light-mode .bg-slate-900\/70,
+.theme-light-mode .bg-slate-900\/60,
+.theme-light-mode .bg-slate-900\/40,
+.theme-light-mode .bg-slate-950,
+.theme-light-mode .bg-slate-950\/90,
+.theme-light-mode .bg-slate-950\/60,
+.theme-light-mode .bg-slate-950\/40 {
+  background-color: var(--card-bg, #ffffff) !important;
+}
+
+.theme-light-mode .bg-slate-800,
+.theme-light-mode .bg-slate-800\/80,
+.theme-light-mode .bg-slate-800\/70,
+.theme-light-mode .bg-slate-800\/60,
+.theme-light-mode .bg-slate-800\/40,
+.theme-light-mode .bg-slate-850,
+.theme-light-mode .bg-slate-850\/50 {
+  background-color: #f1f5f9 !important;
+}
+
+.theme-light-mode .bg-indigo-950,
+.theme-light-mode .bg-indigo-950\/80,
+.theme-light-mode .bg-indigo-950\/70,
+.theme-light-mode .bg-indigo-950\/60,
+.theme-light-mode .bg-indigo-950\/50,
+.theme-light-mode .bg-indigo-950\/20 {
+  background-color: #e0e7ff !important;
+  color: #1e1b4b !important;
+}
+
+.theme-light-mode .bg-cyan-950,
+.theme-light-mode .bg-cyan-950\/80,
+.theme-light-mode .bg-cyan-950\/60 {
+  background-color: #ecfeff !important;
+  color: #164e63 !important;
+}
+
+.theme-light-mode .bg-amber-950,
+.theme-light-mode .bg-amber-950\/80 {
+  background-color: #fef3c7 !important;
+  color: #78350f !important;
+}
+
+.theme-light-mode .bg-rose-950,
+.theme-light-mode .bg-rose-950\/80,
+.theme-light-mode .bg-rose-950\/30 {
+  background-color: #ffe4e6 !important;
+  color: #9f1239 !important;
+}
+
+.theme-light-mode .bg-emerald-950,
+.theme-light-mode .bg-emerald-950\/80 {
+  background-color: #d1fae5 !important;
+  color: #065f46 !important;
+}
+
+.theme-light-mode .bg-black\/60 {
+  background-color: rgba(15, 23, 42, 0.45) !important;
 }
 
 pre, code, .font-mono {

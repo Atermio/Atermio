@@ -5,6 +5,7 @@ pub mod remote;
 
 use ai::{AiEngine, AiSuggestion, ExecutionReview, RiskLevel};
 use pty::{PtyManager, SpawnPtyOptions};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
@@ -751,6 +752,272 @@ async fn get_session_command_history(
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+// ==========================================
+// 会话日志持久化存储与管理
+// ==========================================
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LogFileInfo {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified_ts: u64,
+}
+
+fn sanitize_log_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect()
+}
+
+fn epoch_secs_to_datetime_str(secs: u64) -> (String, String) {
+    let days = secs / 86400;
+    let rem_secs = secs % 86400;
+    let hours = rem_secs / 3600;
+    let minutes = (rem_secs % 3600) / 60;
+    let seconds = rem_secs % 60;
+
+    let z = days as i64 + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+
+    let date_str = format!("{:04}-{:02}-{:02}", y, m, d);
+    let time_str = format!("{:02}:{:02}:{:02}", hours, minutes, seconds);
+    (date_str, time_str)
+}
+
+fn resolve_log_dir(custom_dir: Option<String>) -> Result<std::path::PathBuf, String> {
+    if let Some(d) = custom_dir.filter(|s| !s.trim().is_empty()) {
+        Ok(std::path::PathBuf::from(d.trim()))
+    } else {
+        #[cfg(target_os = "windows")]
+        let base = std::env::var("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::var("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        Ok(base.join("Documents").join("AITerminal").join("logs"))
+    }
+}
+
+#[tauri::command]
+fn get_default_log_dir() -> Result<String, String> {
+    resolve_log_dir(None).map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn append_session_log(
+    session_id: String,
+    session_name: String,
+    host: Option<String>,
+    custom_dir: Option<String>,
+    content: String,
+) -> Result<(), String> {
+    if content.is_empty() {
+        return Ok(());
+    }
+    let log_dir = resolve_log_dir(custom_dir)?;
+    std::fs::create_dir_all(&log_dir).map_err(|e| format!("无法创建日志目录: {}", e))?;
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (date_str, time_str) = epoch_secs_to_datetime_str(now_secs);
+
+    let clean_target = host.as_deref().unwrap_or(&session_name);
+    let clean_name = sanitize_log_filename(clean_target);
+    let filename = format!("{}_{}.log", clean_name, date_str);
+    let file_path = log_dir.join(filename);
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file_path)
+        .map_err(|e| format!("无法打开日志文件: {}", e))?;
+
+    use std::io::Write;
+    let formatted_chunk = format!("[{}] {}\n", time_str, content.trim_end());
+    file.write_all(formatted_chunk.as_bytes())
+        .map_err(|e| format!("写入日志失败: {}", e))?;
+    let _ = session_id;
+    Ok(())
+}
+
+#[tauri::command]
+fn list_session_logs(
+    session_id: String,
+    session_name: String,
+    host: Option<String>,
+    custom_dir: Option<String>,
+) -> Result<Vec<LogFileInfo>, String> {
+    let log_dir = resolve_log_dir(custom_dir)?;
+    if !log_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let clean_target = host.as_deref().unwrap_or(&session_name);
+    let target_prefix = sanitize_log_filename(clean_target).to_lowercase();
+    let name_prefix = sanitize_log_filename(&session_name).to_lowercase();
+    let id_clean = sanitize_log_filename(&session_id).to_lowercase();
+
+    // 检查是否为本地终端会话 (host 为空，或者名称/ID包含 local / 本地 / powershell)
+    let is_local_session = host.as_deref().map(|h| h.trim().is_empty()).unwrap_or(true)
+        && (name_prefix.contains("local")
+            || name_prefix.contains("本地")
+            || name_prefix.contains("powershell")
+            || id_clean.contains("local"));
+
+    let mut logs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&log_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let lower_name = fname.to_lowercase();
+                if lower_name.ends_with(".log") {
+                    let is_match = lower_name.starts_with(&target_prefix)
+                        || lower_name.starts_with(&name_prefix)
+                        || lower_name.contains(&id_clean)
+                        || (is_local_session && (lower_name.contains("本地") || lower_name.contains("local") || lower_name.contains("powershell")));
+                    if is_match {
+                        let metadata = entry.metadata().ok();
+                        let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let modified_ts = metadata
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        logs.push(LogFileInfo {
+                            name: fname,
+                            path: path.to_string_lossy().to_string(),
+                            size_bytes,
+                            modified_ts,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    logs.sort_by(|a, b| b.modified_ts.cmp(&a.modified_ts));
+    Ok(logs)
+}
+
+#[tauri::command]
+fn list_all_session_logs(custom_dir: Option<String>) -> Result<Vec<LogFileInfo>, String> {
+    let log_dir = resolve_log_dir(custom_dir)?;
+    if !log_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut logs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&log_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let lower_name = fname.to_lowercase();
+                if lower_name.ends_with(".log") {
+                    let metadata = entry.metadata().ok();
+                    let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let modified_ts = metadata
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    logs.push(LogFileInfo {
+                        name: fname,
+                        path: path.to_string_lossy().to_string(),
+                        size_bytes,
+                        modified_ts,
+                    });
+                }
+            }
+        }
+    }
+    logs.sort_by(|a, b| b.modified_ts.cmp(&a.modified_ts));
+    Ok(logs)
+}
+
+#[tauri::command]
+fn read_session_log_content(path: String, max_bytes: Option<usize>) -> Result<String, String> {
+    let p = std::path::Path::new(&path);
+    if !p.is_file() {
+        return Err("日志文件不存在".to_string());
+    }
+    let mut file = std::fs::File::open(p).map_err(|e| format!("无法打开日志文件: {}", e))?;
+    use std::io::Read;
+    let limit = max_bytes.unwrap_or(1024 * 1024);
+    let mut buf = Vec::new();
+    let _ = (&mut file).take(limit as u64).read_to_end(&mut buf);
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+#[tauri::command]
+fn delete_session_log(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if p.is_file() {
+        std::fs::remove_file(p).map_err(|e| format!("删除日志失败: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_log_folder(path: Option<String>) -> Result<(), String> {
+    let target_dir = resolve_log_dir(path)?;
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("无法创建日志目录: {}", e))?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(&target_dir)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&target_dir).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&target_dir).spawn();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn pick_log_directory() -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let ps_cmd = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = "选择 AITerminal 会话日志保存目录"
+if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $d.SelectedPath
+}
+"#;
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", ps_cmd])
+            .output()
+            .map_err(|e| format!("无法调用目录选择框: {}", e))?;
+        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !res.is_empty() && std::path::Path::new(&res).is_dir() {
+            return Ok(Some(res));
+        }
+        return Ok(None);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(None)
+    }
+}
+
 pub fn run() {
     log_debug("[RUST RUN] Entered run()!".to_string());
     let pty_manager = PtyManager::new();
@@ -835,7 +1102,15 @@ pub fn run() {
             get_session_command_history,
             spawn_interactive_command,
             prewarm_interactive_session,
-            show_main_window
+            show_main_window,
+            get_default_log_dir,
+            append_session_log,
+            list_session_logs,
+            list_all_session_logs,
+            read_session_log_content,
+            delete_session_log,
+            open_log_folder,
+            pick_log_directory
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

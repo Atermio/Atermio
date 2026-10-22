@@ -1,12 +1,28 @@
 import React, { useState, useEffect } from 'react';
-import { Session, SessionType, SessionGroup, SavedSession } from '../types';
-import { X, Terminal as TermIcon, Network, Monitor, Server, Cpu, Plus, Eye, EyeOff, Save, Play, RefreshCw, KeyRound, Lock } from 'lucide-react';
+import { SessionType, SessionGroup, SavedSession } from '../types';
+import { useI18n } from '../utils/i18n';
+import {
+  X,
+  Server,
+  Terminal as TermIcon,
+  Network,
+  Cpu,
+  Monitor,
+  KeyRound,
+  Lock,
+  Eye,
+  EyeOff,
+  Plus,
+  Save,
+  Play,
+  RefreshCw,
+} from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 
 interface NewSessionModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (session: Omit<Session, 'id' | 'active'>, openImmediately: boolean) => void;
+  onSave: (session: Omit<SavedSession, 'id' | 'savedAt'>, openImmediately?: boolean) => void;
   initialData?: SavedSession | null;
   groups: SessionGroup[];
   defaultGroupId?: string;
@@ -22,8 +38,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   defaultGroupId,
   savedSessions = [],
 }) => {
+  const { t } = useI18n();
   const [type, setType] = useState<SessionType>('local');
-  const [name, setName] = useState('本地终端');
+  const [name, setName] = useState(t('local_terminal_label'));
   const [groupId, setGroupId] = useState(defaultGroupId || 'default');
   const [host, setHost] = useState('127.0.0.1');
   const [port, setPort] = useState(22);
@@ -56,33 +73,17 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       case 'rdp':
         return 'RDP: ';
       case 'local':
-        return '本地终端 (PowerShell)';
+        return t('local_terminal_label');
     }
   };
 
-  // 生成默认会话名称
-  const getDefaultName = (proto: SessionType, targetHost: string, targetPort?: string, targetBaud?: number): string => {
-    switch (proto) {
-      case 'ssh':
-        return `SSH: ${targetHost || '127.0.0.1'}`;
-      case 'telnet':
-        return `Telnet: ${targetHost || '127.0.0.1'}`;
-      case 'serial':
-        return `Serial: ${targetPort || 'COM1'} (${targetBaud || 9600})`;
-      case 'rdp':
-        return `RDP: ${targetHost || '127.0.0.1'}`;
-      case 'local':
-        return '本地终端 (PowerShell)';
-    }
-  };
-
-  // 加载系统真实串口列表
+  // 扫描系统真实串口列表
   const refreshPorts = async () => {
     setIsRefreshingPorts(true);
     try {
       const ports = await invoke<string[]>('list_serial_ports');
       setAvailablePorts(ports || []);
-      if (ports && ports.length > 0 && (!serialPort || serialPort === 'COM1')) {
+      if (ports && ports.length > 0 && !ports.includes(serialPort)) {
         setSerialPort(ports[0]);
       }
     } catch (err) {
@@ -93,114 +94,105 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   };
 
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && type === 'serial') {
       refreshPorts();
-      if (initialData) {
-        setType(initialData.type);
-        setName(initialData.name);
-        setIsCustomName(true);
-        setGroupId(initialData.groupId || 'default');
-        setHost(initialData.host || '127.0.0.1');
-        setPort(initialData.port || (initialData.type === 'ssh' ? 22 : initialData.type === 'telnet' ? 23 : 3389));
-        setUser(initialData.user || '');
-        setPassword(initialData.password || '');
-        setAuthType(initialData.authType || 'password');
-        setKeyPath(initialData.keyPath || '');
-        setJumpHost(initialData.jumpHost || '');
-        setSerialPort(initialData.serialPort || 'COM1');
-        setBaudRate(initialData.baudRate || 9600);
-      } else {
-        setType('local');
-        setName('本地终端 (PowerShell)');
-        setIsCustomName(false);
-        setGroupId(defaultGroupId || 'default');
-        setHost('127.0.0.1');
-        setPort(22);
-        setUser('');
-        setPassword('');
-        setKeyPath('');
-        setJumpHost('');
-        setSerialPort('COM1');
-        setBaudRate(9600);
-      }
     }
-  }, [isOpen, initialData, defaultGroupId]);
+  }, [isOpen, type]);
+
+  useEffect(() => {
+    if (initialData) {
+      setType(initialData.type);
+      setName(initialData.name);
+      setGroupId(initialData.groupId || defaultGroupId || 'default');
+      setHost(initialData.host || '127.0.0.1');
+      setPort(initialData.port || 22);
+      setUser(initialData.user || '');
+      setPassword(initialData.password || '');
+      setAuthType(initialData.authType || 'password');
+      setKeyPath(initialData.keyPath || '');
+      setJumpHost(initialData.jumpHost || '');
+      setSerialPort(initialData.serialPort || 'COM1');
+      setBaudRate(initialData.baudRate || 9600);
+      setIsCustomName(true);
+    } else {
+      setType('ssh');
+      setHost('127.0.0.1');
+      setPort(22);
+      setUser('');
+      setPassword('');
+      setAuthType('password');
+      setKeyPath('');
+      setJumpHost('');
+      setSerialPort('COM1');
+      setBaudRate(9600);
+      setName('SSH: 127.0.0.1');
+      setIsCustomName(false);
+      setGroupId(defaultGroupId || 'default');
+    }
+  }, [initialData, isOpen, defaultGroupId]);
 
   if (!isOpen) return null;
 
-  const handleTypeSelect = (selected: SessionType) => {
-    setType(selected);
-    if (!initialData) {
-      if (!isCustomName) {
-        setName(getDefaultName(selected, host, serialPort, baudRate));
-      }
-      switch (selected) {
-        case 'ssh':
-          setPort(22);
-          break;
-        case 'telnet':
-          setPort(23);
-          break;
-        case 'rdp':
-          setPort(3389);
-          break;
+  const handleTypeSelect = (newType: SessionType) => {
+    setType(newType);
+    let defaultPort = 22;
+    if (newType === 'telnet') defaultPort = 23;
+    if (newType === 'rdp') defaultPort = 3389;
+    setPort(defaultPort);
+
+    if (newType === 'serial') {
+      refreshPorts();
+    }
+
+    if (!isCustomName) {
+      if (newType === 'local') {
+        setName(t('local_terminal_label'));
+      } else if (newType === 'serial') {
+        setName(`Serial: ${serialPort}`);
+      } else {
+        setName(`${getPrefix(newType)}${host}`);
       }
     }
   };
 
-  // 服务器主机地址变化时：默认名称动态跟随，保留前缀
+  // 地址变化时动态同步名称
   const handleHostChange = (newHost: string) => {
     setHost(newHost);
-    const prefix = getPrefix(type);
-    if (!isCustomName || name === '' || name.startsWith(prefix)) {
-      setName(`${prefix}${newHost}`);
+    if (!isCustomName && type !== 'local' && type !== 'serial') {
+      setName(`${getPrefix(type)}${newHost}`);
     }
   };
 
-  // 串口端口变化时：默认名称动态跟随
+  // 串口端口变化时动态同步名称
   const handleSerialPortChange = (newPort: string) => {
     setSerialPort(newPort);
-    if (!isCustomName || name === '' || name.startsWith('Serial: ')) {
-      setName(`Serial: ${newPort} (${baudRate})`);
+    if (!isCustomName && type === 'serial') {
+      setName(`Serial: ${newPort}`);
     }
   };
 
-  // 串口波特率变化时：默认名称动态跟随
-  const handleBaudRateChange = (newBaud: number) => {
-    setBaudRate(newBaud);
-    if (!isCustomName || name === '' || name.startsWith('Serial: ')) {
-      setName(`Serial: ${serialPort} (${newBaud})`);
-    }
+  // 用户手动修改名称时锁定
+  const handleNameChange = (val: string) => {
+    setName(val);
+    setIsCustomName(true);
   };
 
-  // 用户手动输入名称时的处理
-  const handleNameChange = (newName: string) => {
-    setName(newName);
-    const defaultVal = getDefaultName(type, host, serialPort, baudRate);
-    const prefix = getPrefix(type);
-    if (newName === defaultVal || newName === prefix) {
-      setIsCustomName(false);
-    } else {
-      setIsCustomName(true);
-    }
-  };
-
-  const handleSubmit = (e: React.FormEvent, openImmediately: boolean) => {
+  const handleSubmit = (e: React.FormEvent, openImmediately: boolean = false) => {
     e.preventDefault();
     onSave(
       {
-        name: name.trim() || '未命名会话',
+        name: name.trim() || t('sessions'),
         type,
         groupId,
-        host: type !== 'local' && type !== 'serial' ? host.trim() : undefined,
-        port: type !== 'local' && type !== 'serial' ? port : undefined,
-        user: type !== 'local' && type !== 'serial' ? user.trim() : undefined,
-        password: savePassword && (type === 'ssh' || type === 'telnet' || type === 'rdp') ? password : undefined,
+        host: type !== 'local' && type !== 'serial' ? host : undefined,
+        port: type !== 'local' && type !== 'serial' ? Number(port) : undefined,
+        user: type !== 'local' && type !== 'serial' ? user : undefined,
+        password: savePassword && password ? password : undefined,
         authType: type === 'ssh' ? authType : undefined,
-        keyPath: type === 'ssh' && authType === 'key' ? keyPath.trim() : undefined,
-        jumpHost: type === 'ssh' && jumpHost.trim() ? jumpHost.trim() : undefined,
-        serialPort: type === 'serial' ? serialPort.trim() : undefined,
-        baudRate: type === 'serial' ? baudRate : undefined,
+        keyPath: type === 'ssh' && authType === 'key' ? keyPath : undefined,
+        jumpHost: type === 'ssh' && jumpHost ? jumpHost : undefined,
+        serialPort: type === 'serial' ? serialPort : undefined,
+        baudRate: type === 'serial' ? Number(baudRate) : undefined,
         dataBits: type === 'serial' ? 8 : undefined,
         stopBits: type === 'serial' ? 1 : undefined,
         parity: type === 'serial' ? 'none' : undefined,
@@ -221,9 +213,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </div>
             <div>
               <h3 className="font-semibold text-sm text-slate-100">
-                {initialData ? '编辑会话属性 (Edit Session)' : '新建会话 (New Session)'}
+                {initialData ? t('edit_session_title') : t('new_session_title')}
               </h3>
-              <p className="text-[11px] text-slate-400">配置主机、认证账号、分组与串口通讯参数</p>
+              <p className="text-[11px] text-slate-400">{t('new_session_subtitle')}</p>
             </div>
           </div>
           <button
@@ -237,14 +229,14 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         <form onSubmit={(e) => handleSubmit(e, true)} className="p-5 space-y-4 overflow-y-auto flex-1">
           {/* Protocol Type Selector */}
           <div>
-            <label className="text-xs font-medium text-slate-300 mb-1.5 block">连接协议 (Protocol)</label>
+            <label className="text-xs font-medium text-slate-300 mb-1.5 block">{t('conn_protocol')}</label>
             <div className="grid grid-cols-5 gap-1.5">
               {[
-                { type: 'local' as SessionType, label: '本地终端', icon: TermIcon },
-                { type: 'ssh' as SessionType, label: 'SSH', icon: Server },
-                { type: 'telnet' as SessionType, label: 'Telnet', icon: Network },
-                { type: 'serial' as SessionType, label: '串口 Console', icon: Cpu },
-                { type: 'rdp' as SessionType, label: 'RDP 桌面', icon: Monitor },
+                { type: 'local' as SessionType, label: t('proto_local'), icon: TermIcon },
+                { type: 'ssh' as SessionType, label: t('proto_ssh'), icon: Server },
+                { type: 'telnet' as SessionType, label: t('proto_telnet'), icon: Network },
+                { type: 'serial' as SessionType, label: t('proto_serial'), icon: Cpu },
+                { type: 'rdp' as SessionType, label: t('proto_rdp'), icon: Monitor },
               ].map((item) => {
                 const Icon = item.icon;
                 const isSelected = type === item.type;
@@ -270,7 +262,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           {/* Group and Name */}
           <div className="grid grid-cols-3 gap-3">
             <div className="col-span-1">
-              <label className="text-xs font-medium text-slate-300 mb-1 block">所属分组 (Group)</label>
+              <label className="text-xs font-medium text-slate-300 mb-1 block">{t('session_group')}</label>
               <select
                 value={groupId}
                 onChange={(e) => setGroupId(e.target.value)}
@@ -285,7 +277,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </div>
             <div className="col-span-2">
               <div className="flex items-center justify-between mb-1">
-                <label className="text-xs font-medium text-slate-300 block">会话名称 (Name)</label>
+                <label className="text-xs font-medium text-slate-300 block">{t('session_name')}</label>
                 {!isCustomName && (
                   <span className="text-[10px] text-indigo-400 font-mono">动态同步: {getPrefix(type)}&lt;地址&gt;</span>
                 )}
@@ -295,7 +287,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 value={name}
                 onChange={(e) => handleNameChange(e.target.value)}
                 required
-                placeholder="例如: 生产 Web 服务器 01"
+                placeholder={t('session_name_placeholder')}
                 className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
               />
             </div>
@@ -317,14 +309,14 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   title="重新扫描系统 COM 端口"
                 >
                   <RefreshCw className={`w-3 h-3 ${isRefreshingPorts ? 'animate-spin' : ''}`} />
-                  <span>刷新端口</span>
+                  <span>{t('refresh_ports')}</span>
                 </button>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                    串口端口 (COM / TTY)
+                    {t('serial_port')}
                   </label>
                   {availablePorts.length > 0 ? (
                     <select
@@ -334,7 +326,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                     >
                       {availablePorts.map((p) => (
                         <option key={p} value={p}>
-                          {p} (已检测可用)
+                          {p} ({t('available_devices')})
                         </option>
                       ))}
                     </select>
@@ -344,17 +336,17 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       value={serialPort}
                       onChange={(e) => handleSerialPortChange(e.target.value)}
                       required
-                      placeholder="COM1 或 /dev/ttyUSB0"
+                      placeholder={t('serial_port_placeholder')}
                       className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                     />
                   )}
                 </div>
 
                 <div>
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">波特率 (Baud Rate)</label>
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">{t('baud_rate')}</label>
                   <select
                     value={baudRate}
-                    onChange={(e) => handleBaudRateChange(Number(e.target.value))}
+                    onChange={(e) => setBaudRate(Number(e.target.value))}
                     className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                   >
                     <option value={9600}>9600 (交换机/路由器默认)</option>
@@ -380,7 +372,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5">
                   <Server className="w-3.5 h-3.5" />
-                  网络主机与认证凭据 (Credentials)
+                  {t('auth_method')}
                 </span>
                 {savedSessions.length > 0 && (
                   <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
@@ -413,18 +405,18 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               {/* Host and Port */}
               <div className="grid grid-cols-3 gap-2.5">
                 <div className="col-span-2">
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">服务器地址 (Host / IP)</label>
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">{t('host_ip')}</label>
                   <input
                     type="text"
                     value={host}
                     onChange={(e) => handleHostChange(e.target.value)}
                     required
-                    placeholder="192.168.1.100 或 example.com"
+                    placeholder={t('host_placeholder')}
                     className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
                 <div>
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">端口 (Port)</label>
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">{t('port')}</label>
                   <input
                     type="number"
                     value={port}
@@ -437,12 +429,12 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
               {/* Username */}
               <div>
-                <label className="text-[11px] font-medium text-slate-400 mb-1 block">登录账号 (Username)</label>
+                <label className="text-[11px] font-medium text-slate-400 mb-1 block">{t('username')}</label>
                 <input
                   type="text"
                   value={user}
                   onChange={(e) => setUser(e.target.value)}
-                  placeholder="root / admin / ubuntu"
+                  placeholder={t('username_placeholder')}
                   className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
               </div>
@@ -459,7 +451,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       className="text-indigo-600 focus:ring-0"
                     />
                     <Lock className="w-3 h-3 text-slate-400" />
-                    <span>密码认证 (Password)</span>
+                    <span>{t('auth_password')}</span>
                   </label>
                   <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
                     <input
@@ -470,7 +462,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       className="text-indigo-600 focus:ring-0"
                     />
                     <KeyRound className="w-3 h-3 text-slate-400" />
-                    <span>公私钥认证 (Private Key)</span>
+                    <span>{t('auth_key')}</span>
                   </label>
                 </div>
               )}
@@ -479,7 +471,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               {(type !== 'ssh' || authType === 'password') && (
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-medium text-slate-400">登录密码 (Password)</label>
+                    <label className="text-[11px] font-medium text-slate-400">{t('password_label')}</label>
                     <label className="flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer">
                       <input
                         type="checkbox"
@@ -495,7 +487,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       type={showPassword ? 'text' : 'password'}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••"
+                      placeholder={t('password_placeholder')}
                       className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500 pr-8"
                     />
                     <button
@@ -513,13 +505,13 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               {type === 'ssh' && authType === 'key' && (
                 <div>
                   <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                    私钥文件路径 (Private Key Path)
+                    {t('private_key_path')}
                   </label>
                   <input
                     type="text"
                     value={keyPath}
                     onChange={(e) => setKeyPath(e.target.value)}
-                    placeholder="例如: C:\Users\user\.ssh\id_rsa"
+                    placeholder={t('private_key_placeholder')}
                     className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
@@ -530,15 +522,15 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-[11px] font-medium text-slate-400">
-                      跳板机 / 堡垒机 (ProxyJump，可选)
+                      {t('jump_host')}
                     </label>
-                    <span className="text-[10px] text-indigo-400 font-mono">类似 Termius 穿透内网</span>
+                    <span className="text-[10px] text-indigo-400 font-mono">{t('jump_host_tip')}</span>
                   </div>
                   <input
                     type="text"
                     value={jumpHost}
                     onChange={(e) => setJumpHost(e.target.value)}
-                    placeholder="例如: jumpuser@1.2.3.4:22 或 1.2.3.4"
+                    placeholder={t('jump_host_placeholder')}
                     className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
@@ -553,7 +545,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               onClick={onClose}
               className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:bg-slate-800 transition-colors"
             >
-              取消
+              {t('cancel')}
             </button>
             <div className="flex items-center gap-2">
               <button
@@ -562,7 +554,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 transition-colors cursor-pointer"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>仅保存会话</span>
+                <span>{t('save_session')}</span>
               </button>
               <button
                 type="button"
@@ -570,7 +562,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 transition-colors shadow-md shadow-indigo-600/30 cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                <span>保存并连接 ↵</span>
+                <span>{t('save_and_connect')} ↵</span>
               </button>
             </div>
           </div>

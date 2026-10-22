@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { AiSuggestion, ApprovalMode } from '../types';
 import { Bot, Check, Copy, Edit3, X, RotateCw, AlertTriangle, ShieldAlert } from 'lucide-react';
+import { useI18n } from '../utils/i18n';
+import { useTheme } from '../utils/theme';
 
 export interface AiApprovalBlockProps {
   id: string;
@@ -26,6 +28,8 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
   onCancel,
   onReExecute,
 }) => {
+  const { t } = useI18n();
+  const { theme } = useTheme();
   const [copied, setCopied] = useState<boolean>(false);
 
   // 依据审批模式 (全免审批 / 安全免审批 / 手动审批) 执行自动流转
@@ -69,19 +73,27 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="w-full my-2 bg-[#121927] border border-slate-700/80 rounded-lg shadow-xl overflow-hidden text-slate-100 text-xs select-text pointer-events-auto transition-all"
+      className={`w-full my-2 border rounded-lg shadow-md overflow-hidden text-xs select-text pointer-events-auto transition-all ${
+        theme.isLight
+          ? 'bg-white border-blue-200 text-slate-800'
+          : 'bg-[#121927] border-slate-700/80 text-slate-100 shadow-xl'
+      }`}
     >
       {/* Header bar aligned with Alibaba Cloud Workbench */}
-      <div className="flex items-center justify-between px-3 py-2 bg-[#162032] border-b border-slate-700/60 select-none">
+      <div
+        className={`flex items-center justify-between px-3 py-2 border-b select-none ${
+          theme.isLight ? 'bg-blue-50/70 border-blue-100 text-slate-800' : 'bg-[#162032] border-slate-700/60 text-slate-200'
+        }`}
+      >
         <div className="flex items-center gap-2 min-w-0 mr-2">
           <Bot className="w-4 h-4 text-[#02adf1] flex-shrink-0" />
-          <span className="font-semibold text-slate-200 flex-shrink-0">
-            执行审批
+          <span className="font-semibold flex-shrink-0">
+            {t('exec_approval')}
             {status === 'approved'
-              ? '（已授权执行）'
+              ? ` (${t('status_approved_badge')})`
               : status === 'rejected'
-              ? '（已取消）'
-              : '（等待授权）'}
+              ? ` (${t('status_rejected_badge')})`
+              : ` (${t('status_waiting_badge')})`}
           </span>
         </div>
 
@@ -90,25 +102,25 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
           {status === 'approved' ? (
             <span className="flex items-center gap-1 text-[11px] font-semibold text-emerald-400 bg-emerald-950/80 border border-emerald-600/50 px-2 py-0.5 rounded">
               <Check className="w-3 h-3 stroke-[3]" />
-              已授权执行
+              {t('status_approved_badge')}
             </span>
           ) : status === 'rejected' ? (
             <span className="flex items-center gap-1 text-[11px] font-semibold text-slate-400 bg-slate-800 border border-slate-700 px-2 py-0.5 rounded">
               <X className="w-3 h-3" />
-              已取消
+              {t('status_rejected_badge')}
             </span>
           ) : (
             <span className="flex items-center gap-1 text-[11px] font-semibold text-amber-300 bg-amber-950/80 border border-amber-600/50 px-2 py-0.5 rounded">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
               {approvalMode === 'full' && suggestion.risk_level !== 'critical'
-                ? '全免审批自动执行中...'
+                ? t('auto_exec_full')
                 : approvalMode === 'safe' && suggestion.risk_level === 'safe'
-                ? '安全命令自动执行中...'
+                ? t('auto_exec_safe')
                 : approvalMode === 'safe' && suggestion.risk_level !== 'safe'
-                ? '待手动审批 (非安全命令)'
+                ? t('manual_need_unsafe')
                 : autoApprove && suggestion.risk_level !== 'critical'
-                ? '免审批自动执行中...'
-                : '待手动审批'}
+                ? t('auto_exec_full')
+                : t('manual_need_approval')}
             </span>
           )}
 
@@ -116,13 +128,13 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
           {suggestion.risk_level === 'critical' && (
             <span className="flex items-center gap-1 text-[11px] font-semibold text-rose-400 bg-rose-950/80 border border-rose-600/50 px-2 py-0.5 rounded">
               <ShieldAlert className="w-3 h-3" />
-              高风险
+              {t('risk_critical_badge')}
             </span>
           )}
           {suggestion.risk_level === 'warning' && (
             <span className="flex items-center gap-1 text-[11px] font-semibold text-amber-400 bg-amber-950/80 border border-amber-600/50 px-2 py-0.5 rounded">
               <AlertTriangle className="w-3 h-3" />
-              中风险
+              {t('risk_warning_badge')}
             </span>
           )}
         </div>
@@ -131,8 +143,12 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
       {/* Card Content Body */}
       <div className="p-3 flex flex-col gap-2">
         {/* Code Snippet Box with Copy and Re-execute */}
-        <div className="relative bg-[#090d18] border border-slate-800 rounded p-2.5 flex items-start justify-between gap-3 group">
-          <div className="flex-1 font-mono text-xs text-amber-300 select-text leading-relaxed whitespace-pre-wrap break-all min-w-0">
+        <div
+          className={`relative border rounded p-2.5 flex items-start justify-between gap-3 group ${
+            theme.isLight ? 'bg-slate-50 border-slate-200 text-blue-900' : 'bg-[#090d18] border-slate-800 text-amber-300'
+          }`}
+        >
+          <div className="flex-1 font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all min-w-0">
             <code>{suggestion.command}</code>
           </div>
 
@@ -142,10 +158,10 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
                 type="button"
                 onClick={handleReRun}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer text-[11px]"
-                title="重新执行此命令"
+                title={t('rerun_cmd')}
               >
                 <RotateCw className="w-3 h-3" />
-                <span>重新执行</span>
+                <span>{t('rerun_cmd')}</span>
               </button>
             )}
 
@@ -153,17 +169,17 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
               type="button"
               onClick={handleCopy}
               className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer text-[11px]"
-              title="复制命令"
+              title={t('copy')}
             >
               {copied ? (
                 <>
                   <Check className="w-3 h-3 text-emerald-400" />
-                  <span className="text-emerald-400">已复制</span>
+                  <span className="text-emerald-400">{t('copied')}</span>
                 </>
               ) : (
                 <>
                   <Copy className="w-3 h-3" />
-                  <span>复制</span>
+                  <span>{t('copy')}</span>
                 </>
               )}
             </button>
@@ -173,7 +189,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
         {/* Explanation text */}
         {suggestion.explanation && (
           <div className="text-slate-400 text-xs leading-relaxed pl-0.5 select-text">
-            <span className="text-slate-500 font-medium">说明：</span>
+            <span className="text-slate-500 font-medium">{t('explanation_label')}</span>
             {suggestion.explanation}
           </div>
         )}
@@ -182,7 +198,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
         {suggestion.risk_reason && (
           <div className="text-[11px] text-rose-300/90 flex items-center gap-1.5 bg-rose-950/30 border border-rose-800/40 rounded px-2 py-1 select-text">
             <AlertTriangle className="w-3.5 h-3.5 text-rose-400 flex-shrink-0 select-none" />
-            <span>风险提示：{suggestion.risk_reason}</span>
+            <span>{t('risk_tip_label')}{suggestion.risk_reason}</span>
           </div>
         )}
 
@@ -190,7 +206,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
         {status === 'pending' && (
           <div className="flex items-center justify-between pt-1 border-t border-slate-800/80 mt-1 select-none">
             <span className="text-slate-400 text-xs">
-              是否同意执行以上命令并查看输出？
+              {t('confirm_exec_question')}
             </span>
 
             <div className="flex items-center gap-2">
@@ -203,7 +219,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
                 className="flex items-center gap-1.5 px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded shadow transition-all cursor-pointer text-xs"
               >
                 <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-                <span>立即执行</span>
+                <span>{t('exec_now')}</span>
                 <span className="text-[10px] text-blue-200/80 font-normal">↵</span>
               </button>
 
@@ -215,10 +231,10 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
                     onFillIn(suggestion.command);
                   }}
                   className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded transition-all cursor-pointer text-xs"
-                  title="填入命令行手动修改"
+                  title={t('modify_cmd')}
                 >
                   <Edit3 className="w-3 h-3 text-slate-400" />
-                  <span>修改</span>
+                  <span>{t('modify_cmd')}</span>
                   <span className="text-[10px] text-slate-400 font-normal">Ctrl+E</span>
                 </button>
               )}
@@ -231,10 +247,10 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
                     onCancel();
                   }}
                   className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-400 border border-slate-700 rounded transition-all cursor-pointer text-xs"
-                  title="取消执行"
+                  title={t('reject_cmd')}
                 >
                   <X className="w-3 h-3" />
-                  <span>拒绝</span>
+                  <span>{t('reject_cmd')}</span>
                   <span className="text-[10px] text-slate-500 font-normal">Esc</span>
                 </button>
               )}

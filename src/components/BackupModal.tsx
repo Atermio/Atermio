@@ -1,0 +1,472 @@
+import React, { useState, useRef } from 'react';
+import {
+  X,
+  Shield,
+  Download,
+  Upload,
+  Lock,
+  Unlock,
+  AlertTriangle,
+  CheckCircle2,
+  FileCheck,
+} from 'lucide-react';
+import { useI18n } from '../utils/i18n';
+import {
+  collectCurrentBackupData,
+  createBackupFile,
+  downloadBackupFile,
+  parseBackupFile,
+  applyBackupData,
+  BackupData,
+} from '../utils/backup';
+
+interface BackupModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onImportComplete?: () => void;
+}
+
+export const BackupModal: React.FC<BackupModalProps> = ({
+  isOpen,
+  onClose,
+  onImportComplete,
+}) => {
+  const { t } = useI18n();
+  const [activeTab, setActiveTab] = useState<'export' | 'import'>('export');
+
+  // 导出状态
+  const [isEncryptedExport, setIsEncryptedExport] = useState(true);
+  const [exportPassword, setExportPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [exportError, setExportError] = useState('');
+  const [exportSuccess, setExportSuccess] = useState(false);
+
+  // 导入状态
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [importFileContent, setImportFileContent] = useState<string | null>(null);
+  const [importFileName, setImportFileName] = useState('');
+  const [needsPassword, setNeedsPassword] = useState(false);
+  const [decryptPassword, setDecryptPassword] = useState('');
+  const [parsedBackup, setParsedBackup] = useState<BackupData | null>(null);
+  const [importMode, setImportMode] = useState<'merge' | 'overwrite'>('merge');
+  const [importError, setImportError] = useState('');
+  const [importSuccess, setImportSuccess] = useState(false);
+
+  if (!isOpen) return null;
+
+  const currentData = collectCurrentBackupData();
+
+  // 执行导出
+  const handleExport = async () => {
+    setExportError('');
+    setExportSuccess(false);
+
+    if (isEncryptedExport) {
+      if (!exportPassword || exportPassword.length < 6) {
+        setExportError('主密码长度不能少于 6 位');
+        return;
+      }
+      if (exportPassword !== confirmPassword) {
+        setExportError('两次输入的密码不一致');
+        return;
+      }
+    }
+
+    try {
+      const content = await createBackupFile(
+        currentData,
+        isEncryptedExport ? exportPassword : undefined
+      );
+      downloadBackupFile(content, isEncryptedExport);
+      setExportSuccess(true);
+    } catch (e) {
+      setExportError(String(e));
+    }
+  };
+
+  // 选择导入文件
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setImportFileName(file.name);
+    setImportError('');
+    setImportSuccess(false);
+    setParsedBackup(null);
+    setNeedsPassword(false);
+    setDecryptPassword('');
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      const text = event.target?.result as string;
+      setImportFileContent(text);
+      try {
+        const data = await parseBackupFile(text);
+        setParsedBackup(data);
+      } catch (err: any) {
+        if (err.message === 'NEEDS_PASSWORD') {
+          setNeedsPassword(true);
+        } else {
+          setImportError(err.message || '文件解析失败');
+        }
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  // 解密并解析
+  const handleDecrypt = async () => {
+    if (!importFileContent) return;
+    setImportError('');
+    try {
+      const data = await parseBackupFile(importFileContent, decryptPassword);
+      setParsedBackup(data);
+      setNeedsPassword(false);
+    } catch (err: any) {
+      setImportError(err.message || t('decrypt_failed'));
+    }
+  };
+
+  // 确认导入应用
+  const handleApplyImport = () => {
+    if (!parsedBackup) return;
+    try {
+      applyBackupData(parsedBackup, importMode);
+      setImportSuccess(true);
+      onImportComplete?.();
+    } catch (err: any) {
+      setImportError(err.message || '导入保存失败');
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm animate-in fade-in duration-150">
+      <div className="w-[620px] max-w-[92vw] bg-[#0c1220] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+        {/* 顶部标题栏 */}
+        <div className="h-14 px-6 border-b border-slate-800/80 flex items-center justify-between bg-[#080d18] select-none flex-shrink-0">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-indigo-500/10 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
+              <Shield className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">{t('backup_title')}</h2>
+              <p className="text-[11px] text-slate-400">{t('backup_desc')}</p>
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* 标签切换 */}
+        <div className="h-11 px-6 border-b border-slate-800/80 bg-[#090f1d] flex items-center gap-4 select-none flex-shrink-0">
+          <button
+            onClick={() => setActiveTab('export')}
+            className={`h-full flex items-center gap-2 border-b-2 text-xs font-medium transition-colors ${
+              activeTab === 'export'
+                ? 'border-indigo-500 text-indigo-400'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{t('export_credentials_btn')}</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('import')}
+            className={`h-full flex items-center gap-2 border-b-2 text-xs font-medium transition-colors ${
+              activeTab === 'import'
+                ? 'border-indigo-500 text-indigo-400'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>{t('import_credentials_btn')}</span>
+          </button>
+        </div>
+
+        {/* 主体内容 */}
+        <div className="p-6 space-y-4 text-xs overflow-y-auto max-h-[60vh] custom-scrollbar">
+          {activeTab === 'export' ? (
+            <div className="space-y-4">
+              {/* 当前数据概览 */}
+              <div className="p-3 rounded-xl bg-[#080d18] border border-slate-800/80">
+                <span className="text-slate-400 text-[11px] font-medium">当前待导出数据包摘要：</span>
+                <div className="grid grid-cols-3 gap-3 mt-2 text-center font-mono">
+                  <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
+                    <div className="text-sm font-bold text-slate-200">{currentData.sessions.length}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">个会话配置</div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
+                    <div className="text-sm font-bold text-slate-200">{currentData.groups.length}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">个分组结构</div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
+                    <div className="text-sm font-bold text-slate-200">{currentData.snippets.length}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">条代码片段</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 加密选项 */}
+              <div className="space-y-2">
+                <label className="text-slate-300 font-medium">选择导出模式：</label>
+                <div className="space-y-2">
+                  <label
+                    onClick={() => setIsEncryptedExport(true)}
+                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                      isEncryptedExport
+                        ? 'bg-indigo-950/20 border-indigo-500/40 text-slate-200'
+                        : 'bg-[#0f172a]/40 border-slate-800 text-slate-400 hover:border-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      checked={isEncryptedExport}
+                      onChange={() => setIsEncryptedExport(true)}
+                      className="mt-0.5 text-indigo-500 focus:ring-0"
+                    />
+                    <div className="flex-1">
+                      <div className="flex items-center gap-1.5 font-medium text-xs text-slate-200">
+                        <Lock className="w-3.5 h-3.5 text-indigo-400" />
+                        <span>{t('export_encrypted_option')}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        使用标准 AES-256-GCM 高强度加密，必须输入正确的主密码方可恢复。
+                      </p>
+                    </div>
+                  </label>
+
+                  <label
+                    onClick={() => setIsEncryptedExport(false)}
+                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                      !isEncryptedExport
+                        ? 'bg-amber-950/20 border-amber-500/40 text-slate-200'
+                        : 'bg-[#0f172a]/40 border-slate-800 text-slate-400 hover:border-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      checked={!isEncryptedExport}
+                      onChange={() => setIsEncryptedExport(false)}
+                      className="mt-0.5 text-amber-500 focus:ring-0"
+                    />
+                    <div className="flex-1">
+                      <div className="flex items-center gap-1.5 font-medium text-xs text-amber-400">
+                        <Unlock className="w-3.5 h-3.5" />
+                        <span>{t('export_plain_option')}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        明文 JSON 文件，包含明文存储的主机密码，请妥善保管防泄露。
+                      </p>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              {/* 加密密码设置 */}
+              {isEncryptedExport && (
+                <div className="p-3.5 rounded-xl bg-[#090f1d] border border-slate-800/80 space-y-3">
+                  <div>
+                    <label className="text-slate-300 text-[11px] font-medium block mb-1">
+                      {t('master_password_label')}
+                    </label>
+                    <input
+                      type="password"
+                      value={exportPassword}
+                      onChange={(e) => setExportPassword(e.target.value)}
+                      placeholder={t('master_password_placeholder')}
+                      className="w-full bg-[#060a14] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-slate-300 text-[11px] font-medium block mb-1">
+                      {t('confirm_password_label')}
+                    </label>
+                    <input
+                      type="password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="再次确认主密码"
+                      className="w-full bg-[#060a14] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {exportError && (
+                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+                  <span>{exportError}</span>
+                </div>
+              )}
+
+              {exportSuccess && (
+                <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+                  <span>备份文件生成完毕并已启动下载！</span>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {/* 文件上传区 */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".aiterm,.json"
+                onChange={handleFileChange}
+                className="hidden"
+              />
+
+              <div
+                onClick={() => fileInputRef.current?.click()}
+                className="p-6 rounded-xl border-2 border-dashed border-slate-700 hover:border-indigo-500/60 bg-[#090f1d] cursor-pointer text-center space-y-2 transition-colors"
+              >
+                <div className="w-10 h-10 rounded-full bg-indigo-500/10 border border-indigo-500/30 text-indigo-400 flex items-center justify-center mx-auto">
+                  <Upload className="w-5 h-5" />
+                </div>
+                <div>
+                  <span className="text-xs font-medium text-slate-200">
+                    {importFileName ? `已选择：${importFileName}` : '点击选择备份文件 (.aiterm 或 .json)'}
+                  </span>
+                  <p className="text-[11px] text-slate-500 mt-0.5">支持由 AITerminal 导出的加密或明文备份包</p>
+                </div>
+              </div>
+
+              {/* 解密密码输入 */}
+              {needsPassword && (
+                <div className="p-3.5 rounded-xl bg-indigo-950/20 border border-indigo-500/30 space-y-2.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-300">
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>该备份已加密，请输入主密码进行解密</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={decryptPassword}
+                      onChange={(e) => setDecryptPassword(e.target.value)}
+                      placeholder={t('decrypt_password_placeholder')}
+                      className="flex-1 bg-[#060a14] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleDecrypt}
+                      className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors"
+                    >
+                      解密文件
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* 导入预览 */}
+              {parsedBackup && (
+                <div className="p-4 rounded-xl bg-[#080d18] border border-slate-800/80 space-y-3">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
+                    <FileCheck className="w-4 h-4" />
+                    <span>{t('backup_preview')}</span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2.5 text-center font-mono">
+                    <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
+                      <div className="text-sm font-bold text-slate-200">
+                        {parsedBackup.sessions?.length || 0}
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">个会话</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
+                      <div className="text-sm font-bold text-slate-200">
+                        {parsedBackup.groups?.length || 0}
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">个分组</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
+                      <div className="text-sm font-bold text-slate-200">
+                        {parsedBackup.snippets?.length || 0}
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">条代码片段</div>
+                    </div>
+                  </div>
+
+                  {/* 导入模式 */}
+                  <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                    <label className="text-slate-300 font-medium text-[11px]">选择导入模式：</label>
+                    <div className="flex items-center gap-4">
+                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-300">
+                        <input
+                          type="radio"
+                          name="importMode"
+                          checked={importMode === 'merge'}
+                          onChange={() => setImportMode('merge')}
+                          className="text-indigo-500 focus:ring-0"
+                        />
+                        <span>{t('import_mode_merge')}</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer text-rose-400">
+                        <input
+                          type="radio"
+                          name="importMode"
+                          checked={importMode === 'overwrite'}
+                          onChange={() => setImportMode('overwrite')}
+                          className="text-rose-500 focus:ring-0"
+                        />
+                        <span>{t('import_mode_overwrite')}</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {importError && (
+                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+                  <span>{importError}</span>
+                </div>
+              )}
+
+              {importSuccess && (
+                <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+                  <span>{t('import_success')}</span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 底部按钮 */}
+        <div className="h-14 px-6 border-t border-slate-800/80 flex items-center justify-end gap-2 bg-[#080d18] select-none flex-shrink-0">
+          <button
+            onClick={onClose}
+            className="px-4 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition-colors"
+          >
+            {t('cancel')}
+          </button>
+
+          {activeTab === 'export' ? (
+            <button
+              onClick={handleExport}
+              className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors flex items-center gap-1.5 shadow-sm"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{t('export_credentials_btn')}</span>
+            </button>
+          ) : (
+            <button
+              onClick={handleApplyImport}
+              disabled={!parsedBackup}
+              className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow-sm"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>确认恢复导入</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

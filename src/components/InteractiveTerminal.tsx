@@ -5,6 +5,7 @@ import '@xterm/xterm/css/xterm.css';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { colorizeStreamPayload } from '../utils/terminalColorizer';
+import { getActiveTheme, useTheme } from '../utils/theme';
 
 interface InteractiveTerminalProps {
   /** PTY 会话 ID（同时用作事件名后缀） */
@@ -42,9 +43,17 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
 
+  const { theme } = useTheme();
+
   // 仅针对 top/htop 命令（含 sudo top）预填前序历史输出到 normal buffer，使其支持向上翻滚查看前序历史
   // 其余全屏程序（watch、vim、nano 等）严格遵循原生 Linux 行为，进入独占备用屏幕且不滚动历史
   const isTop = /^(sudo(\s+-[a-zA-Z]+(\s+\S+)?)*\s+)?(top|htop)\b/i.test(command.trim());
+
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = theme.terminal;
+    }
+  }, [theme]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -53,6 +62,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     let disposed = false;
     let exited = false;
     const unlisteners: UnlistenFn[] = [];
+
+    const activeTerminalTheme = getActiveTheme().terminal;
 
     const term = new Terminal({
       fontFamily: '"Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace',
@@ -65,29 +76,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       fastScrollSensitivity: 5,
       convertEol: false,
       macOptionIsMeta: true,
-      theme: {
-        background: '#090d16',
-        foreground: '#e2e8f0',
-        cursor: '#34d399',
-        cursorAccent: '#090d16',
-        selectionBackground: '#334155',
-        black: '#1e293b',
-        red: '#f87171',
-        green: '#34d399',
-        yellow: '#fbbf24',
-        blue: '#60a5fa',
-        magenta: '#c084fc',
-        cyan: '#22d3ee',
-        white: '#e2e8f0',
-        brightBlack: '#64748b',
-        brightRed: '#fca5a5',
-        brightGreen: '#6ee7b7',
-        brightYellow: '#fde68a',
-        brightBlue: '#93c5fd',
-        brightMagenta: '#d8b4fe',
-        brightCyan: '#67e8f9',
-        brightWhite: '#ffffff',
-      },
+      theme: activeTerminalTheme,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);

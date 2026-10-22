@@ -17,13 +17,38 @@ import {
   MousePointer,
   Sliders,
   WrapText,
+  FileText,
+  FolderOpen,
+  Palette,
+  Languages,
+  ShieldCheck,
+  ArrowUpCircle,
+  RotateCcw,
 } from 'lucide-react';
+import { useI18n } from '../utils/i18n';
+import { useTheme } from '../utils/theme';
+import {
+  isPrivacyMaskingEnabled,
+  setPrivacyMaskingEnabled,
+} from '../utils/privacyMasker';
+import {
+  isAutoLogEnabled,
+  setAutoLogEnabled,
+  getCustomLogDir,
+  setCustomLogDir,
+  getDefaultLogDir,
+  pickLogDirectory,
+  openLogFolder,
+} from '../utils/logging';
 
 interface SettingsModalProps {
   config: AiConfig;
   isOpen: boolean;
   onClose: () => void;
   onSave: (config: AiConfig) => void;
+  onOpenBackup?: () => void;
+  onOpenUpdater?: () => void;
+  onOpenLogs?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -31,18 +56,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   onSave,
+  onOpenBackup,
+  onOpenUpdater,
+  onOpenLogs,
 }) => {
+  const { lang, setLanguage, t } = useI18n();
+  const { theme, setTheme, allThemes } = useTheme();
+
   const [formData, setFormData] = useState<AiConfig>({ ...config });
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
   const [testResult, setTestResult] = useState<string>('');
   const [showPromptDetails, setShowPromptDetails] = useState(false);
   const [rightClickAction, setRightClickAction] = useState<'smart' | 'paste' | 'menu'>('smart');
 
-  // 需求 3: 分内容块设置标签状态
-  type SettingsTab = 'provider' | 'ai_features' | 'terminal';
+  // 会话日志配置状态
+  const [autoLog, setAutoLogState] = useState<boolean>(true);
+  const [logDir, setLogDirState] = useState<string>('');
+  const [defaultLogDir, setDefaultLogDirState] = useState<string>('');
+  const [privacyMasking, setPrivacyMasking] = useState<boolean>(true);
+
+  // 分内容块设置标签状态
+  type SettingsTab = 'provider' | 'ai_features' | 'terminal' | 'logs' | 'appearance' | 'backup' | 'updater';
   const [activeTab, setActiveTab] = useState<SettingsTab>('provider');
 
-  // 确保每次打开设置时同步最新配置 (React Hook 必须在任何 return 之前执行)
+  // 确保每次打开设置时同步最新配置
   React.useEffect(() => {
     if (isOpen) {
       setFormData({
@@ -55,6 +92,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTestResult('');
       const savedAction = (localStorage.getItem('aiterminal_right_click_action') as any) || 'smart';
       setRightClickAction(savedAction);
+
+      setAutoLogState(isAutoLogEnabled());
+      setLogDirState(getCustomLogDir());
+      setPrivacyMasking(isPrivacyMaskingEnabled());
+      getDefaultLogDir().then((d) => setDefaultLogDirState(d));
     }
   }, [isOpen, config]);
 
@@ -129,22 +171,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     localStorage.setItem('aiterminal_right_click_action', rightClickAction);
+    setAutoLogEnabled(autoLog);
+    setCustomLogDir(logDir);
+    setPrivacyMaskingEnabled(privacyMasking);
     onSave(formData);
     onClose();
   };
 
+  const handlePickDirectory = async () => {
+    const dir = await pickLogDirectory();
+    if (dir) {
+      setLogDirState(dir);
+    }
+  };
+
+  const handleOpenFolder = () => {
+    openLogFolder(logDir || undefined);
+  };
+
+  const handleResetLogDir = () => {
+    setLogDirState('');
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm animate-in fade-in">
-      <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-xl overflow-hidden text-slate-100 max-h-[90vh] flex flex-col">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden text-slate-100 h-[600px] max-h-[90vh] flex flex-col">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800 flex-shrink-0">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 flex-shrink-0 bg-[#070b14]/50">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30">
               <Sparkles className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="font-semibold text-sm text-slate-100">系统与终端设置 (Settings)</h3>
-              <p className="text-xs text-slate-400">大模型接入 · AI 智能特性 · 终端交互体验偏好</p>
+              <h3 className="font-semibold text-sm text-slate-100">{t('settings_title')}</h3>
+              <p className="text-xs text-slate-400">
+                {lang === 'zh-CN' ? '大模型接入 · AI 智能特性 · 终端交互体验偏好' : 'AI Models · Agent Features · Terminal Preferences'}
+              </p>
             </div>
           </div>
           <button
@@ -155,56 +217,111 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {/* 内容块分类导航标签栏 (需求 3: 分内容块设置) */}
-        <div className="flex items-center px-5 border-b border-slate-800 bg-[#070b14] gap-2 flex-shrink-0">
-          <button
-            type="button"
-            onClick={() => setActiveTab('provider')}
-            className={`flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
-              activeTab === 'provider'
-                ? 'border-indigo-500 text-indigo-300 font-semibold bg-indigo-500/5'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Globe className="w-3.5 h-3.5" />
-            <span>大模型接入</span>
-          </button>
+        {/* Modal Body: 左侧纵向分栏导航 + 右侧设置项内容 */}
+        <div className="flex flex-1 overflow-hidden">
+          {/* 左侧纵向标签导航栏 */}
+          <div className="w-48 bg-[#070b14] border-r border-slate-800 p-2.5 space-y-1 flex flex-col overflow-y-auto flex-shrink-0 select-none">
+            <button
+              type="button"
+              onClick={() => setActiveTab('provider')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'provider'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <Globe className="w-4 h-4 flex-shrink-0" />
+              <span className="truncate">{t('model_provider')}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('ai_features')}
-            className={`flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
-              activeTab === 'ai_features'
-                ? 'border-indigo-500 text-indigo-300 font-semibold bg-indigo-500/5'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Bot className="w-3.5 h-3.5" />
-            <span>AI 与 Agent 特性</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('ai_features')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'ai_features'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <Bot className="w-4 h-4 flex-shrink-0" />
+              <span className="truncate">{t('ai_agent_features')}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('terminal')}
-            className={`flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
-              activeTab === 'terminal'
-                ? 'border-indigo-500 text-indigo-300 font-semibold bg-indigo-500/5'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <TerminalIcon className="w-3.5 h-3.5" />
-            <span>终端交互与行为</span>
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('terminal')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'terminal'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <TerminalIcon className="w-4 h-4 flex-shrink-0" />
+              <span className="truncate">{t('terminal_behavior')}</span>
+            </button>
 
-        {/* Form Body - 根据所选内容块渲染对应设置项 */}
-        <form onSubmit={handleSave} className="p-5 space-y-4 overflow-y-auto flex-1 custom-scrollbar">
+            <button
+              type="button"
+              onClick={() => setActiveTab('logs')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'logs'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <FileText className="w-4 h-4 flex-shrink-0 text-cyan-400" />
+              <span className="truncate">{t('session_logs_title')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('appearance')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'appearance'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <Palette className="w-4 h-4 flex-shrink-0 text-purple-400" />
+              <span className="truncate">{t('theme_and_lang')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('backup')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'backup'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <ShieldCheck className="w-4 h-4 flex-shrink-0 text-emerald-400" />
+              <span className="truncate">{t('backup_title')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('updater')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'updater'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <ArrowUpCircle className="w-4 h-4 flex-shrink-0 text-amber-400" />
+              <span className="truncate">{t('check_update')}</span>
+            </button>
+          </div>
+
+          {/* 右侧设置表单主体 */}
+          <form onSubmit={handleSave} className="flex-1 flex flex-col overflow-hidden bg-slate-900/60">
+            <div className="flex-1 p-6 space-y-4 overflow-y-auto custom-scrollbar">
           {/* ==================== 内容块 1: 大模型接入 ==================== */}
           {activeTab === 'provider' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
               {/* Quick Presets */}
               <div>
-                <label className="text-xs font-medium text-slate-400 mb-2 block">快捷模型与渠道选择</label>
+                <label className="text-xs font-medium text-slate-400 mb-2 block">{t('ai_model_select')}</label>
                 <div className="grid grid-cols-3 gap-2">
                   {presets.map((preset) => {
                     const isSelected =
@@ -233,7 +350,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div>
                 <label className="text-xs font-medium text-slate-300 mb-1 flex items-center gap-1.5">
                   <Globe className="w-3.5 h-3.5 text-slate-400" />
-                  API 接口地址 (Base URL)
+                  {t('api_base_url')}
                 </label>
                 <input
                   type="text"
@@ -242,11 +359,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     setFormData({ ...formData, baseUrl: e.target.value });
                     setTestStatus('idle');
                   }}
-                  placeholder="https://api.openai.com/v1 或 自定义端点"
+                  placeholder="https://api.openai.com/v1"
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
-                  智能兼容：支持直接填域名、带 /v1 或完整端点，后台具备自动候选端点探测与容错回退机制
+                  {lang === 'zh-CN'
+                    ? '智能兼容：支持直接填域名、带 /v1 或完整端点，后台具备自动候选端点探测与容错回退机制'
+                    : 'Smart fallback: Automatically resolves endpoints, detects /v1 routes and protocol compatibility'}
                 </p>
               </div>
 
@@ -254,7 +373,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div>
                 <label className="text-xs font-medium text-slate-300 mb-1 flex items-center gap-1.5">
                   <Cpu className="w-3.5 h-3.5 text-slate-400" />
-                  模型名称 (Model Name)
+                  {t('api_model_name')}
                 </label>
                 <input
                   type="text"
@@ -272,7 +391,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div>
                 <label className="text-xs font-medium text-slate-300 mb-1 flex items-center gap-1.5">
                   <Key className="w-3.5 h-3.5 text-slate-400" />
-                  API Key 密钥
+                  {t('api_key_label')}
                 </label>
                 <input
                   type="password"
@@ -285,7 +404,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
-                  留空将自动使用本地智能离线启发式规则（支持常见进程、磁盘、端口、目录导航）
+                  {lang === 'zh-CN'
+                    ? '留空将自动使用本地智能离线启发式规则（支持常见进程、磁盘、端口、目录导航）'
+                    : 'Leave blank to use local intelligent offline heuristics (processes, disk, ports, directories)'}
                 </p>
               </div>
 
@@ -314,14 +435,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* ==================== 内容块 2: AI 特性与 Agent ==================== */}
           {activeTab === 'ai_features' && (
             <div className="space-y-3.5 animate-in fade-in-50 duration-150">
+              {/* Privacy Masking Toggle */}
+              <div className="p-3.5 rounded-lg border border-emerald-800/40 bg-emerald-950/20 flex items-center justify-between">
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                    <span className="text-xs font-semibold text-slate-200">{t('privacy_masking_title')}</span>
+                    <span className="text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-800/60 px-1.5 py-0.2 rounded font-medium">
+                      {t('privacy_masking_badge')}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">{t('privacy_masking_desc')}</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={privacyMasking}
+                  onChange={(e) => setPrivacyMasking(e.target.checked)}
+                  className="w-4 h-4 rounded text-emerald-600 bg-slate-800 border-slate-700 focus:ring-emerald-500 cursor-pointer"
+                />
+              </div>
+
               {/* Enable AI Interaction Toggle */}
               <div className="p-3 rounded-lg border border-slate-800 bg-slate-950/40 flex items-center justify-between">
                 <div>
                   <div className="flex items-center gap-1.5">
                     <Sparkles className="w-4 h-4 text-indigo-400" />
-                    <span className="text-xs font-semibold text-slate-200">启用终端原生 AI 交互</span>
+                    <span className="text-xs font-semibold text-slate-200">{t('ai_native_intent')}</span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-0.5">在终端直接输入自然语言或 # 唤起 Workbench 命令审批流</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">{t('ai_native_intent_desc')}</p>
                 </div>
                 <input
                   type="checkbox"
@@ -335,10 +476,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="p-3 rounded-lg border border-slate-800 bg-slate-950/40 flex items-center justify-between">
                 <div>
                   <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-semibold text-slate-200">启用命令执行结果智能复盘与追问</span>
-                    <span className="text-[10px] bg-cyan-950/80 text-cyan-300 border border-cyan-800/60 px-1.5 py-0.2 rounded">Workbench 特性</span>
+                    <span className="text-xs font-semibold text-slate-200">{t('ai_auto_review_title')}</span>
+                    <span className="text-[10px] bg-cyan-950/80 text-cyan-300 border border-cyan-800/60 px-1.5 py-0.2 rounded">Workbench</span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-0.5">执行完命令后自动感知终端输出，大模型总结结果、诊断分析并建议下一步</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">{t('ai_auto_review_desc')}</p>
                 </div>
                 <input
                   type="checkbox"
@@ -354,12 +495,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div>
                     <div className="flex items-center gap-1.5">
                       <Bot className="w-4 h-4 text-indigo-400" />
-                      <span className="text-xs font-semibold text-indigo-200">【Agent 任务自动化模式】</span>
-                      <span className="text-[10px] bg-indigo-900/80 text-indigo-300 border border-indigo-700/60 px-1.5 py-0.2 rounded font-mono">自主循环</span>
+                      <span className="text-xs font-semibold text-indigo-200">{t('ai_agent_mode_title')}</span>
                     </div>
-                    <p className="text-[11px] text-slate-400 mt-0.5">
-                      赋予 AI 自主循环排查能力：安全只读命令自动规划并连续执行，直到总体目标达成
-                    </p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">{t('ai_agent_mode_desc')}</p>
                   </div>
                   <input
                     type="checkbox"
@@ -370,7 +508,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 {formData.agentMode && (
                   <div className="pt-2 border-t border-indigo-900/40 flex items-center justify-between text-xs text-slate-300">
-                    <span>自动化最大循环步骤上限:</span>
+                    <span>{lang === 'zh-CN' ? '自动化最大循环步骤上限:' : 'Max Agent Autonomous Steps:'}</span>
                     <div className="flex items-center gap-2">
                       <input
                         type="number"
@@ -385,7 +523,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }
                         className="w-16 px-2 py-1 bg-slate-900 border border-indigo-700/50 rounded text-center text-xs font-mono text-indigo-200"
                       />
-                      <span className="text-slate-500 text-[11px]">步 (防无限死循环)</span>
+                      <span className="text-slate-500 text-[11px]">{lang === 'zh-CN' ? '步' : 'steps'}</span>
                     </div>
                   </div>
                 )}
@@ -399,23 +537,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
                     <TerminalIcon className="w-3.5 h-3.5 text-indigo-400" />
-                    终端预置系统提示词 (System Prompt)
+                    {t('system_prompt_custom')}
                   </div>
                   <span className="text-[11px] text-indigo-400 hover:text-indigo-300">
-                    {showPromptDetails ? '收起配置' : '展开自定义'}
+                    {showPromptDetails ? (lang === 'zh-CN' ? '收起配置' : 'Collapse') : (lang === 'zh-CN' ? '展开自定义' : 'Expand')}
                   </span>
                 </div>
 
                 {showPromptDetails && (
                   <div className="mt-2.5 space-y-2">
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
-                      系统已预置精通终端运维的高级专家角色，自动感知宿主操作系统（PowerShell / Linux Bash）并结合终端上下文。如需为大模型补充专属指令习惯，可在下方自定义追加。
-                    </p>
                     <textarea
                       rows={3}
                       value={formData.systemPrompt || ''}
                       onChange={(e) => setFormData({ ...formData, systemPrompt: e.target.value })}
-                      placeholder="留空则使用默认预置运维专家提示词。例如：优先使用 PowerShell 管道命令，或偏好简写别名..."
+                      placeholder={t('system_prompt_placeholder')}
                       className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500 resize-none leading-relaxed"
                     />
                     {formData.systemPrompt && (
@@ -424,7 +559,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onClick={() => setFormData({ ...formData, systemPrompt: '' })}
                         className="text-[10px] text-slate-400 hover:text-slate-200 underline"
                       >
-                        恢复默认预置提示词
+                        {t('reset_default_prompt')}
                       </button>
                     )}
                   </div>
@@ -440,7 +575,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="border border-slate-800 rounded-lg p-3 bg-slate-950/40">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-2">
                   <MousePointer className="w-3.5 h-3.5 text-indigo-400" />
-                  终端鼠标右键交互行为 (Right-Click Action)
+                  {t('terminal_right_click_title')}
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   <button
@@ -453,11 +588,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }`}
                   >
                     <div className="text-xs font-semibold text-slate-200 flex items-center justify-between">
-                      <span>智能模式 (推荐)</span>
+                      <span>{t('right_click_smart')}</span>
                       {rightClickAction === 'smart' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
                     </div>
                     <div className="text-[10px] text-slate-400 mt-1 leading-normal">
-                      无选区时快速粘贴，有选区时弹出菜单
+                      {t('right_click_smart_desc')}
                     </div>
                   </button>
 
@@ -471,11 +606,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }`}
                   >
                     <div className="text-xs font-semibold text-slate-200 flex items-center justify-between">
-                      <span>快速粘贴</span>
+                      <span>{t('right_click_paste')}</span>
                       {rightClickAction === 'paste' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
                     </div>
                     <div className="text-[10px] text-slate-400 mt-1 leading-normal">
-                      右键直接粘贴剪贴板，Shift+右键呼出菜单
+                      {t('right_click_paste_desc')}
                     </div>
                   </button>
 
@@ -489,16 +624,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }`}
                   >
                     <div className="text-xs font-semibold text-slate-200 flex items-center justify-between">
-                      <span>上下文菜单</span>
+                      <span>{t('right_click_menu')}</span>
                       {rightClickAction === 'menu' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
                     </div>
                     <div className="text-[10px] text-slate-400 mt-1 leading-normal">
-                      右键始终弹出菜单 (含复制、粘贴、分屏等)
+                      {t('right_click_menu_desc')}
                     </div>
                   </button>
                 </div>
                 <p className="text-[10px] text-slate-500 mt-2">
-                  提示：在任何模式下，按住 <span className="text-slate-400 font-mono">Shift + 鼠标右键</span> 均可随时呼出完整上下文菜单。
+                  {t('right_click_tip')}
                 </p>
               </div>
 
@@ -507,14 +642,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
                     <WrapText className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>终端命令与回显自适应折行 (Auto Line Wrap)</span>
+                    <span>{t('auto_line_wrap_title')}</span>
                   </div>
                   <span className="text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-800/60 px-1.5 py-0.2 rounded font-medium">
-                    已启用
+                    {lang === 'zh-CN' ? '已启用' : 'Enabled'}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  终端命令行输入框与历史回显流已全面支持超长命令自适应折行。当输入或执行超长指令时，内容会在超出屏幕边缘时平滑换行，绝无横向滚动条阻碍。
+                  {t('auto_line_wrap_desc')}
                 </p>
               </div>
 
@@ -523,59 +658,364 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
                     <Sliders className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>会话导航栏横向宽度调整 (Sidebar Resizing)</span>
+                    <span>{t('sidebar_resize_title')}</span>
                   </div>
                   <span className="text-[10px] bg-cyan-950 text-cyan-300 border border-cyan-800/60 px-1.5 py-0.2 rounded font-medium">
-                    实时拖拽
+                    {lang === 'zh-CN' ? '实时拖拽' : 'Resizable'}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  可在左侧会话导航栏右边缘直接横向拖动鼠标自由调整宽度（范围 180px ~ 600px），配置会自动保存，双击边缘手柄可一键恢复为默认 256px 宽度。
+                  {t('sidebar_resize_desc')}
                 </p>
               </div>
             </div>
           )}
 
-          {/* Footer */}
-          <div className="pt-3 border-t border-slate-800 flex items-center justify-between">
-            {activeTab === 'provider' ? (
-              <button
-                type="button"
-                onClick={handleTestConnection}
-                disabled={testStatus === 'testing'}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors disabled:opacity-50 cursor-pointer"
-              >
-                {testStatus === 'testing' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <PlayCircle className="w-3.5 h-3.5 text-indigo-400" />
-                )}
-                测试连接
-              </button>
-            ) : (
-              <div className="text-[11px] text-slate-500 font-mono">
-                AITerminal v0.1.0 · 设置实时生效
+          {/* ==================== 内容块 4: 会话日志存储 ==================== */}
+          {activeTab === 'logs' && (
+            <div className="space-y-4 animate-in fade-in-50 duration-150">
+              {/* 自动日志记录开关 */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                      <FileText className="w-4 h-4 text-cyan-400" />
+                      <span>{t('auto_log_toggle_label')}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      {t('auto_log_toggle_desc')}
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoLog}
+                      onChange={(e) => setAutoLogState(e.target.checked)}
+                      className="sr-only peer"
+                    />
+                    <div className="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
               </div>
-            )}
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-400 hover:bg-slate-800 transition-colors cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 transition-colors shadow-md cursor-pointer"
-              >
-                <Check className="w-3.5 h-3.5" />
-                保存配置
-              </button>
+              {/* 日志存储目录设置 */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                    <FolderOpen className="w-4 h-4 text-indigo-400" />
+                    <span>{t('custom_log_dir_label')}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {t('custom_log_dir_desc')}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={logDir || defaultLogDir}
+                    onChange={(e) => setLogDirState(e.target.value)}
+                    placeholder={defaultLogDir || 'C:\\Users\\...\\Documents\\AITerminal\\logs'}
+                    className="flex-1 px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handlePickDirectory}
+                    className="px-3 py-2 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>{t('browse_dir')}</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between pt-1">
+                  <button
+                    type="button"
+                    onClick={handleOpenFolder}
+                    className="text-xs text-cyan-400 hover:text-cyan-300 flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>{t('open_log_dir')}</span>
+                  </button>
+                  {logDir && (
+                    <button
+                      type="button"
+                      onClick={handleResetLogDir}
+                      className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>{t('reset_default_dir')}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* 快速查阅日志 */}
+              {onOpenLogs && (
+                <div className="p-3.5 rounded-xl border border-cyan-800/40 bg-cyan-950/20 flex items-center justify-between">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-semibold text-cyan-200">
+                      {t('recent_session_logs')}
+                    </div>
+                    <div className="text-[11px] text-cyan-400/80">
+                      右键会话列表中的任一终端，或在此快速浏览已归档的会话记录
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenLogs}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-600/30 hover:bg-cyan-600/40 text-cyan-200 border border-cyan-500/40 text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    {t('session_logs_title')}
+                  </button>
+                </div>
+              )}
             </div>
-          </div>
-        </form>
+          )}
+
+          {/* ==================== 内容块 5: 主题与多语言 ==================== */}
+          {activeTab === 'appearance' && (
+            <div className="space-y-4 animate-in fade-in-50 duration-150">
+              {/* 界面语言切换 */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                    <Languages className="w-4 h-4 text-indigo-400" />
+                    <span>{t('lang_switch')}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    采用纯中文或纯英文本地化文案，杜绝中英夹杂与生硬翻译
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setLanguage('zh-CN')}
+                    className={`p-3 rounded-lg border text-left transition-all cursor-pointer ${
+                      lang === 'zh-CN'
+                        ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-200">简体中文 (zh-CN)</span>
+                      {lang === 'zh-CN' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+                    </div>
+                    <p className="text-[10px] text-slate-400 mt-1">纯中文界面与原生操作指引</p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setLanguage('en-US')}
+                    className={`p-3 rounded-lg border text-left transition-all cursor-pointer ${
+                      lang === 'en-US'
+                        ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-200">English (en-US)</span>
+                      {lang === 'en-US' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+                    </div>
+                    <p className="text-[10px] text-slate-400 mt-1">Pure English UI and hints</p>
+                  </button>
+                </div>
+              </div>
+
+              {/* 主题选择切换 */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                    <Palette className="w-4 h-4 text-purple-400" />
+                    <span>{t('theme_switch')}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    内置 7 款精选专业终端主题，主窗体与全屏 TUI 终端色彩无缝同步
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 max-h-[220px] overflow-y-auto pr-1">
+                  {allThemes.map((thm) => {
+                    const isCurrent = theme.id === thm.id;
+                    return (
+                      <button
+                        type="button"
+                        key={thm.id}
+                        onClick={() => setTheme(thm.id)}
+                        className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer flex flex-col justify-between ${
+                          isCurrent
+                            ? 'bg-purple-600/20 border-purple-500 text-purple-200 shadow-xs'
+                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold text-slate-200 truncate">
+                            {lang === 'zh-CN' ? thm.name : thm.enName}
+                          </span>
+                          {isCurrent && <Check className="w-3.5 h-3.5 text-purple-400" />}
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-2">
+                          <span
+                            className="w-3 h-3 rounded-full border border-white/20"
+                            style={{ backgroundColor: thm.terminal.background }}
+                            title="Terminal Background"
+                          />
+                          <span
+                            className="w-3 h-3 rounded-full border border-white/20"
+                            style={{ backgroundColor: thm.terminal.foreground }}
+                            title="Foreground"
+                          />
+                          <span
+                            className="w-3 h-3 rounded-full border border-white/20"
+                            style={{ backgroundColor: thm.terminal.green }}
+                            title="Accent Green"
+                          />
+                          <span
+                            className="w-3 h-3 rounded-full border border-white/20"
+                            style={{ backgroundColor: thm.terminal.blue }}
+                            title="Accent Blue"
+                          />
+                          <span
+                            className="w-3 h-3 rounded-full border border-white/20"
+                            style={{ backgroundColor: thm.terminal.cyan }}
+                            title="Accent Cyan"
+                          />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ==================== 内容块 6: 凭据与会话备份 ==================== */}
+          {activeTab === 'backup' && (
+            <div className="space-y-4 animate-in fade-in-50 duration-150">
+              {/* 会话持久化存储位置展示 */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2">
+                <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                  <FolderOpen className="w-4 h-4 text-emerald-400" />
+                  <span>{t('data_storage_path_title')}</span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  {t('data_storage_path_desc')}
+                </p>
+                <div className="p-2.5 bg-slate-900/90 rounded border border-slate-800 text-[11px] font-mono text-emerald-300 break-all select-all">
+                  %LOCALAPPDATA%\aiterminal\EBWebView\Default\Local Storage\leveldb\
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                    <span>{t('backup_title')}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {lang === 'zh-CN'
+                      ? '会话配置包含服务器 IP、SSH 账号密码及认证私钥。系统提供高强度 AES-256-GCM + PBKDF2 加密保护，严防凭据外泄。'
+                      : 'Session configurations include hosts, SSH credentials, and private keys. High-strength AES-256-GCM + PBKDF2 encryption is supported.'}
+                  </p>
+                </div>
+
+                <div className="pt-2 flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={onOpenBackup}
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>{lang === 'zh-CN' ? '打开会话与凭据备份中心' : 'Open Credential Backup Center'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-lg border border-slate-800 bg-slate-950/40 text-[11px] text-slate-400 space-y-2">
+                <div className="font-semibold text-slate-300">{lang === 'zh-CN' ? '安全设计说明：' : 'Security Architecture:'}</div>
+                <ul className="list-disc list-inside space-y-1 text-slate-400">
+                  <li><strong>{lang === 'zh-CN' ? '加密导出：' : 'Encrypted Export: '}</strong>{lang === 'zh-CN' ? '使用主密码作为密钥派生源，经 100,000 次 PBKDF2 迭代派生密钥，以 AES-256-GCM 封装输出。' : 'Derives key from master password via 100,000 PBKDF2 iterations and encrypts using AES-256-GCM.'}</li>
+                  <li><strong>{lang === 'zh-CN' ? '明文导出：' : 'Plain Export: '}</strong>{lang === 'zh-CN' ? '适合在纯本地隔离环境内批量阅读、审查或通过脚本生成配置。' : 'Suitable for offline isolated environments or automation scripts.'}</li>
+                  <li><strong>{lang === 'zh-CN' ? '导入还原：' : 'Import: '}</strong>{lang === 'zh-CN' ? '支持增量合并或全量覆盖已有会话配置。' : 'Supports merge or full overwrite modes.'}</li>
+                </ul>
+              </div>
+            </div>
+          )}
+
+          {/* ==================== 内容块 7: 软件在线升级 ==================== */}
+          {activeTab === 'updater' && (
+            <div className="space-y-4 animate-in fade-in-50 duration-150">
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                    <ArrowUpCircle className="w-4 h-4 text-amber-400" />
+                    <span>{t('check_update')}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {lang === 'zh-CN'
+                      ? '预先实现程序在线升级更新的能力。支持配置自定义升级服务器端点，在发布新版本时即刻获得新特性与安全补丁。'
+                      : 'Built-in software update system. Supports custom update server endpoints to retrieve latest features and patches.'}
+                  </p>
+                </div>
+
+                <div className="pt-2 flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={onOpenUpdater}
+                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
+                  >
+                    <ArrowUpCircle className="w-4 h-4" />
+                    <span>{lang === 'zh-CN' ? '立即检查新版本' : 'Check for Updates Now'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+            </div>
+
+            {/* Footer */}
+            <div className="px-6 py-3.5 border-t border-slate-800 bg-[#070b14]/70 flex items-center justify-between flex-shrink-0">
+              {activeTab === 'provider' ? (
+                <button
+                  type="button"
+                  onClick={handleTestConnection}
+                  disabled={testStatus === 'testing'}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {testStatus === 'testing' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <PlayCircle className="w-3.5 h-3.5 text-indigo-400" />
+                  )}
+                  {t('test_conn_btn')}
+                </button>
+              ) : (
+                <div className="text-[11px] text-slate-500 font-mono">
+                  AITerminal v0.1.0 · {lang === 'zh-CN' ? '设置实时生效' : 'Settings take effect immediately'}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-400 hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  {t('cancel')}
+                </button>
+                <button
+                  type="submit"
+                  className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 transition-colors shadow-md cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  {t('save')}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
       </div>
     </div>
   );

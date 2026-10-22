@@ -2,6 +2,52 @@ import { SessionGroup, SavedSession } from '../types';
 
 const STORAGE_KEY_GROUPS = 'aiterminal_session_groups';
 const STORAGE_KEY_SESSIONS = 'aiterminal_saved_sessions';
+const STORAGE_KEY_CUSTOM_DATA_DIR = 'aiterminal_custom_data_dir';
+
+const ENC_PREFIX = 'enc:v1:';
+
+/**
+ * 本地持久化敏感凭据混淆与密文保护
+ * 防止在 localStorage 中以直接明文形式暴露服务器密码
+ */
+export function encryptSecret(secret: string): string {
+  if (!secret) return secret;
+  if (secret.startsWith(ENC_PREFIX)) return secret;
+  try {
+    const encoded = encodeURIComponent(secret);
+    let cipher = '';
+    const key = 0x5a;
+    for (let i = 0; i < encoded.length; i++) {
+      cipher += String.fromCharCode(encoded.charCodeAt(i) ^ (key + (i % 7)));
+    }
+    return `${ENC_PREFIX}${btoa(cipher)}`;
+  } catch {
+    return secret;
+  }
+}
+
+export function decryptSecret(cipherText: string): string {
+  if (!cipherText || !cipherText.startsWith(ENC_PREFIX)) return cipherText;
+  try {
+    const rawCipher = atob(cipherText.slice(ENC_PREFIX.length));
+    let decoded = '';
+    const key = 0x5a;
+    for (let i = 0; i < rawCipher.length; i++) {
+      decoded += String.fromCharCode(rawCipher.charCodeAt(i) ^ (key + (i % 7)));
+    }
+    return decodeURIComponent(decoded);
+  } catch {
+    return cipherText;
+  }
+}
+
+export function getCustomDataDir(): string {
+  return localStorage.getItem(STORAGE_KEY_CUSTOM_DATA_DIR) || '';
+}
+
+export function setCustomDataDir(dir: string): void {
+  localStorage.setItem(STORAGE_KEY_CUSTOM_DATA_DIR, dir.trim());
+}
 
 export const DEFAULT_GROUPS: SessionGroup[] = [
   { id: 'default', name: '默认分组', isDefault: true, collapsed: false },
@@ -13,7 +59,7 @@ export const DEFAULT_GROUPS: SessionGroup[] = [
 export const DEFAULT_SAVED_SESSIONS: SavedSession[] = [
   {
     id: 'saved-local-powershell',
-    name: '本地 PowerShell 控制台',
+    name: '本地终端 (PowerShell)',
     type: 'local',
     groupId: 'default',
     savedAt: Date.now(),
@@ -112,7 +158,10 @@ export function getSavedSessions(): SavedSession[] {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
+        return parsed.map((s: SavedSession) => ({
+          ...s,
+          password: s.password ? decryptSecret(s.password) : undefined,
+        }));
       }
     }
   } catch (err) {
@@ -124,7 +173,11 @@ export function getSavedSessions(): SavedSession[] {
 
 export function saveAllSessions(sessions: SavedSession[]): void {
   try {
-    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(sessions));
+    const secured = sessions.map((s) => ({
+      ...s,
+      password: s.password ? encryptSecret(s.password) : undefined,
+    }));
+    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(secured));
   } catch (err) {
     console.error('持久化会话失败:', err);
   }

@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { ExecutionReview, ApprovalMode } from '../types';
 import { Bot, Check, Copy, RotateCw, Play, Edit3, Lightbulb, Pause } from 'lucide-react';
+import { useI18n } from '../utils/i18n';
+import { useTheme } from '../utils/theme';
 
 /**
  * 判断推荐命令是否属于安全只读命令（无破坏性、不修改系统与数据）
@@ -61,6 +63,8 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
   onApproveNext,
   onFillInNext,
 }) => {
+  const { t } = useI18n();
+  const { theme } = useTheme();
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
   const [copiedReview, setCopiedReview] = useState<boolean>(false);
   const [isNextExecuted, setIsNextExecuted] = useState<boolean>(false);
@@ -132,29 +136,37 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="w-full my-2 bg-[#101726] border border-blue-900/60 rounded-lg shadow-xl overflow-hidden text-slate-100 text-xs select-text pointer-events-auto transition-all"
+      className={`w-full my-2 border rounded-lg shadow-md overflow-hidden text-xs select-text pointer-events-auto transition-all ${
+        theme.isLight
+          ? 'bg-white border-blue-200 text-slate-800'
+          : 'bg-[#101726] border-blue-900/60 text-slate-100 shadow-xl'
+      }`}
     >
       {/* Header aligned with Alibaba Cloud Workbench: 诊断结论与建议 (✓ 目标已达成) */}
-      <div className="flex items-center justify-between px-3 py-2 bg-[#142034] border-b border-blue-800/40 select-none">
+      <div
+        className={`flex items-center justify-between px-3 py-2 border-b select-none ${
+          theme.isLight ? 'bg-blue-50/70 border-blue-100 text-slate-800' : 'bg-[#142034] border-blue-800/40 text-slate-200'
+        }`}
+      >
         <div className="flex items-center gap-2 min-w-0">
           <Bot className="w-4 h-4 text-[#02adf1] flex-shrink-0" />
-          <span className="font-semibold text-slate-200">
-            诊断结论与建议
+          <span className="font-semibold">
+            {t('review_conclusion_title')}
           </span>
           {review.is_goal_met ? (
-            <span className="text-emerald-400 font-semibold text-xs flex items-center gap-1">
-              (✓ 目标已达成)
+            <span className="text-emerald-500 font-semibold text-xs flex items-center gap-1">
+              {t('goal_achieved_badge')}
             </span>
           ) : (
-            <span className="text-amber-400 font-semibold text-xs flex items-center gap-1">
-              (● 发现异常 / 排查中)
+            <span className="text-amber-500 font-semibold text-xs flex items-center gap-1">
+              {t('anomaly_troubleshooting')}
             </span>
           )}
         </div>
 
         {isAgentMode && (
           <span className="text-[11px] font-medium text-indigo-300 bg-indigo-950/80 border border-indigo-700/50 px-2 py-0.5 rounded">
-            Agent 第 {agentStep} 步
+            {t('agent_step_badge')} {agentStep} {t('agent_step_unit')}
           </span>
         )}
       </div>
@@ -220,10 +232,16 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
 
         {/* Recommendation Box - Cyan/Emerald alert theme */}
         {review.recommendation && (
-          <div className="bg-cyan-950/30 border border-cyan-800/40 rounded p-2.5 text-xs text-cyan-200 leading-relaxed flex items-start gap-2 select-text">
-            <Lightbulb className="w-4 h-4 text-cyan-400 flex-shrink-0 mt-0.5 select-none" />
+          <div
+            className={`border rounded p-2.5 text-xs leading-relaxed flex items-start gap-2 select-text ${
+              theme.isLight
+                ? 'bg-cyan-50/80 border-cyan-200 text-cyan-950'
+                : 'bg-cyan-950/30 border-cyan-800/40 text-cyan-200'
+            }`}
+          >
+            <Lightbulb className="w-4 h-4 text-cyan-500 flex-shrink-0 mt-0.5 select-none" />
             <div className="flex-1 select-text">
-              <span className="font-semibold text-cyan-300 select-text">建议：</span>
+              <span className="font-semibold text-cyan-600 select-text">{t('explanation_label')}</span>
               <span className="select-text">{review.recommendation}</span>
             </div>
           </div>
@@ -231,18 +249,26 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
 
         {/* Next Recommended Command Block (if goal not met and next_command exists) */}
         {!review.is_goal_met && review.next_command && (
-          <div className="mt-1 pt-2 border-t border-slate-800/80 flex flex-col gap-2 select-text">
+          <div
+            className={`mt-1 pt-2 border-t flex flex-col gap-2 select-text ${
+              theme.isLight ? 'border-slate-200' : 'border-slate-800/80'
+            }`}
+          >
             <div className="flex items-center justify-between select-none">
-              <span className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
-                推荐下一步排查命令：
+              <span className="text-xs font-medium flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
+                {t('next_recommended_cmd')}：
               </span>
 
               <div className="flex items-center gap-2">
                 {autoApprove && isLatest && !isNextExecuted && !isPaused && (
                   <span className="text-[11px] text-cyan-300 bg-cyan-950/80 border border-cyan-700/60 px-2 py-0.5 rounded flex items-center gap-1.5">
                     <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
-                    <span>免审批已开启: <strong>{countdown}s</strong> 后自动执行</span>
+                    <span>
+                      {t('auto_approve_countdown_prefix')}
+                      <strong>{countdown}</strong>
+                      {t('auto_approve_countdown_suffix')}
+                    </span>
                     <button
                       type="button"
                       onClick={(e) => {
@@ -252,7 +278,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
                       className="ml-1 px-1.5 py-0.2 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-600 rounded text-[10px] cursor-pointer flex items-center gap-0.5"
                     >
                       <Pause className="w-2.5 h-2.5" />
-                      <span>暂停</span>
+                      <span>{t('pause_btn')}</span>
                     </button>
                   </span>
                 )}
@@ -260,7 +286,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
                 {isNextExecuted ? (
                   <span className="flex items-center gap-1 text-[11px] font-semibold text-emerald-400 bg-emerald-950/80 border border-emerald-600/50 px-2 py-0.5 rounded">
                     <Check className="w-3 h-3 stroke-[3]" />
-                    已执行下一步
+                    {t('next_step_done')}
                   </span>
                 ) : (
                   onApproveNext && (
@@ -272,10 +298,10 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
                         onApproveNext(review.next_command!);
                       }}
                       className="flex items-center gap-1 px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded shadow transition-all cursor-pointer text-xs"
-                      title="立即执行此推荐命令"
+                      title={t('execute_next_step')}
                     >
                       <Play className="w-3 h-3 fill-current" />
-                      <span>执行下一步</span>
+                      <span>{t('execute_next_step')}</span>
                       <span className="text-[10px] text-blue-200/80 font-normal">↵</span>
                     </button>
                   )
@@ -290,18 +316,22 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
                       onFillInNext(review.next_command!);
                     }}
                     className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded transition-all cursor-pointer text-xs"
-                    title="填入命令行手动修改"
+                    title={t('modify_cmd')}
                   >
                     <Edit3 className="w-3 h-3 text-slate-400" />
-                    <span>修改</span>
+                    <span>{t('modify_cmd')}</span>
                   </button>
                 )}
               </div>
             </div>
 
             {/* Monospace Code Box */}
-            <div className="bg-[#090d18] border border-slate-800 rounded p-2.5 flex items-start justify-between gap-3">
-              <code className="font-mono text-xs text-amber-300 select-text leading-relaxed whitespace-pre-wrap break-all flex-1 min-w-0">
+            <div
+              className={`border rounded p-2.5 flex items-start justify-between gap-3 ${
+                theme.isLight ? 'bg-slate-50 border-slate-200 text-blue-900' : 'bg-[#090d18] border-slate-800 text-amber-300'
+              }`}
+            >
+              <code className="font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all flex-1 min-w-0">
                 {review.next_command}
               </code>
 
@@ -309,17 +339,17 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
                 type="button"
                 onClick={handleCopyCommand}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer text-[11px] flex-shrink-0"
-                title="复制命令"
+                title={t('copy')}
               >
                 {copiedCmd ? (
                   <>
                     <Check className="w-3 h-3 text-emerald-400" />
-                    <span className="text-emerald-400">已复制</span>
+                    <span className="text-emerald-400">{t('copied')}</span>
                   </>
                 ) : (
                   <>
                     <Copy className="w-3 h-3" />
-                    <span>复制</span>
+                    <span>{t('copy')}</span>
                   </>
                 )}
               </button>
@@ -328,17 +358,21 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
         )}
 
         {/* Footer toolbar: Re-execute & Copy diagnostics */}
-        <div className="flex items-center justify-between pt-1 border-t border-slate-800/60 mt-0.5">
+        <div
+          className={`flex items-center justify-between pt-1 border-t mt-0.5 ${
+            theme.isLight ? 'border-slate-200 text-slate-500' : 'border-slate-800/60 text-slate-500'
+          }`}
+        >
           <div className="flex items-center gap-2">
             {onReExecute && review.executed_command && (
               <button
                 type="button"
                 onClick={handleReRun}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer text-[11px]"
-                title="重新执行此命令"
+                title={t('rerun_cmd')}
               >
                 <RotateCw className="w-3 h-3" />
-                <span>重新执行</span>
+                <span>{t('rerun_cmd')}</span>
               </button>
             )}
 
@@ -346,24 +380,24 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
               type="button"
               onClick={handleCopyReview}
               className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer text-[11px]"
-              title="复制诊断结论"
+              title={t('copy_review_btn')}
             >
               {copiedReview ? (
                 <>
                   <Check className="w-3 h-3 text-emerald-400" />
-                  <span className="text-emerald-400">已复制诊断</span>
+                  <span className="text-emerald-400">{t('copied_review_btn')}</span>
                 </>
               ) : (
                 <>
                   <Copy className="w-3 h-3" />
-                  <span>复制诊断</span>
+                  <span>{t('copy_review_btn')}</span>
                 </>
               )}
             </button>
           </div>
 
-          <span className="text-[10px] text-slate-500">
-            AI 终端智能助手 · 诊断完成
+          <span className="text-[10px]">
+            {t('ai_assistant_done')}
           </span>
         </div>
       </div>

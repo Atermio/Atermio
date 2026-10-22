@@ -1,0 +1,294 @@
+import { SavedSession, SessionGroup, Snippet } from '../types';
+import { getSavedSessions, saveAllSessions, getSavedGroups, saveGroups } from './sessionStorage';
+
+export interface BackupData {
+  sessions: SavedSession[];
+  groups: SessionGroup[];
+  snippets: Snippet[];
+}
+
+export interface EncryptedBackupEnvelope {
+  app: 'AITerminal';
+  version: number;
+  encrypted: true;
+  exportedAt: number;
+  kdf: {
+    algorithm: 'PBKDF2';
+    hash: 'SHA-256';
+    iterations: number;
+    salt: string; // base64
+  };
+  cipher: {
+    algorithm: 'AES-GCM';
+    iv: string; // base64
+    data: string; // base64
+  };
+}
+
+export interface PlainBackupEnvelope {
+  app: 'AITerminal';
+  version: number;
+  encrypted: false;
+  exportedAt: number;
+  data: BackupData;
+}
+
+export type BackupFile = EncryptedBackupEnvelope | PlainBackupEnvelope;
+
+// Base64 辅助函数
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  let binary = '';
+  const bytes = new Uint8Array(buffer);
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return window.btoa(binary);
+}
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = window.atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+// PBKDF2 衍生 AES-GCM 密钥
+async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey> {
+  const encoder = new TextEncoder();
+  const passwordBuffer = encoder.encode(password);
+  const baseKey = await window.crypto.subtle.importKey(
+    'raw',
+    passwordBuffer,
+    { name: 'PBKDF2' },
+    false,
+    ['deriveKey']
+  );
+
+  return await window.crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: salt as any,
+      iterations: 100000,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+/**
+ * 收集当前系统中的所有会话、分组与代码片段
+ */
+export function collectCurrentBackupData(): BackupData {
+  const sessions = getSavedSessions();
+  const groups = getSavedGroups();
+  let snippets: Snippet[] = [];
+  try {
+    const rawSnippets = localStorage.getItem('aiterminal_snippets');
+    if (rawSnippets) snippets = JSON.parse(rawSnippets);
+  } catch {
+    snippets = [];
+  }
+  return { sessions, groups, snippets };
+}
+
+/**
+ * 导出备份文件（支持加密与明文）
+ */
+export async function createBackupFile(
+  data: BackupData,
+  password?: string
+): Promise<string> {
+  const isEncrypted = Boolean(password && password.trim().length >= 6);
+
+  if (isEncrypted && password) {
+    const salt = window.crypto.getRandomValues(new Uint8Array(16));
+    const iv = window.crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(password, salt);
+
+    const encoder = new TextEncoder();
+    const plainJson = JSON.stringify(data);
+    const plainBuffer = encoder.encode(plainJson);
+
+    const cipherBuffer = await window.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv as any },
+      key,
+      plainBuffer
+    );
+
+    const envelope: EncryptedBackupEnvelope = {
+      app: 'AITerminal',
+      version: 1,
+      encrypted: true,
+      exportedAt: Date.now(),
+      kdf: {
+        algorithm: 'PBKDF2',
+        hash: 'SHA-256',
+        iterations: 100000,
+        salt: arrayBufferToBase64(salt.buffer),
+      },
+      cipher: {
+        algorithm: 'AES-GCM',
+        iv: arrayBufferToBase64(iv.buffer),
+        data: arrayBufferToBase64(cipherBuffer),
+      },
+    };
+
+    return JSON.stringify(envelope, null, 2);
+  } else {
+    const envelope: PlainBackupEnvelope = {
+      app: 'AITerminal',
+      version: 1,
+      encrypted: false,
+      exportedAt: Date.now(),
+      data,
+    };
+    return JSON.stringify(envelope, null, 2);
+  }
+}
+
+/**
+ * 触发备份文件浏览器下载
+ */
+export function downloadBackupFile(content: string, isEncrypted: boolean) {
+  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const ext = isEncrypted ? 'aiterm' : 'json';
+  const filename = `aiterminal_backup_${dateStr}.${ext}`;
+
+  const blob = new Blob([content], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * 检查文件是否为加密备份
+ */
+export function checkIsEncryptedBackup(parsedJson: any): boolean {
+  if (!parsedJson || typeof parsedJson !== 'object') return false;
+  return parsedJson.app === 'AITerminal' && parsedJson.encrypted === true;
+}
+
+/**
+ * 解析并解密备份文件
+ */
+export async function parseBackupFile(
+  fileContent: string,
+  password?: string
+): Promise<BackupData> {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(fileContent);
+  } catch {
+    throw new Error('无效的 JSON 备份文件格式');
+  }
+
+  if (parsed.app !== 'AITerminal') {
+    throw new Error('不支持的备份文件：缺少 AITerminal 签名');
+  }
+
+  if (parsed.encrypted === false) {
+    if (!parsed.data || !Array.isArray(parsed.data.sessions)) {
+      throw new Error('备份文件内容损坏：缺少会话数据');
+    }
+    return parsed.data as BackupData;
+  }
+
+  if (parsed.encrypted === true) {
+    if (!password) {
+      throw new Error('NEEDS_PASSWORD');
+    }
+
+    try {
+      const salt = new Uint8Array(base64ToArrayBuffer(parsed.kdf.salt));
+      const iv = new Uint8Array(base64ToArrayBuffer(parsed.cipher.iv));
+      const cipherData = base64ToArrayBuffer(parsed.cipher.data);
+
+      const key = await deriveKey(password, salt);
+      const decryptedBuffer = await window.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: iv as any },
+        key,
+        cipherData
+      );
+
+      const decoder = new TextDecoder();
+      const plainJson = decoder.decode(decryptedBuffer);
+      const data = JSON.parse(plainJson);
+
+      if (!data || !Array.isArray(data.sessions)) {
+        throw new Error('解密后的数据格式不合法');
+      }
+      return data as BackupData;
+    } catch {
+      throw new Error('解密失败：密码错误或备份文件已被损坏');
+    }
+  }
+
+  throw new Error('未知的备份文件版本或格式');
+}
+
+/**
+ * 应用导入的备份数据（支持增量合并或完全覆盖）
+ */
+export function applyBackupData(
+  backup: BackupData,
+  mode: 'merge' | 'overwrite' = 'merge'
+): { sessionsAdded: number; groupsAdded: number; snippetsAdded: number } {
+  let finalSessions: SavedSession[] = [];
+  let finalGroups: SessionGroup[] = [];
+  let finalSnippets: Snippet[] = [];
+
+  if (mode === 'overwrite') {
+    finalSessions = backup.sessions || [];
+    finalGroups = backup.groups || [];
+    finalSnippets = backup.snippets || [];
+  } else {
+    // 增量合并
+    const curSessions = getSavedSessions();
+    const sessionMap = new Map<string, SavedSession>();
+    curSessions.forEach((s) => sessionMap.set(s.id, s));
+    (backup.sessions || []).forEach((s) => sessionMap.set(s.id, s));
+    finalSessions = Array.from(sessionMap.values());
+
+    const curGroups = getSavedGroups();
+    const groupMap = new Map<string, SessionGroup>();
+    curGroups.forEach((g: SessionGroup) => groupMap.set(g.id, g));
+    (backup.groups || []).forEach((g: SessionGroup) => groupMap.set(g.id, g));
+    finalGroups = Array.from(groupMap.values());
+
+    let curSnippets: Snippet[] = [];
+    try {
+      const raw = localStorage.getItem('aiterminal_snippets');
+      if (raw) curSnippets = JSON.parse(raw);
+    } catch {
+      curSnippets = [];
+    }
+    const snippetMap = new Map<string, Snippet>();
+    curSnippets.forEach((s) => snippetMap.set(s.id, s));
+    (backup.snippets || []).forEach((s) => snippetMap.set(s.id, s));
+    finalSnippets = Array.from(snippetMap.values());
+  }
+
+  saveAllSessions(finalSessions);
+  saveGroups(finalGroups);
+  localStorage.setItem('aiterminal_snippets', JSON.stringify(finalSnippets));
+
+  // 触发全局自定义事件通知各组件刷新
+  window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
+
+  return {
+    sessionsAdded: backup.sessions?.length || 0,
+    groupsAdded: backup.groups?.length || 0,
+    snippetsAdded: backup.snippets?.length || 0,
+  };
+}
