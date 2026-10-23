@@ -104,6 +104,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [isAiThinking, setIsAiThinking] = useState<boolean>(false);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
   const [showPendingBar, setShowPendingBar] = useState<boolean>(false);
+  const [showAiProcess, setShowAiProcess] = useState<boolean>(() =>
+    localStorage.getItem('aiterminal_show_ai_process') !== 'false'
+  );
+  const aiOperationTokenRef = useRef<number>(0);
+  const aiBusyRef = useRef<boolean>(false);
+  const hasPendingApprovalRef = useRef<boolean>(false);
 
   // 交互式全屏终端会话状态（如 top, htop, watch, vim, less 等）
   const [activeInteractiveSession, setActiveInteractiveSession] = useState<{
@@ -214,6 +220,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const onGlobalKeyDown = (ev: KeyboardEvent) => {
       if ((ev.ctrlKey || ev.metaKey) && (ev.key === 'c' || ev.key === 'C')) {
         const sel = window.getSelection()?.toString() || '';
+        if (!sel && (aiBusyRef.current || hasPendingApprovalRef.current)) {
+          ev.preventDefault();
+          aiOperationTokenRef.current += 1;
+          aiBusyRef.current = false;
+          hasPendingApprovalRef.current = false;
+          setIsAiThinking(false);
+          setIsAiReviewing(false);
+          setBlocks((prev) =>
+            prev.map((block) =>
+              block.type === 'ai_approval' && block.data.status === 'pending'
+                ? { ...block, data: { ...block.data, status: 'rejected' } }
+                : block
+            )
+          );
+          return;
+        }
         // 如果用户没有选中文本要复制，则 Ctrl+C 立即作为终端 SIGINT 中断当前运行中的命令
         if (!sel && runningExecutionIdRef.current && !isCancellingRef.current) {
           ev.preventDefault();
@@ -374,6 +396,24 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
     return localStorage.getItem('aiterminal_auto_approve') === 'true' ? 'full' : 'manual';
   });
+
+  useEffect(() => {
+    aiBusyRef.current = isAiThinking || isAiReviewing;
+  }, [isAiThinking, isAiReviewing]);
+
+  useEffect(() => {
+    hasPendingApprovalRef.current = blocks.some(
+      (block) => block.type === 'ai_approval' && block.data.status === 'pending'
+    );
+  }, [blocks]);
+
+  const toggleAiProcessVisibility = () => {
+    setShowAiProcess((current) => {
+      const next = !current;
+      localStorage.setItem('aiterminal_show_ai_process', String(next));
+      return next;
+    });
+  };
 
 
   // 连续按 Tab 计时与候选词缓存
@@ -1179,6 +1219,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         command,
         output: '',
         status: 'running',
+        isAiTriggered,
       },
     };
 
@@ -1319,6 +1360,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       // 常规 shell 命令 (dir, ls, ping 等) 绝不触发 AI 复盘！
       if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode)) {
         setIsAiReviewing(true);
+        const reviewToken = ++aiOperationTokenRef.current;
         scrollToBottom(true);
         try {
           const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
@@ -1336,6 +1378,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
             environment: getEnvironmentDescription(),
           });
+
+          if (reviewToken !== aiOperationTokenRef.current) return;
 
           const rev: ExecutionReview = masker ? masker.restoreReview(rawRev) : rawRev;
 
@@ -1356,9 +1400,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           ]);
           scrollToBottom(true);
         } catch (revErr) {
-          console.error('Review error:', revErr);
+          if (reviewToken === aiOperationTokenRef.current) console.error('Review error:', revErr);
         } finally {
-          setIsAiReviewing(false);
+          if (reviewToken === aiOperationTokenRef.current) setIsAiReviewing(false);
           scrollToBottom(true);
         }
       }
@@ -1542,6 +1586,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (isAi) {
       // 触发大模型思考与命令规划
       setIsAiThinking(true);
+      const thinkingToken = ++aiOperationTokenRef.current;
       try {
         const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
         const promptToSend = masker ? masker.mask(raw) : raw;
@@ -1556,6 +1601,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
           environment: getEnvironmentDescription(),
         });
+
+        if (thinkingToken !== aiOperationTokenRef.current) return;
 
         const sug: AiSuggestion = masker ? masker.restoreSuggestion(rawSug) : rawSug;
 
@@ -1576,6 +1623,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         ]);
         scrollToBottom(true);
       } catch (err) {
+        if (thinkingToken !== aiOperationTokenRef.current) return;
         setBlocks((prev) => [
           ...prev,
           {
@@ -1591,7 +1639,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         ]);
         scrollToBottom(true);
       } finally {
-        setIsAiThinking(false);
+        if (thinkingToken === aiOperationTokenRef.current) setIsAiThinking(false);
       }
     } else {
       // 常规纯 Shell 命令（如 dir, ls, ping, git 等）-> 直接执行，绝无任何 AI 规划提示与复盘！
@@ -2230,6 +2278,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           const lastPromptIndex = blocks.map((b) => b.type).lastIndexOf('user_prompt');
 
           return blocks.map((block, idx) => {
+            if (
+              !showAiProcess &&
+              (block.type === 'ai_approval' ||
+                block.type === 'ai_review')
+            ) {
+              return null;
+            }
             if (block.type === 'user_prompt') {
               if (block.data.isWelcome) {
                 return null;
@@ -2561,6 +2616,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           isSplitMode={isSplitMode}
           onSplitScreen={onSplitScreen}
           onCloseSplit={onCloseSplit}
+          showAiProcess={showAiProcess}
+          onToggleAiProcess={toggleAiProcessVisibility}
           onCopy={() => {
             const sel = window.getSelection()?.toString() || '';
             if (sel) {

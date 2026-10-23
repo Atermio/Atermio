@@ -36,7 +36,7 @@ pub struct AiEngine;
 
 impl AiEngine {
     /// 终端只负责判断是标准 Shell 命令还是交互语句
-    /// 1. 显式前缀: #, ?, @ai 视为交互语句
+    /// 1. 仅 @ai、/ai 明确前缀视为交互语句（#、//、? 常见于代码与注释）
     /// 2. 含有中文/自然语言特征视为交互语句
     /// 3. 其余一切常规输入 (ls, dir, git, ping, cd 等) 一律视为命令直接执行
     pub fn is_ai_intent(input: &str) -> bool {
@@ -45,14 +45,19 @@ impl AiEngine {
             return false;
         }
 
-        // 1. 显式前缀: #, ?, @ai, ai, /ai
-        if trimmed.starts_with('#')
-            || trimmed.starts_with('?')
-            || trimmed.starts_with('？')
-            || trimmed.starts_with("@ai")
-            || trimmed.starts_with("/ai")
+        // 1. 显式 AI 前缀必须是独立标记，避免把代码或路径误判为提问
+        let lower_prefix = trimmed.to_lowercase();
+        if lower_prefix == "@ai"
+            || lower_prefix.starts_with("@ai ")
+            || lower_prefix == "/ai"
+            || lower_prefix.starts_with("/ai ")
         {
             return true;
+        }
+
+        // Comment prefixes are terminal/code input even when followed by natural language.
+        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+            return false;
         }
 
         let lower = trimmed.to_lowercase();
@@ -437,11 +442,15 @@ impl AiEngine {
         custom_system_prompt: Option<String>,
         environment: Option<String>,
     ) -> Result<AiSuggestion, String> {
-        let clean_prompt = prompt
-            .trim_start_matches('#')
-            .trim_start_matches('?')
-            .trim_start_matches("@ai")
-            .trim();
+        let trimmed_prompt = prompt.trim();
+        let lower_prompt = trimmed_prompt.to_lowercase();
+        let clean_prompt = if lower_prompt == "@ai" || lower_prompt == "/ai" {
+            ""
+        } else if lower_prompt.starts_with("@ai ") || lower_prompt.starts_with("/ai ") {
+            trimmed_prompt[3..].trim()
+        } else {
+            trimmed_prompt
+        };
 
         let endpoint = base_url.clone().unwrap_or_default();
         let is_local_ollama = endpoint.contains("localhost") || endpoint.contains("127.0.0.1") || endpoint.contains("11434");
@@ -1203,7 +1212,11 @@ mod tests {
         assert!(AiEngine::is_ai_intent("please restart nginx service"));
         assert!(AiEngine::is_ai_intent("find all files larger than 100mb"));
         // 显式前缀或问号
-        assert!(AiEngine::is_ai_intent("#查看磁盘"));
+        assert!(AiEngine::is_ai_intent("@ai 查看磁盘"));
+        assert!(!AiEngine::is_ai_intent("# 查看磁盘"));
+        assert!(!AiEngine::is_ai_intent("#查看磁盘"));
+        assert!(!AiEngine::is_ai_intent("// explain this code"));
+        assert!(!AiEngine::is_ai_intent("// 查看磁盘"));
         assert!(AiEngine::is_ai_intent("mysql在哪里？"));
         assert!(AiEngine::is_ai_intent("mysql status?"));
 

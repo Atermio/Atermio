@@ -15,7 +15,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
   if (!isOpen) return null;
 
   const categories = [
-    { id: 'all', name: '全部快捷键' },
+    { id: 'all', name: t('shortcuts_all') },
     { id: 'terminal', name: t('cat_terminal_edit'), icon: Terminal },
     { id: 'fullscreen', name: t('cat_fullscreen'), icon: Maximize },
     { id: 'history', name: t('cat_history_complete'), icon: Clock },
@@ -25,7 +25,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
   const shortcutsList = [
     {
       category: 'terminal',
-      keys: ['Shift', '鼠标左键点击'],
+      keys: ['Shift', t('key_mouse_left')],
       desc: t('desc_shift_click'),
       highlight: true,
     },
@@ -43,7 +43,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
     {
       category: 'terminal',
       keys: ['Ctrl', 'Shift', 'End'],
-      desc: '在终端输出区有选区时，瞬间向后延伸选中至整个终端历史最末尾',
+      desc: t('desc_ctrl_shift_end'),
     },
     {
       category: 'terminal',
@@ -79,17 +79,17 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
     {
       category: 'fullscreen',
       keys: ['PageUp', 'PageDown'],
-      desc: '在 top / vim / more 交互式程序中平滑向上 / 向下滚屏翻页',
+      desc: t('desc_page_up_down'),
     },
     {
       category: 'fullscreen',
       keys: ['q'],
-      desc: '退出 top / less / more 等全屏交互程序，返回常规 Shell 视口',
+      desc: t('desc_q_fullscreen'),
     },
     {
       category: 'panes',
       keys: ['Ctrl', 'Shift', 'I'],
-      desc: '快速切换 AI 智能助手面板展开/收起状态',
+      desc: t('desc_toggle_ai_panel'),
     },
   ];
 
@@ -104,7 +104,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm animate-in fade-in duration-150">
-      <div className="w-[680px] max-w-[92vw] max-h-[85vh] bg-[#0c1220] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+      <div className="w-[820px] max-w-[94vw] max-h-[85vh] bg-[#0c1220] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
         {/* 标题栏 */}
         <div className="h-14 px-6 border-b border-slate-800/80 flex items-center justify-between bg-[#080d18] select-none flex-shrink-0">
           <div className="flex items-center gap-3">
@@ -113,7 +113,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">{t('shortcuts_title')}</h2>
-              <p className="text-[11px] text-slate-400">高效键鼠操作指引与快捷指令汇总</p>
+              <p className="text-[11px] text-slate-400">{t('shortcuts_subtitle')}</p>
             </div>
           </div>
           <button
@@ -124,25 +124,27 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
           </button>
         </div>
 
-        {/* 搜索与分类导航 */}
-        <div className="p-4 border-b border-slate-800/80 bg-[#090f1d] flex flex-col gap-3 flex-shrink-0">
+        <div className="p-4 border-b border-slate-800/80 bg-[#090f1d] flex-shrink-0">
           <div className="relative">
             <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-500" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索快捷键或功能说明..."
+              placeholder={t('shortcuts_search_placeholder')}
               className="w-full bg-[#060a14] border border-slate-700/80 rounded-lg pl-9 pr-4 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
-          <div className="flex items-center gap-1.5 overflow-x-auto select-none no-scrollbar">
+        </div>
+
+        <div className="flex flex-1 min-h-0">
+          <nav className="w-52 flex-shrink-0 border-r border-slate-800/80 bg-[#090f1d] p-3 space-y-1 overflow-y-auto select-none">
             {categories.map((c) => (
               <button
                 key={c.id}
                 onClick={() => setActiveCat(c.id as any)}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                className={`w-full px-3 py-2 rounded-lg text-xs font-medium transition-colors flex items-center gap-2 text-left ${
                   activeCat === c.id
                     ? 'bg-indigo-600 text-white shadow-sm'
                     : 'bg-slate-800/60 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
@@ -152,13 +154,12 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
                 <span>{c.name}</span>
               </button>
             ))}
-          </div>
-        </div>
+          </nav>
 
         {/* 快捷键列表 */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-2.5 custom-scrollbar">
+          <div className="flex-1 overflow-y-auto p-4 space-y-2.5 custom-scrollbar">
           {filtered.length === 0 ? (
-            <div className="text-center py-12 text-slate-500 text-xs">没有找到匹配的快捷键说明</div>
+            <div className="text-center py-12 text-slate-500 text-xs">{t('shortcuts_no_results')}</div>
           ) : (
             filtered.map((item, idx) => (
               <div
@@ -185,6 +186,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
               </div>
             ))
           )}
+          </div>
         </div>
 
         {/* 底部关闭 */}

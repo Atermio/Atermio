@@ -10,7 +10,10 @@ import {
   ArrowLeft,
   ArrowUp,
   Maximize2,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
+import { useI18n } from '../utils/i18n';
 
 interface TerminalContextMenuProps {
   x: number;
@@ -24,6 +27,8 @@ interface TerminalContextMenuProps {
   onClear: () => void;
   onSelectAll: () => void;
   onAskAiWithSelection?: () => void;
+  showAiProcess: boolean;
+  onToggleAiProcess: () => void;
   onClose: () => void;
 }
 
@@ -39,8 +44,11 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
   onClear,
   onSelectAll,
   onAskAiWithSelection,
+  showAiProcess,
+  onToggleAiProcess,
   onClose,
 }) => {
+  const { t } = useI18n();
   const menuRef = useRef<HTMLDivElement>(null);
 
   // Close when clicking outside or pressing Escape
@@ -91,7 +99,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
       >
         <div className="flex items-center gap-2">
           <Copy className="w-3.5 h-3.5" />
-          <span>复制</span>
+          <span>{t('copy')}</span>
         </div>
         <span className="text-[10px] text-slate-400">Ctrl+C</span>
       </button>
@@ -107,7 +115,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
       >
         <div className="flex items-center gap-2">
           <Clipboard className="w-3.5 h-3.5" />
-          <span>粘贴</span>
+          <span>{t('terminal_paste')}</span>
         </div>
         <span className="text-[10px] text-slate-400">Ctrl+V</span>
       </button>
@@ -124,10 +132,22 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
         >
           <div className="flex items-center gap-2">
             <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-            <span>AI 分析选中文本</span>
+            <span>{t('terminal_ai_analyze')}</span>
           </div>
         </button>
       )}
+
+      <button
+        type="button"
+        onClick={() => {
+          onToggleAiProcess();
+          onClose();
+        }}
+        className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-indigo-600 hover:text-white text-cyan-300 transition-colors cursor-pointer"
+      >
+        {showAiProcess ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+        <span>{showAiProcess ? t('terminal_hide_ai_process') : t('terminal_show_ai_process')}</span>
+      </button>
 
       {/* 需求 3: 终端内右键分屏功能（向上下左右分屏） */}
       {onSplitScreen && (
@@ -144,9 +164,9 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
           >
             <div className="flex items-center gap-2 text-indigo-300 hover:text-white">
               <Columns className="w-3.5 h-3.5 text-indigo-400" />
-              <span>向右分屏</span>
+              <span>{t('terminal_split_right')}</span>
             </div>
-            <span className="text-[10px] text-slate-400">左右</span>
+            <span className="text-[10px] text-slate-400">{t('terminal_horizontal')}</span>
           </button>
 
           <button
@@ -159,9 +179,9 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
           >
             <div className="flex items-center gap-2 text-indigo-300 hover:text-white">
               <Rows className="w-3.5 h-3.5 text-indigo-400" />
-              <span>向下分屏</span>
+              <span>{t('terminal_split_down')}</span>
             </div>
-            <span className="text-[10px] text-slate-400">上下</span>
+            <span className="text-[10px] text-slate-400">{t('terminal_vertical')}</span>
           </button>
 
           <button
@@ -174,7 +194,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
           >
             <div className="flex items-center gap-2 text-slate-300 hover:text-white">
               <ArrowLeft className="w-3.5 h-3.5 text-indigo-400" />
-              <span>向左分屏</span>
+              <span>{t('terminal_split_left')}</span>
             </div>
           </button>
 
@@ -188,7 +208,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
           >
             <div className="flex items-center gap-2 text-slate-300 hover:text-white">
               <ArrowUp className="w-3.5 h-3.5 text-indigo-400" />
-              <span>向上分屏</span>
+              <span>{t('terminal_split_up')}</span>
             </div>
           </button>
 
@@ -203,7 +223,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
             >
               <div className="flex items-center gap-2">
                 <Maximize2 className="w-3.5 h-3.5 text-amber-400" />
-                <span>恢复单屏 (最大化)</span>
+                <span>{t('terminal_restore_single')}</span>
               </div>
             </button>
           )}
@@ -223,7 +243,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
       >
         <div className="flex items-center gap-2">
           <CheckSquare className="w-3.5 h-3.5" />
-          <span>全选</span>
+          <span>{t('terminal_select_all')}</span>
         </div>
         <span className="text-[10px] text-slate-400">Ctrl+A</span>
       </button>
@@ -239,14 +259,14 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
       >
         <div className="flex items-center gap-2">
           <Trash2 className="w-3.5 h-3.5" />
-          <span>清空屏幕</span>
+          <span>{t('clear_screen')}</span>
         </div>
         <span className="text-[10px] text-slate-400">Ctrl+L</span>
       </button>
 
       {/* 底部贴心操作提示 */}
       <div className="px-3 py-1.5 mt-1 border-t border-slate-800/90 text-[10px] text-slate-400/80 bg-slate-900/60 rounded-b-lg select-none">
-        <span>💡 提示：按住 Shift+右键 可强制呼出此菜单</span>
+        <span>{t('terminal_context_tip')}</span>
       </div>
     </div>
   );

@@ -279,7 +279,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               <div className="flex items-center justify-between mb-1">
                 <label className="text-xs font-medium text-slate-300 block">{t('session_name')}</label>
                 {!isCustomName && (
-                  <span className="text-[10px] text-indigo-400 font-mono">动态同步: {getPrefix(type)}&lt;地址&gt;</span>
+                  <span className="text-[10px] text-indigo-400 font-mono">{t('dynamic_sync')}: {getPrefix(type)}&lt;{t('address_placeholder')}&gt;</span>
                 )}
               </div>
               <input
@@ -299,14 +299,14 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-rose-300 flex items-center gap-1.5">
                   <Cpu className="w-3.5 h-3.5" />
-                  串口通信参数配置 (RS-232 / USB UART)
+                  {t('serial_config_title')}
                 </span>
                 <button
                   type="button"
                   onClick={refreshPorts}
                   disabled={isRefreshingPorts}
                   className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-300 transition-colors"
-                  title="重新扫描系统 COM 端口"
+                  title={t('rescan_serial_ports')}
                 >
                   <RefreshCw className={`w-3 h-3 ${isRefreshingPorts ? 'animate-spin' : ''}`} />
                   <span>{t('refresh_ports')}</span>
@@ -349,8 +349,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                     onChange={(e) => setBaudRate(Number(e.target.value))}
                     className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                   >
-                    <option value={9600}>9600 (交换机/路由器默认)</option>
-                    <option value={115200}>115200 (单板/Linux通用)</option>
+                    <option value={9600}>9600 ({t('baud_9600_desc')})</option>
+                    <option value={115200}>115200 ({t('baud_115200_desc')})</option>
                     <option value={19200}>19200</option>
                     <option value={38400}>38400</option>
                     <option value={57600}>57600</option>
@@ -360,8 +360,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               </div>
 
               <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900/80 border border-slate-800 rounded-lg text-[11px] text-slate-400 font-mono">
-                <span>参数规范: 8 数据位 · 1 停止位 · 无校验 (8-N-1)</span>
-                <span className="text-amber-400/90 font-medium">无流控</span>
+                <span>{t('serial_format')}</span>
+                <span className="text-amber-400/90 font-medium">{t('no_flow_control')}</span>
               </div>
             </div>
           )}
@@ -376,7 +376,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 </span>
                 {savedSessions.length > 0 && (
                   <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                    <span className="text-slate-500">套用已有凭据:</span>
+                    <span className="text-slate-500">{t('reuse_credentials')}</span>
                     <select
                       onChange={(e) => {
                         const target = savedSessions.find((s) => s.id === e.target.value);
@@ -391,10 +391,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       defaultValue=""
                       className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-[11px] text-indigo-300 focus:outline-none cursor-pointer"
                     >
-                      <option value="" disabled>选择会话复制凭据...</option>
+                      <option value="" disabled>{t('select_credentials')}</option>
                       {savedSessions.map((s) => (
                         <option key={s.id} value={s.id}>
-                          {s.name} ({s.user || '未设账号'})
+                          {s.name} ({s.user || t('account_not_set')})
                         </option>
                       ))}
                     </select>
@@ -479,7 +479,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                         onChange={(e) => setSavePassword(e.target.checked)}
                         className="rounded text-indigo-600 focus:ring-0"
                       />
-                      <span>保存密码</span>
+                      <span>{t('save_password')}</span>
                     </label>
                   </div>
                   <div className="relative">

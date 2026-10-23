@@ -14,6 +14,7 @@ import {
   X,
   Sliders,
 } from 'lucide-react';
+import { useI18n } from '../utils/i18n';
 
 interface UnifiedCommandBarProps {
   isOpen: boolean;
@@ -32,6 +33,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
   visibleSessionIds,
   activeSessionId,
 }) => {
+  const { t } = useI18n();
   const [commandTemplate, setCommandTemplate] = useState<string>('');
   const [targetScope, setTargetScope] = useState<'visible' | 'all' | 'custom'>('visible');
   const [customSelectedIds, setCustomSelectedIds] = useState<string[]>(() => visibleSessionIds);
@@ -190,7 +192,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
         <div className="flex items-center gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-300 bg-indigo-500/15 border border-indigo-500/30 px-2 py-1 rounded-md">
             <Layers className="w-3.5 h-3.5 text-indigo-400" />
-            <span>多会话统一命令同步执行</span>
+            <span>{t('broadcast_title')}</span>
           </div>
 
           {/* 范围切换按钮 */}
@@ -204,7 +206,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              当前分屏视图 ({visibleSessionIds.length})
+              {t('broadcast_visible')} ({visibleSessionIds.length})
             </button>
             <button
               type="button"
@@ -215,7 +217,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              全部打开会话 ({activeSessions.length})
+              {t('broadcast_all')} ({activeSessions.length})
             </button>
             <button
               type="button"
@@ -231,7 +233,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              自定义勾选
+              {t('broadcast_custom')}
             </button>
           </div>
 
@@ -249,7 +251,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                       ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                       : 'bg-slate-900/60 border-slate-800 text-slate-500 hover:text-slate-300'
                   }`}
-                  title="点击切换是否参与同步执行"
+                  title={t('broadcast_toggle_session')}
                 >
                   {isSelected ? (
                     <CheckSquare className="w-3 h-3 text-emerald-400" />
@@ -272,21 +274,21 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
         <div className="flex items-center gap-1.5">
           <span className="text-[11px] text-slate-400 flex items-center gap-1">
             <Variable className="w-3.5 h-3.5 text-amber-400" />
-            支持 <code className="text-amber-300 bg-amber-500/10 px-1 rounded">{'{{变量}}'}</code>：
+            {t('broadcast_variables')} <code className="text-amber-300 bg-amber-500/10 px-1 rounded">{'{{var}}'}</code>:
           </span>
           <button
             type="button"
             onClick={() => handleInsertVariable(`var${extractedVars.length + 1}`)}
             className="px-2 py-0.5 text-[11px] rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 transition-colors"
-            title="在命令中插入自定义输入变量占位符"
+            title={t('broadcast_insert_variable')}
           >
-            + 自定义变量
+            + {t('broadcast_custom_variable')}
           </button>
           <button
             type="button"
             onClick={() => handleInsertVariable('HOST')}
             className="px-1.5 py-0.5 text-[11px] rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
-            title="自动替换为各会话的 IP / 主机地址"
+            title={t('broadcast_host_tip')}
           >
             {'{{HOST}}'}
           </button>
@@ -294,7 +296,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
             type="button"
             onClick={() => handleInsertVariable('USER')}
             className="px-1.5 py-0.5 text-[11px] rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
-            title="自动替换为各会话的登录用户名"
+            title={t('broadcast_user_tip')}
           >
             {'{{USER}}'}
           </button>
@@ -302,7 +304,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
             type="button"
             onClick={onClose}
             className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors ml-1"
-            title="收起统一命令栏 (Esc)"
+            title={t('broadcast_close')}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -319,7 +321,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
             value={commandTemplate}
             onChange={(e) => setCommandTemplate(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="输入要在所选本地/远程会话同时执行的命令，支持 {{port}}、{{dir}}、${ip} 等变量占位符... (按 Enter 立即同步执行)"
+            placeholder={t('broadcast_placeholder')}
             className="w-full bg-transparent text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none"
           />
         </div>
@@ -330,7 +332,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
             onClick={() => setShowPreview((p) => !p)}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
           >
-            <span>预览</span>
+            <span>{t('broadcast_preview')}</span>
             {showPreview ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         )}
@@ -342,7 +344,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
           className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white shadow-sm transition-all cursor-pointer"
         >
           <Send className="w-3.5 h-3.5" />
-          <span>同时执行 ({targetSessions.length})</span>
+          <span>{t('broadcast_execute')} ({targetSessions.length})</span>
         </button>
       </div>
 
@@ -352,7 +354,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
           <div className="flex items-center justify-between mb-1.5">
             <div className="flex items-center gap-2 text-[11px] text-amber-300">
               <Sliders className="w-3.5 h-3.5 text-amber-400" />
-              <span className="font-medium">检测到命令参数变量 ({extractedVars.length} 个)，请在下方填写变量值：</span>
+              <span className="font-medium">{t('broadcast_vars_detected')} ({extractedVars.length})</span>
             </div>
             {targetSessions.length > 1 && (
               <button
@@ -364,7 +366,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                     : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {perSessionVarMode ? '✓ 已开启按各分屏/会话独立赋值' : '切换为：按各分屏/会话独立赋值'}
+                {perSessionVarMode ? t('broadcast_per_session_on') : t('broadcast_per_session_off')}
               </button>
             )}
           </div>
@@ -390,7 +392,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                       }))
                     }
                     onKeyDown={handleKeyDown}
-                    placeholder={`输入 ${varName} 的值...`}
+                    placeholder={`${t('broadcast_value_prefix')} ${varName} ${t('broadcast_value_suffix')}`}
                     className="w-full bg-transparent text-xs font-mono text-slate-100 placeholder-slate-600 focus:outline-none"
                   />
                 </div>
@@ -435,7 +437,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                             }));
                           }}
                           onKeyDown={handleKeyDown}
-                          placeholder={`针对 ${sess.name} 的 ${varName}...`}
+                          placeholder={`${t('broadcast_for_session')} ${sess.name}: ${varName}...`}
                           className="w-full bg-transparent text-xs font-mono text-slate-100 placeholder-slate-600 focus:outline-none"
                         />
                       </div>
@@ -449,7 +451,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
           {/* 实时解析预览 */}
           {showPreview && (
             <div className="mt-2 bg-[#070a12] border border-slate-800 rounded-md p-2 space-y-1 max-h-32 overflow-y-auto">
-              <div className="text-[10px] text-slate-400 mb-1">各目标会话实际下发命令预览：</div>
+              <div className="text-[10px] text-slate-400 mb-1">{t('broadcast_actual_preview')}</div>
               {targetSessions.map((sess) => (
                 <div key={`prev-${sess.id}`} className="flex items-center gap-2 text-[11px] font-mono">
                   <span className="text-indigo-400 min-w-[120px] truncate">[{sess.name}]</span>

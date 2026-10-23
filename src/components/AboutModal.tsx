@@ -1,5 +1,5 @@
 import React from 'react';
-import { X, Terminal, Cpu, ShieldCheck, Zap, Layers, RefreshCw } from 'lucide-react';
+import { X, Cpu, ShieldCheck, Zap, Layers, RefreshCw } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { CURRENT_APP_VERSION } from '../utils/updater';
 
@@ -56,7 +56,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
           <div className="flex items-center gap-4">
             <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-cyan-500 via-indigo-500 to-purple-600 p-[1.5px] shadow-lg shadow-indigo-500/20">
               <div className="w-full h-full bg-[#080d18] rounded-2xl flex items-center justify-center">
-                <Terminal className="w-7 h-7 text-cyan-400" />
+                <img src="/icon.png" className="w-10 h-10 object-contain rounded-xl" alt="AITerminal" />
               </div>
             </div>
             <div>

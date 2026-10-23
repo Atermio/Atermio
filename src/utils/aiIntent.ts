@@ -29,15 +29,17 @@ export function isAiIntent(input: string): boolean {
     return false;
   }
 
-  // 1. 显式 AI 提示词前缀: #, ?, @ai, ai, /ai
+  // 1. 仅使用明确的 AI 前缀。#、// 和 ? 常见于代码、注释及 Shell，不能作为触发标志。
   if (
-    trimmed.startsWith('#') ||
-    trimmed.startsWith('?') ||
-    trimmed.startsWith('？') ||
-    trimmed.startsWith('@ai') ||
-    trimmed.startsWith('/ai')
+    /^@ai(?:\s|$)/i.test(trimmed) ||
+    /^\/ai(?:\s|$)/i.test(trimmed)
   ) {
     return true;
+  }
+
+  // Comment prefixes are always treated as terminal/code input, even when followed by prose.
+  if (trimmed.startsWith('#') || trimmed.startsWith('//')) {
+    return false;
   }
 
   // 获取首个词（处理换行符、制表符或空格分割）

@@ -589,15 +589,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
               );
             })}
 
-            {/* 手动添加分组底部入口 */}
-            <button
-              type="button"
-              onClick={() => setNewGroupPromptOpen(true)}
-              className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-dashed border-slate-800 hover:border-indigo-500/50 hover:bg-indigo-950/20 text-slate-400 hover:text-indigo-300 text-xs transition-all mt-2 cursor-pointer"
-            >
-              <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
-              <span>+ {t('manual_add_group')}</span>
-            </button>
           </div>
         </div>
       </div>

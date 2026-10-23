@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Snippet } from '../types';
 import { X, Search, Terminal, Play, Plus, Trash2, Copy, Check, FolderPlus, ChevronDown } from 'lucide-react';
+import { useI18n } from '../utils/i18n';
 
 interface SnippetsModalProps {
   isOpen: boolean;
@@ -118,6 +119,41 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   onInsertCommand,
   onExecuteCommand,
 }) => {
+  const { t } = useI18n();
+
+  const categoryLabel = (category: string): string => {
+    switch (category) {
+      case '全部': return t('snippet_cat_all');
+      case '系统监控': return t('snippet_cat_monitoring');
+      case '磁盘文件': return t('snippet_cat_disk');
+      case '网络排查': return t('snippet_cat_network');
+      case '容器服务': return t('snippet_cat_containers');
+      case '系统管理': return t('snippet_cat_admin');
+      case '安全审计': return t('snippet_cat_security');
+      case '自定义': return t('snippet_cat_custom');
+      default: return category;
+    }
+  };
+
+  const localizedSnippet = (snippet: Snippet): { title: string; description?: string } => {
+    switch (snippet.id) {
+      case 'sys-cpu-top': return { title: t('snippet_cpu_title'), description: t('snippet_cpu_desc') };
+      case 'sys-mem-top': return { title: t('snippet_mem_title'), description: t('snippet_mem_desc') };
+      case 'sys-mem-free': return { title: t('snippet_free_title'), description: t('snippet_free_desc') };
+      case 'disk-df': return { title: t('snippet_df_title'), description: t('snippet_df_desc') };
+      case 'disk-large-files': return { title: t('snippet_large_title'), description: t('snippet_large_desc') };
+      case 'disk-dir-size': return { title: t('snippet_du_title'), description: t('snippet_du_desc') };
+      case 'net-ports': return { title: t('snippet_ports_title'), description: t('snippet_ports_desc') };
+      case 'net-tcp-states': return { title: t('snippet_tcp_title'), description: t('snippet_tcp_desc') };
+      case 'docker-ps': return { title: t('snippet_docker_ps_title'), description: t('snippet_docker_ps_desc') };
+      case 'docker-stats': return { title: t('snippet_docker_stats_title'), description: t('snippet_docker_stats_desc') };
+      case 'service-failed': return { title: t('snippet_failed_title'), description: t('snippet_failed_desc') };
+      case 'service-error-log': return { title: t('snippet_logs_title'), description: t('snippet_logs_desc') };
+      case 'sys-clean-cache': return { title: t('snippet_cache_title'), description: t('snippet_cache_desc') };
+      case 'sec-last-logins': return { title: t('snippet_logins_title'), description: t('snippet_logins_desc') };
+      default: return { title: snippet.title, description: snippet.description };
+    }
+  };
   const [snippets, setSnippets] = useState<Snippet[]>(() => {
     try {
       const saved = localStorage.getItem('aiterminal_snippets');
@@ -225,12 +261,13 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   };
 
   const filteredSnippets = snippets.filter((s) => {
+    const localized = localizedSnippet(s);
     const matchCat = selectedCategory === '全部' || s.category === selectedCategory;
     const matchSearch =
       !searchTerm ||
-      s.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      localized.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
       s.command.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (s.description && s.description.toLowerCase().includes(searchTerm.toLowerCase()));
+      (localized.description && localized.description.toLowerCase().includes(searchTerm.toLowerCase()));
     return matchCat && matchSearch;
   });
 
@@ -288,9 +325,9 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
             <div className="p-1 rounded bg-amber-500/10 border border-amber-500/30 text-amber-400">
               <Terminal className="w-4 h-4" />
             </div>
-            <h3 className="font-semibold text-slate-100 text-sm">常用运维脚本片段库 (Snippets)</h3>
+            <h3 className="font-semibold text-slate-100 text-sm">{t('snippets_title')} (Snippets)</h3>
             <span className="text-xs text-slate-400 bg-slate-800/80 px-2 py-0.5 rounded-full border border-slate-700/60">
-              共 {snippets.length} 条脚本
+              {t('snippets_total_prefix')} {snippets.length} {t('snippets_count_suffix')}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -298,10 +335,10 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               type="button"
               onClick={() => setIsAddingCategory(!isAddingCategory)}
               className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium transition-colors cursor-pointer"
-              title="新建或管理自定义分类"
+              title={t('snippets_manage_categories')}
             >
               <FolderPlus className="w-3.5 h-3.5 text-cyan-400" />
-              <span>{isAddingCategory ? '收起分类' : '自定义分类'}</span>
+              <span>{isAddingCategory ? t('snippets_collapse_categories') : t('snippets_custom_categories')}</span>
             </button>
             <button
               type="button"
@@ -309,7 +346,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               className="flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-xs"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>{isAddingCustom ? '取消新增' : '新增片段'}</span>
+              <span>{isAddingCustom ? t('snippets_cancel_add') : t('snippets_add')}</span>
             </button>
             <button
               type="button"
@@ -327,10 +364,10 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 flex-1">
                 <FolderPlus className="w-4 h-4 text-cyan-400 flex-shrink-0" />
-                <span className="text-xs font-medium text-slate-200 flex-shrink-0">新增自定义分类:</span>
+                <span className="text-xs font-medium text-slate-200 flex-shrink-0">{t('snippets_add_category')}</span>
                 <input
                   type="text"
-                  placeholder="输入分类名称（如：Nginx 运维、MySQL 调优、K8s 集群）"
+                  placeholder={t('snippets_category_placeholder')}
                   value={newCategoryInput}
                   onChange={(e) => setNewCategoryInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -347,13 +384,13 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                   disabled={!newCategoryInput.trim()}
                   className="px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white text-xs font-medium cursor-pointer transition-colors flex-shrink-0"
                 >
-                  添加分类
+                  {t('snippets_category_add')}
                 </button>
               </div>
             </div>
             {customCategories.length > 0 ? (
               <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                <span className="text-[11px] text-slate-400 mr-1">已添加的自定义分类 (点击 × 删除):</span>
+                <span className="text-[11px] text-slate-400 mr-1">{t('snippets_added_categories')}</span>
                 {customCategories.map((cat) => (
                   <span
                     key={cat}
@@ -364,7 +401,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                       type="button"
                       onClick={(e) => handleDeleteCategory(cat, e)}
                       className="text-cyan-400 hover:text-rose-400 ml-0.5 cursor-pointer"
-                      title={`删除分类 "${cat}"`}
+                      title={`${t('snippets_delete_category')} "${cat}"`}
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -373,7 +410,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               </div>
             ) : (
               <div className="text-[11px] text-slate-500">
-                暂无自定义分类，添加后可在下方分类栏及“新增片段 - 所属分类”中选择或删除。
+                {t('snippets_no_custom_categories')}
               </div>
             )}
           </div>
@@ -384,17 +421,17 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
           <div className="p-4 bg-slate-900/90 border-b border-slate-800 space-y-3">
             <div className="grid grid-cols-3 gap-3">
               <div className="col-span-2">
-                <label className="text-xs text-slate-300 font-medium block mb-1">片段标题</label>
+                <label className="text-xs text-slate-300 font-medium block mb-1">{t('snippets_title_label')}</label>
                 <input
                   type="text"
-                  placeholder="如: 查看 Nginx 实时访问日志"
+                  placeholder={t('snippets_title_placeholder')}
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   className="w-full bg-[#080d1a] border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
                 />
               </div>
               <div className="relative" ref={dropdownRef}>
-                <label className="text-xs text-slate-300 font-medium block mb-1">所属分类</label>
+                <label className="text-xs text-slate-300 font-medium block mb-1">{t('snippets_category_label')}</label>
                 <button
                   type="button"
                   onClick={(e) => {
@@ -403,7 +440,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                   }}
                   className="w-full bg-[#080d1a] border border-slate-700 hover:border-slate-600 focus:border-blue-500 rounded px-2.5 py-1 text-xs text-slate-100 flex items-center justify-between cursor-pointer transition-colors"
                 >
-                  <span className="truncate">{newCategory}</span>
+                  <span className="truncate">{categoryLabel(newCategory)}</span>
                   <ChevronDown className={`w-3.5 h-3.5 text-slate-400 transition-transform ${isCategoryDropdownOpen ? 'rotate-180' : ''}`} />
                 </button>
 
@@ -428,13 +465,13 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                               : 'text-slate-200 hover:bg-slate-800'
                           }`}
                         >
-                          <span className="truncate">{c}</span>
+                          <span className="truncate">{categoryLabel(c)}</span>
                           {isCustomCat && (
                             <button
                               type="button"
                               onClick={(e) => handleDeleteCategory(c, e)}
                               className="text-slate-500 hover:text-rose-400 p-0.5 rounded"
-                              title={`删除分类 "${c}"`}
+                              title={`${t('snippets_delete_category')} "${c}"`}
                             >
                               <Trash2 className="w-3 h-3" />
                             </button>
@@ -452,7 +489,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                         className="w-full py-1 text-left text-[11px] text-cyan-400 hover:text-cyan-300 flex items-center gap-1 cursor-pointer"
                       >
                         <Plus className="w-3 h-3" />
-                        <span>新建自定义分类...</span>
+                        <span>{t('snippets_new_category')}</span>
                       </button>
                     </div>
                   </div>
@@ -460,10 +497,10 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               </div>
             </div>
             <div>
-              <label className="text-xs text-slate-300 font-medium block mb-1">执行命令</label>
+              <label className="text-xs text-slate-300 font-medium block mb-1">{t('snippets_command_label')}</label>
               <input
                 type="text"
-                placeholder="如: tail -f /var/log/nginx/access.log | grep -E '404|500'"
+                placeholder={t('snippets_command_placeholder')}
                 value={newCommand}
                 onChange={(e) => setNewCommand(e.target.value)}
                 className="w-full bg-[#080d1a] border border-slate-700 rounded px-2.5 py-1.5 text-xs text-emerald-300 font-mono focus:outline-none focus:border-blue-500"
@@ -472,7 +509,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
             <div className="flex items-center justify-between">
               <input
                 type="text"
-                placeholder="描述说明 (可选)"
+                placeholder={t('snippets_description_placeholder')}
                 value={newDescription}
                 onChange={(e) => setNewDescription(e.target.value)}
                 className="w-2/3 bg-[#080d1a] border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-300 focus:outline-none focus:border-blue-500"
@@ -483,7 +520,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                 disabled={!newTitle.trim() || !newCommand.trim()}
                 className="px-4 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer transition-colors"
               >
-                保存到片段库
+                {t('snippets_save')}
               </button>
             </div>
           </div>
@@ -507,7 +544,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                         : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
                     }`}
                   >
-                    <span>{cat}</span>
+                    <span>{categoryLabel(cat)}</span>
                   </button>
                   {isCustomCat && (
                     <button
@@ -518,7 +555,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                           ? 'bg-blue-700 text-blue-200 hover:text-white'
                           : 'text-slate-500 hover:text-rose-400 hover:bg-slate-800/60'
                       }`}
-                      title={`删除分类 "${cat}"`}
+                      title={`${t('snippets_delete_category')} "${cat}"`}
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -530,10 +567,10 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               type="button"
               onClick={() => setIsAddingCategory((prev) => !prev)}
               className="px-2 py-1 rounded-md text-xs text-cyan-400 hover:text-cyan-300 hover:bg-cyan-950/40 border border-dashed border-cyan-800/60 flex items-center gap-0.5 cursor-pointer transition-colors"
-              title="添加或管理自定义分类"
+              title={t('snippets_manage_categories')}
             >
               <Plus className="w-3 h-3" />
-              <span>分类</span>
+              <span>{t('snippets_category')}</span>
             </button>
           </div>
 
@@ -541,7 +578,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
             <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
             <input
               type="text"
-              placeholder="搜索脚本名称/命令..."
+              placeholder={t('snippets_search_placeholder')}
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               className="w-full bg-[#0e1424] border border-slate-700/70 rounded-md pl-8 pr-3 py-1 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
@@ -553,7 +590,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
         <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
           {filteredSnippets.length === 0 ? (
             <div className="text-center py-12 text-slate-500 text-xs">
-              未找到匹配的代码片段
+              {t('snippets_no_results')}
             </div>
           ) : (
             filteredSnippets.map((item) => (
@@ -564,13 +601,13 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="font-semibold text-slate-200 text-xs">{item.title}</span>
+                      <span className="font-semibold text-slate-200 text-xs">{localizedSnippet(item).title}</span>
                       <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400 border border-slate-700/60">
-                        {item.category}
+                        {categoryLabel(item.category)}
                       </span>
                     </div>
-                    {item.description && (
-                      <p className="text-[11px] text-slate-400 mt-0.5">{item.description}</p>
+                    {localizedSnippet(item).description && (
+                      <p className="text-[11px] text-slate-400 mt-0.5">{localizedSnippet(item).description}</p>
                     )}
                   </div>
 
@@ -579,7 +616,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                     <button
                       onClick={() => handleCopyCommand(item.id, item.command)}
                       className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
-                      title="复制命令内容"
+                      title={t('snippets_copy_command')}
                     >
                       {copiedId === item.id ? (
                         <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -594,10 +631,10 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                         onClose();
                       }}
                       className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition-colors cursor-pointer border border-slate-700/80"
-                      title="将命令写入输入框（可修改后再执行）"
+                      title={t('snippets_fill_terminal')}
                     >
                       <Terminal className="w-3 h-3 text-cyan-400" />
-                      <span>填入终端</span>
+                      <span>{t('snippets_fill_terminal')}</span>
                     </button>
 
                     <button
@@ -606,17 +643,17 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                         onClose();
                       }}
                       className="flex items-center gap-1 px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium transition-colors cursor-pointer shadow-xs"
-                      title="立即在当前终端中执行该命令"
+                      title={t('snippets_run_now')}
                     >
                       <Play className="w-3 h-3 fill-current" />
-                      <span>立即执行</span>
+                      <span>{t('snippets_run_now')}</span>
                     </button>
 
                     {item.id.startsWith('custom-') && (
                       <button
                         onClick={() => handleDeleteCustom(item.id)}
                         className="p-1 rounded text-rose-400/70 hover:text-rose-300 hover:bg-rose-950/50 transition-colors"
-                        title="删除该自定义片段"
+                        title={t('snippets_delete_custom')}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
