@@ -99,11 +99,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               }`}
               title="开启智能协作与辅助诊断 (Ctrl+Shift+I)"
             >
-              <Bot className="w-3.5 h-3.5 text-cyan-300" />
-              <span>{t('agent_mode')}</span>
-              <span className="text-[10px] text-blue-200/90 bg-blue-700/60 px-1 py-0.2 rounded ml-0.5">
-                Ctrl+Shift+I
-              </span>
+            <Bot className="w-3.5 h-3.5 text-cyan-300" />
+			<span>{t('agent_mode')}</span>
             </button>
           </div>
         </div>
