@@ -1,6 +1,25 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Snippet } from '../types';
-import { X, Search, Terminal, Play, Plus, Trash2, Copy, Check, FolderPlus, ChevronDown } from 'lucide-react';
+import {
+  X,
+  Search,
+  Terminal,
+  Play,
+  Plus,
+  Trash2,
+  Copy,
+  Check,
+  FolderPlus,
+  ChevronDown,
+  LayoutGrid,
+  Activity,
+  HardDrive,
+  Network,
+  Box,
+  Sliders,
+  ShieldCheck,
+  Folder,
+} from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 
 interface SnippetsModalProps {
@@ -98,20 +117,100 @@ const DEFAULT_SNIPPETS: Snippet[] = [
     description: '查看本次开机启动周期内所有 Error 级别以上的系统日志',
   },
   {
-    id: 'sys-clean-cache',
-    title: '释放 PageCache 内存缓存',
-    category: '系统管理',
-    command: 'sync; echo 3 > /proc/sys/vm/drop_caches',
-    description: '同步脏数据并释放内核缓存（需 root 权限）',
+    id: 'sec-failed-login',
+    title: 'SSH 失败登录 IP 统计排行',
+    category: '安全审计',
+    command: "grep 'Failed password' /var/log/auth.log 2>/dev/null | awk '{print $(NF-3)}' | sort | uniq -c | sort -nr | head -n 10",
+    description: '排查暴力破解攻击源 IP 频次及近期恶意尝试',
   },
   {
-    id: 'sec-last-logins',
-    title: '最近登录成功的用户历史',
+    id: 'sec-logged-users',
+    title: '当前在线登录用户会话',
     category: '安全审计',
-    command: 'last -n 10',
-    description: '查看最近 10 次成功的 SSH / 终端登录账号与来源 IP',
+    command: 'w',
+    description: '查看当前登录系统的所有用户、来源 IP 与执行命令',
   },
 ];
+
+const SNIPPET_I18N: Record<string, { title: { en: string; zh: string }; desc: { en: string; zh: string } }> = {
+  'sys-cpu-top': {
+    title: { zh: 'CPU 占用 Top 10 进程', en: 'Top 10 CPU Consuming Processes' },
+    desc: { zh: '按 CPU 占用降序排列显示最消耗 CPU 的进程及 PID', en: 'Sort processes by CPU usage descending' },
+  },
+  'sys-mem-top': {
+    title: { zh: '内存占用 Top 10 进程', en: 'Top 10 Memory Consuming Processes' },
+    desc: { zh: '按物理内存占用降序排列查看高内存消耗进程', en: 'Sort processes by memory usage descending' },
+  },
+  'sys-mem-free': {
+    title: { zh: '内存与缓存空间分布', en: 'Memory & Swap Distribution' },
+    desc: { zh: '以易读的单位展示物理内存与 Swap 分区空闲率', en: 'Display RAM and Swap usage in human-readable units' },
+  },
+  'disk-df': {
+    title: { zh: '磁盘分区剩余空间', en: 'Disk Partition Usage' },
+    desc: { zh: '查看所有挂载磁盘卷的容量与百分比使用率', en: 'Display all mounted filesystems and free space' },
+  },
+  'disk-large-files': {
+    title: { zh: '扫描当前目录 >100MB 大文件', en: 'Find Files >100MB in Current Dir' },
+    desc: { zh: '排查当前目录及其子目录下占用超过 100M 的文件', en: 'Search files larger than 100MB in current tree' },
+  },
+  'disk-dir-size': {
+    title: { zh: '当前目录文件夹大小排行', en: 'Directory Size Ranking' },
+    desc: { zh: '查看当前目录下各个子文件夹占用的空间大小', en: 'Top 10 largest subdirectories in current path' },
+  },
+  'net-ports': {
+    title: { zh: '监听中的端口与进程', en: 'Listening Ports & Processes' },
+    desc: { zh: '查看当前服务器正在监听的所有 TCP/UDP 端口及对应进程', en: 'List all listening TCP/UDP ports and sockets' },
+  },
+  'net-tcp-states': {
+    title: { zh: 'TCP 网络连接状态统计', en: 'TCP Connection States Summary' },
+    desc: { zh: '汇总 ESTABLISHED, TIME_WAIT, LISTEN 等连接分布', en: 'Count network connections grouped by state' },
+  },
+  'docker-ps': {
+    title: { zh: 'Docker 容器状态一览', en: 'Docker Containers Status' },
+    desc: { zh: '列出所有已创建的 Docker 容器及其退出状态', en: 'List all Docker containers including stopped ones' },
+  },
+  'docker-stats': {
+    title: { zh: 'Docker 容器实时资源统计', en: 'Docker Container Resource Stats' },
+    desc: { zh: '获取当前所有运行中容器的 CPU、内存、网络 IO 快照', en: 'One-off snapshot of CPU and memory usage of containers' },
+  },
+  'service-failed': {
+    title: { zh: '查看启动失败的系统服务', en: 'Failed Systemd Services' },
+    desc: { zh: '列出 systemd 中处于 failed 状态的后台服务', en: 'Show all units in failed state' },
+  },
+  'service-error-log': {
+    title: { zh: '内核与系统错误日志跟踪', en: 'Kernel & System Error Logs' },
+    desc: { zh: '查看本次开机启动周期内所有 Error 级别以上的系统日志', en: 'Inspect system journal for error-level logs since boot' },
+  },
+  'sec-failed-login': {
+    title: { zh: 'SSH 失败登录 IP 统计排行', en: 'Failed SSH Login IP Ranking' },
+    desc: { zh: '排查暴力破解攻击源 IP 频次及近期恶意尝试', en: 'Top brute-force attacking IPs from auth logs' },
+  },
+  'sec-logged-users': {
+    title: { zh: '当前在线登录用户会话', en: 'Active Logged-in User Sessions' },
+    desc: { zh: '查看当前登录系统的所有用户、来源 IP 与执行命令', en: 'Display users currently on the machine and their processes' },
+  },
+};
+
+const getCategoryIcon = (cat: string) => {
+  switch (cat) {
+    case '全部':
+      return LayoutGrid;
+    case '系统监控':
+      return Activity;
+    case '磁盘文件':
+      return HardDrive;
+    case '网络排查':
+      return Network;
+    case '容器服务':
+      return Box;
+    case '系统管理':
+      return Sliders;
+    case '安全审计':
+      return ShieldCheck;
+    default:
+      return Folder;
+  }
+};
 
 export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   isOpen,
@@ -119,7 +218,65 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   onInsertCommand,
   onExecuteCommand,
 }) => {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+
+  const [snippets, setSnippets] = useState<Snippet[]>(() => {
+    const saved = localStorage.getItem('aiterminal_snippets');
+    if (saved) {
+      try {
+        const custom = JSON.parse(saved);
+        return [...DEFAULT_SNIPPETS, ...custom];
+      } catch {
+        return DEFAULT_SNIPPETS;
+      }
+    }
+    return DEFAULT_SNIPPETS;
+  });
+
+  const [customCategories, setCustomCategories] = useState<string[]>(() => {
+    const saved = localStorage.getItem('aiterminal_snippet_categories');
+    if (saved) {
+      try {
+        return JSON.parse(saved);
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  });
+
+  const [selectedCategory, setSelectedCategory] = useState<string>('全部');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // 添加自定义片段表单状态
+  const [isAddingCustom, setIsAddingCustom] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const [newCategory, setNewCategory] = useState('自定义');
+  const [newCommand, setNewCommand] = useState('');
+  const [newDescription, setNewDescription] = useState('');
+  const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
+
+  // 添加新分类输入状态
+  const [isAddingCategory, setIsAddingCategory] = useState(false);
+  const [newCategoryInput, setNewCategoryInput] = useState('');
+  const dropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setIsCategoryDropdownOpen(false);
+      }
+    };
+    if (isCategoryDropdownOpen) {
+      document.addEventListener('click', handleClickOutside);
+    }
+    return () => {
+      document.removeEventListener('click', handleClickOutside);
+    };
+  }, [isCategoryDropdownOpen]);
+
+  const categories = ['全部', ...BUILTIN_CATEGORIES, ...customCategories.filter((c) => !BUILTIN_CATEGORIES.includes(c))];
 
   const categoryLabel = (category: string): string => {
     switch (category) {
@@ -135,95 +292,23 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     }
   };
 
-  const localizedSnippet = (snippet: Snippet): { title: string; description?: string } => {
-    switch (snippet.id) {
-      case 'sys-cpu-top': return { title: t('snippet_cpu_title'), description: t('snippet_cpu_desc') };
-      case 'sys-mem-top': return { title: t('snippet_mem_title'), description: t('snippet_mem_desc') };
-      case 'sys-mem-free': return { title: t('snippet_free_title'), description: t('snippet_free_desc') };
-      case 'disk-df': return { title: t('snippet_df_title'), description: t('snippet_df_desc') };
-      case 'disk-large-files': return { title: t('snippet_large_title'), description: t('snippet_large_desc') };
-      case 'disk-dir-size': return { title: t('snippet_du_title'), description: t('snippet_du_desc') };
-      case 'net-ports': return { title: t('snippet_ports_title'), description: t('snippet_ports_desc') };
-      case 'net-tcp-states': return { title: t('snippet_tcp_title'), description: t('snippet_tcp_desc') };
-      case 'docker-ps': return { title: t('snippet_docker_ps_title'), description: t('snippet_docker_ps_desc') };
-      case 'docker-stats': return { title: t('snippet_docker_stats_title'), description: t('snippet_docker_stats_desc') };
-      case 'service-failed': return { title: t('snippet_failed_title'), description: t('snippet_failed_desc') };
-      case 'service-error-log': return { title: t('snippet_logs_title'), description: t('snippet_logs_desc') };
-      case 'sys-clean-cache': return { title: t('snippet_cache_title'), description: t('snippet_cache_desc') };
-      case 'sec-last-logins': return { title: t('snippet_logins_title'), description: t('snippet_logins_desc') };
-      default: return { title: snippet.title, description: snippet.description };
-    }
-  };
-  const [snippets, setSnippets] = useState<Snippet[]>(() => {
-    try {
-      const saved = localStorage.getItem('aiterminal_snippets');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return [...DEFAULT_SNIPPETS, ...parsed];
-        }
-      }
-    } catch (e) {
-      console.error('加载自定义代码片段失败:', e);
-    }
-    return DEFAULT_SNIPPETS;
-  });
-
-  const [selectedCategory, setSelectedCategory] = useState<string>('全部');
-  const [searchTerm, setSearchTerm] = useState<string>('');
-  const [isAddingCustom, setIsAddingCustom] = useState<boolean>(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  // 自定义分类列表（持久化到 localStorage）
-  const [customCategories, setCustomCategories] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem('aiterminal_snippet_categories');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          return parsed.filter((c) => typeof c === 'string' && c.trim().length > 0);
-        }
-      }
-    } catch (e) {
-      console.error('加载自定义分类失败:', e);
-    }
-    return [];
-  });
-
-  // 添加新分类状态
-  const [isAddingCategory, setIsAddingCategory] = useState<boolean>(false);
-  const [newCategoryInput, setNewCategoryInput] = useState<string>('');
-
-  // 新增片段表单及自定义下拉框状态（彻底解决原生 select 失焦一闪而过的问题）
-  const [newTitle, setNewTitle] = useState('');
-  const [newCategory, setNewCategory] = useState('自定义');
-  const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState<boolean>(false);
-  const [newCommand, setNewCommand] = useState('');
-  const [newDescription, setNewDescription] = useState('');
-  const dropdownRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setIsCategoryDropdownOpen(false);
-      }
+  const localizedSnippet = (s: Snippet) => {
+    const meta = SNIPPET_I18N[s.id];
+    if (!meta) return s;
+    const isEn = lang === 'en-US';
+    return {
+      ...s,
+      title: isEn ? meta.title.en : meta.title.zh,
+      description: isEn ? meta.desc.en : meta.desc.zh,
     };
-    if (isCategoryDropdownOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
-    }
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [isCategoryDropdownOpen]);
-
-  // 合并所有分类（内置 + 用户自定义）
-  const allSelectableCategories = Array.from(new Set([...BUILTIN_CATEGORIES, ...customCategories]));
-  const categories = ['全部', ...allSelectableCategories];
+  };
 
   const handleAddCategory = () => {
     const trimmed = newCategoryInput.trim();
     if (!trimmed) return;
-    if (trimmed === '全部' || allSelectableCategories.includes(trimmed)) {
-      setSelectedCategory(trimmed === '全部' ? '全部' : trimmed);
-      if (trimmed !== '全部') setNewCategory(trimmed);
+    if (BUILTIN_CATEGORIES.includes(trimmed) || customCategories.includes(trimmed)) {
+      setNewCategory(trimmed);
+      setSelectedCategory(trimmed);
       setNewCategoryInput('');
       setIsAddingCategory(false);
       return;
@@ -244,7 +329,6 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     setCustomCategories(updatedCats);
     localStorage.setItem('aiterminal_snippet_categories', JSON.stringify(updatedCats));
 
-    // 将属于被删分类的自定义片段归入“自定义”
     const updatedSnippets = snippets.map((s) =>
       s.category === catToDelete ? { ...s, category: '自定义' } : s
     );
@@ -285,7 +369,6 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     const updated = [...snippets, newSnippet];
     setSnippets(updated);
 
-    // 持久化自定义片段
     const customOnly = updated.filter((s) => s.id.startsWith('custom-'));
     localStorage.setItem('aiterminal_snippets', JSON.stringify(customOnly));
 
@@ -316,34 +399,31 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
       aria-modal="true"
       onClick={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
     >
-      <div className="bg-[#0b101c] border border-slate-700/80 rounded-xl w-full max-w-3xl shadow-2xl flex flex-col max-h-[85vh] overflow-hidden">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-4xl overflow-hidden text-slate-100 h-[640px] max-h-[90vh] flex flex-col">
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-[#0e1424]">
-          <div className="flex items-center gap-2">
-            <div className="p-1 rounded bg-amber-500/10 border border-amber-500/30 text-amber-400">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 flex-shrink-0 bg-[#070b14]/50 select-none">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30">
               <Terminal className="w-4 h-4" />
             </div>
-            <h3 className="font-semibold text-slate-100 text-sm">{t('snippets_title')} (Snippets)</h3>
-            <span className="text-xs text-slate-400 bg-slate-800/80 px-2 py-0.5 rounded-full border border-slate-700/60">
-              {t('snippets_total_prefix')} {snippets.length} {t('snippets_count_suffix')}
-            </span>
+            <div>
+              <h3 className="font-semibold text-sm text-slate-100">
+                {t('snippets_title')} (Snippets)
+              </h3>
+              <p className="text-xs text-slate-400">
+                {lang === 'zh-CN'
+                  ? '高频运维指令 · 系统排查脚本 · 一键填入与执行'
+                  : 'Pre-configured commands · Operations scripts · Quick execution'}
+              </p>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setIsAddingCategory(!isAddingCategory)}
-              className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium transition-colors cursor-pointer"
-              title={t('snippets_manage_categories')}
-            >
-              <FolderPlus className="w-3.5 h-3.5 text-cyan-400" />
-              <span>{isAddingCategory ? t('snippets_collapse_categories') : t('snippets_custom_categories')}</span>
-            </button>
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
               onClick={() => setIsAddingCustom(!isAddingCustom)}
-              className="flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-xs"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-xs"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>{isAddingCustom ? t('snippets_cancel_add') : t('snippets_add')}</span>
@@ -351,323 +431,357 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="text-slate-400 hover:text-slate-200 p-1 rounded hover:bg-slate-800 transition-colors cursor-pointer"
+              className="text-slate-400 hover:text-slate-200 p-1.5 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* 自定义分类管理面板（支持添加与删除自定义分类） */}
-        {isAddingCategory && (
-          <div className="px-5 py-3 bg-[#0c1322] border-b border-slate-800 flex flex-col gap-2.5">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 flex-1">
-                <FolderPlus className="w-4 h-4 text-cyan-400 flex-shrink-0" />
-                <span className="text-xs font-medium text-slate-200 flex-shrink-0">{t('snippets_add_category')}</span>
-                <input
-                  type="text"
-                  placeholder={t('snippets_category_placeholder')}
-                  value={newCategoryInput}
-                  onChange={(e) => setNewCategoryInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleAddCategory();
-                    }
-                  }}
-                  className="flex-1 bg-[#080d1a] border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddCategory}
-                  disabled={!newCategoryInput.trim()}
-                  className="px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white text-xs font-medium cursor-pointer transition-colors flex-shrink-0"
-                >
-                  {t('snippets_category_add')}
-                </button>
-              </div>
-            </div>
-            {customCategories.length > 0 ? (
-              <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                <span className="text-[11px] text-slate-400 mr-1">{t('snippets_added_categories')}</span>
-                {customCategories.map((cat) => (
-                  <span
-                    key={cat}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/60 border border-cyan-700/50 text-cyan-200 text-xs"
-                  >
-                    <span>{cat}</span>
+        {/* Modal Body: 左侧纵向分类导航 + 右侧代码片段内容 */}
+        <div className="flex flex-1 overflow-hidden">
+          {/* 左侧纵向分类导航栏 */}
+          <div className="w-52 bg-[#070b14] border-r border-slate-800 p-2.5 flex flex-col justify-between overflow-hidden flex-shrink-0 select-none">
+            <div className="flex-1 overflow-y-auto space-y-1 pr-1 custom-scrollbar">
+              {categories.map((cat) => {
+                const isCustomCat = cat !== '全部' && !BUILTIN_CATEGORIES.includes(cat);
+                const count =
+                  cat === '全部'
+                    ? snippets.length
+                    : snippets.filter((s) => s.category === cat).length;
+                const Icon = getCategoryIcon(cat);
+
+                return (
+                  <div key={cat} className="group relative flex items-center">
                     <button
                       type="button"
-                      onClick={(e) => handleDeleteCategory(cat, e)}
-                      className="text-cyan-400 hover:text-rose-400 ml-0.5 cursor-pointer"
-                      title={`${t('snippets_delete_category')} "${cat}"`}
+                      onClick={() => setSelectedCategory(cat)}
+                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                        selectedCategory === cat
+                          ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                          : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                      }`}
                     >
-                      <X className="w-3 h-3" />
+                      <div className="flex items-center gap-2 truncate">
+                        <Icon className="w-3.5 h-3.5 flex-shrink-0" />
+                        <span className="truncate">{categoryLabel(cat)}</span>
+                      </div>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono flex-shrink-0 ${
+                          selectedCategory === cat
+                            ? 'bg-indigo-500/30 text-indigo-200'
+                            : 'bg-slate-800/80 text-slate-400'
+                        }`}
+                      >
+                        {count}
+                      </span>
                     </button>
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <div className="text-[11px] text-slate-500">
-                {t('snippets_no_custom_categories')}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* 新增自定义片段面板 */}
-        {isAddingCustom && (
-          <div className="p-4 bg-slate-900/90 border-b border-slate-800 space-y-3">
-            <div className="grid grid-cols-3 gap-3">
-              <div className="col-span-2">
-                <label className="text-xs text-slate-300 font-medium block mb-1">{t('snippets_title_label')}</label>
-                <input
-                  type="text"
-                  placeholder={t('snippets_title_placeholder')}
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  className="w-full bg-[#080d1a] border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
-                />
-              </div>
-              <div className="relative" ref={dropdownRef}>
-                <label className="text-xs text-slate-300 font-medium block mb-1">{t('snippets_category_label')}</label>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setIsCategoryDropdownOpen((prev) => !prev);
-                  }}
-                  className="w-full bg-[#080d1a] border border-slate-700 hover:border-slate-600 focus:border-blue-500 rounded px-2.5 py-1 text-xs text-slate-100 flex items-center justify-between cursor-pointer transition-colors"
-                >
-                  <span className="truncate">{categoryLabel(newCategory)}</span>
-                  <ChevronDown className={`w-3.5 h-3.5 text-slate-400 transition-transform ${isCategoryDropdownOpen ? 'rotate-180' : ''}`} />
-                </button>
-
-                {isCategoryDropdownOpen && (
-                  <div
-                    role="menu"
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute left-0 right-0 top-full mt-1 z-50 bg-[#0b1120] border border-slate-700 rounded-md shadow-2xl py-1 max-h-48 overflow-y-auto"
-                  >
-                    {allSelectableCategories.map((c) => {
-                      const isCustomCat = !BUILTIN_CATEGORIES.includes(c);
-                      return (
-                        <div
-                          key={c}
-                          onClick={() => {
-                            setNewCategory(c);
-                            setIsCategoryDropdownOpen(false);
-                          }}
-                          className={`px-2.5 py-1.5 text-xs flex items-center justify-between cursor-pointer transition-colors ${
-                            newCategory === c
-                              ? 'bg-blue-600/30 text-blue-300 font-semibold'
-                              : 'text-slate-200 hover:bg-slate-800'
-                          }`}
-                        >
-                          <span className="truncate">{categoryLabel(c)}</span>
-                          {isCustomCat && (
-                            <button
-                              type="button"
-                              onClick={(e) => handleDeleteCategory(c, e)}
-                              className="text-slate-500 hover:text-rose-400 p-0.5 rounded"
-                              title={`${t('snippets_delete_category')} "${c}"`}
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                    <div className="border-t border-slate-800 mt-1 pt-1 px-2">
+                    {isCustomCat && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setIsCategoryDropdownOpen(false);
-                          setIsAddingCategory(true);
-                        }}
-                        className="w-full py-1 text-left text-[11px] text-cyan-400 hover:text-cyan-300 flex items-center gap-1 cursor-pointer"
+                        onClick={(e) => handleDeleteCategory(cat, e)}
+                        className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-rose-400 transition-opacity absolute right-9 cursor-pointer"
+                        title={`${t('snippets_delete_category')} "${cat}"`}
                       >
-                        <Plus className="w-3 h-3" />
-                        <span>{t('snippets_new_category')}</span>
+                        <X className="w-3 h-3" />
                       </button>
-                    </div>
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })}
             </div>
-            <div>
-              <label className="text-xs text-slate-300 font-medium block mb-1">{t('snippets_command_label')}</label>
-              <input
-                type="text"
-                placeholder={t('snippets_command_placeholder')}
-                value={newCommand}
-                onChange={(e) => setNewCommand(e.target.value)}
-                className="w-full bg-[#080d1a] border border-slate-700 rounded px-2.5 py-1.5 text-xs text-emerald-300 font-mono focus:outline-none focus:border-blue-500"
-              />
-            </div>
-            <div className="flex items-center justify-between">
-              <input
-                type="text"
-                placeholder={t('snippets_description_placeholder')}
-                value={newDescription}
-                onChange={(e) => setNewDescription(e.target.value)}
-                className="w-2/3 bg-[#080d1a] border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-300 focus:outline-none focus:border-blue-500"
-              />
-              <button
-                type="button"
-                onClick={handleSaveCustom}
-                disabled={!newTitle.trim() || !newCommand.trim()}
-                className="px-4 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer transition-colors"
-              >
-                {t('snippets_save')}
-              </button>
-            </div>
-          </div>
-        )}
 
-        {/* 过滤条与分类 Tab */}
-        <div className="px-5 py-2.5 border-b border-slate-800/80 bg-[#080d1a] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {categories.map((cat) => {
-              const isCustomCat = cat !== '全部' && !BUILTIN_CATEGORIES.includes(cat);
-              return (
-                <div key={cat} className="inline-flex items-center">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedCategory(cat)}
-                    className={`px-2.5 py-1 text-xs transition-colors cursor-pointer font-medium flex items-center gap-1 ${
-                      isCustomCat ? 'rounded-l-md pr-1.5' : 'rounded-md'
-                    } ${
-                      selectedCategory === cat
-                        ? 'bg-blue-600 text-white shadow-xs'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-                    }`}
-                  >
-                    <span>{categoryLabel(cat)}</span>
-                  </button>
-                  {isCustomCat && (
+            {/* 底部新增分类 */}
+            <div className="pt-2 border-t border-slate-800/80 mt-1 flex-shrink-0">
+              {isAddingCategory ? (
+                <div className="p-2 rounded-xl bg-[#0c1322] border border-indigo-500/40 space-y-2">
+                  <input
+                    type="text"
+                    placeholder={t('snippets_category_placeholder')}
+                    value={newCategoryInput}
+                    onChange={(e) => setNewCategoryInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCategory();
+                      } else if (e.key === 'Escape') {
+                        setIsAddingCategory(false);
+                      }
+                    }}
+                    autoFocus
+                    className="w-full bg-[#080d1a] border border-slate-700/80 rounded-lg px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                  <div className="flex items-center justify-end gap-1.5">
                     <button
                       type="button"
-                      onClick={(e) => handleDeleteCategory(cat, e)}
-                      className={`px-1 py-1 rounded-r-md text-xs transition-colors cursor-pointer ${
-                        selectedCategory === cat
-                          ? 'bg-blue-700 text-blue-200 hover:text-white'
-                          : 'text-slate-500 hover:text-rose-400 hover:bg-slate-800/60'
-                      }`}
-                      title={`${t('snippets_delete_category')} "${cat}"`}
+                      onClick={() => setIsAddingCategory(false)}
+                      className="px-2 py-0.5 rounded text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
                     >
-                      <X className="w-3 h-3" />
+                      {t('cancel')}
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={handleAddCategory}
+                      disabled={!newCategoryInput.trim()}
+                      className="px-2.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer transition-colors"
+                    >
+                      {t('snippets_category_add')}
+                    </button>
+                  </div>
                 </div>
-              );
-            })}
-            <button
-              type="button"
-              onClick={() => setIsAddingCategory((prev) => !prev)}
-              className="px-2 py-1 rounded-md text-xs text-cyan-400 hover:text-cyan-300 hover:bg-cyan-950/40 border border-dashed border-cyan-800/60 flex items-center gap-0.5 cursor-pointer transition-colors"
-              title={t('snippets_manage_categories')}
-            >
-              <Plus className="w-3 h-3" />
-              <span>{t('snippets_category')}</span>
-            </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setIsAddingCategory(true)}
+                  className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-indigo-400 hover:text-indigo-300 hover:bg-indigo-950/40 border border-dashed border-indigo-500/35 transition-colors cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 flex-shrink-0" />
+                  <span>{t('snippets_add_category')}</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="relative min-w-[200px]">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
-            <input
-              type="text"
-              placeholder={t('snippets_search_placeholder')}
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="w-full bg-[#0e1424] border border-slate-700/70 rounded-md pl-8 pr-3 py-1 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
-            />
+          {/* 右侧代码片段展示区 */}
+          <div className="flex-1 overflow-y-auto p-5 bg-slate-900/60 flex flex-col space-y-3.5">
+            {/* 顶栏：搜索框 */}
+            <div className="relative flex-shrink-0">
+              <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder={t('snippets_search_placeholder')}
+                className="w-full bg-[#080d1a] border border-slate-700/80 rounded-lg pl-9 pr-4 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition-colors"
+              />
+            </div>
+
+            {/* 新增代码片段折叠面板 */}
+            {isAddingCustom && (
+              <div className="p-4 rounded-xl bg-[#0c1322] border border-indigo-500/40 shadow-lg space-y-3 flex-shrink-0 animate-in fade-in duration-150">
+                <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
+                  <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5">
+                    <Plus className="w-3.5 h-3.5" />
+                    {t('snippets_add')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsAddingCustom(false)}
+                    className="text-slate-400 hover:text-slate-200 text-xs cursor-pointer"
+                  >
+                    {t('cancel')}
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="col-span-2 space-y-1">
+                    <label className="text-xs text-slate-300 font-medium block">
+                      {t('snippets_title_label')}
+                    </label>
+                    <input
+                      type="text"
+                      placeholder={t('snippets_title_placeholder')}
+                      value={newTitle}
+                      onChange={(e) => setNewTitle(e.target.value)}
+                      className="w-full bg-[#080d1a] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div className="space-y-1 relative" ref={dropdownRef}>
+                    <label className="text-xs text-slate-300 font-medium block">
+                      {t('snippets_category_label')}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setIsCategoryDropdownOpen((prev) => !prev);
+                      }}
+                      className="w-full bg-[#080d1a] border border-slate-700/80 hover:border-slate-600 focus:border-indigo-500 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 flex items-center justify-between cursor-pointer transition-colors"
+                    >
+                      <span className="truncate">{categoryLabel(newCategory)}</span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                          isCategoryDropdownOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {isCategoryDropdownOpen && (
+                      <div
+                        role="menu"
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute left-0 right-0 top-full mt-1 z-50 bg-[#0b1120] border border-slate-700 rounded-lg shadow-2xl py-1 max-h-48 overflow-y-auto"
+                      >
+                        {categories
+                          .filter((c) => c !== '全部')
+                          .map((cat) => (
+                            <button
+                              key={cat}
+                              type="button"
+                              onClick={() => {
+                                setNewCategory(cat);
+                                setIsCategoryDropdownOpen(false);
+                              }}
+                              className={`w-full px-3 py-1.5 text-left text-xs transition-colors flex items-center justify-between cursor-pointer ${
+                                newCategory === cat
+                                  ? 'bg-indigo-600 text-white font-medium'
+                                  : 'text-slate-200 hover:bg-slate-800'
+                              }`}
+                            >
+                              <span>{categoryLabel(cat)}</span>
+                              {newCategory === cat && <Check className="w-3 h-3 text-white" />}
+                            </button>
+                          ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs text-slate-300 font-medium block">
+                    {t('snippets_command_label')}
+                  </label>
+                  <input
+                    type="text"
+                    placeholder={t('snippets_command_placeholder')}
+                    value={newCommand}
+                    onChange={(e) => setNewCommand(e.target.value)}
+                    className="w-full bg-[#080d1a] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs text-emerald-400 font-mono focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div className="grid grid-cols-4 gap-3 items-center">
+                  <div className="col-span-3 space-y-1">
+                    <input
+                      type="text"
+                      placeholder={t('snippets_description_placeholder')}
+                      value={newDescription}
+                      onChange={(e) => setNewDescription(e.target.value)}
+                      className="w-full bg-[#080d1a] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsAddingCustom(false)}
+                      className="px-3 py-1.5 rounded-lg text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      {t('cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveCustom}
+                      disabled={!newTitle.trim() || !newCommand.trim()}
+                      className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-medium cursor-pointer transition-colors shadow-xs"
+                    >
+                      {t('snippets_save')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 代码片段卡片列表 */}
+            <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 custom-scrollbar">
+              {filteredSnippets.length === 0 ? (
+                <div className="text-center py-16 text-slate-500 text-xs select-none">
+                  {t('snippets_no_results')}
+                </div>
+              ) : (
+                filteredSnippets.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-3.5 rounded-xl bg-[#0c1322] border border-slate-800/80 hover:border-slate-700/80 transition-all flex flex-col gap-2 group"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-semibold text-slate-200 text-xs">
+                            {localizedSnippet(item).title}
+                          </span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-800/90 text-indigo-300 border border-indigo-500/25 font-medium">
+                            {categoryLabel(item.category)}
+                          </span>
+                        </div>
+                        {localizedSnippet(item).description && (
+                          <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                            {localizedSnippet(item).description}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* 操作按钮组 */}
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyCommand(item.id, item.command)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
+                          title={t('snippets_copy_command')}
+                        >
+                          {copiedId === item.id ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onInsertCommand(item.command);
+                            onClose();
+                          }}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors cursor-pointer border border-slate-700/80"
+                          title={t('snippets_fill_terminal')}
+                        >
+                          <Terminal className="w-3 h-3 text-cyan-400" />
+                          <span>{t('snippets_fill_terminal')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onExecuteCommand(item.command);
+                            onClose();
+                          }}
+                          className="flex items-center gap-1 px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-xs"
+                          title={t('snippets_run_now')}
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                          <span>{t('snippets_run_now')}</span>
+                        </button>
+                        {item.id.startsWith('custom-') && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCustom(item.id)}
+                            className="p-1.5 rounded-lg text-rose-400/70 hover:text-rose-300 hover:bg-rose-950/50 transition-colors cursor-pointer"
+                            title={t('snippets_delete_custom')}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 命令代码块 */}
+                    <div className="bg-[#060a14] rounded-lg px-3 py-2 font-mono text-xs text-emerald-400 border border-slate-800/80 select-all overflow-x-auto whitespace-pre">
+                      {item.command}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </div>
 
-        {/* Snippet List */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
-          {filteredSnippets.length === 0 ? (
-            <div className="text-center py-12 text-slate-500 text-xs">
-              {t('snippets_no_results')}
-            </div>
-          ) : (
-            filteredSnippets.map((item) => (
-              <div
-                key={item.id}
-                className="p-3 rounded-lg bg-[#0e1424] border border-slate-800/90 hover:border-slate-700 transition-all flex flex-col gap-2 group"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-slate-200 text-xs">{localizedSnippet(item).title}</span>
-                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400 border border-slate-700/60">
-                        {categoryLabel(item.category)}
-                      </span>
-                    </div>
-                    {localizedSnippet(item).description && (
-                      <p className="text-[11px] text-slate-400 mt-0.5">{localizedSnippet(item).description}</p>
-                    )}
-                  </div>
-
-                  {/* Actions */}
-                  <div className="flex items-center gap-1.5 flex-shrink-0">
-                    <button
-                      onClick={() => handleCopyCommand(item.id, item.command)}
-                      className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
-                      title={t('snippets_copy_command')}
-                    >
-                      {copiedId === item.id ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-
-                    <button
-                      onClick={() => {
-                        onInsertCommand(item.command);
-                        onClose();
-                      }}
-                      className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition-colors cursor-pointer border border-slate-700/80"
-                      title={t('snippets_fill_terminal')}
-                    >
-                      <Terminal className="w-3 h-3 text-cyan-400" />
-                      <span>{t('snippets_fill_terminal')}</span>
-                    </button>
-
-                    <button
-                      onClick={() => {
-                        onExecuteCommand(item.command);
-                        onClose();
-                      }}
-                      className="flex items-center gap-1 px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium transition-colors cursor-pointer shadow-xs"
-                      title={t('snippets_run_now')}
-                    >
-                      <Play className="w-3 h-3 fill-current" />
-                      <span>{t('snippets_run_now')}</span>
-                    </button>
-
-                    {item.id.startsWith('custom-') && (
-                      <button
-                        onClick={() => handleDeleteCustom(item.id)}
-                        className="p-1 rounded text-rose-400/70 hover:text-rose-300 hover:bg-rose-950/50 transition-colors"
-                        title={t('snippets_delete_custom')}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Command text block */}
-                <div className="bg-[#060a14] rounded px-2.5 py-1.5 font-mono text-[11px] text-emerald-400/90 border border-slate-900 select-all overflow-x-auto whitespace-pre">
-                  {item.command}
-                </div>
-              </div>
-            ))
-          )}
+        {/* Footer */}
+        <div className="flex items-center justify-between px-6 py-3.5 border-t border-slate-800 flex-shrink-0 bg-[#070b14]/50 select-none">
+          <span className="text-xs text-slate-400 font-medium">
+            {lang === 'zh-CN'
+              ? `共 ${filteredSnippets.length} 个代码片段`
+              : `Total ${filteredSnippets.length} snippets`}
+          </span>
+          <button
+            onClick={onClose}
+            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors shadow-xs cursor-pointer"
+          >
+            {t('close')}
+          </button>
         </div>
       </div>
     </div>

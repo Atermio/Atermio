@@ -1150,6 +1150,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       parity: session.parity || null,
     } : null;
 
+    // 同步将命令录入内部历史栈，确保键盘 Up 键可立即调阅（无论是手动命令还是 AI 建议执行）
+    if (actualCmd && historyRef.current[historyRef.current.length - 1] !== actualCmd) {
+      historyRef.current.push(actualCmd);
+      historyIndexRef.current = historyRef.current.length;
+    }
+
+    // 同步写入原生终端系统历史（PowerShell PSReadLine / SSH ~/.bash_history）
+    invoke('append_native_command_history', {
+      session: remoteSession,
+      command: actualCmd,
+    }).catch(() => {});
+
     // 检查是否为全屏交互式命令（如 top, htop, watch, vim, nano, less, REPL 等）：启动真实 PTY
     if (isInteractiveCommand(actualCmd, session.type)) {
       const ptyId = `pty-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1223,7 +1235,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       },
     };
 
-    setBlocks((prev) => [...prev, newOutputBlock]);
+    if (isAiTriggered) {
+      const promptSnapshot = getFormattedPrompt();
+      const aiPromptBlock: StreamBlock = {
+        id: `ai-prompt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        type: 'user_prompt',
+        timestamp: Date.now(),
+        data: {
+          promptText: actualCmd,
+          promptPrefix: promptSnapshot,
+          isAiIntent: false,
+          isAiExecutedCmd: true,
+        },
+      };
+      setBlocks((prev) => [...prev, aiPromptBlock, newOutputBlock]);
+    } else {
+      setBlocks((prev) => [...prev, newOutputBlock]);
+    }
     setIsExecuting(true);
     // 毫秒级极速命令 (持久化 SSH 通道 <30ms) 绝不闪烁“正在执行”等待条，仅耗时 >400ms 的命令才渐显等待条与取消按钮
     const pendingTimer = setTimeout(() => {
@@ -1304,11 +1332,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
 
-      // 关键优化：对于像 cd /home、clear、export 等成功执行且原生无任何回显的纯目录/环境切换命令，不打印“(命令执行完成，无输出)”提示，完全还原原生 Linux 终端体验！
-      const isSilentSuccessCmd =
-        res.exit_code === 0 &&
-        !cleanOutput.trim() &&
-        /^(cd|pushd|popd|export|alias|unalias|true|:)(\s+.*)?$/.test(command.trim());
+      // 关键优化：对于像 cd /home、clear、export、mkdir 等执行成功且原生无输出的命令，绝不打印“(命令执行完成，无输出)”提示，完全还原原生终端体验！
+      const isSilentSuccessCmd = res.exit_code === 0 && !cleanOutput.trim();
 
       if (isSilentSuccessCmd) {
         if (isAutoLogEnabled()) {
@@ -1317,7 +1342,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
         setBlocks((prev) => prev.filter((b) => b.id !== outputBlockId));
         scrollToBottom(true);
-        return;
+        if (!isAiTriggered || !isAgentActive || (!autoReview && !aiConfig.agentMode)) {
+          return;
+        }
       }
 
       if (!cleanOutput.trim()) {
@@ -1326,7 +1353,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         } else if (res.exit_code !== 0) {
           cleanOutput = `[命令执行异常，退出码: ${res.exit_code}]`;
         } else {
-          cleanOutput = '(命令执行完成，无输出)';
+          cleanOutput = '';
         }
       }
 

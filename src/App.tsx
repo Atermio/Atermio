@@ -812,7 +812,9 @@ export function App() {
       {/* 顶部单独一栏经典菜单栏 (Dedicated Classic Menu Bar) */}
       <div
         onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
-        className="h-8 border-b flex items-center justify-between px-3 select-none flex-shrink-0 z-30"
+        className={`relative h-8 border-b flex items-center justify-between px-3 select-none flex-shrink-0 ${
+          openMenu || isSplitDropdownOpen ? 'z-50' : 'z-40'
+        }`}
         style={{
           backgroundColor: theme.ui.topbarBg,
           borderColor: theme.ui.borderColor,
@@ -843,6 +845,8 @@ export function App() {
 
             {openMenu === 'session' && (
               <div
+                onClick={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
                 className="absolute left-0 top-full mt-1 w-64 rounded-xl shadow-2xl py-1.5 z-50 animate-in fade-in-50 zoom-in-95 border backdrop-blur-md"
                 style={{
                   backgroundColor: theme.isLight ? '#ffffff' : '#0f1523',
@@ -951,6 +955,8 @@ export function App() {
 
             {openMenu === 'view' && (
               <div
+                onClick={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
                 className="absolute left-0 top-full mt-1 w-64 rounded-xl shadow-2xl py-1.5 z-50 animate-in fade-in-50 zoom-in-95 border backdrop-blur-md"
                 style={{
                   backgroundColor: theme.isLight ? '#ffffff' : '#0f1523',
@@ -1076,6 +1082,8 @@ export function App() {
 
             {openMenu === 'settings' && (
               <div
+                onClick={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
                 className="absolute left-0 top-full mt-1 w-60 rounded-xl shadow-2xl py-1.5 z-50 animate-in fade-in-50 zoom-in-95 border backdrop-blur-md"
                 style={{
                   backgroundColor: theme.isLight ? '#ffffff' : '#0f1523',
@@ -1127,6 +1135,8 @@ export function App() {
 
             {openMenu === 'help' && (
               <div
+                onClick={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
                 className="absolute left-0 top-full mt-1 w-56 rounded-xl shadow-2xl py-1.5 z-50 animate-in fade-in-50 zoom-in-95 border backdrop-blur-md"
                 style={{
                   backgroundColor: theme.isLight ? '#ffffff' : '#0f1523',
@@ -1207,7 +1217,15 @@ export function App() {
             </button>
 
             {isSplitDropdownOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-36 bg-[#0f1523] border border-slate-700/80 rounded-lg shadow-2xl py-1 z-50 animate-in fade-in-50 zoom-in-95 backdrop-blur-md">
+              <div
+                onClick={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="absolute right-0 top-full mt-1.5 w-36 bg-[#0f1523] border border-slate-700/80 rounded-lg shadow-2xl py-1 z-50 animate-in fade-in-50 zoom-in-95 backdrop-blur-md"
+                style={{
+                  backgroundColor: theme.isLight ? '#ffffff' : '#0f1523',
+                  borderColor: theme.ui.borderColor,
+                }}
+              >
                 <button
                   type="button"
                   onClick={() => {

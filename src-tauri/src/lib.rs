@@ -725,6 +725,49 @@ async fn get_session_system_metrics(
 #[tauri::command]
 async fn stop_session_monitor(session_id: String) -> Result<(), String> {
     remote::stop_session_monitor(&session_id);
+    close_session_log_internal(&session_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn close_session_log(session_id: String) -> Result<(), String> {
+    close_session_log_internal(&session_id);
+    Ok(())
+}
+
+fn close_session_log_internal(session_id: &str) {
+    let mut guard = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(session_id);
+    }
+}
+
+#[tauri::command]
+async fn append_native_command_history(
+    session: Option<remote::RemoteSessionConfig>,
+    command: String,
+) -> Result<(), String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains("__AITERMINAL_") {
+        return Ok(());
+    }
+    if let Some(ref sess) = session {
+        if sess.session_type == "ssh" {
+            let sess_clone = sess.clone();
+            let cmd_clone = trimmed.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let escaped = cmd_clone.replace('\'', "'\\''");
+                let probe_cmd = format!(
+                    "history -s '{}' 2>/dev/null; printf '%s\\n' '{}' >> \"${{HISTFILE:-$HOME/.bash_history}}\" 2>/dev/null",
+                    escaped, escaped
+                );
+                let _ = remote::run_ssh_quick_probe(&sess_clone, &probe_cmd, None);
+            })
+            .await;
+            return Ok(());
+        }
+    }
+    remote::append_local_system_history(trimmed);
     Ok(())
 }
 
@@ -809,6 +852,9 @@ fn resolve_log_dir(custom_dir: Option<String>) -> Result<std::path::PathBuf, Str
     }
 }
 
+static SESSION_LOG_FILES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
 #[tauri::command]
 fn get_default_log_dir() -> Result<String, String> {
     resolve_log_dir(None).map(|p| p.to_string_lossy().to_string())
@@ -834,10 +880,33 @@ fn append_session_log(
         .as_secs();
     let (date_str, time_str) = epoch_secs_to_datetime_str(now_secs);
 
-    let clean_target = host.as_deref().unwrap_or(&session_name);
-    let clean_name = sanitize_log_filename(clean_target);
-    let filename = format!("{}_{}.log", clean_name, date_str);
-    let file_path = log_dir.join(filename);
+    // 关键设计：每一次会话（根据唯一 session_id）单独分配一个独立的日志文件！
+    // 同一会话生命周期内的多次命令追加到该会话的专属日志中；关闭后再打开的新会话则自动创建新日志文件，杜绝合并混淆！
+    let filename = {
+        let mut guard = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(existing) = map.get(&session_id) {
+            existing.clone()
+        } else {
+            let time_file_str = time_str.replace(':', "-");
+            let clean_target = host.as_deref().unwrap_or(&session_name);
+            let clean_name = sanitize_log_filename(clean_target);
+            let candidate = format!("{}_{}_{}.log", clean_name, date_str, time_file_str);
+            let final_name = if log_dir.join(&candidate).exists() {
+                let short_id: String = session_id
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .take(6)
+                    .collect();
+                format!("{}_{}_{}_{}.log", clean_name, date_str, time_file_str, short_id)
+            } else {
+                candidate
+            };
+            map.insert(session_id.clone(), final_name.clone());
+            final_name
+        }
+    };
+    let file_path = log_dir.join(&filename);
 
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -849,7 +918,6 @@ fn append_session_log(
     let formatted_chunk = format!("[{}] {}\n", time_str, content.trim_end());
     file.write_all(formatted_chunk.as_bytes())
         .map_err(|e| format!("写入日志失败: {}", e))?;
-    let _ = session_id;
     Ok(())
 }
 
@@ -1105,6 +1173,8 @@ pub fn run() {
             show_main_window,
             get_default_log_dir,
             append_session_log,
+            close_session_log,
+            append_native_command_history,
             list_session_logs,
             list_all_session_logs,
             read_session_log_content,

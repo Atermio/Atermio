@@ -812,7 +812,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onDoubleClick={() => {
           setSidebarWidth(256);
         }}
-        className={`absolute top-0 -right-1 w-2.5 h-full cursor-col-resize z-30 flex items-center justify-center transition-colors group ${
+        className={`absolute top-0 -right-1 w-2.5 h-full cursor-col-resize z-10 flex items-center justify-center transition-colors group ${
           isDragging ? 'bg-indigo-500/80 shadow-[0_0_8px_rgba(99,102,241,0.6)]' : 'hover:bg-indigo-500/35'
         }`}
         title={t('sidebar_drag_tip')}
