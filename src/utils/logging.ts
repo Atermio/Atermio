@@ -8,6 +8,7 @@ export interface LogFileInfo {
 }
 
 const STORAGE_KEY_AUTO_LOG = 'aiterminal_auto_log';
+const STORAGE_KEY_AUTO_LOG_AI = 'aiterminal_auto_log_ai';
 const STORAGE_KEY_LOG_DIR = 'aiterminal_log_dir';
 
 export function isAutoLogEnabled(): boolean {
@@ -17,6 +18,15 @@ export function isAutoLogEnabled(): boolean {
 
 export function setAutoLogEnabled(enabled: boolean) {
   localStorage.setItem(STORAGE_KEY_AUTO_LOG, String(enabled));
+}
+
+export function isAutoLogAiEnabled(): boolean {
+  const val = localStorage.getItem(STORAGE_KEY_AUTO_LOG_AI);
+  return val === null ? true : val === 'true';
+}
+
+export function setAutoLogAiEnabled(enabled: boolean) {
+  localStorage.setItem(STORAGE_KEY_AUTO_LOG_AI, String(enabled));
 }
 
 export function getCustomLogDir(): string {

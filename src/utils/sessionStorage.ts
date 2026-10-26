@@ -7,8 +7,8 @@ const STORAGE_KEY_CUSTOM_DATA_DIR = 'aiterminal_custom_data_dir';
 const ENC_PREFIX = 'enc:v1:';
 
 /**
- * 本地持久化敏感凭据混淆与密文保护
- * 防止在 localStorage 中以直接明文形式暴露服务器密码
+ * Persistent sensitive credential obfuscation and protection
+ * Prevents exposing plaintext server credentials in localStorage
  */
 export function encryptSecret(secret: string): string {
   if (!secret) return secret;
@@ -99,7 +99,7 @@ export function getSavedGroups(): SessionGroup[] {
       }
     }
   } catch (err) {
-    console.error('加载分组失败:', err);
+    console.error('Failed to load groups:', err);
   }
   saveGroups(DEFAULT_GROUPS);
   return DEFAULT_GROUPS;
@@ -109,16 +109,17 @@ export function saveGroups(groups: SessionGroup[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_GROUPS, JSON.stringify(groups));
   } catch (err) {
-    console.error('保存分组失败:', err);
+    console.error('Failed to save groups:', err);
   }
 }
 
-export function addGroup(name: string): SessionGroup {
+export function addGroup(name: string, parentId?: string | null): SessionGroup {
   const groups = getSavedGroups();
   const newGroup: SessionGroup = {
     id: `group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: name.trim() || '新建分组',
     collapsed: false,
+    parentId: parentId || null,
   };
   groups.push(newGroup);
   saveGroups(groups);
@@ -144,12 +145,45 @@ export function toggleGroupCollapse(id: string): void {
 }
 
 export function deleteGroup(id: string): void {
-  const groups = getSavedGroups().filter((g) => g.id !== id);
-  saveGroups(groups);
-  // 将该分组下的会话移入默认分组
+  const groups = getSavedGroups();
+  // Recursively collect group and descendant IDs
+  const toDelete = new Set<string>([id]);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const g of groups) {
+      if (g.parentId && toDelete.has(g.parentId) && !toDelete.has(g.id)) {
+        toDelete.add(g.id);
+        added = true;
+      }
+    }
+  }
+
+  const remaining = groups.filter((g) => !toDelete.has(g.id));
+  saveGroups(remaining);
+
+  // Relocate sessions in deleted groups to default group
   const sessions = getSavedSessions();
-  const updated = sessions.map((s) => (s.groupId === id ? { ...s, groupId: 'default' } : s));
+  const updated = sessions.map((s) => (s.groupId && toDelete.has(s.groupId) ? { ...s, groupId: 'default' } : s));
   saveAllSessions(updated);
+}
+
+/**
+ * Returns full breadcrumb path of nested groups (e.g. Production / Web / Gateway)
+ */
+export function getGroupFullPath(groupId: string, allGroups: SessionGroup[]): string {
+  const groupMap = new Map(allGroups.map((g) => [g.id, g]));
+  const names: string[] = [];
+  let current: SessionGroup | undefined = groupMap.get(groupId);
+  const visited = new Set<string>();
+
+  while (current && !visited.has(current.id)) {
+    visited.add(current.id);
+    names.unshift(current.name);
+    current = current.parentId ? groupMap.get(current.parentId) : undefined;
+  }
+
+  return names.join(' / ') || '默认分组';
 }
 
 export function getSavedSessions(): SavedSession[] {
@@ -165,7 +199,7 @@ export function getSavedSessions(): SavedSession[] {
       }
     }
   } catch (err) {
-    console.error('加载保存的会话失败:', err);
+    console.error('Failed to load saved sessions:', err);
   }
   saveAllSessions(DEFAULT_SAVED_SESSIONS);
   return DEFAULT_SAVED_SESSIONS;
@@ -179,7 +213,7 @@ export function saveAllSessions(sessions: SavedSession[]): void {
     }));
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(secured));
   } catch (err) {
-    console.error('持久化会话失败:', err);
+    console.error('Failed to persist sessions:', err);
   }
 }
 

@@ -31,12 +31,12 @@ fn write_pty(state: State<'_, PtyManager>, id: String, data: String) -> Result<(
     state.write(&id, &data)
 }
 
-/// 将字符串安全包裹为 POSIX shell 单引号字面量
+/// Safely wraps a string into POSIX shell single-quoted literal
 pub fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// 解析系统可用的 OpenSSH 客户端完整路径（尤其针对 Windows ConPTY 环境，直接调用系统完整路径杜绝寻址失败）
+/// Resolves full path to system OpenSSH client binary
 pub fn resolve_ssh_binary() -> String {
     #[cfg(target_os = "windows")]
     {
@@ -48,7 +48,7 @@ pub fn resolve_ssh_binary() -> String {
     "ssh".to_string()
 }
 
-/// 构建运行交互式 SSH PTY 时的命令行与环境变量
+/// Builds command line and environment variables for interactive SSH PTY
 pub fn build_ssh_pty_args_and_envs(
     sess: &remote::RemoteSessionConfig,
     remote_cmd: &str,
@@ -154,7 +154,7 @@ pub fn build_ssh_pty_args_and_envs(
 }
 
 
-/// 后台预热 SSH 交互式 PTY 通道
+/// Warms up interactive SSH PTY channel in background
 #[tauri::command]
 fn prewarm_interactive_session(
     app: AppHandle,
@@ -170,9 +170,9 @@ fn prewarm_interactive_session(
     }
 }
 
-/// 在真实伪终端中运行全屏 / 交互式命令（top、htop、watch、vim、less、man、python REPL、mysql 等）
-/// - SSH 会话：优先申领已建立的活跃 PTY 通道，与 MobaXterm 一致极速响应；无预热时极速直连
-/// - 本地会话：在本机伪终端 (ConPTY / Unix PTY) 中运行
+/// Runs interactive fullscreen programs in real pseudo terminal (top, vim, watch, less, etc.)
+/// - SSH session: attempts to acquire warmed PTY channel for instant startup
+/// - Local session: runs in host pseudo-terminal (ConPTY / Unix PTY)
 #[tauri::command]
 fn spawn_interactive_command(
     app: AppHandle,
@@ -211,8 +211,8 @@ fn spawn_interactive_command(
             || trimmed_cmd.starts_with("sudo -s ")
             || trimmed_cmd.starts_with("sudo ssh ");
 
-        // 关键性能跃迁：优先申领后台已预热好的活跃 SSH PTY 通道（用于 vim, more, less, top 等本地工具）
-        // 关键安全隔离：对于 ssh / telnet / su 等远程嵌套连接，绝不复用本地预热通道，必须建立独立干净的专有通道直接 exec！
+        // Acquire warmed SSH PTY channel if available for instant startup
+        // Isolation: do not reuse warmed channel for nested ssh/telnet/su sessions; create dedicated clean channel
         if !is_nested_session && state.try_claim_standby_pty(
             app.clone(),
             &session_key,
@@ -222,7 +222,7 @@ fn spawn_interactive_command(
             cols,
             rows,
         ) {
-            // 申领成功后立即在后台异步触发下一条预热长连接，确保用户后续多次运行 vim 同样极速
+            // Immediately trigger next background warmup connection for subsequent commands
             let app_prewarm = app.clone();
             let state_prewarm = state.inner().clone();
             let sess_prewarm = sess.clone();
@@ -236,13 +236,13 @@ fn spawn_interactive_command(
             return Ok(());
         }
 
-        // 嵌套会话或预热未命中分支：直接建立原生独占 PTY 通道直接 exec 执行
+        // Fallback branch: establish native dedicated PTY channel and exec
         let remote_cmd = if is_nested_session {
-            // 关键机制：对于 ssh root@10.0.1.14 等嵌套连接，绝不能拼接带有分号的复合语句或 stty 命令，
-            // 否则在非交互子 shell 环境下 inner ssh 无法获得终端前台进程组控制权，引发内核 SIGTTIN/SIGTTOU 导致光标闪烁无任何回显！
-            // 必须直接使用 exec env ... 替换子进程，使 inner ssh 成为当前 PTY 真实的前台进程组长，原生接管密码提示符与全键盘交互！
+            // Inner ssh requires direct foreground process group ownership; avoid chained compound statements
+            // Chained subshells cause kernel SIGTTIN/SIGTTOU without proper foreground control
+            // Use exec env to replace child process so inner ssh directly handles terminal prompts
             let mut effective_cmd = trimmed_cmd.to_string();
-            // 针对 SSH 命令：注入极速优化参数，避免 GSSAPI/Kerberos 搜寻、DNS 反解超时、DSCP 队列停顿等导致卡顿
+            // Inject SSH performance optimization flags (disable GSSAPI/DNS reverse lookup delays)
             if trimmed_cmd.starts_with("ssh ") || trimmed_cmd == "ssh" || trimmed_cmd.starts_with("sudo ssh ") {
                 let mut fast_opts = String::new();
                 if !trimmed_cmd.contains("ConnectTimeout") {
@@ -326,7 +326,7 @@ fn spawn_interactive_command(
 
     }
 
-    // 本地会话：使用 cmd.exe /c 毫秒级直接执行命令，避免 powershell.exe 冷启动耗时
+    // Local session: use fast shell invocation to avoid cold-start overhead
     remote::append_local_system_history(&command);
     let local_cwd = cwd
         .filter(|d| !d.trim().is_empty() && d.trim() != "~")
@@ -347,7 +347,7 @@ fn spawn_interactive_command(
     state.spawn_program(app, id, cols, rows, program, args, envs, local_cwd, None)
 }
 
-/// 前端首帧渲染完成后再显示主窗口，彻底消除启动时的白屏 / 黑屏闪烁
+/// Displays main window after first frame renders to eliminate startup flicker
 #[tauri::command]
 fn show_main_window(app: AppHandle) {
     use tauri::Manager;
@@ -386,8 +386,9 @@ async fn ask_ai(
     model: Option<String>,
     system_prompt: Option<String>,
     environment: Option<String>,
+    language: Option<String>,
 ) -> Result<AiSuggestion, String> {
-    AiEngine::generate_suggestion(&prompt, &context, api_key, base_url, model, system_prompt, environment).await
+    AiEngine::generate_suggestion(&prompt, &context, api_key, base_url, model, system_prompt, environment, language).await
 }
 
 #[tauri::command]
@@ -400,8 +401,9 @@ async fn review_command_execution(
     model: Option<String>,
     system_prompt: Option<String>,
     environment: Option<String>,
+    language: Option<String>,
 ) -> Result<ExecutionReview, String> {
-    AiEngine::review_execution(&goal, &command, &output, api_key, base_url, model, system_prompt, environment).await
+    AiEngine::review_execution(&goal, &command, &output, api_key, base_url, model, system_prompt, environment, language).await
 }
 
 #[tauri::command]
@@ -545,7 +547,7 @@ async fn execute_system_command(
         )
     })
     .await
-    .map_err(|e| format!("执行任务发生异常: {}", e))??;
+    .map_err(|e| format!("Task execution error: {}", e))??;
 
     state.clear_cancelled(&exec_id_for_cleanup);
 
@@ -578,7 +580,7 @@ async fn get_tab_completions(
         completion::complete_input(&input, cursor_pos, cwd, session.as_ref())
     })
     .await
-    .map_err(|e| format!("Tab 补全执行失败: {}", e))
+    .map_err(|e| format!("Tab completion failed: {}", e))
 }
 
 #[tauri::command]
@@ -616,7 +618,7 @@ async fn execute_session_command(
                     )
                 })
                 .await
-                .map_err(|e| format!("串口异步任务执行失败: {}", e))??;
+                .map_err(|e| format!("Serial async task failed: {}", e))??;
 
                 return Ok(CommandOutputResult {
                     stdout: res.stdout,
@@ -643,7 +645,7 @@ async fn execute_session_command(
                     )
                 })
                 .await
-                .map_err(|e| format!("Telnet 异步任务执行失败: {}", e))??;
+                .map_err(|e| format!("Telnet async task failed: {}", e))??;
 
                 return Ok(CommandOutputResult {
                     stdout: res.stdout,
@@ -684,7 +686,7 @@ async fn execute_session_command(
                     )
                 })
                 .await
-                .map_err(|e| format!("SSH 异步任务执行失败: {}", e))??;
+                .map_err(|e| format!("SSH async task failed: {}", e))??;
 
                 state.clear_cancelled(&exec_id_for_cleanup);
 
@@ -701,7 +703,7 @@ async fn execute_session_command(
         }
     }
 
-    // 本地默认直接走 execute_system_command
+    // Local session execution fallback
     execute_system_command(app, state, execution_id, command, cwd).await
 }
 
@@ -716,7 +718,7 @@ async fn get_session_system_metrics(
                 remote::get_or_create_session_metrics(&sess_clone)
             })
             .await
-            .map_err(|e| format!("查询系统监控异常: {}", e))?;
+            .map_err(|e| format!("System monitor query error: {}", e))?;
         }
     }
     Ok(remote::get_local_system_metrics())
@@ -780,7 +782,7 @@ async fn reconnect_ssh_session(
         remote::reconnect_ssh_session(&session, cwd.as_deref())
     })
     .await
-    .map_err(|e| format!("重连任务执行异常: {}", e))?
+    .map_err(|e| format!("Reconnect task error: {}", e))?
 }
 
 #[tauri::command]
@@ -791,12 +793,12 @@ async fn get_session_command_history(
         remote::get_session_command_history(session.as_ref())
     })
     .await
-    .map_err(|e| format!("读取原生历史命令失败: {}", e))
+    .map_err(|e| format!("Failed to read native command history: {}", e))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 // ==========================================
-// 会话日志持久化存储与管理
+// Session log persistent storage and management
 // ==========================================
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -872,7 +874,7 @@ fn append_session_log(
         return Ok(());
     }
     let log_dir = resolve_log_dir(custom_dir)?;
-    std::fs::create_dir_all(&log_dir).map_err(|e| format!("无法创建日志目录: {}", e))?;
+    std::fs::create_dir_all(&log_dir).map_err(|e| format!("Failed to create log directory: {}", e))?;
 
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -880,8 +882,8 @@ fn append_session_log(
         .as_secs();
     let (date_str, time_str) = epoch_secs_to_datetime_str(now_secs);
 
-    // 关键设计：每一次会话（根据唯一 session_id）单独分配一个独立的日志文件！
-    // 同一会话生命周期内的多次命令追加到该会话的专属日志中；关闭后再打开的新会话则自动创建新日志文件，杜绝合并混淆！
+    // Each session has its own independent log file based on session_id
+    // Commands within session lifetime append to dedicated file; new sessions create new log files
     let filename = {
         let mut guard = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(std::collections::HashMap::new);
@@ -912,12 +914,12 @@ fn append_session_log(
         .create(true)
         .append(true)
         .open(&file_path)
-        .map_err(|e| format!("无法打开日志文件: {}", e))?;
+        .map_err(|e| format!("Failed to open log file: {}", e))?;
 
     use std::io::Write;
     let formatted_chunk = format!("[{}] {}\n", time_str, content.trim_end());
     file.write_all(formatted_chunk.as_bytes())
-        .map_err(|e| format!("写入日志失败: {}", e))?;
+        .map_err(|e| format!("Failed to write log file: {}", e))?;
     Ok(())
 }
 
@@ -937,7 +939,7 @@ fn list_session_logs(
     let name_prefix = sanitize_log_filename(&session_name).to_lowercase();
     let id_clean = sanitize_log_filename(&session_id).to_lowercase();
 
-    // 检查是否为本地终端会话 (host 为空，或者名称/ID包含 local / 本地 / powershell)
+    // Check if session is local terminal
     let is_local_session = host.as_deref().map(|h| h.trim().is_empty()).unwrap_or(true)
         && (name_prefix.contains("local")
             || name_prefix.contains("本地")
@@ -1018,9 +1020,9 @@ fn list_all_session_logs(custom_dir: Option<String>) -> Result<Vec<LogFileInfo>,
 fn read_session_log_content(path: String, max_bytes: Option<usize>) -> Result<String, String> {
     let p = std::path::Path::new(&path);
     if !p.is_file() {
-        return Err("日志文件不存在".to_string());
+        return Err("Log file does not exist".to_string());
     }
-    let mut file = std::fs::File::open(p).map_err(|e| format!("无法打开日志文件: {}", e))?;
+    let mut file = std::fs::File::open(p).map_err(|e| format!("Failed to open log file: {}", e))?;
     use std::io::Read;
     let limit = max_bytes.unwrap_or(1024 * 1024);
     let mut buf = Vec::new();
@@ -1032,7 +1034,7 @@ fn read_session_log_content(path: String, max_bytes: Option<usize>) -> Result<St
 fn delete_session_log(path: String) -> Result<(), String> {
     let p = std::path::Path::new(&path);
     if p.is_file() {
-        std::fs::remove_file(p).map_err(|e| format!("删除日志失败: {}", e))?;
+        std::fs::remove_file(p).map_err(|e| format!("Failed to delete log file: {}", e))?;
     }
     Ok(())
 }
@@ -1040,7 +1042,7 @@ fn delete_session_log(path: String) -> Result<(), String> {
 #[tauri::command]
 fn open_log_folder(path: Option<String>) -> Result<(), String> {
     let target_dir = resolve_log_dir(path)?;
-    std::fs::create_dir_all(&target_dir).map_err(|e| format!("无法创建日志目录: {}", e))?;
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("Failed to create log directory: {}", e))?;
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("explorer.exe")
@@ -1065,7 +1067,7 @@ fn pick_log_directory() -> Result<Option<String>, String> {
         let ps_cmd = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.FolderBrowserDialog
-$d.Description = "选择 AITerminal 会话日志保存目录"
+$d.Description = "Select AITerminal Session Log Directory"
 if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $d.SelectedPath
 }
@@ -1073,7 +1075,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         let output = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", ps_cmd])
             .output()
-            .map_err(|e| format!("无法调用目录选择框: {}", e))?;
+            .map_err(|e| format!("Failed to open directory picker: {}", e))?;
         let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !res.is_empty() && std::path::Path::new(&res).is_dir() {
             return Ok(Some(res));

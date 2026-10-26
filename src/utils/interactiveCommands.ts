@@ -1,12 +1,12 @@
 /**
- * 判断命令是否必须运行在真实 TTY（伪终端）中才能与原生终端表现一致。
+ * Determines if a command must run in real PTY for native interactive behavior.
  *
- * 这类命令会使用备用屏幕 (alternate screen)、光标定位、原始键盘输入等终端能力，
- * 在普通管道模式下要么直接报错（如 top: failed tty get），要么排版错乱/无法交互。
- * 命中后将交由 xterm.js + PTY 接管，行为与原生 Linux 终端完全一致。
+ * These programs require alternate screen buffer, raw input, or cursor positioning.
+ * Standard pipe execution causes errors (e.g. top: failed tty get) or broken layouts.
+ * Handled directly by xterm.js + PTY.
  */
 
-// 全屏 / 动态看板类独占程序
+// Full-screen / dynamic dashboard programs
 const FULLSCREEN_PROGRAMS = new Set([
   'top', 'htop', 'atop', 'btop', 'bpytop', 'gtop', 'glances', 'nmon', 'iotop', 'iftop',
   'nload', 'nethogs', 'bmon', 'slurm', 'powertop',
@@ -19,12 +19,12 @@ const FULLSCREEN_PROGRAMS = new Set([
   'dialog', 'whiptail', 'sl', 'cmatrix',
 ]);
 
-// 分页浏览类程序（单独运行或作为管道末端均需 TTY）
+// Pager programs (more, less, etc.)
 const PAGER_PROGRAMS = new Set([
   'more', 'less', 'most', 'man', 'info', 'pinfo', 'fzf', 'peco',
 ]);
 
-// 远程登录与连接类程序
+// Remote login and connection utilities
 const REMOTE_PROGRAMS = new Set([
   'ssh', 'telnet', 'sftp', 'ftp', 'lftp', 'mosh', 'rlogin', 'rsh', 'minicom', 'picocom',
 ]);

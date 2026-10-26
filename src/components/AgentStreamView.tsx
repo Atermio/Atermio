@@ -9,14 +9,14 @@ import { isInteractiveCommand } from '../utils/interactiveCommands';
 import { InteractiveTerminal } from './InteractiveTerminal';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle } from 'lucide-react';
+import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles } from 'lucide-react';
 import { RemoteStatusBar } from './RemoteStatusBar';
-import { isAutoLogEnabled, appendSessionLog } from '../utils/logging';
+import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 
-// 独立微组件：耗时秒表仅自刷新自身徽章，杜绝高频刷新导致整个视口全量重渲染与闪屏
+// Stopwatch badge component to avoid full viewport re-renders
 interface RunningCommandBadgeProps {
   command?: string;
   hasOutput: boolean;
@@ -137,12 +137,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return 'idle';
   });
 
-  // 命令取消防重锁与单次自动就绪连接锁
+  // Command cancellation and connection lock flags
   const isCancellingRef = useRef<boolean>(false);
   const hasConnectedOnceRef = useRef<boolean>(false);
   const lastConnectNonceRef = useRef<number | undefined>(session.connectNonce);
 
-  // 保证终端取消提示为唯一的 ^C，且若底层流中已在中断位置（如 ping 统计信息上方）输出了 ^C，则保持原生位置不再在末尾重复追加
+  // Deduplicate SIGINT ^C indicator in terminal output
   const appendCtrlC = (currentText: string | undefined): string => {
     const trimmed = (currentText || '').replace(/^\r?\n+/, '').trimEnd();
     if (!trimmed) return '^C';
@@ -150,7 +150,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return `${trimmed}\n^C`;
   };
 
-  // 当前工作目录与远程主机名（支持 cd 目录持久化及原生 [user@hostname dir]# 提示符）
+  const isCommandNotFoundOutput = (out?: string): boolean => {
+    if (!out) return false;
+    return (
+      out.includes('CommandNotFoundException') ||
+      out.includes('command not found') ||
+      out.includes('无法将') ||
+      out.includes('is not recognized as an internal or external command') ||
+      out.includes('Unknown command')
+    );
+  };
+
+  // Current working directory and remote hostname state
   const [currentCwd, setCurrentCwd] = useState<string>('~');
   const [remoteHostname, setRemoteHostname] = useState<string>('');
   const [disconnectReason, setDisconnectReason] = useState<string | null>(null);
@@ -158,7 +169,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [reconnectTrigger, setReconnectTrigger] = useState<number>(0);
   const hasAppendedTimeoutNoticeRef = useRef<boolean>(false);
 
-  // 标签页激活切换时，自动回滚到底部并聚焦输入框
+  // Scroll to bottom and focus input on tab activation
   useEffect(() => {
     if (isActive) {
       scrollToBottom(true);
@@ -187,20 +198,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     if (session.type === 'ssh' || session.type === 'telnet') {
       if (!initialUser) {
-        // 未填写登录用户名时绝不默认填 root，而是交由终端标准 login as: 提示符由用户输入
+        // Prompt user for login username when none is specified
         setLoginPromptStage('need_user');
         onUpdateSessionStatus?.('connecting');
         return;
       }
       const needsPass = session.authType !== 'key' && !initialPass;
       if (needsPass) {
-        // 未提供密码，等待用户在终端中输入密码（由远方原生格式作为提示符，不自造多余文字）
+        // Prompt user for password when auth requires it
         setLoginPromptStage('need_password');
         onUpdateSessionStatus?.('connecting');
         return;
       }
 
-      // 已配置密码或密钥认证的会话：在打开或编辑保存并连接时自动连接并输出官方就绪横幅
+      // Auto-connect configured sessions on open
       if (!hasConnectedOnceRef.current) {
         hasConnectedOnceRef.current = true;
         setLoginPromptStage('idle');
@@ -213,9 +224,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     loadNativeCommandHistory(null);
   }, [session.id, session.connectNonce]);
 
-  // 全局键盘监听：
-  // 1. Ctrl+C：确保在流式命令持续执行期间（如持续 ping、tail -f、长耗时任务），无论焦点在何处按 Ctrl+C 都能立即中断命令并保留已输出内容！
-  // 2. Ctrl+E / Shift+End：当在终端输出区有选区时，一键快速向后扩展选中到当前块或整个缓冲区末尾！
+  // Global keyboard listener：
+  // 1. Ctrl+C: Cancel running streaming command immediately
+  // 2. Ctrl+E / Shift+End: Extend text selection to end of buffer
   useEffect(() => {
     const onGlobalKeyDown = (ev: KeyboardEvent) => {
       if ((ev.ctrlKey || ev.metaKey) && (ev.key === 'c' || ev.key === 'C')) {
@@ -236,7 +247,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           );
           return;
         }
-        // 如果用户没有选中文本要复制，则 Ctrl+C 立即作为终端 SIGINT 中断当前运行中的命令
+        // Pass Ctrl+C as SIGINT when no text is selected
         if (!sel && runningExecutionIdRef.current && !isCancellingRef.current) {
           ev.preventDefault();
           handleCancelExecution(runningExecutionIdRef.current);
@@ -658,7 +669,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [input]);
 
-  // 粘贴文本至终端输入框（智能光标定位或追加）
+  // Paste text至终端输入框（智能光标定位或追加）
   const pasteTextToInput = (text: string) => {
     if (!text) return;
     if (inputRef.current) {
@@ -1332,7 +1343,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
 
-      // 关键优化：对于像 cd /home、clear、export、mkdir 等执行成功且原生无输出的命令，绝不打印“(命令执行完成，无输出)”提示，完全还原原生终端体验！
+      // Suppress empty output notices on successful silent commands like cd or mkdir
       const isSilentSuccessCmd = res.exit_code === 0 && !cleanOutput.trim();
 
       if (isSilentSuccessCmd) {
@@ -1357,7 +1368,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
 
-      // 更新输出结果
+      // Update command output result
       setBlocks((prev) =>
         prev.map((b) => {
           if (b.id !== outputBlockId) return b;
@@ -1375,7 +1386,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         })
       );
 
-      // 关键：命令执行完成后强制滚动到底部，确保完整输出立即可见
+      // Scroll to bottom upon command completion
       scrollToBottom(true);
 
       if (isAutoLogEnabled()) {
@@ -1383,8 +1394,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
       }
 
-      // AI 复盘诊断：仅在主动调用 AI、自然语言交互或处于 Agent 自动化排障任务时触发！
-      // 常规 shell 命令 (dir, ls, ping 等) 绝不触发 AI 复盘！
+      // AI review triggered for AI tasks or automated troubleshooting
+      // Standard shell commands do not trigger AI review
       if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode)) {
         setIsAiReviewing(true);
         const reviewToken = ++aiOperationTokenRef.current;
@@ -1404,13 +1415,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             model: aiConfig.model ? aiConfig.model.trim() : null,
             systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
             environment: getEnvironmentDescription(),
+            language: lang,
           });
 
           if (reviewToken !== aiOperationTokenRef.current) return;
 
           const rev: ExecutionReview = masker ? masker.restoreReview(rawRev) : rawRev;
 
-          // 添加 5 列指标表格与诊断建议卡片
+          if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
+            const reviewLog = `[${new Date().toLocaleTimeString()}] [AI 诊断复盘 / AI Review]\n总结: ${rev.summary}\n${rev.recommendation ? `建议: ${rev.recommendation}\n` : ''}${rev.next_command ? `下一步建议命令: ${rev.next_command}\n` : ''}`;
+            appendSessionLog(session.id, session.name || session.host || session.type, session.host, reviewLog).catch(() => {});
+          }
+
+          // Append metrics table and recommendation card
           const reviewBlockId = `review-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
           setBlocks((prev) => [
             ...prev,
@@ -1473,13 +1490,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 提交输入
-  const handleSubmit = async () => {
+  // Submit input (支持传入指定文本与强制触发 AI)
+  const handleSubmit = async (overrideText?: string, forceAi?: boolean) => {
     if (isExecuting || isAiThinking || isAiReviewing || loginPromptStage === 'authenticating') return;
 
-    // 交互式登录：输入用户名阶段
+    // Interactive login: username input stage
     if (loginPromptStage === 'need_user') {
-      const enteredUser = input.trim();
+      const enteredUser = (overrideText !== undefined ? overrideText : input).trim();
       if (!enteredUser) return;
       setInput('');
       setRuntimeUser(enteredUser);
@@ -1509,9 +1526,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // 交互式登录：输入密码阶段
+    // Interactive login: password input stage
     if (loginPromptStage === 'need_password') {
-      const enteredPass = input;
+      const enteredPass = overrideText !== undefined ? overrideText : input;
       setInput('');
       setRuntimePassword(enteredPass);
       const effectiveU = runtimeUser || session.user || 'root';
@@ -1535,10 +1552,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    const raw = input.trim();
+    const raw = (overrideText !== undefined ? overrideText : input).trim();
     const promptSnapshot = getFormattedPrompt();
 
-    // 原生终端标准交互：输入 exit 或 logout 立即退出/关闭当前终端会话标签页
+    // Standard terminal exit or logout command
     if (/^(exit|logout)\b/i.test(raw)) {
       setInput('');
       setActiveTabCandidates([]);
@@ -1552,10 +1569,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // 执行新命令时重置用户滚动锁定，确保视图立即跟随新命令输出
+    // Reset user scroll lock when executing new command
     userScrolledUpRef.current = false;
 
-    // 关键需求 1: 不输入内容直接按回车时，像原生终端一样输出一行当前提示符并向下推进，方便多次回车分割屏幕！
+    // Advance prompt line on empty Enter key press
     if (!raw) {
       setInput('');
       setActiveTabCandidates([]);
@@ -1576,7 +1593,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // 存入历史记录（与原生系统历史保持一致，连续相同命令不重复堆叠）
+    // Store in command history（与原生系统历史保持一致，连续相同命令不重复堆叠）
     if (historyRef.current[historyRef.current.length - 1] !== raw) {
       historyRef.current.push(raw);
     }
@@ -1587,11 +1604,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setActiveTabCandidates([]);
     const promptBlockId = `prompt-${Date.now()}`;
 
-    // 如果处于纯 Shell 模式，所有输入一律作为标准 Shell 命令执行，绝不触发 AI 拦截！
-    // 只有在 Agent 模式下，自然语言输入或携带 # ? @ai 前缀才视为 AI 意图！
-    const isAi = isAgentActive && isAiIntent(raw);
+    // In pure Shell mode, all inputs run as standard shell commands without AI interception
+    // In Agent mode, natural language queries or explicit prefixes are treated as AI intent强制 forceAi 优先生效
+    const isAi = forceAi || (isAgentActive && isAiIntent(raw));
 
-    // 1. 将命令/输入行直接呈现在终端流中（锁定执行瞬间的 [user@hostname dir]# 提示符快照）
+    // 1. Render prompt line snapshot in stream
     setBlocks((prev) => [
       ...prev,
       {
@@ -1611,7 +1628,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setAgentStep(1);
 
     if (isAi) {
-      // 触发大模型思考与命令规划
+      if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
+        const aiPromptLog = `[${new Date().toLocaleTimeString()}] [AI 意图输入 / AI Prompt]\n${raw}\n`;
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, aiPromptLog).catch(() => {});
+      }
+      // Trigger LLM reasoning and command planning
       setIsAiThinking(true);
       const thinkingToken = ++aiOperationTokenRef.current;
       try {
@@ -1627,11 +1648,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           model: aiConfig.model ? aiConfig.model.trim() : null,
           systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
           environment: getEnvironmentDescription(),
+          language: lang,
         });
 
         if (thinkingToken !== aiOperationTokenRef.current) return;
 
         const sug: AiSuggestion = masker ? masker.restoreSuggestion(rawSug) : rawSug;
+
+        if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
+          const planLog = `[${new Date().toLocaleTimeString()}] [AI 建议与命令规划 / AI Plan]\n解释: ${sug.explanation}\n建议命令: $ ${sug.command}\n`;
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, planLog).catch(() => {});
+        }
 
         // 嵌入 AI 审批卡片
         const approvalBlockId = `approval-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -2355,7 +2382,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               );
             }
 
-            // 常规命令输出：不加任何方框背景包裹，支持运行中逐行实时流式回显与色彩渲染！
+            // Standard command output stream rendering
             if (block.type === 'command_output') {
               return (
                 <div key={block.id} className="py-0.5 select-text">
@@ -2409,15 +2436,35 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                       ) : null}
                     </>
                   ) : (
-                    renderTerminalColorizedOutput(block.data.output)
+                    <>
+                      {renderTerminalColorizedOutput(block.data.output)}
+                      {block.data.status === 'error' && isAgentActive && isCommandNotFoundOutput(block.data.output) && (
+                        <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-950/40 border border-indigo-500/30 text-xs">
+                          <Bot className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0 animate-pulse" />
+                          <span className="text-slate-300">
+                            {lang === 'zh-CN'
+                              ? `未识别命令 "${block.data.command}"，是否由 AI 协助排查？`
+                              : `Unrecognized command "${block.data.command}". Ask AI for diagnosis?`}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleSubmit(block.data.command, true)}
+                            className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-[11px] transition-colors flex items-center gap-1 cursor-pointer shadow-xs"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>{t('ask_ai_to_solve')}</span>
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               );
             }
 
             if (block.type === 'ai_review') {
-              // 关键保护：只有当前处于最新的诊断卡片，且在此之后没有用户提交的新提示词时，才允许免审批自动流转！
-              // 历史问题中遗留的下一步命令，绝不在后来开启免审批时意外执行！
+              // Guard: only auto-advance if review block is the latest
+              // Never auto-execute stale leftover review commands
               const isLatestActiveReview = idx === lastReviewIndex && lastReviewIndex > lastPromptIndex;
               return (
                 <div key={block.id} className="w-full my-1">
@@ -2623,7 +2670,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     : isAiReviewing
                     ? (lang === 'zh-CN' ? 'AI 正在复盘诊断执行结果与生成指标...' : 'AI is analyzing execution metrics...')
                     : isAgentActive
-                    ? (lang === 'zh-CN' ? '输入运维目标（如：当前内存占用）或直接输入 Shell 命令 (Tab补全)...' : 'Enter task goal or shell command (Tab to autocomplete)...')
+                    ? (lang === 'zh-CN' ? '@ai 或 /ai 或自然语言可进入Agent模式...' : 'Type @ai, /ai, or use natural language to enter Agent mode...')
                     : (lang === 'zh-CN' ? 'Shell 模式：输入命令直接执行 (支持 Tab 补全)...' : 'Shell mode: enter command directly (Tab to autocomplete)...')
                 }
                 autoFocus

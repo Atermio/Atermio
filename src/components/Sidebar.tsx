@@ -25,7 +25,7 @@ import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 
 interface SidebarProps {
-  // 活跃会话标签
+  // Active sessions标签
   activeSessions: Session[];
   activeSessionId: string;
   onSelectActiveSession: (id: string) => void;
@@ -41,7 +41,7 @@ interface SidebarProps {
   onNewSessionInGroup: (groupId: string) => void;
   onEditSavedSession: (session: SavedSession) => void;
   onDeleteSavedSession: (id: string) => void;
-  onAddGroup: (name: string) => void;
+  onAddGroup: (name: string, parentId?: string | null) => void;
   onRenameGroup: (id: string, newName: string) => void;
   onDeleteGroup: (id: string) => void;
   onToggleGroupCollapse: (id: string) => void;
@@ -76,7 +76,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const { t } = useI18n();
   const { theme } = useTheme();
   const [newGroupPromptOpen, setNewGroupPromptOpen] = useState(false);
+  const [newGroupParentId, setNewGroupParentId] = useState<string | null>(null);
   const [newGroupName, setNewGroupName] = useState('');
+
+  const handleOpenNewRootGroup = () => {
+    setNewGroupParentId(null);
+    setNewGroupName('');
+    setNewGroupPromptOpen(true);
+  };
+
+  const handleOpenNewSubgroup = (parentId: string) => {
+    setNewGroupParentId(parentId);
+    setNewGroupName('');
+    setNewGroupPromptOpen(true);
+  };
 
   const getSessionDisplayName = (name: string, type: Session['type']) => {
     if (type === 'local') {
@@ -96,7 +109,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editGroupName, setEditGroupName] = useState('');
 
-  // 专用右键上下文菜单状态
+  // Dedicated context menu状态
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -105,7 +118,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     session?: SavedSession;
   } | null>(null);
 
-  // 需求 1: 会话导航宽度横向拖动调整状态与持久化
+  // Sidebar width state and persistent storage
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
       const saved = localStorage.getItem('aiterminal_sidebar_width');
@@ -187,8 +200,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const handleCreateGroup = (e: React.FormEvent) => {
     e.preventDefault();
     if (newGroupName.trim()) {
-      onAddGroup(newGroupName.trim());
+      onAddGroup(newGroupName.trim(), newGroupParentId);
       setNewGroupName('');
+      setNewGroupParentId(null);
       setNewGroupPromptOpen(false);
     }
   };
@@ -235,6 +249,298 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
+  // 多级分组辅助方法
+  const getChildGroups = (parentId: string) => groups.filter((g) => g.parentId === parentId);
+  const rootGroups = groups.filter((g) => !g.parentId || !groups.some((p) => p.id === g.parentId));
+
+  const isAnySessionActiveInGroupTree = (groupId: string): boolean => {
+    if (savedSessions.filter((s) => s.groupId === groupId).some(checkIsSessionActive)) {
+      return true;
+    }
+    return getChildGroups(groupId).some((child) => isAnySessionActiveInGroupTree(child.id));
+  };
+
+  const handleOpenAllInSubtree = (groupId: string) => {
+    if (onOpenAllGroupSessions) {
+      onOpenAllGroupSessions(groupId);
+    } else {
+      const collect = (gid: string): SavedSession[] => {
+        const direct = savedSessions.filter((s) => s.groupId === gid);
+        const children = getChildGroups(gid).flatMap((c) => collect(c.id));
+        return [...direct, ...children];
+      };
+      collect(groupId).forEach((s) => onOpenSavedSession(s));
+    }
+  };
+
+  const renderGroupNode = (group: SessionGroup, depth: number = 0): React.ReactNode => {
+    const groupSessions = savedSessions.filter((s) => s.groupId === group.id);
+    const childGroups = getChildGroups(group.id);
+    const isCollapsed = group.collapsed ?? false;
+    const isEditing = editingGroupId === group.id;
+    const hasActiveInTree = isAnySessionActiveInGroupTree(group.id);
+    const isRoot = depth === 0;
+
+    return (
+      <div
+        key={group.id}
+        className={`rounded-lg overflow-hidden transition-all ${
+          isRoot
+            ? `border ${
+                theme.isLight ? 'bg-slate-50/80 border-slate-200' : 'bg-slate-900/40 border-slate-800/60'
+              }`
+            : `border-l-2 border-t border-b border-r ${
+                theme.isLight
+                  ? 'border-indigo-200/80 bg-slate-100/50'
+                  : 'border-indigo-500/40 bg-slate-950/40 border-slate-800/40'
+              } ml-2 my-1`
+        }`}
+      >
+        {/* Group Header */}
+        <div
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setContextMenu({
+              x: e.clientX,
+              y: e.clientY,
+              type: 'group',
+              group,
+            });
+          }}
+          style={{ paddingLeft: `${6 + Math.min(depth, 3) * 5}px` }}
+          className={`group relative flex items-center justify-between pr-2 py-1.5 transition-colors cursor-pointer ${
+            theme.isLight
+              ? isRoot
+                ? 'bg-slate-100/90 hover:bg-slate-200/80 text-slate-800'
+                : 'bg-slate-150/70 hover:bg-slate-200/70 text-slate-800'
+              : isRoot
+              ? 'bg-slate-900/80 hover:bg-slate-850 text-slate-300'
+              : 'bg-slate-900/50 hover:bg-slate-850/80 text-slate-300'
+          }`}
+        >
+          {isEditing ? (
+            <div className="flex items-center gap-1 flex-1 min-w-0 mr-2">
+              <input
+                type="text"
+                value={editGroupName}
+                onChange={(e) => setEditGroupName(e.target.value)}
+                autoFocus
+                onBlur={() => handleSaveRenameGroup(group.id)}
+                onKeyDown={(e) => e.key === 'Enter' && handleSaveRenameGroup(group.id)}
+                className="w-full px-1.5 py-0.5 bg-slate-950 border border-indigo-500 rounded text-xs text-slate-200"
+              />
+            </div>
+          ) : (
+            <div
+              onClick={() => onToggleGroupCollapse(group.id)}
+              className="flex items-center gap-1.5 flex-1 min-w-0 cursor-pointer overflow-hidden"
+              title={group.name}
+            >
+              {isCollapsed ? (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
+              )}
+              {isCollapsed ? (
+                <Folder className="w-3.5 h-3.5 text-indigo-400/80 flex-shrink-0" />
+              ) : (
+                <FolderOpen className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+              )}
+              <span className="text-xs font-medium text-slate-300 truncate min-w-0">{group.name}</span>
+              {groupSessions.length > 0 && (
+                <span className="text-[10px] text-slate-500 ml-0.5 flex-shrink-0">
+                  ({groupSessions.length})
+                </span>
+              )}
+              {hasActiveInTree && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-xs shadow-emerald-400/50 ml-1 flex-shrink-0 animate-pulse"
+                  title={t('group_active_session_tip')}
+                />
+              )}
+            </div>
+          )}
+
+          {/* Group Hover Action Tools */}
+          <div className="hidden group-hover:flex items-center gap-0.5 absolute right-1.5 top-1/2 -translate-y-1/2 bg-slate-900/95 border border-slate-700/60 rounded px-1 py-0.5 shadow-md backdrop-blur-sm z-10">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onNewSessionInGroup(group.id);
+              }}
+              className="p-1 text-slate-400 hover:text-slate-100 rounded hover:bg-slate-750 cursor-pointer"
+              title={t('new_session_in_group')}
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleOpenNewSubgroup(group.id);
+              }}
+              className="p-1 text-slate-400 hover:text-indigo-300 rounded hover:bg-slate-750 cursor-pointer"
+              title={t('new_subgroup')}
+            >
+              <FolderPlus className="w-3 h-3" />
+            </button>
+            {!group.isDefault && (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setEditingGroupId(group.id);
+                    setEditGroupName(group.name);
+                  }}
+                  className="p-1 text-slate-400 hover:text-slate-100 rounded hover:bg-slate-750 cursor-pointer"
+                  title={t('rename_group')}
+                >
+                  <Edit2 className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteGroup(group.id);
+                  }}
+                  className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-750 cursor-pointer"
+                  title={t('delete_group')}
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* 分组下的会话列表与嵌套子分组 */}
+        {!isCollapsed && (
+          <div className="p-1 space-y-0.5 border-t border-slate-800/40">
+            {/* 当前分组下的直接会话 */}
+            {groupSessions.map((session) => {
+              const isCurrentActive = checkIsSessionActive(session);
+              const isOpen = checkIsSessionOpen(session);
+
+              return (
+                <div
+                  key={session.id}
+                  style={{ paddingLeft: `${10 + Math.min(depth, 3) * 6}px` }}
+                  className={`group relative flex items-center justify-between pr-2.5 py-1.5 rounded-md text-xs transition-all cursor-pointer ${
+                    isCurrentActive
+                      ? theme.isLight
+                        ? 'bg-indigo-50 text-indigo-950 font-semibold border border-indigo-300 shadow-xs shadow-indigo-100 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-1 before:bg-indigo-600 before:rounded-r'
+                        : 'bg-indigo-950/70 text-slate-100 font-medium border border-indigo-500/70 shadow-xs shadow-indigo-950/60 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-1 before:bg-indigo-400 before:rounded-r'
+                      : isOpen
+                      ? theme.isLight
+                        ? 'text-slate-800 bg-white hover:bg-slate-100 hover:text-slate-900 border border-slate-200'
+                        : 'text-slate-200 bg-slate-850/50 hover:bg-slate-800 hover:text-white border border-slate-750/60'
+                      : theme.isLight
+                      ? 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent'
+                      : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200 border border-transparent'
+                  }`}
+                  onClick={() => onOpenSavedSession(session)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setContextMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      type: 'session',
+                      session,
+                    });
+                  }}
+                  title={isCurrentActive ? t('connected_active') : t('open_and_connect')}
+                >
+                  <div className="flex items-center gap-2 truncate flex-1 min-w-0 mr-1">
+                    {getIcon(session.type, isCurrentActive ? 'w-3.5 h-3.5' : 'w-3 h-3')}
+                    <div className="truncate min-w-0 flex flex-col text-left">
+                      <span className={`truncate text-xs ${isCurrentActive ? 'font-semibold text-white' : 'font-medium'}`} title={session.name}>
+                        {getSessionDisplayName(session.name, session.type)}
+                      </span>
+                      <span className={`truncate text-[10px] font-mono ${isCurrentActive ? 'text-indigo-300/80' : 'text-slate-500'}`}>
+                        {session.type === 'serial'
+                          ? `${session.serialPort || 'COM1'}:${session.baudRate || 9600}`
+                          : session.type === 'local'
+                          ? t('local_console')
+                          : `${session.user ? `${session.user}@` : ''}${session.host || '127.0.0.1'}:${session.port || 22}`}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Status Indicator & Hover Actions */}
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    {isCurrentActive ? (
+                      <div className="flex items-center gap-1 mr-0.5">
+                        <span className="px-1.5 py-0.2 text-[9px] rounded font-medium bg-indigo-500/25 text-indigo-300 border border-indigo-500/40">
+                          {t('connected')}
+                        </span>
+                        <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-xs shadow-emerald-400/60 animate-pulse" title={t('connected_active')} />
+                      </div>
+                    ) : isOpen ? (
+                      <div className="w-1.5 h-1.5 rounded-full bg-slate-500 mr-0.5" title={t('opened_in_background')} />
+                    ) : null}
+
+                    {/* Hover Actions */}
+                    <div className="hidden group-hover:flex items-center gap-0.5 absolute right-1.5 top-1/2 -translate-y-1/2 bg-slate-900/95 border border-slate-700/60 rounded px-1 py-0.5 shadow-md backdrop-blur-sm z-10">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenSavedSession(session);
+                        }}
+                        className="p-1 text-slate-400 hover:text-emerald-400 rounded hover:bg-slate-700/60 cursor-pointer"
+                        title={t('open_and_connect')}
+                      >
+                        <Play className="w-2.5 h-2.5 fill-current" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onEditSavedSession(session);
+                        }}
+                        className="p-1 text-slate-400 hover:text-indigo-300 rounded hover:bg-slate-700/60 cursor-pointer"
+                        title={t('edit_session')}
+                      >
+                        <Edit2 className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteSavedSession(session.id);
+                        }}
+                        className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/60 cursor-pointer"
+                        title={t('delete_session')}
+                      >
+                        <Trash2 className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* 递归渲染子级分组 (Nested Subgroups) */}
+            {childGroups.map((child) => renderGroupNode(child, depth + 1))}
+
+            {groupSessions.length === 0 && childGroups.length === 0 && (
+              <div
+                style={{ paddingLeft: `${14 + Math.min(depth, 3) * 6}px` }}
+                className="text-[10px] text-slate-600 py-1.5 italic"
+              >
+                {t('sidebar_no_sessions')}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
       style={{
@@ -253,15 +559,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
           <div className="flex items-center gap-1">
             <button
-              onClick={() => setNewGroupPromptOpen(true)}
-              className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors"
+              onClick={handleOpenNewRootGroup}
+              className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors cursor-pointer"
               title={t('new_group')}
             >
               <FolderPlus className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => onNewSessionInGroup('default')}
-              className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors"
+              className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors cursor-pointer"
               title={t('new_session')}
             >
               <Plus className="w-4 h-4" />
@@ -271,28 +577,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* 新建分组浮动小输入栏 */}
         {newGroupPromptOpen && (
-          <form onSubmit={handleCreateGroup} className="p-2 bg-slate-900 border-b border-slate-800 flex items-center gap-1.5 animate-in fade-in">
-            <input
-              type="text"
-              value={newGroupName}
-              onChange={(e) => setNewGroupName(e.target.value)}
-              placeholder="输入分组名称..."
-              autoFocus
-              className="flex-1 px-2 py-1 bg-slate-950 border border-slate-700 rounded text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-            />
-            <button
-              type="submit"
-              className="px-2 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-xs font-medium"
-            >
-              {t('confirm')}
-            </button>
-            <button
-              type="button"
-              onClick={() => setNewGroupPromptOpen(false)}
-              className="p-1 text-slate-400 hover:text-slate-200"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+          <form onSubmit={handleCreateGroup} className="p-2 bg-slate-900 border-b border-slate-800 flex flex-col gap-1.5 animate-in fade-in">
+            {newGroupParentId && (
+              <div className="flex items-center gap-1 text-[10px] text-indigo-400 font-mono truncate px-0.5">
+                <Folder className="w-3 h-3 flex-shrink-0" />
+                <span className="truncate">{groups.find((g) => g.id === newGroupParentId)?.name}</span>
+                <span className="text-slate-500">/</span>
+                <span className="text-slate-400">{t('new_subgroup')}</span>
+              </div>
+            )}
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newGroupName}
+                onChange={(e) => setNewGroupName(e.target.value)}
+                placeholder={newGroupParentId ? t('subgroup_name_placeholder') : t('group_name_placeholder')}
+                autoFocus
+                className="flex-1 px-2 py-1 bg-slate-950 border border-slate-700 rounded text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+              <button
+                type="submit"
+                className="px-2 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-xs font-medium cursor-pointer"
+              >
+                {t('confirm')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewGroupPromptOpen(false);
+                  setNewGroupParentId(null);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </form>
         )}
       </div>
@@ -335,7 +654,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           onCloseActiveSession(session.id);
                         }}
                         className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-slate-700 text-slate-400 hover:text-slate-100 transition-opacity"
-                        title="关闭此会话"
+                        title={t('close_session')}
                       >
                         <X className="w-3 h-3" />
                       </button>
@@ -362,7 +681,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>{t('saved_sessions')}</span>
             <button
               type="button"
-              onClick={() => setNewGroupPromptOpen(true)}
+              onClick={handleOpenNewRootGroup}
               className="flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 font-normal normal-case px-1.5 py-0.5 rounded hover:bg-slate-800 transition-colors cursor-pointer"
               title={t('new_group')}
             >
@@ -372,223 +691,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
 
           <div className="space-y-1.5 mt-1.5">
-            {groups.map((group) => {
-              const groupSessions = savedSessions.filter((s) => s.groupId === group.id);
-              const isCollapsed = group.collapsed ?? false;
-              const isEditing = editingGroupId === group.id;
-              const hasActiveInGroup = groupSessions.some(checkIsSessionActive);
-
-              return (
-                <div
-                  key={group.id}
-                  className={`rounded-lg overflow-hidden border ${
-                    theme.isLight ? 'bg-slate-50/80 border-slate-200' : 'bg-slate-900/40 border-slate-800/60'
-                  }`}
-                >
-                  {/* 分组头部 */}
-                  <div
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setContextMenu({
-                        x: e.clientX,
-                        y: e.clientY,
-                        type: 'group',
-                        group,
-                      });
-                    }}
-                    className={`group flex items-center justify-between px-2 py-1.5 transition-colors cursor-pointer ${
-                      theme.isLight
-                        ? 'bg-slate-100/90 hover:bg-slate-200/80 text-slate-800'
-                        : 'bg-slate-900/80 hover:bg-slate-850 text-slate-300'
-                    }`}
-                  >
-                    {isEditing ? (
-                      <div className="flex items-center gap-1 flex-1">
-                        <input
-                          type="text"
-                          value={editGroupName}
-                          onChange={(e) => setEditGroupName(e.target.value)}
-                          autoFocus
-                          onBlur={() => handleSaveRenameGroup(group.id)}
-                          onKeyDown={(e) => e.key === 'Enter' && handleSaveRenameGroup(group.id)}
-                          className="w-full px-1.5 py-0.5 bg-slate-950 border border-indigo-500 rounded text-xs text-slate-200"
-                        />
-                      </div>
-                    ) : (
-                      <div
-                        onClick={() => onToggleGroupCollapse(group.id)}
-                        className="flex items-center gap-1.5 flex-1 cursor-pointer truncate"
-                      >
-                        {isCollapsed ? (
-                          <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                        ) : (
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
-                        )}
-                        {isCollapsed ? (
-                          <Folder className="w-3.5 h-3.5 text-indigo-400/80" />
-                        ) : (
-                          <FolderOpen className="w-3.5 h-3.5 text-indigo-400" />
-                        )}
-                        <span className="text-xs font-medium text-slate-300 truncate">{group.name}</span>
-                        <span className="text-[10px] text-slate-500 ml-0.5">({groupSessions.length})</span>
-                        {hasActiveInGroup && (
-                          <span
-                            className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-xs shadow-emerald-400/50 ml-1.5 flex-shrink-0 animate-pulse"
-                            title="当前激活的会话在此分组下"
-                          />
-                        )}
-                      </div>
-                    )}
-
-                    {/* 分组悬浮工具 */}
-                    <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
-                      <button
-                        onClick={() => onNewSessionInGroup(group.id)}
-                        className="p-0.5 text-slate-400 hover:text-slate-100 rounded hover:bg-slate-750"
-                        title="在此分组下新建会话"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                      {!group.isDefault && (
-                        <>
-                          <button
-                            onClick={() => {
-                              setEditingGroupId(group.id);
-                              setEditGroupName(group.name);
-                            }}
-                            className="p-0.5 text-slate-400 hover:text-slate-100 rounded hover:bg-slate-750"
-                            title="重命名分组"
-                          >
-                            <Edit2 className="w-3 h-3" />
-                          </button>
-                          <button
-                            onClick={() => onDeleteGroup(group.id)}
-                            className="p-0.5 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-750"
-                            title="删除分组"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* 分组下的会话列表 */}
-                  {!isCollapsed && (
-                    <div className="p-1 space-y-0.5 border-t border-slate-800/40">
-                      {groupSessions.length === 0 ? (
-                        <div className="text-[10px] text-slate-600 px-3 py-1.5 italic">{t('sidebar_no_sessions')}</div>
-                      ) : (
-                        groupSessions.map((session) => {
-                          const isCurrentActive = checkIsSessionActive(session);
-                          const isOpen = checkIsSessionOpen(session);
-
-                          return (
-                            <div
-                              key={session.id}
-                              className={`group relative flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs transition-all cursor-pointer ${
-                                isCurrentActive
-                                  ? theme.isLight
-                                    ? 'bg-indigo-50 text-indigo-950 font-semibold border border-indigo-300 shadow-xs shadow-indigo-100 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-1 before:bg-indigo-600 before:rounded-r'
-                                    : 'bg-indigo-950/70 text-slate-100 font-medium border border-indigo-500/70 shadow-xs shadow-indigo-950/60 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-1 before:bg-indigo-400 before:rounded-r'
-                                  : isOpen
-                                  ? theme.isLight
-                                    ? 'text-slate-800 bg-white hover:bg-slate-100 hover:text-slate-900 border border-slate-200'
-                                    : 'text-slate-200 bg-slate-850/50 hover:bg-slate-800 hover:text-white border border-slate-750/60'
-                                  : theme.isLight
-                                  ? 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent'
-                                  : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200 border border-transparent'
-                              }`}
-                              onClick={() => onOpenSavedSession(session)}
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                setContextMenu({
-                                  x: e.clientX,
-                                  y: e.clientY,
-                                  type: 'session',
-                                  session,
-                                });
-                              }}
-                              title={isCurrentActive ? t('connected_active') : t('open_and_connect')}
-                            >
-                              <div className="flex items-center gap-2 truncate flex-1 mr-1">
-                                {getIcon(session.type, isCurrentActive ? 'w-3.5 h-3.5' : 'w-3 h-3')}
-                                <div className="truncate flex flex-col text-left">
-                                  <span className={`truncate text-xs ${isCurrentActive ? 'font-semibold text-white' : 'font-medium'}`}>
-                                    {getSessionDisplayName(session.name, session.type)}
-                                  </span>
-                                  <span className={`truncate text-[10px] font-mono ${isCurrentActive ? 'text-indigo-300/80' : 'text-slate-500'}`}>
-                                    {session.type === 'serial'
-                                      ? `${session.serialPort || 'COM1'}:${session.baudRate || 9600}`
-                                      : session.type === 'local'
-                                      ? t('local_console')
-                                      : `${session.user ? `${session.user}@` : ''}${session.host || '127.0.0.1'}:${session.port || 22}`}
-                                  </span>
-                                </div>
-                              </div>
-
-                              {/* 状态指示器与悬浮操作按钮 */}
-                              <div className="flex items-center gap-1.5 flex-shrink-0">
-                                {isCurrentActive ? (
-                                  <div className="flex items-center gap-1 mr-0.5">
-                                    <span className="px-1.5 py-0.2 text-[9px] rounded font-medium bg-indigo-500/25 text-indigo-300 border border-indigo-500/40">
-                                      {t('connected')}
-                                    </span>
-                                    <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-xs shadow-emerald-400/60 animate-pulse" title={t('connected_active')} />
-                                  </div>
-                                ) : isOpen ? (
-                                  <div className="w-1.5 h-1.5 rounded-full bg-slate-500 mr-0.5" title={t('opened_in_background')} />
-                                ) : null}
-
-                                {/* 悬浮操作按钮 */}
-                                <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onOpenSavedSession(session);
-                                    }}
-                                    className="p-1 text-slate-400 hover:text-emerald-400 rounded hover:bg-slate-700/60"
-                                    title={t('open_and_connect')}
-                                  >
-                                    <Play className="w-2.5 h-2.5 fill-current" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onEditSavedSession(session);
-                                    }}
-                                    className="p-1 text-slate-400 hover:text-indigo-300 rounded hover:bg-slate-700/60"
-                                    title={t('edit_session')}
-                                  >
-                                    <Edit2 className="w-2.5 h-2.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onDeleteSavedSession(session.id);
-                                    }}
-                                    className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-700/60"
-                                    title={t('delete_session')}
-                                  >
-                                    <Trash2 className="w-2.5 h-2.5" />
-                                  </button>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-
+            {rootGroups.map((group) => renderGroupNode(group, 0))}
           </div>
         </div>
       </div>
@@ -643,12 +746,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (onOpenAllGroupSessions) {
-                      onOpenAllGroupSessions(contextMenu.group!.id);
-                    } else {
-                      const groupSessions = savedSessions.filter((s) => s.groupId === contextMenu.group!.id);
-                      groupSessions.forEach((s) => onOpenSavedSession(s));
-                    }
+                    handleOpenNewSubgroup(contextMenu.group!.id);
+                    setContextMenu(null);
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>{t('new_subgroup')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleOpenAllInSubtree(contextMenu.group!.id);
                     setContextMenu(null);
                   }}
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
@@ -776,7 +885,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setNewGroupPromptOpen(true);
+                    handleOpenNewRootGroup();
                     setContextMenu(null);
                   }}
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600/30 hover:text-indigo-200 text-left text-xs transition-colors cursor-pointer"
@@ -793,7 +902,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5 text-slate-300" />
-                  <span>新建快速会话</span>
+                  <span>{t('new_session')}</span>
                 </button>
               </>
             )}

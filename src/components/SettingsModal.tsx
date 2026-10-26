@@ -34,6 +34,8 @@ import {
 import {
   isAutoLogEnabled,
   setAutoLogEnabled,
+  isAutoLogAiEnabled,
+  setAutoLogAiEnabled,
   getCustomLogDir,
   setCustomLogDir,
   getDefaultLogDir,
@@ -71,6 +73,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // 会话日志配置状态
   const [autoLog, setAutoLogState] = useState<boolean>(true);
+  const [autoLogAi, setAutoLogAiState] = useState<boolean>(true);
   const [logDir, setLogDirState] = useState<string>('');
   const [defaultLogDir, setDefaultLogDirState] = useState<string>('');
   const [privacyMasking, setPrivacyMasking] = useState<boolean>(true);
@@ -94,6 +97,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setRightClickAction(savedAction);
 
       setAutoLogState(isAutoLogEnabled());
+      setAutoLogAiState(isAutoLogAiEnabled());
       setLogDirState(getCustomLogDir());
       setPrivacyMasking(isPrivacyMaskingEnabled());
       getDefaultLogDir().then((d) => setDefaultLogDirState(d));
@@ -172,6 +176,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     e.preventDefault();
     localStorage.setItem('aiterminal_right_click_action', rightClickAction);
     setAutoLogEnabled(autoLog);
+    setAutoLogAiEnabled(autoLogAi);
     setCustomLogDir(logDir);
     setPrivacyMaskingEnabled(privacyMasking);
     onSave(formData);
@@ -698,6 +703,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* 记录 AI 交互与复盘到日志开关 */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                      <Bot className="w-4 h-4 text-indigo-400" />
+                      <span>{t('auto_log_ai_label')}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      {t('auto_log_ai_desc')}
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoLogAi}
+                      onChange={(e) => setAutoLogAiState(e.target.checked)}
+                      className="sr-only peer"
+                    />
+                    <div className="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+              </div>
+
               {/* 日志存储目录设置 */}
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
                 <div className="space-y-0.5">
@@ -758,7 +787,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {t('recent_session_logs')}
                     </div>
                     <div className="text-[11px] text-cyan-400/80">
-                      右键会话列表中的任一终端，或在此快速浏览已归档的会话记录
+                      {t('recent_session_logs_desc')}
                     </div>
                   </div>
                   <button

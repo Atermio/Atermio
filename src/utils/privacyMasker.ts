@@ -1,9 +1,9 @@
 import { Session, SavedSession, AiSuggestion, ExecutionReview } from '../types';
 
 /**
- * 隐私脱敏与还原引擎 (Privacy Masker)
- * 在向 AI 大模型上传终端提示词与上下文时，自动对敏感账号、密码、密钥、Token 等进行精准脱敏
- * 在大模型返回结果后，再将脱敏占位符无缝还原为真实敏感信息
+ * Privacy masking and restoration engine
+ * Automatically sanitizes sensitive accounts, passwords, keys, and tokens before LLM dispatch
+ * Seamlessly restores masked placeholders back to original values after LLM response
  */
 
 export interface MaskResult {
@@ -18,7 +18,7 @@ export class PrivacyMasker {
   private counter = 1;
 
   constructor(session?: Session | SavedSession | null, extraSecrets: string[] = []) {
-    // 1. 注册当前会话的显式敏感凭据 (密码、私钥路径等)
+    // 1. Register explicit session credentials (password, private key path, etc.)
     if (session) {
       if (session.password && session.password.trim().length > 0) {
         this.registerSecret(session.password.trim(), 'PWD');
@@ -28,7 +28,7 @@ export class PrivacyMasker {
       }
     }
 
-    // 2. 注册传入的额外自定义敏感信息 (如 API Key 等)
+    // 2. Register additional custom sensitive information (e.g. API keys)
     for (const secret of extraSecrets) {
       if (secret && secret.trim().length > 0) {
         this.registerSecret(secret.trim(), 'SECRET');
@@ -37,7 +37,7 @@ export class PrivacyMasker {
   }
 
   /**
-   * 注册单个敏感字符串及其脱敏占位符
+   * Registers a single sensitive value and its mask placeholder
    */
   private registerSecret(rawSecret: string, prefix = 'SECRET'): string {
     if (!rawSecret || rawSecret.length < 2) return rawSecret;
@@ -51,29 +51,29 @@ export class PrivacyMasker {
   }
 
   /**
-   * 对输入的纯文本进行全方位隐私扫描与脱敏
+   * Scans and masks privacy tokens across plain text input
    */
   public mask(text: string): string {
     if (!text || typeof text !== 'string') return text;
     let masked = text;
 
-    // A. 优先替换已知会话凭据与注册的敏感值
+    // A. Replace known session credentials and registered sensitive tokens first
     for (const [secret, placeholder] of this.secretToPlaceholder.entries()) {
-      // 避免误替换空或过短字符串
+      // Avoid masking empty or excessively short strings
       if (secret.length >= 2) {
-        // 全局精确替换
+        // Global exact token replacement
         masked = masked.split(secret).join(placeholder);
       }
     }
 
-    // B. 正则扫描：RSA / OpenSSH / EC / PGP 私钥文本块
+    // B. Regex scan: RSA / OpenSSH / EC / PGP private key blocks
     const privateKeyRegex = /-----BEGIN [A-Z0-9 -]+ PRIVATE KEY-----[a-zA-Z0-9+/=\r\n\s]+?-----END [A-Z0-9 -]+ PRIVATE KEY-----/g;
     masked = masked.replace(privateKeyRegex, (match) => {
       return this.registerSecret(match, 'PRIVATE_KEY');
     });
 
-    // C. 正则扫描：命令行中的密码参数 (例如: -p MyPassword123, --password=xxx, --token xxx, -u user:pass)
-    // 1) 带有等号或空格的密码参数
+    // C. Regex scan: CLI password arguments (--password=xxx, -p secret)
+    // 1) Arguments with equals or space delimiters
     const cliPasswordRegex = /(?:--password|--passwd|--pwd|--secret|--token|--key|--api-key|--apiKey|--access-key)\s*([=:\s])\s*([^\s;&|'"]+)/gi;
     masked = masked.replace(cliPasswordRegex, (fullMatch, _sep, secretVal) => {
       if (secretVal.startsWith('__REDACTED_')) return fullMatch;
@@ -81,7 +81,7 @@ export class PrivacyMasker {
       return fullMatch.replace(secretVal, ph);
     });
 
-    // 2) 带有引号包裹的密码参数 (例如: --password "MySecret 123")
+    // 2) Quoted password arguments (e.g. --password "secret 123")
     const cliQuotedPasswordRegex = /(?:--password|--passwd|--pwd|--secret|--token|--key|--api-key|--apiKey|--access-key)\s*([=:\s])\s*(["'])(.+?)\2/gi;
     masked = masked.replace(cliQuotedPasswordRegex, (fullMatch, _sep, quote, secretVal) => {
       if (secretVal.startsWith('__REDACTED_')) return fullMatch;
@@ -89,7 +89,7 @@ export class PrivacyMasker {
       return fullMatch.replace(`${quote}${secretVal}${quote}`, `${quote}${ph}${quote}`);
     });
 
-    // 3) 短选项 -p (如 mysql -u root -pPassword123 或 curl -u user:password)
+    // 3) Short options like -pSecret or -u user:pass
     const shortPRegex = /(-p)(["']?)([a-zA-Z0-9@#$%^&*()_+=\-!]{3,})\2(?=\s|$|[;&|])/g;
     masked = masked.replace(shortPRegex, (fullMatch, prefix, quote, secretVal) => {
       if (secretVal.startsWith('__REDACTED_')) return fullMatch;
@@ -97,7 +97,7 @@ export class PrivacyMasker {
       return `${prefix}${quote}${ph}${quote}`;
     });
 
-    // 4) Basic Auth / URL 内嵌账号密码 (例如: https://admin:password123@host.com 或 redis://:secret@127.0.0.1)
+    // 4) Basic Auth / embedded URL credentials
     const urlCredRegex = /([a-zA-Z0-9+.-]+:\/\/)([^:\s/@]+)?:([^@\s/]+)@/g;
     masked = masked.replace(urlCredRegex, (fullMatch, protocol, user, pass) => {
       if (pass.startsWith('__REDACTED_')) return fullMatch;
@@ -117,7 +117,7 @@ export class PrivacyMasker {
   }
 
   /**
-   * 将脱敏占位符还原为原始真实敏感字符串
+   * Restores masked placeholders to original values
    */
   public restore(text: string): string {
     if (!text || typeof text !== 'string') return text;
@@ -129,7 +129,7 @@ export class PrivacyMasker {
   }
 
   /**
-   * 还原 AI 返回的 AiSuggestion 命令建议对象
+   * Restores masked fields in AiSuggestion object
    */
   public restoreSuggestion(suggestion: AiSuggestion): AiSuggestion {
     return {
@@ -142,7 +142,7 @@ export class PrivacyMasker {
   }
 
   /**
-   * 还原 AI 返回的 ExecutionReview 执行复盘对象
+   * Restores masked fields in ExecutionReview object
    */
   public restoreReview(review: ExecutionReview): ExecutionReview {
     return {
@@ -160,14 +160,14 @@ export class PrivacyMasker {
   }
 
   /**
-   * 是否存在已被替换的脱敏项
+   * Checks if any masked tokens were applied
    */
   public hasMasked(): boolean {
     return this.placeholderToSecret.size > 0;
   }
 
   /**
-   * 被脱敏的条目数量
+   * Count of masked items
    */
   public getMaskCount(): number {
     return this.placeholderToSecret.size;
@@ -178,7 +178,7 @@ const STORAGE_KEY_PRIVACY_MASKING = 'aiterminal_privacy_masking_enabled';
 
 export function isPrivacyMaskingEnabled(): boolean {
   const val = localStorage.getItem(STORAGE_KEY_PRIVACY_MASKING);
-  return val === null ? true : val === 'true'; // 默认开启隐私脱敏保护
+  return val === null ? true : val === 'true'; // Default to enabled privacy masking
 }
 
 export function setPrivacyMaskingEnabled(enabled: boolean): void {

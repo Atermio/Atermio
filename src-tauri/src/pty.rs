@@ -9,7 +9,7 @@ pub struct PtySession {
     pub master: Box<dyn MasterPty + Send>,
     pub writer: Box<dyn Write + Send>,
     pub child: Box<dyn Child + Send>,
-    /// 会话结束后需要清理的临时文件（如 SSH askpass 脚本）
+    /// Temporary files to clean up on session exit
     pub cleanup_file: Option<std::path::PathBuf>,
 }
 
@@ -117,9 +117,9 @@ impl PtyManager {
         Ok(())
     }
 
-    /// 在真实伪终端 (PTY) 中启动任意程序（用于 top / vim / watch / less 等全屏交互式命令）
-    /// - 输出以 `pty-data-{id}` 事件推送（UTF-8 多字节边界安全）
-    /// - 进程退出后推送 `pty-exit-{id}`（载荷为退出码）
+    /// Spawns interactive programs inside a pseudo terminal (top, vim, less, etc.)
+    /// - Streams output via pty-data-{id} events with UTF-8 boundary safety
+    /// - Emits pty-exit-{id} on process exit
     pub fn spawn_program(
         &self,
         app: AppHandle,
@@ -135,7 +135,7 @@ impl PtyManager {
         {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if sessions.contains_key(&id) {
-                return Err(format!("PTY {} 已存在", id));
+                return Err(format!("PTY session {} already exists", id));
             }
         }
 
@@ -147,7 +147,7 @@ impl PtyManager {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| format!("无法创建伪终端: {}", e))?;
+            .map_err(|e| format!("Failed to create pseudo-terminal: {}", e))?;
 
         let mut cmd = CommandBuilder::new(&program);
         for a in &args {
@@ -165,17 +165,17 @@ impl PtyManager {
         let child = pair
             .slave
             .spawn_command(cmd)
-            .map_err(|e| format!("启动交互式程序失败 ({}): {}", program, e))?;
+            .map_err(|e| format!("Failed to start interactive program ({}): {}", program, e))?;
         drop(pair.slave);
 
         let mut reader = pair
             .master
             .try_clone_reader()
-            .map_err(|e| format!("无法读取伪终端输出: {}", e))?;
+            .map_err(|e| format!("Failed to read PTY output: {}", e))?;
         let writer = pair
             .master
             .take_writer()
-            .map_err(|e| format!("无法写入伪终端: {}", e))?;
+            .map_err(|e| format!("Failed to write to PTY: {}", e))?;
 
         let data_event = format!("pty-data-{}", id);
         let app_reader = app.clone();
@@ -221,14 +221,14 @@ impl PtyManager {
             },
         );
 
-        // 退出监视线程：进程结束后移除会话，并通知前端退出码
+        // Exit monitor thread: removes session and notifies frontend with exit code
         let sessions_arc = Arc::clone(&self.sessions);
         let exit_event = format!("pty-exit-{}", id);
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(60));
             let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
             let status = match guard.get_mut(&id) {
-                None => break, // 已被 close() 主动关闭
+                None => break, // Already closed by close()
                 Some(s) => s.child.try_wait(),
             };
             match status {
@@ -258,8 +258,8 @@ impl PtyManager {
         Ok(())
     }
 
-    /// 在后台预先与远程 SSH 主机建立一条带有真实 TTY 的长连接交互式 PTY 通道
-    /// 使随后用户输入 vim / top / nano 等全屏命令时直接复用，达到与 MobaXterm 一致的极速（<15ms）无感直出体验！
+    /// Pre-warms an interactive PTY channel with the remote SSH host
+    /// Enables instant startup for full-screen programs (vim, top, nano)
     pub fn prewarm_ssh_pty(
         &self,
         app: AppHandle,
@@ -273,7 +273,7 @@ impl PtyManager {
         std::thread::spawn(move || {
             {
                 let mut guard = standby_ptys.lock().unwrap_or_else(|e| e.into_inner());
-                // 若该会话已有存活且未使用的预热通道，则无需重复预热
+                // Skip warmup if a living unused warmed channel exists
                 if let Some(existing) = guard.get_mut(&session_key) {
                     if existing.child.try_wait().ok().flatten().is_none() {
                         return;
@@ -348,7 +348,7 @@ impl PtyManager {
                                     let _ = app_clone.emit(&format!("pty-data-{}", target_id), text);
                                 }
                             } else {
-                                // 预热待命阶段：丢弃初次登录产生的 MOTD / 欢迎语与命令行提示符，避免污染目标全屏界面
+                                // Discard initial MOTD banner and prompt in warmup phase
                                 carry.clear();
                             }
                         }
@@ -377,8 +377,8 @@ impl PtyManager {
         });
     }
 
-    /// 尝试申领已就绪的预热 SSH 交互 PTY 通道
-    /// 成功时直接把预热通道重定向至目标 PTY id，并发送命令，耗时 <5ms
+    /// Attempts to claim a warmed SSH interactive PTY channel
+    /// Redirects warmed channel to target PTY id upon success
     pub fn try_claim_standby_pty(
         &self,
         app: AppHandle,
@@ -395,7 +395,7 @@ impl PtyManager {
             None => return false,
         };
 
-        // 检查进程是否仍然存活
+        // Verify child process is alive
         if standby.child.try_wait().ok().flatten().is_some() {
             if let Some(p) = standby.cleanup_file {
                 let _ = std::fs::remove_file(p);
@@ -403,7 +403,7 @@ impl PtyManager {
             return false;
         }
 
-        // 若预热通道处于最后握手阶段，稍候至多 400ms 直至远程 bash 提示符就绪
+        // Wait up to 400ms if channel is in final handshake
         let mut waited = 0;
         while !standby.is_ready.load(std::sync::atomic::Ordering::SeqCst) && waited < 400 {
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -411,12 +411,12 @@ impl PtyManager {
         }
 
         if !standby.is_ready.load(std::sync::atomic::Ordering::SeqCst) {
-            // 握手尚未完成，放回池中待用，当前命令退回单步直连
+            // Handshake incomplete; return to pool and fallback
             guard.insert(session_key.to_string(), standby);
             return false;
         }
 
-        // 调整 PTY 尺寸到前端实际行列数
+        // Resize PTY to match frontend rows and cols
         let _ = standby.master.resize(PtySize {
             rows: rows.max(5),
             cols: cols.max(20),
@@ -424,12 +424,12 @@ impl PtyManager {
             pixel_height: 0,
         });
 
-        // 激活目标数据事件路由
+        // Route data events to target id
         *standby.active_target_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_id.to_string());
 
-        // 发送启动命令：设置环境终端尺寸、记录历史、切换目录
-        // 关键：对于包含管道符 `|` 的命令（如 cat file | more），不可使用 exec 破坏管道，使用 `; exit $?` 在管道退出后自动终结通道
-        // 对于单体程序（如 vim / top / ssh / more file），直接 exec 替换进程，秒级响应且零残余进程
+        // Send startup command sequence: resize, history, and cwd
+        // Preserve pipelines by using ; exit $? instead of exec
+        // Single binaries use exec to replace shell process cleanly
         let cd_part = match cwd.map(str::trim) {
             Some(d) if !d.is_empty() && d != "~" => format!("cd '{}' 2>/dev/null; ", d.replace('\'', "'\\''")),
             _ => String::new(),
@@ -459,7 +459,7 @@ impl PtyManager {
         }
         let _ = standby.writer.flush();
 
-        // 移入正式 session 管理
+        // Move into active session map
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
             target_id.to_string(),
             PtySession {
@@ -470,7 +470,7 @@ impl PtyManager {
             },
         );
 
-        // 启动该 target_id 的退出监视线程
+        // Start exit monitoring thread for target_id
         let sessions_arc = Arc::clone(&self.sessions);
         let exit_event = format!("pty-exit-{}", target_id);
         let id_str = target_id.to_string();
@@ -508,7 +508,7 @@ impl PtyManager {
         true
     }
 
-    /// 关闭指定 session 的预热待命通道
+    /// Closes warmed standby channel for given session
     pub fn close_standby(&self, session_key: &str) {
         let mut guard = self.standby_ptys.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut standby) = guard.remove(session_key) {

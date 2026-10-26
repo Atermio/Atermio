@@ -359,7 +359,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 1. Linux ls -l / ll 顶部汇总行: "total 128" 或 "总用量 128"
+  // 1. Linux ls -l / ll header line: "total 128"
   const totalMatch = line.match(/^(\s*(?:total|总用量)\s+)(\d+[KMGTPB]?\s*)$/i);
   if (totalMatch) {
     return (
@@ -370,7 +370,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 2. Linux ls -la / ll 行匹配（支持 SELinux 的 '.' / '+' 标志位、特殊权限位 s/t 及软链接 ->）
+  // 2. Linux ls -la / ll row match with permissions, links, and file size
   const linuxLsMatch = line.match(
     /^([ \t]*([dlcbsp-])[rwxstST-]{9}[.+@]?)([ \t]+\d+[ \t]+\S+[ \t]+\S+[ \t]+)([0-9.,]+[KMGTPB]?[ \t]+)(\S+[ \t]+\S+[ \t]+\S+[ \t]+)(.+)$/
   );
@@ -411,7 +411,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 3. Windows PowerShell 目录标题路径: "Directory: C:\..." 或 "目录: C:\..."
+  // 3. Windows PowerShell directory header line
   const dirHeaderMatch = line.match(/^(\s*)(Directory|目录):\s*(.+)$/i);
   if (dirHeaderMatch) {
     return (
@@ -422,7 +422,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 3.5. Linux top 顶部系统概览信息 (top - 21:26:30, Tasks:, %Cpu(s):, MiB Mem, MiB Swap)
+  // 3.5. Linux top system summary header
   if (/^top\s*-\s*\d{2}:\d{2}:\d{2}/i.test(line)) {
     return (
       <div key={index} className="text-cyan-300 font-semibold leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
@@ -438,7 +438,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 4. 经典系统监控/网络命令表头行 (df -h, free -h, ps aux, netstat, ss, PowerShell Mode)
+  // 4. System monitoring table headers (df -h, free -h, ps aux, netstat)
   if (
     /^\s*Mode\s+LastWriteTime\s+Length\s+Name\s*$/i.test(line) ||
     /^\s*(?:Filesystem|文件系统)\s+(?:Size|容量|1K-blocks|1M-blocks)/i.test(line) ||
@@ -457,7 +457,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 5. 分割线: "----   -------------   ------ ----"
+  // 5. Divider line: "----   -------------   ------ ----"
   if (/^[-=\s]{10,}$/.test(line)) {
     return (
       <div key={index} className="text-slate-600 select-none leading-tight py-0.5 whitespace-pre-wrap break-all font-mono">
@@ -466,7 +466,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 6. PowerShell 目录项: Mode 以 'd' 开头 (如 "d-----", "d-r---", "d----l")
+  // 6. PowerShell directory row (Mode starts with "d")
   const pwshDirMatch = line.match(/^([ \t]*d[a-zA-Z-]{4,6})([ \t]+\d{4}[-/]\d{2}[-/]\d{2}[ \t]+\d{1,2}:\d{2}[ \t]+)(.+)$/);
   if (pwshDirMatch) {
     const [, modePart, datePart, name] = pwshDirMatch;
@@ -479,7 +479,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 7. PowerShell 文件项: Mode 以 '-' 开头
+  // 7. PowerShell file row (Mode starts with "-")
   const pwshFileMatch = line.match(
     /^([ \t]*-[a-zA-Z-]{4,6}[ \t]+\d{4}[-/]\d{2}[-/]\d{2}[ \t]+\d{1,2}:\d{2}[ \t]+)(\d+)([ \t]+)(.+)$/
   );
@@ -496,7 +496,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 8. Linux / Windows Ping 实时响应与统计高亮 (兼容 Linux "time=0.452 ms" 带小数点与空格格式)
+  // 8. Ping response line highlight
   if (
     /\b(?:icmp_seq|ttl|time)=/i.test(line) ||
     line.includes('时间=') ||
@@ -558,7 +558,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 9. Linux free -h 内存统计行 (Mem: / Swap: / 内存：/ 交换：)
+  // 9. Memory usage statistics line (Mem: / Swap:)
   const freeMatch = line.match(/^(\s*(?:Mem|Swap|内存|交换)[:：])(\s+.+)$/i);
   if (freeMatch) {
     const [, label, rest] = freeMatch;
@@ -581,7 +581,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 10. Git 命令语义着色 (git status, git branch, git log)
+  // 10. Git status / branch / log semantic coloring
   if (line.startsWith('On branch ') || line.startsWith('位于分支 ')) {
     const branchName = line.replace(/^(On branch|位于分支)\s*/, '');
     return (
@@ -613,7 +613,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 11. 异常与报错信息高亮
+  // 11. Error and exception message highlight
   if (
     line.includes('Error:') ||
     line.includes('Exception:') ||
@@ -633,7 +633,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 12. 通用行内分词着色 (自动高亮网络状态 LISTEN/ESTAB、IP 地址、百分比、systemd 状态等，同时 100% 保护原始空格)
+  // 12. Inline token coloring (IPs, ports, status flags)
   return (
     <div key={index} className="text-slate-200 leading-relaxed font-mono whitespace-pre-wrap break-all select-text">
       {colorizeTokensInline(line)}
@@ -642,8 +642,8 @@ function colorizeLine(line: string, index: number): React.ReactNode {
 }
 
 /**
- * 终端高亮着色渲染引擎
- * 将原生纯文本命令输出流转为带色彩区分的高保真终端排版（绝对保留所有空格与对齐）
+ * Terminal semantic syntax colorizer
+ * Renders formatted terminal output while preserving spacing and alignment
  */
 export function renderTerminalColorizedOutput(output: string): React.ReactNode {
   if (!output) return null;
@@ -656,7 +656,7 @@ export function renderTerminalColorizedOutput(output: string): React.ReactNode {
 }
 
 /**
- * 将提示符与命令渲染为高对比度 ANSI 彩色文本（用于注入 xterm scrollback 历史）
+ * Formats prompt and command into ANSI color string
  */
 export function colorizePromptToAnsi(promptPrefix: string, commandText: string): string {
   const coloredPrompt = `\x1b[1;38;2;52;211;153m${promptPrefix}\x1b[0m`;
@@ -665,7 +665,7 @@ export function colorizePromptToAnsi(promptPrefix: string, commandText: string):
 }
 
 /**
- * 将连接横幅渲染为高对比度 ANSI 彩色文本
+ * Formats connection banner into ANSI color string
  */
 export function colorizeBannerToAnsi(bannerInfo: {
   protocol?: string;
@@ -683,7 +683,7 @@ export function colorizeBannerToAnsi(bannerInfo: {
 }
 
 /**
- * 单行 ANSI 文本着色转换
+ * Single line ANSI conversion
  */
 export function colorizeLineToAnsi(line: string): string {
   if (!line || !line.trim()) return line;
@@ -695,7 +695,7 @@ export function colorizeLineToAnsi(line: string): string {
 
   if (!text || !text.trim()) return line;
 
-  // 0. Shell 提示符智能识别与高亮（翠绿加粗提示符 + 高亮命令）
+  // 0. Shell prompt recognition and highlight
   const promptMatch = text.match(
     /^(\[?[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+(?:\s+[^\]#$]+|:[^#$]+)?\]?[#$]|\w+@[a-zA-Z0-9_.-]+:[^#$]+[#$])(\s*)(.*)$/
   );
@@ -706,12 +706,12 @@ export function colorizeLineToAnsi(line: string): string {
     return `${prefix}${coloredPrompt}${space}${coloredCmd}`;
   }
 
-  // 0.1 密码及认证提示符（琥珀黄加粗）
+  // 0.1 Authentication prompt highlight
   if (/^(?:[a-zA-Z0-9_.-]+@.+['’]s\s+password|Password|Enter passphrase):\s*$/i.test(text.trim())) {
     return `${prefix}\x1b[1;33m${text}\x1b[0m`;
   }
 
-  // 0.2 SSH 登录/欢迎信息（暗灰静默）
+  // 0.2 SSH login banner styling
   if (/^Last login:\s+/i.test(text)) {
     return `${prefix}\x1b[90m${text}\x1b[0m`;
   }
@@ -811,11 +811,11 @@ export function colorizeLineToAnsi(line: string): string {
 }
 
 /**
- * 将整段多行命令输出转换为带 ANSI 色彩转义序列的文本（用于注入 xterm 终端历史）
+ * Converts multiline text stream into ANSI formatted text
  */
 /**
- * 实时终端流着色转换（用于嵌套 SSH / 交互式 Shell 实时会话输出）
- * 仅在常规屏幕缓冲区且输出未携带 ANSI 格式时做智能语义着色；遇到 TUI 全屏程序（vim/top）时自动直通
+ * Real-time terminal stream colorizer
+ * Applies semantic coloring only when output lacks native ANSI formatting
  */
 export function colorizeStreamPayload(payload: string, isAlternate: boolean = false): string {
   if (!payload || isAlternate) return payload;

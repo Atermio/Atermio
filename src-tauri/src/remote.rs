@@ -1755,11 +1755,11 @@ fn parse_metrics_block(
                     let hours = (total_secs % 86400) / 3600;
                     let mins = (total_secs % 3600) / 60;
                     uptime = if days > 0 {
-                        format!("{}天 {}小时", days, hours)
+                        format!("{}d {}h", days, hours)
                     } else if hours > 0 {
-                        format!("{}小时 {}分", hours, mins)
+                        format!("{}h {}m", hours, mins)
                     } else {
-                        format!("{}分钟", mins)
+                        format!("{}m", mins)
                     };
                     continue;
                 }
@@ -1907,7 +1907,7 @@ fn parse_metrics_block(
     }
 }
 
-/// 获取或创建专属该活跃会话的长连接心跳监控流 (连续后台流，单次鉴权，永不反复登录)
+/// Gets or creates persistent SSH monitoring heartbeat stream
 pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<SystemMetrics, String> {
     let session_id = &sess.id;
     let host = sess.host.as_deref().unwrap_or("127.0.0.1");
@@ -1916,7 +1916,7 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
     let password = sess.password.as_deref();
     let key_path = sess.key_path.as_deref();
 
-    // 1. 检查当前会话是否已有正在运行的后台长连接心跳监控
+    // 1. Check if background monitoring stream already exists
     {
         let mut guard = ACTIVE_MONITORS.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
@@ -1927,24 +1927,24 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
                 if let Some(m) = handle.metrics.lock().unwrap().clone() {
                     return Ok(m);
                 } else {
-                    return Err("正在连接远程主机...".to_string());
+                    return Err("Connecting to remote host...".to_string());
                 }
             } else {
                 if let Some(err) = handle.last_error.lock().unwrap().clone() {
                     return Err(err);
                 } else {
-                    return Err("远程主机未连接".to_string());
+                    return Err("Remote host disconnected".to_string());
                 }
             }
         }
     }
 
-    // 2. 如果尚未启动或连接已掉线，为该会话启动专属的持久化后台 SSH 监控进程
+    // 2. Launch persistent background SSH monitoring process if needed
     let continuous_script = "bash -c 'echo \"===OS_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; uname -srm; cat /etc/os-release 2>/dev/null; grep -c processor /proc/cpuinfo 2>/dev/null; echo \"===OS_END===\"; while true; do echo \"===BLOCK_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; cat /proc/uptime 2>/dev/null; grep -v \"lo:\" /proc/net/dev 2>/dev/null | awk \"{rx+=\\$2; tx+=\\$10} END {print rx, tx}\"; grep \"^cpu \" /proc/stat 2>/dev/null; cat /proc/meminfo 2>/dev/null | grep -E \"^(MemTotal|MemAvailable|MemFree|Buffers|Cached):\" 2>/dev/null; df -Pm 2>/dev/null | awk \"NR>1 && \\$1 !~ /^(tmpfs|devtmpfs|squashfs|overlay|efivarfs|none|udev|cgroup)/ && \\$6 !~ /^\\/(dev|proc|sys|run)/ {print \\\"DISK=\\\" \\$1 \\\"|\\\" \\$6 \\\"|\\\" \\$2 \\\"|\\\" \\$3}\"; echo \"===BLOCK_END===\"; sleep 1.5; done'";
 
     let (mut child, temp_askpass) = spawn_ssh_child(host, port, user, password, key_path, sess.jump_host.as_deref(), continuous_script)?;
     let child_pid = child.id();
-    let stdout = child.stdout.take().ok_or("无法捕获 SSH 输出流")?;
+    let stdout = child.stdout.take().ok_or("Failed to capture SSH output stream")?;
     let stderr = child.stderr.take();
 
     let metrics_holder = Arc::new(Mutex::new(None));
@@ -1965,13 +1965,13 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
         map.insert(session_id.to_string(), handle);
     }
 
-    // 同步在后台预热该会话的持久化 SSH 命令交互通道，使用户首次敲击命令即享 <30ms 极速响应！
+    // Pre-warm persistent SSH command channel in background for instant response
     let sess_for_shell = sess.clone();
     std::thread::spawn(move || {
         prewarm_persistent_ssh_shell(&sess_for_shell);
     });
 
-    // 启动持久化数据流读取线程
+    // Start background reader thread for monitoring stream
     let host_owned = host.to_string();
     let thread_metrics = Arc::clone(&metrics_holder);
     let thread_connected = Arc::clone(&connected_holder);
@@ -2061,8 +2061,8 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
             }
         }
 
-        // 读取结束说明进程退出或 SSH 断开
-        let mut err_msg = "远程 SSH 监控心跳已断开".to_string();
+        // End of stream indicates process exit or disconnect
+        let mut err_msg = "Remote SSH heartbeat disconnected".to_string();
         if let Some(mut err_pipe) = stderr {
             let mut err_str = String::new();
             let _ = err_pipe.read_to_string(&mut err_str);
@@ -2072,14 +2072,14 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
                 .collect::<Vec<&str>>()
                 .join(" ");
             if !cleaned.trim().is_empty() {
-                err_msg = format!("SSH 退出: {}", cleaned.trim());
+                err_msg = format!("SSH exited: {}", cleaned.trim());
             }
         }
         *thread_connected.lock().unwrap() = false;
         *thread_error.lock().unwrap() = Some(err_msg);
     });
 
-    // 首次启动等待最多 1.5 秒以获取首个实时数据包
+    // Wait up to 1.5s for initial metrics packet
     let wait_start = Instant::now();
     while wait_start.elapsed() < Duration::from_millis(1500) {
         if let Some(m) = metrics_holder.lock().unwrap().clone() {
@@ -2101,10 +2101,10 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
             return Err(err);
         }
     }
-    Err("正在连接远程主机...".to_string())
+    Err("Connecting to remote host...".to_string())
 }
 
-/// 停止指定会话的后台长连接心跳监控进程与持久化命令通道
+/// Stops background monitoring and command channels for session
 pub fn stop_session_monitor(session_id: &str) {
     let mut guard = ACTIVE_MONITORS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = guard.as_mut() {
@@ -2170,7 +2170,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             ) -> i32;
         }
 
-        // 实时枚举 Windows 本地所有物理/逻辑磁盘分区 (C:\, D:\, E:\ ...)
+        // Enumerate local disk drives on Windows
         let mut disks: Vec<DiskMountInfo> = Vec::new();
         let mut total_disk_gb = 0.0f32;
         let mut used_disk_gb = 0.0f32;
@@ -2191,7 +2191,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
                         total_disk_gb += t_gb;
                         used_disk_gb += u_gb;
                         disks.push(DiskMountInfo {
-                            filesystem: format!("本地磁盘 ({}:)", drive_letter),
+                            filesystem: format!("Local Disk ({}:)", drive_letter),
                             mount_point: format!("{}:\\", drive_letter),
                             used_gb: u_gb,
                             total_gb: t_gb,
@@ -2263,7 +2263,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             map.get(&local_key).cloned()
         };
 
-        // 如果距离上次采样不足 1.2 秒，直接返回已平滑的稳定指标，避免子进程高频调用导致内存跳变
+        // Use smoothed metrics if last sample was <1.2s ago
         if let Some(ref prev) = prev_opt {
             if prev.last_time.elapsed() < Duration::from_millis(1200) && prev.last_mem_used_mb > 0 {
                 let pct = if memory_total_mb > 0 {
@@ -2284,7 +2284,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
                     disk_total_gb: summary_total_gb,
                     disk_percent: summary_disk_pct,
                     disks,
-                    uptime: "本机运行中".to_string(),
+                    uptime: "Running".to_string(),
                     ip: "127.0.0.1".to_string(),
                     net_upload_speed: prev.last_net_up.clone(),
                     net_download_speed: prev.last_net_down.clone(),
@@ -2292,7 +2292,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             }
         }
 
-        // 内存指数平滑 (EMA) + 死区滤波 (Deadband): 忽略 < 96MB 的微小后台页缓存抖动，保证数值丝滑稳定
+        // Apply exponential moving average (EMA) and deadband filtering
         let memory_used_mb = if let Some(ref prev) = prev_opt {
             if prev.last_mem_used_mb > 0 {
                 let diff = (raw_used_mb as i64 - prev.last_mem_used_mb as i64).abs();
@@ -2314,7 +2314,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             0.0
         };
 
-        // CPU 真实使用率计算 + EMA 平滑
+        // Calculate real CPU utilization with EMA smoothing
         let cpu_usage = if let Some(ref prev) = prev_opt {
             let total_diff = cur_cpu_total.saturating_sub(prev.last_cpu_total);
             let idle_diff = cur_cpu_idle.saturating_sub(prev.last_cpu_idle);
@@ -2378,7 +2378,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             disk_total_gb: summary_total_gb,
             disk_percent: summary_disk_pct,
             disks,
-            uptime: "本机运行中".to_string(),
+            uptime: "Running".to_string(),
             ip: "127.0.0.1".to_string(),
             net_upload_speed,
             net_download_speed,
@@ -2387,7 +2387,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
     #[cfg(not(target_os = "windows"))]
     {
         SystemMetrics {
-            os_name: "macOS / Linux 本地终端".to_string(),
+            os_name: "macOS / Linux Local Terminal".to_string(),
             os_kernel: Some("Darwin / Unix Kernel".to_string()),
             hostname: std::env::var("HOSTNAME").ok(),
             cpu_usage: 10.0,
@@ -2399,7 +2399,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             disk_total_gb: 256.0,
             disk_percent: 25.0,
             disks: Vec::new(),
-            uptime: "本机运行中".to_string(),
+            uptime: "Running".to_string(),
             ip: "127.0.0.1".to_string(),
             net_upload_speed: "0.0 KB/s".to_string(),
             net_download_speed: "0.0 KB/s".to_string(),

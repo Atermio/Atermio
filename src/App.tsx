@@ -759,9 +759,9 @@ export function App() {
     );
   }, []);
 
-  // 分组操作
-  const handleAddGroup = (name: string) => {
-    addGroup(name);
+  // Group operations（支持多级分组树）
+  const handleAddGroup = (name: string, parentId?: string | null) => {
+    addGroup(name, parentId);
     setGroups(getSavedGroups());
   };
 

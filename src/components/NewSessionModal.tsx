@@ -18,6 +18,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
+import { getGroupFullPath } from '../utils/sessionStorage';
 
 interface NewSessionModalProps {
   isOpen: boolean;
@@ -270,7 +271,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               >
                 {groups.map((g) => (
                   <option key={g.id} value={g.id}>
-                    📁 {g.name}
+                    📁 {getGroupFullPath(g.id, groups)}
                   </option>
                 ))}
               </select>

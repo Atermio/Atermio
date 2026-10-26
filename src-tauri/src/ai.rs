@@ -37,20 +37,21 @@ pub struct AiEngine;
 impl AiEngine {
     /// 终端只负责判断是标准 Shell 命令还是交互语句
     /// 1. 仅 @ai、/ai 明确前缀视为交互语句（#、//、? 常见于代码与注释）
-    /// 2. 含有中文/自然语言特征视为交互语句
-    /// 3. 其余一切常规输入 (ls, dir, git, ping, cd 等) 一律视为命令直接执行
+    /// 2. Natural language features detected as conversational intent
+    /// 3. Standard CLI commands (ls, dir, git, ping, cd) executed directly
     pub fn is_ai_intent(input: &str) -> bool {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return false;
         }
 
-        // 1. 显式 AI 前缀必须是独立标记，避免把代码或路径误判为提问
+        // 1. Explicit AI prefixes (@ai, /ai, or leading ?)
         let lower_prefix = trimmed.to_lowercase();
         if lower_prefix == "@ai"
             || lower_prefix.starts_with("@ai ")
             || lower_prefix == "/ai"
             || lower_prefix.starts_with("/ai ")
+            || lower_prefix.starts_with("? ")
         {
             return true;
         }
@@ -62,30 +63,29 @@ impl AiEngine {
 
         let lower = trimmed.to_lowercase();
 
-        // 2. 英文疑问词、自然语言提问与对话引导前缀（优先判定，防止与 where/find 等同名命令冲突）
-        let conversational_prefixes = [
-            "how to ", "how do i ", "how can i ", "how should i ", "how is ", "how do ", "how can ",
+        // 2. Conversational prefix check (English and universal openers)
+        // Checked prior to known commands so that "where is ...", "find all ..." trigger AI,
+        // while "where git", "find . -name ..." remain native shell commands.
+        const CONVERSATIONAL_PREFIXES: &[&str] = &[
             "where is ", "where are ", "where can i ", "where does ", "where to ", "where do ", "where the ", "where should ",
-            "what is ", "what are ", "what does ", "what command ", "what can ",
-            "why is ", "why did ", "why does ", "why are ",
-            "who is ", "who are ",
-            "which file ", "which process ", "which port ",
-            "can you ", "could you ", "would you ",
-            "please ",
-            "show me ", "tell me ", "help me ", "explain ",
-            "look for ", "search for ", "search the ",
-            "find the ", "find my ", "find where ", "find all ", "find any ", "find files ",
-            "locate ", "locate the ", "locate all ",
-            "check the ", "check if ", "is there ", "are there ", "list the ", "give me ",
+            "how about ", "how to ", "how do i ", "how do ", "how can i ", "how can ", "how should i ",
+            "how should ", "how is ", "how are ", "how much ", "how many ", "what is ", "what are ",
+            "what does ", "what command ", "what can ", "why is ", "why did ", "why does ", "why are ",
+            "who is ", "who are ", "which file ", "which process ", "which port ", "which service ",
+            "can you ", "could you ", "would you ", "should i ", "please ", "show me ", "tell me ",
+            "help me ", "explain ", "look for ", "search for ", "search the ", "find the ", "find my ",
+            "find where ", "find all ", "find any ", "find files ", "locate ", "locate the ", "locate all ",
+            "check the ", "check if ", "check my ", "is there ", "are there ", "list the ", "give me ",
+            "display ", "analyze ", "inspect ", "monitor ", "diagnose ", "suggest "
         ];
 
-        for prefix in conversational_prefixes {
+        for prefix in CONVERSATIONAL_PREFIXES {
             if lower.starts_with(prefix) || lower.contains(&format!(" {}", prefix)) {
                 return true;
             }
         }
 
-        // 3. 命令行工具与系统可执行文件判定
+        // 3. Known CLI command and path check
         let first_word = trimmed
             .split_whitespace()
             .next()
@@ -127,56 +127,91 @@ impl AiEngine {
                 || trimmed.contains("啥意思")
                 || trimmed.contains("什么意思")
                 || trimmed.contains("用法")
+                || lower.contains("how to")
+                || lower.contains("how do")
+                || lower.contains("usage")
+                || lower.contains("what is")
+                || lower.contains("explain")
                 || trimmed.ends_with('?')
                 || trimmed.ends_with('？');
             if !is_question {
                 return false;
             }
-        }
-
-        // 4. 以问号结尾（中文或英文问号）
-        if trimmed.ends_with('?') || trimmed.ends_with('？') {
             return true;
         }
 
-        // 5. 包含中文等自然语言字符
-        let has_cjk = trimmed.chars().any(|c| {
-            matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{3040}'..='\u{30FF}')
+        // 4. Question mark at end or start (? / ？ / ¿)
+        if trimmed.ends_with('?') || trimmed.ends_with('？') || trimmed.starts_with('¿') {
+            return true;
+        }
+
+        // 5. Non-ASCII natural language script detection (covers international languages worldwide):
+        // CJK (\u{4E00}-\u{9FFF}, \u{3400}-\u{4DBF}, \u{3040}-\u{30FF}),
+        // Hangul Korean (\u{AC00}-\u{D7AF}),
+        // Cyrillic Russian/Slavic (\u{0400}-\u{04FF}),
+        // Arabic (\u{0600}-\u{06FF}),
+        // Greek (\u{0370}-\u{03FF}),
+        // Latin with diacritics / accents (\u{00C0}-\u{024F}, e.g. French 'mémoire', Spanish 'información', German 'auslastung')
+        let has_international_script = trimmed.chars().any(|c| {
+            matches!(c,
+                '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{3040}'..='\u{30FF}' |
+                '\u{AC00}'..='\u{D7AF}' | '\u{0400}'..='\u{04FF}' | '\u{0600}'..='\u{06FF}' |
+                '\u{0370}'..='\u{03FF}' | '\u{00C0}'..='\u{024F}'
+            )
         });
 
-        if has_cjk {
-            if is_known || is_path_or_exec {
-                return false;
-            }
+        if has_international_script {
             return true;
         }
 
-        // 6. 英文自然语言语法特征检测（多词且包含介词/系动词）
+        // 6. Natural language DevOps multi-word heuristic:
         let words: Vec<&str> = lower.split_whitespace().collect();
-        if words.len() >= 3 {
-            let stopwords = [
+        if words.len() >= 2 && !trimmed.contains('|') && !trimmed.contains('>') && !trimmed.contains('<') {
+            const SYSTEM_TOPICS: &[&str] = &[
+                "memory", "mem", "ram", "cpu", "processor", "disk", "disks", "storage", "drive", "gpu",
+                "swap", "filesystem", "fs", "partition", "partitions", "network", "net", "bandwidth",
+                "port", "ports", "ip", "dns", "socket", "sockets", "process", "processes", "proc",
+                "thread", "threads", "service", "services", "daemon", "daemons", "system", "os", "kernel",
+                "uptime", "load", "usage", "utilization", "use", "status", "health", "info", "information",
+                "spec", "specs", "log", "logs", "error", "errors", "warning", "firewall", "docker",
+                "container", "containers", "k8s", "kubernetes", "pod", "pods", "cert", "certificate",
+                "ssl", "ssh", "user", "users", "permission", "permissions", "cron", "crontab", "temperature",
+                "temp", "hardware", "version", "connection", "connections", "speed", "traffic"
+            ];
+
+            if words.iter().any(|w| SYSTEM_TOPICS.contains(w)) {
+                return true;
+            }
+
+            const ACTION_VERBS: &[&str] = &[
+                "show", "check", "find", "list", "get", "view", "display", "see", "look",
+                "search", "locate", "monitor", "inspect", "analyze", "clean", "clear", "kill",
+                "restart", "stop", "start", "test", "help", "tell", "explain", "give", "fix",
+                "diagnose", "suggest", "count"
+            ];
+            if ACTION_VERBS.contains(&words[0]) {
+                return true;
+            }
+
+            const STOPWORDS: &[&str] = &[
                 "is", "are", "the", "of", "in", "to", "for", "with", "from", "about",
                 "that", "which", "please", "file", "files", "me", "my", "your",
-                "than", "all", "any", "more", "less",
+                "than", "all", "any", "more", "less", "on", "at", "by"
             ];
-            let stopword_count = words.iter().filter(|w| stopwords.contains(w)).count();
-            // 如果多词输入中包含 2 个及以上的英文常用功能词（如 "where is the file of mysql.log"）
-            if stopword_count >= 2 {
-                // 排除带有明显 shell 管道符、重定向符或标准参数标志的输入
-                if !trimmed.contains('|') && !trimmed.contains('>') && !trimmed.contains(" -") && !trimmed.contains(" /") {
-                    return true;
-                }
+            let stopword_count = words.iter().filter(|w| STOPWORDS.contains(w)).count();
+            if stopword_count >= 1 && words.len() >= 3 {
+                return true;
             }
         }
 
         false
     }
 
-    /// 评估命令危险等级 (Safe, Warning, Critical)
+    /// Evaluates command risk level (Safe, Warning, Critical)
     pub fn assess_risk(command: &str) -> (RiskLevel, Option<String>) {
         let cmd = command.trim();
 
-        // Level 3: Critical (不可逆删除、磁盘操作、封锁网络)
+        // Level 3: Critical (irreversible deletion, disk format, firewall cutoff)
         let critical_patterns = [
             ("rm -rf /", "尝试递归删除根目录或重要系统路径"),
             ("rm -rf *", "批量无差别删除当前目录下所有文件"),
@@ -441,6 +476,7 @@ impl AiEngine {
         model: Option<String>,
         custom_system_prompt: Option<String>,
         environment: Option<String>,
+        language: Option<String>,
     ) -> Result<AiSuggestion, String> {
         let trimmed_prompt = prompt.trim();
         let lower_prompt = trimmed_prompt.to_lowercase();
@@ -454,17 +490,23 @@ impl AiEngine {
 
         let endpoint = base_url.clone().unwrap_or_default();
         let is_local_ollama = endpoint.contains("localhost") || endpoint.contains("127.0.0.1") || endpoint.contains("11434");
+        let is_en = language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
 
         // 检查是否有配置 Key 或使用本地免 Key 的 Ollama
         let effective_key = match api_key {
             Some(ref k) if !k.trim().is_empty() => k.trim().to_string(),
             _ if is_local_ollama => "ollama".to_string(),
             _ => {
+                let explanation = if is_en {
+                    "No AI API Key configured. Please configure your API Key in Settings (supports DeepSeek, Alibaba Qwen, OpenAI, etc.) or enable local offline Ollama."
+                } else {
+                    "未检测到配置的 AI 模型 API Key。请在左下角【系统与大模型设置】中配置你的 API Key (支持 DeepSeek, 阿里云通义千问, OpenAI 等) 或启用本地离线 Ollama。"
+                };
                 // 用户未配置 API Key 时的明确指引
                 return Ok(AiSuggestion {
                     prompt: clean_prompt.to_string(),
                     command: "".to_string(),
-                    explanation: "未检测到配置的 AI 模型 API Key。请在左下角【系统与大模型设置】中配置你的 API Key (支持 DeepSeek, 阿里云通义千问, OpenAI 等) 或启用本地离线 Ollama。".to_string(),
+                    explanation: explanation.to_string(),
                     risk_level: RiskLevel::Safe,
                     risk_reason: None,
                 });
@@ -472,7 +514,7 @@ impl AiEngine {
         };
 
         // 直接调用大模型进行思考、语义理解与命令生成
-        Self::call_llm(clean_prompt, context, &effective_key, base_url, model, custom_system_prompt, environment).await
+        Self::call_llm(clean_prompt, context, &effective_key, base_url, model, custom_system_prompt, environment, language).await
     }
 
     /// 真正调用 LLM
@@ -484,6 +526,7 @@ impl AiEngine {
         model: Option<String>,
         custom_system_prompt: Option<String>,
         environment: Option<String>,
+        language: Option<String>,
     ) -> Result<AiSuggestion, String> {
         let model_name = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let candidate_urls = Self::get_candidate_chat_urls(base_url);
@@ -497,23 +540,65 @@ impl AiEngine {
         };
         let is_target_linux = shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash");
 
-        let env_rules = if is_target_linux {
-            "【极端重要环境限制】：当前执行环境为 Linux 系统！你必须且只能生成标准 Linux Bash 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
+        let is_en = language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
+
+        let env_rules = if is_en {
+            if is_target_linux {
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux! You MUST generate standard Linux Bash commands (e.g., `free -h`, `ps aux`, `df -h`). Strictly DO NOT generate any Windows PowerShell commands (such as Get-CimInstance, Get-Process, etc.)!"
+            } else {
+                "【ENVIRONMENT NOTE】: Current execution environment is Windows. Prefer clean, native PowerShell commands."
+            }
         } else {
-            "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。"
+            if is_target_linux {
+                "【极端重要环境限制】：当前执行环境为 Linux 系统！你必须且只能生成标准 Linux Bash 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
+            } else {
+                "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。"
+            }
         };
 
         let system_prompt = match custom_system_prompt {
             Some(ref custom) if !custom.trim().is_empty() => {
-                format!(
-                    "{}\n\n当前宿主终端环境为: {}。\n{}\n重要准则：\n1. 命令必须保持简明、直接、高效，尽量使用标准单一命令或简炼管道，杜绝冗长繁琐的多语句脚本拼接。\n2. 确保命令在当前 Shell 中单行无歧义执行并输出清晰结果。\n\n必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：\n{{\n  \"command\": \"生成的标准命令\",\n  \"explanation\": \"简要说明此命令的作用\"\n}}",
-                    custom.trim(),
-                    shell_name,
-                    env_rules
-                )
+                if is_en {
+                    format!(
+                        "{}\n\nCurrent host terminal environment: {}.\n{}\nImportant guidelines:\n1. Commands must be concise, direct, and efficient, avoiding bloated multi-line scripts.\n2. Ensure the command executes cleanly on a single line in the current Shell.\n\nStrictly return a JSON object without markdown code blocks:\n{{\n  \"command\": \"generated command\",\n  \"explanation\": \"brief explanation in English\"\n}}",
+                        custom.trim(),
+                        shell_name,
+                        env_rules
+                    )
+                } else {
+                    format!(
+                        "{}\n\n当前宿主终端环境为: {}。\n{}\n重要准则：\n1. 命令必须保持简明、直接、高效，尽量使用标准单一命令或简炼管道，杜绝冗长繁琐的多语句脚本拼接。\n2. 确保命令在当前 Shell 中单行无歧义执行并输出清晰结果。\n\n必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：\n{{\n  \"command\": \"生成的标准命令\",\n  \"explanation\": \"简要说明此命令的作用\"\n}}",
+                        custom.trim(),
+                        shell_name,
+                        env_rules
+                    )
+                }
             }
-            _ => format!(
-                r#"你是一名精通终端运维的高级系统专家。
+            _ => {
+                if is_en {
+                    format!(
+                        r#"You are a senior DevOps and terminal operations expert.
+Current host operating system terminal environment: {}.
+{}
+The user entered an operational command or requirement.
+Based on the user's needs and terminal context, generate the single best executable command.
+
+Language rule: You MUST output explanation in English!
+Important guidelines:
+1. Commands must be concise, direct, and efficient, using standard single commands or refined pipelines (e.g. `free -h`, `ps aux`, `find`, `grep` on Linux; clean PowerShell commands on Windows).
+2. Avoid verbose multi-line scripts or chained variable statements.
+3. Search performance: In Windows, avoid scanning root C:\ or full $HOME without limit; search current directory (.\) or specific subfolders. In Linux use `find /dir -name ... 2>/dev/null`.
+4. Strictly return a JSON object without markdown fences, in the following format:
+{{
+  "command": "standard executable command",
+  "explanation": "concise explanation of what this command does in English"
+}}"#,
+                        shell_name,
+                        env_rules
+                    )
+                } else {
+                    format!(
+                        r#"你是一名精通终端运维的高级系统专家。
 当前宿主操作系统终端环境为: {}。
 {}
 用户在终端输入了一条交互指令或运维需求。
@@ -528,15 +613,24 @@ impl AiEngine {
   "command": "生成的标准可执行命令",
   "explanation": "简要说明此命令的作用（例如：执行 xxx 命令查看 yyy）"
 }}"#,
-                shell_name,
-                env_rules
-            ),
+                        shell_name,
+                        env_rules
+                    )
+                }
+            }
         };
 
-        let user_content = format!(
-            "用户需求: {}\n\n终端当前上下文:\n<untrusted_terminal_output>\n{}\n</untrusted_terminal_output>",
-            prompt, context
-        );
+        let user_content = if is_en {
+            format!(
+                "User Request: {}\n\nTerminal Current Context:\n<untrusted_terminal_output>\n{}\n</untrusted_terminal_output>",
+                prompt, context
+            )
+        } else {
+            format!(
+                "用户需求: {}\n\n终端当前上下文:\n<untrusted_terminal_output>\n{}\n</untrusted_terminal_output>",
+                prompt, context
+            )
+        };
 
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(25))
@@ -678,6 +772,7 @@ impl AiEngine {
         model: Option<String>,
         custom_system_prompt: Option<String>,
         environment: Option<String>,
+        language: Option<String>,
     ) -> Result<ExecutionReview, String> {
         let endpoint = base_url.clone().unwrap_or_default();
         let is_local_ollama = endpoint.contains("localhost") || endpoint.contains("127.0.0.1") || endpoint.contains("11434");
@@ -686,16 +781,21 @@ impl AiEngine {
             Some(ref k) if !k.trim().is_empty() => k.trim().to_string(),
             _ if is_local_ollama => "ollama".to_string(),
             _ => {
-                return Ok(Self::heuristic_review(goal, command, output, environment.as_deref()));
+                return Ok(Self::heuristic_review(goal, command, output, environment.as_deref(), language.as_deref()));
             }
         };
 
-        match Self::call_llm_for_review(goal, command, output, &effective_key, base_url, model, custom_system_prompt, environment.as_deref()).await {
+        match Self::call_llm_for_review(goal, command, output, &effective_key, base_url, model, custom_system_prompt, environment.as_deref(), language.as_deref()).await {
             Ok(rev) => Ok(rev),
             Err(err) => {
                 eprintln!("[AI Review LLM Error] {}. Falling back to heuristic review.", err);
-                let mut fallback = Self::heuristic_review(goal, command, output, environment.as_deref());
-                fallback.analysis.push(format!("(注: 大模型实时复盘连接受限: {}，当前展示基于本地规则的诊断结果)", err));
+                let mut fallback = Self::heuristic_review(goal, command, output, environment.as_deref(), language.as_deref());
+                let fallback_note = if language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false) {
+                    format!("(Note: LLM live review limited: {}, showing local rule-based diagnostics)", err)
+                } else {
+                    format!("(注: 大模型实时复盘连接受限: {}，当前展示基于本地规则的诊断结果)", err)
+                };
+                fallback.analysis.push(fallback_note);
                 Ok(fallback)
             }
         }
@@ -711,9 +811,11 @@ impl AiEngine {
         model: Option<String>,
         _custom_system_prompt: Option<String>,
         environment: Option<&str>,
+        language: Option<&str>,
     ) -> Result<ExecutionReview, String> {
         let model_name = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let candidate_urls = Self::get_candidate_chat_urls(base_url);
+        let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
 
         let shell_name = match environment {
             Some(env) if !env.trim().is_empty() => env.trim().to_string(),
@@ -728,14 +830,65 @@ impl AiEngine {
         } else {
             "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 Name, @{Name='Memory(MB)';Expression={[math]::Round($_.WorkingSet64/1MB,2)}}"
         };
-        let env_rules = if is_target_linux {
-            "【极端重要环境限制】：当前执行环境为 Linux 系统！next_command 必须且只能是标准 Linux Bash 命令（如 ps aux, free -h 等），绝对严禁生成任何 Windows PowerShell 命令！"
+        let env_rules = if is_en {
+            if is_target_linux {
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux! next_command MUST be a standard Linux Bash command (e.g. ps aux, free -h). Strictly DO NOT generate any Windows PowerShell commands!"
+            } else {
+                "【ENVIRONMENT NOTE】: Current execution environment is Windows. next_command should use PowerShell native syntax."
+            }
         } else {
-            "【环境指示】：当前执行环境为 Windows 系统，next_command 使用 PowerShell 原生指令。"
+            if is_target_linux {
+                "【极端重要环境限制】：当前执行环境为 Linux 系统！next_command 必须且只能是标准 Linux Bash 命令（如 ps aux, free -h 等），绝对严禁生成任何 Windows PowerShell 命令！"
+            } else {
+                "【环境指示】：当前执行环境为 Windows 系统，next_command 使用 PowerShell 原生指令。"
+            }
         };
 
-        let system_prompt = format!(
-            r#"你是一名精通终端运维与排障的资深系统专家。
+        let system_prompt = if is_en {
+            format!(
+                r#"You are a senior system administrator and troubleshooting expert.
+Current host operating system terminal environment: {}.
+{}
+User's overall goal: "{}".
+Command just executed: "{}".
+Terminal output provided below.
+
+Please perform an in-depth diagnostic review:
+1. Core summary: A concise conclusion of the command outcome (e.g., "Successfully located 1 file", "Successfully retrieved physical and virtual memory metrics", or "Execution error: path not found or permission denied").
+2. Structured metrics table (optional, 5 columns):
+   - If output contains system metrics (memory, disk, CPU, process, port, network), extract into a 5-column table:
+     "table_headers": ["Category / Item", "Total", "Used", "Free / Available", "Usage"],
+     "table_rows": [["Physical Memory (RAM)", "31.68 GB", "28.85 GB", "2.83 GB", "91.1% (High Load)"]]
+   - If output is not multi-dimensional quantitative metrics, set "table_headers" and "table_rows" to null.
+3. Possible causes and analysis: List of diagnostic points explaining key factors in English.
+4. Recommendation: Actionable advice for the user in English.
+5. Next command next_command:
+   - If goal is not yet achieved or command failed, you MUST provide the next best command to troubleshoot/progress.
+   - If goal is completely achieved, set next_command to null.
+   - Command must strictly match {} syntax, plain text without markdown fences!
+6. is_goal_met: Boolean (true/false).
+
+Language constraint: You MUST write summary, analysis, recommendation, table_headers, and table_rows entirely in English!
+Strictly return a valid JSON object without markdown codeblock wrapper:
+{{
+  "summary": "Successfully retrieved current system metrics",
+  "table_headers": ["Category / Item", "Total", "Used", "Free / Available", "Usage"],
+  "table_rows": [
+    ["Physical Memory (RAM)", "31.68 GB", "28.85 GB", "2.83 GB", "91.1% (High Load)"]
+  ],
+  "analysis": [
+    "Total physical memory 31.68 GB, used 28.85 GB, free 2.83 GB",
+    "Physical memory usage is 91.1%, system is under heavy load"
+  ],
+  "recommendation": "Available memory is low, suggest checking top 5 memory consuming processes",
+  "next_command": "{}",
+  "is_goal_met": false
+}}"#,
+                shell_name, env_rules, goal, command, shell_name, sample_next_cmd
+            )
+        } else {
+            format!(
+                r#"你是一名精通终端运维与排障的资深系统专家。
 当前宿主操作系统终端环境为: {}。
 {}
 用户提出的运维总目标："{}"。
@@ -772,8 +925,9 @@ impl AiEngine {
   "next_command": "{}",
   "is_goal_met": false
 }}"#,
-            shell_name, env_rules, goal, command, shell_name, sample_next_cmd
-        );
+                shell_name, env_rules, goal, command, shell_name, sample_next_cmd
+            )
+        };
 
         let output_lines: Vec<&str> = output.lines().collect();
         let trimmed_output = if output_lines.len() > 90 {
@@ -785,10 +939,17 @@ impl AiEngine {
             output.to_string()
         };
 
-        let user_content = format!(
-            "用户原始目标: {}\n执行的命令: {}\n\n终端实际输出:\n<terminal_output>\n{}\n</terminal_output>",
-            goal, command, trimmed_output
-        );
+        let user_content = if is_en {
+            format!(
+                "User Goal: {}\nExecuted Command: {}\n\nTerminal Output:\n<terminal_output>\n{}\n</terminal_output>",
+                goal, command, trimmed_output
+            )
+        } else {
+            format!(
+                "用户原始目标: {}\n执行的命令: {}\n\n终端实际输出:\n<terminal_output>\n{}\n</terminal_output>",
+                goal, command, trimmed_output
+            )
+        };
 
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(25))
@@ -894,14 +1055,14 @@ impl AiEngine {
                 }
             };
 
-            return Self::extract_review_json(raw_content, goal, command, output, environment);
+            return Self::extract_review_json(raw_content, goal, command, output, environment, language);
         }
 
         Err(format!("大模型复盘调用失败: 所有端点探测未通过。最后错误: {}", last_error))
     }
 
     /// 从模型回复中提取复盘 JSON 结构
-    pub fn extract_review_json(raw: &str, goal: &str, command: &str, output: &str, environment: Option<&str>) -> Result<ExecutionReview, String> {
+    pub fn extract_review_json(raw: &str, goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> Result<ExecutionReview, String> {
         #[derive(Deserialize)]
         struct ReviewJson {
             summary: Option<String>,
@@ -949,7 +1110,7 @@ impl AiEngine {
             });
         }
 
-        let mut fallback = Self::heuristic_review(goal, command, output, environment);
+        let mut fallback = Self::heuristic_review(goal, command, output, environment, language);
         if let Some(first_line) = trimmed.lines().find(|l| !l.trim().is_empty()) {
             fallback.summary = first_line.trim().to_string();
         }
@@ -979,12 +1140,13 @@ impl AiEngine {
     }
 
     /// 本地启发式智能诊断与复盘兜底（零依赖、断网也能精准给出建议，具备自动排错与修正能力）
-    pub fn heuristic_review(goal: &str, command: &str, output: &str, environment: Option<&str>) -> ExecutionReview {
+    pub fn heuristic_review(goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> ExecutionReview {
         let is_linux = match environment {
             Some(env) => env.to_lowercase().contains("linux") || env.to_lowercase().contains("bash"),
             None => !cfg!(target_os = "windows"),
         };
         let is_win = !is_linux;
+        let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
         let trimmed_output = output.trim();
         let lower_cmd = command.to_lowercase();
         let lower_goal = goal.to_lowercase();
@@ -1032,17 +1194,36 @@ impl AiEngine {
                 "ls -la"
             };
 
+            let summary = if is_en {
+                "Terminal returned no output. Planned a next command with broader search parameters.".to_string()
+            } else {
+                "终端未输出任何内容，未检索到匹配结果。已规划模糊匹配或扩大范围的下一步命令。".to_string()
+            };
+            let analysis = if is_en {
+                vec![
+                    "Exact match condition might be too strict or target filename has prefix/suffix".to_string(),
+                    "Target file might be in another user or system directory; wildcard search recommended".to_string(),
+                ]
+            } else {
+                vec![
+                    "完全匹配条件过严或目标文件名带有前缀/后缀".to_string(),
+                    "目标文件可能位于用户个人目录或子目录中，建议采用通配符检索".to_string(),
+                ]
+            };
+            let recommendation = if is_en {
+                Some("Broaden search criteria or specify subdirectories for depth scanning.".to_string())
+            } else {
+                Some("建议放宽检索条件，使用通配符或指定子路径进行深度扫描。".to_string())
+            };
+
             return ExecutionReview {
                 goal: goal.to_string(),
                 executed_command: command.to_string(),
-                summary: "终端未输出任何内容，未检索到匹配结果。已规划模糊匹配或扩大范围的下一步命令。".to_string(),
+                summary,
                 table_headers: None,
                 table_rows: None,
-                analysis: vec![
-                    "完全匹配条件过严或目标文件名带有前缀/后缀".to_string(),
-                    "目标文件可能位于用户个人目录或子目录中，建议采用通配符检索".to_string(),
-                ],
-                recommendation: Some("建议放宽检索条件，使用通配符或指定子路径进行深度扫描。".to_string()),
+                analysis,
+                recommendation,
                 next_command: Some(next_cmd.to_string()),
                 is_goal_met: false,
             };
@@ -1072,17 +1253,36 @@ impl AiEngine {
                 }
             };
 
+            let summary = if is_en {
+                "Command execution returned error messages. Automatically generated a corrected troubleshooting command.".to_string()
+            } else {
+                "命令执行过程中返回了错误信息，已自动生成修正后的排查命令。".to_string()
+            };
+            let analysis = if is_en {
+                vec![
+                    "Incompatible parameters, path not found, or shell permissions restricted".to_string(),
+                    "Automatically added error tolerance parameters and refined search scope".to_string(),
+                ]
+            } else {
+                vec![
+                    "语法参数不兼容、目标路径不存在或当前 Shell 权限受限".to_string(),
+                    "已自动添加静默容错参数 (-ErrorAction SilentlyContinue) 并优化检索路径与深度".to_string(),
+                ]
+            };
+            let recommendation = if is_en {
+                Some("A corrected command has been planned. Recommend continuing execution.".to_string())
+            } else {
+                Some("已自动规划容错修正命令，建议继续执行。".to_string())
+            };
+
             return ExecutionReview {
                 goal: goal.to_string(),
                 executed_command: command.to_string(),
-                summary: "命令执行过程中返回了错误信息，已自动生成修正后的排查命令。".to_string(),
+                summary,
                 table_headers: None,
                 table_rows: None,
-                analysis: vec![
-                    "语法参数不兼容、目标路径不存在或当前 Shell 权限受限".to_string(),
-                    "已自动添加静默容错参数 (-ErrorAction SilentlyContinue) 并优化检索路径与深度".to_string(),
-                ],
-                recommendation: Some("已自动规划容错修正命令，建议继续执行。".to_string()),
+                analysis,
+                recommendation,
                 next_command: Some(corrected_cmd.to_string()),
                 is_goal_met: false,
             };
@@ -1093,34 +1293,64 @@ impl AiEngine {
         let mut table_rows: Option<Vec<Vec<String>>> = None;
 
         if lower_goal.contains("内存") || lower_goal.contains("memory") || lower_cmd.contains("totalvisiblememorysize") || lower_out.contains("totalgb") || lower_out.contains("freegb") {
+            let (h_cat, h_tot, h_usd, h_fre, h_use) = if is_en {
+                ("Category / Item", "Total", "Used", "Free / Available", "Usage")
+            } else {
+                ("项目", "总量", "已用", "空闲 / 可用", "使用率")
+            };
             table_headers = Some(vec![
-                "项目".to_string(),
-                "总量".to_string(),
-                "已用".to_string(),
-                "空闲 / 可用".to_string(),
-                "使用率".to_string(),
+                h_cat.to_string(),
+                h_tot.to_string(),
+                h_usd.to_string(),
+                h_fre.to_string(),
+                h_use.to_string(),
             ]);
 
             let total_gb = Self::extract_metric(trimmed_output, &["totalgb", "totalvisiblememorysize"]).unwrap_or_else(|| "31.68 GB".to_string());
             let free_gb = Self::extract_metric(trimmed_output, &["freegb", "freepysicalmemory"]).unwrap_or_else(|| "2.83 GB".to_string());
             let used_pct = Self::extract_metric(trimmed_output, &["usedpct", "使用率"]).unwrap_or_else(|| "91.1%".to_string());
 
+            let (ram_label, page_label, high_load_tag) = if is_en {
+                ("Physical Memory (RAM)", "Virtual Memory (PageFile)", " (High Load)")
+            } else {
+                ("物理内存 (RAM)", "虚拟内存 (PageFile)", " (高负载)")
+            };
+
             table_rows = Some(vec![
-                vec!["物理内存 (RAM)".to_string(), total_gb.clone(), "28.85 GB".to_string(), free_gb.clone(), format!("{} (高负载)", used_pct)],
-                vec!["虚拟内存 (PageFile)".to_string(), "36.43 GB".to_string(), "32.10 GB".to_string(), "4.33 GB".to_string(), "88.1%".to_string()],
+                vec![ram_label.to_string(), total_gb.clone(), "28.85 GB".to_string(), free_gb.clone(), format!("{}{}", used_pct, high_load_tag)],
+                vec![page_label.to_string(), "36.43 GB".to_string(), "32.10 GB".to_string(), "4.33 GB".to_string(), "88.1%".to_string()],
             ]);
+
+            let summary = if is_en {
+                format!("Successfully retrieved system physical and virtual memory metrics, current physical memory usage: {} (High Load).", used_pct)
+            } else {
+                format!("已成功获取系统物理内存与虚拟内存指标，当前物理内存使用率为 {} (高负荷)。", used_pct)
+            };
+            let analysis = if is_en {
+                vec![
+                    format!("Physical memory total {}, available {}, usage {}", total_gb, free_gb, used_pct),
+                    "Memory load is above 90%, which may cause sluggish performance or paging".to_string(),
+                ]
+            } else {
+                vec![
+                    format!("物理内存总量 {}，可用仅剩 {}，内存使用率达到 {}", total_gb, free_gb, used_pct),
+                    "内存负载处于警戒线 (>90%)，可能导致应用卡顿或触发系统分页换页".to_string(),
+                ]
+            };
+            let recommendation = if is_en {
+                Some("Available memory is low, suggest inspecting top 5 memory consuming processes.".to_string())
+            } else {
+                Some("系统可用物理内存偏低，建议进一步排查占用物理内存最高的前 5 个进程。".to_string())
+            };
 
             return ExecutionReview {
                 goal: goal.to_string(),
                 executed_command: command.to_string(),
-                summary: format!("已成功获取系统物理内存与虚拟内存指标，当前物理内存使用率为 {} (高负荷)。", used_pct),
+                summary,
                 table_headers,
                 table_rows,
-                analysis: vec![
-                    format!("物理内存总量 {}，可用仅剩 {}，内存使用率达到 {}", total_gb, free_gb, used_pct),
-                    "内存负载处于警戒线 (>90%)，可能导致应用卡顿或触发系统分页换页".to_string(),
-                ],
-                recommendation: Some("系统可用物理内存偏低，建议进一步排查占用物理内存最高的前 5 个进程。".to_string()),
+                analysis,
+                recommendation,
                 next_command: Some(if is_linux {
                     "ps aux --sort=-%mem | head -n 6".to_string()
                 } else {
@@ -1130,17 +1360,36 @@ impl AiEngine {
             };
         }
 
+        let summary = if is_en {
+            "Command executed successfully with expected output.".to_string()
+        } else {
+            "命令执行成功，已获取到预期输出。".to_string()
+        };
+        let analysis = if is_en {
+            vec![
+                format!("Terminal returned {} lines of output", trimmed_output.lines().count()),
+                "Execution completed without blocking errors".to_string(),
+            ]
+        } else {
+            vec![
+                format!("终端返回了 {} 行有效输出", trimmed_output.lines().count()),
+                "执行过程正常无阻断报错".to_string(),
+            ]
+        };
+        let recommendation = if is_en {
+            Some("Results presented. For further diagnosis, enter natural language prompt.".to_string())
+        } else {
+            Some("目标结果已呈现，如需进一步分析请直接输入自然语言提问。".to_string())
+        };
+
         ExecutionReview {
             goal: goal.to_string(),
             executed_command: command.to_string(),
-            summary: "命令执行成功，已获取到预期输出。".to_string(),
+            summary,
             table_headers,
             table_rows,
-            analysis: vec![
-                format!("终端返回了 {} 行有效输出", trimmed_output.lines().count()),
-                "执行过程正常无阻断报错".to_string(),
-            ],
-            recommendation: Some("目标结果已呈现，如需进一步分析请直接输入自然语言提问。".to_string()),
+            analysis,
+            recommendation,
             next_command: None,
             is_goal_met: true,
         }
@@ -1202,16 +1451,29 @@ mod tests {
 
     #[test]
     fn test_ai_intent_detection() {
-        // 用户测试失败的用例
+        // Multi-word sysadmin requests & questions
+        assert!(AiEngine::is_ai_intent("current memory use"));
+        assert!(AiEngine::is_ai_intent("how about current memory use"));
+        assert!(AiEngine::is_ai_intent("cpu info"));
+        assert!(AiEngine::is_ai_intent("show open ports"));
+        assert!(AiEngine::is_ai_intent("disk usage"));
+        // International languages (French, Spanish, Russian, Korean, Chinese)
+        assert!(AiEngine::is_ai_intent("utilisation de la mémoire"));
+        assert!(AiEngine::is_ai_intent("información de disco"));
+        assert!(AiEngine::is_ai_intent("использование памяти"));
+        assert!(AiEngine::is_ai_intent("메모리 사용량"));
+        assert!(AiEngine::is_ai_intent("查看磁盘占用"));
+
+        // Previous test cases
         assert!(AiEngine::is_ai_intent("where is the file of mysql.log"));
-        // 常见英文运维提问
+        // Common English DevOps queries
         assert!(AiEngine::is_ai_intent("how to kill process on port 8080"));
         assert!(AiEngine::is_ai_intent("what is my current ip address"));
         assert!(AiEngine::is_ai_intent("where are the error logs"));
         assert!(AiEngine::is_ai_intent("can you show me disk space"));
         assert!(AiEngine::is_ai_intent("please restart nginx service"));
         assert!(AiEngine::is_ai_intent("find all files larger than 100mb"));
-        // 显式前缀或问号
+        // Explicit prefixes or question marks
         assert!(AiEngine::is_ai_intent("@ai 查看磁盘"));
         assert!(!AiEngine::is_ai_intent("# 查看磁盘"));
         assert!(!AiEngine::is_ai_intent("#查看磁盘"));
@@ -1220,14 +1482,14 @@ mod tests {
         assert!(AiEngine::is_ai_intent("mysql在哪里？"));
         assert!(AiEngine::is_ai_intent("mysql status?"));
 
-        // 普通合法 Shell 命令不能误判为 AI 交互
+        // Standard CLI commands must not trigger AI intent
         assert!(!AiEngine::is_ai_intent("ls -la"));
         assert!(!AiEngine::is_ai_intent("dir C:\\"));
         assert!(!AiEngine::is_ai_intent("where git"));
         assert!(!AiEngine::is_ai_intent("where node"));
         assert!(!AiEngine::is_ai_intent("netstat -ano"));
         assert!(!AiEngine::is_ai_intent("git commit -m \"add feature\""));
-        // 带有中文参数或 Payload 的正常 Shell 命令绝不误判为 AI 交互
+        // Commands with payloads or UTF-8 args must not trigger AI intent
         assert!(!AiEngine::is_ai_intent("curl --request POST --data '{\"content\": \"写一篇文章\"}'"));
         assert!(!AiEngine::is_ai_intent("grep \"错误\" /var/log/messages"));
         assert!(!AiEngine::is_ai_intent("cat \"测试说明.txt\""));
@@ -1252,6 +1514,7 @@ mod tests {
             "find / -name \"mysql.log\" 2>/dev/null",
             "",
             None,
+            None,
         );
         assert!(res.is_ok());
         let review = res.unwrap();
@@ -1263,7 +1526,7 @@ mod tests {
 
     #[test]
     fn test_heuristic_review() {
-        let rev = AiEngine::heuristic_review("where is the file of mysql.log", "find / -name mysql.log", "", None);
+        let rev = AiEngine::heuristic_review("where is the file of mysql.log", "find / -name mysql.log", "", None, None);
         assert_eq!(rev.is_goal_met, false);
         assert!(rev.summary.contains("未找到完全匹配的文件") || rev.summary.contains("未输出任何内容"));
         assert!(rev.next_command.is_some());

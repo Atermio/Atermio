@@ -5,11 +5,12 @@ export interface SessionGroup {
   name: string;
   isDefault?: boolean;
   collapsed?: boolean;
+  parentId?: string | null; // Multi-level session groups: supports tree-like parent-child nesting
 }
 
 export interface Session {
   id: string;
-  savedId?: string; // 关联的已保存持久化会话 ID
+  savedId?: string; // Associated saved persistent session ID
   name: string;
   type: SessionType;
   groupId?: string;
@@ -19,7 +20,7 @@ export interface Session {
   password?: string;
   authType?: 'password' | 'key';
   keyPath?: string;
-  jumpHost?: string; // 堡垒机 / 跳板机 (ProxyJump)
+  jumpHost?: string; // Bastion / Jump host (ProxyJump)
   serialPort?: string;
   baudRate?: number;
   dataBits?: number;
@@ -58,9 +59,9 @@ export interface AiConfig {
   baseUrl: string;
   model: string;
   systemPrompt?: string;
-  autoReviewResult?: boolean; // 是否启用 AI 对执行结果的再次复盘 (默认 true)
-  agentMode?: boolean; // 专属【Agent 任务自动化模式】开关 (默认 false)
-  maxAgentSteps?: number; // Agent 自动化最大步数 (默认 5)
+  autoReviewResult?: boolean; // Enable AI execution review (default true)
+  agentMode?: boolean; // Agent automation mode toggle (default false)
+  maxAgentSteps?: number; // Max steps for Agent automation (default 5)
 }
 
 export interface ExecutionReview {

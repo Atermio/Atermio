@@ -78,7 +78,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
       const content = await readSessionLogContent(path);
       setLogContent(content);
     } catch {
-      setLogContent('无法加载日志内容');
+      setLogContent(t('log_load_failed'));
     }
   };
 
@@ -193,7 +193,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
             <button
               onClick={() => openLogFolder()}
               className="px-2.5 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
-              title="在系统文件管理器中打开日志目录"
+              title={t('open_log_folder_tip')}
             >
               <FolderOpen className="w-3.5 h-3.5 text-cyan-400" />
               <span>{t('open_log_dir')}</span>
@@ -201,7 +201,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
             <button
               onClick={() => loadLogs(filterMode)}
               className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 transition-colors cursor-pointer"
-              title="刷新日志列表"
+              title={t('refresh_logs_tip')}
             >
               <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
             </button>
@@ -242,7 +242,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="搜索文件名..."
+                  placeholder={t('search_log_placeholder')}
                   className="w-full bg-[#060a14] border border-slate-700/80 rounded px-2 pl-7 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                 />
               </div>
@@ -282,7 +282,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
                           handleDelete(item);
                         }}
                         className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
-                        title="删除该日志文件"
+                        title={t('delete_log_file_tip')}
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -332,13 +332,13 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 font-mono text-xs text-slate-200 whitespace-pre-wrap break-all custom-scrollbar leading-relaxed selection:bg-indigo-500 selection:text-white">
-                  {logContent || <span className="text-slate-600">（该日志文件内容为空）</span>}
+                  {logContent || <span className="text-slate-600">{t('log_empty_content')}</span>}
                 </div>
               </>
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center text-slate-500 text-xs gap-3">
                 <FileText className="w-8 h-8 text-slate-600" />
-                <span>选择左侧日志文件进行预览</span>
+                <span>{t('select_log_to_preview')}</span>
               </div>
             )}
           </div>

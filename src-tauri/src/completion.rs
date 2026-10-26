@@ -8,7 +8,7 @@ static REMOTE_TAB_CACHE: Mutex<Option<HashMap<String, (Vec<String>, Instant)>>> 
 static REMOTE_HOST_COMMANDS: Mutex<Option<HashMap<String, (Vec<String>, Instant)>>> = Mutex::new(None);
 static LOCAL_WINDOWS_COMMANDS: Mutex<Option<(Vec<String>, Instant)>> = Mutex::new(None);
 
-/// 预热指定远程 SSH 会话的全量系统命令缓存（连接建立后在后台静默执行，使首次按 Tab 零延迟）
+/// Warms system command cache for remote SSH session in background
 pub fn prewarm_remote_host_commands(sess: &crate::remote::RemoteSessionConfig) {
     if sess.session_type != "ssh" {
         return;
@@ -52,7 +52,7 @@ pub fn prewarm_remote_host_commands(sess: &crate::remote::RemoteSessionConfig) {
     }
 }
 
-/// 获取本地 Windows 环境下的全量可执行命令与 PowerShell 常用 Cmdlet/别名（纯内存 + PATH 扫描，<1ms 极速响应）
+/// Scans available Windows commands and PowerShell cmdlets/aliases in memory
 fn get_local_windows_commands() -> Vec<String> {
     if let Ok(guard) = LOCAL_WINDOWS_COMMANDS.lock() {
         if let Some((ref cmds, instant)) = *guard {
@@ -122,7 +122,7 @@ pub struct TabCompletionResult {
     pub candidates: Vec<String>,
 }
 
-/// 标准库轻量 Base64 编码，用于在进程间安全传递包含引号和特殊字符的输入
+/// Base64 encoding helper for safe argument passing across processes
 fn to_base64(bytes: &[u8]) -> String {
     const CHARSET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -149,7 +149,7 @@ fn to_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// 获取用户主目录 (~/ or C:\Users\Username)
+/// Gets user home directory
 fn get_user_home_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -169,14 +169,14 @@ fn get_user_home_dir() -> Option<PathBuf> {
     None
 }
 
-/// 从 ~/.ssh/known_hosts 和 ~/.ssh/config 中解析提取真实已记录的 SSH 主机与 IP
+/// Parses recorded SSH hosts and IPs from known_hosts and config
 pub fn get_ssh_hosts() -> Vec<String> {
     let mut hosts = Vec::new();
 
     if let Some(home) = get_user_home_dir() {
         let ssh_dir = home.join(".ssh");
 
-        // 1. 解析 known_hosts
+        // 1. Parse known_hosts
         let known_hosts_file = ssh_dir.join("known_hosts");
         if let Ok(content) = std::fs::read_to_string(known_hosts_file) {
             for line in content.lines() {
@@ -187,14 +187,14 @@ pub fn get_ssh_hosts() -> Vec<String> {
                 if let Some(first_field) = trimmed.split_whitespace().next() {
                     for h in first_field.split(',') {
                         let mut clean_h = h.trim();
-                        // 去除形如 [192.168.1.100]:22 的括号和端口
+                        // Strip port and brackets like [host]:port
                         if clean_h.starts_with('[') {
                             if let Some(end_idx) = clean_h.find(']') {
                                 clean_h = &clean_h[1..end_idx];
                             }
                         }
                         if !clean_h.is_empty()
-                            && !clean_h.starts_with('|') // 忽略哈希条目
+                            && !clean_h.starts_with('|') // Ignore hashed entries
                             && !hosts.contains(&clean_h.to_string())
                         {
                             hosts.push(clean_h.to_string());
@@ -204,7 +204,7 @@ pub fn get_ssh_hosts() -> Vec<String> {
             }
         }
 
-        // 2. 解析 ~/.ssh/config
+        // 2. Parse ~/.ssh/config
         let config_file = ssh_dir.join("config");
         if let Ok(content) = std::fs::read_to_string(config_file) {
             for line in content.lines() {
@@ -229,7 +229,7 @@ pub fn get_ssh_hosts() -> Vec<String> {
     hosts
 }
 
-/// 路径补全：基于当前工作目录解析文件与文件夹
+/// Path completion: resolves files and directories in current working directory
 fn get_path_completions(cwd: &Path, raw_token: &str) -> Vec<String> {
     let mut results = Vec::new();
     let token_clean = raw_token.trim_matches('\'').trim_matches('"');
@@ -305,8 +305,8 @@ struct PsCompletionOutput {
     matches: Option<Vec<String>>,
 }
 
-/// Windows 环境：直接调用底层真实 PowerShell 的 CommandCompletion 原生补全引擎
-/// 绝非静态规则，而是由系统 PowerShell 动态计算真实的 Cmdlet、参数、本地文件与环境变量！
+/// Windows: uses native PowerShell CommandCompletion engine
+/// Dynamically computes native cmdlets, parameters, files, and env variables
 #[cfg(target_os = "windows")]
 fn get_powershell_native_completions(input: &str, cursor_pos: usize, cwd: &Path) -> Option<TabCompletionResult> {
     use std::os::windows::process::CommandExt;
@@ -358,7 +358,7 @@ fn get_powershell_native_completions(input: &str, cursor_pos: usize, cwd: &Path)
     })
 }
 
-/// Linux/Unix 环境：调用底层 bash compgen 原生补全引擎
+/// Linux/Unix: invokes native bash compgen engine
 #[cfg(not(target_os = "windows"))]
 fn get_unix_native_completions(token: &str, cwd: &Path) -> Option<Vec<String>> {
     use std::process::Command;
@@ -389,7 +389,7 @@ fn get_unix_native_completions(token: &str, cwd: &Path) -> Option<Vec<String>> {
     }
 }
 
-/// 计算公共前缀 (Linux/Bash 风格补全关键依赖)
+/// Computes common prefix for tab completion
 pub fn get_common_prefix(strs: &[String]) -> String {
     if strs.is_empty() {
         return String::new();
@@ -444,7 +444,7 @@ const LINUX_COMMON_COMMANDS: &[&str] = &[
     "reboot", "shutdown", "poweroff", "halt", "ll", "la"
 ];
 
-/// 从命令的 --help 或 -h 输出文本中动态提取所有短参数 (-x) 与长参数 (--xxx)
+/// Dynamically extracts short and long flags from --help text
 fn extract_options_from_help_text(text: &str) -> Vec<String> {
     let mut opts = Vec::new();
     for token in text.split(|c: char| {
@@ -488,7 +488,7 @@ fn extract_options_from_help_text(text: &str) -> Vec<String> {
     opts
 }
 
-/// 常见命令的高频短/长参数内建库（与远端 --help 实时解析结果融合，确保零延迟且 100% 覆盖 netstat 等工具）
+/// Built-in flags cache for common commands
 fn get_builtin_command_options(cmd: &str) -> Vec<&'static str> {
     match cmd {
         "netstat" => vec![
@@ -686,7 +686,7 @@ fn has_builtin_command_options(cmd: &str) -> bool {
     )
 }
 
-/// 统一原生 Tab 补全调度器
+/// Unified native Tab completion dispatcher
 pub fn complete_input(
     input_line: &str,
     cursor_pos: usize,
@@ -701,13 +701,13 @@ pub fn complete_input(
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    // 找到光标前的当前 Token 起始位置（以空格为界）
+    // Locate token boundary before cursor position
     let replace_start = before_cursor.rfind(' ').map(|idx| idx + 1).unwrap_or(0);
     let raw_token = &before_cursor[replace_start..];
     let token_lower = raw_token.to_lowercase();
     let words: Vec<&str> = before_cursor.split_whitespace().collect();
 
-    // 提取当前命令行中的主命令名（自动跳过 sudo）
+    // Extract root command name (skipping sudo)
     let base_cmd_opt: Option<String> = if !words.is_empty() {
         let idx = if words[0] == "sudo" && words.len() > 1 { 1 } else { 0 };
         words.get(idx).map(|w| {
@@ -721,7 +721,7 @@ pub fn complete_input(
         None
     };
 
-    // 1. 如果当前处于 SSH 远程会话，执行针对远程 Linux 的原生补全 (命令 + 参数选项 + 文件路径)
+    // 1. Remote SSH session completion (commands, flags, and paths)
     if let Some(sess) = session_opt {
         if sess.session_type == "ssh" {
             let ends_with_space = before_cursor.ends_with(' ');
@@ -734,7 +734,7 @@ pub fn complete_input(
             let clean_token = raw_token.replace('\'', "").replace('"', "");
 
             if is_command {
-                // 1.1 针对远程 Linux 环境的真实全量命令补全 (优先读取预热缓存，未命中时走持久化通道毫秒级查询)
+                // 1.1 Remote command completion (cache first, channel query fallback)
                 if let Some(ref host) = sess.host {
                     let port = sess.port.unwrap_or(22);
                     let user = sess.user.as_deref().unwrap_or("root");
@@ -751,7 +751,7 @@ pub fn complete_input(
                         }
                     }
 
-                    // 尚未缓存时：复用持久化 SSH 通道发起毫秒级 compgen -c 探测（避免新开 ssh.exe 造成 1s 卡顿）
+                    // Channel query fallback using compgen -c
                     if all_commands.is_none() {
                         let probe = "compgen -c 2>/dev/null || (echo $PATH | tr ':' '\\n' | xargs -I@ ls -1 @ 2>/dev/null)";
                         if let Ok(stdout) = crate::remote::run_ssh_quick_probe(sess, probe, None) {
@@ -773,7 +773,7 @@ pub fn complete_input(
                                 all_commands = Some(cmds);
                             }
                         } else {
-                            // 瞬时回退到内建高频 Linux 命令集，绝不阻塞
+                            // Instant fallback to built-in Linux commands
                             let mut cmds: Vec<String> = LINUX_COMMON_COMMANDS
                                 .iter()
                                 .map(|s| (*s).to_string())
@@ -810,14 +810,14 @@ pub fn complete_input(
                     candidates: Vec::new(),
                 };
             } else if clean_token.starts_with('-') {
-                // 1.2 命令参数与选项补全 (例如 netstat -, netstat --, ls -, systemctl -- 等)
+                // 1.2 Command flag completion (e.g. netstat -, ls -)
                 if let Some(ref base_cmd) = base_cmd_opt {
                     let mut all_opts: Vec<String> = get_builtin_command_options(base_cmd)
                         .into_iter()
                         .map(|s| s.to_string())
                         .collect();
 
-                    // 若内建库已完整涵盖该命令，直接零延迟返回；仅对未知命令通过持久化通道执行毫秒级 --help 解析
+                    // Return built-in flags immediately; parse --help via channel for unknown commands
                     if !has_builtin_command_options(base_cmd) {
                         if let Some(ref host) = sess.host {
                             let opt_cache_key = format!("{}:opts:{}", host, base_cmd);
@@ -882,7 +882,7 @@ pub fn complete_input(
                     };
                 }
             } else {
-                // 1.3 远程路径与文件补全：复用持久化 SSH 通道，~15ms 内极速返回
+                // 1.3 Remote path completion via channel
                 if let Some(ref host) = sess.host {
                     let cache_key = format!("{}:path:{}:{}", host, remote_cwd_str, clean_token);
                     let mut cached_result: Option<Vec<String>> = None;
@@ -949,7 +949,7 @@ pub fn complete_input(
         }
     }
 
-    // 2. 针对本地 SSH / SCP 连接命令的主机感知 (来自真实的 known_hosts 和 config 文件)
+    // 2. Hostname completion for local ssh/scp from known_hosts and config
     if words.first().map(|w| *w == "ssh" || *w == "scp" || *w == "sftp").unwrap_or(false) && !raw_token.starts_with('-') {
         let ssh_hosts = get_ssh_hosts();
         let mut candidates = Vec::new();
@@ -991,7 +991,7 @@ pub fn complete_input(
         }
     }
 
-    // 2.5 本地命令参数选项补全支持 (如在本地输入 netstat -, netstat --, curl -, git -- 等外部命令选项)
+    // 2.5 Local command flag options
     if raw_token.starts_with('-') && words.len() >= 2 {
         if let Some(ref base_cmd) = base_cmd_opt {
             if !base_cmd.contains('-') {
@@ -1026,7 +1026,7 @@ pub fn complete_input(
         }
     }
 
-    // 3. 本地 Windows 环境：采用纯内存 + PATH 扫描极速引擎 (<1ms)，彻底告别冷启动 powershell.exe 造成的 ~1s 卡顿
+    // 3. Local Windows environment: in-memory + PATH scan
     #[cfg(target_os = "windows")]
     {
         let ends_with_space = before_cursor.ends_with(' ');
@@ -1066,7 +1066,7 @@ pub fn complete_input(
         }
     }
 
-    // 4. 本地 Linux/Unix 环境：调用 compgen 原生补全引擎
+    // 4. Local Linux/Unix environment: compgen engine
     #[cfg(not(target_os = "windows"))]
     {
         if let Some(candidates) = get_unix_native_completions(raw_token, &cwd) {
@@ -1079,7 +1079,7 @@ pub fn complete_input(
         }
     }
 
-    // 5. 回退保障：真实文件系统路径补全
+    // 5. Fallback: file system path completion
     let path_matches = get_path_completions(&cwd, raw_token);
     TabCompletionResult {
         token: raw_token.to_string(),
