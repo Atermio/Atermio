@@ -50,23 +50,23 @@ export function setCustomDataDir(dir: string): void {
 }
 
 export const DEFAULT_GROUPS: SessionGroup[] = [
-  { id: 'default', name: '默认分组', isDefault: true, collapsed: false },
-  { id: 'linux-servers', name: 'Linux 服务器 (SSH)', isDefault: false, collapsed: false },
-  { id: 'network-devices', name: '网络交换机 (Telnet)', isDefault: false, collapsed: false },
-  { id: 'serial-consoles', name: '串口 Console 直连', isDefault: false, collapsed: false },
+  { id: 'default', name: 'Default Group', isDefault: true, collapsed: false },
+  { id: 'linux-servers', name: 'Linux Servers (SSH)', isDefault: false, collapsed: false },
+  { id: 'network-devices', name: 'Network Switches (Telnet)', isDefault: false, collapsed: false },
+  { id: 'serial-consoles', name: 'Serial Console Direct', isDefault: false, collapsed: false },
 ];
 
 export const DEFAULT_SAVED_SESSIONS: SavedSession[] = [
   {
     id: 'saved-local-powershell',
-    name: '本地终端 (PowerShell)',
+    name: 'Local Terminal (PowerShell)',
     type: 'local',
     groupId: 'default',
     savedAt: Date.now(),
   },
   {
     id: 'saved-ssh-demo',
-    name: '测试 Linux 服务器 (SSH)',
+    name: 'Demo Linux Server (SSH)',
     type: 'ssh',
     groupId: 'linux-servers',
     host: '192.168.1.100',
@@ -77,7 +77,7 @@ export const DEFAULT_SAVED_SESSIONS: SavedSession[] = [
   },
   {
     id: 'saved-switch-demo',
-    name: '核心交换机 Console (Serial)',
+    name: 'Core Switch Console (Serial)',
     type: 'serial',
     groupId: 'serial-consoles',
     serialPort: 'COM1',
@@ -117,7 +117,7 @@ export function addGroup(name: string, parentId?: string | null): SessionGroup {
   const groups = getSavedGroups();
   const newGroup: SessionGroup = {
     id: `group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    name: name.trim() || '新建分组',
+    name: name.trim() || 'New Group',
     collapsed: false,
     parentId: parentId || null,
   };
@@ -183,7 +183,7 @@ export function getGroupFullPath(groupId: string, allGroups: SessionGroup[]): st
     current = current.parentId ? groupMap.get(current.parentId) : undefined;
   }
 
-  return names.join(' / ') || '默认分组';
+  return names.join(' / ') || 'Default Group';
 }
 
 export function getSavedSessions(): SavedSession[] {

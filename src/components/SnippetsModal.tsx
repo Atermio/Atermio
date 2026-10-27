@@ -249,7 +249,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // 添加自定义片段表单状态
+  // Custom snippet form state
   const [isAddingCustom, setIsAddingCustom] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newCategory, setNewCategory] = useState('自定义');
@@ -257,7 +257,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   const [newDescription, setNewDescription] = useState('');
   const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
 
-  // 添加新分类输入状态
+  // New category input state
   const [isAddingCategory, setIsAddingCategory] = useState(false);
   const [newCategoryInput, setNewCategoryInput] = useState('');
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -438,9 +438,9 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
           </div>
         </div>
 
-        {/* Modal Body: 左侧纵向分类导航 + 右侧代码片段内容 */}
+        {/* Modal Body: Left vertical category navigation + Right snippets content */}
         <div className="flex flex-1 overflow-hidden">
-          {/* 左侧纵向分类导航栏 */}
+          {/* Left vertical category sidebar */}
           <div className="w-52 bg-[#070b14] border-r border-slate-800 p-2.5 flex flex-col justify-between overflow-hidden flex-shrink-0 select-none">
             <div className="flex-1 overflow-y-auto space-y-1 pr-1 custom-scrollbar">
               {categories.map((cat) => {
@@ -491,7 +491,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               })}
             </div>
 
-            {/* 底部新增分类 */}
+            {/* Bottom: Add new category */}
             <div className="pt-2 border-t border-slate-800/80 mt-1 flex-shrink-0">
               {isAddingCategory ? (
                 <div className="p-2 rounded-xl bg-[#0c1322] border border-indigo-500/40 space-y-2">
@@ -542,9 +542,9 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
             </div>
           </div>
 
-          {/* 右侧代码片段展示区 */}
+          {/* Right: Snippets display area */}
           <div className="flex-1 overflow-y-auto p-5 bg-slate-900/60 flex flex-col space-y-3.5">
-            {/* 顶栏：搜索框 */}
+            {/* Top: Search bar */}
             <div className="relative flex-shrink-0">
               <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
               <input
@@ -556,7 +556,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               />
             </div>
 
-            {/* 新增代码片段折叠面板 */}
+            {/* Add snippet collapsible panel */}
             {isAddingCustom && (
               <div className="p-4 rounded-xl bg-[#0c1322] border border-indigo-500/40 shadow-lg space-y-3 flex-shrink-0 animate-in fade-in duration-150">
                 <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
@@ -678,7 +678,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               </div>
             )}
 
-            {/* 代码片段卡片列表 */}
+            {/* Snippet cards list */}
             <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 custom-scrollbar">
               {filteredSnippets.length === 0 ? (
                 <div className="text-center py-16 text-slate-500 text-xs select-none">
@@ -707,7 +707,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                         )}
                       </div>
 
-                      {/* 操作按钮组 */}
+                      {/* Action buttons */}
                       <div className="flex items-center gap-1.5 flex-shrink-0">
                         <button
                           type="button"
@@ -758,7 +758,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                       </div>
                     </div>
 
-                    {/* 命令代码块 */}
+                    {/* Command code block */}
                     <div className="bg-[#060a14] rounded-lg px-3 py-2 font-mono text-xs text-emerald-400 border border-slate-800/80 select-all overflow-x-auto whitespace-pre">
                       {item.command}
                     </div>

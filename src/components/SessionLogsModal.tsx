@@ -143,7 +143,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm animate-in fade-in duration-150">
       <div className="w-[880px] max-w-[94vw] h-[84vh] bg-[#0c1220] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
-        {/* 顶部标题栏 */}
+        {/* Header bar */}
         <div className="h-14 px-6 border-b border-slate-800/80 flex items-center justify-between bg-[#080d18] select-none flex-shrink-0">
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 rounded-lg bg-indigo-500/10 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
@@ -164,7 +164,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {/* 当前会话 / 全部日志 快速切换 */}
+            {/* Current / All logs filter switcher */}
             <div className="bg-[#0b101d] p-0.5 rounded-lg border border-slate-700/80 flex items-center text-xs mr-1">
               <button
                 type="button"
@@ -214,7 +214,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
           </div>
         </div>
 
-        {/* 自动记录指示条与路径 */}
+        {/* Auto logging status and path */}
         <div className="px-6 py-2 bg-[#080e1b] border-b border-slate-800/80 flex items-center justify-between text-[11px] select-none flex-shrink-0">
           <div className="flex items-center gap-2">
             <span
@@ -231,9 +231,9 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
           </div>
         </div>
 
-        {/* 主体分栏：左侧文件列表，右侧日志查看器 */}
+        {/* Main split pane: Left file list, Right log viewer */}
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          {/* 左侧列表 */}
+          {/* Left log list */}
           <div className="w-72 border-r border-slate-800/80 bg-[#090f1d] flex flex-col flex-shrink-0">
             <div className="p-2.5 border-b border-slate-800/80">
               <div className="relative">
@@ -297,7 +297,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
             </div>
           </div>
 
-          {/* 右侧内容查看器 */}
+          {/* Right content viewer */}
           <div className="flex-1 flex flex-col min-w-0 bg-[#070b14]">
             {selectedLog ? (
               <>
@@ -344,7 +344,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
           </div>
         </div>
 
-        {/* 底部关闭 */}
+        {/* Footer close */}
         <div className="h-12 px-6 border-t border-slate-800/80 flex items-center justify-end bg-[#080d18] select-none flex-shrink-0">
           <button
             onClick={onClose}

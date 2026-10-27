@@ -34,14 +34,14 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<'export' | 'import'>('export');
 
-  // 导出状态
+  // Export state
   const [isEncryptedExport, setIsEncryptedExport] = useState(true);
   const [exportPassword, setExportPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [exportError, setExportError] = useState('');
   const [exportSuccess, setExportSuccess] = useState(false);
 
-  // 导入状态
+  // Import state
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [importFileContent, setImportFileContent] = useState<string | null>(null);
   const [importFileName, setImportFileName] = useState('');
@@ -56,18 +56,18 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
   const currentData = collectCurrentBackupData();
 
-  // 执行导出
+  // Execute export
   const handleExport = async () => {
     setExportError('');
     setExportSuccess(false);
 
     if (isEncryptedExport) {
       if (!exportPassword || exportPassword.length < 6) {
-        setExportError('主密码长度不能少于 6 位');
+        setExportError(t('pwd_min_length_err'));
         return;
       }
       if (exportPassword !== confirmPassword) {
-        setExportError('两次输入的密码不一致');
+        setExportError(t('pwd_mismatch_err'));
         return;
       }
     }
@@ -84,7 +84,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     }
   };
 
-  // 选择导入文件
+  // Handle file selection
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -107,14 +107,14 @@ export const BackupModal: React.FC<BackupModalProps> = ({
         if (err.message === 'NEEDS_PASSWORD') {
           setNeedsPassword(true);
         } else {
-          setImportError(err.message || '文件解析失败');
+          setImportError(err.message || t('backup_parse_err'));
         }
       }
     };
     reader.readAsText(file);
   };
 
-  // 解密并解析
+  // Decrypt and parse
   const handleDecrypt = async () => {
     if (!importFileContent) return;
     setImportError('');
@@ -127,7 +127,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     }
   };
 
-  // 确认导入应用
+  // Confirm import application
   const handleApplyImport = () => {
     if (!parsedBackup) return;
     try {
@@ -135,14 +135,14 @@ export const BackupModal: React.FC<BackupModalProps> = ({
       setImportSuccess(true);
       onImportComplete?.();
     } catch (err: any) {
-      setImportError(err.message || '导入保存失败');
+      setImportError(err.message || t('backup_import_err'));
     }
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm animate-in fade-in duration-150">
       <div className="w-[620px] max-w-[92vw] bg-[#0c1220] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
-        {/* 顶部标题栏 */}
+        {/* Top title bar */}
         <div className="h-14 px-6 border-b border-slate-800/80 flex items-center justify-between bg-[#080d18] select-none flex-shrink-0">
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 rounded-lg bg-indigo-500/10 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
@@ -161,7 +161,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           </button>
         </div>
 
-        {/* 标签切换 */}
+        {/* Tab switch */}
         <div className="h-11 px-6 border-b border-slate-800/80 bg-[#090f1d] flex items-center gap-4 select-none flex-shrink-0">
           <button
             onClick={() => setActiveTab('export')}
@@ -187,32 +187,32 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           </button>
         </div>
 
-        {/* 主体内容 */}
+        {/* Main body */}
         <div className="p-6 space-y-4 text-xs overflow-y-auto max-h-[60vh] custom-scrollbar">
           {activeTab === 'export' ? (
             <div className="space-y-4">
-              {/* 当前数据概览 */}
+              {/* Current data summary */}
               <div className="p-3 rounded-xl bg-[#080d18] border border-slate-800/80">
-                <span className="text-slate-400 text-[11px] font-medium">当前待导出数据包摘要：</span>
+                <span className="text-slate-400 text-[11px] font-medium">{t('export_summary_title')}</span>
                 <div className="grid grid-cols-3 gap-3 mt-2 text-center font-mono">
                   <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
                     <div className="text-sm font-bold text-slate-200">{currentData.sessions.length}</div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">个会话配置</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">{t('sessions_count')}</div>
                   </div>
                   <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
                     <div className="text-sm font-bold text-slate-200">{currentData.groups.length}</div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">个分组结构</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">{t('groups_count')}</div>
                   </div>
                   <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
                     <div className="text-sm font-bold text-slate-200">{currentData.snippets.length}</div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">条代码片段</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">{t('snippets_count')}</div>
                   </div>
                 </div>
               </div>
 
-              {/* 加密选项 */}
+              {/* Encryption options */}
               <div className="space-y-2">
-                <label className="text-slate-300 font-medium">选择导出模式：</label>
+                <label className="text-slate-300 font-medium">{t('export_mode_label')}</label>
                 <div className="space-y-2">
                   <label
                     onClick={() => setIsEncryptedExport(true)}
@@ -234,7 +234,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                         <span>{t('export_encrypted_option')}</span>
                       </div>
                       <p className="text-[11px] text-slate-400 mt-0.5">
-                        使用标准 AES-256-GCM 高强度加密，必须输入正确的主密码方可恢复。
+                        {t('export_encrypted_desc')}
                       </p>
                     </div>
                   </label>
@@ -259,14 +259,14 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                         <span>{t('export_plain_option')}</span>
                       </div>
                       <p className="text-[11px] text-slate-400 mt-0.5">
-                        明文 JSON 文件，包含明文存储的主机密码，请妥善保管防泄露。
+                        {t('export_plain_desc')}
                       </p>
                     </div>
                   </label>
                 </div>
               </div>
 
-              {/* 加密密码设置 */}
+              {/* Encryption password settings */}
               {isEncryptedExport && (
                 <div className="p-3.5 rounded-xl bg-[#090f1d] border border-slate-800/80 space-y-3">
                   <div>
@@ -290,7 +290,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                       type="password"
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
-                      placeholder="再次确认主密码"
+                      placeholder={t('confirm_password_placeholder')}
                       className="w-full bg-[#060a14] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                     />
                   </div>
@@ -307,13 +307,13 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               {exportSuccess && (
                 <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
-                  <span>备份文件生成完毕并已启动下载！</span>
+                  <span>{t('export_download_started')}</span>
                 </div>
               )}
             </div>
           ) : (
             <div className="space-y-4">
-              {/* 文件上传区 */}
+              {/* File upload dropzone */}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -331,18 +331,18 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                 </div>
                 <div>
                   <span className="text-xs font-medium text-slate-200">
-                    {importFileName ? `已选择：${importFileName}` : '点击选择备份文件 (.aiterm 或 .json)'}
+                    {importFileName ? `${t('file_selected')}${importFileName}` : t('click_select_backup_file')}
                   </span>
-                  <p className="text-[11px] text-slate-500 mt-0.5">支持由 AITerminal 导出的加密或明文备份包</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">{t('backup_format_tip')}</p>
                 </div>
               </div>
 
-              {/* 解密密码输入 */}
+              {/* Decrypt password input */}
               {needsPassword && (
                 <div className="p-3.5 rounded-xl bg-indigo-950/20 border border-indigo-500/30 space-y-2.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-300">
                     <Lock className="w-3.5 h-3.5" />
-                    <span>该备份已加密，请输入主密码进行解密</span>
+                    <span>{t('backup_encrypted_tip')}</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <input
@@ -357,13 +357,13 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                       onClick={handleDecrypt}
                       className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors"
                     >
-                      解密文件
+                      {t('decrypt_btn')}
                     </button>
                   </div>
                 </div>
               )}
 
-              {/* 导入预览 */}
+              {/* Import preview */}
               {parsedBackup && (
                 <div className="p-4 rounded-xl bg-[#080d18] border border-slate-800/80 space-y-3">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
@@ -376,25 +376,25 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                       <div className="text-sm font-bold text-slate-200">
                         {parsedBackup.sessions?.length || 0}
                       </div>
-                      <div className="text-[10px] text-slate-500 mt-0.5">个会话</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">{t('sessions_count')}</div>
                     </div>
                     <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
                       <div className="text-sm font-bold text-slate-200">
                         {parsedBackup.groups?.length || 0}
                       </div>
-                      <div className="text-[10px] text-slate-500 mt-0.5">个分组</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">{t('groups_count')}</div>
                     </div>
                     <div className="p-2 rounded-lg bg-[#0f172a]/60 border border-slate-800">
                       <div className="text-sm font-bold text-slate-200">
                         {parsedBackup.snippets?.length || 0}
                       </div>
-                      <div className="text-[10px] text-slate-500 mt-0.5">条代码片段</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">{t('snippets_count')}</div>
                     </div>
                   </div>
 
-                  {/* 导入模式 */}
+                  {/* Import mode selection */}
                   <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
-                    <label className="text-slate-300 font-medium text-[11px]">选择导入模式：</label>
+                    <label className="text-slate-300 font-medium text-[11px]">{t('import_mode_label')}</label>
                     <div className="flex items-center gap-4">
                       <label className="flex items-center gap-1.5 cursor-pointer text-slate-300">
                         <input
@@ -438,7 +438,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           )}
         </div>
 
-        {/* 底部按钮 */}
+        {/* Footer buttons */}
         <div className="h-14 px-6 border-t border-slate-800/80 flex items-center justify-end gap-2 bg-[#080d18] select-none flex-shrink-0">
           <button
             onClick={onClose}
@@ -462,7 +462,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow-sm"
             >
               <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>确认恢复导入</span>
+              <span>{t('confirm_restore_import')}</span>
             </button>
           )}
         </div>

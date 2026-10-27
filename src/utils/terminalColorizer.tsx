@@ -1,17 +1,17 @@
 import React from 'react';
 
 /**
- * 根据文件名后缀或名称获取终端高亮配色
+ * Get terminal highlight styling based on filename extension or name
  */
 function getFileNameColor(fileName: string): string {
   const lower = fileName.toLowerCase().trim();
 
-  // 目录 (以 / 结尾)
+  // Directory (ends with /)
   if (lower.endsWith('/')) {
     return 'text-cyan-300 font-bold';
   }
 
-  // 可执行文件与系统脚本：鲜明翡翠绿
+  // Executables and system scripts: vibrant emerald green
   if (
     lower.endsWith('*') ||
     lower.endsWith('.exe') ||
@@ -28,7 +28,7 @@ function getFileNameColor(fileName: string): string {
     return 'text-emerald-400 font-semibold';
   }
 
-  // 源代码与核心编程语言：天青蓝
+  // Source code and core programming languages: sky blue
   if (
     lower.endsWith('.ts') ||
     lower.endsWith('.tsx') ||
@@ -51,7 +51,7 @@ function getFileNameColor(fileName: string): string {
     return 'text-sky-300 font-medium';
   }
 
-  // 配置文件与数据交换格式：琥珀暖黄
+  // Configuration files and data exchange formats: amber yellow
   if (
     lower.endsWith('.json') ||
     lower.endsWith('.toml') ||
@@ -70,7 +70,7 @@ function getFileNameColor(fileName: string): string {
     return 'text-amber-300 font-medium';
   }
 
-  // 文档、日志与说明：明亮靛蓝 / 浅紫
+  // Documentation, logs, and notes: indigo / soft purple
   if (
     lower.endsWith('.md') ||
     lower.endsWith('.txt') ||
@@ -83,7 +83,7 @@ function getFileNameColor(fileName: string): string {
     return 'text-indigo-300';
   }
 
-  // 依赖锁定、压缩包与镜像包：浅玫红 / 珊瑚橙
+  // Lock files, archives, and disk images: rose / coral orange
   if (
     lower.endsWith('.lock') ||
     lower.endsWith('.zip') ||
@@ -101,7 +101,7 @@ function getFileNameColor(fileName: string): string {
     return 'text-rose-400 font-medium';
   }
 
-  // 隐藏文件与项目元数据配置 (.gitignore, .bashrc 等)：柔和斜体
+  // Hidden files and metadata configs (.gitignore, .bashrc, etc.): muted italic
   if (lower.startsWith('.')) {
     return 'text-slate-400 italic';
   }
@@ -110,14 +110,14 @@ function getFileNameColor(fileName: string): string {
 }
 
 /**
- * ANSI 标准 16 色与属性映射表
+ * ANSI standard 16 colors and attributes mapping table
  */
 const ANSI_COLOR_MAP: Record<number, string> = {
   30: 'text-slate-500',
   31: 'text-rose-400 font-medium',
   32: 'text-emerald-400 font-medium',
   33: 'text-amber-400 font-medium',
-  34: 'text-cyan-400 font-semibold', // Linux ls 默认目录色 34 (深蓝在暗黑背景下升级为高对比青蓝)
+  34: 'text-cyan-400 font-semibold', // Linux ls default directory color 34 (enhanced to high-contrast cyan on dark background)
   35: 'text-purple-400 font-medium',
   36: 'text-cyan-300 font-medium',
   37: 'text-slate-200',
@@ -132,7 +132,7 @@ const ANSI_COLOR_MAP: Record<number, string> = {
 };
 
 /**
- * 256 色常用索引映射表
+ * 256-color common index mapping table
  */
 function mapAnsi256Color(idx: number): string {
   if (idx === 0) return 'text-slate-500';
@@ -147,12 +147,12 @@ function mapAnsi256Color(idx: number): string {
 }
 
 /**
- * 解析带有原生 ANSI 转义色彩序列的行 (ls --color=always, grep --color=always, Cargo, Git, Docker 等)
+ * Parse lines with native ANSI escape color sequences (ls --color, grep, Cargo, Git, Docker, etc.)
  */
 function parseAnsiLine(rawLine: string): React.ReactNode[] | null {
   if (!rawLine.includes('\x1b[')) return null;
 
-  // 清理非色彩类的控制序列 (如 \x1b[K 清除行尾、\x1b[?25h 光标控制等)
+  // Strip non-color control sequences (e.g. \x1b[K clear line, \x1b[?25h cursor control)
   const line = rawLine.replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, '');
   if (!line.includes('\x1b[')) return null;
 
@@ -252,7 +252,7 @@ function parseAnsiLine(rawLine: string): React.ReactNode[] | null {
 }
 
 /**
- * 对一行中特定运维关键字/网络状态/IP/百分比进行无损分词着色（100% 保留原有空格与列对齐）
+ * Tokenize and colorize specific ops keywords/network states/IPs while 100% preserving spacing and column alignment
  */
 function colorizeTokensInline(line: string): React.ReactNode {
   const tokenRegex =
@@ -346,10 +346,10 @@ function colorizeTokensInline(line: string): React.ReactNode {
 }
 
 /**
- * 格式化单行通用终端命令输出（100% 绝对保护原生所有空格和对齐）
+ * Format single line general terminal output (100% preserves original spaces and alignment)
  */
 function colorizeLine(line: string, index: number): React.ReactNode {
-  // 0. 原生 ANSI 转义序列解析 (支持 ls --color=always, grep, Cargo, Vite, Docker, Git 等原生输出)
+  // 0. Native ANSI escape sequence parsing (supports ls --color, grep, Cargo, Vite, Docker, Git, etc.)
   const ansiElements = parseAnsiLine(line);
   if (ansiElements) {
     return (

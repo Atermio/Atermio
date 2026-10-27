@@ -47,7 +47,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
         hasUpdate: false,
         currentVersion: CURRENT_APP_VERSION,
         latestVersion: CURRENT_APP_VERSION,
-        releaseNotes: '升级服务器连接超时或尚未部署。',
+        releaseNotes: t('update_server_timeout'),
       });
     } finally {
       setIsChecking(false);
@@ -80,7 +80,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm animate-in fade-in duration-150">
       <div className="w-[560px] max-w-[92vw] bg-[#0c1220] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
-        {/* 标题 */}
+        {/* Title Header */}
         <div className="h-14 px-6 border-b border-slate-800/80 flex items-center justify-between bg-[#080d18] select-none flex-shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-indigo-500/10 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
@@ -88,7 +88,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">{t('update_title')}</h2>
-              <p className="text-[11px] text-slate-400">检查官方发布并进行增量更新</p>
+              <p className="text-[11px] text-slate-400">{t('update_subtitle')}</p>
             </div>
           </div>
           <button
@@ -99,9 +99,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
           </button>
         </div>
 
-        {/* 内容区 */}
+        {/* Content Area */}
         <div className="p-6 space-y-4 text-xs">
-          {/* 版本对比信息卡 */}
+          {/* Version Comparison Card */}
           <div className="grid grid-cols-2 gap-3">
             <div className="p-3 rounded-xl bg-[#090e1a] border border-slate-800/80">
               <span className="text-slate-500 text-[11px]">{t('current_version')}</span>
@@ -115,14 +115,14 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
                 <span>{updateInfo ? `v${updateInfo.latestVersion}` : '---'}</span>
                 {updateInfo && !updateInfo.hasUpdate && (
                   <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-sans">
-                    最新
+                    {t('latest_tag')}
                   </span>
                 )}
               </div>
             </div>
           </div>
 
-          {/* 状态展示 */}
+          {/* Status Display */}
           {isChecking ? (
             <div className="py-8 flex flex-col items-center justify-center gap-2 text-slate-400">
               <RefreshCw className="w-5 h-5 animate-spin text-indigo-400" />
@@ -137,12 +137,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
                     {t('new_version_found')} (v{updateInfo.latestVersion})
                   </h4>
                   <p className="text-slate-400 text-[11px] mt-0.5">
-                    建议更新以获得最新的功能优化与系统安全性。
+                    {t('update_recommendation')}
                   </p>
                 </div>
               </div>
 
-              {/* 发布说明 */}
+              {/* Release Notes */}
               <div>
                 <span className="text-slate-400 text-[11px] font-medium">{t('release_notes')}:</span>
                 <div className="mt-1 p-3 rounded-xl bg-[#070b14] border border-slate-800/90 text-slate-300 font-mono text-[11px] whitespace-pre-wrap max-h-36 overflow-y-auto custom-scrollbar">
@@ -150,7 +150,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
                 </div>
               </div>
 
-              {/* 下载进度条 */}
+              {/* Download Progress Bar */}
               {downloadStatus === 'downloading' && (
                 <div className="space-y-1.5 pt-1">
                   <div className="flex items-center justify-between text-[11px] text-slate-400">
@@ -169,7 +169,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
               {downloadStatus === 'completed' && (
                 <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
-                  <span>更新包已准备就绪，正在准备热替换重启应用...</span>
+                  <span>{t('update_ready_restart')}</span>
                 </div>
               )}
             </div>
@@ -180,7 +180,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
             </div>
           )}
 
-          {/* 更新源配置 */}
+          {/* Update Source Config */}
           <div className="pt-2 border-t border-slate-800/80">
             <div className="flex items-center justify-between">
               <span className="text-[11px] text-slate-400 font-medium">{t('update_server_url')}</span>
@@ -189,7 +189,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
                 onClick={() => setIsEditingUrl(!isEditingUrl)}
                 className="text-[11px] text-indigo-400 hover:text-indigo-300 transition-colors"
               >
-                {isEditingUrl ? '取消配置' : '配置更新源'}
+                {isEditingUrl ? t('cancel_config') : t('config_update_source')}
               </button>
             </div>
             {isEditingUrl && (
@@ -206,7 +206,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
                   onClick={handleSaveUrl}
                   className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs hover:bg-indigo-500 transition-colors"
                 >
-                  保存
+                  {t('save')}
                 </button>
               </div>
             )}
@@ -214,15 +214,15 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
           </div>
         </div>
 
-        {/* 底部按钮栏 */}
+        {/* Footer Actions */}
         <div className="h-14 px-6 border-t border-slate-800/80 flex items-center justify-between bg-[#080d18] select-none flex-shrink-0">
           <button
             type="button"
             onClick={() => handleCheck(true)}
             className="text-[11px] text-slate-500 hover:text-indigo-400 transition-colors"
-            title="模拟触发一次新版本升级界面"
+            title="Simulate update test"
           >
-            模拟测试新版本推送
+            {t('simulate_update_btn')}
           </button>
 
           <div className="flex items-center gap-2">
@@ -232,7 +232,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
               className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors disabled:opacity-50 flex items-center gap-1.5"
             >
               <RefreshCw className={`w-3 h-3 ${isChecking ? 'animate-spin' : ''}`} />
-              <span>重新检查</span>
+              <span>{t('recheck')}</span>
             </button>
 
             {updateInfo?.hasUpdate && downloadStatus === 'idle' ? (

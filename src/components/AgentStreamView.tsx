@@ -28,6 +28,7 @@ const RunningCommandBadge: React.FC<RunningCommandBadgeProps> = React.memo(({
   hasOutput,
   onCancel,
 }) => {
+  const { t } = useI18n();
   const [elapsed, setElapsed] = useState(0);
 
   useEffect(() => {
@@ -43,7 +44,7 @@ const RunningCommandBadge: React.FC<RunningCommandBadgeProps> = React.memo(({
       <div className="flex items-center gap-2 text-cyan-400 min-w-0">
         <Loader2 className="w-3 h-3 animate-spin flex-shrink-0" />
         <span className="text-slate-300 font-medium flex-shrink-0">
-          {hasOutput ? '正在持续输出:' : '正在执行:'}
+          {hasOutput ? t('streaming_output') : t('executing_cmd')}
         </span>
         {command && (
           <code className="px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 font-mono text-[11px] border border-slate-700 font-semibold truncate max-w-[380px]">
@@ -58,10 +59,10 @@ const RunningCommandBadge: React.FC<RunningCommandBadgeProps> = React.memo(({
         type="button"
         onClick={onCancel}
         className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-600/70 text-rose-300 hover:text-white text-[11px] font-medium cursor-pointer transition-colors shadow-xs ml-2 flex-shrink-0"
-        title="手动停止此命令 (支持快捷键 Ctrl+C)"
+        title={t('stop_cmd_tip')}
       >
         <XCircle className="w-3 h-3 text-rose-400" />
-        <span>停止 (Ctrl+C)</span>
+        <span>{t('stop_cmd_btn')}</span>
       </button>
     </div>
   );
@@ -111,7 +112,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const aiBusyRef = useRef<boolean>(false);
   const hasPendingApprovalRef = useRef<boolean>(false);
 
-  // 交互式全屏终端会话状态（如 top, htop, watch, vim, less 等）
+  // Interactive full-screen terminal session state (top, htop, watch, vim, less, etc.)
   const [activeInteractiveSession, setActiveInteractiveSession] = useState<{
     id: string;
     command: string;
@@ -123,10 +124,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const userScrolledUpRef = useRef<boolean>(false);
 
-  // 远程终端登录提示阶段 ('idle': 正常执行状态; 'need_user': 等待输入用户名; 'need_password': 等待输入密码; 'authenticating': 正在认证中)
+  // Remote terminal login stage ('idle': normal execution; 'need_user': waiting for username; 'need_password': waiting for password; 'authenticating': authenticating)
   type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'authenticating';
 
-  // 动态运行时用户名与密码（支持远程连接时无凭据动态输入）
+  // Dynamic runtime credentials (supports connecting without credentials initially)
   const [runtimeUser, setRuntimeUser] = useState<string>(() => (session.user || '').trim());
   const [runtimePassword, setRuntimePassword] = useState<string>(() => session.password || '');
   const [loginPromptStage, setLoginPromptStage] = useState<LoginPromptStage>(() => {
@@ -272,7 +273,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
   }, []);
 
-  // 实时监听底层流式命令输出事件 (command-output-chunk)，采用 requestAnimationFrame 帧缓冲合并防抖，杜绝高频刷新闪屏
+  // Listen for streaming command output (command-output-chunk), using requestAnimationFrame frame buffer debouncing to prevent flickering
   useEffect(() => {
     let unlistenFn: (() => void) | null = null;
     let isMounted = true;
@@ -343,7 +344,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     };
   }, []);
 
-  // 格式化标准终端左侧提示符（如 [root@v8-nginx ~]# 或 [root@v8-nginx home]#，或未登录时的交互式提示符）
+  // Format standard terminal prompt (e.g. [root@v8-nginx ~]# or login prompt)
   const getFormattedPrompt = (cwdOverride?: string, hostOverride?: string): string => {
     if (loginPromptStage === 'need_user') {
       return 'login as: ';
@@ -384,7 +385,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return `[${session.serialPort || 'COM1'}]>`;
     }
 
-    // 本地终端：显示用户名、主机名（若有）与当前目录名
+    // Local terminal: display user, host, and current directory
     let shortLocalDir = '~';
     if (dirRaw && dirRaw !== '~') {
       const norm = dirRaw.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -399,7 +400,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [autoReview, setAutoReview] = useState<boolean>(aiConfig.autoReviewResult ?? true);
   const [agentStep, setAgentStep] = useState<number>(1);
 
-  // 互斥审批模式 ('manual' | 'safe' | 'full')
+  // Mutually exclusive approval modes ('manual' | 'safe' | 'full')
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>(() => {
     const saved = localStorage.getItem('aiterminal_approval_mode') as ApprovalMode | null;
     if (saved === 'safe' || saved === 'full' || saved === 'manual') {
@@ -427,7 +428,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
 
-  // 连续按 Tab 计时与候选词缓存
+  // Consecutive Tab press timing and candidate cache
   const lastTabTimeRef = useRef<number>(0);
   const lastTabCandidatesRef = useRef<string[]>([]);
   const tabCycleIndexRef = useRef<number>(-1);
@@ -451,7 +452,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const historyIndexRef = useRef<number>(0);
   const draftInputRef = useRef<string>('');
 
-  // 从本机 PowerShell/Bash 或远端 Linux (~/.bash_history / ~/.zsh_history) 加载真实系统历史命令
+  // Load system command history from local shell or remote Linux (~/.bash_history / ~/.zsh_history)
   const loadNativeCommandHistory = async (remoteSessObj: any | null) => {
     try {
       const nativeHist: string[] = await invoke('get_session_command_history', {
@@ -474,17 +475,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 精准识别当前终端目标环境并同步给 AI 大模型（彻底杜绝远程 Linux 环境被误判为 PowerShell）
+  // Identify current terminal target environment and pass to LLM to prevent misidentification
   const getEnvironmentDescription = (): string => {
     if (session.type === 'ssh') {
       const u = runtimeUser || session.user || 'root';
-      return `Linux (Bash/sh, 远程 SSH 主机: ${session.host || '127.0.0.1'}:${session.port || 22}, 用户: ${u})`;
+      return `Linux (Bash/sh, Remote SSH Host: ${session.host || '127.0.0.1'}:${session.port || 22}, User: ${u})`;
     }
     if (session.type === 'telnet') {
-      return `Linux / 网络设备控制台 (Telnet, 远程主机: ${session.host || '127.0.0.1'}:${session.port || 23})`;
+      return `Linux / Network Console (Telnet, Remote Host: ${session.host || '127.0.0.1'}:${session.port || 23})`;
     }
     if (session.type === 'serial') {
-      return `串口网络/嵌入式设备控制台 (Serial COM: ${session.serialPort || 'COM1'}, 波特率: ${session.baudRate || 9600})`;
+      return `Serial COM Console (COM: ${session.serialPort || 'COM1'}, Baud: ${session.baudRate || 9600})`;
     }
     const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent);
     if (isWindows) {
@@ -499,7 +500,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [aiConfig]);
 
-  // 严格安全的自动滚动：有新输出时自动定位到最后一行，只有在用户主动向上滚动查看历史时才暂停自动滚到底部
+  // Safe auto-scroll: scroll to bottom on new output unless user scrolled up to view history
   const scrollToBottom = (force: boolean = false) => {
     if (!force) {
       const sel = window.getSelection();
@@ -529,13 +530,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 当 blocks 发生任何变更或内容刷新时自动滚动
+  // Auto-scroll when blocks change or content refreshes
   useEffect(() => {
     scrollToBottom();
   }, [blocks]);
 
-  // 监听用户鼠标滚轮：仅在用户显式向上滚轮查阅上方输出时，才置 userScrolledUpRef 为 true
-  // 杜绝 top -b 或高频流式输出因 DOM 高度增加而误触发滚动锁定！
+  // Wheel listener: set userScrolledUpRef to true only when explicitly scrolling up
+  // Prevent DOM height expansion from falsely triggering scroll lock during high-frequency streaming
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY < 0) {
       userScrolledUpRef.current = true;
@@ -549,7 +550,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 监听容器滚动条：滚回底部附近（<=60px）时立即重置为 false，恢复自动跟随最后一行
+  // Scroll listener: reset to false when scrolled near bottom (<=60px) to resume following latest line
   const handleScroll = () => {
     if (!scrollContainerRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = scrollContainerRef.current;
@@ -559,14 +560,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 关键需求 4: 当输入光标在底部且弹出 Tab 补全候选框时，终端区域自动滚动到底部，杜绝候选框或输入行被遮盖
+  // Auto-scroll terminal to bottom when Tab completion popover opens to prevent occlusion
   useEffect(() => {
     if (activeTabCandidates.length > 1) {
       scrollToBottom(true);
     }
   }, [activeTabCandidates]);
 
-  // 关键需求 3: 补全候选列表的内部滚动条实时跟随当前选中焦点自动滚动，确保高亮项始终完整可见
+  // Completion popover internal scroll follows focused item to keep it visible
   useEffect(() => {
     if (selectedCandidateIndex < 0 || !candidatesListRef.current) return;
     const container = candidatesListRef.current;
@@ -587,7 +588,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [selectedCandidateIndex, activeTabCandidates]);
 
-  // 当执行、思考或复盘结束时，确保视口完全滚动到底部并安全聚焦
+  // Ensure viewport scrolls to bottom and input is focused when execution or AI thinking finishes
   useEffect(() => {
     if (!isExecuting && !isAiThinking && !isAiReviewing) {
       scrollToBottom(true);
@@ -596,7 +597,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   }, [isExecuting, isAiThinking, isAiReviewing]);
 
   /**
-   * 快速将当前终端输出选区延伸至末尾（支持 Ctrl+E、Shift+End、Ctrl+Shift+End）
+   * Quickly extend terminal selection to bottom (Ctrl+E, Shift+End, Ctrl+Shift+End)
    */
   const extendSelectionToEnd = (container: HTMLElement, toEntireBuffer: boolean = false) => {
     const sel = window.getSelection();
@@ -636,13 +637,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   /**
-   * 容器点击处理：
-   * 只有在未选中文本且未点击按钮时，才安全聚焦输入框，绝不触发意外滚动
+   * Container click handler:
+   * Safely focus input only when no text is selected and no button is clicked
    */
   const handleContainerClick = (e: React.MouseEvent) => {
-    // 若当前正在运行全屏交互式程序（如 more、ssh、vim、top 等），点击绝不抢夺焦点回输入框！
+    // Do not steal focus to input if an interactive full-screen program (vim, top, etc.) is running
     if (activeInteractiveSession) return;
-    // Shift+Click 用于跨段连贯选中文本，绝不抢夺焦点
+    // Shift+Click is used for multi-range text selection, do not steal focus
     if (e.shiftKey) return;
     const sel = window.getSelection();
     if (sel && sel.toString().length > 0) {
@@ -661,7 +662,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     inputRef.current?.focus({ preventScroll: true });
   };
 
-  // 需求 2: 自动同步调整命令输入框高度（长命令自动折行时动态撑开高度，无内部滚动条）
+  // Dynamically adjust command textarea height for multiline inputs without internal scrollbar
   useEffect(() => {
     if (inputRef.current && inputRef.current instanceof HTMLTextAreaElement) {
       inputRef.current.style.height = 'auto';
@@ -669,7 +670,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [input]);
 
-  // Paste text至终端输入框（智能光标定位或追加）
+  // Paste text into terminal input box (smart cursor positioning)
   const pasteTextToInput = (text: string) => {
     if (!text) return;
     if (inputRef.current) {
@@ -690,13 +691,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 右键交互处理（完美解决右键上下文菜单与快速粘贴的冲突：智能混合模式、直接快速粘贴与 Shift 强制呼出菜单）
+  // Right-click handler (supports smart hybrid mode, quick paste, and Shift+Right-Click for menu)
   const handleContextMenu = async (e: React.MouseEvent) => {
     e.preventDefault();
     const sel = window.getSelection()?.toString()?.trim() || '';
     const action = localStorage.getItem('aiterminal_right_click_action') || 'smart';
 
-    // 1. 如果用户按住 Shift + 右键，无条件强制唤起完整上下文菜单（供分屏、清屏、AI解析等）
+    // 1. Shift+Right-Click unconditionally opens context menu
     if (e.shiftKey) {
       setContextMenu({
         x: e.clientX,
@@ -706,10 +707,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // 2. 判断是否执行快速直接粘贴：
-    // - 智能模式 ('smart'): 当前页面无文本选中时，右键直接粘贴；有文本选中时，弹出菜单供复制/AI诊断
-    // - 快速粘贴模式 ('paste'): 始终直接粘贴剪贴板内容
-    // - 菜单模式 ('menu'): 始终弹出菜单
+    // 2. Check if quick paste should execute:
+    // - Smart mode: paste directly if no text is selected; open menu if text is selected
+    // - Paste mode: always paste clipboard contents
+    // - Menu mode: always show context menu
     const shouldPasteDirectly = action === 'paste' || (action === 'smart' && sel.length === 0);
 
     if (shouldPasteDirectly) {
@@ -724,7 +725,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     }
 
-    // 3. 呼出右键上下文菜单
+    // 3. Open context menu
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
@@ -732,7 +733,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     });
   };
 
-  // 手动取消正在执行的命令，通过 SIGINT 让远程进程 (如 ping) 输出统计信息后再优雅终止
+  // Manually cancel running command via SIGINT so processes output summary before exit
   const handleCancelExecution = async (blockId: string) => {
     if (activeInteractiveSession && activeInteractiveSession.id === blockId) {
       try {
@@ -745,7 +746,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     if (isCancellingRef.current) return;
     isCancellingRef.current = true;
-    // 按下 Ctrl+C 瞬间立即隐藏“正在持续输出/正在执行”状态条，杜绝残留显示
+    // Hide running status bar immediately on Ctrl+C to prevent stale display
     setShowPendingBar(false);
 
     try {
@@ -754,7 +755,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       console.error('Cancel command error:', err);
     }
 
-    // 兜底保护：若极端情况下底层超时未返回退出码 130 则强制收尾
+    // Fallback timeout protection if exit code 130 is not received
     setTimeout(() => {
       if (isCancellingRef.current) {
         setShowPendingBar(false);
@@ -780,7 +781,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }, 1800);
   };
 
-  // 交互式输入用户名或密码后建立远程连接
+  // Establish remote connection after interactive username/password entry
   const connectWithCredentials = async (userToUse: string, passToUse: string) => {
     setIsReconnecting(true);
     onUpdateSessionStatus?.('connecting');
@@ -820,7 +821,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         onUpdateSessionCredentials?.(userToUse, passToUse);
         setLoginPromptStage('idle');
         loadNativeCommandHistory(remoteSession);
-        // 后台预热 SSH 交互式 PTY 通道，使随后运行 vim / top 等命令达到与 MobaXterm 一致的毫秒级极速响应
+        // Pre-warm SSH interactive PTY session for instant full-screen TUI response
         invoke('prewarm_interactive_session', { session: remoteSession }).catch(() => {});
 
         const targetStr = `${userToUse}@${session.host || '127.0.0.1'}:${session.port || 22}`;
@@ -834,7 +835,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             timestamp: Date.now(),
             data: {
               command: '',
-              output: `[SSH SESSION ESTABLISHED] 远程安全终端会话已就绪 | Target: ${targetStr} | Host: ${detectedHn} | OS: ${osStr}`,
+              output: `[SSH SESSION ESTABLISHED] Remote secure terminal ready | Target: ${targetStr} | Host: ${detectedHn} | OS: ${osStr}`,
               bannerInfo: {
                 protocol: 'SSH',
                 target: targetStr,
@@ -866,7 +867,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               timestamp: Date.now(),
               data: {
                 command: '',
-                output: `[${session.type.toUpperCase()} SESSION ESTABLISHED] 远程终端会话已就绪 | Target: ${targetStr}`,
+                output: `[${session.type.toUpperCase()} SESSION ESTABLISHED] Remote terminal session ready | Target: ${targetStr}`,
                 bannerInfo: {
                   protocol: session.type.toUpperCase(),
                   target: targetStr,
@@ -879,7 +880,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             },
           ]);
         } else {
-          throw new Error(res.stderr || res.stdout || '连接失败');
+          throw new Error(res.stderr || res.stdout || 'Connection failed');
         }
       }
     } catch (err) {
@@ -912,7 +913,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             timestamp: Date.now(),
             data: {
               command: '',
-              output: `Error: 远程连接失败: ${errMsg}`,
+              output: `Error: Remote connection failed: ${errMsg}`,
               status: 'error',
             },
           },
@@ -927,7 +928,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 在终端流内追加会话超时/断开提示（避免重复刷屏）
+  // Append session timeout/disconnect notice into terminal stream
   const notifySessionTimeoutInTerminal = (reason: string) => {
     setDisconnectReason(reason);
     onUpdateSessionStatus?.('error');
@@ -941,7 +942,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           timestamp: Date.now(),
           data: {
             command: '',
-            output: `Error: [连接已超时或断开] 远程会话 (${session.host || session.name}) 连接中断: ${reason}`,
+            output: `Error: [Connection timed out or disconnected] Remote session (${session.host || session.name}) disconnected: ${reason}`,
             status: 'error',
           },
         },
@@ -950,7 +951,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 手动重连远程 SSH 会话
+  // Manually reconnect remote SSH session
   const handleManualReconnect = async () => {
     if (isReconnecting || session.type === 'local') return;
     setIsReconnecting(true);
@@ -990,7 +991,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setReconnectTrigger((prev) => prev + 1);
       onUpdateSessionStatus?.('connected');
       loadNativeCommandHistory(remoteSession);
-      // 重连后立即预热交互 PTY，确保后续运行交互命令无握手等待
+      // Pre-warm interactive PTY immediately after reconnection
       invoke('prewarm_interactive_session', { session: remoteSession }).catch(() => {});
 
       const targetStr = `${effectiveUser || 'root'}@${session.host || '127.0.0.1'}:${session.port || 22}`;
@@ -1004,7 +1005,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           timestamp: Date.now(),
           data: {
             command: '',
-            output: `[SSH SESSION RESTORED] 远程安全终端会话已恢复连接 | Target: ${targetStr} | Host: ${detectedHn} | OS: ${osStr}`,
+            output: `[SSH SESSION RESTORED] Remote secure terminal reconnected | Target: ${targetStr} | Host: ${detectedHn} | OS: ${osStr}`,
             bannerInfo: {
               protocol: 'SSH',
               target: targetStr,
@@ -1033,7 +1034,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           timestamp: Date.now(),
           data: {
             command: '',
-            output: `Error: 手动重连失败: ${errMsg}`,
+            output: `Error: Manual reconnection failed: ${errMsg}`,
             status: 'error',
           },
         },
@@ -1044,7 +1045,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 根据终端视口像素宽度动态换算字符列宽，传递给远端 COLUMNS 环境变量，保证命令输出完美对齐
+  // Calculate character columns from viewport width and set COLUMNS env for aligned output
   const calculateTermCols = (): number => {
     if (scrollContainerRef.current) {
       const widthPx = scrollContainerRef.current.clientWidth - 32;
@@ -1056,14 +1057,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return 120;
   };
 
-  // 处理全屏交互式命令（如 top / watch / vim / htop 等）退出
+  // Handle exit of full-screen interactive programs (top, watch, vim, htop, etc.)
   const handleInteractiveExit = (exitCode: number, transcript: string) => {
     const sess = activeInteractiveSession;
     setActiveInteractiveSession(null);
     runningExecutionIdRef.current = null;
     setIsExecuting(false);
 
-    // 将交互式命令（如 vim / top / nano）同步追加至历史记录，确保方向键 Up 可立即调阅
+    // Add interactive commands to command history for Up arrow recall
     if (sess?.command) {
       const trimmedCmd = sess.command.trim();
       if (trimmedCmd && historyRef.current[historyRef.current.length - 1] !== trimmedCmd) {
@@ -1072,7 +1073,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     }
 
-    // 交互命令退出后，若为 SSH 会话，在后台预热下一条交互通道，为下一次 vim / top 做准备
+    // After interactive command exits, pre-warm interactive PTY in background for SSH sessions
     if (sess?.remoteSession && sess.remoteSession.session_type === 'ssh') {
       invoke('prewarm_interactive_session', { session: sess.remoteSession }).catch(() => {});
     }
@@ -1108,21 +1109,21 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   /**
-   * 运行终端命令
-   * @param command 待执行命令
-   * @param goal 对应运维目标
-   * @param isAiTriggered 是否由 AI 交互行为触发（常规命令执行为 false，绝不触发 AI 复盘！）
+   * Run terminal command
+   * @param command Command to execute
+   * @param goal Corresponding goal
+   * @param isAiTriggered Whether triggered by AI (false for manual commands, skips review)
    */
   const executeCommand = async (command: string, goal: string, isAiTriggered: boolean = false) => {
     if (!command.trim()) return;
 
     let actualCmd = command;
-    // 智能处理多行命令续行符：兼容 Windows cmd 的 `^` 换行符与 Linux 的 `\` 换行符，合并为连续单条命令发送执行
+    // Handle multiline continuation chars (^ on Windows cmd, \ on Linux) to send as single command
     if (actualCmd.includes('\n') || actualCmd.includes('\r')) {
       actualCmd = actualCmd.replace(/(\^|\\)\s*[\r\n]+\s*/g, ' ').trim();
     }
 
-    // 针对 SSH 远程环境：智能展开经典别名 ll / la，优化 ls 色彩与网格排版
+    // For remote SSH: expand common aliases ll / la and optimize ls coloring and layout
     if (session.type === 'ssh') {
       const trimmed = command.trim();
       if (/^ll(\s+.*)?$/.test(trimmed)) {
@@ -1161,33 +1162,33 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       parity: session.parity || null,
     } : null;
 
-    // 同步将命令录入内部历史栈，确保键盘 Up 键可立即调阅（无论是手动命令还是 AI 建议执行）
+    // Record command into internal history stack for Up arrow recall
     if (actualCmd && historyRef.current[historyRef.current.length - 1] !== actualCmd) {
       historyRef.current.push(actualCmd);
       historyIndexRef.current = historyRef.current.length;
     }
 
-    // 同步写入原生终端系统历史（PowerShell PSReadLine / SSH ~/.bash_history）
+    // Sync command into native shell history (PowerShell PSReadLine / SSH ~/.bash_history)
     invoke('append_native_command_history', {
       session: remoteSession,
       command: actualCmd,
     }).catch(() => {});
 
-    // 检查是否为全屏交互式命令（如 top, htop, watch, vim, nano, less, REPL 等）：启动真实 PTY
+    // Check if full-screen interactive program (top, htop, watch, vim, nano, etc.): launch native PTY
     if (isInteractiveCommand(actualCmd, session.type)) {
       const ptyId = `pty-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       runningExecutionIdRef.current = ptyId;
       setIsExecuting(true);
       setShowPendingBar(false);
 
-      // 立即将交互式命令（如 ssh root@10.0.2.17, top, vim 等）同步录入历史栈，确保键盘 Up 键可立即调阅
+      // Sync interactive command into history stack
       if (actualCmd && historyRef.current[historyRef.current.length - 1] !== actualCmd) {
         historyRef.current.push(actualCmd);
         historyIndexRef.current = historyRef.current.length;
       }
 
-      // 提取前序历史输出，转换为带丰富 ANSI 色彩的高对比度格式，写入 xterm 普通缓冲区
-      // 供 top 等命令向上滚动查阅时，呈现与主屏 100% 一致的翠绿提示符、高亮命令与彩色表格数据！
+      // Convert previous history to ANSI colored format and write to xterm normal buffer
+      // Allows scrolling up inside interactive programs with consistent prompt and syntax colors
       const historyLines: string[] = [];
       const recentBlocks = blocks.slice(-200);
       for (const b of recentBlocks) {
@@ -1215,7 +1216,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           `\x1b[38;2;103;232;249m[Protocol: ${session.type.toUpperCase()} | Terminal: xterm-256color | TrueColor: Enabled]\x1b[0m`
         );
       }
-      // 追加当前刚提交执行的 top 命令行（翠绿提示符 + 高亮命令）
+      // Append submitted interactive command line with highlighted colors
       historyLines.push(colorizePromptToAnsi(getFormattedPrompt(), actualCmd));
       const initialHistory = historyLines.join('\r\n');
 
@@ -1264,7 +1265,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setBlocks((prev) => [...prev, newOutputBlock]);
     }
     setIsExecuting(true);
-    // 毫秒级极速命令 (持久化 SSH 通道 <30ms) 绝不闪烁“正在执行”等待条，仅耗时 >400ms 的命令才渐显等待条与取消按钮
+    // Ultra-fast commands (<30ms) do not flicker status bar; show indicator only for commands taking >400ms
     const pendingTimer = setTimeout(() => {
       if (!isCancellingRef.current) {
         setShowPendingBar(true);
@@ -1272,7 +1273,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }, 400);
 
     try {
-      // 通过 Rust 后端执行器运行（支持本地系统、串口、Telnet 与 SSH 远程控制）
+      // Execute command via Rust backend runner (supports local system, serial, telnet, and SSH)
       const res: CommandOutputResult = await invoke('execute_session_command', {
         session: remoteSession,
         executionId: outputBlockId,
@@ -1281,7 +1282,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         termCols: calculateTermCols(),
       });
 
-      // 实时同步命令执行后的工作目录 (如 cd /home) 与远程主机名 (如 v8-nginx)
+      // Sync updated working directory and remote hostname after command execution
       if (res.cwd) {
         setCurrentCwd(res.cwd);
       }
@@ -1289,7 +1290,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setRemoteHostname(res.hostname);
       }
 
-      // 如果已被用户取消，保留已流式输出的全部内容（含 ping 等命令收到 SIGINT 后打印的统计信息）并保证唯一显示 ^C
+      // If cancelled by user, preserve all streamed output (including ping summary on SIGINT) with ^C mark
       if (res.exit_code === 130) {
         isCancellingRef.current = false;
         setShowPendingBar(false);
@@ -1320,11 +1321,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
 
       const fullOutput = res.stdout + (res.stderr ? (res.stdout ? '\n' : '') + res.stderr : '');
-      // 关键修复：仅去除开头的多余换行符 (\r?\n) 以及末尾空白，绝不能使用 fullOutput.trim()！
-      // 否则会清除如 free -h 等命令第一行的前导缩进对齐空格，导致表头列全线错位
+      // Trim only leading blank newlines and trailing whitespace without removing column indentation
+      // Preserves column indentation alignment for commands like free -h
       let cleanOutput = fullOutput.replace(/^[\r\n]+/, '').trimEnd();
 
-      // 满足需求 1 & 4: 远程会话连接状态精准联动
+      // Sync remote session connection status accurately
       if (session.type !== 'local') {
         const isNetworkErr = /connection timed out|connection refused|no route to host|host key verification failed|会话连接已超时或断开/i.test(cleanOutput);
         const isAuthErr = /permission denied|authentication failed/i.test(cleanOutput);
@@ -1334,7 +1335,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
         if (res.exit_code === 255 || isNetworkErr) {
           onUpdateSessionStatus?.('error');
-          setDisconnectReason(cleanOutput || 'SSH 连接已超时或断开');
+          setDisconnectReason(cleanOutput || 'SSH connection timed out or disconnected');
           hasAppendedTimeoutNoticeRef.current = true;
         } else if (res.exit_code === 0) {
           onUpdateSessionStatus?.('connected');
@@ -1360,9 +1361,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       if (!cleanOutput.trim()) {
         if (res.exit_code === 255) {
-          cleanOutput = '[SSH 连接中断或远程主机拒绝连接 (退出码 255)]';
+          cleanOutput = '[SSH connection terminated or remote host rejected connection (exit code 255)]';
         } else if (res.exit_code !== 0) {
-          cleanOutput = `[命令执行异常，退出码: ${res.exit_code}]`;
+          cleanOutput = `[Command execution error, exit code: ${res.exit_code}]`;
         } else {
           cleanOutput = '';
         }
@@ -1423,7 +1424,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           const rev: ExecutionReview = masker ? masker.restoreReview(rawRev) : rawRev;
 
           if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
-            const reviewLog = `[${new Date().toLocaleTimeString()}] [AI 诊断复盘 / AI Review]\n总结: ${rev.summary}\n${rev.recommendation ? `建议: ${rev.recommendation}\n` : ''}${rev.next_command ? `下一步建议命令: ${rev.next_command}\n` : ''}`;
+            const reviewLog = `[${new Date().toLocaleTimeString()}] [AI REVIEW]\nSummary: ${rev.summary}\n${rev.recommendation ? `Recommendation: ${rev.recommendation}\n` : ''}${rev.next_command ? `Suggested Next Command: ${rev.next_command}\n` : ''}`;
             appendSessionLog(session.id, session.name || session.host || session.type, session.host, reviewLog).catch(() => {});
           }
 
@@ -1469,8 +1470,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 data: {
                   ...b.data,
                   output: b.data.output
-                    ? `${b.data.output}\nError: [连接已超时或异常断开] ${errStr}`
-                    : `Error: [连接已超时或异常断开] ${errStr}`,
+                    ? `${b.data.output}\nError: [Connection timed out or disconnected] ${errStr}`
+                    : `Error: [Connection timed out or disconnected] ${errStr}`,
                   status: 'error',
                 },
               }
@@ -1490,7 +1491,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // Submit input (支持传入指定文本与强制触发 AI)
+  // Submit input (supports custom text and force AI trigger)
   const handleSubmit = async (overrideText?: string, forceAi?: boolean) => {
     if (isExecuting || isAiThinking || isAiReviewing || loginPromptStage === 'authenticating') return;
 
@@ -1593,7 +1594,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // Store in command history（与原生系统历史保持一致，连续相同命令不重复堆叠）
+    // Store in command history（Consistent with native shell history: do not stack consecutive identical commands)
     if (historyRef.current[historyRef.current.length - 1] !== raw) {
       historyRef.current.push(raw);
     }
@@ -1605,7 +1606,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const promptBlockId = `prompt-${Date.now()}`;
 
     // In pure Shell mode, all inputs run as standard shell commands without AI interception
-    // In Agent mode, natural language queries or explicit prefixes are treated as AI intent强制 forceAi 优先生效
+    // In Agent mode, natural language queries or explicit prefixes are treated as AI intent (forceAi takes precedence)
     const isAi = forceAi || (isAgentActive && isAiIntent(raw));
 
     // 1. Render prompt line snapshot in stream
@@ -1629,7 +1630,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     if (isAi) {
       if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
-        const aiPromptLog = `[${new Date().toLocaleTimeString()}] [AI 意图输入 / AI Prompt]\n${raw}\n`;
+        const aiPromptLog = `[${new Date().toLocaleTimeString()}] [AI PROMPT]\n${raw}\n`;
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, aiPromptLog).catch(() => {});
       }
       // Trigger LLM reasoning and command planning
@@ -1656,11 +1657,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const sug: AiSuggestion = masker ? masker.restoreSuggestion(rawSug) : rawSug;
 
         if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
-          const planLog = `[${new Date().toLocaleTimeString()}] [AI 建议与命令规划 / AI Plan]\n解释: ${sug.explanation}\n建议命令: $ ${sug.command}\n`;
+          const planLog = `[${new Date().toLocaleTimeString()}] [AI PLAN]\nExplanation: ${sug.explanation}\nSuggested Command: $ ${sug.command}\n`;
           appendSessionLog(session.id, session.name || session.host || session.type, session.host, planLog).catch(() => {});
         }
 
-        // 嵌入 AI 审批卡片
+        // Insert AI approval card block
         const approvalBlockId = `approval-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         setBlocks((prev) => [
           ...prev,
@@ -1685,8 +1686,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             type: 'command_output',
             timestamp: Date.now(),
             data: {
-              command: 'AI 交互失败',
-              output: `大模型调用错误: ${err}。请在左下角设置中检查 API 配置。`,
+              command: 'AI Interaction Failed',
+              output: `LLM Call Error: ${err}. Please check your API configuration in settings.`,
               status: 'error',
             },
           },
@@ -1696,12 +1697,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (thinkingToken === aiOperationTokenRef.current) setIsAiThinking(false);
       }
     } else {
-      // 常规纯 Shell 命令（如 dir, ls, ping, git 等）-> 直接执行，绝无任何 AI 规划提示与复盘！
+      // Standard shell command (dir, ls, ping, git, etc.) -> execute directly without AI cards
       executeCommand(raw, raw, false);
     }
   };
 
-  // 监听“统一命令同时执行”广播事件：支持本地终端与远程会话多分屏/多会话同时执行命令（含模板变量替换后的结果）
+  // Listen for command broadcast events across multiple split panes and sessions
   const broadcastHandlerRef = useRef<(cmdToRun: string) => void>(() => {});
   broadcastHandlerRef.current = (cmdToRun: string) => {
     const trimmed = cmdToRun.trim();
@@ -1757,14 +1758,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     };
   }, [session.id]);
 
-  // 切换审批模式（手动 / 安全免审批 / 全免审批 互斥模式）
+  // Switch approval mode ('manual' | 'safe' | 'full')
   const handleSetApprovalMode = (mode: ApprovalMode) => {
     setApprovalMode(mode);
     localStorage.setItem('aiterminal_approval_mode', mode);
     localStorage.setItem('aiterminal_auto_approve', mode === 'full' ? 'true' : 'false');
   };
 
-  // 将补全候选项格式化为终端原生整齐对齐的多列文本
+  // Format completion candidates into neatly aligned multi-column text
   const formatTerminalColumns = (items: string[], maxLineWidth: number = 84): string => {
     if (items.length === 0) return '';
     const displayItems = items.length > 80 ? items.slice(0, 80) : items;
@@ -1776,12 +1777,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       rows.push(chunk.map((it) => it.padEnd(maxLen)).join(''));
     }
     if (items.length > 80) {
-      rows.push(`... (共 ${items.length} 个候选匹配，仅展示前 80 个)`);
+      rows.push(`... (Total ${items.length} matches, showing first 80)`);
     }
     return rows.join('\n');
   };
 
-  // 触发 Tab 补全（支持单按弹出候选浮层+公共前缀、双击在终端完整打印多列列表、连续按 Tab 或方向键顺畅轮换填入）
+  // Trigger Tab completion (single Tab opens popover/fills prefix, double Tab prints multi-column list)
   const handleTabPress = async (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     e.preventDefault();
     if (loginPromptStage !== 'idle') return;
@@ -1795,13 +1796,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent);
     const isPowerShell = isWindows && session.type === 'local';
 
-    // 1. 如果当前已有候选项列表展示中：
+    // 1. If candidate list is currently shown:
     if (activeTabCandidates.length > 1 || lastTabCandidatesRef.current.length > 1) {
       const cands = activeTabCandidates.length > 0 ? activeTabCandidates : lastTabCandidatesRef.current;
 
-      // 1.1 如果是快速双击 Tab (850ms 内第二次按下)，在终端流中整齐打印完整多列候选列表
+      // 1.1 Double-Tab within 850ms: print aligned multi-column candidate list into terminal
       if (isDoubleTab && !pendingDoubleTabRef.current) {
-        pendingDoubleTabRef.current = true; // 标记本轮已打印多列列表，后续再按 Tab 则进入轮换填入
+        pendingDoubleTabRef.current = true; // Marked list as printed; subsequent Tab will cycle candidates
         lastTabTimeRef.current = now;
         const listOutput = formatTerminalColumns(cands);
         setBlocks((prev) => [
@@ -1821,7 +1822,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         return;
       }
 
-      // 1.2 再次按 Tab：在候选项中顺畅轮流替换填入输入框
+      // 1.2 Consecutive Tab: cycle candidates into input box
       const nextIdx =
         tabCycleIndexRef.current < 0
           ? e.shiftKey
@@ -1843,7 +1844,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // 2. 首次按下 Tab：请求底层系统 / 远程 Linux 原生补全（含命令、- 与 -- 参数选项、文件路径）
+    // 2. Initial Tab press: request native completion (commands, arguments, paths)
     isTabFetchingRef.current = true;
     pendingDoubleTabRef.current = false;
     try {
@@ -1885,7 +1886,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       tabReplaceRangeRef.current = { start: res.replace_start, end: res.replace_end };
 
-      // 2.1 没有歧义（唯一匹配）：直接自动补全
+      // 2.1 Single unique match: complete immediately
       if (res.candidates.length === 1) {
         const cand = res.candidates[0];
         const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
@@ -1901,7 +1902,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         return;
       }
 
-      // 2.2 多个匹配项：计算最长公共前缀
+      // 2.2 Multiple matches: compute longest common prefix
       let commonPrefix = res.candidates[0];
       for (let i = 1; i < res.candidates.length; i++) {
         while (!res.candidates[i].toLowerCase().startsWith(commonPrefix.toLowerCase())) {
@@ -1910,8 +1911,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
 
-      // 关键需求 1: 与原生 Linux 环境 100% 对齐——当存在更长的公共前缀时（例如输入 "netstat -" 按 Tab，所有长选项公共前缀为 "--"），
-      // 首次按 Tab 仅自动补全为 "netstat --"，不提前弹出候选列表；待再次按 Tab（此时已处于 "netstat --"）才展示全部候选！
+      // Align with Linux shell: when longer common prefix exists (e.g. 'netstat -' -> '--'),
+      // First Tab completes to common prefix; second Tab displays all candidates
       if (commonPrefix && commonPrefix.length > res.token.length && !pendingDoubleTabRef.current) {
         const nextInput = input.slice(0, res.replace_start) + commonPrefix + input.slice(res.replace_end);
         setInput(nextInput);
@@ -1932,7 +1933,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setActiveTabCandidates(res.candidates);
       lastTabTimeRef.current = finishedAt;
 
-      // 2.3 如果用户在异步请求期间快速连按了两次 Tab，立即把多列候选打印到终端
+      // 2.3 Print candidates if user double-pressed Tab during async resolution
       if (pendingDoubleTabRef.current) {
         if (commonPrefix && commonPrefix.length > res.token.length) {
           const nextInput = input.slice(0, res.replace_start) + commonPrefix + input.slice(res.replace_end);
@@ -1961,7 +1962,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
 
       if (isPowerShell && !res.token.startsWith('-')) {
-        // Windows PowerShell 本地常规词：填入第一个候选项并高亮
+        // Windows PowerShell: fill first candidate and highlight
         const cand = res.candidates[0];
         const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
         setInput(nextInput);
@@ -1973,7 +1974,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           inputRef.current?.setSelectionRange(pos, pos);
         }, 0);
       } else {
-        // Linux / SSH 环境或命令参数选项 (- / --)：保持当前已输入前缀不被篡改，弹出候选浮层，支持方向键/Tab 选择或双击打印
+        // Linux/SSH: preserve input prefix, display candidate popover, support arrow keys/Tab
         tabCycleIndexRef.current = -1;
         setSelectedCandidateIndex(-1);
       }
@@ -1985,7 +1986,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 将选中的补全候选项同步填入命令行输入框
+  // Insert selected candidate into command input box
   const applyCandidateSelection = (targetIdx: number) => {
     if (activeTabCandidates.length === 0) return;
     const clampedIdx = (targetIdx + activeTabCandidates.length) % activeTabCandidates.length;
@@ -2002,7 +2003,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }, 0);
   };
 
-  // 关键需求 2: 基于候选列表真实二维视觉坐标 (offsetTop / offsetLeft) 计算上下键 (↑/↓) 对应的跨行目标项
+  // Calculate up/down navigation across visual rows using offsetTop/offsetLeft
   const findVerticalCandidateIndex = (currentIdx: number, direction: 1 | -1): number => {
     const container = candidatesListRef.current;
     const total = activeTabCandidates.length;
@@ -2024,7 +2025,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const currCenterX = currBtn.offsetLeft + currBtn.offsetWidth / 2;
     const rowTolerance = 6;
 
-    // 按视觉行 (offsetTop) 聚类所有候选按钮
+    // Cluster candidate buttons by visual rows (offsetTop)
     const rows: { top: number; items: { idx: number; centerX: number }[] }[] = [];
     buttons.forEach((btn, idx) => {
       const top = btn.offsetTop;
@@ -2043,11 +2044,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return (currentIdx + direction + total) % total;
     }
 
-    // 上下移动至相邻视觉行（首尾行无缝循环）
+    // Move up/down to adjacent visual row (wrap around)
     const targetRowIdx = (currRowIdx + direction + rows.length) % rows.length;
     const targetRow = rows[targetRowIdx];
 
-    // 在目标行中寻找水平中心 X 距离当前按钮最近的候选项
+    // Find candidate closest horizontally in target row
     let bestIdx = targetRow.items[0].idx;
     let minDiffX = Math.abs(targetRow.items[0].centerX - currCenterX);
     for (let i = 1; i < targetRow.items.length; i++) {
@@ -2060,9 +2061,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return bestIdx;
   };
 
-  // 键盘快捷键处理
+  // Keyboard shortcuts handling
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-    // 关键需求 2: 当候选浮动条展示时，←/→ 左右逐个切换，↑/↓ 按真实视觉行上下移动！
+    // When candidate popover is open: Left/Right cycles items, Up/Down moves across visual rows
     if (activeTabCandidates.length > 1) {
       if (e.key === 'ArrowRight') {
         e.preventDefault();
@@ -2209,7 +2210,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       lastTabCandidatesRef.current = [];
       handleClearHistory();
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'e' || e.key === 'E')) {
-      // 快捷键 Ctrl+E：若当前在终端输出区有选区，则快速扩展选中至末尾；若在输入框，则跳至命令末尾（Shift+Ctrl+E 选中到末尾）
+      // Shortcut Ctrl+E: extend selection to end of buffer or jump cursor to end of input line
       const sel = window.getSelection();
       const hasTerminalSel = sel && !sel.isCollapsed && scrollContainerRef.current?.contains(sel.anchorNode);
       if (hasTerminalSel && scrollContainerRef.current) {
@@ -2225,7 +2226,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         return;
       }
     } else if (e.shiftKey && e.key === 'End') {
-      // 快捷键 Shift+End / Ctrl+Shift+End：在终端输出区选区时扩展至当前块末尾（或整个缓冲区末尾）
+      // Shortcut Shift+End / Ctrl+Shift+End: extend terminal selection to block/buffer end
       const sel = window.getSelection();
       const hasTerminalSel = sel && !sel.isCollapsed && scrollContainerRef.current?.contains(sel.anchorNode);
       if (hasTerminalSel && scrollContainerRef.current) {
@@ -2240,9 +2241,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // 审批卡片授权执行
+  // Approval card: authorize execution
   const handleApproveBlock = (blockId: string, cmd: string, goal: string) => {
-    // 标记为已授权执行
+    // Mark as approved
     setBlocks((prev) =>
       prev.map((b) =>
         b.id === blockId
@@ -2257,11 +2258,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       )
     );
 
-    // AI 触发的执行，包含复盘与诊断
+    // AI-triggered execution with post-run review and diagnostics
     executeCommand(cmd, goal, true);
   };
 
-  // 审批卡片拒绝
+  // Approval card: reject execution
   const handleCancelBlock = (blockId: string) => {
     setBlocks((prev) =>
       prev.map((b) =>
@@ -2279,7 +2280,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     inputRef.current?.focus({ preventScroll: true });
   };
 
-  // 清空终端流历史
+  // Clear terminal stream history
   const handleClearHistory = () => {
     setBlocks([
       {
@@ -2287,7 +2288,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         type: 'user_prompt',
         timestamp: Date.now(),
         data: {
-          promptText: '已清空终端会话历史。',
+          promptText: t('terminal_history_cleared'),
           isAiIntent: true,
           isWelcome: true,
         },
@@ -2319,7 +2320,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           onExit={handleInteractiveExit}
         />
       )}
-      {/* 终端主滚动视口 */}
+      {/* Terminal main scroll viewport */}
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
@@ -2359,7 +2360,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
 
             if (block.type === 'ai_approval') {
-              // 关键保护：只有当前处于最新的审批卡片，且在此之后没有用户提交的新提示词时，才允许免审批自动执行！
+              // Safety guard: auto-execute only on the latest approval card without newer user inputs
               const isLatestActiveApproval = idx === lastApprovalIndex && lastApprovalIndex > lastPromptIndex;
               return (
                 <div key={block.id} className="w-full my-1">
@@ -2395,7 +2396,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                             [{block.data.bannerInfo.protocol} SESSION {block.data.bannerInfo.isReconnect ? 'RESTORED' : 'ESTABLISHED'}]
                           </span>
                           <span className="text-slate-200 font-medium">
-                            {block.data.bannerInfo.isReconnect ? '远程安全终端会话已恢复连接' : '远程安全终端会话已就绪'}
+                            {block.data.bannerInfo.isReconnect ? t('session_reconnected') : t('session_ready')}
                           </span>
                         </div>
                         <span className="text-[10px] text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.2 rounded font-medium">
@@ -2425,7 +2426,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     </div>
                   ) : block.data.status === 'running' ? (
                     <>
-                      {/* 只要有流式输出到达（如 ping、top、tail），立即实时渲染终端文本！ */}
+                      {/* Real-time streaming output rendering (ping, top, tail, etc.) */}
                       {block.data.output && renderTerminalColorizedOutput(block.data.output)}
                       {showPendingBar ? (
                         <RunningCommandBadge
@@ -2443,7 +2444,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                           <Bot className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0 animate-pulse" />
                           <span className="text-slate-300">
                             {lang === 'zh-CN'
-                              ? `未识别命令 "${block.data.command}"，是否由 AI 协助排查？`
+                              ? t('cmd_unrecognized_ask_ai').replace('{cmd}', block.data.command)
                               : `Unrecognized command "${block.data.command}". Ask AI for diagnosis?`}
                           </span>
                           <button
@@ -2495,7 +2496,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           });
         })()}
 
-        {/* 仅在真正处于 AI 思考与规划时才展示思考提示，常规纯命令绝不展示！ */}
+        {/* Display thinking badge only during actual AI reasoning */}
         {isAiThinking && (
           <div className="flex items-center gap-2 py-1 text-cyan-400 text-xs select-none">
             <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
@@ -2505,7 +2506,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
-        {/* 命令执行完毕后的 AI 复盘与诊断分析提示 */}
+        {/* Post-execution AI review and diagnostic panel */}
         {isAiReviewing && (
           <div className="flex items-center justify-between py-1.5 px-3 my-1.5 rounded bg-[#10192e] border border-cyan-800/60 shadow-lg text-xs font-mono select-none">
             <div className="flex items-center gap-2 text-cyan-400">
@@ -2518,7 +2519,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
-        {/* Tab 候选项快速选择浮动条 (即时呈现匹配项，支持方向键上下左右与 Tab 挑选，滚动条自动跟随选中项) */}
+        {/* Tab completion candidate floating popover */}
         {activeTabCandidates.length > 1 && (
           <div className="flex flex-col py-1.5 px-2.5 mb-2 bg-[#09101d]/95 border border-cyan-800/80 rounded-md text-xs select-none shadow-2xl backdrop-blur-md">
             <div className="flex items-center justify-between pb-1.5 mb-1 border-b border-slate-800/80">
@@ -2571,7 +2572,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                       ? 'bg-cyan-500 text-slate-950 font-bold shadow-[0_0_8px_rgba(6,182,212,0.8)] ring-1 ring-cyan-200 scale-105'
                       : 'bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 border border-slate-700/60'
                   }`}
-                  title="点击填入，或按 ←/→/↑/↓ 键与 Tab 快速切换"
+                  title={t('tab_hint_tooltip')}
                 >
                   {cand}
                 </button>
@@ -2580,13 +2581,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
-        {/* 满足需求 4: 终端内会话超时/断开提示与一键手动重连操作栏 */}
+        {/* Session disconnected banner and manual reconnect action bar */}
         {disconnectReason && session.type !== 'local' && (
           <div className="flex items-center justify-between gap-3 py-2 px-3 my-2 rounded-md bg-rose-950/40 border border-rose-600/60 text-xs font-mono select-none shadow-lg">
             <div className="flex items-center gap-2 text-rose-300 min-w-0">
               <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0 animate-pulse" />
               <div className="truncate">
-                <span className="font-semibold text-rose-200">当前远程会话已超时或断开连接</span>
+                <span className="font-semibold text-rose-200">{t('session_disconnected_hint')}</span>
                 <span className="text-rose-400/90 ml-2 text-[11px]">({disconnectReason})</span>
               </div>
             </div>
@@ -2595,15 +2596,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               onClick={handleManualReconnect}
               disabled={isReconnecting}
               className="flex items-center gap-1.5 px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer transition-colors shadow-sm flex-shrink-0"
-              title="点击重新建立 SSH 会话连接"
+              title={t('reconnect_btn_tip')}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isReconnecting ? 'animate-spin' : ''}`} />
-              <span>{isReconnecting ? '正在重连...' : '手动重连'}</span>
+              <span>{isReconnecting ? t('reconnecting') : t('manual_reconnect')}</span>
             </button>
           </div>
         )}
 
-        {/* 终端原生命令行输入光标（需求 2: 支持长命令超宽时自动折行，高度自适应） */}
+        {/* Native command line input with auto-growing height */}
         <div
           className="flex items-start gap-2 pt-0.5 pb-6 min-w-0"
           onClick={(e) => {
@@ -2634,7 +2635,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 onKeyDown={handleKeyDown}
                 readOnly={isBusy || !!activeInteractiveSession}
                 className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 pt-0.5"
-                placeholder={lang === 'zh-CN' ? '请输入登录密码...' : 'Enter login password...'}
+                placeholder={t('input_placeholder_pwd')}
                 autoFocus
                 spellCheck={false}
               />
@@ -2660,18 +2661,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 className="w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none overflow-hidden leading-relaxed whitespace-pre-wrap break-all pt-0.5"
                 placeholder={
                   loginPromptStage === 'need_user'
-                    ? (lang === 'zh-CN' ? '请输入远程登录用户名 (例如 root)...' : 'Enter remote username (e.g. root)...')
+                    ? t('input_placeholder_user')
                     : loginPromptStage === 'authenticating'
-                    ? (lang === 'zh-CN' ? '正在验证身份并连接远程主机...' : 'Authenticating and connecting to host...')
+                    ? t('input_placeholder_auth')
                     : isAiThinking
-                    ? (lang === 'zh-CN' ? 'AI 正在思考推理并规划命令...' : 'AI is reasoning and planning commands...')
+                    ? t('input_placeholder_ai_thinking')
                     : isExecuting
-                    ? (lang === 'zh-CN' ? '命令正在执行中 (支持点击取消或按 Ctrl+C)...' : 'Command executing (click Cancel or Ctrl+C)...')
+                    ? t('input_placeholder_executing')
                     : isAiReviewing
-                    ? (lang === 'zh-CN' ? 'AI 正在复盘诊断执行结果与生成指标...' : 'AI is analyzing execution metrics...')
+                    ? t('input_placeholder_ai_reviewing')
                     : isAgentActive
-                    ? (lang === 'zh-CN' ? '@ai 或 /ai 或自然语言可进入Agent模式...' : 'Type @ai, /ai, or use natural language to enter Agent mode...')
-                    : (lang === 'zh-CN' ? 'Shell 模式：输入命令直接执行 (支持 Tab 补全)...' : 'Shell mode: enter command directly (Tab to autocomplete)...')
+                    ? t('input_placeholder_agent')
+                    : t('input_placeholder_shell')
                 }
                 autoFocus
                 spellCheck={false}
@@ -2681,7 +2682,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         </div>
       </div>
 
-      {/* 终端专属右键上下文菜单 */}
+      {/* Terminal right-click context menu */}
       {contextMenu && (
         <TerminalContextMenu
           x={contextMenu.x}
@@ -2719,7 +2720,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           onAskAiWithSelection={() => {
             const sel = window.getSelection()?.toString()?.trim();
             if (sel) {
-              setInput(`请分析并排查以下终端输出: ${sel.slice(0, 150)}`);
+              setInput(`${t('ask_ai_diagnose_output')}${sel.slice(0, 150)}`);
               inputRef.current?.focus({ preventScroll: true });
             }
           }}
@@ -2727,7 +2728,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         />
       )}
 
-      {/* 类似 MobaXterm 的远程 Linux / 本机系统监控状态栏 (CPU、内存、磁盘、网络、系统版本) */}
+      {/* Remote Linux / local system metrics status bar (MobaXterm style) */}
       <RemoteStatusBar
         session={session}
         onUpdateSessionStatus={onUpdateSessionStatus}
@@ -2739,7 +2740,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         runtimePassword={runtimePassword}
       />
 
-      {/* 超薄底部状态栏 (28px，纯状态与快捷模式开关，无折行拥挤，杜绝纵向滚动条) */}
+      {/* Slim bottom status bar (28px) */}
       <div
         className="h-7 border-t px-3 flex items-center justify-between text-xs select-none flex-shrink-0 whitespace-nowrap overflow-x-auto overflow-y-hidden custom-scrollbar"
         style={{
@@ -2752,7 +2753,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           <span className="text-[11px] text-slate-500 whitespace-nowrap flex-shrink-0">
             {lang === 'zh-CN' ? (
               <>
-                按 <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> 补全 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Shift+Enter</kbd> 换行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> 执行 · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑/↓</kbd> 历史
+                {t('status_press_key')} <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> {t('status_tab_tip')} · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Shift+Enter</kbd> {t('status_shift_enter_tip')} · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> {t('status_enter_tip')} · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑/↓</kbd> {t('status_history_tip')}
               </>
             ) : (
               <>
@@ -2764,7 +2765,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             type="button"
             onClick={handleClearHistory}
             className="flex items-center gap-1 text-slate-500 hover:text-slate-300 transition-colors cursor-pointer text-[11px] whitespace-nowrap flex-shrink-0"
-            title={lang === 'zh-CN' ? '清屏 (Ctrl+L)' : 'Clear Screen (Ctrl+L)'}
+            title={t('clear_screen_tip')}
           >
             <RotateCcw className="w-2.5 h-2.5" />
             <span>{t('clear_screen')}</span>
@@ -2772,7 +2773,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2.5 whitespace-nowrap flex-shrink-0">
-          {/* 审批模式一体化切换胶囊 (手动 / 安全免审批 / 全免审批 互斥联动) */}
+          {/* Approval mode switcher pills */}
           {isAgentActive && (
             <div
               className={`flex items-center rounded border p-0.5 text-[11px] whitespace-nowrap flex-shrink-0 leading-none ${
@@ -2794,7 +2795,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     ? 'text-slate-600 hover:text-slate-900'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
-                title={lang === 'zh-CN' ? '手动审批：所有命令需人工确认方可执行' : 'Manual: all commands require user approval'}
+                title={t('mode_manual_title')}
               >
                 {t('approval_manual_short')}
               </button>
@@ -2808,7 +2809,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     ? 'text-slate-600 hover:text-blue-600'
                     : 'text-slate-400 hover:text-blue-300'
                 }`}
-                title={lang === 'zh-CN' ? '安全免审批：只读与安全命令自动执行，破坏性及高危命令等待人工审批' : 'Safe Auto: read-only commands auto-execute, destructive commands require approval'}
+                title={t('mode_safe_title')}
               >
                 <ShieldCheck className="w-2.5 h-2.5 text-blue-300" />
                 <span>{t('approval_safe_short')}</span>
@@ -2823,7 +2824,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     ? 'text-slate-600 hover:text-emerald-600'
                     : 'text-slate-400 hover:text-emerald-300'
                 }`}
-                title={lang === 'zh-CN' ? '全免审批：除极高危命令外全部自动连续执行' : 'Full Auto: execute commands continuously'}
+                title={t('mode_full_title')}
               >
                 <ShieldAlert className="w-2.5 h-2.5 text-emerald-300" />
                 <span>{t('approval_full_short')}</span>
@@ -2844,9 +2845,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   ? 'bg-slate-100 border-slate-300 text-slate-600'
                   : 'bg-slate-900 border-slate-800 text-slate-500'
               }`}
-              title={lang === 'zh-CN' ? '是否在自然语言提问后自动生成 5 列复盘诊断表格' : 'Auto Review & Diagnostics'}
+              title={t('auto_review_toggle_tip')}
             >
-              {t('review_label')}: {autoReview ? (lang === 'zh-CN' ? '开' : 'ON') : (lang === 'zh-CN' ? '关' : 'OFF')}
+              {t('review_label')}: {autoReview ? t('status_on') : t('status_off')}
             </button>
           )}
 
@@ -2854,7 +2855,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             type="button"
             onClick={onOpenSettings}
             className="flex items-center gap-1 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer text-[10px] whitespace-nowrap flex-shrink-0 ml-0.5"
-            title={lang === 'zh-CN' ? 'AI 设置与状态' : 'AI Settings & Status'}
+            title={t('ai_settings_status_tip')}
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${

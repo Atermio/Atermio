@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AiSuggestion } from '../types';
 import { Check, Edit3, X, Copy, ShieldAlert, AlertTriangle, Loader2, Settings } from 'lucide-react';
+import { useI18n } from '../utils/i18n';
 
 interface AiApprovalCardProps {
   suggestion: AiSuggestion;
@@ -21,6 +22,7 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
   onCancel,
   onOpenSettings,
 }) => {
+  const { t } = useI18n();
   const [approved, setApproved] = useState(false);
   const [agentCountdown, setAgentCountdown] = useState<number>(2);
   const [copied, setCopied] = useState<boolean>(false);
@@ -89,13 +91,13 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
         <div className="flex items-center justify-between gap-3 text-xs py-1">
           <div className="flex items-center gap-2 text-indigo-300">
             <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
-            <span>AI 正在深度思考中，生成精准执行命令...</span>
+            <span>{t('ai_thinking_cmd')}</span>
           </div>
           <button
             onClick={onCancel}
             className="px-2.5 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs transition-colors cursor-pointer"
           >
-            取消
+            {t('cancel')}
           </button>
         </div>
       ) : !suggestion.command ? (
@@ -103,7 +105,7 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
         <div className="flex items-center justify-between gap-3 text-xs py-1">
           <div className="flex items-center gap-2 text-amber-300 min-w-0">
             <AlertTriangle className="w-4 h-4 flex-shrink-0 text-amber-400" />
-            <span className="truncate">{suggestion.explanation || '未生成可执行命令'}</span>
+            <span className="truncate">{suggestion.explanation || t('no_command_generated')}</span>
           </div>
           <div className="flex items-center gap-2 flex-shrink-0">
             {onOpenSettings && (
@@ -112,26 +114,26 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
                 className="flex items-center gap-1 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-xs font-medium transition-colors cursor-pointer"
               >
                 <Settings className="w-3.5 h-3.5" />
-                去配置 API Key
+                {t('config_api_key')}
               </button>
             )}
             <button
               onClick={onCancel}
               className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs transition-colors cursor-pointer"
             >
-              关闭
+              {t('close')}
             </button>
           </div>
         </div>
       ) : (
         /* Streamlined Command Approval Bar - Aligned with Alibaba Cloud Workbench */
         <div className="flex flex-col gap-2 py-0.5">
-          {/* Top Explanation Line (Aligned with Workbench: ● 执行 xxx 命令查看 yyy) */}
+          {/* Top Explanation Line */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <span className="w-2 h-2 rounded-full bg-cyan-400 flex-shrink-0 animate-pulse" />
               <span className="text-xs font-medium text-slate-200 leading-relaxed break-words">
-                {suggestion.explanation ? suggestion.explanation : `执行 ${suggestion.command} 命令查看结果`}
+                {suggestion.explanation ? suggestion.explanation : `${suggestion.command}`}
               </span>
             </div>
 
@@ -140,13 +142,13 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
               {suggestion.risk_level === 'critical' && (
                 <span className="inline-flex items-center gap-1 text-[11px] font-medium text-rose-400 bg-rose-500/10 px-2 py-0.5 rounded border border-rose-500/30">
                   <ShieldAlert className="w-3 h-3" />
-                  高危
+                  {t('risk_critical')}
                 </span>
               )}
               {suggestion.risk_level === 'warning' && (
                 <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/30">
                   <AlertTriangle className="w-3 h-3" />
-                  注意
+                  {t('risk_warning')}
                 </span>
               )}
             </div>
@@ -155,10 +157,10 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
           {/* Subtitle Question & Action Buttons */}
           <div className="flex items-center justify-between gap-3">
             <div className="text-xs text-slate-400 flex items-center gap-1.5">
-              <span>是否同意执行以下命令并查看输出?</span>
+              <span>{t('confirm_exec_question')}</span>
               {isAgentMode && suggestion.risk_level === 'safe' && !approved && (
                 <span className="text-indigo-400 text-[11px] font-medium ml-1">
-                  (Agent 自动执行: {agentCountdown}s)
+                  ({t('agent_auto_exec_sec')}{agentCountdown}s)
                 </span>
               )}
             </div>
@@ -174,7 +176,7 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
                   }}
                   className="flex items-center gap-1 px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded shadow transition-all cursor-pointer"
                 >
-                  <span>执行</span>
+                  <span>{t('execute')}</span>
                   <span className="text-[10px] text-blue-200/80 font-normal">Ctrl+↵</span>
                 </button>
 
@@ -182,10 +184,10 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
                   type="button"
                   onClick={() => onFillIn(suggestion.command)}
                   className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs rounded transition-all cursor-pointer"
-                  title="填入命令行手动修改"
+                  title={t('fill_in_tip')}
                 >
                   <Edit3 className="w-3 h-3 text-slate-400" />
-                  <span>修改</span>
+                  <span>{t('modify')}</span>
                   <span className="text-[10px] text-slate-400 font-normal">Ctrl+E</span>
                 </button>
 
@@ -193,17 +195,17 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
                   type="button"
                   onClick={onCancel}
                   className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs rounded transition-all cursor-pointer"
-                  title="取消执行"
+                  title={t('cancel_exec_tip')}
                 >
                   <X className="w-3 h-3 text-slate-400" />
-                  <span>拒绝</span>
+                  <span>{t('reject')}</span>
                   <span className="text-[10px] text-slate-400 font-normal">Esc</span>
                 </button>
               </div>
             ) : (
               <span className="flex items-center gap-1 text-emerald-400 font-semibold text-xs px-2.5 py-1 bg-emerald-950/60 border border-emerald-700/50 rounded">
                 <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-                已同意执行
+                {t('approved_executing')}
               </span>
             )}
           </div>
@@ -217,7 +219,7 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
               type="button"
               onClick={handleCopy}
               className="flex-shrink-0 text-slate-400 hover:text-slate-200 p-0.5 rounded transition-colors"
-              title="复制命令"
+              title={t('copy_command')}
             >
               {copied ? (
                 <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -231,7 +233,7 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
           {suggestion.risk_reason && (
             <div className="text-[11px] text-rose-400 flex items-center gap-1.5 pl-0.5">
               <AlertTriangle className="w-3 h-3 flex-shrink-0" />
-              <span>风险提示: {suggestion.risk_reason}</span>
+              <span>{t('risk_hint_prefix')}: {suggestion.risk_reason}</span>
             </div>
           )}
         </div>

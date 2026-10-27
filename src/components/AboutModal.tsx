@@ -21,30 +21,30 @@ export const AboutModal: React.FC<AboutModalProps> = ({
   const features = [
     {
       icon: Zap,
-      title: '原生独占 PTY 架构',
-      desc: '毫秒级响应，真实 Linux 前台进程组接管',
+      title: t('feat_pty_title'),
+      desc: t('feat_pty_desc'),
     },
     {
       icon: Cpu,
-      title: 'AI Agent 全自动赋能',
-      desc: '意图拆解、高危评估、自动纠错与多步自主运维',
+      title: t('feat_agent_title'),
+      desc: t('feat_agent_desc'),
     },
     {
       icon: ShieldCheck,
-      title: '原生跳板机穿透',
-      desc: '零配置隧道穿透，无需手动多层输入密码',
+      title: t('feat_tunnel_title'),
+      desc: t('feat_tunnel_desc'),
     },
     {
       icon: Layers,
-      title: '智能多路分屏协同',
-      desc: '自由单屏/双屏/四分屏，统一广播命令调度',
+      title: t('feat_split_title'),
+      desc: t('feat_split_desc'),
     },
   ];
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm animate-in fade-in duration-150">
       <div className="w-[540px] max-w-[92vw] bg-[#0c1220] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
-        {/* 头部 Logo 与版本 */}
+        {/* Header Logo and Version */}
         <div className="p-6 border-b border-slate-800/80 bg-gradient-to-b from-indigo-950/30 to-[#080d18] relative select-none">
           <button
             onClick={onClose}
@@ -67,13 +67,13 @@ export const AboutModal: React.FC<AboutModalProps> = ({
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1">
-                下一代 AI Agent 赋能的跨平台智能运维终端
+                {t('about_subtitle')}
               </p>
             </div>
           </div>
         </div>
 
-        {/* 核心介绍与特性 */}
+        {/* Core description and features */}
         <div className="p-6 space-y-4 text-xs text-slate-300 overflow-y-auto max-h-[60vh] custom-scrollbar">
           <p className="leading-relaxed text-slate-400">
             {t('about_desc')}
@@ -96,14 +96,14 @@ export const AboutModal: React.FC<AboutModalProps> = ({
             ))}
           </div>
 
-          {/* 技术栈 */}
+          {/* Tech Stack */}
           <div className="p-3 rounded-xl bg-[#080d18] border border-slate-800/80 space-y-1.5 text-[11px]">
             <div className="flex items-center justify-between text-slate-400">
               <span>{t('about_platform')}</span>
               <span className="font-mono text-slate-200">Tauri v2 + Rust + React + Vite + TailwindCSS</span>
             </div>
             <div className="flex items-center justify-between text-slate-400">
-              <span>终端模拟核心</span>
+              <span>{t('about_terminal_core')}</span>
               <span className="font-mono text-slate-200">portable-pty & xterm.js (Truecolor / 256Color)</span>
             </div>
             <div className="flex items-center justify-between text-slate-400">
@@ -113,7 +113,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
           </div>
         </div>
 
-        {/* 底部版权与按钮 */}
+        {/* Footer copyright and buttons */}
         <div className="h-14 px-6 border-t border-slate-800/80 flex items-center justify-between bg-[#080d18] select-none flex-shrink-0 text-xs text-slate-500">
           <span>{t('about_copyright')}</span>
           <div className="flex items-center gap-2">

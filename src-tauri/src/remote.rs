@@ -33,7 +33,7 @@ pub struct CommandOutputResult {
     pub hostname: Option<String>,
 }
 
-/// 动态枚举当前系统可用的真实物理/虚拟串口 (COM1, COM2, /dev/ttyUSB0 ...)
+/// Dynamically enumerates available physical and virtual serial ports
 pub fn get_available_serial_ports() -> Result<Vec<String>, String> {
     match serialport::available_ports() {
         Ok(ports) => {
@@ -41,11 +41,11 @@ pub fn get_available_serial_ports() -> Result<Vec<String>, String> {
             names.sort();
             Ok(names)
         }
-        Err(e) => Err(format!("无法枚举串口设备: {}", e)),
+        Err(e) => Err(format!("Failed to enumerate serial ports: {}", e)),
     }
 }
 
-/// 执行串口命令并收集回显数据
+/// Executes serial command and collects response output
 pub fn run_serial_command(
     port_name: &str,
     baud_rate: u32,
@@ -82,15 +82,15 @@ pub fn run_serial_command(
         .flow_control(serialport::FlowControl::None)
         .timeout(Duration::from_millis(500))
         .open()
-        .map_err(|e| format!("无法打开串口 [{}] (波特率: {}): {}", port_name, baud_rate, e))?;
+        .map_err(|e| format!("Failed to open serial port [{}] (baud rate: {}): {}", port_name, baud_rate, e))?;
 
-    // 发送带有网络/终端换行的命令
+    // Send command with CRLF newline
     let payload = format!("{}\r\n", command);
     port.write_all(payload.as_bytes())
-        .map_err(|e| format!("串口写入失败: {}", e))?;
+        .map_err(|e| format!("Failed to write to serial port: {}", e))?;
     let _ = port.flush();
 
-    // 循环读取串口回显
+    // Loop reading serial output
     let mut output_bytes = Vec::new();
     let mut buf = [0u8; 1024];
     let max_wait = Duration::from_millis(timeout_ms.max(1000));
@@ -107,7 +107,7 @@ pub fn run_serial_command(
                 std::thread::sleep(Duration::from_millis(30));
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                // 如果已经读到了数据并且距离上次数据到达超过 400ms，认为设备已输出完毕
+                // Break if data arrived and no new bytes for 400ms
                 if !output_bytes.is_empty() && last_data_time.elapsed() > Duration::from_millis(400) {
                     break;
                 }
@@ -116,7 +116,7 @@ pub fn run_serial_command(
                 if !output_bytes.is_empty() {
                     break;
                 }
-                return Err(format!("串口读取错误: {}", e));
+                return Err(format!("Serial port read error: {}", e));
             }
         }
     }
@@ -134,7 +134,7 @@ pub fn run_serial_command(
     })
 }
 
-/// 执行 Telnet 命令（包含 Telnet IAC 协议基本协商与响应）
+/// Executes Telnet command with basic IAC protocol negotiation
 pub fn run_telnet_command(
     host: &str,
     port: u16,
@@ -147,22 +147,22 @@ pub fn run_telnet_command(
     let addr_str = format!("{}:{}", host, port);
     let socket_addrs: Vec<SocketAddr> = addr_str
         .to_socket_addrs()
-        .map_err(|e| format!("Telnet 主机地址解析失败 [{}] : {}", addr_str, e))?
+        .map_err(|e| format!("Failed to resolve Telnet host address [{}]: {}", addr_str, e))?
         .collect();
 
     if socket_addrs.is_empty() {
-        return Err(format!("无法解析 Telnet 主机: {}", host));
+        return Err(format!("Failed to resolve Telnet host: {}", host));
     }
 
     let mut stream = TcpStream::connect_timeout(&socket_addrs[0], Duration::from_millis(5000))
-        .map_err(|e| format!("连接 Telnet 目标 [{}] 失败: {}", addr_str, e))?;
+        .map_err(|e| format!("Failed to connect to Telnet host [{}]: {}", addr_str, e))?;
 
     stream
         .set_read_timeout(Some(Duration::from_millis(500)))
-        .map_err(|e| format!("设置读取超时失败: {}", e))?;
+        .map_err(|e| format!("Failed to set read timeout: {}", e))?;
     stream
         .set_write_timeout(Some(Duration::from_millis(3000)))
-        .map_err(|e| format!("设置写入超时失败: {}", e))?;
+        .map_err(|e| format!("Failed to set write timeout: {}", e))?;
 
     let mut output_bytes = Vec::new();
     let mut buf = [0u8; 1024];
@@ -176,14 +176,14 @@ pub fn run_telnet_command(
         match stream.read(&mut buf) {
             Ok(n) if n > 0 => {
                 let chunk = &buf[..n];
-                // 处理 Telnet IAC 命令 (0xFF)
+                // Handle Telnet IAC command (0xFF)
                 let mut clean_chunk = Vec::new();
                 let mut i = 0;
                 while i < chunk.len() {
                     if chunk[i] == 0xFF && i + 2 < chunk.len() {
                         let iac_cmd = chunk[i + 1];
                         let opt = chunk[i + 2];
-                        // 自动回绝所有复杂协商 (DO/WILL -> WONT/DONT)
+                        // Reject complex negotiations (DO/WILL -> WONT/DONT)
                         let response = match iac_cmd {
                             251 => vec![0xFF, 254, opt], // WILL -> DONT
                             252 => vec![0xFF, 254, opt], // WONT -> DONT
@@ -204,7 +204,7 @@ pub fn run_telnet_command(
                 output_bytes.extend_from_slice(&clean_chunk);
                 let current_str = String::from_utf8_lossy(&output_bytes);
 
-                // 自动处理登录提示 (Login / Username / Password)
+                // Handle login prompts (Login / Username / Password)
                 if !user_sent && (current_str.contains("login:") || current_str.contains("Username:") || current_str.contains("user:")) {
                     if let Some(u) = user {
                         let _ = stream.write_all(format!("{}\r\n", u).as_bytes());
@@ -216,12 +216,12 @@ pub fn run_telnet_command(
                         pass_sent = true;
                     }
                 } else if !command_sent && (user_sent && pass_sent) {
-                    // 已就绪，发送正式业务命令
+                    // Ready: send command payload
                     std::thread::sleep(Duration::from_millis(100));
                     let _ = stream.write_all(format!("{}\r\n", command).as_bytes());
                     command_sent = true;
                 } else if command_sent && read_start.elapsed() > Duration::from_millis(600) {
-                    // 业务命令发送后且接收到响应，正常结束
+                    // Command sent and response received
                     break;
                 }
             }
@@ -256,7 +256,7 @@ pub fn run_telnet_command(
     })
 }
 
-/// 启动底层 SSH 进程（支持跨平台 askpass 动态凭据注入与 ProxyJump 跳板机）
+/// Spawns underlying SSH client process (supports askpass credential injection and ProxyJump)
 pub fn spawn_ssh_child(
     host: &str,
     port: u16,
@@ -291,11 +291,11 @@ pub fn spawn_ssh_child(
         "NumberOfPasswordPrompts=1",
         "-o",
         "BatchMode=no",
-        "-T", // 禁用伪终端分配，防止远程 tty 申请挂起
-        "-n", // 关键：绝对禁止从 stdin 读取，防止在无交互管道环境下挂起等待标准输入 EOF
+        "-T", // Disable pseudo-terminal allocation to prevent hang
+        "-n", // Redirect stdin from /dev/null to prevent hanging
     ]);
 
-    // 跳板机支持 (ProxyJump，类似 Termius 经典企业级内网穿透)
+    // Bastion proxy jump host support (ProxyJump)
     if let Some(jump) = jump_host {
         let trimmed_jump = jump.trim();
         if !trimmed_jump.is_empty() {
@@ -309,7 +309,7 @@ pub fn spawn_ssh_child(
         }
     }
 
-    // 设置跨平台 askpass 动态脚本以实现无需 TTY 的全自动密码注入
+    // Configure askpass script for automated credential injection
     let mut temp_askpass_file: Option<std::path::PathBuf> = None;
     if let Some(pass) = password {
         if !pass.is_empty() {
@@ -348,8 +348,8 @@ pub fn spawn_ssh_child(
         }
     }
 
-    // 自动激活 Linux Shell 别名与函数支持 (如 ll、la 等经典运维命令) 与加载环境配置文件
-    // 采用函数定义 + 换行符 (\n) 双重保障，彻底解决 Bash 单行解析期不展开 alias 导致 ll: command not found 的问题
+    // Enable shell alias expansion and environment configuration loading
+    // Define functions alongside aliases to prevent ll: command not found issues
     let wrapped_command = if command.starts_with("bash -c") || command.starts_with("sh -c") || command.starts_with("export TERM=") {
         command.to_string()
     } else {
@@ -377,13 +377,13 @@ pub fn spawn_ssh_child(
         if let Some(ref p) = temp_askpass_file {
             let _ = std::fs::remove_file(p);
         }
-        format!("启动 SSH 客户端失败 (目标: {}): {}", target, e)
+        format!("Failed to launch SSH client (target: {}): {}", target, e)
     })?;
 
     Ok((child, temp_askpass_file))
 }
 
-/// 执行 SSH 远程命令 (通过系统 OpenSSH 客户端与动态 askpass 批处理，带无死锁异步超时等待)
+/// Executes remote SSH command via OpenSSH client with non-blocking timeout
 pub fn run_ssh_command(
     host: &str,
     port: u16,
@@ -401,14 +401,14 @@ pub fn run_ssh_command(
     let timeout = Duration::from_millis(timeout_ms.max(1500));
     let (tx, rx) = std::sync::mpsc::channel();
 
-    // 采用独立工作线程消费 wait_with_output，防止缓冲区填满死锁，且能即刻捕获正常退出
+    // Use dedicated worker thread for wait_with_output to prevent pipe buffer deadlock
     std::thread::spawn(move || {
         let res = child.wait_with_output();
         let _ = tx.send(res);
     });
 
     let output_res = match rx.recv_timeout(timeout) {
-        Ok(res) => res.map_err(|e| format!("读取 SSH 输出失败: {}", e)),
+        Ok(res) => res.map_err(|e| format!("Failed to read SSH output: {}", e)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             #[cfg(target_os = "windows")]
             {
@@ -424,10 +424,10 @@ pub fn run_ssh_command(
                     .args(&["-9", &child_pid.to_string()])
                     .output();
             }
-            Err(format!("SSH 执行超时 (已等待超过 {} 秒，远程主机无响应)", timeout.as_secs()))
+            Err(format!("SSH execution timed out (exceeded {}s without response)", timeout.as_secs()))
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("SSH 进程异常终止".to_string())
+            Err("SSH process terminated abnormally".to_string())
         }
     };
 
@@ -459,7 +459,7 @@ pub fn run_ssh_command(
     })
 }
 
-/// 持久化 SSH 交互命令通道：单次握手鉴权、常驻后台 Shell，实现毫秒级 (<30ms) 命令响应与实时流式回显
+/// Persistent SSH interactive command channel for low latency (<30ms) execution
 struct PersistentSshShell {
     child_pid: u32,
     stdin: std::process::ChildStdin,
@@ -490,7 +490,7 @@ fn kill_pid_tree(pid: u32) {
     }
 }
 
-/// 创建并握手一条持久化 SSH 交互式 Shell 管道
+/// Creates and handshakes a persistent SSH interactive shell pipe
 fn spawn_persistent_ssh_shell(
     host: &str,
     port: u16,
@@ -591,7 +591,7 @@ fn spawn_persistent_ssh_shell(
         }
     }
 
-    // 仅在长连接建立时一次性加载系统环境变量与别名函数，后续每条命令毫秒级直接执行！
+    // Load environment and alias functions once during handshake for fast execution
     let bootstrap_cmd = "export TERM=xterm-256color; (exec bash --norc --noprofile -s 2>&1 || exec sh -s 2>&1)";
     cmd.arg(&target);
     cmd.arg(bootstrap_cmd);
@@ -611,12 +611,12 @@ fn spawn_persistent_ssh_shell(
         if let Some(ref p) = temp_askpass_file {
             let _ = std::fs::remove_file(p);
         }
-        format!("启动持久化 SSH 通道失败 (目标: {}): {}", target, e)
+        format!("Failed to start persistent SSH channel (target: {}): {}", target, e)
     })?;
 
     let child_pid = child.id();
-    let mut stdin = child.stdin.take().ok_or("无法打开 SSH stdin 管道")?;
-    let stdout = child.stdout.take().ok_or("无法打开 SSH stdout 管道")?;
+    let mut stdin = child.stdin.take().ok_or("Failed to open SSH stdin pipe")?;
+    let stdout = child.stdout.take().ok_or("Failed to open SSH stdout pipe")?;
     let mut stderr_opt = child.stderr.take();
 
     let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
@@ -633,7 +633,7 @@ fn spawn_persistent_ssh_shell(
                 Err(_) => break,
             }
         }
-        // 如果 stdout 提前断开，读取 stderr 中的 SSH 错误原因并发送
+        // Read stderr error output if stdout disconnects prematurely
         if let Some(mut err_pipe) = stderr_opt.take() {
             let mut err_str = String::new();
             let _ = err_pipe.read_to_string(&mut err_str);
@@ -649,7 +649,7 @@ fn spawn_persistent_ssh_shell(
         }
     });
 
-    // 发送一次性环境初始化与就绪握手探针
+    // Send environment initialization and ready handshake probe
     let cd_init = match initial_cwd {
         Some(dir) if !dir.trim().is_empty() && dir.trim() != "~" => {
             let escaped = dir.trim().replace('\'', "'\\''");
@@ -667,10 +667,10 @@ fn spawn_persistent_ssh_shell(
         if let Some(ref p) = temp_askpass_file {
             let _ = std::fs::remove_file(p);
         }
-        return Err(format!("写入 SSH 初始化脚本失败: {}", e));
+        return Err(format!("Failed to write SSH initialization script: {}", e));
     }
 
-    // 等待握手完成 (最多 7 秒)
+    // Wait for handshake completion (up to 7s)
     let wait_start = Instant::now();
     let mut ssh_errors: Vec<String> = Vec::new();
     let mut ready = false;
@@ -712,9 +712,9 @@ fn spawn_persistent_ssh_shell(
             let _ = std::fs::remove_file(p);
         }
         if !ssh_errors.is_empty() {
-            return Err(format!("SSH 连接失败: {}", ssh_errors.join("; ")));
+            return Err(format!("SSH connection failed: {}", ssh_errors.join("; ")));
         }
-        return Err("SSH 握手超时，请检查主机网络或凭据".to_string());
+        return Err("SSH handshake timed out, please verify network and credentials".to_string());
     }
 
     Ok(PersistentSshShell {
@@ -729,7 +729,7 @@ fn spawn_persistent_ssh_shell(
     })
 }
 
-/// 预热指定会话的持久化 SSH 命令通道（在后台异步调用，使用户首次敲命令即享毫秒级响应）
+/// Pre-warms persistent SSH command channel in background
 pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
     let session_id = sess.id.clone();
     {
@@ -765,7 +765,7 @@ pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
     }
 }
 
-/// 手动强制重连指定 SSH 会话（清理旧的断开/超时句柄，重新握手建立持久化命令管道与监控长连接）
+/// Manually reconnects SSH session and re-establishes command channel and monitoring stream
 pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> Result<SystemMetrics, String> {
     stop_session_monitor(&sess.id);
 
@@ -791,7 +791,7 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
         map.insert(sess.id.clone(), Arc::new(Mutex::new(new_shell)));
     }
 
-    // 异步启动状态栏监控长连接与全量命令补全缓存预热，无需阻塞终端就绪握手
+    // Asynchronously start status bar monitoring and tab completion cache warmup
     let sess_bg = sess.clone();
     std::thread::spawn(move || {
         crate::completion::prewarm_remote_host_commands(&sess_bg);
@@ -811,17 +811,14 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
         disk_total_gb: 0.0,
         disk_percent: 0.0,
         disks: Vec::new(),
-        uptime: "已就绪".to_string(),
+        uptime: "Ready".to_string(),
         ip: host.to_string(),
         net_upload_speed: "0.0 KB/s".to_string(),
         net_download_speed: "0.0 KB/s".to_string(),
     })
 }
 
-/// 通过持久化 SSH 交互通道执行命令：
-/// - 毫秒级极速响应 (<30ms)
-/// - 逐行实时流式推送 (支持持续 ping、tail -f、top、长耗时下载/部署/编译)
-/// - 取消人为硬超时限制，完全由用户自主控制中断 (Ctrl+C 或点击停止按钮)
+/// Executes command through persistent SSH interactive channel with streaming output
 pub fn run_ssh_command_streaming<F, C>(
     sess: &RemoteSessionConfig,
     execution_id: &str,
@@ -841,7 +838,7 @@ where
     let port = sess.port.unwrap_or(22);
 
     for attempt in 0..2 {
-        // 1. 获取或新建该会话的持久化 SSH Shell
+        // 1. Get or create persistent SSH shell for session
         let shell_arc = {
             let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
             let map = guard.get_or_insert_with(HashMap::new);
@@ -875,7 +872,7 @@ where
             continue;
         }
 
-        // 清空管道中可能残留的旧数据
+        // Flush any stale data from pipe
         while shell.line_rx.try_recv().is_ok() {}
 
         let cd_prefix = match cwd {
@@ -885,7 +882,7 @@ where
             }
             _ => "cd ~ 2>/dev/null;\n".to_string(),
         };
-        // 同步前端真实可视宽度：ls -C / ps / top -b / systemctl 等命令在非 TTY 下依据 COLUMNS 排版，与原生终端列宽一致
+        // Sync visual column width for commands relying on COLUMNS env variable
         let cd_prefix = match term_cols {
             Some(c) if c >= 20 => format!("export COLUMNS={} 2>/dev/null;\n{}", c, cd_prefix),
             _ => cd_prefix,
@@ -907,12 +904,13 @@ where
         } else {
             String::new()
         };
-        // 关键设计：
-        // 1. 整体使用 { ... } 复合块包裹，使 bash -s 必须在执行前将整段脚本（含 wait 与 META 输出）一次性解析入内存 AST，
-        //    彻底杜绝 while 循环内的 read 误吞后续脚本指令导致等待 2.5s 超时！
-        // 2. 开启 set -m 使子 Shell 拥有独立进程组且绝不将 SIGINT 设为 SIG_IGN，使 ping 等程序能捕获 SIGINT 并输出统计信息
-        // 3. 收到 __AITERM_SIGINT__ 时立即输出 printf "^C"（不带换行），配合 ping 收到 SIGINT 自带的首个换行符，
-        //    使 ^C 精准出现在最后一条 icmp_seq 下方、--- ping statistics --- 正上方，且零多余空行！
+        // Key architectural design:
+        // 1. Wrap in compound block { ... } so bash -s parses the entire script into AST before execution,
+        //    preventing read inside while loop from consuming remaining script commands.
+        // 2. Enable set -m so subshell has independent process group without setting SIGINT to SIG_IGN,
+        //    allowing programs like ping to catch SIGINT and print summary statistics.
+        // 3. Upon receiving __AITERM_SIGINT__, immediately output printf "^C" (without newline), matching
+        //    the first newline emitted by ping upon receiving SIGINT.
         let payload = format!(
             "{{\n{}{}set -m 2>/dev/null\n(\n  trap ':' INT QUIT 2>/dev/null\n  {{\n    {}\n  }} </dev/null\n  __aiterm_sub_ec=$?\n  printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$(pwd 2>/dev/null)\"\n  exit $__aiterm_sub_ec\n) &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  if LC_NUMERIC=C read -r -t 0.02 __aiterm_ctrl 2>/dev/null; then\n    if [ \"$__aiterm_ctrl\" = \"__AITERM_SIGINT__\" ]; then\n      __aiterm_cancelled=1\n      printf \"^C\"\n      kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n      break\n    fi\n  fi\ndone\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\nif [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
             cd_prefix, history_record_stmt, command, subdone_prefix, meta_prefix
@@ -929,7 +927,7 @@ where
             if attempt == 0 {
                 continue;
             }
-            return Err("SSH 会话连接已超时或断开，请点击手动重连".to_string());
+            return Err("SSH session timed out or disconnected, please click Reconnect".to_string());
         }
 
         let mut clean_lines: Vec<String> = Vec::new();
@@ -944,7 +942,7 @@ where
         let meta_marker = format!("{}\t", meta_prefix);
 
         loop {
-            // 用户按下 Ctrl+C 时：向远程控制循环发送 __AITERM_SIGINT__，20ms 内触发 kill -INT 使 ping 立即输出完整统计信息后退出
+            // On Ctrl+C: signal remote process with __AITERM_SIGINT__ to cancel command cleanly
             if is_cancelled() && !cancel_sent {
                 cancel_sent = true;
                 cancel_time = Some(Instant::now());
@@ -953,7 +951,7 @@ where
 
             if let Some(t) = cancel_time {
                 if t.elapsed() > Duration::from_millis(1500) {
-                    // 极端兜底：顽固进程忽略 SIGINT 时重置通道
+                    // Reset channel if stubborn process ignores SIGINT
                     shell.alive = false;
                     kill_pid_tree(shell.child_pid);
                     if let Some(p) = shell.askpass_file.take() {
@@ -1038,7 +1036,7 @@ where
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // 不设人为硬性执行超时，持续等待流式输出或用户主动中断 (Ctrl+C)
+                    // Await streaming output until completion or user interrupt (Ctrl+C)
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1061,16 +1059,16 @@ where
                     map.remove(session_id);
                 }
             }
-            // 如果是首次尝试且尚未产生输出（如长连接静置过久被服务端关闭），自动透明尝试重连一次
+            // Transparently retry once on dead connection before initial output
             if attempt == 0 && clean_lines.is_empty() && command.trim() != "exit" {
                 continue;
             }
             if command.trim() != "exit" {
-                return Err("SSH 会话连接已超时或断开，请点击手动重连".to_string());
+                return Err("SSH session timed out or disconnected, please click Reconnect".to_string());
             }
         }
 
-        // 如果尾部因 printf 换行多出一个空行，优雅剔除
+        // Trim trailing newline from prompt delimiter
         if clean_lines.last().map(|s| s.is_empty()).unwrap_or(false) {
             clean_lines.pop();
         }
@@ -1085,10 +1083,10 @@ where
         });
     }
 
-    Err("无法建立持久化 SSH 命令通道".to_string())
+    Err("Failed to establish persistent SSH command channel".to_string())
 }
 
-/// 复用已连接的持久化 SSH 通道执行毫秒级轻量探测（如 Tab 补全、读取远程 ~/.bash_history），避免重新启动 ssh.exe 造成 1s 卡顿
+/// Executes lightweight probe over persistent SSH channel
 pub fn run_ssh_quick_probe(
     sess: &RemoteSessionConfig,
     probe_cmd: &str,
@@ -1105,7 +1103,7 @@ pub fn run_ssh_quick_probe(
     Ok(res.stdout)
 }
 
-/// 获取指定会话（本地 PowerShell/Bash 或远程 SSH）的原生系统历史命令列表（用于 ↑/↓ 方向键回溯）
+/// Retrieves native command history for session
 pub fn get_session_command_history(sess: Option<&RemoteSessionConfig>) -> Vec<String> {
     if let Some(s) = sess {
         if s.session_type == "ssh" {
@@ -1134,7 +1132,7 @@ pub fn get_session_command_history(sess: Option<&RemoteSessionConfig>) -> Vec<St
     get_local_system_history()
 }
 
-/// 读取本机原生系统终端历史命令（Windows PowerShell PSReadLine ConsoleHost_history.txt / Unix ~/.bash_history & ~/.zsh_history）
+/// Reads host native terminal history from file
 pub fn get_local_system_history() -> Vec<String> {
     let mut raw_lines: Vec<String> = Vec::new();
 
@@ -1193,7 +1191,7 @@ pub fn get_local_system_history() -> Vec<String> {
     result
 }
 
-/// 将本地执行的命令同步追加写入系统原生历史文件，使原生终端与 AITerminal 历史保持双向同步
+/// Appends local command to native history file for bidirectional sync
 pub fn append_local_system_history(command: &str) {
     let trimmed = command.trim();
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains("__AITERMINAL_") {
@@ -1227,7 +1225,7 @@ pub fn append_local_system_history(command: &str) {
     }
 }
 
-/// 本地常驻 PowerShell / Bash 交互通道池：支持多分屏并发执行且消除每次冷启动 powershell.exe (~800ms) 的开销
+/// Local persistent PowerShell / Bash channel pool
 struct PersistentLocalShell {
     child_pid: u32,
     stdin: std::process::ChildStdin,
@@ -1273,11 +1271,11 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| format!("启动本地常驻终端进程失败: {}", e))?;
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to start local persistent terminal process: {}", e))?;
     let child_pid = child.id();
-    let mut stdin = child.stdin.take().ok_or("无法打开本地终端 stdin")?;
-    let stdout = child.stdout.take().ok_or("无法打开本地终端 stdout")?;
-    let stderr = child.stderr.take().ok_or("无法打开本地终端 stderr")?;
+    let mut stdin = child.stdin.take().ok_or("Failed to open local terminal stdin")?;
+    let stdout = child.stdout.take().ok_or("Failed to open local terminal stdout")?;
+    let stderr = child.stderr.take().ok_or("Failed to open local terminal stderr")?;
 
     let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
     let tx_err = line_tx.clone();
@@ -1318,7 +1316,7 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
 
     if let Err(e) = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush()) {
         kill_pid_tree(child_pid);
-        return Err(format!("写入本地终端初始化指令失败: {}", e));
+        return Err(format!("Failed to write local terminal init command: {}", e));
     }
 
     let wait_start = Instant::now();
@@ -1338,7 +1336,7 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
 
     if !ready {
         kill_pid_tree(child_pid);
-        return Err("本地常驻终端初始化超时".to_string());
+        return Err("Local persistent terminal initialization timed out".to_string());
     }
 
     Ok(PersistentLocalShell {
@@ -1349,7 +1347,7 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     })
 }
 
-/// 后台预热本地常驻 PowerShell / Bash 进程（应用启动时即刻调用）
+/// Pre-warms local persistent PowerShell / Bash process in background
 pub fn prewarm_persistent_local_shell(initial_cwd: Option<&str>) {
     {
         let mut guard = PERSISTENT_LOCAL_SHELL_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1369,7 +1367,7 @@ pub fn prewarm_persistent_local_shell(initial_cwd: Option<&str>) {
     }
 }
 
-/// 通过本地常驻 PowerShell / Bash 通道池流式执行命令（<25ms 极速响应，支持多分屏并发执行，支持 Ctrl+C 随时中断）
+/// Streams command execution through local persistent channel pool
 pub fn run_local_command_streaming<F, C>(
     execution_id: &str,
     command: &str,
@@ -1455,7 +1453,7 @@ where
             if attempt == 0 {
                 continue;
             }
-            return Err("本地常驻终端通道已断开，请重试".to_string());
+            return Err("Local persistent terminal channel disconnected, please retry".to_string());
         }
 
         let mut clean_lines: Vec<String> = Vec::new();
@@ -1550,10 +1548,10 @@ where
         });
     }
 
-    Err("无法建立本地常驻终端通道".to_string())
+    Err("Failed to establish local terminal channel".to_string())
 }
 
-/// 执行带工作目录与环境状态追踪 (pwd / hostname) 的远程 SSH 命令，使 cd 命令跨次持久化并实时同步提示符
+/// Executes remote SSH command with working directory and hostname tracking
 pub fn run_ssh_command_with_cwd(
     host: &str,
     port: u16,
@@ -1693,7 +1691,7 @@ fn parse_metrics_block(
     last_cpu_total: &mut Option<u64>,
     last_time: &mut Instant,
 ) -> SystemMetrics {
-    let mut uptime = "运行中".to_string();
+    let mut uptime = "Running".to_string();
     let mut cur_rx: Option<u64> = None;
     let mut cur_tx: Option<u64> = None;
     let mut parsed_cpu_idle: Option<u64> = None;
@@ -1704,6 +1702,7 @@ fn parse_metrics_block(
     let mut disk_total_gb = 1.0f32;
     let mut disks: Vec<DiskMountInfo> = Vec::new();
     let mut dynamic_hostname: Option<String> = hostname.map(|s| s.to_string());
+    let mut dynamic_ip: Option<String> = None;
 
     for line in block_lines {
         let trim = line.trim();
@@ -1715,6 +1714,14 @@ fn parse_metrics_block(
             let hn_clean = hn.trim();
             if !hn_clean.is_empty() {
                 dynamic_hostname = Some(hn_clean.to_string());
+            }
+            continue;
+        }
+
+        if let Some(raw_ip) = trim.strip_prefix("IP=") {
+            let ip_clean = raw_ip.trim();
+            if !ip_clean.is_empty() && ip_clean != "127.0.0.1" && ip_clean != "localhost" {
+                dynamic_ip = Some(ip_clean.to_string());
             }
             continue;
         }
@@ -1747,7 +1754,7 @@ fn parse_metrics_block(
         }
 
         // 1. uptime: "/proc/uptime" has two numbers, e.g. "123456.78 234567.89"
-        if uptime == "运行中" && trim.contains('.') && !trim.contains('/') && !trim.starts_with("cpu") && !trim.contains(':') {
+        if uptime == "Running" && trim.contains('.') && !trim.contains('/') && !trim.starts_with("cpu") && !trim.contains(':') {
             if let Some(first) = trim.split_whitespace().next() {
                 if let Ok(secs) = first.parse::<f64>() {
                     let total_secs = secs as u64;
@@ -1817,7 +1824,7 @@ fn parse_metrics_block(
             continue;
         }
 
-        // 5. 兼容单行 df -m /
+        // 5. Compatible with single-line df -m /
         if disks.is_empty() && (trim.ends_with(" /") || (trim.contains('/') && !trim.starts_with("Filesystem"))) {
             let parts: Vec<&str> = trim.split_whitespace().collect();
             if parts.len() >= 4 {
@@ -1901,7 +1908,13 @@ fn parse_metrics_block(
         disk_percent,
         disks,
         uptime,
-        ip: host.to_string(),
+        ip: dynamic_ip.unwrap_or_else(|| {
+            if host != "127.0.0.1" && host != "localhost" {
+                host.to_string()
+            } else {
+                "127.0.0.1".to_string()
+            }
+        }),
         net_upload_speed,
         net_download_speed,
     }
@@ -1940,7 +1953,10 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
     }
 
     // 2. Launch persistent background SSH monitoring process if needed
-    let continuous_script = "bash -c 'echo \"===OS_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; uname -srm; cat /etc/os-release 2>/dev/null; grep -c processor /proc/cpuinfo 2>/dev/null; echo \"===OS_END===\"; while true; do echo \"===BLOCK_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; cat /proc/uptime 2>/dev/null; grep -v \"lo:\" /proc/net/dev 2>/dev/null | awk \"{rx+=\\$2; tx+=\\$10} END {print rx, tx}\"; grep \"^cpu \" /proc/stat 2>/dev/null; cat /proc/meminfo 2>/dev/null | grep -E \"^(MemTotal|MemAvailable|MemFree|Buffers|Cached):\" 2>/dev/null; df -Pm 2>/dev/null | awk \"NR>1 && \\$1 !~ /^(tmpfs|devtmpfs|squashfs|overlay|efivarfs|none|udev|cgroup)/ && \\$6 !~ /^\\/(dev|proc|sys|run)/ {print \\\"DISK=\\\" \\$1 \\\"|\\\" \\$6 \\\"|\\\" \\$2 \\\"|\\\" \\$3}\"; echo \"===BLOCK_END===\"; sleep 1.5; done'";
+    // Smart traffic probing: excludes loopback (lo), container bridges (docker0, br-*),
+    // veth pairs, VM interfaces (virbr*, vnet*), K8s overlays, and VPN tunnels so that
+    // only real physical/business NIC network traffic is counted.
+    let continuous_script = "bash -c 'echo \"===OS_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; uname -srm; cat /etc/os-release 2>/dev/null; grep -c processor /proc/cpuinfo 2>/dev/null; echo \"===OS_END===\"; while true; do echo \"===BLOCK_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; echo \"IP=$(ip route get 1.1.1.1 2>/dev/null | awk \"{for(i=1;i<=NF;i++)if(\\$i==\\\"src\\\"){print \\$(i+1);exit}}\" || hostname -I 2>/dev/null | awk \"{print \\$1}\")\"; cat /proc/uptime 2>/dev/null; awk -F: \"NR>2 {ifname=\\$1; gsub(/^[ \\t]+|[ \\t]+$/, \\\"\\\", ifname); split(\\$2, f, \\\" \\\"); if (ifname==\\\"lo\\\") next; all_rx+=f[1]; all_tx+=f[9]; if (ifname !~ /^(lo|docker[0-9]*|veth[0-9a-zA-Z]*|br-[0-9a-f]+|virbr[0-9]*|vnet[0-9]*|tun[0-9]*|tap[0-9]*|cni[0-9]*|flannel[0-9.]*|cali[0-9a-zA-Z]*|dummy[0-9]*|kube[0-9a-zA-Z-]*|wg[0-9]*|sit[0-9]*)/) {rx+=f[1]; tx+=f[9]; matched++}} END {if (matched > 0) print (rx?rx:0), (tx?tx:0); else print (all_rx?all_rx:0), (all_tx?all_tx:0)}\" /proc/net/dev 2>/dev/null; grep \"^cpu \" /proc/stat 2>/dev/null; cat /proc/meminfo 2>/dev/null | grep -E \"^(MemTotal|MemAvailable|MemFree|Buffers|Cached):\" 2>/dev/null; df -Pm 2>/dev/null | awk \"NR>1 && \\$1 !~ /^(tmpfs|devtmpfs|squashfs|overlay|efivarfs|none|udev|cgroup)/ && \\$6 !~ /^\\/(dev|proc|sys|run)/ {print \\\"DISK=\\\" \\$1 \\\"|\\\" \\$6 \\\"|\\\" \\$2 \\\"|\\\" \\$3}\"; echo \"===BLOCK_END===\"; sleep 1.5; done'";
 
     let (mut child, temp_askpass) = spawn_ssh_child(host, port, user, password, key_path, sess.jump_host.as_deref(), continuous_script)?;
     let child_pid = child.id();
@@ -2263,6 +2279,8 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             map.get(&local_key).cloned()
         };
 
+        let local_ip = get_local_primary_ip();
+
         // Use smoothed metrics if last sample was <1.2s ago
         if let Some(ref prev) = prev_opt {
             if prev.last_time.elapsed() < Duration::from_millis(1200) && prev.last_mem_used_mb > 0 {
@@ -2285,7 +2303,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
                     disk_percent: summary_disk_pct,
                     disks,
                     uptime: "Running".to_string(),
-                    ip: "127.0.0.1".to_string(),
+                    ip: local_ip.clone(),
                     net_upload_speed: prev.last_net_up.clone(),
                     net_download_speed: prev.last_net_down.clone(),
                 };
@@ -2379,7 +2397,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             disk_percent: summary_disk_pct,
             disks,
             uptime: "Running".to_string(),
-            ip: "127.0.0.1".to_string(),
+            ip: local_ip,
             net_upload_speed,
             net_download_speed,
         }
@@ -2400,15 +2418,176 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             disk_percent: 25.0,
             disks: Vec::new(),
             uptime: "Running".to_string(),
-            ip: "127.0.0.1".to_string(),
+            ip: get_local_primary_ip(),
             net_upload_speed: "0.0 KB/s".to_string(),
             net_download_speed: "0.0 KB/s".to_string(),
         }
     }
 }
 
+/// Resolves the primary outbound business LAN/WAN IP address (skipping loopback 127.0.0.1)
+pub fn get_local_primary_ip() -> String {
+    // 1. Connectionless UDP route query: queries OS kernel routing table for preferred outbound adapter IP
+    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                let ip = addr.ip();
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    // 2. Fallback: query host addresses
+    if let Ok(hostname) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        use std::net::ToSocketAddrs;
+        if let Ok(mut addrs) = (hostname.as_str(), 0).to_socket_addrs() {
+            if let Some(addr) = addrs.find(|a| !a.ip().is_loopback() && !a.ip().is_unspecified()) {
+                return addr.ip().to_string();
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[allow(non_snake_case)]
+struct MIB_IF_ROW2 {
+    InterfaceLuid: u64,
+    InterfaceIndex: u32,
+    InterfaceGuid: [u8; 16],
+    Alias: [u16; 257],
+    Description: [u16; 257],
+    PhysicalAddressLength: u32,
+    PhysicalAddress: [u8; 32],
+    PermanentPhysicalAddress: [u8; 32],
+    Mtu: u32,
+    Type: u32,
+    TunnelType: u32,
+    MediaType: u32,
+    PhysicalMediaType: u32,
+    AccessType: u32,
+    DirectionType: u32,
+    InterfaceAndOperStatusFlags: u8,
+    _pad1: [u8; 3],
+    OperStatus: u32,
+    AdminStatus: u32,
+    MediaConnectState: u32,
+    NetworkGuid: [u8; 16],
+    ConnectionType: u32,
+    _pad2: [u8; 4],
+    TransmitLinkSpeed: u64,
+    ReceiveLinkSpeed: u64,
+    InOctets: u64,
+    InUcastPkts: u64,
+    InNUcastPkts: u64,
+    InDiscards: u64,
+    InErrors: u64,
+    InUnknownProtos: u64,
+    InUcastOctets: u64,
+    InMulticastOctets: u64,
+    InBroadcastOctets: u64,
+    OutOctets: u64,
+    OutUcastPkts: u64,
+    OutNUcastPkts: u64,
+    OutDiscards: u64,
+    OutErrors: u64,
+    OutUcastOctets: u64,
+    OutMulticastOctets: u64,
+    OutBroadcastOctets: u64,
+    OutQLen: u64,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[allow(non_snake_case)]
+struct MIB_IF_TABLE2 {
+    NumEntries: u32,
+    _pad: u32,
+    Table: [MIB_IF_ROW2; 1],
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "iphlpapi")]
+unsafe extern "system" {
+    fn GetIfTable2(Table: *mut *mut MIB_IF_TABLE2) -> u32;
+    fn FreeMibTable(Memory: *mut std::ffi::c_void);
+}
+
 #[cfg(target_os = "windows")]
 fn get_windows_net_bytes() -> (Option<u64>, Option<u64>) {
+    // 1. Try Windows Win32 API GetIfTable2 to strictly filter out loopback (127.0.0.1) and non-business virtual NICs
+    unsafe {
+        let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table_ptr) == 0 && !table_ptr.is_null() {
+            let num_entries = (*table_ptr).NumEntries as usize;
+            let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), num_entries);
+
+            let mut hardware_rx: u64 = 0;
+            let mut hardware_tx: u64 = 0;
+            let mut has_hardware = false;
+
+            let mut non_loopback_rx: u64 = 0;
+            let mut non_loopback_tx: u64 = 0;
+            let mut has_non_loopback = false;
+
+            for row in rows {
+                // Filter out software loopback adapter (Type 24)
+                if row.Type == 24 {
+                    continue;
+                }
+
+                // Check description for known virtual / VPN / container adapters
+                let desc_len = row.Description.iter().position(|&c| c == 0).unwrap_or(row.Description.len());
+                let desc = String::from_utf16_lossy(&row.Description[..desc_len]).to_lowercase();
+
+                let is_virtual = desc.contains("loopback")
+                    || desc.contains("virtual")
+                    || desc.contains("vpn")
+                    || desc.contains("wsl")
+                    || desc.contains("hyper-v")
+                    || desc.contains("vmware")
+                    || desc.contains("virtualbox")
+                    || desc.contains("tap")
+                    || desc.contains("tunnel")
+                    || desc.contains("wireguard")
+                    || desc.contains("tailscale")
+                    || desc.contains("sangfor")
+                    || desc.contains("bridge")
+                    || desc.contains("bluetooth");
+
+                // Connected status: OperStatus 1 (Up) and MediaConnectState 1 (Connected)
+                let is_connected = row.OperStatus == 1 && row.MediaConnectState == 1;
+
+                if is_connected && !is_virtual {
+                    // Check HardwareInterface bit (Bit 0 of InterfaceAndOperStatusFlags)
+                    let is_hardware = (row.InterfaceAndOperStatusFlags & 1) != 0;
+                    if is_hardware {
+                        hardware_rx += row.InOctets;
+                        hardware_tx += row.OutOctets;
+                        has_hardware = true;
+                    }
+                }
+
+                if is_connected && row.Type != 24 {
+                    non_loopback_rx += row.InOctets;
+                    non_loopback_tx += row.OutOctets;
+                    has_non_loopback = true;
+                }
+            }
+
+            FreeMibTable(table_ptr as *mut std::ffi::c_void);
+
+            if has_hardware {
+                return (Some(hardware_rx), Some(hardware_tx));
+            } else if has_non_loopback {
+                return (Some(non_loopback_rx), Some(non_loopback_tx));
+            }
+        }
+    }
+
+    // 2. Fallback: Language-agnostic parser for `netstat -e`
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     let mut cmd = std::process::Command::new("netstat");
@@ -2419,16 +2598,16 @@ fn get_windows_net_bytes() -> (Option<u64>, Option<u64>) {
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
             let trim = line.trim();
-            if trim.starts_with("Bytes") {
-                let parts: Vec<&str> = trim.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    let rx = parts[1].parse::<u64>().ok();
-                    let tx = parts[2].parse::<u64>().ok();
-                    return (rx, tx);
+            let parts: Vec<&str> = trim.split_whitespace().collect();
+            if parts.len() >= 3 {
+                // Find line with 2 numeric values (e.g. English "Bytes 123 456" or Chinese "字节 123 456")
+                if let (Ok(rx), Ok(tx)) = (parts[1].parse::<u64>(), parts[2].parse::<u64>()) {
+                    return (Some(rx), Some(tx));
                 }
             }
         }
     }
+
     (None, None)
 }
 
@@ -2436,4 +2615,26 @@ fn num_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_local_primary_ip() {
+        let ip = get_local_primary_ip();
+        assert!(!ip.is_empty(), "Local IP should not be empty");
+        let parts: Vec<&str> = ip.split('.').collect();
+        assert_eq!(parts.len(), 4, "Local IP should be valid IPv4");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_get_windows_net_bytes() {
+        let (rx, tx) = get_windows_net_bytes();
+        if let (Some(r), Some(t)) = (rx, tx) {
+            assert!(r > 0 || t > 0, "Network RX/TX should be positive");
+        }
+    }
 }

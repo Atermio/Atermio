@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ExecutionReview } from '../types';
 import { CheckCircle2, AlertCircle, Play, Edit3, X, Copy, Check, Sparkles, ChevronDown, ChevronUp } from 'lucide-react';
+import { useI18n } from '../utils/i18n';
 
 interface AiReviewCardProps {
   review: ExecutionReview;
@@ -19,6 +20,7 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
   onFillInNext,
   onDismiss,
 }) => {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
   const [agentCountdown, setAgentCountdown] = useState<number>(3);
@@ -91,24 +93,24 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
           {review.is_goal_met ? (
             <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 flex-shrink-0">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 stroke-[2.5]" />
-              目标已达成
+              {t('goal_achieved')}
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30 flex-shrink-0">
               <AlertCircle className="w-3.5 h-3.5 text-amber-400 stroke-[2.5]" />
-              诊断结论 / 发现异常
+              {t('diagnostic_conclusion')}
             </span>
           )}
 
           {isAgentMode && (
             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-indigo-950/80 text-indigo-300 border border-indigo-700/50 flex-shrink-0">
               <Sparkles className="w-3 h-3 text-indigo-400" />
-              Agent 第 {agentStep} 步
+              {t('agent_step_badge').replace('{step}', String(agentStep))}
             </span>
           )}
 
           <span className="text-xs font-semibold text-slate-200 truncate">
-            {review.goal ? `目标: ${review.goal}` : 'AI 执行复盘与诊断'}
+            {review.goal ? review.goal : t('ai_review_title')}
           </span>
         </div>
 
@@ -117,7 +119,7 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
             type="button"
             onClick={() => setExpanded(!expanded)}
             className="p-1 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded transition-colors cursor-pointer"
-            title={expanded ? '收起详情' : '展开详情'}
+            title={expanded ? t('collapse_details') : t('expand_details')}
           >
             {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
@@ -125,7 +127,7 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
             type="button"
             onClick={onDismiss}
             className="p-1 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded transition-colors cursor-pointer"
-            title="关闭复盘面板"
+            title={t('close_review_panel')}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -144,7 +146,7 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
           {review.analysis && review.analysis.length > 0 && (
             <div className="bg-slate-900/60 rounded-md p-2 border border-slate-800/80 flex flex-col gap-1 text-[11px] text-slate-300">
               <div className="font-semibold text-slate-400 flex items-center gap-1">
-                <span>诊断分析:</span>
+                <span>{t('diagnostic_analysis_title')}</span>
               </div>
               <ul className="list-disc list-inside space-y-0.5 text-slate-300/90 pl-1">
                 {review.analysis.map((item, idx) => (
@@ -159,7 +161,7 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
           {/* Recommendation */}
           {review.recommendation && (
             <div className="text-[11px] text-cyan-300/90 leading-relaxed">
-              <span className="font-semibold text-cyan-400">建议: </span>
+              <span className="font-semibold text-cyan-400">{t('recommendation_prefix')}</span>
               {review.recommendation}
             </div>
           )}
@@ -170,10 +172,10 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <div className="text-[11px] font-medium text-slate-300 flex items-center gap-1.5">
                   <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
-                  <span>推荐下一步命令：</span>
+                  <span>{t('recommended_next_cmd')}</span>
                   {isAgentMode && !autoExecuting && (
                     <span className="text-indigo-400 text-[10px] font-medium ml-1">
-                      (Agent 自动执行: {agentCountdown}s)
+                      ({t('agent_auto_exec_sec')}{agentCountdown}s)
                     </span>
                   )}
                 </div>
@@ -188,7 +190,7 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
                     className="flex items-center gap-1 px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded shadow transition-all cursor-pointer"
                   >
                     <Play className="w-3 h-3 fill-current" />
-                    <span>执行</span>
+                    <span>{t('execute')}</span>
                     <span className="text-[10px] text-blue-200/80 font-normal">Ctrl+↵</span>
                   </button>
 
@@ -196,10 +198,10 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
                     type="button"
                     onClick={() => onFillInNext?.(review.next_command!)}
                     className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs rounded transition-all cursor-pointer"
-                    title="填入命令行手动修改"
+                    title={t('fill_in_tip')}
                   >
                     <Edit3 className="w-3 h-3 text-slate-400" />
-                    <span>修改</span>
+                    <span>{t('modify')}</span>
                     <span className="text-[10px] text-slate-400 font-normal">Ctrl+E</span>
                   </button>
 
@@ -207,10 +209,10 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
                     type="button"
                     onClick={onDismiss}
                     className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs rounded transition-all cursor-pointer"
-                    title="取消"
+                    title={t('cancel')}
                   >
                     <X className="w-3 h-3 text-slate-400" />
-                    <span>忽略</span>
+                    <span>{t('ignore')}</span>
                     <span className="text-[10px] text-slate-400 font-normal">Esc</span>
                   </button>
                 </div>
@@ -225,7 +227,7 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
                   type="button"
                   onClick={handleCopy}
                   className="flex-shrink-0 text-slate-400 hover:text-slate-200 p-0.5 rounded transition-colors"
-                  title="复制命令"
+                  title={t('copy_command')}
                 >
                   {copied ? (
                     <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -240,13 +242,13 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
           {/* Goal met footer notice */}
           {review.is_goal_met && (
             <div className="mt-1 flex items-center justify-between text-[11px] text-emerald-400/90 pt-1">
-              <span>✔ 目标已达成，可直接在终端继续操作或输入新的自然语言意图。</span>
+              <span>{t('goal_met_footer_tip')}</span>
               <button
                 type="button"
                 onClick={onDismiss}
                 className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] cursor-pointer"
               >
-                确定
+                {t('confirm')}
               </button>
             </div>
           )}

@@ -32,14 +32,14 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
   const { theme } = useTheme();
   const [copied, setCopied] = useState<boolean>(false);
 
-  // 依据审批模式 (全免审批 / 安全免审批 / 手动审批) 执行自动流转
+  // Auto-dispatch based on approval mode ('full' | 'safe' | 'manual')
   useEffect(() => {
     if (status !== 'pending') return;
 
-    // 1. 全免审批模式：只要不是 critical 高风险命令，自动执行
+    // 1. Full auto: auto-approve unless critical risk
     const isFullAuto = (approvalMode === 'full' || (autoApprove && approvalMode === 'manual')) && suggestion.risk_level !== 'critical';
 
-    // 2. 安全免审批模式：严格仅当 risk_level === 'safe' 时才自动执行；中高危必须人工确认
+    // 2. Safe auto: auto-approve only if risk_level is 'safe'
     const isSafeAuto = approvalMode === 'safe' && suggestion.risk_level === 'safe';
 
     if (isFullAuto) {

@@ -1093,7 +1093,7 @@ pub fn run() {
     let pty_manager = PtyManager::new();
     let command_manager = CommandManager::new();
 
-    // 应用启动时即刻在后台预热本地常驻 PowerShell / Bash 交互通道与 Tab 补全缓存，使命令执行与 Tab 补全零延迟响应
+    // Pre-warm local persistent PowerShell / Bash channel and Tab completion cache on startup
     std::thread::spawn(|| {
         let _ = completion::complete_input("", 0, None, None);
         remote::prewarm_persistent_local_shell(None);
@@ -1110,7 +1110,7 @@ pub fn run() {
         })
         .setup(|app| {
             log_debug("[RUST SETUP] Entered setup hook!".to_string());
-            // 显式为每个窗口设置原生窗口与任务栏图标 (WM_SETICON)，解决 Release exe 运行时任务栏不显示图标的问题
+            // Explicitly set native window and taskbar icons (WM_SETICON) for release builds
             let icon_opt = app
                 .default_window_icon()
                 .cloned()
@@ -1128,7 +1128,7 @@ pub fn run() {
                 }
             }
 
-            // 记录启动信息与兜底显示逻辑
+            // Log startup info and fallback display logic
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 use tauri::Manager;

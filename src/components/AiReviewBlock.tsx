@@ -5,7 +5,7 @@ import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 
 /**
- * 判断推荐命令是否属于安全只读命令（无破坏性、不修改系统与数据）
+ * Determine whether recommended command is safe read-only (non-destructive)
  */
 function isCommandSafe(cmd: string): boolean {
   const lower = cmd.toLowerCase().trim();
@@ -27,7 +27,7 @@ function isCommandSafe(cmd: string): boolean {
     /\btruncate\b/i,
     /\bdrop\b/i,
     /\bdelete\b/i,
-    />\s*[^&]/, // 重定向覆写文件
+    />\s*[^&]/, // Redirection overwriting file
   ];
 
   for (const pattern of dangerousPatterns) {
@@ -80,7 +80,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
     Boolean(review.next_command) &&
     (approvalMode === 'full' || (approvalMode === 'safe' && isNextSafe) || (autoApprove && approvalMode === 'manual'));
 
-  // 免审批模式下：仅当处于最新的活动诊断卡片（!isLatest 视为已过去的历史记录，严禁自动执行）且满足安全策略时自动执行下一步
+  // Auto-execute next command when in active card and passes safety checks
   useEffect(() => {
     if (!isAutoAllowed || !review.next_command || !onApproveNext) {
       return;
@@ -113,10 +113,10 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
   const handleCopyReview = (e: React.MouseEvent) => {
     e.stopPropagation();
     const text = [
-      `【AI 诊断结论】${review.summary}`,
-      review.analysis?.length ? `\n分析详情:\n${review.analysis.map((a) => `• ${a}`).join('\n')}` : '',
-      review.recommendation ? `\n建议: ${review.recommendation}` : '',
-      review.next_command ? `\n推荐命令: ${review.next_command}` : '',
+      `[${t('ai_review_title')}] ${review.summary}`,
+      review.analysis?.length ? `\n${t('diagnostic_analysis_title')}\n${review.analysis.map((a) => `• ${a}`).join('\n')}` : '',
+      review.recommendation ? `\n${t('recommendation_prefix')}${review.recommendation}` : '',
+      review.next_command ? `\n${t('recommended_next_cmd')} ${review.next_command}` : '',
     ]
       .filter(Boolean)
       .join('\n');
@@ -142,7 +142,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
           : 'bg-[#101726] border-blue-900/60 text-slate-100 shadow-xl'
       }`}
     >
-      {/* Header aligned with Alibaba Cloud Workbench: 诊断结论与建议 (✓ 目标已达成) */}
+      {/* Header aligned with Alibaba Cloud Workbench */}
       <div
         className={`flex items-center justify-between px-3 py-2 border-b select-none ${
           theme.isLight ? 'bg-blue-50/70 border-blue-100 text-slate-800' : 'bg-[#142034] border-blue-800/40 text-slate-200'

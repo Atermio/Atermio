@@ -23,8 +23,8 @@ export function setUpdateServerUrl(url: string) {
 }
 
 /**
- * 比较两个语义化版本号 (例如 "0.1.0" 与 "0.2.0")
- * 若 v2 > v1 返回 1，v2 < v1 返回 -1，相等返回 0
+ * Compare two semantic version strings (e.g. "0.1.0" and "0.2.0")
+ * Returns 1 if v2 > v1, -1 if v2 < v1, 0 if equal
  */
 export function compareVersions(v1: string, v2: string): number {
   const parse = (v: string) =>
@@ -45,7 +45,7 @@ export function compareVersions(v1: string, v2: string): number {
 }
 
 /**
- * 检查软件在线升级版本
+ * Check for application updates online
  */
 export async function checkForUpdates(
   targetUrl?: string,
@@ -53,14 +53,14 @@ export async function checkForUpdates(
 ): Promise<UpdateInfo> {
   const url = targetUrl || getUpdateServerUrl();
 
-  // 若用户手动测试模拟升级展示
+  // Force simulation of update modal when user manually tests
   if (forceSimulateNewVersion) {
     return {
       hasUpdate: true,
       currentVersion: CURRENT_APP_VERSION,
       latestVersion: '0.2.0',
       releaseNotes:
-        '### AITerminal v0.2.0 发布特性\n- 1. 支持会话日志自动存档与目录自定义\n- 2. 新增 7 套精美主题与一键切换\n- 3. 完整中英多语言纯净支持\n- 4. 凭据 AES-256-GCM 高强度加密备份与迁移\n- 5. 跨屏长文本快速选区（Shift+点击 / Ctrl+E）',
+        '### AITerminal v0.2.0 Release Notes\n- 1. Automatic session logging with custom directory support\n- 2. 7 elegant theme presets with one-click switching\n- 3. Complete bilingual English & Chinese support\n- 4. AES-256-GCM encrypted backup migration\n- 5. Long terminal text selection (Shift+Click / Ctrl+E)',
       downloadUrl: 'https://gitee.com/xiaoxiaofengye/aiterminal/releases/download/v0.2.0/aiterminal.exe',
       publishedAt: new Date().toISOString(),
       isSimulated: true,
@@ -74,12 +74,12 @@ export async function checkForUpdates(
     });
 
     if (!res.ok) {
-      // 预留服务器未部署时友好回退为当前最新
+      // Graceful fallback to latest version if server is not yet deployed
       return {
         hasUpdate: false,
         currentVersion: CURRENT_APP_VERSION,
         latestVersion: CURRENT_APP_VERSION,
-        releaseNotes: '当前运行的已是最新稳定版本。',
+        releaseNotes: 'You are running the latest stable version.',
       };
     }
 
@@ -89,7 +89,7 @@ export async function checkForUpdates(
     let downloadUrl = '';
     let publishedAt = '';
 
-    // 支持标准 GitHub Release JSON 结构
+    // Support standard GitHub Release JSON payload
     if (data.tag_name) {
       remoteVersion = data.tag_name.replace(/^[vV]/, '');
       notes = data.body || '';
@@ -99,7 +99,7 @@ export async function checkForUpdates(
         downloadUrl = exeAsset ? exeAsset.browser_download_url : data.assets[0].browser_download_url;
       }
     } else if (data.version) {
-      // 支持自定义 REST API 结构
+      // Support custom REST API payload
       remoteVersion = data.version.replace(/^[vV]/, '');
       notes = data.notes || data.releaseNotes || '';
       downloadUrl = data.url || data.downloadUrl || '';
@@ -111,7 +111,7 @@ export async function checkForUpdates(
         hasUpdate: true,
         currentVersion: CURRENT_APP_VERSION,
         latestVersion: remoteVersion,
-        releaseNotes: notes || '官方发布了更新，包含了性能优化与缺陷修复。',
+        releaseNotes: notes || 'Official update released with performance improvements and bug fixes.',
         downloadUrl,
         publishedAt,
       };
@@ -121,15 +121,15 @@ export async function checkForUpdates(
       hasUpdate: false,
       currentVersion: CURRENT_APP_VERSION,
       latestVersion: remoteVersion || CURRENT_APP_VERSION,
-      releaseNotes: '当前运行的已是最新稳定版本。',
+      releaseNotes: 'You are running the latest stable version.',
     };
   } catch {
-    // 网络不通或升级服务器尚未启动时，优雅返回无更新状态
+    // Gracefully handle network errors or offline servers
     return {
       hasUpdate: false,
       currentVersion: CURRENT_APP_VERSION,
       latestVersion: CURRENT_APP_VERSION,
-      releaseNotes: '当前官方在线升级服务器正处于预备接入阶段。当前已是最新版。',
+      releaseNotes: 'Official update server is being prepared. You are running the latest version.',
     };
   }
 }

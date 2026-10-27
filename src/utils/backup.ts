@@ -35,7 +35,7 @@ export interface PlainBackupEnvelope {
 
 export type BackupFile = EncryptedBackupEnvelope | PlainBackupEnvelope;
 
-// Base64 辅助函数
+// Base64 helper functions
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   let binary = '';
   const bytes = new Uint8Array(buffer);
@@ -55,7 +55,7 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
-// PBKDF2 衍生 AES-GCM 密钥
+// PBKDF2 derive AES-GCM key
 async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey> {
   const encoder = new TextEncoder();
   const passwordBuffer = encoder.encode(password);
@@ -82,7 +82,7 @@ async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey>
 }
 
 /**
- * 收集当前系统中的所有会话、分组与代码片段
+ * Collect all sessions, groups, and snippets from the system
  */
 export function collectCurrentBackupData(): BackupData {
   const sessions = getSavedSessions();
@@ -98,7 +98,7 @@ export function collectCurrentBackupData(): BackupData {
 }
 
 /**
- * 导出备份文件（支持加密与明文）
+ * Export backup file (supports encrypted and plaintext)
  */
 export async function createBackupFile(
   data: BackupData,
@@ -153,7 +153,7 @@ export async function createBackupFile(
 }
 
 /**
- * 触发备份文件浏览器下载
+ * Trigger browser download for backup file
  */
 export function downloadBackupFile(content: string, isEncrypted: boolean) {
   const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
@@ -172,7 +172,7 @@ export function downloadBackupFile(content: string, isEncrypted: boolean) {
 }
 
 /**
- * 检查文件是否为加密备份
+ * Check if file is encrypted backup envelope
  */
 export function checkIsEncryptedBackup(parsedJson: any): boolean {
   if (!parsedJson || typeof parsedJson !== 'object') return false;
@@ -180,7 +180,7 @@ export function checkIsEncryptedBackup(parsedJson: any): boolean {
 }
 
 /**
- * 解析并解密备份文件
+ * Parse and decrypt backup file
  */
 export async function parseBackupFile(
   fileContent: string,
@@ -190,16 +190,16 @@ export async function parseBackupFile(
   try {
     parsed = JSON.parse(fileContent);
   } catch {
-    throw new Error('无效的 JSON 备份文件格式');
+    throw new Error('Invalid JSON backup file format');
   }
 
   if (parsed.app !== 'AITerminal') {
-    throw new Error('不支持的备份文件：缺少 AITerminal 签名');
+    throw new Error('Unsupported backup file: missing AITerminal signature');
   }
 
   if (parsed.encrypted === false) {
     if (!parsed.data || !Array.isArray(parsed.data.sessions)) {
-      throw new Error('备份文件内容损坏：缺少会话数据');
+      throw new Error('Corrupt backup file: missing session data');
     }
     return parsed.data as BackupData;
   }
@@ -226,19 +226,19 @@ export async function parseBackupFile(
       const data = JSON.parse(plainJson);
 
       if (!data || !Array.isArray(data.sessions)) {
-        throw new Error('解密后的数据格式不合法');
+        throw new Error('Invalid decrypted data format');
       }
       return data as BackupData;
     } catch {
-      throw new Error('解密失败：密码错误或备份文件已被损坏');
+      throw new Error('Decryption failed: incorrect password or corrupt backup file');
     }
   }
 
-  throw new Error('未知的备份文件版本或格式');
+  throw new Error('Unknown backup file version or format');
 }
 
 /**
- * 应用导入的备份数据（支持增量合并或完全覆盖）
+ * Apply imported backup data (incremental merge or overwrite)
  */
 export function applyBackupData(
   backup: BackupData,
@@ -253,7 +253,7 @@ export function applyBackupData(
     finalGroups = backup.groups || [];
     finalSnippets = backup.snippets || [];
   } else {
-    // 增量合并
+    // Incremental merge
     const curSessions = getSavedSessions();
     const sessionMap = new Map<string, SavedSession>();
     curSessions.forEach((s) => sessionMap.set(s.id, s));
@@ -283,7 +283,7 @@ export function applyBackupData(
   saveGroups(finalGroups);
   localStorage.setItem('aiterminal_snippets', JSON.stringify(finalSnippets));
 
-  // 触发全局自定义事件通知各组件刷新
+  // Dispatch custom event to notify components to refresh
   window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
 
   return {

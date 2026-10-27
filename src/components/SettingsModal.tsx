@@ -71,18 +71,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showPromptDetails, setShowPromptDetails] = useState(false);
   const [rightClickAction, setRightClickAction] = useState<'smart' | 'paste' | 'menu'>('smart');
 
-  // 会话日志配置状态
+  // Session logging configuration state
   const [autoLog, setAutoLogState] = useState<boolean>(true);
   const [autoLogAi, setAutoLogAiState] = useState<boolean>(true);
   const [logDir, setLogDirState] = useState<string>('');
   const [defaultLogDir, setDefaultLogDirState] = useState<string>('');
   const [privacyMasking, setPrivacyMasking] = useState<boolean>(true);
 
-  // 分内容块设置标签状态
+  // Settings category tab state
   type SettingsTab = 'provider' | 'ai_features' | 'terminal' | 'logs' | 'appearance' | 'backup' | 'updater';
   const [activeTab, setActiveTab] = useState<SettingsTab>('provider');
 
-  // 确保每次打开设置时同步最新配置
+  // Sync latest configuration whenever modal opens
   React.useEffect(() => {
     if (isOpen) {
       setFormData({
@@ -108,34 +108,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const presets = [
     {
-      name: 'DeepSeek (官方)',
+      id: 'deepseek',
+      name: lang === 'zh-CN' ? 'DeepSeek (官方)' : 'DeepSeek (Official)',
       baseUrl: 'https://api.deepseek.com/v1',
       model: 'deepseek-chat',
-      desc: '官方 API',
+      desc: lang === 'zh-CN' ? '官方 API' : 'Official API',
     },
     {
-      name: '阿里云通义千问',
+      id: 'qwen',
+      name: lang === 'zh-CN' ? '阿里云通义千问' : 'Alibaba Cloud Qwen',
       baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
       model: 'qwen-plus',
-      desc: '阿里兼容端点',
+      desc: lang === 'zh-CN' ? '阿里兼容端点' : 'Compatible endpoint',
     },
     {
-      name: 'OpenAI (官方)',
+      id: 'openai',
+      name: lang === 'zh-CN' ? 'OpenAI (官方)' : 'OpenAI (Official)',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
-      desc: '官方端点',
+      desc: lang === 'zh-CN' ? '官方端点' : 'Official endpoint',
     },
     {
-      name: '本地 Ollama',
+      id: 'ollama',
+      name: lang === 'zh-CN' ? '本地 Ollama' : 'Local Ollama',
       baseUrl: 'http://localhost:11434/v1',
       model: 'qwen2.5-coder:7b',
-      desc: '完全离线断网',
+      desc: lang === 'zh-CN' ? '完全离线断网' : 'Fully offline',
     },
     {
-      name: '自定义渠道',
+      id: 'custom',
+      name: lang === 'zh-CN' ? '自定义渠道' : 'Custom Provider',
       baseUrl: '',
       model: '',
-      desc: 'OneAPI/第三方中转',
+      desc: lang === 'zh-CN' ? 'OneAPI/第三方中转' : 'OneAPI / Third-party relay',
     },
   ];
 
@@ -151,7 +156,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleTestConnection = async () => {
     if (!formData.apiKey && !formData.baseUrl.includes('localhost') && !formData.baseUrl.includes('11434')) {
       setTestStatus('error');
-      setTestResult('测试失败: 请先填写 API Key (本地 Ollama 除外)');
+      setTestResult(lang === 'zh-CN' ? '测试失败: 请先填写 API Key (本地 Ollama 除外)' : 'Test failed: Please provide API Key first (except for local Ollama)');
       return;
     }
 
@@ -222,9 +227,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {/* Modal Body: 左侧纵向分栏导航 + 右侧设置项内容 */}
+        {/* Modal Body: Left category navigation + Right settings panel */}
         <div className="flex flex-1 overflow-hidden">
-          {/* 左侧纵向标签导航栏 */}
+          {/* Left vertical tabs */}
           <div className="w-48 bg-[#070b14] border-r border-slate-800 p-2.5 space-y-1 flex flex-col overflow-y-auto flex-shrink-0 select-none">
             <button
               type="button"
@@ -318,10 +323,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           </div>
 
-          {/* 右侧设置表单主体 */}
+          {/* Right settings form */}
           <form onSubmit={handleSave} className="flex-1 flex flex-col overflow-hidden bg-slate-900/60">
             <div className="flex-1 p-6 space-y-4 overflow-y-auto custom-scrollbar">
-          {/* ==================== 内容块 1: 大模型接入 ==================== */}
+          {/* ==================== Tab 1: AI Provider ==================== */}
           {activeTab === 'provider' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
               {/* Quick Presets */}
@@ -331,7 +336,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {presets.map((preset) => {
                     const isSelected =
                       (preset.baseUrl && formData.baseUrl === preset.baseUrl) ||
-                      (preset.name === '自定义渠道' && !presets.slice(0, 4).some((p) => p.baseUrl === formData.baseUrl));
+                      (preset.id === 'custom' && !presets.slice(0, 4).some((p) => p.baseUrl === formData.baseUrl));
                     return (
                       <button
                         type="button"
@@ -369,7 +374,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
                   {lang === 'zh-CN'
-                    ? '智能兼容：支持直接填域名、带 /v1 或完整端点，后台具备自动候选端点探测与容错回退机制'
+                    ? (lang === 'zh-CN' ? '智能兼容：支持直接填域名、带 /v1 或完整端点，后台具备自动候选端点探测与容错回退机制' : 'Smart compatibility: supports domain root, /v1, or full endpoint with candidate probing fallback')
                     : 'Smart fallback: Automatically resolves endpoints, detects /v1 routes and protocol compatibility'}
                 </p>
               </div>
@@ -410,7 +415,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
                   {lang === 'zh-CN'
-                    ? '留空将自动使用本地智能离线启发式规则（支持常见进程、磁盘、端口、目录导航）'
+                    ? (lang === 'zh-CN' ? '留空将自动使用本地智能离线启发式规则（支持常见进程、磁盘、端口、目录导航）' : 'Leave empty to use built-in offline heuristic rules for common ops')
                     : 'Leave blank to use local intelligent offline heuristics (processes, disk, ports, directories)'}
                 </p>
               </div>
@@ -430,14 +435,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {testStatus === 'success' && <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5 text-emerald-400" />}
                   {testStatus === 'error' && <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-400" />}
                   <span className="flex-1 break-all leading-relaxed">
-                    {testStatus === 'testing' ? '正在连接模型接口进行握手测试...' : testResult}
+                    {testStatus === 'testing' ? (lang === 'zh-CN' ? '正在连接模型接口进行握手测试...' : 'Testing connection to model endpoint...') : testResult}
                   </span>
                 </div>
               )}
             </div>
           )}
 
-          {/* ==================== 内容块 2: AI 特性与 Agent ==================== */}
+          {/* ==================== Tab 2: AI Features & Agent ==================== */}
           {activeTab === 'ai_features' && (
             <div className="space-y-3.5 animate-in fade-in-50 duration-150">
               {/* Privacy Masking Toggle */}
@@ -573,10 +578,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* ==================== 内容块 3: 终端交互与行为 ==================== */}
+          {/* ==================== Tab 3: Terminal Interaction ==================== */}
           {activeTab === 'terminal' && (
             <div className="space-y-3.5 animate-in fade-in-50 duration-150">
-              {/* 终端鼠标右键交互行为配置 */}
+              {/* Terminal right-click behavior config */}
               <div className="border border-slate-800 rounded-lg p-3 bg-slate-950/40">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-2">
                   <MousePointer className="w-3.5 h-3.5 text-indigo-400" />
@@ -642,7 +647,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </p>
               </div>
 
-              {/* 终端命令超宽自动折行说明卡片 */}
+              {/* Terminal auto-wrap info card */}
               <div className="p-3 rounded-lg border border-slate-800 bg-slate-950/40 space-y-1.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
@@ -658,7 +663,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </p>
               </div>
 
-              {/* 会话导航栏宽度调整说明卡片 */}
+              {/* Sidebar resize info card */}
               <div className="p-3 rounded-lg border border-slate-800 bg-slate-950/40 space-y-1.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
@@ -676,10 +681,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* ==================== 内容块 4: 会话日志存储 ==================== */}
+          {/* ==================== Tab 4: Session Logging ==================== */}
           {activeTab === 'logs' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
-              {/* 自动日志记录开关 */}
+              {/* Auto logging toggle */}
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="space-y-0.5">
@@ -703,7 +708,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* 记录 AI 交互与复盘到日志开关 */}
+              {/* Auto log AI toggle */}
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="space-y-0.5">
@@ -727,7 +732,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* 日志存储目录设置 */}
+              {/* Log directory config */}
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
                 <div className="space-y-0.5">
                   <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
@@ -779,7 +784,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* 快速查阅日志 */}
+              {/* Quick view logs */}
               {onOpenLogs && (
                 <div className="p-3.5 rounded-xl border border-cyan-800/40 bg-cyan-950/20 flex items-center justify-between">
                   <div className="space-y-0.5">
@@ -802,10 +807,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* ==================== 内容块 5: 主题与多语言 ==================== */}
+          {/* ==================== Tab 5: Theme & Language ==================== */}
           {activeTab === 'appearance' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
-              {/* 界面语言切换 */}
+              {/* UI Language Switcher */}
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
                 <div className="space-y-0.5">
                   <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
@@ -813,7 +818,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('lang_switch')}</span>
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    采用纯中文或纯英文本地化文案，杜绝中英夹杂与生硬翻译
+                    {lang === 'zh-CN' ? '采用纯中文或纯英文本地化文案，杜绝中英夹杂与生硬翻译' : 'Pure localized UI without mixed or raw translations'}
                   </p>
                 </div>
 
@@ -831,7 +836,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="text-xs font-bold text-slate-200">简体中文 (zh-CN)</span>
                       {lang === 'zh-CN' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
                     </div>
-                    <p className="text-[10px] text-slate-400 mt-1">纯中文界面与原生操作指引</p>
+                    <p className="text-[10px] text-slate-400 mt-1">{lang === 'zh-CN' ? '纯中文界面与原生操作指引' : 'Simplified Chinese Interface'}</p>
                   </button>
 
                   <button
@@ -852,7 +857,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* 主题选择切换 */}
+              {/* Theme Switcher */}
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
                 <div className="space-y-0.5">
                   <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
@@ -860,7 +865,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('theme_switch')}</span>
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    内置 7 款精选专业终端主题，主窗体与全屏 TUI 终端色彩无缝同步
+                    {lang === 'zh-CN' ? '内置 7 款精选专业终端主题，主窗体与全屏 TUI 终端色彩无缝同步' : '7 curated themes with synchronized window and terminal colors'}
                   </p>
                 </div>
 
@@ -919,10 +924,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* ==================== 内容块 6: 凭据与会话备份 ==================== */}
+          {/* ==================== Tab 6: Backup & Credentials ==================== */}
           {activeTab === 'backup' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
-              {/* 会话持久化存储位置展示 */}
+              {/* Session persistent storage location */}
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2">
                 <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
                   <FolderOpen className="w-4 h-4 text-emerald-400" />
@@ -944,7 +949,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <p className="text-[11px] text-slate-400">
                     {lang === 'zh-CN'
-                      ? '会话配置包含服务器 IP、SSH 账号密码及认证私钥。系统提供高强度 AES-256-GCM + PBKDF2 加密保护，严防凭据外泄。'
+                      ? (lang === 'zh-CN' ? '会话配置包含服务器 IP、SSH 账号密码及认证私钥。系统提供高强度 AES-256-GCM + PBKDF2 加密保护，严防凭据外泄。' : 'Session configs contain host IPs, passwords, and private keys. AES-256-GCM + PBKDF2 encryption protects against data leakage.')
                       : 'Session configurations include hosts, SSH credentials, and private keys. High-strength AES-256-GCM + PBKDF2 encryption is supported.'}
                   </p>
                 </div>
@@ -972,7 +977,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* ==================== 内容块 7: 软件在线升级 ==================== */}
+          {/* ==================== Tab 7: Software Update ==================== */}
           {activeTab === 'updater' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
@@ -983,7 +988,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <p className="text-[11px] text-slate-400">
                     {lang === 'zh-CN'
-                      ? '预先实现程序在线升级更新的能力。支持配置自定义升级服务器端点，在发布新版本时即刻获得新特性与安全补丁。'
+                      ? (lang === 'zh-CN' ? '预先实现程序在线升级更新的能力。支持配置自定义升级服务器端点，在发布新版本时即刻获得新特性与安全补丁。' : 'Software online updates. Supports custom endpoints to receive updates and security patches.')
                       : 'Built-in software update system. Supports custom update server endpoints to retrieve latest features and patches.'}
                   </p>
                 </div>

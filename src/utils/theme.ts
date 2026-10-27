@@ -393,7 +393,7 @@ export function setTheme(themeId: ThemeId) {
   listeners.forEach((fn) => fn(theme));
 }
 
-// 初始化应用
+// Initialize active theme on startup
 if (typeof document !== 'undefined') {
   const initialTheme = getActiveTheme();
   applyThemeToDom(initialTheme);

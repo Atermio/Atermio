@@ -35,8 +35,8 @@ pub struct AiEngine;
 
 
 impl AiEngine {
-    /// 终端只负责判断是标准 Shell 命令还是交互语句
-    /// 1. 仅 @ai、/ai 明确前缀视为交互语句（#、//、? 常见于代码与注释）
+    /// Terminal intent engine: differentiates standard Shell commands from conversational AI intent
+    /// 1. Explicit prefixes (@ai, /ai) always treated as AI intent
     /// 2. Natural language features detected as conversational intent
     /// 3. Standard CLI commands (ls, dir, git, ping, cd) executed directly
     pub fn is_ai_intent(input: &str) -> bool {
@@ -213,15 +213,15 @@ impl AiEngine {
 
         // Level 3: Critical (irreversible deletion, disk format, firewall cutoff)
         let critical_patterns = [
-            ("rm -rf /", "尝试递归删除根目录或重要系统路径"),
-            ("rm -rf *", "批量无差别删除当前目录下所有文件"),
-            ("mkfs", "格式化磁盘或创建文件系统"),
-            ("dd if=", "直接对底层块设备执行扇区级覆盖写入"),
-            ("iptables -F", "清空防火墙所有规则可能导致远程连接断开"),
-            ("shutdown", "关机操作将导致远程连接中断"),
-            ("reboot", "重启服务器将中断当前所有正在运行的服务"),
-            (":(){ :|:& };:", "Fork炸弹将导致服务器耗尽进程崩溃"),
-            ("> /dev/sda", "对主磁盘设备执行覆盖重定向"),
+            ("rm -rf /", "Attempting to recursively delete root or critical system directory"),
+            ("rm -rf *", "Indiscriminate batch deletion of all files in current directory"),
+            ("mkfs", "Formatting disk or creating filesystem"),
+            ("dd if=", "Direct sector-level overwrite on block storage device"),
+            ("iptables -F", "Flushing all firewall rules may disconnect remote session"),
+            ("shutdown", "Shutting down system will terminate remote connection"),
+            ("reboot", "Rebooting server will terminate all running services"),
+            (":(){ :|:& };:", "Fork bomb will exhaust process table and crash the system"),
+            ("> /dev/sda", "Overwriting primary disk block device"),
         ];
 
         for (pattern, reason) in critical_patterns {
@@ -230,19 +230,19 @@ impl AiEngine {
             }
         }
 
-        // Level 2: Warning (服务启停、文件权限修改、配置修改)
+        // Level 2: Warning (service state, permission modifications, configuration changes)
         let warning_patterns = [
-            ("systemctl restart", "重启后台守护进程可能影响线上业务"),
-            ("systemctl stop", "停止核心系统服务"),
-            ("kill -9", "强制终止进程可能导致数据未保存丢失"),
-            ("killall", "按名称批量终止所有相关进程"),
-            ("chmod 777", "赋予全员全局读写执行权限，存在严重安全隐患"),
-            ("chmod -R", "递归修改文件权限"),
-            ("chown -R", "递归修改文件所有者"),
-            ("sed -i", "直接修改原始配置文件"),
-            ("drop database", "删除数据库将导致不可逆数据丢失"),
-            ("drop table", "删除数据库表"),
-            ("truncate", "清空数据表内容"),
+            ("systemctl restart", "Restarting daemon service may impact live operations"),
+            ("systemctl stop", "Stopping core system service"),
+            ("kill -9", "Force killing process may cause unsaved data loss"),
+            ("killall", "Terminating all processes by name"),
+            ("chmod 777", "Granting global read/write/execute permissions introduces severe security risks"),
+            ("chmod -R", "Recursively modifying file permissions"),
+            ("chown -R", "Recursively modifying file ownership"),
+            ("sed -i", "Directly modifying configuration file in-place"),
+            ("drop database", "Dropping database causes irreversible data loss"),
+            ("drop table", "Dropping database table causes data loss"),
+            ("truncate", "Truncating database table data"),
         ];
 
         for (pattern, reason) in warning_patterns {
@@ -251,13 +251,13 @@ impl AiEngine {
             }
         }
 
-        // Level 1: Safe (只读查询、诊断命令)
+        // Level 1: Safe (read-only queries, diagnostic commands)
         (RiskLevel::Safe, None)
     }
 
-    /// 智能多候选端点解析：
-    /// 无论用户输入的是顶级域名、包含 /v1、包含 /chat/completions 还是非 /v1 代理，
-    /// 均按优先级生成候选探测地址，并在请求时自动回退探测，确保 100% 连通。
+    /// Intelligent multi-candidate endpoint resolution:
+    /// Resolves base URLs into prioritized candidate paths for robust connectivity
+    /// and handles fallbacks automatically across various API gateways.
     pub fn get_candidate_chat_urls(base_url: Option<String>) -> Vec<String> {
         let default_base = "https://api.openai.com/v1".to_string();
         let raw = base_url.unwrap_or(default_base);
@@ -281,10 +281,10 @@ impl AiEngine {
             let without_v1 = trimmed.trim_end_matches("/v1");
             candidates.push(format!("{}/chat/completions", without_v1));
         } else {
-            // 用户输入根域名（如 https://api.openai.com）
-            // 候选 1：/v1/chat/completions (OpenAI / OneAPI / NewAPI / DeepSeek 标准)
+            // User entered root domain (e.g. https://api.openai.com)
+            // Candidate 1: /v1/chat/completions (Standard OpenAI / OneAPI / DeepSeek)
             candidates.push(format!("{}/v1/chat/completions", trimmed));
-            // 候选 2：/chat/completions (无 /v1 的私有网关或直接挂载)
+            // Candidate 2: /chat/completions (Direct gateway mount without /v1)
             candidates.push(format!("{}/chat/completions", trimmed));
         }
 
@@ -292,7 +292,7 @@ impl AiEngine {
         candidates
     }
 
-    /// 从大模型回复中提取可执行命令与说明（无论返回严格 JSON、Markdown 代码块还是混合文本）
+    /// Extracts executable command and explanation from LLM response text
     pub fn extract_command_and_explanation(raw: &str, prompt: &str) -> (String, String) {
         let trimmed = raw.trim();
 
@@ -302,7 +302,7 @@ impl AiEngine {
             explanation: Option<String>,
         }
 
-        // 1. 尝试从 ```json ... ``` 代码块中提取
+        // 1. Try extracting from ```json ... ``` code block
         if let Some(start) = trimmed.find("```json") {
             let after_start = &trimmed[start + 7..];
             if let Some(end) = after_start.find("```") {
@@ -312,7 +312,7 @@ impl AiEngine {
                         if !cmd.trim().is_empty() {
                             return (
                                 cmd.trim().to_string(),
-                                parsed.explanation.unwrap_or_else(|| format!("执行需求: {}", prompt)),
+                                parsed.explanation.unwrap_or_else(|| format!("Goal: {}", prompt)),
                             );
                         }
                     }
@@ -320,7 +320,7 @@ impl AiEngine {
             }
         }
 
-        // 2. 尝试从最外层包含 { ... } 的 JSON 对象提取
+        // 2. Try extracting from outermost JSON object { ... }
         if let Some(start) = trimmed.find('{') {
             if let Some(end) = trimmed.rfind('}') {
                 if end > start {
@@ -330,7 +330,7 @@ impl AiEngine {
                             if !cmd.trim().is_empty() {
                                 return (
                                     cmd.trim().to_string(),
-                                    parsed.explanation.unwrap_or_else(|| format!("执行需求: {}", prompt)),
+                                    parsed.explanation.unwrap_or_else(|| format!("Goal: {}", prompt)),
                                 );
                             }
                         }
@@ -339,7 +339,7 @@ impl AiEngine {
             }
         }
 
-        // 3. 尝试从 ```powershell, ```bash, ```sh, ```cmd, ```shell 或 ``` 代码块中提取纯命令
+        // 3. Try extracting raw command from markdown code fences
         let code_fence_tags = ["```powershell", "```bash", "```sh", "```cmd", "```shell", "```"];
         for tag in code_fence_tags {
             if let Some(start) = trimmed.find(tag) {
@@ -349,14 +349,14 @@ impl AiEngine {
                     if !cmd_str.is_empty() {
                         return (
                             cmd_str.to_string(),
-                            format!("执行命令以完成需求: {}", prompt),
+                            format!("Execute command for goal: {}", prompt),
                         );
                     }
                 }
             }
         }
 
-        // 4. 退化处理：清理掉常见的模型前缀对话语句
+        // 4. Fallback cleanup: strip conversational preamble phrases
         let lines: Vec<&str> = trimmed.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
         let mut chosen_cmd = String::new();
         for line in lines {
@@ -380,10 +380,10 @@ impl AiEngine {
             chosen_cmd = trimmed.lines().next().unwrap_or(trimmed).to_string();
         }
 
-        (chosen_cmd, format!("执行需求: {}", prompt))
+        (chosen_cmd, format!("Goal: {}", prompt))
     }
 
-    /// 测试大模型接口连通性（带自动多端点探测与容错）
+    /// Tests LLM API connectivity with multi-endpoint fallback
     pub async fn test_connection(
         api_key: &str,
         base_url: Option<String>,
@@ -395,7 +395,7 @@ impl AiEngine {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
             .build()
-            .map_err(|e| format!("无法构建网络客户端: {}", e))?;
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
         let mut last_error = String::new();
 
@@ -410,7 +410,7 @@ impl AiEngine {
             );
             body_map.insert("max_tokens".to_string(), serde_json::json!(10));
 
-            // 对 deepseek 渠道增加 think: false
+            // Disable thinking mode for DeepSeek channels
             if model_name.to_lowercase().contains("deepseek") {
                 body_map.insert("think".to_string(), serde_json::Value::Bool(false));
             }
@@ -427,7 +427,7 @@ impl AiEngine {
             let resp = match req_res {
                 Ok(r) => r,
                 Err(e) => {
-                    last_error = format!("连接 {} 失败: {}", url, e);
+                    last_error = format!("Failed to connect to {}: {}", url, e);
                     continue;
                 }
             };
@@ -436,38 +436,38 @@ impl AiEngine {
             let text = match resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
-                    last_error = format!("读取 {} 响应失败: {}", url, e);
+                    last_error = format!("Failed to read response from {}: {}", url, e);
                     continue;
                 }
             };
 
             let trimmed_text = text.trim();
-            // 如果返回了 HTML 页面（说明命中了 Web 静态页而不是 API 路由），尝试下一个候选端点
+            // If HTML page is returned, endpoint likely hit a web router; try next candidate
             if trimmed_text.starts_with("<!doctype") || trimmed_text.starts_with("<html") {
-                last_error = format!("地址 {} 返回了 HTML 网页而非 API 数据", url);
+                last_error = format!("Endpoint {} returned HTML page instead of API response", url);
                 continue;
             }
 
             if status == reqwest::StatusCode::NOT_FOUND {
-                last_error = format!("地址 {} 返回 404 Not Found", url);
+                last_error = format!("Endpoint {} returned 404 Not Found", url);
                 continue;
             }
 
             let elapsed = start.elapsed().as_millis();
             if status.is_success() {
                 return Ok(format!(
-                    "连接成功！模型响应正常 [延迟: {}ms, 实际生效端点: {}]",
+                    "Connection successful! Model responded normally [Latency: {}ms, Active endpoint: {}]",
                     elapsed, url
                 ));
             } else {
-                return Err(format!("接口返回错误 (HTTP {}，端点: {}): {}", status, url, text));
+                return Err(format!("API returned error (HTTP {}, endpoint: {}): {}", status, url, text));
             }
         }
 
-        Err(format!("测试连接失败: 探测了以下端点均未成功 [{}]。最后错误: {}", candidate_urls.join(", "), last_error))
+        Err(format!("Connection test failed: all probed endpoints were unsuccessful [{}]. Last error: {}", candidate_urls.join(", "), last_error))
     }
 
-    /// 将交互指令交付给真正的 AI 大模型进行思考并生成可执行命令
+    /// Dispatch interactive command to LLM for thought process and command generation
     pub async fn generate_suggestion(
         prompt: &str,
         context: &str,
@@ -492,7 +492,7 @@ impl AiEngine {
         let is_local_ollama = endpoint.contains("localhost") || endpoint.contains("127.0.0.1") || endpoint.contains("11434");
         let is_en = language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
 
-        // 检查是否有配置 Key 或使用本地免 Key 的 Ollama
+        // Check if API Key is configured or using local keyless Ollama
         let effective_key = match api_key {
             Some(ref k) if !k.trim().is_empty() => k.trim().to_string(),
             _ if is_local_ollama => "ollama".to_string(),
@@ -502,7 +502,7 @@ impl AiEngine {
                 } else {
                     "未检测到配置的 AI 模型 API Key。请在左下角【系统与大模型设置】中配置你的 API Key (支持 DeepSeek, 阿里云通义千问, OpenAI 等) 或启用本地离线 Ollama。"
                 };
-                // 用户未配置 API Key 时的明确指引
+                // Return guidance when user has not configured API Key
                 return Ok(AiSuggestion {
                     prompt: clean_prompt.to_string(),
                     command: "".to_string(),
@@ -513,11 +513,11 @@ impl AiEngine {
             }
         };
 
-        // 直接调用大模型进行思考、语义理解与命令生成
+        // Call LLM for reasoning, semantic understanding, and command generation
         Self::call_llm(clean_prompt, context, &effective_key, base_url, model, custom_system_prompt, environment, language).await
     }
 
-    /// 真正调用 LLM
+    /// Invoke LLM API
     async fn call_llm(
         prompt: &str,
         context: &str,
@@ -635,7 +635,7 @@ Important guidelines:
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(25))
             .build()
-            .map_err(|e| format!("无法构建网络客户端: {}", e))?;
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
         let mut last_error = String::new();
 
@@ -666,7 +666,7 @@ Important guidelines:
             let resp = match req_res {
                 Ok(r) => r,
                 Err(e) => {
-                    last_error = format!("请求 {} 失败: {}", url, e);
+                    last_error = format!("Request to {} failed: {}", url, e);
                     continue;
                 }
             };
@@ -675,28 +675,28 @@ Important guidelines:
             let text = match resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
-                    last_error = format!("读取 {} 响应失败: {}", url, e);
+                    last_error = format!("Failed to read response from {}: {}", url, e);
                     continue;
                 }
             };
 
             let clean_text = text.trim_start_matches('\u{feff}').trim();
             if clean_text.starts_with("<!doctype") || clean_text.starts_with("<html") {
-                last_error = format!("端点 {} 返回了 HTML 网页而非 JSON 数据", url);
+                last_error = format!("Endpoint {} returned HTML page instead of JSON data", url);
                 continue;
             }
 
             if status == reqwest::StatusCode::NOT_FOUND {
-                last_error = format!("端点 {} 返回 404 Not Found", url);
+                last_error = format!("Endpoint {} returned 404 Not Found", url);
                 continue;
             }
 
             if !status.is_success() {
-                return Err(format!("大模型接口返回错误 (HTTP {}，端点: {}): {}", status, url, clean_text));
+                return Err(format!("LLM API returned error (HTTP {}, endpoint: {}): {}", status, url, clean_text));
             }
 
             if clean_text.is_empty() {
-                last_error = format!("端点 {} 返回了空响应", url);
+                last_error = format!("Endpoint {} returned empty response", url);
                 continue;
             }
 
@@ -709,7 +709,7 @@ Important guidelines:
                                 Ok(j) => j,
                                 Err(_) => {
                                     return Err(format!(
-                                        "解析大模型响应 JSON 失败 ({}): {}",
+                                        "Failed to parse LLM JSON response ({}): {}",
                                         e,
                                         clean_text.chars().take(200).collect::<String>()
                                     ));
@@ -717,14 +717,14 @@ Important guidelines:
                             }
                         } else {
                             return Err(format!(
-                                "解析大模型响应 JSON 失败 ({}): {}",
+                                "Failed to parse LLM JSON response ({}): {}",
                                 e,
                                 clean_text.chars().take(200).collect::<String>()
                             ));
                         }
                     } else {
                         return Err(format!(
-                            "解析大模型响应 JSON 失败 ({}): {}",
+                            "Failed to parse LLM JSON response ({}): {}",
                             e,
                             clean_text.chars().take(200).collect::<String>()
                         ));
@@ -739,7 +739,7 @@ Important guidelines:
             let raw_content = match content_opt.or(reasoning_opt) {
                 Some(c) => c,
                 None => {
-                    return Err("大模型返回的内容为空 (choices[0].message 中无 content 或 reasoning_content)".to_string());
+                    return Err("LLM returned empty content (no content or reasoning_content in choices[0].message)".to_string());
                 }
             };
 
@@ -756,13 +756,13 @@ Important guidelines:
         }
 
         Err(format!(
-            "大模型调用失败: 所有候选端点均不可用 [{}]。最后错误: {}",
+            "LLM call failed: all candidate endpoints failed [{}]. Last error: {}",
             candidate_urls.join(", "),
             last_error
         ))
     }
 
-    /// 对已执行的命令及其终端输出进行复盘分析与智能追问（类似阿里云 Workbench）
+    /// Review and analyze executed command and terminal output (diagnostic workbench)
     pub async fn review_execution(
         goal: &str,
         command: &str,
@@ -801,7 +801,7 @@ Important guidelines:
         }
     }
 
-    /// 调用大模型对终端输出进行复盘总结
+    /// Call LLM to review and diagnose terminal output
     async fn call_llm_for_review(
         goal: &str,
         command: &str,
@@ -932,7 +932,12 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
         let output_lines: Vec<&str> = output.lines().collect();
         let trimmed_output = if output_lines.len() > 90 {
             let mut sample = output_lines[..50].join("\n");
-            sample.push_str("\n... [中间输出已省略] ...\n");
+            let omit_marker = if is_en {
+                "\n... [intermediate output omitted] ...\n"
+            } else {
+                "\n... [中间输出已省略] ...\n"
+            };
+            sample.push_str(omit_marker);
             sample.push_str(&output_lines[output_lines.len() - 30..].join("\n"));
             sample
         } else {
@@ -954,7 +959,7 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(25))
             .build()
-            .map_err(|e| format!("无法构建网络客户端: {}", e))?;
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
         let mut last_error = String::new();
 
@@ -985,7 +990,7 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
             let resp = match req_res {
                 Ok(r) => r,
                 Err(e) => {
-                    last_error = format!("请求 {} 失败: {}", url, e);
+                    last_error = format!("Request to {} failed: {}", url, e);
                     continue;
                 }
             };
@@ -994,29 +999,29 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
             let text = match resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
-                    last_error = format!("读取 {} 响应失败: {}", url, e);
+                    last_error = format!("Failed to read response from {}: {}", url, e);
                     continue;
                 }
             };
 
             let clean_text = text.trim_start_matches('\u{feff}').trim();
             if clean_text.starts_with("<!doctype") || clean_text.starts_with("<html") {
-                last_error = format!("端点 {} 返回了 HTML 网页而非 JSON 数据", url);
+                last_error = format!("Endpoint {} returned HTML page instead of JSON data", url);
                 continue;
             }
 
             if status == reqwest::StatusCode::NOT_FOUND {
-                last_error = format!("端点 {} 返回 404 Not Found", url);
+                last_error = format!("Endpoint {} returned 404 Not Found", url);
                 continue;
             }
 
             if !status.is_success() {
-                last_error = format!("HTTP {} 响应: {}", status, clean_text);
+                last_error = format!("HTTP {} response: {}", status, clean_text);
                 continue;
             }
 
             if clean_text.is_empty() {
-                last_error = "返回内容为空字符串".to_string();
+                last_error = "Response content is empty".to_string();
                 continue;
             }
 
@@ -1028,16 +1033,16 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
                             match serde_json::from_str(&clean_text[s..=e_idx]) {
                                 Ok(j) => j,
                                 Err(_) => {
-                                    last_error = format!("解析 JSON 失败: {} (内容: '{}')", e, clean_text.chars().take(80).collect::<String>());
+                                    last_error = format!("Failed to parse JSON: {} (content: '{}')", e, clean_text.chars().take(80).collect::<String>());
                                     continue;
                                 }
                             }
                         } else {
-                            last_error = format!("解析 JSON 失败: {} (内容: '{}')", e, clean_text.chars().take(80).collect::<String>());
+                            last_error = format!("Failed to parse JSON: {} (content: '{}')", e, clean_text.chars().take(80).collect::<String>());
                             continue;
                         }
                     } else {
-                        last_error = format!("解析 JSON 失败: {} (内容: '{}')", e, clean_text.chars().take(80).collect::<String>());
+                        last_error = format!("Failed to parse JSON: {} (content: '{}')", e, clean_text.chars().take(80).collect::<String>());
                         continue;
                     }
                 }
@@ -1050,7 +1055,7 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
             let raw_content = match content_opt.or(reasoning_opt) {
                 Some(c) => c,
                 None => {
-                    last_error = "返回内容中无 message content".to_string();
+                    last_error = "No message content in response".to_string();
                     continue;
                 }
             };
@@ -1058,10 +1063,10 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
             return Self::extract_review_json(raw_content, goal, command, output, environment, language);
         }
 
-        Err(format!("大模型复盘调用失败: 所有端点探测未通过。最后错误: {}", last_error))
+        Err(format!("LLM review call failed: all candidate endpoints failed. Last error: {}", last_error))
     }
 
-    /// 从模型回复中提取复盘 JSON 结构
+    /// Extracts ExecutionReview JSON structure from LLM response text
     pub fn extract_review_json(raw: &str, goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> Result<ExecutionReview, String> {
         #[derive(Deserialize)]
         struct ReviewJson {
@@ -1097,10 +1102,11 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
         };
 
         if let Ok(parsed) = serde_json::from_str::<ReviewJson>(json_str) {
+            let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
             return Ok(ExecutionReview {
                 goal: goal.to_string(),
                 executed_command: command.to_string(),
-                summary: parsed.summary.unwrap_or_else(|| "命令已执行完成。".to_string()),
+                summary: parsed.summary.unwrap_or_else(|| if is_en { "Command execution completed.".to_string() } else { "命令已执行完成。".to_string() }),
                 table_headers: parsed.table_headers,
                 table_rows: parsed.table_rows,
                 analysis: parsed.analysis.unwrap_or_default(),
@@ -1139,7 +1145,7 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
         None
     }
 
-    /// 本地启发式智能诊断与复盘兜底（零依赖、断网也能精准给出建议，具备自动排错与修正能力）
+    /// Local heuristic diagnostic review engine (zero-dependency offline fallback)
     pub fn heuristic_review(goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> ExecutionReview {
         let is_linux = match environment {
             Some(env) => env.to_lowercase().contains("linux") || env.to_lowercase().contains("bash"),
@@ -1154,7 +1160,7 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
 
         let is_empty = trimmed_output.is_empty();
 
-        // 关键防御：排除命令自身包含的 -erroraction 参数造成的误判！
+        // Guard: exclude -erroraction argument from false positive error matches
         let out_without_erroraction = lower_out
             .replace("-erroraction silentlycontinue", "")
             .replace("-erroraction stop", "")
@@ -1230,7 +1236,7 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
         }
 
         if has_error {
-            // 自动根据出错特征和目标意图生成修正后的排查命令，确保 Agent 自主纠错与连续执行
+            // Automatically generate corrective commands for autonomous error recovery
             let corrected_cmd = if is_win {
                 if lower_goal.contains("pcap") || lower_cmd.contains("pcap") {
                     "Get-ChildItem -Path $HOME -Filter *model*.pcap* -Recurse -Depth 4 -ErrorAction SilentlyContinue | Select-Object -First 5 FullName"
@@ -1288,7 +1294,7 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
             };
         }
 
-        // 自动解析内存或其他结构化指标为类似阿里云 Workbench 的数据表格
+        // Parse memory or structured metrics into formatted table
         let mut table_headers: Option<Vec<String>> = None;
         let mut table_rows: Option<Vec<Vec<String>>> = None;
 
@@ -1403,21 +1409,21 @@ mod tests {
 
     #[test]
     fn test_candidate_urls_resolution() {
-        // 1. 用户只输入根域名
+        // 1. User entered root domain only
         let candidates1 = AiEngine::get_candidate_chat_urls(Some("https://api.example.com".to_string()));
         assert_eq!(candidates1[0], "https://api.example.com/v1/chat/completions");
         assert_eq!(candidates1[1], "https://api.example.com/chat/completions");
 
-        // 2. 用户输入包含 /v1
+        // 2. User entered URL containing /v1
         let candidates2 = AiEngine::get_candidate_chat_urls(Some("https://api.example.com/v1".to_string()));
         assert_eq!(candidates2[0], "https://api.example.com/v1/chat/completions");
         assert_eq!(candidates2[1], "https://api.example.com/chat/completions");
 
-        // 3. 用户输入完整路径带 /v1
+        // 3. User entered full path with /v1
         let candidates3 = AiEngine::get_candidate_chat_urls(Some("https://api.example.com/v1/chat/completions".to_string()));
         assert_eq!(candidates3[0], "https://api.example.com/v1/chat/completions");
 
-        // 4. 用户输入完整路径不带 /v1
+        // 4. User entered full path without /v1
         let candidates4 = AiEngine::get_candidate_chat_urls(Some("https://api.example.com/chat/completions".to_string()));
         assert_eq!(candidates4[0], "https://api.example.com/chat/completions");
         assert_eq!(candidates4[1], "https://api.example.com/v1/chat/completions");
@@ -1425,7 +1431,7 @@ mod tests {
 
     #[test]
     fn test_extract_command_various_formats() {
-        // JSON 格式
+        // JSON format
         let (cmd1, exp1) = AiEngine::extract_command_and_explanation(
             r#"{"command": "dir", "explanation": "列出文件"}"#,
             "查看文件",
@@ -1433,7 +1439,7 @@ mod tests {
         assert_eq!(cmd1, "dir");
         assert_eq!(exp1, "列出文件");
 
-        // ```json 包裹格式
+        // Wrapped in ```json codeblock
         let (cmd2, exp2) = AiEngine::extract_command_and_explanation(
             "```json\n{\"command\": \"Get-Process\", \"explanation\": \"查看进程\"}\n```",
             "查看进程",
@@ -1441,7 +1447,7 @@ mod tests {
         assert_eq!(cmd2, "Get-Process");
         assert_eq!(exp2, "查看进程");
 
-        // ```powershell 代码块格式
+        // ```powershell block format
         let (cmd3, _) = AiEngine::extract_command_and_explanation(
             "这里是命令：\n```powershell\nnetstat -ano\n```",
             "查看端口",

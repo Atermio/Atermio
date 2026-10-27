@@ -59,10 +59,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [availablePorts, setAvailablePorts] = useState<string[]>([]);
   const [isRefreshingPorts, setIsRefreshingPorts] = useState(false);
 
-  // 记录会话名称是否被用户手动定制
+  // Track whether session name was manually customized by user
   const [isCustomName, setIsCustomName] = useState(false);
 
-  // 获取协议名称前缀（如 'SSH: ', 'Telnet: ', 'Serial: ', 'RDP: '）
+  // Protocol name prefix ('SSH: ', 'Telnet: ', etc.)
   const getPrefix = (proto: SessionType): string => {
     switch (proto) {
       case 'ssh':
@@ -78,7 +78,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     }
   };
 
-  // 扫描系统真实串口列表
+  // Scan system serial ports
   const refreshPorts = async () => {
     setIsRefreshingPorts(true);
     try {
@@ -88,7 +88,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         setSerialPort(ports[0]);
       }
     } catch (err) {
-      console.error('获取串口设备列表失败:', err);
+      console.error('Failed to list serial ports:', err);
     } finally {
       setIsRefreshingPorts(false);
     }
@@ -156,7 +156,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     }
   };
 
-  // 地址变化时动态同步名称
+  // Sync name dynamically when host changes
   const handleHostChange = (newHost: string) => {
     setHost(newHost);
     if (!isCustomName && type !== 'local' && type !== 'serial') {
@@ -164,7 +164,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     }
   };
 
-  // 串口端口变化时动态同步名称
+  // Sync name dynamically when serial port changes
   const handleSerialPortChange = (newPort: string) => {
     setSerialPort(newPort);
     if (!isCustomName && type === 'serial') {
@@ -172,7 +172,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     }
   };
 
-  // 用户手动修改名称时锁定
+  // Lock custom name state when user edits manually
   const handleNameChange = (val: string) => {
     setName(val);
     setIsCustomName(true);
@@ -294,7 +294,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </div>
           </div>
 
-          {/* 串口通讯配置表单 */}
+          {/* Serial communication form */}
           {type === 'serial' && (
             <div className="space-y-3 p-3 bg-slate-950/60 border border-slate-800/80 rounded-xl">
               <div className="flex items-center justify-between">
@@ -367,7 +367,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </div>
           )}
 
-          {/* SSH / Telnet / RDP 网络主机与账号凭据表单 */}
+          {/* SSH / Telnet / RDP network host and credentials form */}
           {type !== 'local' && type !== 'serial' && (
             <div className="space-y-3 p-3 bg-slate-950/60 border border-slate-800/80 rounded-xl">
               <div className="flex items-center justify-between flex-wrap gap-2">

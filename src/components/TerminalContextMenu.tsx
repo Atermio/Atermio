@@ -83,7 +83,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
       className="fixed z-50 min-w-[190px] bg-[#0e1626]/95 border border-slate-700/80 rounded-lg shadow-2xl py-1 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100 backdrop-blur-md"
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* 复制 */}
+      {/* Copy */}
       <button
         type="button"
         disabled={!hasSelection}
@@ -104,7 +104,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
         <span className="text-[10px] text-slate-400">Ctrl+C</span>
       </button>
 
-      {/* 粘贴 */}
+      {/* Paste */}
       <button
         type="button"
         onClick={() => {
@@ -120,7 +120,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
         <span className="text-[10px] text-slate-400">Ctrl+V</span>
       </button>
 
-      {/* AI 诊断选中文本 */}
+      {/* AI diagnose selected text */}
       {hasSelection && onAskAiWithSelection && (
         <button
           type="button"
@@ -149,7 +149,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
         <span>{showAiProcess ? t('terminal_hide_ai_process') : t('terminal_show_ai_process')}</span>
       </button>
 
-      {/* 需求 3: 终端内右键分屏功能（向上下左右分屏） */}
+      {/* Split screen options */}
       {onSplitScreen && (
         <>
           <div className="h-px bg-slate-800 my-1" />
@@ -232,7 +232,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
 
       <div className="h-px bg-slate-800 my-1" />
 
-      {/* 全选 */}
+      {/* Select All */}
       <button
         type="button"
         onClick={() => {
@@ -248,7 +248,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
         <span className="text-[10px] text-slate-400">Ctrl+A</span>
       </button>
 
-      {/* 清屏 */}
+      {/* Clear Screen */}
       <button
         type="button"
         onClick={() => {
@@ -264,7 +264,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
         <span className="text-[10px] text-slate-400">Ctrl+L</span>
       </button>
 
-      {/* 底部贴心操作提示 */}
+      {/* Bottom operation tips */}
       <div className="px-3 py-1.5 mt-1 border-t border-slate-800/90 text-[10px] text-slate-400/80 bg-slate-900/60 rounded-b-lg select-none">
         <span>{t('terminal_context_tip')}</span>
       </div>

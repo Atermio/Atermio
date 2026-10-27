@@ -83,7 +83,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   ? 'bg-slate-700/90 text-white font-medium shadow-sm'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
-              title="切换为原生终端纯命令模式"
+              title={t('terminal_mode_tip')}
             >
               <TerminalIcon className="w-3.5 h-3.5 text-emerald-400" />
               <span>{t('terminal')}</span>
@@ -97,7 +97,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   ? 'bg-blue-600 text-white font-medium shadow-md shadow-blue-600/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
-              title="开启智能协作与辅助诊断 (Ctrl+Shift+I)"
+              title={t('agent_mode_tip')}
             >
             <Bot className="w-3.5 h-3.5 text-cyan-300" />
 			<span>{t('agent_mode')}</span>

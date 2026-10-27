@@ -25,13 +25,13 @@ import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 
 interface SidebarProps {
-  // Active sessions标签
+  // Active session tabs
   activeSessions: Session[];
   activeSessionId: string;
   onSelectActiveSession: (id: string) => void;
   onCloseActiveSession: (id: string) => void;
 
-  // 持久化分组与会话
+  // Persistent groups and saved sessions
   groups: SessionGroup[];
   savedSessions: SavedSession[];
   onOpenSavedSession: (session: SavedSession) => void;
@@ -93,7 +93,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const getSessionDisplayName = (name: string, type: Session['type']) => {
     if (type === 'local') {
-      if (name.includes('PowerShell') || name === '本地终端 (PowerShell)' || name === 'Local Terminal (PowerShell)') {
+      if (
+        name.includes('PowerShell') ||
+        name === '本地终端 (PowerShell)' ||
+        name === 'Local Terminal (PowerShell)' ||
+        name.includes('控制台') ||
+        name.includes('Console')
+      ) {
         return t('local_terminal_label');
       }
       if (name.startsWith('本地终端 #') || name.startsWith('Local Terminal #')) {
@@ -106,10 +112,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
     return name;
   };
+
+  const getGroupDisplayName = (group: SessionGroup) => {
+    if (group.id === 'default' && (group.name === '默认分组' || group.name === 'Default Group')) {
+      return t('group_default');
+    }
+    if (group.id === 'linux-servers' && (group.name === 'Linux 服务器 (SSH)' || group.name === 'Linux Servers (SSH)')) {
+      return t('group_linux');
+    }
+    if (group.id === 'network-devices' && (group.name === '网络交换机 (Telnet)' || group.name === 'Network Switches (Telnet)')) {
+      return t('group_network');
+    }
+    if (group.id === 'serial-consoles' && (group.name === '串口 Console 直连' || group.name === 'Serial Console Direct')) {
+      return t('group_serial');
+    }
+    return group.name;
+  };
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editGroupName, setEditGroupName] = useState('');
 
-  // Dedicated context menu状态
+  // Dedicated context menu state
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -168,7 +190,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     } catch {}
   }, [sidebarWidth]);
 
-  // 全局点击或 ESC 关闭右键菜单
+  // Close context menu on global click or ESC
   useEffect(() => {
     const handleCloseMenu = () => setContextMenu(null);
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -214,10 +236,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setEditingGroupId(null);
   };
 
-  // 获取当前在主工作区聚焦激活的会话对象
+  // Get currently active session focused in main workspace
   const currentActiveSession = activeSessions.find((s) => s.id === activeSessionId);
 
-  // 检查已保存会话是否为当前激活的会话
+  // Check if saved session is the currently active session
   const checkIsSessionActive = (saved: SavedSession) => {
     if (!currentActiveSession) return false;
     return Boolean(
@@ -233,7 +255,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
-  // 检查已保存会话是否已在标签页中打开
+  // Check if saved session is already open in a tab
   const checkIsSessionOpen = (saved: SavedSession) => {
     return activeSessions.some(
       (s) =>
@@ -249,7 +271,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
-  // 多级分组辅助方法
+  // Recursive subgroup helper methods
   const getChildGroups = (parentId: string) => groups.filter((g) => g.parentId === parentId);
   const rootGroups = groups.filter((g) => !g.parentId || !groups.some((p) => p.id === g.parentId));
 
@@ -335,7 +357,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div
               onClick={() => onToggleGroupCollapse(group.id)}
               className="flex items-center gap-1.5 flex-1 min-w-0 cursor-pointer overflow-hidden"
-              title={group.name}
+              title={getGroupDisplayName(group)}
             >
               {isCollapsed ? (
                 <ChevronRight className="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
@@ -347,7 +369,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               ) : (
                 <FolderOpen className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
               )}
-              <span className="text-xs font-medium text-slate-300 truncate min-w-0">{group.name}</span>
+              <span className="text-xs font-medium text-slate-300 truncate min-w-0">{getGroupDisplayName(group)}</span>
               {groupSessions.length > 0 && (
                 <span className="text-[10px] text-slate-500 ml-0.5 flex-shrink-0">
                   ({groupSessions.length})
@@ -416,10 +438,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
 
-        {/* 分组下的会话列表与嵌套子分组 */}
+        {/* Session list and nested subgroups under group */}
         {!isCollapsed && (
           <div className="p-1 space-y-0.5 border-t border-slate-800/40">
-            {/* 当前分组下的直接会话 */}
+            {/* Direct sessions under current group */}
             {groupSessions.map((session) => {
               const isCurrentActive = checkIsSessionActive(session);
               const isOpen = checkIsSessionOpen(session);
@@ -524,7 +546,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               );
             })}
 
-            {/* 递归渲染子级分组 (Nested Subgroups) */}
+            {/* Recursively render nested subgroups */}
             {childGroups.map((child) => renderGroupNode(child, depth + 1))}
 
             {groupSessions.length === 0 && childGroups.length === 0 && (
@@ -550,7 +572,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }}
       className="h-full border-r flex flex-col justify-between select-none relative flex-shrink-0"
     >
-      {/* 顶部标题与快速动作 */}
+      {/* Top title and quick actions */}
       <div className="flex-shrink-0">
         <div className="h-11 px-3 border-b border-slate-800/80 flex items-center justify-between">
           <div className="flex items-center gap-2 text-slate-300">
@@ -575,13 +597,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
 
-        {/* 新建分组浮动小输入栏 */}
+        {/* Inline new group input bar */}
         {newGroupPromptOpen && (
           <form onSubmit={handleCreateGroup} className="p-2 bg-slate-900 border-b border-slate-800 flex flex-col gap-1.5 animate-in fade-in">
             {newGroupParentId && (
               <div className="flex items-center gap-1 text-[10px] text-indigo-400 font-mono truncate px-0.5">
                 <Folder className="w-3 h-3 flex-shrink-0" />
-                <span className="truncate">{groups.find((g) => g.id === newGroupParentId)?.name}</span>
+                <span className="truncate">{groups.find((g) => g.id === newGroupParentId) ? getGroupDisplayName(groups.find((g) => g.id === newGroupParentId)!) : ''}</span>
                 <span className="text-slate-500">/</span>
                 <span className="text-slate-400">{t('new_subgroup')}</span>
               </div>
@@ -616,9 +638,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* 中间主要滚动区 */}
+      {/* Middle main scrollable area */}
       <div className="flex-1 overflow-y-auto px-2 py-2 space-y-3">
-        {/* 区域 1: 活跃工作区会话标签 */}
+        {/* Section 1: Active workspace session tabs */}
         <div>
           <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider px-1.5 py-0.5 flex items-center justify-between">
             <span>{t('active_sessions')} ({activeSessions.length})</span>
@@ -666,7 +688,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
 
-        {/* 区域 2: 持久化会话树与分组管理 (Session Tree & Groups) */}
+        {/* Section 2: Session tree and group manager */}
         <div
           onContextMenu={(e) => {
             e.preventDefault();
@@ -696,7 +718,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* 底部设置入口 */}
+      {/* Bottom settings entry */}
       <div className="p-2 border-t border-slate-800/80 flex-shrink-0">
         <button
           onClick={onOpenSettings}
@@ -707,7 +729,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </div>
 
-      {/* 专用右键上下文菜单 (Dedicated Context Menu) */}
+      {/* Dedicated Context Menu */}
       {contextMenu && (
         <>
           <div
@@ -725,12 +747,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               top: Math.min(contextMenu.y, window.innerHeight - 230),
             }}
           >
-            {/* 分组右键菜单项 */}
+            {/* Group context menu items */}
             {contextMenu.type === 'group' && contextMenu.group && (
               <>
                 <div className="px-2.5 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-800/80 mb-1 flex items-center gap-1.5">
                   <Folder className="w-3 h-3 text-indigo-400" />
-                  <span className="truncate">{contextMenu.group.name}</span>
+                  <span className="truncate">{getGroupDisplayName(contextMenu.group)}</span>
                 </div>
                 <button
                   type="button"
@@ -796,7 +818,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </>
             )}
 
-            {/* 会话项右键菜单项 */}
+            {/* Session context menu items */}
             {contextMenu.type === 'session' && contextMenu.session && (
               <>
                 <div className="px-2.5 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-800/80 mb-1 flex items-center gap-1.5">
@@ -879,7 +901,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </>
             )}
 
-            {/* 空白区域右键菜单项 */}
+            {/* Empty space context menu items */}
             {contextMenu.type === 'empty' && (
               <>
                 <button
@@ -910,7 +932,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </>
       )}
 
-      {/* 需求 1: 侧边栏右侧横向拖动手柄（支持鼠标左右拖动调整宽度，双击快速重置） */}
+      {/* Sidebar resize drag handle */}
       <div
         onMouseDown={(e) => {
           e.preventDefault();

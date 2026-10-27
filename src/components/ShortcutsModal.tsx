@@ -124,9 +124,9 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
           </button>
         </div>
 
-        {/* Modal Body: 左侧纵向分栏导航 + 右侧快捷键内容 */}
+        {/* Modal Body: Left vertical navigation + Right shortcuts content */}
         <div className="flex flex-1 overflow-hidden">
-          {/* 左侧纵向标签导航栏 */}
+          {/* Left vertical category navigation */}
           <div className="w-48 bg-[#070b14] border-r border-slate-800 p-2.5 space-y-1 flex flex-col overflow-y-auto flex-shrink-0 select-none">
             {categories.map((c) => {
               const Icon = c.icon;
@@ -148,9 +148,9 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
             })}
           </div>
 
-          {/* 右侧快捷键内容区 */}
+          {/* Right shortcuts content area */}
           <div className="flex-1 overflow-y-auto p-5 bg-slate-900/60 flex flex-col space-y-3.5">
-            {/* 搜索框 */}
+            {/* Search box */}
             <div className="relative flex-shrink-0">
               <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
               <input
@@ -162,7 +162,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
               />
             </div>
 
-            {/* 快捷键卡片列表 */}
+            {/* Shortcut cards list */}
             <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
               {filtered.length === 0 ? (
                 <div className="text-center py-16 text-slate-500 text-xs select-none">

@@ -59,16 +59,16 @@ export function App() {
   const { lang, setLanguage, t } = useI18n();
   const { theme, setTheme, allThemes } = useTheme();
 
-  // 分组与持久化会话状态
+  // Persistent groups and saved sessions state
   const [groups, setGroups] = useState<SessionGroup[]>(() => getSavedGroups());
   const [savedSessions, setSavedSessions] = useState<SavedSession[]>(() => getSavedSessions());
 
-  // 活跃工作区标签会话
+  // Active workspace session tabs
   const [activeSessions, setActiveSessions] = useState<Session[]>([
     {
       id: 'local-1',
       savedId: 'saved-local-powershell',
-      name: '本地终端 (PowerShell)',
+      name: 'Local Terminal (PowerShell)',
       type: 'local',
       groupId: 'default',
       active: true,
@@ -76,15 +76,15 @@ export function App() {
   ]);
   const [activeSessionId, setActiveSessionId] = useState<string>('local-1');
 
-  // 会话弹窗状态
+  // Session modal state
   const [isNewSessionOpen, setIsNewSessionOpen] = useState(false);
   const [editingSession, setEditingSession] = useState<SavedSession | null>(null);
   const [modalDefaultGroupId, setModalDefaultGroupId] = useState<string>('default');
 
-  // 设置弹窗
+  // Settings modal state
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
-  // 快捷键、关于、更新、凭据备份、会话日志弹窗状态
+  // Shortcuts, About, Update, Backup, and Logs modal states
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isAboutOpen, setIsAboutOpen] = useState(false);
   const [isUpdateOpen, setIsUpdateOpen] = useState(false);
@@ -94,31 +94,40 @@ export function App() {
     session: SavedSession | Session | null;
   }>({ isOpen: false, session: null });
 
-  // 顶栏经典下拉菜单状态 (会话 / 视图 / 设置 / 帮助)
+  // Classic top bar dropdown menu state (Session / View / Settings / Help)
   const [openMenu, setOpenMenu] = useState<'session' | 'view' | 'settings' | 'help' | null>(null);
   const menuContainerRef = useRef<HTMLDivElement>(null);
 
-  // 常用运维代码片段弹窗状态
+  // Snippets modal state
   const [isSnippetsOpen, setIsSnippetsOpen] = useState(false);
 
-  // 标签页宽度模式 ('auto' | 'compact' | 'standard' | 'wide')
+  // Tab width mode ('auto' | 'compact' | 'standard' | 'wide')
   type TabWidthMode = 'auto' | 'compact' | 'standard' | 'wide';
   const [tabWidthMode, setTabWidthMode] = useState<TabWidthMode>(() => {
     return (localStorage.getItem('aiterminal_tab_width_mode') as TabWidthMode) || 'auto';
   });
 
-  // 标签页专用右键菜单状态
+  // Tab context menu state
   const [tabContextMenu, setTabContextMenu] = useState<{
     x: number;
     y: number;
     session: Session;
   } | null>(null);
 
-  // 标签页重命名编辑态
+  // Tab inline rename editing state
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTabName, setEditingTabName] = useState<string>('');
 
-  // 分屏布局与统一命令同步广播栏状态
+  // Tab Drag and Drop state (Pointer Events based horizontal follow & real-time smooth slot shifting)
+  const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
+  const dragInfoRef = useRef<{
+    startX: number;
+    startY: number;
+    sessionId: string;
+    isDragging: boolean;
+  } | null>(null);
+
+  // Split screen layout and broadcast command bar state
   type SplitLayoutMode = 'single' | 'split-h' | 'split-v' | 'grid-4';
   const [splitLayout, setSplitLayout] = useState<SplitLayoutMode>('single');
   const [splitPaneIds, setSplitPaneIds] = useState<string[]>(['local-1']);
@@ -126,10 +135,10 @@ export function App() {
   const [isSplitDropdownOpen, setIsSplitDropdownOpen] = useState<boolean>(false);
   const splitDropdownRef = useRef<HTMLDivElement>(null);
 
-  // 优雅过渡启动动画：主窗口在首帧就绪瞬间显示动画，无白屏/黑屏，适度展示后平滑淡出
+  // Splash transition: show splash on ready, smoothly fade out
   useEffect(() => {
     invoke('log_debug', { msg: '[FRONTEND STARTUP] App component mounted successfully!' }).catch(() => {});
-    // 确保主窗口显示（兜底调用）
+    // Ensure main window visibility
     invoke('show_main_window').catch(() => {});
 
     const timer = setTimeout(() => {
@@ -161,13 +170,13 @@ export function App() {
     };
   }, [openMenu, isSplitDropdownOpen]);
 
-  // 快速新建本地终端会话
+  // Quickly create new local terminal session
   const handleCreateLocalSession = (assignToPaneIndex?: number) => {
     const localCount = activeSessions.filter((s) => s.type === 'local').length + 1;
     const newId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const newLocal: Session = {
       id: newId,
-      name: `本地终端 #${localCount}`,
+      name: `Local Terminal #${localCount}`,
       type: 'local',
       groupId: 'default',
       active: true,
@@ -194,7 +203,7 @@ export function App() {
     }
   };
 
-  // 切换分屏模式（单屏 / 左右双分屏 / 上下双分屏 / 四分屏），不足分屏数时自动补充本地终端会话
+  // Switch split mode, auto-filling empty slots with local terminals
   const handleChangeSplitLayout = (mode: SplitLayoutMode) => {
     setSplitLayout(mode);
     if (mode === 'single') {
@@ -205,7 +214,7 @@ export function App() {
     const targetCount = mode === 'grid-4' ? 4 : 2;
     const chosenIds: string[] = [];
 
-    // 优先保留当前激活会话与已在分屏中的有效会话
+    // Retain active session and valid sessions in existing panes
     if (activeSessions.some((s) => s.id === activeSessionId)) {
       chosenIds.push(activeSessionId);
     }
@@ -220,7 +229,7 @@ export function App() {
       }
     }
 
-    // 如果当前已打开会话数少于分屏格数，自动创建新的本地终端填满空缺分屏格
+    // If open sessions fewer than grid slots, auto-create local terminals to fill
     if (chosenIds.length < targetCount) {
       const missingCount = targetCount - chosenIds.length;
       const baseLocalCount = activeSessions.filter((s) => s.type === 'local').length;
@@ -229,7 +238,7 @@ export function App() {
         const newId = `local-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`;
         newLocals.push({
           id: newId,
-          name: `本地终端 #${baseLocalCount + i + 1}`,
+          name: `Local Terminal #${baseLocalCount + i + 1}`,
           type: 'local',
           groupId: 'default',
           active: true,
@@ -243,7 +252,7 @@ export function App() {
     setIsUnifiedCommandOpen(true);
   };
 
-  // 选择或聚焦指定会话（分屏模式下：若已在分屏中则直接聚焦，否则替换当前焦点分屏格）
+  // Select or focus session in split layout
   const handleFocusOrAssignSession = (sessionId: string) => {
     if (splitLayout !== 'single') {
       setSplitPaneIds((prev) => {
@@ -261,7 +270,7 @@ export function App() {
     setActiveSessionId(sessionId);
   };
 
-  // 当前所有处于可见视口中的会话 ID 列表
+  // List of session IDs currently visible in split viewport
   const visibleSessionIds = useMemo(() => {
     if (splitLayout === 'single') {
       return [activeSessionId];
@@ -269,13 +278,13 @@ export function App() {
     return splitPaneIds.filter((id) => activeSessions.some((s) => s.id === id));
   }, [splitLayout, activeSessionId, splitPaneIds, activeSessions]);
 
-  // 需求 3: 终端内右键菜单触发的向上下左右方向分屏
+  // Split screen triggered from terminal context menu
   const handleDirectionalSplit = (fromSessionId: string, direction: 'right' | 'down' | 'left' | 'up') => {
     const localCount = activeSessions.filter((s) => s.type === 'local').length + 1;
     const newId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const newLocal: Session = {
       id: newId,
-      name: `本地终端 #${localCount}`,
+      name: `Local Terminal #${localCount}`,
       type: 'local',
       groupId: 'default',
       active: true,
@@ -366,7 +375,7 @@ export function App() {
     }
   };
 
-  // 打开保存的会话（连接为活跃标签页）
+  // Open saved session as active tab
   const handleOpenSavedSession = (saved: SavedSession) => {
     const existing = activeSessions.find(
       (s) => s.name === saved.name && s.type === saved.type && s.host === saved.host && s.serialPort === saved.serialPort
@@ -404,7 +413,7 @@ export function App() {
     handleFocusOrAssignSession(newActiveId);
   };
 
-  // 在新标签页中强制打开会话
+  // Force open session in new tab
   const handleOpenSavedSessionInNewTab = (saved: SavedSession) => {
     const newActiveId = `active-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newActiveSession: Session = {
@@ -419,7 +428,7 @@ export function App() {
     handleFocusOrAssignSession(newActiveId);
   };
 
-  // 在指定分屏格中切换会话（支持切换到已打开会话或直接打开已保存的远程/本地会话）
+  // Switch session in specified split pane
   const handleSwitchPaneSession = (paneIndex: number, targetValue: string) => {
     if (targetValue === '__NEW_LOCAL__') {
       handleCreateLocalSession(paneIndex);
@@ -447,7 +456,7 @@ export function App() {
       return;
     }
 
-    // 切换到已打开的会话（若目标会话已在另一分屏格中，则互换两个分屏格的位置）
+    // Switch to open session (swap positions if already in another pane)
     setSplitPaneIds((prev) => {
       const next = [...prev];
       const existingIdx = next.indexOf(targetValue);
@@ -463,34 +472,34 @@ export function App() {
     setActiveSessionId(targetValue);
   };
 
-  // 打开指定分组下的全部会话
+  // Open all sessions in specified group
   const handleOpenAllGroupSessions = (groupId: string) => {
     const groupSess = savedSessions.filter((s) => s.groupId === groupId);
     groupSess.forEach((s) => handleOpenSavedSession(s));
   };
 
-  // 复制/克隆会话
+  // Duplicate / clone session
   const handleDuplicateSession = (saved: SavedSession) => {
     const { id, savedAt, ...rest } = saved;
     addSavedSession({
       ...rest,
-      name: `${saved.name} (副本)`,
+      name: `${saved.name} ${t('session_copy_suffix')}`,
     });
     setSavedSessions(getSavedSessions());
   };
 
-  // 关闭活跃标签页
+  // Close active tab
   const handleCloseActiveSession = (id: string) => {
-    // 通知后端停止对应会话的持久化流式监控子进程，避免后台残留
+    // Terminate background monitor child process for this session
     invoke('stop_session_monitor', { sessionId: id }).catch((err) => {
-      console.warn('关闭监控子进程失败:', err);
+      console.warn('Failed to stop monitor child process:', err);
     });
 
     if (activeSessions.length <= 1) {
-      // 若仅剩最后一个会话（如用户在唯一 SSH 会话中执行 exit），自动重置为默认本地终端
+      // Reset to default local terminal if last session exited
       const defaultLocal: Session = {
         id: `local-${Date.now()}`,
-        name: '本地终端 (PowerShell)',
+        name: 'Local Terminal (PowerShell)',
         type: 'local',
         groupId: 'default',
         active: true,
@@ -515,7 +524,7 @@ export function App() {
     });
   };
 
-  // 关闭除指定会话外的其他标签页
+  // Close other tabs except active
   const handleCloseOtherSessions = (keepId: string) => {
     activeSessions.forEach((s) => {
       if (s.id !== keepId) {
@@ -531,7 +540,7 @@ export function App() {
     }
   };
 
-  // 关闭右侧所有标签页
+  // Close all tabs to the right
   const handleCloseTabsToRight = (targetId: string) => {
     const targetIdx = activeSessions.findIndex((s) => s.id === targetId);
     if (targetIdx === -1 || targetIdx === activeSessions.length - 1) return;
@@ -550,7 +559,7 @@ export function App() {
     });
   };
 
-  // 克隆/复制标签页会话
+  // Clone tab session
   const handleDuplicateActiveTab = (session: Session) => {
     if (session.type === 'local') {
       handleCreateLocalSession();
@@ -569,7 +578,7 @@ export function App() {
     }
   };
 
-  // 在右侧分屏打开会话
+  // Open session in right split pane
   const handleOpenTabInRightSplit = (sessionId: string) => {
     if (splitLayout === 'single') {
       const other = activeSessions.find((s) => s.id !== sessionId);
@@ -581,7 +590,7 @@ export function App() {
         const newId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
         const newLocal: Session = {
           id: newId,
-          name: `本地终端 #${localCount}`,
+          name: `Local Terminal #${localCount}`,
           type: 'local',
           groupId: 'default',
           active: true,
@@ -604,7 +613,7 @@ export function App() {
     setActiveSessionId(sessionId);
   };
 
-  // 在下方分屏打开会话
+  // Open session in bottom split pane
   const handleOpenTabInDownSplit = (sessionId: string) => {
     if (splitLayout === 'single') {
       const other = activeSessions.find((s) => s.id !== sessionId);
@@ -616,7 +625,7 @@ export function App() {
         const newId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
         const newLocal: Session = {
           id: newId,
-          name: `本地终端 #${localCount}`,
+          name: `Local Terminal #${localCount}`,
           type: 'local',
           groupId: 'default',
           active: true,
@@ -639,7 +648,7 @@ export function App() {
     setActiveSessionId(sessionId);
   };
 
-  // 保存标签页重命名
+  // Save tab rename
   const handleSaveTabRename = (sessionId: string, newName: string) => {
     const trimmed = newName.trim();
     if (trimmed) {
@@ -650,7 +659,7 @@ export function App() {
     setEditingTabId(null);
   };
 
-  // 切换标签页宽度模式
+  // Toggle tab width mode
   const handleChangeTabWidthMode = (mode: TabWidthMode) => {
     setTabWidthMode(mode);
     try {
@@ -658,10 +667,16 @@ export function App() {
     } catch {}
   };
 
-  // 国际化自适应会话名称计算
+  // Localized session display name calculation
   const getSessionDisplayName = (name: string, type: Session['type']) => {
     if (type === 'local') {
-      if (name.includes('PowerShell') || name === '本地终端 (PowerShell)' || name === 'Local Terminal (PowerShell)') {
+      if (
+        name.includes('PowerShell') ||
+        name === '本地终端 (PowerShell)' ||
+        name === 'Local Terminal (PowerShell)' ||
+        name.includes('控制台') ||
+        name.includes('Console')
+      ) {
         return t('local_terminal_label');
       }
       if (name.startsWith('本地终端 #') || name.startsWith('Local Terminal #')) {
@@ -675,10 +690,160 @@ export function App() {
     return name;
   };
 
-  // 新建或更新会话表单提交
+  // Pointer-based Tab Drag and Drop with real-time horizontal mouse-following and smooth slot animation
+  const handleTabPointerDown = (e: React.PointerEvent<HTMLDivElement>, sessionId: string) => {
+    // Left click only
+    if (e.button !== 0) return;
+    if (editingTabId === sessionId) return;
+    if ((e.target as HTMLElement).closest('button, input')) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+
+    const tabBar = document.querySelector('[data-tab-bar="true"]') as HTMLElement | null;
+    if (!tabBar) return;
+
+    const tabEls = Array.from(tabBar.querySelectorAll<HTMLElement>('[data-tab-id]'));
+    if (tabEls.length <= 1) return;
+
+    const initialIndex = tabEls.findIndex((el) => el.getAttribute('data-tab-id') === sessionId);
+    if (initialIndex === -1) return;
+
+    const draggedEl = tabEls[initialIndex];
+    const initialRect = draggedEl.getBoundingClientRect();
+    const tabRects = tabEls.map((el) => el.getBoundingClientRect());
+    const slotCenters = tabRects.map((r) => r.left + r.width / 2);
+    const initialCenter = initialRect.left + initialRect.width / 2;
+    const tabGap = 4; // gap-1 in flex container
+
+    let isDragging = false;
+    let currentTargetIndex = initialIndex;
+
+    dragInfoRef.current = {
+      startX,
+      startY,
+      sessionId,
+      isDragging: false,
+    };
+
+    const handlePointerMove = (moveEvt: PointerEvent) => {
+      const deltaX = moveEvt.clientX - startX;
+      const deltaY = moveEvt.clientY - startY;
+
+      if (!isDragging) {
+        if (Math.hypot(deltaX, deltaY) > 4) {
+          isDragging = true;
+          if (dragInfoRef.current) {
+            dragInfoRef.current.isDragging = true;
+          }
+          setDraggedTabId(sessionId);
+          document.body.style.cursor = 'grabbing';
+          document.body.style.userSelect = 'none';
+        } else {
+          return;
+        }
+      }
+
+      // 1. Actively dragged tab horizontally follows the mouse pointer in real time
+      draggedEl.style.transform = `translate3d(${deltaX}px, 0, 0)`;
+      draggedEl.style.transition = 'none';
+      draggedEl.style.zIndex = '50';
+      draggedEl.style.pointerEvents = 'none';
+
+      // 2. Real-time visual center crossing detection for slot positioning
+      const currentCenter = initialCenter + deltaX;
+      let newTargetIndex = initialIndex;
+
+      if (currentCenter > initialCenter) {
+        // Dragging right: tab advances to index i when crossing tab i's center point
+        for (let i = initialIndex + 1; i < tabEls.length; i++) {
+          if (currentCenter > slotCenters[i]) {
+            newTargetIndex = i;
+          }
+        }
+      } else if (currentCenter < initialCenter) {
+        // Dragging left: tab retreats to index i when crossing tab i's center point
+        for (let i = initialIndex - 1; i >= 0; i--) {
+          if (currentCenter < slotCenters[i]) {
+            newTargetIndex = i;
+          }
+        }
+      }
+
+      // 3. Shift neighbor tabs smoothly to vacate or fill target slot
+      if (newTargetIndex !== currentTargetIndex) {
+        currentTargetIndex = newTargetIndex;
+      }
+
+      const shiftDistance = initialRect.width + tabGap;
+      for (let k = 0; k < tabEls.length; k++) {
+        if (k === initialIndex) continue;
+        const otherEl = tabEls[k];
+        let shift = 0;
+        if (currentTargetIndex > initialIndex) {
+          if (k > initialIndex && k <= currentTargetIndex) {
+            shift = -shiftDistance;
+          }
+        } else if (currentTargetIndex < initialIndex) {
+          if (k >= currentTargetIndex && k < initialIndex) {
+            shift = shiftDistance;
+          }
+        }
+        otherEl.style.transition = 'transform 180ms cubic-bezier(0.2, 0, 0, 1)';
+        otherEl.style.transform = shift === 0 ? '' : `translate3d(${shift}px, 0, 0)`;
+      }
+    };
+
+    const handlePointerUp = () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+
+      if (!isDragging) {
+        if (dragInfoRef.current) {
+          dragInfoRef.current.isDragging = false;
+        }
+        return;
+      }
+
+      // Immediately clear all inline transforms with zero post-release animation
+      tabEls.forEach((el) => {
+        el.style.transform = '';
+        el.style.transition = 'none';
+        el.style.zIndex = '';
+        el.style.pointerEvents = '';
+      });
+
+      // Commit state reorder immediately
+      if (currentTargetIndex !== initialIndex) {
+        setActiveSessions((prev) => {
+          const fromIndex = prev.findIndex((s) => s.id === sessionId);
+          if (fromIndex === -1 || fromIndex === currentTargetIndex) return prev;
+          const next = [...prev];
+          const [moved] = next.splice(fromIndex, 1);
+          next.splice(currentTargetIndex, 0, moved);
+          return next;
+        });
+      }
+
+      setDraggedTabId(null);
+      if (dragInfoRef.current) {
+        dragInfoRef.current.isDragging = false;
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+  };
+
+  // Handle new or edited session submit
   const handleSaveSessionModal = (sessionData: Omit<SavedSession, 'id' | 'savedAt'>, openImmediately: boolean = false) => {
     if (editingSession) {
-      // 编辑已有会话
+      // Edit existing session
       const updated: SavedSession = {
         ...sessionData,
         id: editingSession.id,
@@ -687,7 +852,7 @@ export function App() {
       updateSavedSession(updated);
       setSavedSessions(getSavedSessions());
 
-      // 查找是否已有打开中的对应活跃标签
+      // Check if active tab already open
       const existingActive = activeSessions.find(
         (s) =>
           s.id === editingSession.id ||
@@ -719,11 +884,11 @@ export function App() {
           setActiveSessionId(existingActive.id);
         }
       } else if (openImmediately) {
-        // 如果该已保存会话尚未打开且用户点击了“保存并连接”，立即打开为活跃标签并触发连接
+        // Open and connect immediately if user clicked Save & Connect
         handleOpenSavedSession(updated);
       }
     } else {
-      // 新建持久化会话
+      // Create persistent session
       const createdSaved = addSavedSession(sessionData);
       setSavedSessions(getSavedSessions());
 
@@ -734,7 +899,7 @@ export function App() {
     setEditingSession(null);
   };
 
-  // 动态更新会话连接状态 (红绿灯)：状态未变化时直接返回原数组引用，避免引发组件重渲染循环
+  // Update session connection status: return same array reference if unchanged to avoid re-renders
   const handleUpdateSessionStatus = useCallback((sessionId: string, status: Session['connectionStatus']) => {
     setActiveSessions((prev) => {
       const target = prev.find((s) => s.id === sessionId);
@@ -745,7 +910,7 @@ export function App() {
     });
   }, []);
 
-  // 动态同步会话在内存中的运行时凭据 (用户名/密码)，确保无密会话切换标签时绝不丢失登录态
+  // Synchronize in-memory credentials (username/password) across tabs without losing login state
   const handleUpdateSessionCredentials = useCallback((sessionId: string, user?: string, pass?: string) => {
     setActiveSessions((prev) =>
       prev.map((s) => {
@@ -759,7 +924,7 @@ export function App() {
     );
   }, []);
 
-  // Group operations（支持多级分组树）
+  // Group operations (supports multi-level hierarchical tree)
   const handleAddGroup = (name: string, parentId?: string | null) => {
     addGroup(name, parentId);
     setGroups(getSavedGroups());
@@ -809,7 +974,7 @@ export function App() {
         color: theme.ui.textColor,
       }}
     >
-      {/* 顶部单独一栏经典菜单栏 (Dedicated Classic Menu Bar) */}
+      {/* Dedicated Classic Menu Bar */}
       <div
         onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
         className={`relative h-8 border-b flex items-center justify-between px-3 select-none flex-shrink-0 ${
@@ -829,7 +994,7 @@ export function App() {
 
           <div className="h-3 w-px bg-slate-800/80 mr-1" />
 
-          {/* 1. 会话 (S) */}
+          {/* 1. Session (S) */}
           <div className="relative">
             <button
               type="button"
@@ -939,7 +1104,7 @@ export function App() {
             )}
           </div>
 
-          {/* 2. 视图 (V) */}
+          {/* 2. View (V) */}
           <div className="relative">
             <button
               type="button"
@@ -1066,7 +1231,7 @@ export function App() {
             )}
           </div>
 
-          {/* 3. 设置 (O) */}
+          {/* 3. Settings (O) */}
           <div className="relative">
             <button
               type="button"
@@ -1119,7 +1284,7 @@ export function App() {
             )}
           </div>
 
-          {/* 4. 帮助 (H) */}
+          {/* 4. Help (H) */}
           <div className="relative">
             <button
               type="button"
@@ -1170,9 +1335,9 @@ export function App() {
           </div>
         </div>
 
-        {/* 右侧：代码片段、分屏下拉切换器 & 统一命令同步广播按钮 */}
+        {/* Right: Snippets, Split dropdown, and Unified Command Broadcast */}
         <div className="flex items-center gap-2">
-          {/* 常用运维代码片段按钮（原语言切换位置，移至此处，采用沉稳优雅的蓝靛配色，不使用刺眼黄色） */}
+          {/* Ops Snippets button */}
           <button
             type="button"
             onClick={() => setIsSnippetsOpen(true)}
@@ -1187,7 +1352,7 @@ export function App() {
             <span className="font-medium">{t('snippets')}</span>
           </button>
 
-          {/* 分屏布局下拉选择器 */}
+          {/* Split layout dropdown */}
           <div className="relative" ref={splitDropdownRef}>
             <button
               type="button"
@@ -1197,7 +1362,7 @@ export function App() {
                   ? 'bg-indigo-600/20 text-indigo-300 border-indigo-500/50 hover:bg-indigo-600/30 shadow-xs'
                   : 'bg-[#0b0f19] text-slate-300 border-slate-800 hover:text-white hover:bg-slate-800/70'
               }`}
-              title="切换终端分屏布局（单屏 / 左右分屏 / 上下分屏 / 四分屏）"
+              title={t('split_screen')}
             >
               {splitLayout === 'single' && <Square className="w-3 h-3 text-slate-400" />}
               {splitLayout === 'split-h' && <Columns className="w-3 h-3 text-indigo-400" />}
@@ -1310,7 +1475,7 @@ export function App() {
                 ? 'bg-indigo-600 text-white border-indigo-500 font-medium shadow-xs'
                 : 'bg-[#0b0f19] text-indigo-300 border-indigo-500/40 hover:bg-indigo-500/15'
             }`}
-            title="开启/关闭多会话统一命令同步执行栏（支持 {{变量}} 模板输入）"
+            title={t('unified_bar')}
           >
             <Layers className="w-3 h-3" />
             <span>{t('unified_bar')}</span>
@@ -1318,9 +1483,9 @@ export function App() {
         </div>
       </div>
 
-      {/* 主体工作区：左侧侧边栏 + 右侧主工作区 */}
+      {/* Main workspace: Left sidebar + Right workspace */}
       <div className="flex-1 flex overflow-hidden">
-        {/* 左侧侧边栏：多分组、账号管理与会话树 */}
+        {/* Left sidebar: multi-group session tree */}
         <Sidebar
           activeSessions={activeSessions}
           activeSessionId={activeSessionId}
@@ -1352,10 +1517,11 @@ export function App() {
           isAiEnabled={aiConfig.enabled}
         />
 
-        {/* 右侧主工作区 */}
+        {/* Right main workspace */}
         <div className="flex-1 flex flex-col h-full overflow-hidden">
-          {/* 顶部标签栏：全宽独占显示所有打开的会话标签，再无右上角按钮挤压空间 */}
+          {/* Top tab bar: full-width display of all open session tabs */}
           <div
+            data-tab-bar="true"
             onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
             className="h-9 border-b flex items-center px-2 gap-1 overflow-x-auto select-none flex-shrink-0"
             style={{
@@ -1368,7 +1534,7 @@ export function App() {
               const isInSplit = splitLayout !== 'single' && visibleSessionIds.includes(session.id);
               const isEditing = editingTabId === session.id;
 
-              // 动态宽度样式适配
+              // Dynamic tab width styling
               const widthClass =
                 tabWidthMode === 'compact'
                   ? 'w-[130px] flex-shrink-0'
@@ -1381,7 +1547,12 @@ export function App() {
               return (
                 <div
                   key={session.id}
-                  onClick={() => handleFocusOrAssignSession(session.id)}
+                  data-tab-id={session.id}
+                  onPointerDown={(e) => handleTabPointerDown(e, session.id)}
+                  onClick={() => {
+                    if (dragInfoRef.current?.isDragging) return;
+                    handleFocusOrAssignSession(session.id);
+                  }}
                   onDoubleClick={() => {
                     setEditingTabId(session.id);
                     setEditingTabName(session.name);
@@ -1395,12 +1566,14 @@ export function App() {
                       session,
                     });
                   }}
-                  className={`group relative flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-md text-xs cursor-pointer transition-all border ${widthClass} ${
-                    isActive
-                      ? 'shadow-sm font-medium'
+                  className={`group relative flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-md text-xs cursor-pointer select-none border ${widthClass} ${
+                    draggedTabId === session.id
+                      ? 'z-50 shadow-2xl border-indigo-400 bg-indigo-600/40 text-white cursor-grabbing transition-none'
+                      : isActive
+                      ? 'shadow-sm font-medium transition-colors duration-150'
                       : isInSplit
-                      ? 'border-slate-700/70'
-                      : 'border-transparent hover:bg-slate-800/40 hover:text-slate-200'
+                      ? 'border-slate-700/70 transition-colors duration-150'
+                      : 'border-transparent hover:bg-slate-800/40 hover:text-slate-200 transition-colors duration-150'
                   }`}
                   style={
                     isActive
@@ -1420,7 +1593,7 @@ export function App() {
                           opacity: 0.75,
                         }
                   }
-                  title={`${session.name} (${t('shortcuts')}: 双击重命名，右键打开菜单)`}
+                  title={`${getSessionDisplayName(session.name, session.type)} (${t('shortcuts')}: ${lang === 'zh-CN' ? '双击重命名，右键打开菜单，按住可拖动排序' : 'double-click to rename, right-click for menu, drag to reorder'})`}
                 >
                   <div className="flex items-center gap-1.5 truncate flex-1 min-w-0">
                     <span
@@ -1437,14 +1610,14 @@ export function App() {
                       }`}
                       title={
                         session.type === 'local'
-                          ? '本地终端 (已就绪)'
+                          ? t('session_status_local_ready')
                           : session.connectionStatus === 'connected'
-                          ? '已连接 (在线)'
+                          ? t('session_status_connected')
                           : session.connectionStatus === 'connecting'
-                          ? '正在连接...'
+                          ? t('session_status_connecting')
                           : session.connectionStatus === 'error'
-                          ? '连接异常 / 断开'
-                          : '未连接'
+                          ? t('session_status_error')
+                          : t('session_status_disconnected')
                       }
                     />
                     {getSessionIcon(session.type)}
@@ -1493,7 +1666,7 @@ export function App() {
               );
             })}
 
-            {/* 用户明确要求的还原按钮：会话标签页后面紧跟的 + 本地 与 + 远程 按钮 */}
+            {/* + Local and + Remote session tab action buttons */}
             <div className="flex items-center gap-1 ml-1 flex-shrink-0">
               <button
                 type="button"
@@ -1529,7 +1702,7 @@ export function App() {
             </div>
           </div>
 
-          {/* 统一命令广播与变量输入栏（支持本地终端与远程会话同时执行命令） */}
+          {/* Unified command broadcast bar */}
           <UnifiedCommandBar
             isOpen={isUnifiedCommandOpen}
             onClose={() => setIsUnifiedCommandOpen(false)}
@@ -1538,7 +1711,7 @@ export function App() {
             activeSessionId={activeSessionId}
           />
 
-          {/* 终端视口：所有已打开的会话保持在 DOM 中，切换标签或切换分屏布局时仅改变 CSS Grid 与 order，绝不卸载任何会话实例！ */}
+          {/* Terminal viewport: all active sessions remain mounted in DOM */}
           <div
             className={`flex-1 relative overflow-hidden ${
               splitLayout === 'single'
@@ -1581,7 +1754,7 @@ export function App() {
                         }`
                   }
                 >
-                  {/* 分屏模式下每个分屏窗格顶部的快速切换控制条 */}
+                  {/* Fast switch control bar atop each split pane */}
                   {splitLayout !== 'single' && isVisible && (
                     <div
                       onContextMenu={(e) => {
@@ -1636,7 +1809,7 @@ export function App() {
                           type="button"
                           onClick={() => handleCreateLocalSession(paneIndex)}
                           className="px-1.5 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 text-emerald-400 text-[10px] transition-colors"
-                          title="在此分屏格新建一个本地终端"
+                          title={lang === 'zh-CN' ? '在此分屏格新建一个本地终端' : 'Create new local terminal in this pane'}
                         >
                           +{t('local_terminal')}
                         </button>
@@ -1647,7 +1820,7 @@ export function App() {
                             setSplitLayout('single');
                           }}
                           className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
-                          title="最大化此分屏窗格为单屏"
+                          title={t('terminal_restore_single')}
                         >
                           <Maximize2 className="w-3 h-3" />
                         </button>
@@ -1676,7 +1849,7 @@ export function App() {
         </div>
       </div>
 
-      {/* 弹窗：新建 / 编辑会话 */}
+      {/* Modal: New / Edit Session */}
       <NewSessionModal
         isOpen={isNewSessionOpen}
         onClose={() => {
@@ -1690,7 +1863,7 @@ export function App() {
         savedSessions={savedSessions}
       />
 
-      {/* 弹窗：大模型与全局设置 */}
+      {/* Modal: LLM and Global Settings */}
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
@@ -1704,13 +1877,13 @@ export function App() {
         }}
       />
 
-      {/* 弹窗：快捷键说明 */}
+      {/* Modal: Shortcuts */}
       <ShortcutsModal
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
       />
 
-      {/* 弹窗：关于软件 */}
+      {/* Modal: About */}
       <AboutModal
         isOpen={isAboutOpen}
         onClose={() => setIsAboutOpen(false)}
@@ -1720,26 +1893,26 @@ export function App() {
         }}
       />
 
-      {/* 弹窗：软件在线更新 */}
+      {/* Modal: Update */}
       <UpdateModal
         isOpen={isUpdateOpen}
         onClose={() => setIsUpdateOpen(false)}
       />
 
-      {/* 弹窗：会话与凭据加密备份 */}
+      {/* Modal: Encrypted Backup */}
       <BackupModal
         isOpen={isBackupOpen}
         onClose={() => setIsBackupOpen(false)}
       />
 
-      {/* 弹窗：会话日志记录 */}
+      {/* Modal: Session Logs */}
       <SessionLogsModal
         isOpen={sessionLogsState.isOpen}
         session={sessionLogsState.session}
         onClose={() => setSessionLogsState({ isOpen: false, session: null })}
       />
 
-      {/* 弹窗：常用运维代码片段库 */}
+      {/* Modal: Ops Snippets Library */}
       <SnippetsModal
         isOpen={isSnippetsOpen}
         onClose={() => setIsSnippetsOpen(false)}
@@ -1761,7 +1934,7 @@ export function App() {
         }}
       />
 
-      {/* 标签页专用右键菜单 */}
+      {/* Tab context menu */}
       {tabContextMenu && (
         <div
           className="fixed inset-0 z-50"
@@ -1781,15 +1954,15 @@ export function App() {
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            {/* 标签页名称 */}
+            {/* Tab name */}
             <div className="px-3 py-1.5 border-b border-slate-700/50 mb-1 flex items-center justify-between">
               <span className="font-semibold text-slate-300 truncate max-w-[170px]">
-                {tabContextMenu.session.name}
+                {getSessionDisplayName(tabContextMenu.session.name, tabContextMenu.session.type)}
               </span>
               <span className="text-[10px] text-slate-500 uppercase">{tabContextMenu.session.type}</span>
             </div>
 
-            {/* 重命名 */}
+            {/* Rename */}
             <button
               type="button"
               onClick={() => {
@@ -1803,7 +1976,7 @@ export function App() {
               <span>{t('tab_menu_rename')}</span>
             </button>
 
-            {/* 克隆 / 复制 */}
+            {/* Clone / Duplicate */}
             <button
               type="button"
               onClick={() => {
@@ -1816,7 +1989,7 @@ export function App() {
               <span>{t('tab_menu_duplicate')}</span>
             </button>
 
-            {/* 在右侧分屏打开 */}
+            {/* Open in Right Split */}
             <button
               type="button"
               onClick={() => {
@@ -1829,7 +2002,7 @@ export function App() {
               <span>{t('tab_menu_split_right')}</span>
             </button>
 
-            {/* 在下方分屏打开 */}
+            {/* Open in Down Split */}
             <button
               type="button"
               onClick={() => {
@@ -1842,7 +2015,7 @@ export function App() {
               <span>{t('tab_menu_split_down')}</span>
             </button>
 
-            {/* 查看此会话日志 */}
+            {/* View Session Logs */}
             <button
               type="button"
               onClick={() => {
@@ -1855,7 +2028,7 @@ export function App() {
               <span>{t('tab_menu_logs')}</span>
             </button>
 
-            {/* 复制连接信息 */}
+            {/* Copy Connection Info */}
             <button
               type="button"
               onClick={() => {
@@ -1871,10 +2044,10 @@ export function App() {
               <span>{t('tab_menu_copy_info')}</span>
             </button>
 
-            {/* 分割线 */}
+            {/* Divider */}
             <div className="h-px bg-slate-700/60 my-1" />
 
-            {/* 标签宽度调节子项 */}
+            {/* Tab width adjustment */}
             <div className="px-3 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
               {t('tab_menu_width_adjust')}
             </div>
@@ -1903,10 +2076,10 @@ export function App() {
               ))}
             </div>
 
-            {/* 分割线 */}
+            {/* Divider */}
             <div className="h-px bg-slate-700/60 my-1" />
 
-            {/* 关闭此标签页 */}
+            {/* Close Tab */}
             <button
               type="button"
               onClick={() => {
@@ -1919,7 +2092,7 @@ export function App() {
               <span>{t('tab_menu_close')}</span>
             </button>
 
-            {/* 关闭其他标签页 */}
+            {/* Close Other Tabs */}
             {activeSessions.length > 1 && (
               <button
                 type="button"
@@ -1934,7 +2107,7 @@ export function App() {
               </button>
             )}
 
-            {/* 关闭右侧所有标签页 */}
+            {/* Close Tabs to the Right */}
             {activeSessions.findIndex((s) => s.id === tabContextMenu.session.id) < activeSessions.length - 1 && (
               <button
                 type="button"

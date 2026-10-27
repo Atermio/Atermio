@@ -46,7 +46,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
 
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // 计算当前选中的目标会话列表
+  // Calculate target session list
   const targetSessions = useMemo(() => {
     if (targetScope === 'all') {
       return activeSessions;
@@ -59,7 +59,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
     return custom.length > 0 ? custom : activeSessions.filter((s) => visibleSessionIds.includes(s.id));
   }, [activeSessions, visibleSessionIds, activeSessionId, targetScope, customSelectedIds]);
 
-  // 自动解析命令模板中的 {{var}} 或 ${var} 变量（排除内置动态变量 HOST / USER / NAME）
+  // Parse variables {{var}} or ${var} from template (excluding built-in variables HOST / USER / NAME)
   const extractedVars = useMemo(() => {
     const vars: string[] = [];
     const regex = /\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}|\$\{\s*([a-zA-Z0-9_-]+)\s*\}/g;
@@ -73,7 +73,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
     return vars;
   }, [commandTemplate]);
 
-  // 为指定会话渲染替换变量后的最终命令
+  // Render resolved command for specific session
   const resolveCommandForSession = (sess: Session): string => {
     return commandTemplate.replace(
       /\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}|\$\{\s*([a-zA-Z0-9_-]+)\s*\}/g,
@@ -101,7 +101,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
     );
   };
 
-  // 插入变量占位符到光标处
+  // Insert variable placeholder at current cursor
   const handleInsertVariable = (varToken: string) => {
     const el = inputRef.current;
     const tokenText = `{{${varToken}}}`;
@@ -131,7 +131,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
     });
   };
 
-  // 触发多会话同时执行
+  // Dispatch broadcast command to multiple sessions
   const handleBroadcastExecute = () => {
     const trimmed = commandTemplate.trim();
     if (!trimmed || targetSessions.length === 0) return;
@@ -187,7 +187,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
 
   return (
     <div className="bg-[#0d1322] border-b border-indigo-500/30 px-3 py-2.5 shadow-lg select-none z-20">
-      {/* 顶部控制行：作用范围选择 + 快捷变量插入 */}
+      {/* Top control row: scope selection + variable insertion */}
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
         <div className="flex items-center gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-300 bg-indigo-500/15 border border-indigo-500/30 px-2 py-1 rounded-md">
@@ -195,7 +195,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
             <span>{t('broadcast_title')}</span>
           </div>
 
-          {/* 范围切换按钮 */}
+          {/* Scope buttons */}
           <div className="flex items-center bg-[#090d16] p-0.5 rounded-md border border-slate-800 text-[11px]">
             <button
               type="button"
@@ -237,7 +237,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
             </button>
           </div>
 
-          {/* 会话勾选胶囊 */}
+          {/* Session selection capsules */}
           <div className="flex items-center gap-1 flex-wrap">
             {activeSessions.map((sess) => {
               const isSelected = targetSessions.some((t) => t.id === sess.id);
@@ -270,7 +270,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
           </div>
         </div>
 
-        {/* 右侧：插入变量快捷按钮 & 关闭 */}
+        {/* Right: shortcut variable insertion & close */}
         <div className="flex items-center gap-1.5">
           <span className="text-[11px] text-slate-400 flex items-center gap-1">
             <Variable className="w-3.5 h-3.5 text-amber-400" />
@@ -311,7 +311,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
         </div>
       </div>
 
-      {/* 主命令输入行 */}
+      {/* Main command input row */}
       <div className="flex items-center gap-2">
         <div className="flex-1 flex items-center bg-[#070a12] border border-slate-700/80 focus-within:border-indigo-500 rounded-lg px-3 py-1.5">
           <Sparkles className="w-3.5 h-3.5 text-indigo-400 mr-2 flex-shrink-0" />
@@ -348,7 +348,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
         </button>
       </div>
 
-      {/* 动态变量输入面板：当命令中包含 {{变量名}} 或 ${变量名} 时自动展开 */}
+      {/* Dynamic variable input panel */}
       {extractedVars.length > 0 && (
         <div className="mt-2 pt-2 border-t border-slate-800/80">
           <div className="flex items-center justify-between mb-1.5">
@@ -372,7 +372,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
           </div>
 
           {!perSessionVarMode ? (
-            /* 统一变量赋值模式 */
+            /* Unified variable mode */
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
               {extractedVars.map((varName) => (
                 <div
@@ -399,7 +399,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
               ))}
             </div>
           ) : (
-            /* 按各会话独立赋值模式 */
+            /* Per-session variable mode */
             <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
               {targetSessions.map((sess) => (
                 <div
@@ -448,7 +448,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
             </div>
           )}
 
-          {/* 实时解析预览 */}
+          {/* Real-time resolve preview */}
           {showPreview && (
             <div className="mt-2 bg-[#070a12] border border-slate-800 rounded-md p-2 space-y-1 max-h-32 overflow-y-auto">
               <div className="text-[10px] text-slate-400 mb-1">{t('broadcast_actual_preview')}</div>

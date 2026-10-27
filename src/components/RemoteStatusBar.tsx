@@ -54,11 +54,11 @@ interface SystemMetrics {
   net_download_speed: string;
 }
 
-// 针对不同操作系统类型输出专属原生品牌图标
+// Render native branded OS icon based on detected OS
 const getOsIcon = (osName: string) => {
   const lower = (osName || '').toLowerCase();
   if (lower.includes('ubuntu')) {
-    // Ubuntu 经典橙色白圈三节点标志
+    // Ubuntu classic orange logo
     return (
       <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
         <circle cx="12" cy="12" r="10" fill="#E95420" />
@@ -71,7 +71,7 @@ const getOsIcon = (osName: string) => {
     );
   }
   if (lower.includes('debian')) {
-    // Debian 经典绛红螺旋图标
+    // Debian crimson swirl logo
     return (
       <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
         <circle cx="12" cy="12" r="10" fill="#A80030" />
@@ -80,7 +80,7 @@ const getOsIcon = (osName: string) => {
     );
   }
   if (lower.includes('centos') || lower.includes('red hat') || lower.includes('rhel') || lower.includes('rocky') || lower.includes('alma')) {
-    // Red Hat / CentOS 品牌红方标
+    // Red Hat / CentOS logo
     return (
       <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
         <rect width="20" height="20" x="2" y="2" rx="4" fill="#EE0000" />
@@ -90,7 +90,7 @@ const getOsIcon = (osName: string) => {
     );
   }
   if (lower.includes('alpine')) {
-    // Alpine 经典深蓝雪山顶标
+    // Alpine blue mountain logo
     return (
       <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
         <rect width="20" height="20" x="2" y="2" rx="4" fill="#0D597F" />
@@ -99,7 +99,7 @@ const getOsIcon = (osName: string) => {
     );
   }
   if (lower.includes('arch')) {
-    // Arch Linux 极简天蓝尖角折线
+    // Arch Linux blue arch logo
     return (
       <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
         <rect width="20" height="20" x="2" y="2" rx="4" fill="#1793D1" />
@@ -108,7 +108,7 @@ const getOsIcon = (osName: string) => {
     );
   }
   if (lower.includes('fedora')) {
-    // Fedora 经典深蓝图标
+    // Fedora blue logo
     return (
       <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
         <circle cx="12" cy="12" r="10" fill="#294172" />
@@ -117,7 +117,7 @@ const getOsIcon = (osName: string) => {
     );
   }
   if (lower.includes('windows')) {
-    // Windows 四色微蓝视窗网格
+    // Windows grid logo
     return (
       <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
         <path d="M3 5.5 L10.5 4.5 V11 H3 Z M11.5 4.3 L21 3 V11 H11.5 Z M3 12 H10.5 V18.5 L3 17.5 Z M11.5 12 H21 V20 L11.5 18.7 Z" fill="#00A4EF" />
@@ -125,14 +125,14 @@ const getOsIcon = (osName: string) => {
     );
   }
   if (lower.includes('mac') || lower.includes('darwin') || lower.includes('apple')) {
-    // Apple macOS 银白苹果标
+    // Apple macOS logo
     return (
       <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
         <path d="M18.7 15.3 C 18 16.3 17.3 17.4 16 17.4 C 14.8 17.4 14.4 16.7 13 16.7 C 11.6 16.7 11.2 17.4 10 17.4 C 8.7 17.4 8 16.2 7.3 15.2 C 5.8 13.1 4.7 9.8 6.2 7.2 C 7 5.9 8.3 5.1 9.8 5.1 C 11 5.1 11.8 5.8 12.7 5.8 C 13.5 5.8 14.2 5.1 15.6 5.1 C 16.9 5.1 18 5.7 18.8 6.7 C 16.4 8.1 16.9 11.7 19.3 12.6 C 18.8 13.7 18.2 14.6 17.5 15.5 M14.8 4.7 C 15.3 4.1 15.7 3.2 15.6 2.3 C 14.8 2.3 13.8 2.9 13.3 3.5 C 12.8 4 12.4 5 12.5 5.9 C 13.4 6 14.3 5.3 14.8 4.7 Z" fill="#E2E8F0" />
       </svg>
     );
   }
-  // Linux 通用经典企鹅 Tux 图标
+  // Generic Linux Tux penguin icon
   return (
     <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
       <ellipse cx="12" cy="14" rx="6" ry="7" fill="#F8FAFC" stroke="#0F172A" strokeWidth="1.5" />
@@ -146,7 +146,7 @@ const getOsIcon = (osName: string) => {
   );
 };
 
-// 生成 MobaXterm 风格平滑折线波形与填充区域路径
+// Generate MobaXterm-style smooth sparkline path and area fill
 const generateSparklinePaths = (data: number[], width: number, height: number, padding = 2) => {
   if (data.length === 0) return { linePath: '', areaPath: '', lastX: 0, lastY: height / 2 };
 
@@ -268,7 +268,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     onDisconnectedRef.current = onSessionDisconnected;
   }, [session, runtimeUser, runtimePassword, onUpdateSessionStatus, onHostnameDetected, onSessionDisconnected]);
 
-  // 会话切换时重置指标和波形历史
+  // Reset metrics and sparkline history on session switch
   useEffect(() => {
     setMetrics(null);
     setCpuHistory([]);
@@ -278,7 +278,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
 
   const fetchMetrics = useCallback(async () => {
     const curSession = sessionRef.current;
-    // 仅在本地或 SSH 终端环境查询系统资源信息
+    // Query system metrics only for local or SSH sessions
     if (curSession.type !== 'ssh' && curSession.type !== 'local') {
       return;
     }
@@ -286,7 +286,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     const effectiveUser = runtimeUserRef.current || curSession.user;
     const effectivePass = runtimePasswordRef.current || curSession.password;
 
-    // 远程 SSH 若未配置用户名或密码（且非私钥认证），等待用户在终端内完成交互式登录后再开启后台探测
+    // If remote SSH lacks credentials, wait until interactive login completes before probing
     if (curSession.type === 'ssh' && (!effectiveUser || (curSession.authType !== 'key' && !effectivePass))) {
       return;
     }
@@ -327,10 +327,10 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           return Array(16).fill(res.cpu_usage);
         }
         const next = [...prev, res.cpu_usage];
-        return next.slice(-24); // 保留最近 24 个采样点 (~48秒)
+        return next.slice(-24); // Keep last 24 sample points (~48s)
       });
       setFetchError(null);
-      if (curSession.type === 'local' || (res.uptime !== '连接中' && res.cpu_cores > 0 && !res.os_name.includes('就绪'))) {
+      if (curSession.type === 'local' || ((res.uptime !== '连接中' && res.uptime !== 'Connecting') && res.cpu_cores > 0 && !res.os_name.includes('就绪') && !res.os_name.includes('Ready'))) {
         hadConnectedOnceRef.current = true;
         onUpdateStatusRef.current?.('connected');
       } else {
@@ -338,11 +338,11 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       }
     } catch (err) {
       const errStr = String(err);
-      if (errStr.includes('正在连接远程主机')) {
+      if (errStr.includes('正在连接远程主机') || errStr.includes('Connecting')) {
         onUpdateStatusRef.current?.('connecting');
         return;
       }
-      console.warn('获取系统监控状态超时或会话断开:', err);
+      console.warn('System metrics polling timeout or disconnected:', err);
       setFetchError(errStr);
       if (curSession.type !== 'local') {
         onUpdateStatusRef.current?.('error');
@@ -357,18 +357,20 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
   useEffect(() => {
     setFetchError(null);
     fetchMetrics();
-    // 采用稳定 2.0 秒心跳节拍，配合底层 EMA 指数平滑与死区防抖，杜绝数值高频跳变
+    // 2.0s polling interval with EMA smoothing
     const interval = setInterval(fetchMetrics, 2000);
     return () => clearInterval(interval);
   }, [session.id, session.type, session.host, session.connectNonce, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics]);
 
-  // 如果连接中断或探测失败，展示明确的告警栏并联动红灯提示
+  // If connection broken, display warning bar
   if (fetchError) {
     return (
       <div className="h-7 bg-[#140b10] border-t border-rose-900/60 px-3 flex items-center justify-between text-[11px] text-rose-300 font-mono select-none flex-shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <AlertTriangle className="w-3.5 h-3.5 text-rose-400 animate-pulse flex-shrink-0" />
-          <span className="font-medium text-rose-200 flex-shrink-0">远程会话已超时或连接断开</span>
+          <span className="font-medium text-rose-200 flex-shrink-0">
+            {lang === 'zh-CN' ? '远程会话已超时或连接断开' : 'Remote session timed out or disconnected'}
+          </span>
           <span className="text-rose-400/80 text-[10px] hidden sm:inline truncate max-w-[320px]">
             [{fetchError}]
           </span>
@@ -383,10 +385,10 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
             }
           }}
           className="flex items-center gap-1 px-2.5 py-0.5 rounded bg-rose-950/90 hover:bg-rose-800 border border-rose-500 text-rose-100 text-xs font-medium cursor-pointer transition-colors shadow-xs flex-shrink-0"
-          title="点击立即手动重连远程服务器"
+          title={lang === 'zh-CN' ? '点击立即手动重连远程服务器' : 'Click to reconnect remote server'}
         >
           <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-          <span>手动重连</span>
+          <span>{lang === 'zh-CN' ? '手动重连' : 'Reconnect'}</span>
         </button>
       </div>
     );
@@ -397,14 +399,14 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       <div className="h-7 bg-[#080d1a] border-t border-slate-800/80 px-3 flex items-center justify-between text-[11px] text-slate-400 font-mono select-none flex-shrink-0">
         <div className="flex items-center gap-2">
           <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-          <span>正在探针远程系统运行状态...</span>
+          <span>{lang === 'zh-CN' ? '正在探针远程系统运行状态...' : 'Probing remote system status...'}</span>
         </div>
         <RefreshCw className="w-3 h-3 animate-spin text-slate-500" />
       </div>
     );
   }
 
-  // 计算 CPU 历史峰值、平均值与波形路径
+  // Calculate CPU peak, average, and sparkline path
   const cpuValues = cpuHistory.length > 0 ? cpuHistory : [metrics.cpu_usage];
   const cpuPeak = Math.max(...cpuValues);
   const cpuAvg = cpuValues.reduce((a, b) => a + b, 0) / cpuValues.length;
@@ -418,7 +420,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       ? { stroke: '#f59e0b', dot: '#fde68a', text: 'text-amber-400' }
       : { stroke: '#06b6d4', dot: '#a5f3fc', text: 'text-cyan-400' };
 
-  // 内存颜色阈值
+  // Memory color thresholds
   const memColor =
     metrics.memory_percent > 85
       ? 'bg-rose-500'
@@ -426,7 +428,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       ? 'bg-amber-500'
       : 'bg-emerald-500';
 
-  // 磁盘颜色阈值
+  // Disk color thresholds
   const diskColor =
     metrics.disk_percent > 85
       ? 'bg-rose-500'
@@ -447,9 +449,9 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         borderColor: theme.ui.borderColor,
       }}
     >
-      {/* 内部横向可滚动容器：保留横向滚动条 (overflow-x-auto) 并坚决禁止纵向滚动条 (overflow-y-hidden) */}
+      {/* Horizontal scrollable container (overflow-x-auto, no vertical scroll) */}
       <div className="w-full h-full px-3 flex items-center justify-between whitespace-nowrap overflow-x-auto overflow-y-hidden custom-scrollbar gap-4">
-        {/* 1. 系统版本：专属系统图标 */}
+        {/* 1. OS version with brand icon */}
         <div
           data-trigger="os"
           className="flex items-center gap-1.5 flex-shrink-0 cursor-pointer group py-0.5"
@@ -465,7 +467,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           </span>
         </div>
 
-        {/* 2. CPU 使用率：MobaXterm 风格波形图与实时动态折线 */}
+        {/* 2. CPU usage: MobaXterm-style sparkline */}
         <div
           data-trigger="cpu"
           className="flex items-center gap-1.5 flex-shrink-0 cursor-pointer group py-0.5"
@@ -480,7 +482,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           </span>
           <span className="text-slate-500 text-[10px]">[{metrics.cpu_cores} {lang === 'zh-CN' ? '核' : 'Cores'}]</span>
 
-          {/* MobaXterm 迷你实时折线波形图 */}
+          {/* Mini real-time sparkline */}
           <div className="relative w-16 h-[18px] bg-slate-950/90 border border-slate-800 group-hover:border-cyan-500/50 rounded overflow-hidden flex items-center shadow-inner transition-colors ml-0.5">
             <svg className="w-full h-full" viewBox="0 0 64 18" preserveAspectRatio="none">
               <defs>
@@ -516,7 +518,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           </div>
         </div>
 
-        {/* 3. 内存 (RAM) */}
+        {/* 3. RAM memory */}
         <div className="flex items-center gap-1.5 flex-shrink-0 tabular-nums">
           <Activity className="w-3.5 h-3.5 text-emerald-400" />
           <span className="text-slate-400">{t('mem_label')}:</span>
@@ -532,7 +534,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           </div>
         </div>
 
-        {/* 4. 磁盘 (Disk) */}
+        {/* 4. Disk */}
         <div
           data-trigger="disk"
           className="flex items-center gap-1.5 flex-shrink-0 tabular-nums cursor-pointer group py-0.5"
@@ -554,8 +556,8 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           </div>
         </div>
 
-        {/* 5. 实时网络上传与下载流量 */}
-        <div className="flex items-center gap-2 flex-shrink-0" title={`网络主机: ${metrics.ip}`}>
+        {/* 5. Real-time network upload & download */}
+        <div className="flex items-center gap-2 flex-shrink-0" title={lang === 'zh-CN' ? `网络主机: ${metrics.ip}` : `Network Host: ${metrics.ip}`}>
           <span className="text-slate-400">{t('net_label')}:</span>
           <div className="flex items-center gap-1.5 text-slate-200">
             <span className="flex items-center gap-0.5 text-cyan-400 font-semibold" title={lang === 'zh-CN' ? '实时上传流量' : 'Upload'}>
@@ -569,7 +571,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           </div>
         </div>
 
-        {/* 6. Uptime 与刷新按钮 */}
+        {/* 6. Uptime & refresh button */}
         <div className="flex items-center gap-2 flex-shrink-0">
           <div className="flex items-center gap-1">
             <Clock className="w-3.5 h-3.5 text-purple-400" />
@@ -586,7 +588,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         </div>
       </div>
 
-      {/* 挂载在外层 overflow-visible 容器的悬浮详情窗：既不受内部 overflow-x-auto 滚动条裁切，又支持鼠标移入划词复制与滚动 */}
+      {/* Floating details popover mounted outside horizontal scroller */}
       {showOsTooltip && (
         <div
           style={{ left: `${osPopupLeft}px` }}
@@ -606,7 +608,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                 onClick={(e) =>
                   handleCopyText(
                     'os',
-                    `系统版本: ${metrics.os_name}\n系统内核: ${metrics.os_kernel || 'Linux Kernel'}\n主机名称: ${metrics.hostname || '-'}\n主机地址: ${metrics.ip || session.host || '127.0.0.1'}`,
+                    lang === 'zh-CN' ? `系统版本: ${metrics.os_name}\n系统内核: ${metrics.os_kernel || 'Linux Kernel'}\n主机名称: ${metrics.hostname || '-'}\n主机地址: ${metrics.ip || session.host || '127.0.0.1'}` : `OS: ${metrics.os_name}\nKernel: ${metrics.os_kernel || 'Linux Kernel'}\nHostname: ${metrics.hostname || '-'}\nHost IP: ${metrics.ip || session.host || '127.0.0.1'}`,
                     e
                   )
                 }
@@ -655,7 +657,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                 <span className="text-slate-400 flex-shrink-0 select-none">{lang === 'zh-CN' ? '系统架构:' : 'Arch:'}</span>
                 <span className="text-slate-200 select-text">
                   {metrics.os_kernel?.includes('x86_64')
-                    ? 'x86_64 (64位)'
+                    ? (lang === 'zh-CN' ? 'x86_64 (64位)' : 'x86_64 (64-bit)')
                     : metrics.os_kernel?.includes('aarch64')
                     ? 'ARM64 (aarch64)'
                     : '64-Bit'}
@@ -769,7 +771,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                       ? metrics.disks
                       : [
                           {
-                            filesystem: session.type === 'local' ? '本地主分区' : '/dev/root',
+                            filesystem: session.type === 'local' ? (lang === 'zh-CN' ? '本地主分区' : 'Local Disk') : '/dev/root',
                             mount_point: session.type === 'local' ? 'C:\\' : '/',
                             used_gb: metrics.disk_used_gb,
                             total_gb: metrics.disk_total_gb,
