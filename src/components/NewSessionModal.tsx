@@ -30,6 +30,40 @@ interface NewSessionModalProps {
   savedSessions?: SavedSession[];
 }
 
+const COMMON_PORT_PROTOCOLS: Record<number, string> = {
+  20: 'FTP',
+  21: 'FTP',
+  22: 'SSH',
+  23: 'Telnet',
+  25: 'SMTP',
+  53: 'DNS',
+  69: 'TFTP',
+  80: 'HTTP',
+  110: 'POP3',
+  123: 'NTP',
+  143: 'IMAP',
+  161: 'SNMP',
+  389: 'LDAP',
+  443: 'HTTPS',
+  445: 'SMB',
+  514: 'Syslog',
+  636: 'LDAPS',
+  873: 'Rsync',
+  993: 'IMAPS',
+  995: 'POP3S',
+  1433: 'MSSQL',
+  1521: 'Oracle',
+  3306: 'MySQL',
+  3389: 'RDP',
+  5432: 'PostgreSQL',
+  5900: 'VNC',
+  6379: 'Redis',
+  8080: 'HTTP',
+  8443: 'HTTPS',
+  9200: 'Elasticsearch',
+  27017: 'MongoDB',
+};
+
 export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   isOpen,
   onClose,
@@ -106,7 +140,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setName(initialData.name);
       setGroupId(initialData.groupId || defaultGroupId || 'default');
       setHost(initialData.host || '127.0.0.1');
-      setPort(initialData.port || 22);
+      setPort(initialData.port || (initialData.type === 'telnet' ? 23 : initialData.type === 'rdp' ? 3389 : 22));
       setUser(initialData.user || '');
       setPassword(initialData.password || '');
       setAuthType(initialData.authType || 'password');
@@ -134,6 +168,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
   if (!isOpen) return null;
 
+  const getPortProtocolPrefix = (portNum: number): string => {
+    return COMMON_PORT_PROTOCOLS[portNum] || (portNum ? String(portNum) : '');
+  };
+
   const handleTypeSelect = (newType: SessionType) => {
     setType(newType);
     let defaultPort = 22;
@@ -145,13 +183,47 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       refreshPorts();
     }
 
-    if (!isCustomName) {
+    const match = name.match(/^([^:]+):\s*(.*)$/);
+    if (match) {
+      if (newType === 'local') {
+        setName(t('local_terminal_label'));
+      } else if (newType === 'serial') {
+        setName(`Serial: ${serialPort}`);
+      } else {
+        const prefixStr = newType === 'ssh' ? 'SSH' : newType === 'telnet' ? 'Telnet' : newType === 'rdp' ? 'RDP' : newType;
+        setName(`${prefixStr}: ${match[2] || host}`);
+      }
+    } else if (!isCustomName) {
       if (newType === 'local') {
         setName(t('local_terminal_label'));
       } else if (newType === 'serial') {
         setName(`Serial: ${serialPort}`);
       } else {
         setName(`${getPrefix(newType)}${host}`);
+      }
+    }
+  };
+
+  const handlePortChange = (newPort: number) => {
+    setPort(newPort);
+
+    if (newPort === 22 && type !== 'ssh') {
+      setType('ssh');
+    } else if (newPort === 23 && type !== 'telnet') {
+      setType('telnet');
+    } else if (newPort === 3389 && type !== 'rdp') {
+      setType('rdp');
+    }
+
+    const match = name.match(/^([^:]+):\s*(.*)$/);
+    const newPrefix = getPortProtocolPrefix(newPort);
+    if (match) {
+      if (newPrefix) {
+        setName(`${newPrefix}: ${match[2]}`);
+      }
+    } else if (!isCustomName && type !== 'local' && type !== 'serial') {
+      if (newPrefix) {
+        setName(`${newPrefix}: ${host}`);
       }
     }
   };
@@ -421,7 +493,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   <input
                     type="number"
                     value={port}
-                    onChange={(e) => setPort(Number(e.target.value))}
+                    onChange={(e) => handlePortChange(Number(e.target.value))}
                     required
                     className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                   />

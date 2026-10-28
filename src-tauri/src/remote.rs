@@ -257,6 +257,1058 @@ pub fn run_telnet_command(
 }
 
 /// Spawns underlying SSH client process (supports askpass credential injection and ProxyJump)
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TelnetConnectResult {
+    pub banner: String,
+    pub is_logged_in: bool,
+    pub prompt: Option<String>,
+    pub needs_user: bool,
+    pub needs_password: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TelnetAuthResult {
+    pub output: String,
+    pub is_logged_in: bool,
+    pub prompt: Option<String>,
+    pub needs_password: bool,
+    pub error: Option<String>,
+}
+
+pub struct PersistentTelnetSession {
+    pub stream: TcpStream,
+    pub host: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub is_logged_in: bool,
+    pub last_prompt: String,
+}
+
+static PERSISTENT_TELNET_SESSIONS: Mutex<Option<HashMap<String, Arc<Mutex<PersistentTelnetSession>>>>> = Mutex::new(None);
+
+pub fn process_telnet_iac(stream: &mut TcpStream, buf: &[u8]) -> Vec<u8> {
+    let mut clean = Vec::new();
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] == 0xFF && i + 2 < buf.len() {
+            let iac_cmd = buf[i + 1];
+            let opt = buf[i + 2];
+            let response = match iac_cmd {
+                251 => vec![0xFF, 254, opt],
+                252 => vec![0xFF, 254, opt],
+                253 => vec![0xFF, 252, opt],
+                254 => vec![0xFF, 252, opt],
+                _ => vec![],
+            };
+            if !response.is_empty() {
+                let _ = stream.write_all(&response);
+            }
+            i += 3;
+        } else {
+            clean.push(buf[i]);
+            i += 1;
+        }
+    }
+    clean
+}
+
+pub fn is_telnet_prompt(s: &str) -> bool {
+    let trimmed = s.trim_end();
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        return false;
+    }
+    if let Some(last_line) = trimmed.lines().last() {
+        let l = last_line.trim();
+        // Pager strings (---- More ----) are pagination pauses, never final switch prompts
+        if l.contains("---- More") || l.contains("--More--") {
+            return false;
+        }
+        // Exclude special CLI help indicators and syntax error messages
+        if l == "<cr>" || l.starts_with('(') || l.starts_with('%') || l.starts_with('^') {
+            return false;
+        }
+        // Configuration lines starting with '#' are comments or block dividers, NEVER device prompts
+        if l.starts_with('#') {
+            return false;
+        }
+
+        // 1. H3C Comware / Huawei VRP prompt: <hostname> or [hostname] or [hostname-view]
+        // Examples: <BL3F-JG10-10.0.0.27>, [BL3F-JG10-10.0.0.27], [BL3F-JG10-10.0.0.27-Vlan-interface300]
+        if (l.starts_with('<') && l.ends_with('>')) || (l.starts_with('[') && l.ends_with(']')) {
+            if l.len() >= 3 && l.chars().any(|c| c.is_alphanumeric()) {
+                return true;
+            }
+        }
+
+        // 2. Cisco IOS / Arista EOS / Linux shell prompt: Hostname# or Hostname> or user@host:~$
+        // Must end with '#', '>', or '$' and have an alphanumeric hostname before it (no spaces before prompt char)
+        // Examples: "Router#", "Switch(config)#", "Switch(config-if)#", "admin@host:~$"
+        if l.ends_with('#') || l.ends_with('>') || l.ends_with('$') {
+            if l.len() >= 2 && !l.starts_with('#') && !l.contains("  ") {
+                let prefix = &l[..l.len() - 1].trim_end();
+                if !prefix.is_empty() && !prefix.starts_with('#') && prefix.chars().any(|c| c.is_alphanumeric()) {
+                    if let Some(last_char) = prefix.chars().last() {
+                        if last_char.is_alphanumeric() || last_char == ')' || last_char == ']' || last_char == '~' {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Strips ANSI VT100 escape sequences, emulates line-cell overwrites for bare Carriage Return (\r),
+/// cursor backspaces (\x08 / \x7f / CSI D), and line clear (CSI K).
+pub fn apply_backspaces(s: &str) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut current_line: Vec<u8> = Vec::new();
+    let mut col: usize = 0;
+
+    let src = s.as_bytes();
+    let len = src.len();
+    let mut i = 0;
+
+    while i < len {
+        let b = src[i];
+
+        if b == 0x1B {
+            // Escape sequence
+            if i + 1 < len {
+                let next = src[i + 1];
+                if next == b'[' {
+                    // CSI sequence: ESC [ ... [0x40-0x7E]
+                    let start_params = i + 2;
+                    let mut p = start_params;
+                    while p < len && (src[p] >= 0x20 && src[p] <= 0x3F) {
+                        p += 1;
+                    }
+                    if p < len && src[p] >= 0x40 && src[p] <= 0x7E {
+                        let final_byte = src[p];
+                        let params_str = std::str::from_utf8(&src[start_params..p]).unwrap_or("");
+                        let count = params_str.parse::<usize>().unwrap_or(1).max(1);
+
+                        match final_byte {
+                            b'D' => {
+                                // Cursor Back (left)
+                                col = col.saturating_sub(count);
+                            }
+                            b'C' => {
+                                // Cursor Forward (right)
+                                col += count;
+                            }
+                            b'K' => {
+                                // Erase in line
+                                if params_str == "2" {
+                                    current_line.clear();
+                                    col = 0;
+                                } else if params_str == "1" {
+                                    for idx in 0..col.min(current_line.len()) {
+                                        current_line[idx] = b' ';
+                                    }
+                                } else {
+                                    current_line.truncate(col);
+                                }
+                            }
+                            b'H' | b'f' => {
+                                // Cursor Position: 1-indexed line;col
+                                if let Some((_, col_str)) = params_str.split_once(';') {
+                                    let c = col_str.parse::<usize>().unwrap_or(1).max(1);
+                                    col = c - 1;
+                                } else {
+                                    col = 0;
+                                }
+                            }
+                            b'G' => {
+                                // Cursor Horizontal Absolute
+                                col = count.saturating_sub(1);
+                            }
+                            _ => {}
+                        }
+                        i = p + 1;
+                        continue;
+                    } else {
+                        i += 2;
+                        continue;
+                    }
+                } else if next == b']' {
+                    // OSC sequence: ESC ] ... (BEL \x07 or ST \x1b\)
+                    i += 2;
+                    while i < len {
+                        if src[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if src[i] == 0x1B && i + 1 < len && src[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                } else if next == b'(' || next == b')' || next == b'*' || next == b'+' {
+                    // Character set designation: ESC ( B
+                    i += if i + 2 < len { 3 } else { len - i };
+                    continue;
+                } else {
+                    // 2-byte escape sequence: ESC <char>
+                    i += 2;
+                    continue;
+                }
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if b == 0x08 || b == 0x7F {
+            // Backspace / DEL: move cursor left 1 column
+            col = col.saturating_sub(1);
+            i += 1;
+        } else if b == b'\r' {
+            if i + 1 < len && src[i + 1] == b'\n' {
+                // CRLF: standard line ending
+                if col < current_line.len() && current_line[col..].iter().all(|&c| c == b' ') {
+                    current_line.truncate(col);
+                }
+                out.extend_from_slice(&current_line);
+                out.push(b'\r');
+                out.push(b'\n');
+                current_line.clear();
+                col = 0;
+                i += 2;
+            } else {
+                // Bare Carriage Return: move cursor to column 0 for cell overwriting
+                col = 0;
+                i += 1;
+            }
+        } else if b == b'\n' {
+            // Bare Newline: flush line
+            if col < current_line.len() && current_line[col..].iter().all(|&c| c == b' ') {
+                current_line.truncate(col);
+            }
+            out.extend_from_slice(&current_line);
+            out.push(b'\n');
+            current_line.clear();
+            col = 0;
+            i += 1;
+        } else {
+            // Regular printable character (or utf-8 continuation byte)
+            if col < current_line.len() {
+                current_line[col] = b;
+            } else {
+                while current_line.len() < col {
+                    current_line.push(b' ');
+                }
+                current_line.push(b);
+            }
+            col += 1;
+            i += 1;
+        }
+    }
+
+    if col < current_line.len() && current_line[col..].iter().all(|&c| c == b' ') {
+        current_line.truncate(col);
+    }
+    out.extend_from_slice(&current_line);
+
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Cleans embedded network device pager markers (e.g. "---- More ----", "--More--")
+/// and strips any terminal erasure spaces left by switch paging prompts while preserving line indentation.
+pub fn clean_telnet_pager_markers(line: &str) -> String {
+    let trimmed = line.trim();
+    // If the line is purely a standalone pager marker, keep it for pager UI pause detection
+    if trimmed == "---- More ----" || trimmed == "--More--" {
+        return line.to_string();
+    }
+    if trimmed.starts_with("---- More") && trimmed.ends_with("----") {
+        return line.to_string();
+    }
+
+    let mut result = line.to_string();
+
+    // 1. Clean embedded Comware style "---- More ... ----" markers
+    while let Some(start_idx) = result.find("---- More") {
+        let search_start = start_idx + 9;
+        if search_start <= result.len() {
+            if let Some(end_rel) = result[search_start..].find("----") {
+                let marker_end = search_start + end_rel + 4;
+                let after = result[marker_end..].to_string();
+                if after.trim().is_empty() {
+                    result.truncate(start_idx);
+                    break;
+                } else {
+                    let before = result[..start_idx].to_string();
+                    let leading_spaces = after.chars().take_while(|c| *c == ' ').count();
+                    let spaces_to_strip = if leading_spaces >= 15 { 15 } else { leading_spaces };
+                    let cleaned_after = &after[spaces_to_strip..];
+                    result = format!("{}{}", before, cleaned_after);
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // 2. Clean embedded Cisco style "--More--" markers
+    while let Some(start_idx) = result.find("--More--") {
+        let marker_end = start_idx + 8;
+        let after = result[marker_end..].to_string();
+        if after.trim().is_empty() {
+            result.truncate(start_idx);
+            break;
+        } else {
+            let before = result[..start_idx].to_string();
+            let leading_spaces = after.chars().take_while(|c| *c == ' ').count();
+            let spaces_to_strip = if leading_spaces >= 8 { 8 } else { leading_spaces };
+            let cleaned_after = &after[spaces_to_strip..];
+            result = format!("{}{}", before, cleaned_after);
+        }
+    }
+
+    // 3. Strip switch pager erasure spaces (>= 15 leading spaces) left on lines
+    let lead_spaces = result.chars().take_while(|c| *c == ' ').count();
+    if lead_spaces >= 15 {
+        let remainder = &result[15..];
+        if remainder.starts_with(' ') {
+            let inner_trimmed = remainder.trim_start();
+            let first_word = inner_trimmed.split_whitespace().next().unwrap_or("").to_lowercase();
+            const TOP_KEYWORDS: &[&str] = &[
+                "#", "vlan", "interface", "undo", "sysname", "stp", "return", "quit",
+                "display", "version", "telnet", "irf", "lldp", "password-recovery",
+                "user-interface", "ip", "radius", "domain", "local-user", "acl"
+            ];
+            if TOP_KEYWORDS.contains(&first_word.as_str()) {
+                result = remainder[1..].to_string();
+            } else {
+                result = remainder.to_string();
+            }
+        } else {
+            result = remainder.to_string();
+        }
+    }
+
+    result
+}
+
+/// Retrieves the last detected prompt string for a live Telnet session
+pub fn get_telnet_session_prompt(session_id: &str) -> Option<String> {
+    let guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()
+        .and_then(|map| map.get(session_id))
+        .map(|arc| {
+            let sess = arc.lock().unwrap_or_else(|e| e.into_inner());
+            sess.last_prompt.clone()
+        })
+}
+
+static TELNET_INPUT_SENDERS: Mutex<Option<HashMap<String, std::sync::mpsc::Sender<String>>>> = Mutex::new(None);
+
+pub fn send_telnet_input(session_id: &str, input: &str) -> Result<(), String> {
+    // 1. Deliver to active streaming command channel
+    let sender_opt = {
+        let mut guard = TELNET_INPUT_SENDERS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.get(session_id).cloned()
+    };
+
+    if let Some(sender) = sender_opt {
+        sender.send(input.to_string()).map_err(|e| format!("Failed to deliver telnet input: {}", e))?;
+        return Ok(());
+    }
+
+    // 2. Direct write fallback for idle sessions
+    let sess_arc = {
+        let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.get(session_id).cloned()
+    };
+
+    if let Some(arc) = sess_arc {
+        let mut sess = arc.lock().unwrap_or_else(|e| e.into_inner());
+        sess.stream.write_all(input.as_bytes()).map_err(|e| format!("Failed to write to telnet stream: {}", e))?;
+        let _ = sess.stream.flush();
+    }
+    Ok(())
+}
+
+pub fn read_telnet_chunk(stream: &mut TcpStream, max_wait_ms: u64) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut output_bytes = Vec::new();
+    let mut buf = [0u8; 2048];
+    let start = Instant::now();
+    let max_wait = Duration::from_millis(max_wait_ms);
+    let mut last_activity = Instant::now();
+
+    while start.elapsed() < max_wait {
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                last_activity = Instant::now();
+                let clean = process_telnet_iac(stream, &buf[..n]);
+                output_bytes.extend_from_slice(&clean);
+                let text = String::from_utf8_lossy(&output_bytes);
+                let lower = text.to_lowercase();
+                if is_telnet_prompt(&text)
+                    || lower.contains("login:")
+                    || lower.contains("username:")
+                    || lower.contains("password:")
+                    || lower.contains("login failed")
+                    || lower.contains("incorrect")
+                    || lower.contains("authentication failed")
+                    || lower.contains("permission denied")
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                    while let Ok(extra) = stream.read(&mut buf) {
+                        if extra == 0 { break; }
+                        let clean_extra = process_telnet_iac(stream, &buf[..extra]);
+                        output_bytes.extend_from_slice(&clean_extra);
+                    }
+                    break;
+                }
+            }
+            Ok(_) => {
+                // Ok(0) means TCP socket closed
+                break;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                let text = String::from_utf8_lossy(&output_bytes);
+                let lower = text.to_lowercase();
+                let has_marker = is_telnet_prompt(&text)
+                    || lower.contains("login:")
+                    || lower.contains("username:")
+                    || lower.contains("password:")
+                    || lower.contains("login failed")
+                    || lower.contains("incorrect")
+                    || lower.contains("authentication failed")
+                    || lower.contains("permission denied");
+
+                // Only complete on idle timeout if a meaningful auth prompt/failure or switch prompt has been received
+                if has_marker && last_activity.elapsed() >= Duration::from_millis(300) {
+                    break;
+                }
+                // If only echo or blank whitespace has arrived so far, keep waiting for the switch CPU to finish auth!
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&output_bytes).to_string()
+}
+
+pub fn connect_telnet_session(
+    sess: &RemoteSessionConfig,
+    language: Option<&str>,
+) -> Result<TelnetConnectResult, String> {
+    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
+    let port = sess.port.unwrap_or(23);
+    let addr_str = format!("{}:{}", host, port);
+    let socket_addrs: Vec<SocketAddr> = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format_network_error(&e, language))?
+        .collect();
+
+    if socket_addrs.is_empty() {
+        let is_zh = language.map(|l| l.starts_with("zh")).unwrap_or(false);
+        return Err(if is_zh {
+            format!("主机 '{}' 未解析到有效 IP 地址", host)
+        } else {
+            format!("Host '{}' has no resolved IP address", host)
+        });
+    }
+
+    let mut stream = TcpStream::connect_timeout(&socket_addrs[0], Duration::from_millis(4000))
+        .map_err(|e| format_network_error(&e, language))?;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(3000)));
+
+    let mut banner = read_telnet_chunk(&mut stream, 2000);
+    if banner.trim().is_empty() {
+        let _ = stream.write_all(b"\r\n");
+        banner = read_telnet_chunk(&mut stream, 1500);
+    }
+
+    let mut is_logged_in = false;
+    let mut detected_prompt = None;
+    let mut needs_user = false;
+    let mut needs_password = false;
+    let banner_lower = banner.to_lowercase();
+
+    if let Some(user) = sess.user.as_deref().filter(|u| !u.trim().is_empty()) {
+        if banner_lower.contains("login:") || banner_lower.contains("username:") {
+            let _ = stream.write_all(format!("{}\r\n", user).as_bytes());
+            let pass_prompt = read_telnet_chunk(&mut stream, 2000);
+            let pass_lower = pass_prompt.to_lowercase();
+            if let Some(pass) = sess.password.as_deref() {
+                if pass_lower.contains("password:") {
+                    let _ = stream.write_all(format!("{}\r\n", pass).as_bytes());
+                    let after_auth = read_telnet_chunk(&mut stream, 2500);
+                    if is_telnet_prompt(&after_auth) {
+                        is_logged_in = true;
+                        let last_line = after_auth.lines().last().unwrap_or("").trim().to_string();
+                        detected_prompt = Some(last_line);
+                    } else if after_auth.to_lowercase().contains("fail") || after_auth.to_lowercase().contains("invalid") {
+                        let is_zh = language.map(|l| l.starts_with("zh")).unwrap_or(false);
+                        return Err(if is_zh {
+                            "登录认证失败，请检查用户名或密码。".to_string()
+                        } else {
+                            "Authentication failed. Please check username or password.".to_string()
+                        });
+                    }
+                }
+            } else {
+                needs_password = true;
+                banner = format!("{}{}", banner, pass_prompt);
+            }
+        }
+    } else {
+        if banner_lower.contains("login:") || banner_lower.contains("username:") {
+            needs_user = true;
+        } else if banner_lower.contains("password:") {
+            needs_password = true;
+        } else if is_telnet_prompt(&banner) {
+            is_logged_in = true;
+            let last_line = banner.lines().last().unwrap_or("").trim().to_string();
+            detected_prompt = Some(last_line);
+        }
+    }
+
+    // Always strip trailing auth prompts from banner so it never duplicates in UI
+    let trimmed_b = banner.trim_end();
+    let trimmed_b_lower = trimmed_b.to_lowercase();
+    if trimmed_b_lower.ends_with("login:") {
+        banner = trimmed_b[..trimmed_b.len().saturating_sub(6)].trim_end().to_string();
+    } else if trimmed_b_lower.ends_with("username:") {
+        banner = trimmed_b[..trimmed_b.len().saturating_sub(9)].trim_end().to_string();
+    } else if trimmed_b_lower.ends_with("password:") {
+        banner = trimmed_b[..trimmed_b.len().saturating_sub(9)].trim_end().to_string();
+    }
+
+    let prompt_val = detected_prompt.clone().unwrap_or_else(|| {
+        if is_logged_in {
+            format!("{}>", host)
+        } else {
+            String::new()
+        }
+    });
+
+    let persistent = PersistentTelnetSession {
+        stream,
+        host: host.to_string(),
+        port,
+        user: sess.user.clone(),
+        is_logged_in,
+        last_prompt: prompt_val,
+    };
+
+    {
+        let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.insert(sess.id.clone(), Arc::new(Mutex::new(persistent)));
+    }
+
+    Ok(TelnetConnectResult {
+        banner,
+        is_logged_in,
+        prompt: detected_prompt,
+        needs_user,
+        needs_password,
+        error: None,
+    })
+}
+
+pub fn send_telnet_login_credential(
+    session_id: &str,
+    input_text: &str,
+    stage: &str,
+    language: Option<&str>,
+) -> Result<TelnetAuthResult, String> {
+    let sess_arc = {
+        let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.get(session_id).cloned()
+    };
+
+    let is_zh = language.map(|l| l.starts_with("zh")).unwrap_or(false);
+    let sess_arc = sess_arc.ok_or_else(|| {
+        if is_zh {
+            "Telnet 连接未建立或已断开，请重新连接。".to_string()
+        } else {
+            "Telnet connection not established or disconnected. Please reconnect.".to_string()
+        }
+    })?;
+
+    let mut sess = sess_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = sess.stream.write_all(format!("{}\r\n", input_text).as_bytes());
+    let _ = sess.stream.flush();
+    let resp = read_telnet_chunk(&mut sess.stream, 4500);
+
+    if stage == "user" {
+        let needs_pass = resp.contains("Password:") || resp.contains("password:");
+        let is_logged = is_telnet_prompt(&resp);
+        if is_logged {
+            sess.is_logged_in = true;
+            let last_line = resp.lines().last().unwrap_or("").trim().to_string();
+            sess.last_prompt = last_line.clone();
+            return Ok(TelnetAuthResult {
+                output: String::new(),
+                is_logged_in: true,
+                prompt: Some(last_line),
+                needs_password: false,
+                error: None,
+            });
+        }
+        return Ok(TelnetAuthResult {
+            output: String::new(),
+            is_logged_in: false,
+            prompt: None,
+            needs_password: needs_pass,
+            error: None,
+        });
+    }
+
+    // stage == "password"
+    if is_telnet_prompt(&resp) {
+        sess.is_logged_in = true;
+        let last_line = resp.lines().last().unwrap_or("").trim().to_string();
+        sess.last_prompt = last_line.clone();
+        Ok(TelnetAuthResult {
+            output: String::new(),
+            is_logged_in: true,
+            prompt: Some(last_line),
+            needs_password: false,
+            error: None,
+        })
+    } else {
+        let err_msg = if is_zh {
+            "密码错误或认证失败，请重试。".to_string()
+        } else {
+            "Authentication failed, please try again.".to_string()
+        };
+        Ok(TelnetAuthResult {
+            output: String::new(),
+            is_logged_in: false,
+            prompt: None,
+            needs_password: false,
+            error: Some(err_msg),
+        })
+    }
+}
+
+pub fn execute_persistent_telnet_command(
+    session_id: &str,
+    command: &str,
+    timeout_ms: u64,
+) -> Result<CommandOutputResult, String> {
+    let start = Instant::now();
+    let sess_arc = {
+        let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.get(session_id).cloned()
+    };
+
+    let sess_arc = sess_arc.ok_or_else(|| "Telnet session disconnected".to_string())?;
+    let mut sess = sess_arc.lock().unwrap_or_else(|e| e.into_inner());
+
+    let _ = sess.stream.write_all(format!("{}\r\n", command).as_bytes());
+    let mut output = read_telnet_chunk(&mut sess.stream, timeout_ms.max(2500));
+
+    let trimmed_cmd = command.trim();
+    if output.starts_with(trimmed_cmd) {
+        output = output[trimmed_cmd.len()..].trim_start_matches("\r\n").to_string();
+    }
+
+    Ok(CommandOutputResult {
+        stdout: output,
+        stderr: String::new(),
+        exit_code: 0,
+        duration_ms: start.elapsed().as_millis() as u64,
+        cwd: None,
+        hostname: Some(sess.host.clone()),
+    })
+}
+
+pub fn close_telnet_session(session_id: &str) {
+    let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(session_id);
+    }
+}
+
+pub fn run_telnet_command_streaming<F, C>(
+    sess: &RemoteSessionConfig,
+    _execution_id: &str,
+    command: &str,
+    mut on_chunk: F,
+    is_cancelled: C,
+    auto_page_default: bool,
+) -> Result<CommandOutputResult, String>
+where
+    F: FnMut(&str),
+    C: Fn() -> bool,
+{
+    let start = Instant::now();
+    let session_id = &sess.id;
+    let mut auto_page = auto_page_default;
+
+    // 1. Get or re-establish persistent Telnet session
+    let sess_arc = {
+        let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        if let Some(existing) = map.get(session_id) {
+            Arc::clone(existing)
+        } else {
+            drop(guard);
+            connect_telnet_session(sess, None)?;
+            let mut guard2 = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let map2 = guard2.get_or_insert_with(HashMap::new);
+            Arc::clone(map2.get(session_id).ok_or_else(|| "Failed to get persistent Telnet session".to_string())?)
+        }
+    };
+
+    let mut sess_guard = sess_arc.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Flush any stale unread bytes in socket receive buffer before sending command (do NOT send Ctrl+C)
+    let _ = sess_guard.stream.set_nonblocking(true);
+    let mut drain_buf = [0u8; 2048];
+    while let Ok(n) = sess_guard.stream.read(&mut drain_buf) {
+        if n == 0 { break; }
+    }
+    let _ = sess_guard.stream.set_nonblocking(false);
+
+    // Register active input channel with RAII unregistration guard
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<String>();
+    {
+        let mut senders_guard = TELNET_INPUT_SENDERS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = senders_guard.get_or_insert_with(HashMap::new);
+        map.insert(session_id.to_string(), input_tx);
+    }
+
+    struct SenderCleanup<'a>(&'a str);
+    impl<'a> Drop for SenderCleanup<'a> {
+        fn drop(&mut self) {
+            let mut senders_guard = TELNET_INPUT_SENDERS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = senders_guard.as_mut() {
+                map.remove(self.0);
+            }
+        }
+    }
+    let _cleanup = SenderCleanup(session_id);
+
+    // Write command to switch (help queries with '?' use probe_switch_help directly to prevent executing commands with CRLF)
+    let trimmed_cmd = command.trim();
+    let is_help_query = trimmed_cmd.ends_with('?') || trimmed_cmd.ends_with('？');
+    if is_help_query {
+        drop(sess_guard);
+        match probe_switch_help(session_id, trimmed_cmd) {
+            Ok(help_text) => {
+                for line in help_text.lines() {
+                    on_chunk(line);
+                }
+                return Ok(CommandOutputResult {
+                    stdout: help_text,
+                    stderr: String::new(),
+                    exit_code: 0,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    cwd: None,
+                    hostname: None,
+                });
+            }
+            Err(e) => {
+                return Err(e);
+            }
+        }
+    }
+
+    let payload = format!("{}\r\n", command);
+    let _ = sess_guard.stream.write_all(payload.as_bytes());
+    let _ = sess_guard.stream.flush();
+
+    let mut full_output = String::new();
+    let mut line_buffer = String::new();
+    let mut buf = [0u8; 4096];
+    let trimmed_cmd = command.trim();
+    let mut last_activity = Instant::now();
+    let max_idle = Duration::from_secs(60);
+
+    loop {
+        // 1. Check if user cancelled execution / pressed Ctrl+C
+        if is_cancelled() {
+            let _ = sess_guard.stream.write_all(&[0x03, 0x0D, 0x0A]);
+            let _ = sess_guard.stream.flush();
+            std::thread::sleep(Duration::from_millis(150));
+            while let Ok(n) = sess_guard.stream.read(&mut buf) {
+                if n == 0 { break; }
+            }
+            on_chunk("^C");
+            return Ok(CommandOutputResult {
+                stdout: full_output,
+                stderr: "^C".to_string(),
+                exit_code: 130,
+                duration_ms: start.elapsed().as_millis() as u64,
+                cwd: None,
+                hostname: Some(sess_guard.last_prompt.clone()),
+            });
+        }
+
+        // 2. Process user interactive input (Space, Enter, Q, Ctrl+C during pager, or auto-page toggle)
+        while let Ok(user_input) = input_rx.try_recv() {
+            last_activity = Instant::now();
+            if user_input == "\x03" {
+                let _ = sess_guard.stream.write_all(&[0x03, 0x0D, 0x0A]);
+                let _ = sess_guard.stream.flush();
+                std::thread::sleep(Duration::from_millis(150));
+                while let Ok(n) = sess_guard.stream.read(&mut buf) {
+                    if n == 0 { break; }
+                }
+                on_chunk("^C");
+                return Ok(CommandOutputResult {
+                    stdout: full_output,
+                    stderr: "^C".to_string(),
+                    exit_code: 130,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    cwd: None,
+                    hostname: Some(sess_guard.last_prompt.clone()),
+                });
+            } else if user_input == "AUTO_PAGE_ALL" {
+                auto_page = true;
+                let _ = sess_guard.stream.write_all(b" ");
+                let _ = sess_guard.stream.flush();
+            } else if user_input == "STOP_AUTO_PAGE" {
+                auto_page = false;
+            } else {
+                let _ = sess_guard.stream.write_all(user_input.as_bytes());
+                let _ = sess_guard.stream.flush();
+            }
+        }
+
+        if last_activity.elapsed() > max_idle {
+            break;
+        }
+
+        // Fast advance if auto-page is active and line_buffer contains pager marker
+        if auto_page && (line_buffer.contains("---- More") || line_buffer.contains("--More--")) {
+            let _ = sess_guard.stream.write_all(b" ");
+            let _ = sess_guard.stream.flush();
+            line_buffer.clear();
+        }
+
+        let _ = sess_guard.stream.set_read_timeout(Some(Duration::from_millis(40)));
+        match sess_guard.stream.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                last_activity = Instant::now();
+                let clean = process_telnet_iac(&mut sess_guard.stream, &buf[..n]);
+                let raw_chunk = String::from_utf8_lossy(&clean);
+                let chunk_str = raw_chunk.replace("\r\r\n", "\r\n").replace("\r\0", "");
+
+                line_buffer.push_str(&chunk_str);
+                full_output.push_str(&chunk_str);
+
+                // Stream lines in real-time only when full newline is reached (prevents partial word chops)
+                while let Some(pos) = line_buffer.find('\n') {
+                    let raw_line = line_buffer[..pos].to_string();
+                    line_buffer = line_buffer[pos + 1..].to_string();
+
+                    let line_clean = apply_backspaces(&raw_line);
+                    let line_trimmed_cr = line_clean.trim_end_matches('\r');
+                    let line_final = clean_telnet_pager_markers(line_trimmed_cr);
+                    let t = line_final.trim();
+
+                    let is_prompt_line = (t.starts_with('<') && t.contains('>'))
+                        || (t.starts_with('[') && t.contains(']'))
+                        || is_telnet_prompt(t);
+                    if is_help_query && (t.starts_with('%') || (is_prompt_line && t != "<cr>" && !t.contains("  "))) {
+                        continue;
+                    }
+                    let is_echo = t == trimmed_cmd
+                        || (t.ends_with(trimmed_cmd) && (t.starts_with('<') || t.starts_with('[')));
+                    if !t.is_empty()
+                        && !is_telnet_prompt(t)
+                        && !is_echo
+                    {
+                        on_chunk(&line_final);
+                    }
+                }
+
+                // If pagination indicator appears without newline (---- More ----), emit it so UI pager activates
+                if line_buffer.contains("---- More") || line_buffer.contains("--More--") {
+                    if auto_page {
+                        let _ = sess_guard.stream.write_all(b" ");
+                        let _ = sess_guard.stream.flush();
+                        line_buffer.clear();
+                    } else {
+                        let more_clean = apply_backspaces(&line_buffer);
+                        let t = more_clean.trim_end_matches('\r');
+                        let line_final = clean_telnet_pager_markers(t);
+                        let ft = line_final.trim();
+                        if ft == "---- More ----" || ft == "--More--" || (ft.starts_with("---- More") && ft.ends_with("----")) {
+                            on_chunk(ft);
+                            line_buffer.clear();
+                        } else if !ft.is_empty() {
+                            on_chunk(&line_final);
+                            line_buffer.clear();
+                        }
+                    }
+                }
+
+                // Check if final switch prompt has returned (meaning command completed)
+                let trimmed = full_output.trim_end();
+                if let Some(last_line) = trimmed.lines().last() {
+                    let l = last_line.trim();
+                    if is_telnet_prompt(l) && full_output.len() > trimmed_cmd.len() {
+                        sess_guard.last_prompt = l.to_string();
+                        // Brief wait to ensure no trailing bytes
+                        std::thread::sleep(Duration::from_millis(40));
+                        while let Ok(extra_n) = sess_guard.stream.read(&mut buf) {
+                            if extra_n == 0 { break; }
+                            let extra_clean = process_telnet_iac(&mut sess_guard.stream, &buf[..extra_n]);
+                            let extra_raw = String::from_utf8_lossy(&extra_clean);
+                            let extra_str = extra_raw.replace("\r\r\n", "\r\n").replace("\r\0", "");
+                            line_buffer.push_str(&extra_str);
+                            full_output.push_str(&extra_str);
+                            while let Some(pos) = line_buffer.find('\n') {
+                                let raw_line = line_buffer[..pos].to_string();
+                                line_buffer = line_buffer[pos + 1..].to_string();
+                                let line_clean = apply_backspaces(&raw_line);
+                                let line_trimmed_cr = line_clean.trim_end_matches('\r');
+                                let line_final = clean_telnet_pager_markers(line_trimmed_cr);
+                                let t = line_final.trim();
+                                if !t.is_empty() && !is_telnet_prompt(t) && t != trimmed_cmd {
+                                    on_chunk(&line_final);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(_) => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                let trimmed = full_output.trim_end();
+                if let Some(last_line) = trimmed.lines().last() {
+                    let l = last_line.trim();
+                    if is_telnet_prompt(l) && full_output.len() > trimmed_cmd.len() {
+                        sess_guard.last_prompt = l.to_string();
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    // Flush any remaining characters in line_buffer
+    if !line_buffer.is_empty() {
+        let remaining_clean = apply_backspaces(&line_buffer);
+        let line_trimmed_cr = remaining_clean.trim_end_matches('\r');
+        let line_final = clean_telnet_pager_markers(line_trimmed_cr);
+        let t = line_final.trim();
+        if !t.is_empty() && !is_telnet_prompt(t) && t != trimmed_cmd && t != "---- More ----" && t != "--More--" {
+            on_chunk(&line_final);
+        }
+    }
+
+    // Clean final stdout
+    let normalized = apply_backspaces(&full_output).replace("\r\r\n", "\r\n").replace("\r\0", "");
+    let mut s = normalized.trim_start_matches(|c| c == '\r' || c == '\n');
+    if s.starts_with(trimmed_cmd) {
+        s = s[trimmed_cmd.len()..].trim_start_matches(|c| c == '\r' || c == '\n');
+    }
+
+    let mut clean_s = s.to_string();
+    loop {
+        let trimmed = clean_s.trim_end();
+        if let Some(last_line) = trimmed.lines().last() {
+            let l = last_line.trim();
+            if is_telnet_prompt(l) {
+                sess_guard.last_prompt = l.to_string();
+                if let Some(idx) = clean_s.rfind(last_line) {
+                    clean_s = clean_s[..idx].to_string();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    let mut clean_lines: Vec<String> = Vec::new();
+    for line in clean_s.lines() {
+        let line_clean = line.trim_end_matches('\r');
+        let line_final = clean_telnet_pager_markers(line_clean);
+        let t = line_final.trim();
+        let is_prompt_line = (t.starts_with('<') && t.contains('>'))
+            || (t.starts_with('[') && t.contains(']'))
+            || is_telnet_prompt(t);
+        if is_help_query && (t.starts_with('%') || (is_prompt_line && t != "<cr>" && !t.contains("  "))) {
+            continue;
+        }
+        if is_telnet_prompt(t)
+            || t == "---- More ----"
+            || t == "--More--"
+            || (t.starts_with("---- More") && t.ends_with("----"))
+        {
+            continue;
+        }
+        clean_lines.push(line_final);
+    }
+
+    // Strip echoed command from start of stdout if present
+    if let Some(first) = clean_lines.first() {
+        let ft = first.trim();
+        if ft == trimmed_cmd || (ft.ends_with(trimmed_cmd) && (ft.starts_with('<') || ft.starts_with('['))) {
+            clean_lines.remove(0);
+        }
+    }
+
+    // Strip leading blank lines
+    while let Some(first) = clean_lines.first() {
+        if first.trim().is_empty() {
+            clean_lines.remove(0);
+        } else {
+            break;
+        }
+    }
+    // Strip trailing blank lines
+    while let Some(last) = clean_lines.last() {
+        if last.trim().is_empty() {
+            clean_lines.pop();
+        } else {
+            break;
+        }
+    }
+
+    let final_stdout = clean_lines.join("\n");
+
+    let is_error_output = final_stdout.contains("% Ambiguous command")
+        || final_stdout.contains("% Unrecognized command")
+        || final_stdout.contains("% Incomplete command")
+        || final_stdout.contains("% Invalid input")
+        || final_stdout.contains("% Wrong parameter");
+
+    let exit_code = if is_error_output { 1 } else { 0 };
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    // Guard prompt from pager residual
+    if sess_guard.last_prompt.contains("More") || sess_guard.last_prompt.contains("----") {
+        sess_guard.last_prompt = format!("{}>", sess.host.as_deref().unwrap_or("telnet"));
+    }
+
+    Ok(CommandOutputResult {
+        stdout: final_stdout,
+        stderr: String::new(),
+        exit_code,
+        duration_ms,
+        cwd: None,
+        hostname: Some(sess_guard.last_prompt.clone()),
+    })
+}
+
 pub fn spawn_ssh_child(
     host: &str,
     port: u16,
@@ -2617,7 +3669,522 @@ fn num_cpus() -> usize {
         .unwrap_or(4)
 }
 
+
+
+pub fn cancel_telnet_command(session_id: &str) -> Result<(), String> {
+    let sess_arc = {
+        let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.get(session_id).cloned()
+    };
+
+    if let Some(arc) = sess_arc {
+        let mut sess = arc.lock().unwrap_or_else(|e| e.into_inner());
+        // Send Ctrl+C (0x03) followed by CRLF to abort command in switch
+        let _ = sess.stream.write_all(&[0x03, 0x0D, 0x0A]);
+    }
+    Ok(())
+}
+
+/// Cancels any in-progress command line or pager on the switch CLI
+/// and drains until the switch re-prints a clean prompt line.
+pub fn cancel_and_clean_switch_line(stream: &mut TcpStream) {
+    drain_and_reset_switch_prompt(stream);
+}
+
+/// Resets switch CLI line by sending \x15 (Ctrl+U: standard line kill) followed by 64 Backspaces (\x08).
+/// NEVER sends Ctrl+C (\x03) because asynchronous ^C\r\n<prompt> echos cut in-flight user commands.
+/// Backspace never inserts newlines, never prints ^C, and stops safely at the prompt.
+pub fn drain_and_reset_switch_prompt(stream: &mut TcpStream) {
+    // 1. Drain any residual bytes already in the TCP socket buffer
+    let _ = stream.set_nonblocking(true);
+    let mut drain_buf = [0u8; 4096];
+    while let Ok(n) = stream.read(&mut drain_buf) {
+        if n == 0 { break; }
+    }
+    let _ = stream.set_nonblocking(false);
+
+    // 2. Erase the CLI line safely without sending destructive Ctrl+C (0x03).
+    // Ctrl+C (0x03) causes asynchronous ^C\r\n<prompt> echos that can arrive during
+    // the transmission of subsequent user commands, splitting them into fragments.
+    // Instead, send \x15 (Ctrl+U: standard CLI line kill) followed by 64 Backspaces (\x08).
+    let mut reset_payload = Vec::with_capacity(66);
+    reset_payload.push(0x15); // Ctrl+U: line kill
+    reset_payload.extend(std::iter::repeat(0x08).take(64)); // 64 Backspaces
+    let _ = stream.write_all(&reset_payload);
+    let _ = stream.flush();
+
+    // 3. Brief wait for switch CPU to process the erasure, then drain any echo
+    std::thread::sleep(Duration::from_millis(35));
+    let _ = stream.set_nonblocking(true);
+    while let Ok(n) = stream.read(&mut drain_buf) {
+        if n == 0 { break; }
+    }
+    let _ = stream.set_nonblocking(false);
+}
+
+/// Probes remote network appliance (switch/router) via Telnet for native completions (<10ms latency)
+pub fn probe_telnet_completion(session_id: &str, current_input: &str) -> Option<Vec<String>> {
+    let sess_arc = {
+        let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.get(session_id).cloned()
+    }?;
+
+    let mut sess = sess_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if !sess.is_logged_in {
+        return None;
+    }
+
+    // 1. Drain any residual bytes in TCP socket buffer before querying
+    let _ = sess.stream.set_nonblocking(true);
+    let mut drain_buf = [0u8; 4096];
+    while let Ok(n) = sess.stream.read(&mut drain_buf) {
+        if n == 0 { break; }
+    }
+    let _ = sess.stream.set_nonblocking(false);
+
+    // 2. Send input followed by '?' WITHOUT \r\n to query switch CLI
+    let clean_input = current_input.trim_end_matches(['?', '？']);
+    let probe_payload = format!("{}?", clean_input);
+    let _ = sess.stream.write_all(probe_payload.as_bytes());
+    let _ = sess.stream.flush();
+
+    // 3. Fast read loop with candidate and prompt detection
+    let _ = sess.stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut resp_bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    let start = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut received_candidates = false;
+
+    while start.elapsed() < Duration::from_millis(1500) {
+        match sess.stream.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                last_activity = Instant::now();
+                let clean = process_telnet_iac(&mut sess.stream, &buf[..n]);
+                resp_bytes.extend_from_slice(&clean);
+                let text = apply_backspaces(&String::from_utf8_lossy(&resp_bytes));
+                if text.contains("---- More") || text.contains("--More--") {
+                    break;
+                }
+                if text.contains("(No commands or parameters available)")
+                    || text.contains("% Unrecognized command")
+                    || text.contains("% Incomplete command")
+                {
+                    break;
+                }
+                for line in text.lines() {
+                    let t = line.trim();
+                    if (line.starts_with("  ") || line.starts_with('\t')) && !t.starts_with('<') && !t.starts_with('[') {
+                        received_candidates = true;
+                        break;
+                    }
+                }
+                let last_line = text.lines().last().unwrap_or("").trim();
+                let is_genuine_prompt = (last_line.starts_with('<') || last_line.starts_with('['))
+                    && !last_line.contains('?')
+                    && !last_line.ends_with('?');
+                if is_genuine_prompt && received_candidates {
+                    break;
+                }
+            }
+            Ok(_) => break,
+            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                // If we already received candidates, 60ms silence is sufficient to finish
+                if received_candidates && last_activity.elapsed() >= Duration::from_millis(60) {
+                    break;
+                }
+                // If no candidates arrived yet, wait up to 350ms before giving up
+                if !received_candidates && last_activity.elapsed() >= Duration::from_millis(350) {
+                    break;
+                }
+                if start.elapsed() >= Duration::from_millis(1200) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    // 4. Abort query line on switch using Backspace/Ctrl+U and drain until clean prompt returns
+    drain_and_reset_switch_prompt(&mut sess.stream);
+
+    // 5. Parse candidate words from switch response
+    let text = String::from_utf8_lossy(&resp_bytes);
+    let cleaned = apply_backspaces(&text).replace("\r\r\n", "\n").replace("\r\n", "\n");
+    let mut candidates = Vec::new();
+
+    // Partial token currently being typed
+    let last_token = if clean_input.ends_with(' ') {
+        ""
+    } else {
+        clean_input.split_whitespace().last().unwrap_or("")
+    };
+    let token_lower = last_token.to_lowercase();
+
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || is_telnet_prompt(trimmed)
+            || trimmed.starts_with('%')
+            || trimmed.contains("---- More")
+            || trimmed.contains("--More--")
+            || trimmed.starts_with('^')
+        {
+            continue;
+        }
+        if trimmed == probe_payload || trimmed == clean_input {
+            continue;
+        }
+        // Only inspect indented CLI help entries or entries with column spacing
+        if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.contains("  ") {
+            continue;
+        }
+        if let Some(first_word) = trimmed.split_whitespace().next() {
+            if first_word == "<cr>" {
+                continue;
+            }
+            let cand_clean = first_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '/');
+            if !cand_clean.is_empty() {
+                if token_lower.is_empty() || cand_clean.to_lowercase().starts_with(&token_lower) {
+                    if !candidates.contains(&cand_clean.to_string()) {
+                        candidates.push(cand_clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if !candidates.is_empty() {
+        Some(candidates)
+    } else {
+        None
+    }
+}
+
+/// Probes remote network switch/router for CLI command help (triggered on '?' key or command)
+pub fn probe_switch_help(session_id: &str, current_input: &str) -> Result<String, String> {
+    let sess_arc = {
+        let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.get(session_id).cloned()
+    };
+
+    let sess_arc = sess_arc.ok_or_else(|| "Telnet session disconnected".to_string())?;
+    let mut sess = sess_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if !sess.is_logged_in {
+        return Err("Telnet session is not logged in".to_string());
+    }
+
+    // 1. Drain any residual bytes in TCP socket buffer before querying
+    let _ = sess.stream.set_nonblocking(true);
+    let mut drain_buf = [0u8; 4096];
+    while let Ok(n) = sess.stream.read(&mut drain_buf) {
+        if n == 0 { break; }
+    }
+    let _ = sess.stream.set_nonblocking(false);
+
+    // 2. Prepare probe command: send `<input>?` WITHOUT \r\n to query switch CLI help
+    let base_input = current_input.trim_end_matches(['?', '？']);
+    let cmd_to_send = format!("{}?", base_input);
+    let _ = sess.stream.write_all(cmd_to_send.as_bytes());
+    let _ = sess.stream.flush();
+
+    // 3. Read switch response (50ms chunk read timeout, max 3000ms with pagination support)
+    let _ = sess.stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut resp_bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    let start = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut pages = 0;
+    let mut received_help_content = false;
+
+    while start.elapsed() < Duration::from_millis(3000) && pages < 25 {
+        match sess.stream.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                last_activity = Instant::now();
+                let clean = process_telnet_iac(&mut sess.stream, &buf[..n]);
+                resp_bytes.extend_from_slice(&clean);
+
+                let chunk_str = String::from_utf8_lossy(&clean);
+                if chunk_str.contains("---- More") || chunk_str.contains("--More--") {
+                    pages += 1;
+                    received_help_content = true;
+                    let _ = sess.stream.write_all(b" ");
+                    let _ = sess.stream.flush();
+                } else {
+                    let text = apply_backspaces(&String::from_utf8_lossy(&resp_bytes));
+                    for line in text.lines() {
+                        let t = line.trim();
+                        if line.starts_with(' ')
+                            || line.starts_with('\t')
+                            || t.contains("  ")
+                            || t.starts_with('%')
+                            || t.starts_with('(')
+                            || t == "<cr>"
+                        {
+                            received_help_content = true;
+                            break;
+                        }
+                    }
+
+                    if let Some(last_line) = text.lines().last() {
+                        let trimmed_last = last_line.trim();
+                        let is_prompt = (trimmed_last.starts_with('<') && trimmed_last.contains('>'))
+                            || (trimmed_last.starts_with('[') && trimmed_last.contains(']'))
+                            || is_telnet_prompt(trimmed_last);
+                        if is_prompt && received_help_content {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(_) => break,
+            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                // If we have received genuine help content and then silence for >= 150ms, all entries arrived
+                if received_help_content && last_activity.elapsed() >= Duration::from_millis(150) {
+                    break;
+                }
+                // Never break prematurely on local echo before switch CPU responds
+                if start.elapsed() >= Duration::from_millis(2500) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    // Exit pager if still active
+    let raw_text = String::from_utf8_lossy(&resp_bytes);
+    if raw_text.contains("---- More") || raw_text.contains("--More--") {
+        let _ = sess.stream.write_all(b"q");
+        let _ = sess.stream.flush();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 4. Safely erase query line on switch using Backspace/Ctrl+U, WITHOUT \r\n and WITHOUT Ctrl+C
+    drain_and_reset_switch_prompt(&mut sess.stream);
+
+    let cleaned = apply_backspaces(&raw_text).replace("\r\r\n", "\n").replace("\r\n", "\n").replace("\r\0", "");
+
+    let mut lines = Vec::new();
+    let trimmed_cmd_to_send = cmd_to_send.trim();
+    let trimmed_base = base_input.trim();
+
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Filter out pagination indicators
+        if trimmed.contains("---- More") || trimmed.contains("--More--") {
+            continue;
+        }
+        // Filter out device prompts (e.g. <BL3F-JG10-10.0.0.27> or <BL3F...>displ)
+        let is_device_prompt = (trimmed.starts_with('<') && trimmed.contains('>') && !trimmed.contains("  "))
+            || (trimmed.starts_with('[') && trimmed.contains(']') && !trimmed.contains("  "))
+            || is_telnet_prompt(trimmed);
+        if is_device_prompt && trimmed != "<cr>" {
+            continue;
+        }
+        // Filter out echoed input command lines or fragments of the command
+        if trimmed.starts_with('^')
+            || trimmed == trimmed_cmd_to_send
+            || trimmed == trimmed_base
+            || trimmed == format!("{}?", trimmed_base)
+            || trimmed == format!("{}? ", trimmed_base)
+        {
+            continue;
+        }
+
+        // Only include genuine help entries:
+        // 1. Lines indented with spaces or tab (standard Comware/Cisco help table format)
+        // 2. Lines with column spacing (e.g. "keyword   description")
+        // 3. Or special indicators: "<cr>", "(No commands...)"
+        let is_indented_help = line.starts_with(' ') || line.starts_with('\t');
+        let has_column_spacing = trimmed.contains("  ") || trimmed.contains('\t');
+        let is_special_help = trimmed == "<cr>" || (trimmed.starts_with('(') && trimmed.ends_with(')'));
+        if !is_indented_help && !has_column_spacing && !is_special_help {
+            continue;
+        }
+
+        lines.push(line.trim_end().to_string());
+    }
+
+    // Strip leading and trailing empty lines
+    while let Some(first) = lines.first() {
+        if first.trim().is_empty() {
+            lines.remove(0);
+        } else {
+            break;
+        }
+    }
+    while let Some(last) = lines.last() {
+        if last.trim().is_empty() {
+            lines.pop();
+        } else {
+            break;
+        }
+    }
+
+    if lines.is_empty() {
+        Ok("  (No commands or parameters available)".to_string())
+    } else {
+        Ok(lines.join("\n"))
+    }
+}
+
+pub fn format_network_error(err: &std::io::Error, lang: Option<&str>) -> String {
+    let is_zh = lang.map(|l| l.starts_with("zh")).unwrap_or(false);
+    let os_code = err.raw_os_error();
+
+    match os_code {
+        Some(10061) | Some(111) => {
+            if is_zh {
+                "连接被拒绝 (Connection refused)".to_string()
+            } else {
+                "Connection refused".to_string()
+            }
+        }
+        Some(10060) | Some(110) => {
+            if is_zh {
+                "连接超时 (Connection timed out)".to_string()
+            } else {
+                "Connection timed out".to_string()
+            }
+        }
+        Some(10051) | Some(101) => {
+            if is_zh {
+                "网络不可达 (Network is unreachable)".to_string()
+            } else {
+                "Network is unreachable".to_string()
+            }
+        }
+        Some(10065) | Some(113) => {
+            if is_zh {
+                "无主机路由 (No route to host)".to_string()
+            } else {
+                "No route to host".to_string()
+            }
+        }
+        Some(10054) | Some(104) => {
+            if is_zh {
+                "连接被重置 (Connection reset by peer)".to_string()
+            } else {
+                "Connection reset by peer".to_string()
+            }
+        }
+        Some(10013) | Some(13) => {
+            if is_zh {
+                "权限被拒绝 (Permission denied)".to_string()
+            } else {
+                "Permission denied".to_string()
+            }
+        }
+        _ => match err.kind() {
+            std::io::ErrorKind::TimedOut => {
+                if is_zh {
+                    "连接超时 (Connection timed out)".to_string()
+                } else {
+                    "Connection timed out".to_string()
+                }
+            }
+            std::io::ErrorKind::ConnectionRefused => {
+                if is_zh {
+                    "连接被拒绝 (Connection refused)".to_string()
+                } else {
+                    "Connection refused".to_string()
+                }
+            }
+            std::io::ErrorKind::ConnectionReset => {
+                if is_zh {
+                    "连接被重置 (Connection reset by peer)".to_string()
+                } else {
+                    "Connection reset by peer".to_string()
+                }
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                if is_zh {
+                    "权限被拒绝 (Permission denied)".to_string()
+                } else {
+                    "Permission denied".to_string()
+                }
+            }
+            _ => {
+                if is_zh {
+                    if let Some(code) = os_code {
+                        format!("网络连接失败 (os error {})", code)
+                    } else {
+                        "网络连接失败".to_string()
+                    }
+                } else {
+                    if let Some(code) = os_code {
+                        format!("Connection failed (os error {})", code)
+                    } else {
+                        "Connection failed".to_string()
+                    }
+                }
+            }
+        },
+    }
+}
+
+pub fn check_host_port_reachable(
+    host: &str,
+    port: u16,
+    timeout_ms: Option<u64>,
+    jump_host: Option<&str>,
+    language: Option<&str>,
+) -> Result<bool, String> {
+    let is_zh = language.map(|l| l.starts_with("zh")).unwrap_or(false);
+    let target_host = if let Some(jh) = jump_host.filter(|s| !s.trim().is_empty()) {
+        let jh_clean = jh.trim();
+        if let Some((h, p)) = jh_clean.split_once(':') {
+            (h.to_string(), p.parse::<u16>().unwrap_or(22))
+        } else {
+            (jh_clean.to_string(), 22)
+        }
+    } else {
+        (host.to_string(), port)
+    };
+
+    let addr_str = format!("{}:{}", target_host.0, target_host.1);
+    let socket_addrs: Vec<SocketAddr> = addr_str
+        .to_socket_addrs()
+        .map_err(|e| {
+            if is_zh {
+                format!("主机 '{}' 地址解析失败: {}", target_host.0, e)
+            } else {
+                format!("Failed to resolve host address '{}': {}", target_host.0, e)
+            }
+        })?
+        .collect();
+
+    if socket_addrs.is_empty() {
+        let msg = if is_zh {
+            format!("主机 '{}' 未解析到有效 IP 地址", target_host.0)
+        } else {
+            format!("Host '{}' has no resolved IP address", target_host.0)
+        };
+        return Err(msg);
+    }
+
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(2500).clamp(500, 8000));
+    let mut last_err = String::new();
+    for addr in socket_addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(_) => return Ok(true),
+            Err(e) => {
+                last_err = format_network_error(&e, language);
+            }
+        }
+    }
+    Err(format!("connect to host {} port {}: {}", target_host.0, target_host.1, last_err))
+}
+
 #[cfg(test)]
+
 mod tests {
     use super::*;
 
@@ -2636,5 +4203,81 @@ mod tests {
         if let (Some(r), Some(t)) = (rx, tx) {
             assert!(r > 0 || t > 0, "Network RX/TX should be positive");
         }
+    }
+
+    #[test]
+    fn test_apply_backspaces_ansi_and_erasure() {
+        // Plain string
+        assert_eq!(apply_backspaces("display current-configuration"), "display current-configuration");
+
+        // Backspaces
+        assert_eq!(apply_backspaces("displ\x08\x08ay"), "disay");
+
+        // ANSI CSI sequences (color, cursor, line clear)
+        assert_eq!(apply_backspaces("\x1b[32mhello\x1b[0m"), "hello");
+        assert_eq!(apply_backspaces("\x1b[K  display  Display current system information"), "  display  Display current system information");
+        assert_eq!(apply_backspaces("\x1b[?25h\x1b[24;1H<BL3F-JG10-10.0.0.27>"), "<BL3F-JG10-10.0.0.27>");
+
+        // Comware help with ANSI line-clear prefix
+        let raw = "\x1b[K  current-configuration   Current configuration\r\n\x1b[K  cwmp                    CWMP information";
+        let cleaned = apply_backspaces(raw);
+        assert!(cleaned.lines().any(|l| l.starts_with("  current-configuration")));
+    }
+
+    #[test]
+    fn test_is_telnet_prompt_distinction() {
+        // Genuine network switch prompts
+        assert!(is_telnet_prompt("<BL3F-JG10-10.0.0.27>"));
+        assert!(is_telnet_prompt("[BL3F-JG10-10.0.0.27]"));
+        assert!(is_telnet_prompt("[BL3F-JG10-10.0.0.27-Vlan-interface300]"));
+        assert!(is_telnet_prompt("Router#"));
+        assert!(is_telnet_prompt("Switch(config)#"));
+        assert!(is_telnet_prompt("Switch>"));
+        assert!(is_telnet_prompt("admin@host:~$"));
+
+        // Configuration comments and delimiters must NEVER be detected as prompts
+        assert!(!is_telnet_prompt("#"));
+        assert!(!is_telnet_prompt("#\r\n#"));
+        assert!(!is_telnet_prompt("##"));
+        assert!(!is_telnet_prompt("# description VM"));
+        assert!(!is_telnet_prompt("vlan 5"));
+
+        // Pagination and help indicators must NEVER be detected as prompts
+        assert!(!is_telnet_prompt("---- More ----"));
+        assert!(!is_telnet_prompt("--More--"));
+        assert!(!is_telnet_prompt("<cr>"));
+        assert!(!is_telnet_prompt("% Unrecognized command"));
+    }
+
+    #[test]
+    fn test_pager_carriage_return_overwrite_and_cleaning() {
+        // H3C Comware 7 pager erase sequence: ---- More ----\r                \r name RD5G\r\n
+        let s = "---- More ----\r                \r name RD5G\r\n";
+        let cleaned = apply_backspaces(s);
+        assert_eq!(cleaned, " name RD5G\r\n");
+
+        // Hash delimiter after pager erasure
+        let s_hash = "---- More ----\r                \r#\r\n";
+        assert_eq!(apply_backspaces(s_hash), "#\r\n");
+
+        // Vlan line after pager erasure
+        let s_vlan = "---- More ----\r                \rvlan 236\r\n";
+        assert_eq!(apply_backspaces(s_vlan), "vlan 236\r\n");
+
+        // Defensive marker cleaner for concatenated lines
+        assert_eq!(clean_telnet_pager_markers("---- More ----                name RD5G"), " name RD5G");
+        assert_eq!(clean_telnet_pager_markers("---- More ----               #"), "#");
+        assert_eq!(clean_telnet_pager_markers("---- More ----               vlan 236"), "vlan 236");
+        assert_eq!(clean_telnet_pager_markers("---- More ----                port access vlan 20"), " port access vlan 20");
+        assert_eq!(clean_telnet_pager_markers("---- More ----"), "---- More ----");
+        assert_eq!(clean_telnet_pager_markers("interface GigabitEthernet1/0/2"), "interface GigabitEthernet1/0/2");
+
+        // Standalone lines with Comware 15/16 erasure spaces (when ---- More ---- was cleared earlier)
+        assert_eq!(clean_telnet_pager_markers("               #"), "#");
+        assert_eq!(clean_telnet_pager_markers("                name RD5G"), " name RD5G");
+        assert_eq!(clean_telnet_pager_markers("               vlan 236"), "vlan 236");
+        assert_eq!(clean_telnet_pager_markers("                vlan 6 to 7"), "vlan 6 to 7");
+        assert_eq!(clean_telnet_pager_markers("                interface GigabitEthernet1/0/10"), "interface GigabitEthernet1/0/10");
+        assert_eq!(clean_telnet_pager_markers("                port access vlan 20"), " port access vlan 20");
     }
 }

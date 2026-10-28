@@ -189,6 +189,22 @@ fn spawn_interactive_command(
         ("COLORTERM".to_string(), "truecolor".to_string()),
     ];
 
+    if let Some(sess) = session.as_ref().filter(|s| s.session_type == "telnet") {
+        let host = sess.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+        let port = sess.port.unwrap_or(23);
+        #[cfg(target_os = "windows")]
+        let (program, args) = (
+            "cmd.exe".to_string(),
+            vec!["/c".to_string(), format!("telnet {} {}", host, port)],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (program, args) = (
+            "telnet".to_string(),
+            vec![host, port.to_string()],
+        );
+        return state.spawn_program(app, id, cols, rows, program, args, envs, None, None);
+    }
+
     if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
         let session_key = sess.id.clone();
 
@@ -583,6 +599,12 @@ async fn get_tab_completions(
     .map_err(|e| format!("Tab completion failed: {}", e))
 }
 
+#[allow(dead_code)]
+#[tauri::command]
+fn probe_switch_help(session_id: String, current_input: String) -> Result<String, String> {
+    remote::probe_switch_help(&session_id, &current_input)
+}
+
 #[tauri::command]
 fn list_serial_ports() -> Result<Vec<String>, String> {
     remote::get_available_serial_ports()
@@ -597,6 +619,7 @@ async fn execute_session_command(
     command: String,
     cwd: Option<String>,
     term_cols: Option<u16>,
+    is_ai_triggered: Option<bool>,
 ) -> Result<CommandOutputResult, String> {
     if let Some(ref sess) = session {
         match sess.session_type.as_str() {
@@ -630,22 +653,37 @@ async fn execute_session_command(
                 });
             }
             "telnet" => {
-                let host = sess.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
-                let port = sess.port.unwrap_or(23);
-                let user = sess.user.clone();
-                let pass = sess.password.clone();
+                let sess_clone = sess.clone();
+                let exec_id = execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let exec_id_for_cleanup = exec_id.clone();
+                let state_inner = state.inner().clone();
+                let app_for_telnet = app.clone();
+                let is_ai = is_ai_triggered.unwrap_or(false);
+
                 let res = tokio::task::spawn_blocking(move || {
-                    remote::run_telnet_command(
-                        &host,
-                        port,
-                        user.as_deref(),
-                        pass.as_deref(),
+                    let id_emit = exec_id.clone();
+                    let id_cancel = exec_id.clone();
+                    remote::run_telnet_command_streaming(
+                        &sess_clone,
+                        &exec_id,
                         &command,
-                        5000,
+                        |chunk| {
+                            let _ = app_for_telnet.emit(
+                                "command-output-chunk",
+                                CommandStreamChunk {
+                                    execution_id: id_emit.clone(),
+                                    line: chunk.to_string(),
+                                },
+                            );
+                        },
+                        || state_inner.is_cancelled(&id_cancel),
+                        is_ai,
                     )
                 })
                 .await
                 .map_err(|e| format!("Telnet async task failed: {}", e))??;
+
+                state.clear_cancelled(&exec_id_for_cleanup);
 
                 return Ok(CommandOutputResult {
                     stdout: res.stdout,
@@ -783,6 +821,69 @@ async fn reconnect_ssh_session(
     })
     .await
     .map_err(|e| format!("Reconnect task error: {}", e))?
+}
+
+#[tauri::command]
+async fn check_host_port_reachable(
+    host: String,
+    port: u16,
+    timeout_ms: Option<u64>,
+    jump_host: Option<String>,
+    language: Option<String>,
+) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::check_host_port_reachable(
+            &host,
+            port,
+            timeout_ms,
+            jump_host.as_deref(),
+            language.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Reachability check execution error: {}", e))?
+}
+
+#[tauri::command]
+async fn connect_telnet_session(
+    session: remote::RemoteSessionConfig,
+    language: Option<String>,
+) -> Result<remote::TelnetConnectResult, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::connect_telnet_session(&session, language.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Telnet connect execution error: {}", e))?
+}
+
+#[tauri::command]
+async fn send_telnet_login_credential(
+    session_id: String,
+    input_text: String,
+    stage: String,
+    language: Option<String>,
+) -> Result<remote::TelnetAuthResult, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::send_telnet_login_credential(&session_id, &input_text, &stage, language.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Telnet auth execution error: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_telnet_command(session_id: String) -> Result<(), String> {
+    remote::cancel_telnet_command(&session_id)
+}
+
+#[tauri::command]
+fn send_telnet_input(session_id: String, input: String) -> Result<(), String> {
+    remote::send_telnet_input(&session_id, &input)
+}
+
+#[tauri::command]
+fn close_telnet_session(session_id: String) -> Result<(), String> {
+    remote::close_telnet_session(&session_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1169,6 +1270,7 @@ pub fn run() {
             get_session_system_metrics,
             stop_session_monitor,
             reconnect_ssh_session,
+            check_host_port_reachable,
             get_session_command_history,
             spawn_interactive_command,
             prewarm_interactive_session,
@@ -1182,7 +1284,13 @@ pub fn run() {
             read_session_log_content,
             delete_session_log,
             open_log_folder,
-            pick_log_directory
+            pick_log_directory,
+            connect_telnet_session,
+            send_telnet_login_credential,
+            close_telnet_session,
+            cancel_telnet_command,
+            send_telnet_input,
+            probe_switch_help
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

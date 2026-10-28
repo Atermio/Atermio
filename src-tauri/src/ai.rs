@@ -76,7 +76,7 @@ impl AiEngine {
             "help me ", "explain ", "look for ", "search for ", "search the ", "find the ", "find my ",
             "find where ", "find all ", "find any ", "find files ", "locate ", "locate the ", "locate all ",
             "check the ", "check if ", "check my ", "is there ", "are there ", "list the ", "give me ",
-            "display ", "analyze ", "inspect ", "monitor ", "diagnose ", "suggest "
+            "analyze ", "inspect ", "monitor ", "diagnose ", "suggest "
         ];
 
         for prefix in CONVERSATIONAL_PREFIXES {
@@ -98,7 +98,11 @@ impl AiEngine {
             || first_word.starts_with('~')
             || (first_word.len() >= 3 && first_word.chars().nth(1) == Some(':'));
 
-        const KNOWN_COMMANDS: &[&str] = &[
+                const KNOWN_COMMANDS: &[&str] = &[
+            "dis", "display", "undo", "sys", "system-view", "interface", "int", "vlan",
+            "route", "router", "bgp", "ospf", "stp", "lldp", "quit", "return", "save", "reset", "reboot",
+            "conf", "config", "enable", "en", "write", "wr", "terminal", "screen-length", "debugging",
+            "tracert", "version", "ver",
             "curl", "wget", "git", "docker", "docker-compose", "podman", "kubectl", "helm",
             "systemctl", "journalctl", "service", "ssh", "scp", "rsync", "sftp", "ping",
             "traceroute", "telnet", "nc", "netcat", "netstat", "ss", "ip", "ifconfig", "route",
@@ -115,6 +119,46 @@ impl AiEngine {
             "alias", "unalias", "source", "history", "clear", "cls", "nslookup", "dig", "host",
             "tree", "openssl", "tcpdump", "nmap", "strace", "lsof", "jq", "mysql", "psql", "redis-cli"
         ];
+
+        // 3. Switch / router network CLI commands with '?' (e.g. "?", "dis ?", "display ?", "interface ?")
+        // are standard native CLI help requests, NEVER natural language AI intent!
+        let is_network_switch_cmd = first_word == "dis"
+            || first_word == "display"
+            || first_word == "undo"
+            || first_word == "sys"
+            || first_word == "system-view"
+            || first_word == "interface"
+            || first_word == "int"
+            || first_word == "show"
+            || first_word == "sh"
+            || first_word == "vlan"
+            || first_word == "port"
+            || first_word == "route"
+            || first_word == "router"
+            || first_word == "ip"
+            || first_word == "bgp"
+            || first_word == "ospf"
+            || first_word == "stp"
+            || first_word == "version"
+            || first_word == "ver";
+
+        if trimmed == "?" || trimmed == "？" || ((trimmed.ends_with('?') || trimmed.ends_with('？') || trimmed.contains('?') || trimmed.contains('？')) && (is_network_switch_cmd || trimmed.starts_with('?') || trimmed.starts_with('？'))) {
+            let is_nlp_question = trimmed.contains("怎么")
+                || trimmed.contains("如何")
+                || trimmed.contains("怎样")
+                || trimmed.contains("为什么")
+                || trimmed.contains("啥意思")
+                || trimmed.contains("什么意思")
+                || trimmed.contains("用法")
+                || lower.contains("how to")
+                || lower.contains("how do")
+                || lower.contains("usage")
+                || lower.contains("what is")
+                || lower.contains("explain");
+            if !is_nlp_question {
+                return false;
+            }
+        }
 
         let is_known = KNOWN_COMMANDS.iter().any(|&cmd| cmd == first_word);
         let has_cli_flags = trimmed.contains(" --") || trimmed.contains(" -");
@@ -140,7 +184,7 @@ impl AiEngine {
             return true;
         }
 
-        // 4. Question mark at end or start (? / ？ / ¿)
+        // 5. Question mark at end or start (? / ？ / ¿)
         if trimmed.ends_with('?') || trimmed.ends_with('？') || trimmed.starts_with('¿') {
             return true;
         }
@@ -538,18 +582,29 @@ impl AiEngine {
                 if is_win { "Windows PowerShell" } else { "Linux Bash" }.to_string()
             }
         };
-        let is_target_linux = shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash");
+        let is_network_device = shell_name.to_lowercase().contains("network")
+            || shell_name.to_lowercase().contains("switch")
+            || shell_name.to_lowercase().contains("router")
+            || shell_name.to_lowercase().contains("telnet")
+            || shell_name.to_lowercase().contains("serial")
+            || shell_name.to_lowercase().contains("comware")
+            || shell_name.to_lowercase().contains("cisco");
+        let is_target_linux = !is_network_device && (shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash"));
 
         let is_en = language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
 
         let env_rules = if is_en {
-            if is_target_linux {
+            if is_network_device {
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI (H3C Comware / Huawei VRP / Cisco IOS)! You MUST generate standard Network Device CLI commands (such as `display current-configuration`, `display version`, `display this`, `display interface brief`, `display ip routing-table`, `system-view`, `undo ...`). Strictly DO NOT generate Linux Bash commands (such as uname, cat, ls, ps) or Windows PowerShell commands!"
+            } else if is_target_linux {
                 "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux! You MUST generate standard Linux Bash commands (e.g., `free -h`, `ps aux`, `df -h`). Strictly DO NOT generate any Windows PowerShell commands (such as Get-CimInstance, Get-Process, etc.)!"
             } else {
                 "【ENVIRONMENT NOTE】: Current execution environment is Windows. Prefer clean, native PowerShell commands."
             }
         } else {
-            if is_target_linux {
+            if is_network_device {
+                "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面（H3C Comware / 华为 VRP / 思科 Cisco IOS 等）！你必须且只能生成标准网络设备 CLI 命令（例如：查看配置使用 display current-configuration，查看版本使用 display version，查看当前视图使用 display this，查看接口使用 display interface brief，查看路由表使用 display ip routing-table，进入系统视图使用 system-view，撤销配置使用 undo 等），绝对严禁生成任何 Linux Bash 命令（如 uname, cat, ls, ps 等）或 Windows PowerShell 命令！"
+            } else if is_target_linux {
                 "【极端重要环境限制】：当前执行环境为 Linux 系统！你必须且只能生成标准 Linux Bash 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
             } else {
                 "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。"
@@ -824,20 +879,33 @@ Important guidelines:
                 if is_win { "Windows PowerShell" } else { "Linux Bash" }.to_string()
             }
         };
-        let is_target_linux = shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash");
-        let sample_next_cmd = if is_target_linux {
+        let is_network_device = shell_name.to_lowercase().contains("network")
+            || shell_name.to_lowercase().contains("switch")
+            || shell_name.to_lowercase().contains("router")
+            || shell_name.to_lowercase().contains("telnet")
+            || shell_name.to_lowercase().contains("serial")
+            || shell_name.to_lowercase().contains("comware")
+            || shell_name.to_lowercase().contains("cisco");
+        let is_target_linux = !is_network_device && (shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash"));
+        let sample_next_cmd = if is_network_device {
+            "display interface brief"
+        } else if is_target_linux {
             "ps aux --sort=-%mem | head -n 6"
         } else {
             "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 Name, @{Name='Memory(MB)';Expression={[math]::Round($_.WorkingSet64/1MB,2)}}"
         };
         let env_rules = if is_en {
-            if is_target_linux {
+            if is_network_device {
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! next_command MUST be a valid network CLI command (e.g., display interface brief, display ip routing-table, display this). Strictly DO NOT generate Linux or Windows commands!"
+            } else if is_target_linux {
                 "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux! next_command MUST be a standard Linux Bash command (e.g. ps aux, free -h). Strictly DO NOT generate any Windows PowerShell commands!"
             } else {
                 "【ENVIRONMENT NOTE】: Current execution environment is Windows. next_command should use PowerShell native syntax."
             }
         } else {
-            if is_target_linux {
+            if is_network_device {
+                "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面！next_command 必须且只能是标准网络设备 CLI 命令（如 display interface brief, display ip routing-table, display this 等），绝对严禁生成任何 Linux 或 Windows 命令！"
+            } else if is_target_linux {
                 "【极端重要环境限制】：当前执行环境为 Linux 系统！next_command 必须且只能是标准 Linux Bash 命令（如 ps aux, free -h 等），绝对严禁生成任何 Windows PowerShell 命令！"
             } else {
                 "【环境指示】：当前执行环境为 Windows 系统，next_command 使用 PowerShell 原生指令。"

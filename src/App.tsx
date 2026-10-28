@@ -378,7 +378,9 @@ export function App() {
   // Open saved session as active tab
   const handleOpenSavedSession = (saved: SavedSession) => {
     const existing = activeSessions.find(
-      (s) => s.name === saved.name && s.type === saved.type && s.host === saved.host && s.serialPort === saved.serialPort
+      (s) =>
+        s.savedId === saved.id ||
+        (s.name === saved.name && s.type === saved.type && s.host === saved.host && s.serialPort === saved.serialPort)
     );
     if (existing) {
       if (existing.connectionStatus === 'error' || existing.connectionStatus === 'disconnected') {
@@ -852,36 +854,38 @@ export function App() {
       updateSavedSession(updated);
       setSavedSessions(getSavedSessions());
 
-      // Check if active tab already open
-      const existingActive = activeSessions.find(
+      // Check if active tab already open (by id, savedId, or matching host)
+      const hasActive = activeSessions.some(
         (s) =>
           s.id === editingSession.id ||
-          (s.name === editingSession.name &&
-            s.type === editingSession.type &&
-            s.host === editingSession.host &&
-            s.serialPort === editingSession.serialPort)
+          s.savedId === editingSession.id ||
+          (s.host && s.host === editingSession.host && (s.name === editingSession.name || s.name === sessionData.name))
       );
 
-      if (existingActive) {
+      if (hasActive) {
+        let focusedId: string | null = null;
         setActiveSessions((prev) =>
-          prev.map((s) =>
-            s.id === existingActive.id
-              ? {
-                  ...sessionData,
-                  id: s.id,
-                  active: s.active,
-                  connectionStatus: openImmediately
-                    ? sessionData.type === 'local'
-                      ? 'connected'
-                      : 'connecting'
-                    : s.connectionStatus,
-                  connectNonce: openImmediately ? Date.now() : s.connectNonce,
-                }
-              : s
-          )
+          prev.map((s) => {
+            const isMatch =
+              s.id === editingSession.id ||
+              s.savedId === editingSession.id ||
+              (s.host && s.host === editingSession.host && (s.name === editingSession.name || s.name === sessionData.name));
+            if (isMatch) {
+              if (!focusedId) focusedId = s.id;
+              return {
+                ...s,
+                ...sessionData,
+                id: s.id,
+                savedId: editingSession.id,
+                connectionStatus: sessionData.type === 'local' ? 'connected' : 'connecting',
+                connectNonce: Date.now(),
+              };
+            }
+            return s;
+          })
         );
-        if (openImmediately) {
-          setActiveSessionId(existingActive.id);
+        if (openImmediately && focusedId) {
+          setActiveSessionId(focusedId);
         }
       } else if (openImmediately) {
         // Open and connect immediately if user clicked Save & Connect

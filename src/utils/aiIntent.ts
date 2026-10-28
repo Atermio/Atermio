@@ -1,10 +1,25 @@
 /**
  * Natural language & AI intent detection engine (aligned with Rust backend).
- * Intelligently differentiates standard Shell commands from natural language goals.
+ * Intelligently differentiates standard Shell commands from natural language goals
+ * across local terminals, remote SSH hosts, and network appliances (Telnet / Serial).
  */
 
-// Common standard CLI tools, system services, and interpreters
+// Network appliance and switch CLI commands (H3C, Huawei, Cisco, Arista, Ruijie, etc.)
+const NETWORK_DEVICE_CLI_COMMANDS = new Set([
+  'dis', 'display', 'show', 'sh', 'undo', 'un', 'sys', 'system-view', 'interface', 'int',
+  'vlan', 'port', 'port-group', 'link-aggregation', 'trunk', 'access', 'hybrid',
+  'route', 'router', 'bgp', 'ospf', 'isis', 'rip', 'mpls', 'bfd', 'stp', 'lldp', 'lacp',
+  'quit', 'q', 'return', 'save', 'sa', 'reset', 'reboot', 'reload', 'conf', 'config', 'enable', 'en',
+  'write', 'wr', 'terminal', 'screen-length', 'clock', 'header', 'banner', 'debugging',
+  'undebugging', 'tracert', 'traceroute', 'acl', 'dhcp', 'nat', 'vrrp', 'qos', 'user-interface',
+  'super', 'local-user', 'radius', 'hwtacacs', 'version', 'ver', 'snmp', 'snmp-agent',
+  'ntp', 'ntp-service', 'ftp', 'tftp', 'info-center', 'traffic-filter', 'traffic-policy',
+  'ipv6', 'arp', 'mac-address', 'description', 'shutdown', 'ping', 'telnet', 'ssh'
+]);
+
+// Common standard CLI tools, system services, and interpreters for Linux / Windows / Unix
 const KNOWN_CLI_COMMANDS = new Set([
+  ...NETWORK_DEVICE_CLI_COMMANDS,
   'curl', 'wget', 'git', 'docker', 'docker-compose', 'podman', 'kubectl', 'helm',
   'systemctl', 'journalctl', 'service', 'ssh', 'scp', 'rsync', 'sftp', 'ping',
   'traceroute', 'telnet', 'nc', 'netcat', 'netstat', 'ss', 'ip', 'ifconfig', 'route',
@@ -47,10 +62,15 @@ const CONVERSATIONAL_PREFIXES = [
   'help me ', 'explain ', 'look for ', 'search for ', 'search the ', 'find the ', 'find my ',
   'find where ', 'find all ', 'find any ', 'find files ', 'locate ', 'locate the ', 'locate all ',
   'check the ', 'check if ', 'check my ', 'is there ', 'are there ', 'list the ', 'give me ',
-  'display ', 'analyze ', 'inspect ', 'monitor ', 'diagnose ', 'suggest '
+  'analyze ', 'inspect ', 'monitor ', 'diagnose ', 'suggest '
 ];
 
-export function isAiIntent(input: string): boolean {
+/**
+ * Checks if input represents natural language AI intent
+ * @param input User input text
+ * @param sessionType Session type ('telnet' | 'serial' | 'ssh' | 'local')
+ */
+export function isAiIntent(input: string, sessionType?: string): boolean {
   const trimmed = input.trim();
   if (!trimmed) {
     return false;
@@ -73,8 +93,6 @@ export function isAiIntent(input: string): boolean {
   const lower = trimmed.toLowerCase();
 
   // 2. Conversational prefix check (English and universal openers)
-  // Checked prior to known commands so that "where is ...", "find all ..." trigger AI,
-  // while "where git", "find . -name ..." remain native shell commands.
   for (const prefix of CONVERSATIONAL_PREFIXES) {
     if (lower.startsWith(prefix) || lower.includes(' ' + prefix)) {
       return true;
@@ -85,7 +103,52 @@ export function isAiIntent(input: string): boolean {
   const firstWordMatch = trimmed.match(/^([^\s\r\n]+)/);
   const firstWord = firstWordMatch ? firstWordMatch[1].toLowerCase() : '';
 
-  // 3. Check if first word is a known CLI command, path, or has flags
+  const hasInternationalScript = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0370-\u03ff\u00c0-\u024f]/.test(trimmed);
+
+  // 3. Specialized authoritative network appliance differentiation (Telnet / Serial)
+  if (sessionType === 'telnet' || sessionType === 'serial') {
+    // Network devices NEVER have Chinese / non-ASCII commands; any Chinese text is authoritative AI intent
+    if (hasInternationalScript) {
+      return true;
+    }
+
+    // On network switch/router CLI, '?' or commands ending with '?' (e.g. "?", "？", "dis ?", "display ？")
+    // are standard native CLI help requests, NEVER natural language AI intent!
+    if (trimmed === '?' || trimmed === '？' || trimmed.endsWith('?') || trimmed.endsWith('？') || trimmed.includes('?') || trimmed.includes('？')) {
+      return false;
+    }
+
+    // In network CLI, commands strictly start with vendor keywords or abbreviations
+    const isNetworkCliCmd = NETWORK_DEVICE_CLI_COMMANDS.has(firstWord) ||
+      Array.from(NETWORK_DEVICE_CLI_COMMANDS).some(cmd => cmd.startsWith(firstWord) && firstWord.length >= 2);
+
+    if (isNetworkCliCmd) {
+      // Questions about the command (e.g. "dis version 怎么看", "stp how to configure")
+      const isQuestionAboutCmd =
+        /(?:怎么|如何|怎样|为什么|啥意思|什么意思|请问|用法|使用方法)[^a-zA-Z0-9_-]/.test(trimmed) ||
+        /\b(?:how to|how do|usage|what is|explain)\b/i.test(trimmed);
+      return isQuestionAboutCmd;
+    }
+
+    // If first word does not match any network command, check for English natural language
+    const words = lower.split(/\s+/).filter(Boolean);
+    if (words.length >= 2) {
+      const actionVerbs = new Set(['how', 'what', 'why', 'can', 'explain', 'show', 'tell', 'help', 'check', 'find']);
+      if (actionVerbs.has(words[0])) {
+        return true;
+      }
+    }
+
+    // Otherwise, treat conservatively as command and allow switch CLI to evaluate (zero-cost on switches)
+    return false;
+  }
+
+  // 4. Question mark at end in any language (? / ？ / ¿ at start)
+  if (trimmed.endsWith('?') || trimmed.endsWith('？') || trimmed.startsWith('¿')) {
+    return true;
+  }
+
+  // 5. Check if first word is a known CLI command, path, or has flags (Linux / Unix / Windows Shell)
   const isPathOrExecutable =
     firstWord.startsWith('./') ||
     firstWord.startsWith('../') ||
@@ -96,14 +159,12 @@ export function isAiIntent(input: string): boolean {
   const isKnownCommand = KNOWN_CLI_COMMANDS.has(firstWord);
   const hasCliFlags = /\s+--?[a-zA-Z0-9_-]+/.test(trimmed);
 
-  // If first token is a known command or executable path or has flags
+  // If first token is a known command or executable path or has flags (e.g. "grep 错误 a.log", "git status")
   if (isKnownCommand || isPathOrExecutable || hasCliFlags) {
-    // Only treat as AI if it asks a question about the command (e.g. "curl 怎么用", "git how to undo", ending in ?)
+    // Only treat as AI if it asks a question about the command (e.g. "curl 怎么用", "git how to undo")
     const isQuestionAboutCommand =
       /(?:怎么|如何|怎样|为什么|啥意思|什么意思|请问|用法|使用方法)[^a-zA-Z0-9_-]/.test(trimmed) ||
-      /\b(?:how to|how do|usage|what is|explain)\b/i.test(trimmed) ||
-      trimmed.endsWith('?') ||
-      trimmed.endsWith('？');
+      /\b(?:how to|how do|usage|what is|explain)\b/i.test(trimmed);
 
     if (!isQuestionAboutCommand) {
       return false;
@@ -111,24 +172,12 @@ export function isAiIntent(input: string): boolean {
     return true;
   }
 
-  // 4. Question mark at end in any language (? / ？ / ¿ at start)
-  if (trimmed.endsWith('?') || trimmed.endsWith('？') || trimmed.startsWith('¿')) {
-    return true;
-  }
-
-  // 5. Non-ASCII natural language script detection (covers international users worldwide):
-  // CJK (\u4e00-\u9fff, \u3400-\u4dbf, \u3040-\u30ff),
-  // Hangul Korean (\uac00-\ud7af),
-  // Cyrillic Russian/Slavic (\u0400-\u04ff),
-  // Arabic (\u0600-\u06ff),
-  // Greek (\u0370-\u03ff),
-  // Latin with diacritics / accents (\u00c0-\u024f, e.g. French 'mémoire', Spanish 'información', German 'auslastung')
-  const hasInternationalScript = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0370-\u03ff\u00c0-\u024f]/.test(trimmed);
+  // 6. Non-ASCII natural language script detection for non-command inputs
   if (hasInternationalScript) {
     return true;
   }
 
-  // 6. Natural language DevOps multi-word heuristic:
+  // 7. Natural language DevOps multi-word heuristic:
   const words = lower.split(/\s+/).filter(Boolean);
 
   // If input contains 2 or more words, and has NO shell pipes or redirections:
@@ -141,7 +190,7 @@ export function isAiIntent(input: string): boolean {
 
     // Common action verbs in English operations
     const actionVerbs = new Set([
-      'show', 'check', 'find', 'list', 'get', 'view', 'display', 'see', 'look',
+      'check', 'find', 'list', 'get', 'view', 'see', 'look',
       'search', 'locate', 'monitor', 'inspect', 'analyze', 'clean', 'clear', 'kill',
       'restart', 'stop', 'start', 'test', 'help', 'tell', 'explain', 'give', 'fix',
       'diagnose', 'suggest', 'count'

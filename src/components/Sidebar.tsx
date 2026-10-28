@@ -445,6 +445,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {groupSessions.map((session) => {
               const isCurrentActive = checkIsSessionActive(session);
               const isOpen = checkIsSessionOpen(session);
+              const matchingActive = activeSessions.find(
+                (s) =>
+                  s.savedId === session.id ||
+                  s.id === session.id ||
+                  (
+                    s.name === session.name &&
+                    s.type === session.type &&
+                    s.host === session.host &&
+                    s.port === session.port &&
+                    s.serialPort === session.serialPort
+                  )
+              );
+              const status = matchingActive?.connectionStatus || (isOpen ? 'connected' : null);
 
               return (
                 <div
@@ -496,13 +509,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <div className="flex items-center gap-1.5 flex-shrink-0">
                     {isCurrentActive ? (
                       <div className="flex items-center gap-1 mr-0.5">
-                        <span className="px-1.5 py-0.2 text-[9px] rounded font-medium bg-indigo-500/25 text-indigo-300 border border-indigo-500/40">
-                          {t('connected')}
-                        </span>
-                        <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-xs shadow-emerald-400/60 animate-pulse" title={t('connected_active')} />
+                        {status === 'connecting' ? (
+                          <>
+                            <span className="px-1.5 py-0.2 text-[9px] rounded font-medium bg-amber-500/25 text-amber-300 border border-amber-500/40">
+                              {t('session_connecting')}
+                            </span>
+                            <div className="w-1.5 h-1.5 rounded-full bg-amber-400 shadow-xs shadow-amber-400/60 animate-ping" title={t('session_connecting')} />
+                          </>
+                        ) : status === 'error' ? (
+                          <>
+                            <span className="px-1.5 py-0.2 text-[9px] rounded font-medium bg-rose-500/25 text-rose-300 border border-rose-500/40">
+                              {t('session_error')}
+                            </span>
+                            <div className="w-1.5 h-1.5 rounded-full bg-rose-400 shadow-xs shadow-rose-400/60" title={t('session_error')} />
+                          </>
+                        ) : status === 'disconnected' ? (
+                          <>
+                            <span className="px-1.5 py-0.2 text-[9px] rounded font-medium bg-slate-500/25 text-slate-300 border border-slate-500/40">
+                              {t('session_disconnected')}
+                            </span>
+                            <div className="w-1.5 h-1.5 rounded-full bg-slate-400 shadow-xs" title={t('session_disconnected')} />
+                          </>
+                        ) : (
+                          <>
+                            <span className="px-1.5 py-0.2 text-[9px] rounded font-medium bg-indigo-500/25 text-indigo-300 border border-indigo-500/40">
+                              {t('session_connected')}
+                            </span>
+                            <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-xs shadow-emerald-400/60 animate-pulse" title={t('connected_active')} />
+                          </>
+                        )}
                       </div>
                     ) : isOpen ? (
-                      <div className="w-1.5 h-1.5 rounded-full bg-slate-500 mr-0.5" title={t('opened_in_background')} />
+                      status === 'connecting' ? (
+                        <div className="w-1.5 h-1.5 rounded-full bg-amber-400 mr-0.5 animate-pulse" title={t('session_connecting')} />
+                      ) : status === 'error' ? (
+                        <div className="w-1.5 h-1.5 rounded-full bg-rose-400 mr-0.5" title={t('session_error')} />
+                      ) : (
+                        <div className="w-1.5 h-1.5 rounded-full bg-slate-500 mr-0.5" title={t('opened_in_background')} />
+                      )
                     ) : null}
 
                     {/* Hover Actions */}
@@ -668,7 +712,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <span className="truncate text-left text-xs">{getSessionDisplayName(session.name, session.type)}</span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    {isActive && <div className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+                    {isActive && (
+                      <div
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          session.connectionStatus === 'connecting'
+                            ? 'bg-amber-400 animate-pulse'
+                            : session.connectionStatus === 'error'
+                            ? 'bg-rose-400'
+                            : session.connectionStatus === 'disconnected'
+                            ? 'bg-slate-400'
+                            : 'bg-emerald-400'
+                        }`}
+                      />
+                    )}
                     {activeSessions.length > 1 && (
                       <button
                         onClick={(e) => {

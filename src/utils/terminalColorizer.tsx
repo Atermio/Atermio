@@ -349,6 +349,18 @@ function colorizeTokensInline(line: string): React.ReactNode {
  * Format single line general terminal output (100% preserves original spaces and alignment)
  */
 function colorizeLine(line: string, index: number): React.ReactNode {
+  try {
+    return colorizeLineInner(line, index);
+  } catch (_e) {
+    return (
+      <div key={index} className="text-slate-200 leading-relaxed font-mono whitespace-pre-wrap break-all select-text">
+        {line}
+      </div>
+    );
+  }
+}
+
+function colorizeLineInner(line: string, index: number): React.ReactNode {
   // 0. Native ANSI escape sequence parsing (supports ls --color, grep, Cargo, Vite, Docker, Git, etc.)
   const ansiElements = parseAnsiLine(line);
   if (ansiElements) {
@@ -633,7 +645,12 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     );
   }
 
-  // 12. Inline token coloring (IPs, ports, status flags)
+  // 12. Empty or pure whitespace lines should preserve standard terminal line height without inflating
+  if (!line || !line.trim()) {
+    return <div key={index} className="h-4 font-mono select-text" />;
+  }
+
+  // 13. Inline token coloring (IPs, ports, status flags)
   return (
     <div key={index} className="text-slate-200 leading-relaxed font-mono whitespace-pre-wrap break-all select-text">
       {colorizeTokensInline(line)}
@@ -645,14 +662,155 @@ function colorizeLine(line: string, index: number): React.ReactNode {
  * Terminal semantic syntax colorizer
  * Renders formatted terminal output while preserving spacing and alignment
  */
+/**
+ * Eliminates VT100 backspaces (\b / \x08 / \x7f) and associated erased spaces
+ */
+export function applyBackspaces(text: string): string {
+  if (!text.includes('\b') && !text.includes('\x08') && !text.includes('\x7f')) {
+    return text;
+  }
+  const chars: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\b' || c === '\x08' || c === '\x7f') {
+      if (chars.length > 0 && chars[chars.length - 1] !== '\n') {
+        chars.pop();
+      }
+    } else {
+      chars.push(c);
+    }
+  }
+  return chars.join('');
+}
+
+/**
+ * Cleans embedded device pager markers (---- More ---- / --More--)
+ * and strips terminal erasure spaces left by switch paging prompts while preserving indentation.
+ */
+export function cleanPagerLine(line: string): string {
+  const trimmed = line.trim();
+  if (trimmed === '---- More ----' || trimmed === '--More--' || (trimmed.startsWith('---- More') && trimmed.endsWith('----'))) {
+    return trimmed;
+  }
+  let res = line;
+
+  // 1. Clean Comware / Huawei style embedded "---- More ----"
+  const moreIdx = res.indexOf('---- More');
+  if (moreIdx !== -1) {
+    const endIdx = res.indexOf('----', moreIdx + 9);
+    if (endIdx !== -1) {
+      const markerEnd = endIdx + 4;
+      const after = res.slice(markerEnd);
+      if (after.trim().length > 0) {
+        const before = res.slice(0, moreIdx);
+        let leadSpaces = 0;
+        while (leadSpaces < after.length && after[leadSpaces] === ' ') {
+          leadSpaces++;
+        }
+        const strip = leadSpaces >= 15 ? 15 : leadSpaces;
+        res = before + after.slice(strip);
+      }
+    }
+  }
+
+  // 2. Clean Cisco style embedded "--More--"
+  const ciscoIdx = res.indexOf('--More--');
+  if (ciscoIdx !== -1) {
+    const after = res.slice(ciscoIdx + 8);
+    if (after.trim().length > 0) {
+      const before = res.slice(0, ciscoIdx);
+      let leadSpaces = 0;
+      while (leadSpaces < after.length && after[leadSpaces] === ' ') {
+        leadSpaces++;
+      }
+      const strip = leadSpaces >= 8 ? 8 : leadSpaces;
+      res = before + after.slice(strip);
+    }
+  }
+
+  // 3. Strip switch pager erasure spaces (>= 15 leading spaces) left on lines
+  let leadSpaces = 0;
+  while (leadSpaces < res.length && res[leadSpaces] === ' ') {
+    leadSpaces++;
+  }
+  if (leadSpaces >= 15) {
+    const remainder = res.slice(15);
+    if (remainder.startsWith(' ')) {
+      const innerTrimmed = remainder.trimStart();
+      const firstWord = (innerTrimmed.split(/\s+/)[0] || '').toLowerCase();
+      const topKeywords = [
+        '#', 'vlan', 'interface', 'undo', 'sysname', 'stp', 'return', 'quit',
+        'display', 'version', 'telnet', 'irf', 'lldp', 'password-recovery',
+        'user-interface', 'ip', 'radius', 'domain', 'local-user', 'acl'
+      ];
+      if (topKeywords.includes(firstWord)) {
+        res = remainder.slice(1);
+      } else {
+        res = remainder;
+      }
+    } else {
+      res = remainder;
+    }
+  }
+
+  return res;
+}
+
 export function renderTerminalColorizedOutput(output: string): React.ReactNode {
   if (!output) return null;
-  const lines = output.split(/\r?\n/);
-  return (
-    <div className="font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
-      {lines.map((line, idx) => colorizeLine(line, idx))}
-    </div>
-  );
+  try {
+    const cleanBackspaces = applyBackspaces(output);
+    const normalized = cleanBackspaces
+      .replace(/\r\r\n/g, '\n')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .trimEnd();
+
+    const rawLines = normalized
+      .split('\n')
+      .map(cleanPagerLine)
+      .filter((l) => {
+        const t = l.trim();
+        return t !== '---- More ----' && t !== '--More--' && !(t.startsWith('---- More') && t.endsWith('----'));
+      });
+    // Strip leading phantom empty lines
+    while (rawLines.length > 0 && rawLines[0].trim() === '') {
+      rawLines.shift();
+    }
+    // Strip trailing empty lines
+    while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === '') {
+      rawLines.pop();
+    }
+    // Deduplicate consecutive empty lines to at most one empty line
+    const lines: string[] = [];
+    let prevBlank = false;
+    for (const l of rawLines) {
+      const isBlank = l.trim() === '';
+      if (isBlank) {
+        if (!prevBlank) {
+          lines.push('');
+          prevBlank = true;
+        }
+      } else {
+        lines.push(l);
+        prevBlank = false;
+      }
+    }
+
+    if (lines.length === 0) return null;
+
+    return (
+      <div className="font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
+        {lines.map((line, idx) => colorizeLine(line, idx))}
+      </div>
+    );
+  } catch (_err) {
+    return (
+      <div className="font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
+        {output}
+      </div>
+    );
+  }
 }
 
 /**
