@@ -375,33 +375,8 @@ export function App() {
     }
   };
 
-  // Open saved session as active tab
+  // Open saved session as active tab (supports multi-open / multiple simultaneous connections)
   const handleOpenSavedSession = (saved: SavedSession) => {
-    const existing = activeSessions.find(
-      (s) =>
-        s.savedId === saved.id ||
-        (s.name === saved.name && s.type === saved.type && s.host === saved.host && s.serialPort === saved.serialPort)
-    );
-    if (existing) {
-      if (existing.connectionStatus === 'error' || existing.connectionStatus === 'disconnected') {
-        setActiveSessions((prev) =>
-          prev.map((s) =>
-            s.id === existing.id
-              ? {
-                  ...saved,
-                  id: s.id,
-                  active: true,
-                  connectionStatus: saved.type === 'local' ? 'connected' : 'connecting',
-                  connectNonce: Date.now(),
-                }
-              : s
-          )
-        );
-      }
-      handleFocusOrAssignSession(existing.id);
-      return;
-    }
-
     const newActiveId = `active-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newActiveSession: Session = {
       ...saved,

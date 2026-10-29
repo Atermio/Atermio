@@ -371,6 +371,23 @@ function colorizeLineInner(line: string, index: number): React.ReactNode {
     );
   }
 
+  // 0.5 Network switch pagination pause indicator (---- More ---- / --More--)
+  const trimmedPager = line.trim();
+  if (
+    trimmedPager === '---- More ----' ||
+    trimmedPager === '--More--' ||
+    (trimmedPager.startsWith('---- More') && trimmedPager.endsWith('----'))
+  ) {
+    return (
+      <div key={index} className="leading-relaxed font-mono select-none my-1">
+        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-bold bg-cyan-950/90 text-cyan-300 border border-cyan-500/50 shadow-[0_0_8px_rgba(6,182,212,0.35)] tracking-wider">
+          <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
+          <span>{trimmedPager}</span>
+        </span>
+      </div>
+    );
+  }
+
   // 1. Linux ls -l / ll header line: "total 128"
   const totalMatch = line.match(/^(\s*(?:total|总用量)\s+)(\d+[KMGTPB]?\s*)$/i);
   if (totalMatch) {
@@ -438,6 +455,20 @@ function colorizeLineInner(line: string, index: number): React.ReactNode {
   if (/^top\s*-\s*\d{2}:\d{2}:\d{2}/i.test(line)) {
     return (
       <div key={index} className="text-cyan-300 font-semibold leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+        {line}
+      </div>
+    );
+  }
+  if (/^Last login:\s+/i.test(line)) {
+    return (
+      <div key={index} className="text-slate-400 font-mono leading-relaxed whitespace-pre-wrap break-all select-text">
+        {line}
+      </div>
+    );
+  }
+  if (/^Last failed login:\s+/i.test(line)) {
+    return (
+      <div key={index} className="text-rose-400 font-mono leading-relaxed whitespace-pre-wrap break-all select-text">
         {line}
       </div>
     );
@@ -768,11 +799,7 @@ export function renderTerminalColorizedOutput(output: string): React.ReactNode {
 
     const rawLines = normalized
       .split('\n')
-      .map(cleanPagerLine)
-      .filter((l) => {
-        const t = l.trim();
-        return t !== '---- More ----' && t !== '--More--' && !(t.startsWith('---- More') && t.endsWith('----'));
-      });
+      .map(cleanPagerLine);
     // Strip leading phantom empty lines
     while (rawLines.length > 0 && rawLines[0].trim() === '') {
       rawLines.shift();

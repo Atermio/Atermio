@@ -166,7 +166,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
 
         {isAgentMode && (
           <span className="text-[11px] font-medium text-indigo-300 bg-indigo-950/80 border border-indigo-700/50 px-2 py-0.5 rounded">
-            {t('agent_step_badge')} {agentStep} {t('agent_step_unit')}
+            {t('agent_step_badge', { step: agentStep })}
           </span>
         )}
       </div>

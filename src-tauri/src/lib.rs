@@ -368,6 +368,7 @@ fn spawn_interactive_command(
 fn show_main_window(app: AppHandle) {
     use tauri::Manager;
     if let Some(w) = app.get_webview_window("main") {
+        let _ = w.center();
         let _ = w.show();
         let _ = w.set_focus();
     }
@@ -603,6 +604,11 @@ async fn get_tab_completions(
 #[tauri::command]
 fn probe_switch_help(session_id: String, current_input: String) -> Result<String, String> {
     remote::probe_switch_help(&session_id, &current_input)
+}
+
+#[tauri::command]
+fn check_telnet_alive(session_id: String) -> bool {
+    remote::check_telnet_session_alive(&session_id)
 }
 
 #[tauri::command]
@@ -1205,6 +1211,7 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
                 let window = webview.window();
+                let _ = window.center();
                 let _ = window.show();
                 let _ = window.set_focus();
             }
@@ -1290,7 +1297,8 @@ pub fn run() {
             close_telnet_session,
             cancel_telnet_command,
             send_telnet_input,
-            probe_switch_help
+            probe_switch_help,
+            check_telnet_alive
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

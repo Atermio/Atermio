@@ -105,7 +105,7 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
           {isAgentMode && (
             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-indigo-950/80 text-indigo-300 border border-indigo-700/50 flex-shrink-0">
               <Sparkles className="w-3 h-3 text-indigo-400" />
-              {t('agent_step_badge').replace('{step}', String(agentStep))}
+              {t('agent_step_badge', { step: agentStep })}
             </span>
           )}
 

@@ -85,3 +85,8 @@ This document serves as the supreme development and architectural specification 
 Before submitting any code changes, the following checks must succeed with zero errors:
 1. **Frontend Build Check**: `npm run build` (`tsc && vite build`), ensuring zero TypeScript compilation or bundling errors.
 2. **Rust Backend Check**: `cargo check --manifest-path src-tauri/Cargo.toml` (and relevant unit tests), ensuring strict type matching and macro safety.
+
+---
+
+
+

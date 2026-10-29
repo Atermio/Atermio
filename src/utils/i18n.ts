@@ -649,7 +649,7 @@ export const translations = {
     mode_manual_title: '手动审批：所有命令需人工确认方可执行',
     mode_safe_title: '安全免审批：只读与安全命令自动执行，破坏性及高危命令等待人工审批',
     mode_full_title: '全免审批：除极高危命令外全部自动连续执行',
-    auto_review_toggle_tip: '是否在自然语言提问后自动生成 5 列复盘诊断表格',
+    auto_review_toggle_tip: '是否在AI执行命令后自动复盘',
     ai_settings_status_tip: 'AI 设置与状态',
     status_on: '开',
     status_off: '关',
@@ -665,6 +665,7 @@ export const translations = {
     session_copy_suffix: '(副本)',
     snippets_header_subtitle: '高频运维指令 · 系统排查脚本 · 一键填入与执行',
     pager_active_label: '[分页暂停]',
+    pager_streaming_label: '[分页输出中...]',
     pager_next_page: '下一页',
     pager_next_line: '下一行',
     pager_show_all: '全部输出',
@@ -672,8 +673,9 @@ export const translations = {
     pager_stop_auto: '暂停',
     pager_quit: '退出分页',
     pager_cancel: '终止命令',
-    pager_placeholder: '分页暂停中：按 Space 翻页，按 Enter 换行，按 Q 退出，或按 Ctrl+C 终止',
+    pager_placeholder: '分页暂停中：按 Space 翻页，按 Enter 换行，按 Q/C 退出，或按 Ctrl+C 终止',
     auth_failed_retry: '密码错误或认证失败，请重试。',
+    auth_max_retries_exceeded: '连续认证失败次数过多，连接已中止。点击下方重新连接可重试。',
     error_boundary_title: '应用程序遇到意外渲染错误',
     error_boundary_desc: '前端界面在渲染组件时发生未捕获异常。您可以尝试重新加载或查看详细错误信息。',
     error_boundary_reload: '重新加载界面',
@@ -1322,7 +1324,7 @@ export const translations = {
     mode_manual_title: 'Manual: all commands require user approval',
     mode_safe_title: 'Safe Auto: read-only commands auto-execute, destructive commands require approval',
     mode_full_title: 'Full Auto: execute commands continuously',
-    auto_review_toggle_tip: 'Auto Review & Diagnostics table generation toggle',
+    auto_review_toggle_tip: 'Whether to automatically review after AI executes commands',
     ai_settings_status_tip: 'AI Settings & Status',
     status_on: 'ON',
     status_off: 'OFF',
@@ -1338,6 +1340,7 @@ export const translations = {
     session_copy_suffix: '(Copy)',
     snippets_header_subtitle: 'Ops Snippets · Troubleshooting Scripts · Fill & Execute',
     pager_active_label: '[Pagination Paused]',
+    pager_streaming_label: '[Paging Output...]',
     pager_next_page: 'Next Page',
     pager_next_line: 'Next Line',
     pager_show_all: 'Show All',
@@ -1345,8 +1348,9 @@ export const translations = {
     pager_stop_auto: 'Pause',
     pager_quit: 'Quit Paging',
     pager_cancel: 'Cancel Command',
-    pager_placeholder: 'Pager paused: press Space for next page, Enter for next line, Q to quit, or Ctrl+C to abort',
+    pager_placeholder: 'Pager paused: press Space for next page, Enter for next line, Q/C to quit, or Ctrl+C to abort',
     auth_failed_retry: 'Authentication failed, please try again.',
+    auth_max_retries_exceeded: 'Too many authentication failures, connection aborted. Click Reconnect below to retry.',
     error_boundary_title: 'Application Encountered a Render Error',
     error_boundary_desc: 'An uncaught exception occurred while rendering the frontend interface. You can reload the application or inspect error details.',
     error_boundary_reload: 'Reload Application',
@@ -1368,9 +1372,15 @@ export function setLanguage(lang: Language) {
   listeners.forEach((fn) => fn(lang));
 }
 
-export function t(key: keyof typeof translations['zh-CN']): string {
+export function t(key: keyof typeof translations['zh-CN'], params?: Record<string, string | number>): string {
   const dict = translations[currentLanguage] || translations['zh-CN'];
-  return (dict as any)[key] || (translations['zh-CN'] as any)[key] || String(key);
+  let str = (dict as any)[key] || (translations['zh-CN'] as any)[key] || String(key);
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      str = str.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+    }
+  }
+  return str;
 }
 
 export function useI18n() {
@@ -1388,9 +1398,15 @@ export function useI18n() {
     setLanguage(newLang);
   };
 
-  const translate = (key: keyof typeof translations['zh-CN']): string => {
+  const translate = (key: keyof typeof translations['zh-CN'], params?: Record<string, string | number>): string => {
     const dict = translations[lang] || translations['zh-CN'];
-    return (dict as any)[key] || (translations['zh-CN'] as any)[key] || String(key);
+    let str = (dict as any)[key] || (translations['zh-CN'] as any)[key] || String(key);
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        str = str.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+      }
+    }
+    return str;
   };
 
   return { lang, setLanguage: changeLanguage, t: translate };

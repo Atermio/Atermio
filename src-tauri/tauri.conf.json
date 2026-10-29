@@ -18,6 +18,7 @@
         "height": 720,
         "minWidth": 800,
         "minHeight": 500,
+        "center": true,
         "theme": "Dark",
         "visible": false,
         "backgroundColor": [9, 13, 22, 255]

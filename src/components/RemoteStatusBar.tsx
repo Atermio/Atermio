@@ -11,7 +11,6 @@ import {
   RefreshCw,
   ArrowUp,
   ArrowDown,
-  AlertTriangle,
   Copy,
   Check,
 } from 'lucide-react';
@@ -21,7 +20,6 @@ interface RemoteStatusBarProps {
   onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
   onHostnameDetected?: (hostname: string) => void;
   onSessionDisconnected?: (reason: string) => void;
-  onManualReconnect?: () => void;
   reconnectTrigger?: number;
   runtimeUser?: string;
   runtimePassword?: string;
@@ -175,7 +173,6 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
   onUpdateSessionStatus,
   onHostnameDetected,
   onSessionDisconnected,
-  onManualReconnect,
   reconnectTrigger = 0,
   runtimeUser,
   runtimePassword,
@@ -284,7 +281,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     }
 
     const effectiveUser = runtimeUserRef.current || curSession.user;
-    const effectivePass = runtimePasswordRef.current || curSession.password;
+    const effectivePass = (curSession.password || '').trim() || (curSession.connectionStatus === 'connected' ? (runtimePasswordRef.current || '') : '');
 
     // If remote SSH lacks credentials, wait until interactive login completes before probing
     if (curSession.type === 'ssh' && (!effectiveUser || (curSession.authType !== 'key' && !effectivePass))) {
@@ -332,19 +329,15 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       setFetchError(null);
       if (curSession.type === 'local' || ((res.uptime !== '连接中' && res.uptime !== 'Connecting') && res.cpu_cores > 0 && !res.os_name.includes('就绪') && !res.os_name.includes('Ready'))) {
         hadConnectedOnceRef.current = true;
-        onUpdateStatusRef.current?.('connected');
-      } else {
-        onUpdateStatusRef.current?.('connecting');
       }
     } catch (err) {
       const errStr = String(err);
       if (errStr.includes('正在连接远程主机') || errStr.includes('Connecting')) {
-        onUpdateStatusRef.current?.('connecting');
         return;
       }
       console.warn('System metrics polling timeout or disconnected:', err);
       setFetchError(errStr);
-      if (curSession.type !== 'local') {
+      if (curSession.type !== 'local' && hadConnectedOnceRef.current) {
         onUpdateStatusRef.current?.('error');
         onDisconnectedRef.current?.(errStr);
       }
@@ -371,36 +364,10 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     return null;
   }
 
-  // If connection broken, display warning bar
+  // If connection is broken or metrics error occurs, do not render duplicate reconnect bar here
+  // (AgentStreamView provides the unified, single reconnect bar above the prompt line)
   if (fetchError) {
-    return (
-      <div className="h-7 bg-[#140b10] border-t border-rose-900/60 px-3 flex items-center justify-between text-[11px] text-rose-300 font-mono select-none flex-shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <AlertTriangle className="w-3.5 h-3.5 text-rose-400 animate-pulse flex-shrink-0" />
-          <span className="font-medium text-rose-200 flex-shrink-0">
-            {lang === 'zh-CN' ? '远程会话已超时或连接断开' : 'Remote session timed out or disconnected'}
-          </span>
-          <span className="text-rose-400/80 text-[10px] hidden sm:inline truncate max-w-[320px]">
-            [{fetchError}]
-          </span>
-        </div>
-        <button
-          type="button"
-          onClick={() => {
-            if (onManualReconnect) {
-              onManualReconnect();
-            } else {
-              fetchMetrics();
-            }
-          }}
-          className="flex items-center gap-1 px-2.5 py-0.5 rounded bg-rose-950/90 hover:bg-rose-800 border border-rose-500 text-rose-100 text-xs font-medium cursor-pointer transition-colors shadow-xs flex-shrink-0"
-          title={lang === 'zh-CN' ? '点击立即手动重连远程服务器' : 'Click to reconnect remote server'}
-        >
-          <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-          <span>{lang === 'zh-CN' ? '手动重连' : 'Reconnect'}</span>
-        </button>
-      </div>
-    );
+    return null;
   }
 
   if (!metrics) {

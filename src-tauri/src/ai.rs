@@ -615,14 +615,14 @@ impl AiEngine {
             Some(ref custom) if !custom.trim().is_empty() => {
                 if is_en {
                     format!(
-                        "{}\n\nCurrent host terminal environment: {}.\n{}\nImportant guidelines:\n1. Commands must be concise, direct, and efficient, avoiding bloated multi-line scripts.\n2. Ensure the command executes cleanly on a single line in the current Shell.\n\nStrictly return a JSON object without markdown code blocks:\n{{\n  \"command\": \"generated command\",\n  \"explanation\": \"brief explanation in English\"\n}}",
+                        "{}\n\nCurrent host terminal environment: {}.\n{}\nImportant guidelines:\n1. Commands must be concise, direct, and efficient, avoiding bloated multi-line scripts.\n2. Ensure the command executes cleanly on a single line in the current Shell.\n3. [CRITICAL SAFETY RULE]: If modifying/updating existing files, always backup the original file first (e.g. cp -p <file> <file>.bak).\n\nStrictly return a JSON object without markdown code blocks:\n{{\n  \"command\": \"generated command\",\n  \"explanation\": \"brief explanation in English\"\n}}",
                         custom.trim(),
                         shell_name,
                         env_rules
                     )
                 } else {
                     format!(
-                        "{}\n\n当前宿主终端环境为: {}。\n{}\n重要准则：\n1. 命令必须保持简明、直接、高效，尽量使用标准单一命令或简炼管道，杜绝冗长繁琐的多语句脚本拼接。\n2. 确保命令在当前 Shell 中单行无歧义执行并输出清晰结果。\n\n必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：\n{{\n  \"command\": \"生成的标准命令\",\n  \"explanation\": \"简要说明此命令的作用\"\n}}",
+                        "{}\n\n当前宿主终端环境为: {}。\n{}\n重要准则：\n1. 命令必须保持简明、直接、高效，尽量使用标准单一命令或简炼管道，杜绝冗长繁琐的多语句脚本拼接。\n2. 确保命令在当前 Shell 中单行无歧义执行并输出清晰结果。\n3. 【核心安全准则·修改文件先备份】：若需修改/覆盖现有配置文件或脚本，命令中必须先执行文件备份（如 cp -p <file> <file>.bak）。\n\n必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：\n{{\n  \"command\": \"生成的标准命令\",\n  \"explanation\": \"简要说明此命令的作用\"\n}}",
                         custom.trim(),
                         shell_name,
                         env_rules
@@ -643,7 +643,8 @@ Important guidelines:
 1. Commands must be concise, direct, and efficient, using standard single commands or refined pipelines (e.g. `free -h`, `ps aux`, `find`, `grep` on Linux; clean PowerShell commands on Windows).
 2. Avoid verbose multi-line scripts or chained variable statements.
 3. Search performance: In Windows, avoid scanning root C:\ or full $HOME without limit; search current directory (.\) or specific subfolders. In Linux use `find /dir -name ... 2>/dev/null`.
-4. Strictly return a JSON object without markdown fences, in the following format:
+4. [CRITICAL SAFETY RULE - BACKUP BEFORE MODIFYING FILES]: If the task involves modifying, writing, updating, or overwriting any existing configuration file or important system/data file (e.g. nginx.conf, hosts, network configs, env files, scripts), the generated command MUST first create a backup of the original file (e.g. Linux: cp -p <file> <file>.bak_$(date +%Y%m%d%H%M%S) or cp -p <file> <file>.bak; Windows PowerShell: Copy-Item <file> "<file>.bak_$(Get-Date -Format yyyyMMddHHmmss)"), strictly prohibiting direct destructive overwrites without a backup!
+5. Strictly return a JSON object without markdown fences, in the following format:
 {{
   "command": "standard executable command",
   "explanation": "concise explanation of what this command does in English"
@@ -663,7 +664,8 @@ Important guidelines:
 1. 命令必须保持简明、直接、高效，尽量使用操作系统最标准、原生、简洁的单一命令或精炼管道（例如 Linux 下使用 free -h、ps aux、find、grep 等，Windows 下使用简洁的 Get-CimInstance、systeminfo 等）。
 2. 杜绝生成过于冗长、拼接大量变量与分号复合语句的复杂脚本，保证在交互式终端中快速执行且输出格式友好。
 3. 文件搜索性能考量：在 Windows 环境下查找文件时，切忌无限制全盘遍历 C:\ 根目录或直接无条件全量扫描 $HOME。应优先在当前目录（.\）搜索，或指定常用子目录；在 Linux 下指定有效目录或使用 find /dir -name ... 2>/dev/null。
-4. 必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：
+4. 【核心安全准则·修改文件必须先备份】：如果任务涉及修改、覆盖、写入或更新任何现有配置文件或重要数据文件（如 nginx.conf、hosts、网卡配置、环境变量、脚本等），所生成的命令中【必须包含先进行文件备份的操作】（例如：Linux 下使用 cp -p <file> <file>.bak_$(date +%Y%m%d%H%M%S) 或 cp -p <file> <file>.bak，Windows 下使用 Copy-Item 先行备份），严禁在未备份的情况下直接破坏性覆盖修改！
+5. 必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：
 {{
   "command": "生成的标准可执行命令",
   "explanation": "简要说明此命令的作用（例如：执行 xxx 命令查看 yyy）"
@@ -922,33 +924,31 @@ Command just executed: "{}".
 Terminal output provided below.
 
 Please perform an in-depth diagnostic review:
-1. Core summary: A concise conclusion of the command outcome (e.g., "Successfully located 1 file", "Successfully retrieved physical and virtual memory metrics", or "Execution error: path not found or permission denied").
-2. Structured metrics table (optional, 5 columns):
-   - If output contains system metrics (memory, disk, CPU, process, port, network), extract into a 5-column table:
-     "table_headers": ["Category / Item", "Total", "Used", "Free / Available", "Usage"],
-     "table_rows": [["Physical Memory (RAM)", "31.68 GB", "28.85 GB", "2.83 GB", "91.1% (High Load)"]]
-   - If output is not multi-dimensional quantitative metrics, set "table_headers" and "table_rows" to null.
+1. Core summary: A concise conclusion of the command outcome (e.g., "Successfully located 1 file", "Successfully retrieved interface status", or "Execution error: path not found or permission denied").
+2. Structured table table_headers / table_rows (optional):
+   - Only when output naturally forms multi-column records or metrics (e.g. interfaces, routing table, disk partitions, process lists, port status) where a table significantly improves clarity, extract into an appropriate table.
+   - Column headers MUST flexibly fit the actual data (typically 2 to 6 columns, e.g. ["Interface", "Status", "Protocol", "IP Address"] or ["File / Path", "Size", "Permissions"]). DO NOT force a rigid 5-column structure!
+   - For regular configurations, text logs, single-value status checks, ping summaries, or non-tabular output, strictly set "table_headers" and "table_rows" to null!
 3. Possible causes and analysis: List of diagnostic points explaining key factors in English.
 4. Recommendation: Actionable advice for the user in English.
 5. Next command next_command:
    - If goal is not yet achieved or command failed, you MUST provide the next best command to troubleshoot/progress.
    - If goal is completely achieved, set next_command to null.
+   - [CRITICAL SAFETY RULE - BACKUP BEFORE MODIFYING FILES]: If the next command involves modifying, updating, or overwriting existing configuration or data files, it MUST include a backup step first (e.g. Linux: cp -p <file> <file>.bak; Windows PowerShell: Copy-Item <file> "<file>.bak_$(Get-Date -Format yyyyMMddHHmmss)") to guarantee safe rollback!
    - Command must strictly match {} syntax, plain text without markdown fences!
 6. is_goal_met: Boolean (true/false).
 
 Language constraint: You MUST write summary, analysis, recommendation, table_headers, and table_rows entirely in English!
 Strictly return a valid JSON object without markdown codeblock wrapper:
 {{
-  "summary": "Successfully retrieved current system metrics",
-  "table_headers": ["Category / Item", "Total", "Used", "Free / Available", "Usage"],
-  "table_rows": [
-    ["Physical Memory (RAM)", "31.68 GB", "28.85 GB", "2.83 GB", "91.1% (High Load)"]
-  ],
+  "summary": "Successfully retrieved current system information",
+  "table_headers": null,
+  "table_rows": null,
   "analysis": [
-    "Total physical memory 31.68 GB, used 28.85 GB, free 2.83 GB",
-    "Physical memory usage is 91.1%, system is under heavy load"
+    "Output indicates normal operational status",
+    "No syntax or permission errors encountered"
   ],
-  "recommendation": "Available memory is low, suggest checking top 5 memory consuming processes",
+  "recommendation": "Suggest inspecting specific parameters if further tuning is needed",
   "next_command": "{}",
   "is_goal_met": false
 }}"#,
@@ -963,33 +963,31 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
 刚刚在终端中执行的命令："{}"。
 终端返回了实际执行输出内容。
 
-请根据执行输出进行深度复盘诊断（必须严格对齐阿里云 Workbench 智能终端助手规范）：
-1. 一句话核心结论 summary：清晰说明执行结果（例如：“已成功定位到 1 处文件” 或 “已成功获取当前物理内存与虚拟内存指标” 或 “执行报错：路径不存在或无权限访问”）。
-2. 结构化指标表格 (可选，对齐 Workbench 5 列指标表格)：
-   - 如果命令输出了系统指标（如内存、磁盘、CPU、进程、端口、网络等），必须提取成 5 列指标表格：
-     "table_headers": ["类别 / 项目", "总量", "已用", "空闲 / 可用", "使用率"],
-     "table_rows": [["物理内存 (RAM)", "31.68 GB", "28.85 GB", "2.83 GB", "91.1% (高负载)"]]
-   - 如果输出并非多维量化指标，则 "table_headers" 和 "table_rows" 设为 null。
+请根据执行输出进行深度复盘诊断：
+1. 一句话核心结论 summary：清晰说明执行结果（例如：“已成功定位到 1 处文件” 或 “已成功获取接口状态列表” 或 “执行报错：路径不存在或无权限访问”）。
+2. 结构化表格 table_headers / table_rows（可选）：
+   - 只有在命令输出包含明确的多维列表或量化指标（例如多端口状态、多接口统计、磁盘分区、进程列表等）且以表格呈现明显更易阅读时，才提取为表格。
+   - 列名完全根据实际数据灵活自适应（列数通常在 2~6 列，例如 ["接口", "物理状态", "协议状态", "IP地址"]，或 ["文件/路径", "大小", "权限"] 等），切勿生搬硬套固定的 5 列！
+   - 对于常规配置内容、单行提示、普通文本日志、网络连通性简报或非表格结构输出，一律将 "table_headers" 和 "table_rows" 设为 null，切勿强行生造成表格！
 3. 可能原因及分析 analysis：分析列表，每条说明一个关键因素或原因（支持提取关键数值或路径）。
 4. 总结建议 recommendation：给出给用户的总结行动建议。
 5. 下一步推荐命令 next_command（【极其关键】）：
    - 如果目标尚未完全达成（或上一条命令报错/失败/无结果），你【必须】根据报错原因或当前缺失的信息进行【自我修正与排障】，提供下一步最佳命令（例如：改用兼容参数、扩大或缩小检索范围、切换到安全目录等），驱动 Agent 继续自主执行！
    - 只有在总目标【已完全达成】时，next_command 才设为 null。
+   - 【核心安全准则·修改文件必须先备份】：如果下一步排障或修复命令涉及修改/覆盖现有配置文件或脚本，该命令【必须先执行备份】（例如 Linux 下使用 cp -p <file> <file>.bak，Windows 下使用 Copy-Item 先行备份），确保操作具有可回滚性！
    - 命令必须严格符合 {} 语法，输出纯命令字符串，严禁包含 markdown 代码块包裹！
 6. 目标是否达成 is_goal_met：布尔值 (true/false)。只有在用户最终目标完全实现时才为 true。
 
 必须严格返回纯 JSON 对象，禁止使用 ```json 等任何 markdown 标记包裹，格式如下：
 {{
-  "summary": "已成功获取当前系统指标",
-  "table_headers": ["类别 / 项目", "总量", "已用", "空闲 / 可用", "使用率"],
-  "table_rows": [
-    ["物理内存 (RAM)", "31.68 GB", "28.85 GB", "2.83 GB", "91.1% (高负载)"]
-  ],
+  "summary": "已成功获取当前执行结果",
+  "table_headers": null,
+  "table_rows": null,
   "analysis": [
-    "物理内存总量 31.68 GB，已用 28.85 GB，空闲 2.83 GB",
-    "物理内存使用率已达 91.1%，系统处于高负荷状态"
+    "执行输出显示当前运行状态正常",
+    "未检测到命令语法错误或权限异常"
   ],
-  "recommendation": "系统可用内存偏低，建议进一步排查占用内存前 5 的高资源消耗进程",
+  "recommendation": "可根据需要进一步检查具体模块配置",
   "next_command": "{}",
   "is_goal_met": false
 }}"#,

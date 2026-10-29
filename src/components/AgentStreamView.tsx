@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, TabCompletionResult } from '../types';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
@@ -128,6 +128,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'authenticating';
 
   // Dynamic runtime credentials (supports connecting without credentials initially)
+  const MAX_AUTH_RETRIES = 3;
+  const authRetryCountRef = useRef<number>(0);
+  const authAbortedRef = useRef<boolean>(false);
   const [runtimeUser, setRuntimeUser] = useState<string>(() => (session.user || '').trim());
   const [runtimePassword, setRuntimePassword] = useState<string>(() => session.password || '');
   const [loginPromptStage, setLoginPromptStage] = useState<LoginPromptStage>('idle');
@@ -210,6 +213,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setRemoteHostname('');
     setDisconnectReason(null);
     setIsReconnecting(false);
+    authRetryCountRef.current = 0;
+    authAbortedRef.current = false;
     hasAppendedTimeoutNoticeRef.current = false;
     isCancellingRef.current = false;
 
@@ -399,6 +404,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           if (b.type !== 'command_output' || b.data.status !== 'running') return b;
           const incoming = chunkMap.get(b.id);
           if (!incoming) return b;
+          const isSwitch = session.type === 'telnet' || session.type === 'serial';
+          if (isSwitch && (incoming.trim() === '^C' || incoming.trim().startsWith('^C'))) {
+            return b;
+          }
           const prevOut = b.data.output || '';
           let basePrev = prevOut;
           if (basePrev.includes('---- More') || basePrev.includes('--More--')) {
@@ -469,7 +478,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return `${u}@${h}'s password: `;
     }
     if (loginPromptStage === 'authenticating') {
-      return 'Authenticating... ';
+      const u = runtimeUser || session.user || 'root';
+      const h = hostOverride || remoteHostname || session.host || '127.0.0.1';
+      return session.type === 'telnet' ? 'Password: ' : `${u}@${h}'s password: `;
     }
 
     if (session.type !== 'local' && session.connectionStatus !== 'connected') {
@@ -560,8 +571,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const isBusy = isExecuting || isAiThinking || isAiReviewing;
 
+  // Track whether the current running command has encountered device pagination
+  const [hasPagerTriggered, setHasPagerTriggered] = useState<boolean>(false);
+
   // Real-time detection of switch pagination pause (---- More ----)
-  const isPagerActive = Boolean(
+  const isPagerPaused = Boolean(
     isExecuting &&
     (session.type === 'telnet' || session.type === 'serial') &&
     (() => {
@@ -573,6 +587,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     })()
   );
 
+  useEffect(() => {
+    if (isPagerPaused && !hasPagerTriggered) {
+      setHasPagerTriggered(true);
+    }
+  }, [isPagerPaused, hasPagerTriggered]);
+
+  // Keep pager mode active continuously while paginated command is running to prevent prompt bar height jitter
+  const isPagerActive = isExecuting && (session.type === 'telnet' || session.type === 'serial') && (hasPagerTriggered || isPagerPaused);
+
   // Auto-pagination state ('Show All' continuous output mode)
   const [isAutoPagingAll, setIsAutoPagingAll] = useState<boolean>(false);
   const isAutoPagingAllRef = useRef<boolean>(false);
@@ -580,9 +603,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     isAutoPagingAllRef.current = isAutoPagingAll;
   }, [isAutoPagingAll]);
 
-  // Turn off auto-paging whenever execution finishes or stops
+  // Turn off auto-paging and reset pager trigger whenever execution finishes or stops
   useEffect(() => {
     if (!isExecuting) {
+      setHasPagerTriggered(false);
       setIsAutoPagingAll(false);
       isAutoPagingAllRef.current = false;
     }
@@ -602,9 +626,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Automatically advance to the next page when pager pauses during 'Show All'
   useEffect(() => {
-    if (isPagerActive && isAutoPagingAllRef.current) {
+    if (isPagerPaused && isAutoPagingAllRef.current) {
       const timer = setTimeout(() => {
-        if (isAutoPagingAllRef.current && isPagerActive) {
+        if (isAutoPagingAllRef.current && isPagerPaused) {
           invoke('send_telnet_input', { sessionId: session.id, input: 'AUTO_PAGE_ALL' }).catch(() => {
             setIsAutoPagingAll(false);
             isAutoPagingAllRef.current = false;
@@ -613,19 +637,98 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }, 50);
       return () => clearTimeout(timer);
     }
-  }, [isPagerActive, isAutoPagingAll, session.id]);
+  }, [isPagerPaused, isAutoPagingAll, session.id]);
+
+  // Periodic liveliness check for network switch (Telnet) connections to detect remote idle timeout
+  useEffect(() => {
+    if (session.type !== 'telnet' || session.connectionStatus !== 'connected' || isExecuting || loginPromptStage !== 'idle') {
+      return;
+    }
+    const timer = setInterval(() => {
+      invoke<boolean>('check_telnet_alive', { sessionId: session.id })
+        .then((alive) => {
+          if (!alive && session.connectionStatus === 'connected') {
+            if (!session.password) {
+              setRuntimePassword('');
+            }
+            onUpdateSessionStatus?.('error');
+            const reason = 'Telnet connection closed by remote switch (session timed out)';
+            setDisconnectReason(reason);
+            notifySessionTimeoutInTerminal(reason);
+          }
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [session.id, session.type, session.connectionStatus, isExecuting, loginPromptStage]);
+
+  // Immediately abort pagination and terminate switch command without trailing More or ^C
+  const handleStopSwitchPager = useCallback(async () => {
+    handleStopAutoPage();
+    setHasPagerTriggered(false);
+    setShowPendingBar(false);
+    const blockId = runningExecutionIdRef.current;
+    const isSwitch = session.type === 'telnet' || session.type === 'serial';
+
+    // Optimistically clean the running block in UI: strip ---- More ----, --More--, and any ^C
+    if (blockId && isSwitch) {
+      setBlocks((prev) =>
+        prev.map((b) => {
+          if (b.id !== blockId || b.type !== 'command_output') return b;
+          const raw = b.data.output || '';
+          const cleaned = raw
+            .split('\n')
+            .map((l: string) => cleanPagerLine(l))
+            .filter((l: string) => {
+              const t = l.trim();
+              return (
+                t !== '^C' &&
+                !t.startsWith('^C') &&
+                t !== '---- More ----' &&
+                t !== '--More--' &&
+                !(t.startsWith('---- More') && t.endsWith('----'))
+              );
+            })
+            .join('\n')
+            .replace(/\n?\^C$/, '')
+            .trimEnd();
+          return {
+            ...b,
+            data: {
+              ...b.data,
+              output: cleaned,
+            },
+          };
+        })
+      );
+    }
+
+    if (session.id && isSwitch) {
+      try {
+        if (blockId) {
+          invoke('cancel_system_command', { executionId: blockId }).catch(() => {});
+        }
+        await invoke('send_telnet_input', { sessionId: session.id, input: 'PAGER_STOP' });
+      } catch (err) {
+        console.warn('Stop pager error:', err);
+      }
+    }
+  }, [session.id, session.type, handleStopAutoPage]);
 
   useEffect(() => {
     if (!isPagerActive) return;
     const handlePagerKey = (e: KeyboardEvent) => {
+      // Ctrl+C, single Q, or single C terminates switch pagination immediately
       if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
         e.preventDefault();
-        handleStopAutoPage();
-        if (runningExecutionIdRef.current) {
-          handleCancelExecution(runningExecutionIdRef.current);
-        } else if (session.id) {
-          invoke('send_telnet_input', { sessionId: session.id, input: '\x03\r\n' }).catch(() => {});
-        }
+        e.stopPropagation();
+        handleStopSwitchPager();
+        return;
+      }
+      if (e.key === 'q' || e.key === 'Q' || e.key === 'c' || e.key === 'C') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleStopSwitchPager();
         return;
       }
       if (e.key === ' ' || e.code === 'Space') {
@@ -649,18 +752,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
         return;
       }
-      if (e.key === 'q' || e.key === 'Q') {
-        e.preventDefault();
-        handleStopAutoPage();
-        invoke('send_telnet_input', { sessionId: session.id, input: 'q' });
-        return;
-      }
     };
     window.addEventListener('keydown', handlePagerKey, true);
     return () => window.removeEventListener('keydown', handlePagerKey, true);
-  }, [isPagerActive, session.id]);
+  }, [isPagerActive, session.id, handleStopSwitchPager]);
   const isRemoteNotConnected = session.type !== 'local' && session.connectionStatus !== 'connected';
-  const isLoginPrompt = loginPromptStage === 'need_user' || loginPromptStage === 'need_password';
+  const isLoginPrompt = loginPromptStage !== 'idle';
   const isInputDisabled = isBusy || !!activeInteractiveSession || loginPromptStage === 'authenticating' || (isRemoteNotConnected && !isLoginPrompt);
 
 
@@ -990,6 +1087,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setIsExecuting(false);
         runningExecutionIdRef.current = null;
         isCancellingRef.current = false;
+        const isSwitch = session.type === 'telnet' || session.type === 'serial';
         setBlocks((prev) =>
           prev.map((b) =>
             b.id === blockId && b.data.status === 'running'
@@ -998,7 +1096,24 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   data: {
                     ...b.data,
                     status: 'cancelled',
-                    output: appendCtrlC(b.data.output),
+                    output: isSwitch
+                      ? (b.data.output || '')
+                          .split('\n')
+                          .map((l: string) => cleanPagerLine(l))
+                          .filter((l: string) => {
+                            const t = l.trim();
+                            return (
+                              t !== '^C' &&
+                              !t.startsWith('^C') &&
+                              t !== '---- More ----' &&
+                              t !== '--More--' &&
+                              !(t.startsWith('---- More') && t.endsWith('----'))
+                            );
+                          })
+                          .join('\n')
+                          .replace(/\n?\^C$/, '')
+                          .trimEnd()
+                      : appendCtrlC(b.data.output),
                   },
                 }
               : b
@@ -1062,6 +1177,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
         onUpdateSessionStatus?.('connected');
         onUpdateSessionCredentials?.(userToUse, passToUse);
+        authRetryCountRef.current = 0;
+        authAbortedRef.current = false;
         setLoginPromptStage('idle');
         setReconnectTrigger((prev) => prev + 1);
 
@@ -1164,6 +1281,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setReconnectTrigger((prev) => prev + 1);
         onUpdateSessionStatus?.('connected');
         onUpdateSessionCredentials?.(userToUse, passToUse);
+        authRetryCountRef.current = 0;
+        authAbortedRef.current = false;
         setLoginPromptStage('idle');
         loadNativeCommandHistory(remoteSession);
         // Pre-warm SSH interactive PTY session for instant full-screen TUI response
@@ -1171,9 +1290,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
         const targetStr = `${userToUse}@${session.host || '127.0.0.1'}:${session.port || 22}`;
         const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
+        const welcomeBanner = (res?.welcome_banner || '').trim();
 
-        setBlocks((prev) => [
-          ...prev,
+        const bannerBlocks: StreamBlock[] = [
           {
             id: `connected-${Date.now()}`,
             type: 'command_output',
@@ -1191,7 +1310,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               status: 'success',
             },
           },
-        ]);
+        ];
+
+        if (welcomeBanner) {
+          bannerBlocks.push({
+            id: `ssh-motd-${Date.now() + 1}`,
+            type: 'command_output',
+            timestamp: Date.now() + 1,
+            data: {
+              command: '',
+              output: welcomeBanner,
+              status: 'info',
+            },
+          });
+        }
+
+        setBlocks((prev) => [...prev, ...bannerBlocks]);
       } else if (session.type === 'telnet') {
         await handleConnectTelnetSession(userToUse, passToUse);
         return;
@@ -1234,21 +1368,46 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     } catch (err) {
       const errMsg = String(err);
       const isAuthErr = /permission denied|authentication failed|password/i.test(errMsg);
+      setRuntimePassword('');
       if (isAuthErr) {
-        setLoginPromptStage('need_password');
-        setBlocks((prev) => [
-          ...prev,
-          {
-            id: `auth-fail-${Date.now()}`,
-            type: 'command_output',
-            timestamp: Date.now(),
-            data: {
-              command: '',
-              output: t('permission_denied_retry'),
-              status: 'error',
+        authRetryCountRef.current += 1;
+        if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
+          setLoginPromptStage('need_password');
+          setDisconnectReason(null);
+          hasAppendedTimeoutNoticeRef.current = false;
+          setBlocks((prev) => [
+            ...prev,
+            {
+              id: `auth-fail-${Date.now()}`,
+              type: 'command_output',
+              timestamp: Date.now(),
+              data: {
+                command: '',
+                output: t('permission_denied_retry'),
+                status: 'error',
+              },
             },
-          },
-        ]);
+          ]);
+        } else {
+          authRetryCountRef.current = 0;
+          authAbortedRef.current = true;
+          setLoginPromptStage('idle');
+          setDisconnectReason(errMsg || t('auth_max_retries_exceeded'));
+          onUpdateSessionStatus?.('error');
+          setBlocks((prev) => [
+            ...prev,
+            {
+              id: `auth-max-${Date.now()}`,
+              type: 'command_output',
+              timestamp: Date.now(),
+              data: {
+                command: '',
+                output: `${errMsg || 'Permission denied'}\n${t('auth_max_retries_exceeded')}`,
+                status: 'error',
+              },
+            },
+          ]);
+        }
       } else {
         setLoginPromptStage('idle');
         setDisconnectReason(errMsg);
@@ -1278,6 +1437,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Append session timeout/disconnect notice into terminal stream
   const notifySessionTimeoutInTerminal = (reason: string) => {
+    if (loginPromptStage !== 'idle') {
+      return;
+    }
+    // Security: Wipe runtime temporary password immediately on disconnect if not explicitly saved
+    if (!session.password) {
+      setRuntimePassword('');
+    }
     setDisconnectReason(reason);
     onUpdateSessionStatus?.('error');
     if (!hasAppendedTimeoutNoticeRef.current) {
@@ -1306,6 +1472,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     onUpdateSessionStatus?.('connecting');
     setDisconnectReason(null);
     hasAppendedTimeoutNoticeRef.current = false;
+    authRetryCountRef.current = 0;
+
+    // If authentication previously aborted due to repeated failures, prompt directly for credentials
+    // rather than resending bad passwords and failing again
+    if (authAbortedRef.current) {
+      authAbortedRef.current = false;
+      setRuntimePassword('');
+      const effectiveUser = (runtimeUser || session.user || '').trim();
+      if (!effectiveUser) {
+        setLoginPromptStage('need_user');
+      } else {
+        setLoginPromptStage('need_password');
+      }
+      setIsReconnecting(false);
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+      return;
+    }
 
     try {
       const host = (session.host || '').trim();
@@ -1320,25 +1503,34 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         });
       }
 
+      // Security rule: Only explicitly configured/saved passwords can be used for auto-reconnect!
+      // In-memory runtime temporary passwords MUST NEVER allow passwordless reconnection once session drops!
+      const hasConfiguredPassword = Boolean((session.password || '').trim());
+      if (!hasConfiguredPassword) {
+        setRuntimePassword('');
+      }
+
       if (session.type === 'telnet') {
-        const effectiveUser = (runtimeUser || session.user || '').trim();
-        const effectivePass = runtimePassword || session.password || '';
+        const effectiveUser = (session.user || runtimeUser || '').trim();
+        const effectivePass = hasConfiguredPassword ? session.password!.trim() : '';
         await handleConnectTelnetSession(effectiveUser, effectivePass);
         return;
       }
 
-      const effectiveUser = (runtimeUser || session.user || '').trim();
-      const effectivePass = runtimePassword || session.password || '';
+      const effectiveUser = (session.user || runtimeUser || '').trim();
+      const effectivePass = hasConfiguredPassword ? session.password!.trim() : '';
 
       if (!effectiveUser) {
         setLoginPromptStage('need_user');
         setIsReconnecting(false);
+        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
         return;
       }
 
-      if (session.authType !== 'key' && !effectivePass) {
+      if (session.authType !== 'key' && !hasConfiguredPassword) {
         setLoginPromptStage('need_password');
         setIsReconnecting(false);
+        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
         return;
       }
 
@@ -1379,9 +1571,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
         const targetStr = `${effectiveUser || 'root'}@${session.host || '127.0.0.1'}:${session.port || 22}`;
         const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
+        const welcomeBanner = (res?.welcome_banner || '').trim();
 
-        setBlocks((prev) => [
-          ...prev,
+        const bannerBlocks: StreamBlock[] = [
           {
             id: `reconnected-${Date.now()}`,
             type: 'command_output',
@@ -1399,7 +1591,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               status: 'success',
             },
           },
-        ]);
+        ];
+
+        if (welcomeBanner) {
+          bannerBlocks.push({
+            id: `ssh-motd-${Date.now() + 1}`,
+            type: 'command_output',
+            timestamp: Date.now() + 1,
+            data: {
+              command: '',
+              output: welcomeBanner,
+              status: 'info',
+            },
+          });
+        }
+
+        setBlocks((prev) => [...prev, ...bannerBlocks]);
         scrollToBottom(true);
         inputRef.current?.focus({ preventScroll: true });
       } else {
@@ -1408,7 +1615,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     } catch (err) {
       const errMsg = String(err);
       if (/permission denied|authentication failed/i.test(errMsg)) {
+        setRuntimePassword('');
         setLoginPromptStage('need_password');
+        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
       } else {
         setLoginPromptStage('idle');
       }
@@ -1532,7 +1741,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     const effectiveUser = runtimeUser || session.user;
-    const effectivePass = runtimePassword || session.password;
+    const effectivePass = (session.password || '').trim() || (session.connectionStatus === 'connected' ? runtimePassword : '');
     const remoteSession = session.type !== 'local' ? {
       id: session.id,
       name: session.name,
@@ -1688,16 +1897,36 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: 130, Cancelled)\n${rustOut}\n`;
           appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
         }
+        const isSwitch = session.type === 'telnet' || session.type === 'serial';
         setBlocks((prev) =>
           prev.map((b) => {
             if (b.id !== outputBlockId) return b;
             const streamOut = (b.data.output || '').replace(/^\r?\n+/, '').replace(/\n?\^C$/, '').trimEnd();
             const completeOut = rustOut.length >= streamOut.length ? rustOut : streamOut;
+            const finalOut = isSwitch
+              ? completeOut
+                  .split('\n')
+                  .map((l: string) => cleanPagerLine(l))
+                  .filter((l: string) => {
+                    const t = l.trim();
+                    return (
+                      t !== '^C' &&
+                      !t.startsWith('^C') &&
+                      t !== '---- More ----' &&
+                      t !== '--More--' &&
+                      !(t.startsWith('---- More') && t.endsWith('----'))
+                    );
+                  })
+                  .join('\n')
+                  .replace(/\n?\^C$/, '')
+                  .trimEnd()
+              : appendCtrlC(completeOut);
+
             return {
               ...b,
               data: {
                 ...b.data,
-                output: appendCtrlC(completeOut),
+                output: finalOut,
                 status: 'cancelled',
                 exitCode: 130,
                 durationMs: res.duration_ms,
@@ -1716,12 +1945,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (session.type === 'telnet' || session.type === 'serial') {
         cleanOutput = cleanOutput
           .split('\n')
-          .map((l) => cleanPagerLine(l))
-          .filter((l) => {
+          .map((l: string) => cleanPagerLine(l))
+          .filter((l: string) => {
             const t = l.trim();
-            return t !== '---- More ----' && t !== '--More--' && !(t.startsWith('---- More') && t.endsWith('----'));
+            return (
+              t !== '^C' &&
+              !t.startsWith('^C') &&
+              t !== '---- More ----' &&
+              t !== '--More--' &&
+              !(t.startsWith('---- More') && t.endsWith('----'))
+            );
           })
           .join('\n')
+          .replace(/\n?\^C$/, '')
           .trimEnd();
       }
 
@@ -1734,6 +1970,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           setRuntimePassword('');
         }
         if (res.exit_code === 255 || isNetworkErr) {
+          if (!session.password) {
+            setRuntimePassword('');
+          }
           onUpdateSessionStatus?.('error');
           setDisconnectReason(cleanOutput || 'SSH connection timed out or disconnected');
           hasAppendedTimeoutNoticeRef.current = true;
@@ -1858,6 +2097,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
       }
       if (session.type !== 'local') {
+        if (!session.password) {
+          setRuntimePassword('');
+        }
         onUpdateSessionStatus?.('error');
         setDisconnectReason(errStr);
         hasAppendedTimeoutNoticeRef.current = true;
@@ -2048,7 +2290,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (loginPromptStage === 'need_password') {
       const enteredPass = overrideText !== undefined ? overrideText : input;
       setInput('');
-      setRuntimePassword(enteredPass);
+      authAbortedRef.current = false;
 
       if (session.type === 'telnet') {
         const promptPrefix = getFormattedPrompt() || 'Password: ';
@@ -2098,6 +2340,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
             onUpdateSessionStatus?.('connected');
             onUpdateSessionCredentials?.(runtimeUser || session.user || '', enteredPass);
+            setRuntimePassword(enteredPass);
+            authRetryCountRef.current = 0;
+            authAbortedRef.current = false;
             setLoginPromptStage('idle');
             setReconnectTrigger((prev) => prev + 1);
 
@@ -2125,7 +2370,51 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             ]);
             scrollToBottom(true);
           } else {
-            const errOutput = authRes?.error || t('auth_failed_retry');
+            authRetryCountRef.current += 1;
+            if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
+              const errOutput = authRes?.error || t('auth_failed_retry');
+              setBlocks((prev) => [
+                ...prev,
+                {
+                  id: `telnet-err-${Date.now()}`,
+                  type: 'command_output',
+                  timestamp: Date.now(),
+                  data: {
+                    command: '',
+                    output: errOutput,
+                    status: 'error',
+                  },
+                },
+              ]);
+              setLoginPromptStage(session.user ? 'need_password' : 'need_user');
+              setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+            } else {
+              authRetryCountRef.current = 0;
+              authAbortedRef.current = true;
+              setRuntimePassword('');
+              setLoginPromptStage('idle');
+              const finalErr = authRes?.error || t('auth_max_retries_exceeded');
+              setDisconnectReason(finalErr);
+              onUpdateSessionStatus?.('error');
+              setBlocks((prev) => [
+                ...prev,
+                {
+                  id: `telnet-max-${Date.now()}`,
+                  type: 'command_output',
+                  timestamp: Date.now(),
+                  data: {
+                    command: '',
+                    output: `${finalErr}\n${t('auth_max_retries_exceeded')}`,
+                    status: 'error',
+                  },
+                },
+              ]);
+            }
+          }
+        } catch (err: any) {
+          const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+          authRetryCountRef.current += 1;
+          if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
             setBlocks((prev) => [
               ...prev,
               {
@@ -2134,30 +2423,31 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 timestamp: Date.now(),
                 data: {
                   command: '',
-                  output: errOutput,
+                  output: errMsg,
                   status: 'error',
                 },
               },
             ]);
-            setLoginPromptStage(session.user ? 'need_password' : 'need_user');
-            setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
-          }
-        } catch (err: any) {
-          const errMsg = typeof err === 'string' ? err : err?.message || String(err);
-          setBlocks((prev) => [
-            ...prev,
-            {
-              id: `telnet-err-${Date.now()}`,
-              type: 'command_output',
-              timestamp: Date.now(),
-              data: {
-                command: '',
-                output: errMsg,
-                status: 'error',
+            setLoginPromptStage('need_password');
+          } else {
+            authRetryCountRef.current = 0;
+            setLoginPromptStage('idle');
+            setDisconnectReason(errMsg);
+            onUpdateSessionStatus?.('error');
+            setBlocks((prev) => [
+              ...prev,
+              {
+                id: `telnet-max-${Date.now()}`,
+                type: 'command_output',
+                timestamp: Date.now(),
+                data: {
+                  command: '',
+                  output: `${errMsg}\n${t('auth_max_retries_exceeded')}`,
+                  status: 'error',
+                },
               },
-            },
-          ]);
-          setLoginPromptStage('need_password');
+            ]);
+          }
         }
         return;
       }
@@ -2261,6 +2551,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       } catch (err) {
         console.error('Probe switch help error on submit:', err);
+        const errMsg = String(err);
+        if (errMsg.includes('disconnected') || errMsg.includes('closed') || errMsg.includes('timed out')) {
+          onUpdateSessionStatus?.('error');
+          setDisconnectReason(errMsg);
+          notifySessionTimeoutInTerminal(errMsg);
+        }
       }
       return;
     }
@@ -2271,6 +2567,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     // Advance prompt line on empty Enter key press
     if (!raw) {
       setInput('');
+      if (inputRef.current) {
+        inputRef.current.style.height = 'auto';
+      }
       setActiveTabCandidates([]);
       setBlocks((prev) => [
         ...prev,
@@ -2297,13 +2596,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     draftInputRef.current = '';
 
     setInput('');
+    if (inputRef.current) {
+      inputRef.current.style.height = 'auto';
+    }
     setActiveTabCandidates([]);
     const promptBlockId = `prompt-${Date.now()}`;
 
-    // In pure Shell mode, all inputs run as standard shell commands without AI interception
-    // In Agent mode, natural language queries or explicit prefixes are treated as AI intent (forceAi takes precedence)
+    // Support @ai /ai and ? in all modes (Shell and Agent); in Agent mode, natural language is auto-detected
     const isExplicitAi = /^[@\/]ai(?:\s|$)/i.test(raw) || /^\?\s+/i.test(raw);
-    const isAi = forceAi || (isAgentActive && (isExplicitAi || isAiIntent(raw, session.type)));
+    const isAi = forceAi || isExplicitAi || (isAgentActive && isAiIntent(raw, session.type));
+
+    // Strip @ai, /ai or ? prefix for actual AI reasoning
+    const cleanPrompt = raw.replace(/^[@\/]ai\s*/i, '').replace(/^\?\s*/i, '').trim();
 
     // 1. Render prompt line snapshot in stream
     setBlocks((prev) => [
@@ -2321,12 +2625,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     ]);
     scrollToBottom(true);
 
-    activeGoalRef.current = raw;
+    activeGoalRef.current = cleanPrompt || raw;
     setAgentStep(1);
 
     if (isAi) {
+      const promptToProcess = cleanPrompt || raw;
       if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
-        const aiPromptLog = `[${new Date().toLocaleTimeString()}] [AI PROMPT]\n${raw}\n`;
+        const aiPromptLog = `[${new Date().toLocaleTimeString()}] [AI PROMPT]\n${promptToProcess}\n`;
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, aiPromptLog).catch(() => {});
       }
       // Trigger LLM reasoning and command planning
@@ -2334,7 +2639,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const thinkingToken = ++aiOperationTokenRef.current;
       try {
         const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
-        const promptToSend = masker ? masker.mask(raw) : raw;
+        const promptToSend = masker ? masker.mask(promptToProcess) : promptToProcess;
         const contextToSend = masker ? masker.mask(currentCwd ? `CWD: ${currentCwd}` : '') : '';
 
         const rawSug: AiSuggestion = await invoke('ask_ai', {
@@ -2546,7 +2851,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     pendingDoubleTabRef.current = false;
     try {
       const effectiveUser = runtimeUser || session.user;
-      const effectivePass = runtimePassword || session.password;
+      const effectivePass = (session.password || '').trim() || (session.connectionStatus === 'connected' ? runtimePassword : '');
       const isRemote = session.type === 'ssh' || session.type === 'telnet' || session.type === 'serial';
       const remoteSession = isRemote ? {
         id: session.id,
@@ -2886,11 +3191,30 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     if (e.key === 'Enter') {
+      if (e.shiftKey) {
+        // Shift+Enter: Insert newline for multiline natural language queries or scripts
+        e.preventDefault();
+        const target = e.currentTarget as HTMLTextAreaElement;
+        const start = target.selectionStart ?? input.length;
+        const end = target.selectionEnd ?? input.length;
+        const nextVal = input.slice(0, start) + '\n' + input.slice(end);
+        setInput(nextVal);
+        setTimeout(() => {
+          if (inputRef.current) {
+            inputRef.current.selectionStart = start + 1;
+            inputRef.current.selectionEnd = start + 1;
+            inputRef.current.style.height = 'auto';
+            inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 192)}px`;
+          }
+        }, 0);
+        return;
+      }
       e.preventDefault();
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
       setActiveTabCandidates([]);
       handleSubmit();
+      return;
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setActiveTabCandidates([]);
@@ -3191,72 +3515,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     <>
                       {/* Real-time streaming output rendering (ping, top, tail, etc.) */}
                       {block.data.output && renderTerminalColorizedOutput(block.data.output)}
-                      {showPendingBar && !isPagerActive ? (
+                      {showPendingBar && !hasPagerTriggered ? (
                         <RunningCommandBadge
                           command={block.data.command}
                           hasOutput={!!block.data.output}
                           onCancel={() => handleCancelExecution(block.id)}
                         />
                       ) : null}
-                      {isPagerActive && (
-                        <div className="flex items-center flex-wrap gap-2 py-1 px-3 my-1.5 rounded-lg bg-indigo-950/80 border border-indigo-500/50 text-xs font-mono text-cyan-300 shadow-md">
-                          <span className="font-semibold text-emerald-400">{t('pager_active_label')}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              handleStopAutoPage();
-                              invoke('send_telnet_input', { sessionId: session.id, input: ' ' });
-                            }}
-                            className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-[11px] transition-colors cursor-pointer"
-                          >
-                            Space: {t('pager_next_page')}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              handleStopAutoPage();
-                              invoke('send_telnet_input', { sessionId: session.id, input: '\r\n' });
-                            }}
-                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] transition-colors cursor-pointer"
-                          >
-                            Enter: {t('pager_next_line')}
-                          </button>
-                          {isAutoPagingAll ? (
-                            <button
-                              type="button"
-                              onClick={handleStopAutoPage}
-                              className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium text-[11px] transition-colors cursor-pointer animate-pulse"
-                            >
-                              {t('pager_auto_paging')} ({t('pager_stop_auto')})
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={handleAutoPageAll}
-                              className="px-2 py-0.5 rounded bg-cyan-700 hover:bg-cyan-600 text-white font-medium text-[11px] transition-colors cursor-pointer"
-                            >
-                              A: {t('pager_show_all')}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              handleStopAutoPage();
-                              invoke('send_telnet_input', { sessionId: session.id, input: 'q' });
-                            }}
-                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] transition-colors cursor-pointer"
-                          >
-                            Q: {t('pager_quit')}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleCancelExecution(block.id)}
-                            className="px-2 py-0.5 rounded bg-rose-950 hover:bg-rose-900 border border-rose-600/70 text-rose-300 text-[11px] transition-colors cursor-pointer"
-                          >
-                            Ctrl+C: {t('pager_cancel')}
-                          </button>
-                        </div>
-                      )}
                     </>
                   ) : (
                     <>
@@ -3403,8 +3668,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
-        {/* Session disconnected banner and manual reconnect action bar */}
-        {disconnectReason && session.type !== 'local' && (
+        {/* Session disconnected banner and manual reconnect action bar - only shown when established session drops */}
+        {disconnectReason && session.type !== 'local' && loginPromptStage === 'idle' && (
           <div className="flex items-center justify-between gap-3 py-2 px-3 my-2 rounded-md bg-rose-950/40 border border-rose-600/60 text-xs font-mono select-none shadow-lg">
             <div className="flex items-center gap-2 text-rose-300 min-w-0">
               <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0 animate-pulse" />
@@ -3451,6 +3716,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             {loginPromptStage === 'need_password' && (
               <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5" />
             )}
+            {loginPromptStage === 'authenticating' && (
+              <div className="inline-flex items-center gap-1.5 text-[11px] text-cyan-300 font-mono ml-2 py-0.5">
+                <RefreshCw className="w-3 h-3 animate-spin text-cyan-400 flex-shrink-0" />
+                <span className="opacity-90">{t('input_placeholder_auth')}</span>
+              </div>
+            )}
           </div>
 
           <div className="flex-1 relative flex items-start min-w-0">
@@ -3492,7 +3763,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   if (isInputDisabled) return;
                   setInput(e.target.value);
                   e.target.style.height = 'auto';
-                  e.target.style.height = `${e.target.scrollHeight}px`;
+                  e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
                   lastTabTimeRef.current = 0;
                   lastTabCandidatesRef.current = [];
                   pendingDoubleTabRef.current = false;
@@ -3500,18 +3771,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   setSelectedCandidateIndex(-1);
                 }}
                 onKeyDown={handleKeyDown}
-                className={`w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none overflow-hidden leading-relaxed whitespace-pre-wrap break-all pt-0.5 ${
+                className={`w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all pt-0.5 ${
                   isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
                 }`}
                 placeholder={
-                  isRemoteNotConnected && !isLoginPrompt
+                  loginPromptStage === 'authenticating'
+                    ? ''
+                    : loginPromptStage === 'need_user'
+                    ? t('input_placeholder_user')
+                    : isRemoteNotConnected && !isLoginPrompt
                     ? session.connectionStatus === 'connecting'
                       ? t('input_placeholder_connecting')
                       : t('input_placeholder_disconnected')
-                    : loginPromptStage === 'need_user'
-                    ? t('input_placeholder_user')
-                    : loginPromptStage === 'authenticating'
-                    ? t('input_placeholder_auth')
                     : isAiThinking
                     ? t('input_placeholder_ai_thinking')
                     : isPagerActive
@@ -3580,14 +3851,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         />
       )}
 
-      {/* Remote Linux / local system metrics status bar (MobaXterm style) - disabled for network switches (telnet/serial) */}
-      {session.type !== 'telnet' && session.type !== 'serial' && (
+      {/* Remote Linux / local system metrics status bar (MobaXterm style) - disabled for network switches (telnet/serial) and only active when authenticated & connected */}
+      {session.type !== 'telnet' && session.type !== 'serial' && session.connectionStatus === 'connected' && loginPromptStage === 'idle' && !disconnectReason && (
         <RemoteStatusBar
           session={session}
           onUpdateSessionStatus={onUpdateSessionStatus}
           onHostnameDetected={(hn) => setRemoteHostname((prev) => prev || hn)}
           onSessionDisconnected={(reason) => notifySessionTimeoutInTerminal(reason)}
-          onManualReconnect={handleManualReconnect}
           reconnectTrigger={reconnectTrigger}
           runtimeUser={runtimeUser}
           runtimePassword={runtimePassword}
