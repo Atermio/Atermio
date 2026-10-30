@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, TabCompletionResult } from '../types';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
@@ -404,6 +404,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           if (b.type !== 'command_output' || b.data.status !== 'running') return b;
           const incoming = chunkMap.get(b.id);
           if (!incoming) return b;
+          const isSwitch = session.type === 'telnet' || session.type === 'serial';
+          if (isSwitch && (incoming.trim() === '^C' || incoming.trim().startsWith('^C'))) {
+            return b;
+          }
           const prevOut = b.data.output || '';
           let basePrev = prevOut;
           if (basePrev.includes('---- More') || basePrev.includes('--More--')) {
@@ -658,17 +662,77 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return () => clearInterval(timer);
   }, [session.id, session.type, session.connectionStatus, isExecuting, loginPromptStage]);
 
+  // Immediately abort pagination and terminate switch command without trailing More or ^C
+  const handleStopSwitchPager = useCallback(async () => {
+    handleStopAutoPage();
+    setHasPagerTriggered(false);
+    setShowPendingBar(false);
+    const blockId = runningExecutionIdRef.current;
+    const isSwitch = session.type === 'telnet' || session.type === 'serial';
+
+    // Optimistically clean the running block in UI: strip ---- More ----, --More--, and any ^C
+    if (blockId && isSwitch) {
+      setBlocks((prev) =>
+        prev.map((b) => {
+          if (b.id !== blockId || b.type !== 'command_output') return b;
+          const raw = b.data.output || '';
+          const cleaned = raw
+            .split('\n')
+            .map((l: string) => cleanPagerLine(l))
+            .filter((l: string) => {
+              const t = l.trim();
+              return (
+                t !== '^C' &&
+                !t.startsWith('^C') &&
+                t !== '---- More ----' &&
+                t !== '--More--' &&
+                !(t.startsWith('---- More') && t.endsWith('----'))
+              );
+            })
+            .join('\n')
+            .replace(/\n?\^C$/, '')
+            .trimEnd();
+          return {
+            ...b,
+            data: {
+              ...b.data,
+              output: cleaned,
+            },
+          };
+        })
+      );
+    }
+
+    if (session.id && isSwitch) {
+      try {
+        if (blockId) {
+          invoke('cancel_system_command', { executionId: blockId }).catch(() => {});
+        }
+        await invoke('send_telnet_input', { sessionId: session.id, input: 'PAGER_STOP' });
+      } catch (err) {
+        console.warn('Stop pager error:', err);
+      }
+    }
+  }, [session.id, session.type, handleStopAutoPage]);
+
   useEffect(() => {
     if (!isPagerActive) return;
     const handlePagerKey = (e: KeyboardEvent) => {
+      // Ctrl+C, single Q, or single C terminates switch pagination immediately
       if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
-        e.preventDefault();
-        handleStopAutoPage();
-        if (runningExecutionIdRef.current) {
-          handleCancelExecution(runningExecutionIdRef.current);
-        } else if (session.id) {
-          invoke('send_telnet_input', { sessionId: session.id, input: '\x03\r\n' }).catch(() => {});
+        const winSel = window.getSelection()?.toString() || '';
+        if (winSel) {
+          return;
         }
+        e.preventDefault();
+        e.stopPropagation();
+        handleStopSwitchPager();
+        return;
+      }
+      if (e.key === 'q' || e.key === 'Q' || e.key === 'c' || e.key === 'C') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleStopSwitchPager();
         return;
       }
       if (e.key === ' ' || e.code === 'Space') {
@@ -692,16 +756,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
         return;
       }
-      if (e.key === 'q' || e.key === 'Q') {
-        e.preventDefault();
-        handleStopAutoPage();
-        invoke('send_telnet_input', { sessionId: session.id, input: 'q' });
-        return;
-      }
     };
     window.addEventListener('keydown', handlePagerKey, true);
     return () => window.removeEventListener('keydown', handlePagerKey, true);
-  }, [isPagerActive, session.id]);
+  }, [isPagerActive, session.id, handleStopSwitchPager]);
   const isRemoteNotConnected = session.type !== 'local' && session.connectionStatus !== 'connected';
   const isLoginPrompt = loginPromptStage !== 'idle';
   const isInputDisabled = isBusy || !!activeInteractiveSession || loginPromptStage === 'authenticating' || (isRemoteNotConnected && !isLoginPrompt);
@@ -1033,6 +1091,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setIsExecuting(false);
         runningExecutionIdRef.current = null;
         isCancellingRef.current = false;
+        const isSwitch = session.type === 'telnet' || session.type === 'serial';
         setBlocks((prev) =>
           prev.map((b) =>
             b.id === blockId && b.data.status === 'running'
@@ -1041,7 +1100,24 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   data: {
                     ...b.data,
                     status: 'cancelled',
-                    output: appendCtrlC(b.data.output),
+                    output: isSwitch
+                      ? (b.data.output || '')
+                          .split('\n')
+                          .map((l: string) => cleanPagerLine(l))
+                          .filter((l: string) => {
+                            const t = l.trim();
+                            return (
+                              t !== '^C' &&
+                              !t.startsWith('^C') &&
+                              t !== '---- More ----' &&
+                              t !== '--More--' &&
+                              !(t.startsWith('---- More') && t.endsWith('----'))
+                            );
+                          })
+                          .join('\n')
+                          .replace(/\n?\^C$/, '')
+                          .trimEnd()
+                      : appendCtrlC(b.data.output),
                   },
                 }
               : b
@@ -1825,16 +1901,36 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: 130, Cancelled)\n${rustOut}\n`;
           appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
         }
+        const isSwitch = session.type === 'telnet' || session.type === 'serial';
         setBlocks((prev) =>
           prev.map((b) => {
             if (b.id !== outputBlockId) return b;
             const streamOut = (b.data.output || '').replace(/^\r?\n+/, '').replace(/\n?\^C$/, '').trimEnd();
             const completeOut = rustOut.length >= streamOut.length ? rustOut : streamOut;
+            const finalOut = isSwitch
+              ? completeOut
+                  .split('\n')
+                  .map((l: string) => cleanPagerLine(l))
+                  .filter((l: string) => {
+                    const t = l.trim();
+                    return (
+                      t !== '^C' &&
+                      !t.startsWith('^C') &&
+                      t !== '---- More ----' &&
+                      t !== '--More--' &&
+                      !(t.startsWith('---- More') && t.endsWith('----'))
+                    );
+                  })
+                  .join('\n')
+                  .replace(/\n?\^C$/, '')
+                  .trimEnd()
+              : appendCtrlC(completeOut);
+
             return {
               ...b,
               data: {
                 ...b.data,
-                output: appendCtrlC(completeOut),
+                output: finalOut,
                 status: 'cancelled',
                 exitCode: 130,
                 durationMs: res.duration_ms,
@@ -1853,12 +1949,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (session.type === 'telnet' || session.type === 'serial') {
         cleanOutput = cleanOutput
           .split('\n')
-          .map((l) => cleanPagerLine(l))
-          .filter((l) => {
+          .map((l: string) => cleanPagerLine(l))
+          .filter((l: string) => {
             const t = l.trim();
-            return t !== '---- More ----' && t !== '--More--' && !(t.startsWith('---- More') && t.endsWith('----'));
+            return (
+              t !== '^C' &&
+              !t.startsWith('^C') &&
+              t !== '---- More ----' &&
+              t !== '--More--' &&
+              !(t.startsWith('---- More') && t.endsWith('----'))
+            );
           })
           .join('\n')
+          .replace(/\n?\^C$/, '')
           .trimEnd();
       }
 
@@ -2033,6 +2136,50 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }, 30);
     }
   };
+
+  // Assemble comprehensive recent terminal context (device prompt, CWD, recent commands & output errors) for LLM
+  const buildTerminalContextForAi = useCallback((): string => {
+    const parts: string[] = [];
+
+    if (remoteHostname) {
+      parts.push(`设备提示符 / 主机: ${remoteHostname}`);
+    }
+    if (currentCwd && currentCwd !== '~') {
+      parts.push(`当前工作目录: ${currentCwd}`);
+    }
+
+    // Collect recent command history and outputs (last 16 interactions)
+    const recentHistory: string[] = [];
+    const relevantBlocks = blocks
+      .filter((b) => b.type === 'command_output' || b.type === 'user_prompt')
+      .slice(-16);
+
+    let pendingPrompt = '';
+    for (const b of relevantBlocks) {
+      if (b.type === 'user_prompt') {
+        if (!b.data.isWelcome && !b.data.isAiIntent) {
+          pendingPrompt = b.data.promptText || '';
+        }
+      } else if (b.type === 'command_output') {
+        const cmd = b.data.command || pendingPrompt;
+        const rawOut = (b.data.output || '').trim();
+        const maxLen = 1200;
+        const displayOut = rawOut.length > maxLen
+          ? `${rawOut.slice(0, 600)}\n...[output truncated]...\n${rawOut.slice(-500)}`
+          : rawOut;
+        if (cmd || displayOut) {
+          recentHistory.push(`$ ${cmd}\n${displayOut || '(no output)'}`);
+        }
+        pendingPrompt = '';
+      }
+    }
+
+    if (recentHistory.length > 0) {
+      parts.push(`[近期终端执行的命令与输出记录]:\n${recentHistory.join('\n\n')}`);
+    }
+
+    return parts.join('\n\n');
+  }, [remoteHostname, currentCwd, blocks]);
 
   // Submit input (supports custom text and force AI trigger)
   const handleSubmit = async (overrideText?: string, forceAi?: boolean) => {
@@ -2541,7 +2688,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       try {
         const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
         const promptToSend = masker ? masker.mask(promptToProcess) : promptToProcess;
-        const contextToSend = masker ? masker.mask(currentCwd ? `CWD: ${currentCwd}` : '') : '';
+        const terminalContext = buildTerminalContextForAi();
+        const contextToSend = masker ? masker.mask(terminalContext) : terminalContext;
 
         const rawSug: AiSuggestion = await invoke('ask_ai', {
           prompt: promptToSend,
@@ -3155,6 +3303,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }, 0);
       }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
+      // If there is any active text selection in terminal window or in input textarea,
+      // allow native clipboard copy to take effect without sending SIGINT or clearing input!
+      const winSel = window.getSelection()?.toString() || '';
+      const inputEl = inputRef.current;
+      const hasInputSel = inputEl && inputEl.selectionStart !== inputEl.selectionEnd;
+      if (winSel || hasInputSel) {
+        return;
+      }
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
       setActiveTabCandidates([]);

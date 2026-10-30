@@ -720,6 +720,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const handlePagerKey = (e: KeyboardEvent) => {
       // Ctrl+C, single Q, or single C terminates switch pagination immediately
       if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
+        const winSel = window.getSelection()?.toString() || '';
+        if (winSel) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         handleStopSwitchPager();
@@ -2045,11 +2049,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           const goalToSend = masker ? masker.mask(goal || command) : (goal || command);
           const cmdToSend = masker ? masker.mask(command) : command;
           const outToSend = masker ? masker.mask(cleanOutput) : cleanOutput;
+          const terminalContext = buildTerminalContextForAi();
+          const contextToSend = masker ? masker.mask(terminalContext) : terminalContext;
 
           const rawRev: ExecutionReview = await invoke('review_command_execution', {
             goal: goalToSend,
             command: cmdToSend,
             output: outToSend,
+            context: contextToSend,
             apiKey: aiConfig.apiKey ? aiConfig.apiKey.trim() : null,
             baseUrl: aiConfig.baseUrl ? aiConfig.baseUrl.trim() : null,
             model: aiConfig.model ? aiConfig.model.trim() : null,
@@ -2132,6 +2139,50 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }, 30);
     }
   };
+
+  // Assemble comprehensive recent terminal context (device prompt, CWD, recent commands & output errors) for LLM
+  const buildTerminalContextForAi = useCallback((): string => {
+    const parts: string[] = [];
+
+    if (remoteHostname) {
+      parts.push(`设备提示符 / 主机: ${remoteHostname}`);
+    }
+    if (currentCwd && currentCwd !== '~') {
+      parts.push(`当前工作目录: ${currentCwd}`);
+    }
+
+    // Collect recent command history and outputs (last 16 interactions)
+    const recentHistory: string[] = [];
+    const relevantBlocks = blocks
+      .filter((b) => b.type === 'command_output' || b.type === 'user_prompt')
+      .slice(-16);
+
+    let pendingPrompt = '';
+    for (const b of relevantBlocks) {
+      if (b.type === 'user_prompt') {
+        if (!b.data.isWelcome && !b.data.isAiIntent) {
+          pendingPrompt = b.data.promptText || '';
+        }
+      } else if (b.type === 'command_output') {
+        const cmd = b.data.command || pendingPrompt;
+        const rawOut = (b.data.output || '').trim();
+        const maxLen = 1200;
+        const displayOut = rawOut.length > maxLen
+          ? `${rawOut.slice(0, 600)}\n...[output truncated]...\n${rawOut.slice(-500)}`
+          : rawOut;
+        if (cmd || displayOut) {
+          recentHistory.push(`$ ${cmd}\n${displayOut || '(no output)'}`);
+        }
+        pendingPrompt = '';
+      }
+    }
+
+    if (recentHistory.length > 0) {
+      parts.push(`[近期终端执行的命令与输出记录]:\n${recentHistory.join('\n\n')}`);
+    }
+
+    return parts.join('\n\n');
+  }, [remoteHostname, currentCwd, blocks]);
 
   // Submit input (supports custom text and force AI trigger)
   const handleSubmit = async (overrideText?: string, forceAi?: boolean) => {
@@ -2640,7 +2691,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       try {
         const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
         const promptToSend = masker ? masker.mask(promptToProcess) : promptToProcess;
-        const contextToSend = masker ? masker.mask(currentCwd ? `CWD: ${currentCwd}` : '') : '';
+        const terminalContext = buildTerminalContextForAi();
+        const contextToSend = masker ? masker.mask(terminalContext) : terminalContext;
 
         const rawSug: AiSuggestion = await invoke('ask_ai', {
           prompt: promptToSend,
@@ -3254,6 +3306,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }, 0);
       }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
+      // If there is any active text selection in terminal window or in input textarea,
+      // allow native clipboard copy to take effect without sending SIGINT or clearing input!
+      const winSel = window.getSelection()?.toString() || '';
+      const inputEl = inputRef.current;
+      const hasInputSel = inputEl && inputEl.selectionStart !== inputEl.selectionEnd;
+      if (winSel || hasInputSel) {
+        return;
+      }
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
       setActiveTabCandidates([]);

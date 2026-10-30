@@ -413,6 +413,7 @@ async fn review_command_execution(
     goal: String,
     command: String,
     output: String,
+    context: Option<String>,
     api_key: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
@@ -420,7 +421,7 @@ async fn review_command_execution(
     environment: Option<String>,
     language: Option<String>,
 ) -> Result<ExecutionReview, String> {
-    AiEngine::review_execution(&goal, &command, &output, api_key, base_url, model, system_prompt, environment, language).await
+    AiEngine::review_execution(&goal, &command, &output, context.as_deref(), api_key, base_url, model, system_prompt, environment, language).await
 }
 
 #[tauri::command]

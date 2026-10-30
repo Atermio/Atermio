@@ -1,0 +1,1308 @@
+pub mod ai;
+pub mod completion;
+pub mod pty;
+pub mod remote;
+
+use ai::{AiEngine, AiSuggestion, ExecutionReview, RiskLevel};
+use pty::{PtyManager, SpawnPtyOptions};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
+
+#[tauri::command]
+fn spawn_pty(
+    app: AppHandle,
+    state: State<'_, PtyManager>,
+    opts: SpawnPtyOptions,
+) -> Result<(), String> {
+    state.spawn(app, opts)
+}
+
+#[tauri::command]
+fn log_debug(msg: String) {
+    use std::io::Write;
+    let path = std::path::PathBuf::from("E:\\AITerminal\\aiterminal_debug.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{}", msg);
+    }
+}
+
+#[tauri::command]
+fn write_pty(state: State<'_, PtyManager>, id: String, data: String) -> Result<(), String> {
+    state.write(&id, &data)
+}
+
+/// Safely wraps a string into POSIX shell single-quoted literal
+pub fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Resolves full path to system OpenSSH client binary
+pub fn resolve_ssh_binary() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let system_ssh = r"C:\Windows\System32\OpenSSH\ssh.exe";
+        if std::path::Path::new(system_ssh).exists() {
+            return system_ssh.to_string();
+        }
+    }
+    "ssh".to_string()
+}
+
+/// Builds command line and environment variables for interactive SSH PTY
+pub fn build_ssh_pty_args_and_envs(
+    sess: &remote::RemoteSessionConfig,
+    remote_cmd: &str,
+) -> (String, Vec<String>, Vec<(String, String)>, Option<std::path::PathBuf>) {
+    let host = sess.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = sess.port.unwrap_or(22);
+    let target = match sess.user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        Some(u) => format!("{}@{}", u, host),
+        None => host.clone(),
+    };
+
+    #[cfg(target_os = "windows")]
+    let null_host = "NUL";
+    #[cfg(not(target_os = "windows"))]
+    let null_host = "/dev/null";
+
+    let mut envs: Vec<(String, String)> = vec![
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+    ];
+
+    let mut args: Vec<String> = vec![
+        "-tt".into(),
+        "-p".into(),
+        port.to_string(),
+        "-o".into(),
+        "StrictHostKeyChecking=no".into(),
+        "-o".into(),
+        format!("UserKnownHostsFile={}", null_host),
+        "-o".into(),
+        "LogLevel=ERROR".into(),
+        "-o".into(),
+        "ConnectTimeout=5".into(),
+        "-o".into(),
+        "ServerAliveInterval=15".into(),
+        "-o".into(),
+        "GSSAPIAuthentication=no".into(),
+        "-o".into(),
+        "AddressFamily=inet".into(),
+        "-o".into(),
+        "NumberOfPasswordPrompts=1".into(),
+        "-o".into(),
+        "TCPKeepAlive=yes".into(),
+        "-o".into(),
+        "IPQoS=lowdelay".into(),
+        "-o".into(),
+        "Compression=no".into(),
+        "-o".into(),
+        "CanonicalizeHostname=no".into(),
+        "-o".into(),
+        "CheckHostIP=no".into(),
+    ];
+    if sess.key_path.is_some() {
+        args.push("-o".into());
+        args.push("PreferredAuthentications=publickey".into());
+    } else if sess.password.is_some() {
+        args.push("-o".into());
+        args.push("PreferredAuthentications=password,keyboard-interactive".into());
+    }
+    if let Some(j) = sess.jump_host.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
+        args.push("-J".into());
+        args.push(j.to_string());
+    }
+    if let Some(k) = sess.key_path.as_deref().filter(|k| !k.is_empty()) {
+        args.push("-i".into());
+        args.push(k.to_string());
+    }
+
+    let mut cleanup: Option<std::path::PathBuf> = None;
+    if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        #[cfg(target_os = "windows")]
+        let (path, content) = (
+            std::env::temp_dir().join(format!("aiterminal_pty_askpass_{}_{}.bat", std::process::id(), ts)),
+            "@echo off\r\necho %AITERMINAL_SSH_PWD%\r\n".to_string(),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (path, content) = (
+            std::env::temp_dir().join(format!("aiterminal_pty_askpass_{}_{}.sh", std::process::id(), ts)),
+            "#!/bin/sh\necho \"$AITERMINAL_SSH_PWD\"\n".to_string(),
+        );
+        if std::fs::write(&path, content).is_ok() {
+            #[cfg(not(target_os = "windows"))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            }
+            envs.push(("SSH_ASKPASS".into(), path.to_string_lossy().to_string()));
+            envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
+            envs.push(("AITERMINAL_SSH_PWD".into(), pass.to_string()));
+            envs.push(("DISPLAY".into(), "1".into()));
+            cleanup = Some(path);
+        }
+    }
+
+    args.push(target);
+    args.push(remote_cmd.to_string());
+
+    (resolve_ssh_binary(), args, envs, cleanup)
+}
+
+
+/// Warms up interactive SSH PTY channel in background
+#[tauri::command]
+fn prewarm_interactive_session(
+    app: AppHandle,
+    state: State<'_, PtyManager>,
+    session: remote::RemoteSessionConfig,
+) {
+    if session.session_type == "ssh" {
+        let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
+            &session,
+            "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; if [ -x /bin/bash ]; then exec /bin/bash --norc -i; elif command -v bash >/dev/null 2>&1; then exec bash --norc -i; else exec sh -i; fi",
+        );
+        state.prewarm_ssh_pty(app, session.id, prog, args, envs, cleanup);
+    }
+}
+
+/// Runs interactive fullscreen programs in real pseudo terminal (top, vim, watch, less, etc.)
+/// - SSH session: attempts to acquire warmed PTY channel for instant startup
+/// - Local session: runs in host pseudo-terminal (ConPTY / Unix PTY)
+#[tauri::command]
+fn spawn_interactive_command(
+    app: AppHandle,
+    state: State<'_, PtyManager>,
+    id: String,
+    session: Option<remote::RemoteSessionConfig>,
+    command: String,
+    cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let envs: Vec<(String, String)> = vec![
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+    ];
+
+    if let Some(sess) = session.as_ref().filter(|s| s.session_type == "telnet") {
+        let host = sess.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+        let port = sess.port.unwrap_or(23);
+        #[cfg(target_os = "windows")]
+        let (program, args) = (
+            "cmd.exe".to_string(),
+            vec!["/c".to_string(), format!("telnet {} {}", host, port)],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (program, args) = (
+            "telnet".to_string(),
+            vec![host, port.to_string()],
+        );
+        return state.spawn_program(app, id, cols, rows, program, args, envs, None, None);
+    }
+
+    if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
+        let session_key = sess.id.clone();
+
+        let trimmed_cmd = command.trim();
+        let is_nested_session = trimmed_cmd == "ssh"
+            || trimmed_cmd.starts_with("ssh ")
+            || trimmed_cmd == "telnet"
+            || trimmed_cmd.starts_with("telnet ")
+            || trimmed_cmd == "sftp"
+            || trimmed_cmd.starts_with("sftp ")
+            || trimmed_cmd == "ftp"
+            || trimmed_cmd.starts_with("ftp ")
+            || trimmed_cmd == "su"
+            || trimmed_cmd.starts_with("su ")
+            || trimmed_cmd == "sudo su"
+            || trimmed_cmd.starts_with("sudo su ")
+            || trimmed_cmd == "sudo -i"
+            || trimmed_cmd.starts_with("sudo -i ")
+            || trimmed_cmd == "sudo -s"
+            || trimmed_cmd.starts_with("sudo -s ")
+            || trimmed_cmd.starts_with("sudo ssh ");
+
+        // Acquire warmed SSH PTY channel if available for instant startup
+        // Isolation: do not reuse warmed channel for nested ssh/telnet/su sessions; create dedicated clean channel
+        if !is_nested_session && state.try_claim_standby_pty(
+            app.clone(),
+            &session_key,
+            &id,
+            &command,
+            cwd.as_deref(),
+            cols,
+            rows,
+        ) {
+            // Immediately trigger next background warmup connection for subsequent commands
+            let app_prewarm = app.clone();
+            let state_prewarm = state.inner().clone();
+            let sess_prewarm = sess.clone();
+            std::thread::spawn(move || {
+                let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
+                    &sess_prewarm,
+                    "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; if [ -x /bin/bash ]; then exec /bin/bash --norc -i; elif command -v bash >/dev/null 2>&1; then exec bash --norc -i; else exec sh -i; fi",
+                );
+                state_prewarm.prewarm_ssh_pty(app_prewarm, sess_prewarm.id, prog, args, envs, cleanup);
+            });
+            return Ok(());
+        }
+
+        // Fallback branch: establish native dedicated PTY channel and exec
+        let remote_cmd = if is_nested_session {
+            // Inner ssh requires direct foreground process group ownership; avoid chained compound statements
+            // Chained subshells cause kernel SIGTTIN/SIGTTOU without proper foreground control
+            // Use exec env to replace child process so inner ssh directly handles terminal prompts
+            let mut effective_cmd = trimmed_cmd.to_string();
+            // Inject SSH performance optimization flags (disable GSSAPI/DNS reverse lookup delays)
+            if trimmed_cmd.starts_with("ssh ") || trimmed_cmd == "ssh" || trimmed_cmd.starts_with("sudo ssh ") {
+                let mut fast_opts = String::new();
+                if !trimmed_cmd.contains("ConnectTimeout") {
+                    fast_opts.push_str(" -o ConnectTimeout=10");
+                }
+                if !trimmed_cmd.contains("GSSAPIAuthentication") {
+                    fast_opts.push_str(" -o GSSAPIAuthentication=no");
+                }
+                if !trimmed_cmd.contains("GSSAPIKeyExchange") {
+                    fast_opts.push_str(" -o GSSAPIKeyExchange=no");
+                }
+                if !trimmed_cmd.contains("AddressFamily") {
+                    fast_opts.push_str(" -o AddressFamily=inet");
+                }
+                if !trimmed_cmd.contains("IPQoS") {
+                    fast_opts.push_str(" -o IPQoS=none");
+                }
+                if !trimmed_cmd.contains("CanonicalizeHostname") {
+                    fast_opts.push_str(" -o CanonicalizeHostname=no");
+                }
+                if !trimmed_cmd.contains("UpdateHostKeys") {
+                    fast_opts.push_str(" -o UpdateHostKeys=no");
+                }
+                if !trimmed_cmd.contains("VerifyHostKeyDNS") {
+                    fast_opts.push_str(" -o VerifyHostKeyDNS=no");
+                }
+                if !trimmed_cmd.contains("ServerAliveInterval") {
+                    fast_opts.push_str(" -o ServerAliveInterval=15");
+                }
+                if !trimmed_cmd.contains("TCPKeepAlive") {
+                    fast_opts.push_str(" -o TCPKeepAlive=yes");
+                }
+
+                if trimmed_cmd == "ssh" {
+                    effective_cmd = format!("ssh{}", fast_opts);
+                } else if trimmed_cmd.starts_with("ssh ") {
+                    effective_cmd = trimmed_cmd.replacen("ssh ", &format!("ssh{} ", fast_opts), 1);
+                } else if trimmed_cmd.starts_with("sudo ssh ") {
+                    effective_cmd = trimmed_cmd.replacen("sudo ssh ", &format!("sudo ssh{} ", fast_opts), 1);
+                }
+            }
+
+            let cd_part = match cwd.as_deref().map(str::trim) {
+                Some(d) if !d.is_empty() && d != "~" => format!("cd {} 2>/dev/null; ", sh_single_quote(d)),
+                _ => String::new(),
+            };
+            let escaped_hist = command.trim().replace('\'', "'\\''");
+            let hist_part = if !escaped_hist.is_empty() && !escaped_hist.contains('\n') {
+                format!(
+                    "history -s '{}' 2>/dev/null; printf '%s\\n' '{}' >> \"${{HISTFILE:-$HOME/.bash_history}}\" 2>/dev/null; ",
+                    escaped_hist, escaped_hist
+                )
+            } else {
+                String::new()
+            };
+            format!("{}{}exec env TERM=xterm-256color COLORTERM=truecolor {}", cd_part, hist_part, effective_cmd)
+        } else {
+            let cd_part = match cwd.as_deref().map(str::trim) {
+                Some(d) if !d.is_empty() && d != "~" => format!("cd {} 2>/dev/null; ", sh_single_quote(d)),
+                _ => String::new(),
+            };
+            let escaped_hist = command.trim().replace('\'', "'\\''");
+            let hist_part = if !escaped_hist.is_empty() && !escaped_hist.contains('\n') {
+                format!(
+                    "history -s '{}' 2>/dev/null; printf '%s\\n' '{}' >> \"${{HISTFILE:-$HOME/.bash_history}}\" 2>/dev/null; ",
+                    escaped_hist, escaped_hist
+                )
+            } else {
+                String::new()
+            };
+            let env_part = format!(
+                "export LINES={} COLUMNS={} TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; ",
+                rows.max(5),
+                cols.max(20)
+            );
+            let run_part = format!("exec {}", command);
+            format!("{}{}{}{}", cd_part, hist_part, env_part, run_part)
+        };
+        let (program, args, envs, cleanup) = build_ssh_pty_args_and_envs(&sess, &remote_cmd);
+        return state.spawn_program(app, id, cols, rows, program, args, envs, None, cleanup);
+
+    }
+
+    // Local session: use fast shell invocation to avoid cold-start overhead
+    remote::append_local_system_history(&command);
+    let local_cwd = cwd
+        .filter(|d| !d.trim().is_empty() && d.trim() != "~")
+        .or_else(|| std::env::var("USERPROFILE").ok())
+        .or_else(|| std::env::var("HOME").ok());
+
+    #[cfg(target_os = "windows")]
+    let (program, args) = (
+        "cmd.exe".to_string(),
+        vec![
+            "/c".to_string(),
+            command.clone(),
+        ],
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (program, args) = ("bash".to_string(), vec!["-lc".to_string(), command.clone()]);
+
+    state.spawn_program(app, id, cols, rows, program, args, envs, local_cwd, None)
+}
+
+/// Displays main window after first frame renders to eliminate startup flicker
+#[tauri::command]
+fn show_main_window(app: AppHandle) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.center();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+#[tauri::command]
+fn resize_pty(
+    state: State<'_, PtyManager>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    state.resize(&id, cols, rows)
+}
+
+#[tauri::command]
+fn close_pty(state: State<'_, PtyManager>, id: String) -> Result<(), String> {
+    state.close(&id)
+}
+
+#[tauri::command]
+fn check_ai_intent(input: String) -> bool {
+    AiEngine::is_ai_intent(&input)
+}
+
+#[tauri::command]
+async fn ask_ai(
+    prompt: String,
+    context: String,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    system_prompt: Option<String>,
+    environment: Option<String>,
+    language: Option<String>,
+) -> Result<AiSuggestion, String> {
+    AiEngine::generate_suggestion(&prompt, &context, api_key, base_url, model, system_prompt, environment, language).await
+}
+
+#[tauri::command]
+async fn review_command_execution(
+    goal: String,
+    command: String,
+    output: String,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    system_prompt: Option<String>,
+    environment: Option<String>,
+    language: Option<String>,
+) -> Result<ExecutionReview, String> {
+    AiEngine::review_execution(&goal, &command, &output, api_key, base_url, model, system_prompt, environment, language).await
+}
+
+#[tauri::command]
+fn assess_command_risk(command: String) -> (RiskLevel, Option<String>) {
+    AiEngine::assess_risk(&command)
+}
+
+#[tauri::command]
+async fn test_ai_connection(
+    api_key: String,
+    base_url: Option<String>,
+    model: Option<String>,
+) -> Result<String, String> {
+    AiEngine::test_connection(&api_key, base_url, model).await
+}
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default, Clone)]
+pub struct CommandManager {
+    running_pids: Arc<Mutex<HashMap<String, u32>>>,
+    cancelled_ids: Arc<Mutex<HashSet<String>>>,
+}
+
+impl CommandManager {
+    pub fn new() -> Self {
+        Self {
+            running_pids: Arc::new(Mutex::new(HashMap::new())),
+            cancelled_ids: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub fn register(&self, id: &str, pid: u32) {
+        if let Ok(mut map) = self.running_pids.lock() {
+            map.insert(id.to_string(), pid);
+        }
+    }
+
+    pub fn unregister(&self, id: &str) {
+        if let Ok(mut map) = self.running_pids.lock() {
+            map.remove(id);
+        }
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        if let Ok(mut set) = self.cancelled_ids.lock() {
+            set.insert(id.to_string());
+        }
+
+        let pid_opt = if let Ok(mut map) = self.running_pids.lock() {
+            map.remove(id)
+        } else {
+            None
+        };
+
+        if let Some(pid) = pid_opt {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                let mut cmd = std::process::Command::new("taskkill");
+                cmd.args(&["/F", "/T", "/PID", &pid.to_string()]);
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                let _ = cmd.output();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(&["-9", &pid.to_string()])
+                    .output();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        if let Ok(set) = self.cancelled_ids.lock() {
+            set.contains(id)
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_cancelled(&self, id: &str) {
+        if let Ok(mut set) = self.cancelled_ids.lock() {
+            set.remove(id);
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct CommandOutputResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub cwd: Option<String>,
+    pub hostname: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CommandStreamChunk {
+    pub execution_id: String,
+    pub line: String,
+}
+
+#[tauri::command]
+async fn execute_system_command(
+    app: AppHandle,
+    state: State<'_, CommandManager>,
+    execution_id: Option<String>,
+    command: String,
+    cwd: Option<String>,
+) -> Result<CommandOutputResult, String> {
+    let exec_id = execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let exec_id_for_cleanup = exec_id.clone();
+    let state_inner = state.inner().clone();
+    let app_for_task = app.clone();
+    let cwd_for_task = cwd.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let id_emit = exec_id.clone();
+        let id_cancel = exec_id.clone();
+        remote::run_local_command_streaming(
+            &exec_id,
+            &command,
+            cwd_for_task.as_deref(),
+            |line| {
+                let _ = app_for_task.emit(
+                    "command-output-chunk",
+                    CommandStreamChunk {
+                        execution_id: id_emit.clone(),
+                        line: line.to_string(),
+                    },
+                );
+            },
+            || state_inner.is_cancelled(&id_cancel),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task execution error: {}", e))??;
+
+    state.clear_cancelled(&exec_id_for_cleanup);
+
+    Ok(CommandOutputResult {
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exit_code: res.exit_code,
+        duration_ms: res.duration_ms,
+        cwd: res.cwd,
+        hostname: res.hostname,
+    })
+}
+
+#[tauri::command]
+fn cancel_system_command(
+    state: State<'_, CommandManager>,
+    execution_id: String,
+) -> Result<bool, String> {
+    Ok(state.cancel(&execution_id))
+}
+
+#[tauri::command]
+async fn get_tab_completions(
+    input: String,
+    cursor_pos: usize,
+    cwd: Option<String>,
+    session: Option<remote::RemoteSessionConfig>,
+) -> Result<completion::TabCompletionResult, String> {
+    tokio::task::spawn_blocking(move || {
+        completion::complete_input(&input, cursor_pos, cwd, session.as_ref())
+    })
+    .await
+    .map_err(|e| format!("Tab completion failed: {}", e))
+}
+
+#[allow(dead_code)]
+#[tauri::command]
+fn probe_switch_help(session_id: String, current_input: String) -> Result<String, String> {
+    remote::probe_switch_help(&session_id, &current_input)
+}
+
+#[tauri::command]
+fn check_telnet_alive(session_id: String) -> bool {
+    remote::check_telnet_session_alive(&session_id)
+}
+
+#[tauri::command]
+fn list_serial_ports() -> Result<Vec<String>, String> {
+    remote::get_available_serial_ports()
+}
+
+#[tauri::command]
+async fn execute_session_command(
+    app: AppHandle,
+    state: State<'_, CommandManager>,
+    session: Option<remote::RemoteSessionConfig>,
+    execution_id: Option<String>,
+    command: String,
+    cwd: Option<String>,
+    term_cols: Option<u16>,
+    is_ai_triggered: Option<bool>,
+) -> Result<CommandOutputResult, String> {
+    if let Some(ref sess) = session {
+        match sess.session_type.as_str() {
+            "serial" => {
+                let port_name = sess.serial_port.clone().unwrap_or_else(|| "COM1".to_string());
+                let baud = sess.baud_rate.unwrap_or(9600);
+                let data_bits = sess.data_bits.unwrap_or(8);
+                let stop_bits = sess.stop_bits.unwrap_or(1);
+                let parity = sess.parity.clone().unwrap_or_else(|| "none".to_string());
+                let res = tokio::task::spawn_blocking(move || {
+                    remote::run_serial_command(
+                        &port_name,
+                        baud,
+                        data_bits,
+                        stop_bits,
+                        &parity,
+                        &command,
+                        5000,
+                    )
+                })
+                .await
+                .map_err(|e| format!("Serial async task failed: {}", e))??;
+
+                return Ok(CommandOutputResult {
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    exit_code: res.exit_code,
+                    duration_ms: res.duration_ms,
+                    cwd: res.cwd,
+                    hostname: res.hostname,
+                });
+            }
+            "telnet" => {
+                let sess_clone = sess.clone();
+                let exec_id = execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let exec_id_for_cleanup = exec_id.clone();
+                let state_inner = state.inner().clone();
+                let app_for_telnet = app.clone();
+                let is_ai = is_ai_triggered.unwrap_or(false);
+
+                let res = tokio::task::spawn_blocking(move || {
+                    let id_emit = exec_id.clone();
+                    let id_cancel = exec_id.clone();
+                    remote::run_telnet_command_streaming(
+                        &sess_clone,
+                        &exec_id,
+                        &command,
+                        |chunk| {
+                            let _ = app_for_telnet.emit(
+                                "command-output-chunk",
+                                CommandStreamChunk {
+                                    execution_id: id_emit.clone(),
+                                    line: chunk.to_string(),
+                                },
+                            );
+                        },
+                        || state_inner.is_cancelled(&id_cancel),
+                        is_ai,
+                    )
+                })
+                .await
+                .map_err(|e| format!("Telnet async task failed: {}", e))??;
+
+                state.clear_cancelled(&exec_id_for_cleanup);
+
+                return Ok(CommandOutputResult {
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    exit_code: res.exit_code,
+                    duration_ms: res.duration_ms,
+                    cwd: res.cwd,
+                    hostname: res.hostname,
+                });
+            }
+            "ssh" => {
+                let sess_clone = sess.clone();
+                let exec_id = execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let exec_id_for_cleanup = exec_id.clone();
+                let state_inner = state.inner().clone();
+                let app_for_ssh = app.clone();
+                let cwd_for_ssh = cwd.clone();
+
+                let res = tokio::task::spawn_blocking(move || {
+                    let id_emit = exec_id.clone();
+                    let id_cancel = exec_id.clone();
+                    remote::run_ssh_command_streaming(
+                        &sess_clone,
+                        &exec_id,
+                        &command,
+                        cwd_for_ssh.as_deref(),
+                        term_cols,
+                        |line| {
+                            let _ = app_for_ssh.emit(
+                                "command-output-chunk",
+                                CommandStreamChunk {
+                                    execution_id: id_emit.clone(),
+                                    line: line.to_string(),
+                                },
+                            );
+                        },
+                        || state_inner.is_cancelled(&id_cancel),
+                    )
+                })
+                .await
+                .map_err(|e| format!("SSH async task failed: {}", e))??;
+
+                state.clear_cancelled(&exec_id_for_cleanup);
+
+                return Ok(CommandOutputResult {
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    exit_code: res.exit_code,
+                    duration_ms: res.duration_ms,
+                    cwd: res.cwd,
+                    hostname: res.hostname,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Local session execution fallback
+    execute_system_command(app, state, execution_id, command, cwd).await
+}
+
+#[tauri::command]
+async fn get_session_system_metrics(
+    session: Option<remote::RemoteSessionConfig>,
+) -> Result<remote::SystemMetrics, String> {
+    if let Some(sess) = session {
+        if sess.session_type == "ssh" {
+            let sess_clone = sess.clone();
+            return tokio::task::spawn_blocking(move || {
+                remote::get_or_create_session_metrics(&sess_clone)
+            })
+            .await
+            .map_err(|e| format!("System monitor query error: {}", e))?;
+        }
+    }
+    Ok(remote::get_local_system_metrics())
+}
+
+#[tauri::command]
+async fn stop_session_monitor(session_id: String) -> Result<(), String> {
+    remote::stop_session_monitor(&session_id);
+    close_session_log_internal(&session_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn close_session_log(session_id: String) -> Result<(), String> {
+    close_session_log_internal(&session_id);
+    Ok(())
+}
+
+fn close_session_log_internal(session_id: &str) {
+    let mut guard = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(session_id);
+    }
+}
+
+#[tauri::command]
+async fn append_native_command_history(
+    session: Option<remote::RemoteSessionConfig>,
+    command: String,
+) -> Result<(), String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains("__AITERMINAL_") {
+        return Ok(());
+    }
+    if let Some(ref sess) = session {
+        if sess.session_type == "ssh" {
+            let sess_clone = sess.clone();
+            let cmd_clone = trimmed.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let escaped = cmd_clone.replace('\'', "'\\''");
+                let probe_cmd = format!(
+                    "history -s '{}' 2>/dev/null; printf '%s\\n' '{}' >> \"${{HISTFILE:-$HOME/.bash_history}}\" 2>/dev/null",
+                    escaped, escaped
+                );
+                let _ = remote::run_ssh_quick_probe(&sess_clone, &probe_cmd, None);
+            })
+            .await;
+            return Ok(());
+        }
+    }
+    remote::append_local_system_history(trimmed);
+    Ok(())
+}
+
+#[tauri::command]
+async fn reconnect_ssh_session(
+    session: remote::RemoteSessionConfig,
+    cwd: Option<String>,
+) -> Result<remote::SystemMetrics, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::reconnect_ssh_session(&session, cwd.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Reconnect task error: {}", e))?
+}
+
+#[tauri::command]
+async fn check_host_port_reachable(
+    host: String,
+    port: u16,
+    timeout_ms: Option<u64>,
+    jump_host: Option<String>,
+    language: Option<String>,
+) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::check_host_port_reachable(
+            &host,
+            port,
+            timeout_ms,
+            jump_host.as_deref(),
+            language.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Reachability check execution error: {}", e))?
+}
+
+#[tauri::command]
+async fn connect_telnet_session(
+    session: remote::RemoteSessionConfig,
+    language: Option<String>,
+) -> Result<remote::TelnetConnectResult, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::connect_telnet_session(&session, language.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Telnet connect execution error: {}", e))?
+}
+
+#[tauri::command]
+async fn send_telnet_login_credential(
+    session_id: String,
+    input_text: String,
+    stage: String,
+    language: Option<String>,
+) -> Result<remote::TelnetAuthResult, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::send_telnet_login_credential(&session_id, &input_text, &stage, language.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Telnet auth execution error: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_telnet_command(session_id: String) -> Result<(), String> {
+    remote::cancel_telnet_command(&session_id)
+}
+
+#[tauri::command]
+fn send_telnet_input(session_id: String, input: String) -> Result<(), String> {
+    remote::send_telnet_input(&session_id, &input)
+}
+
+#[tauri::command]
+fn close_telnet_session(session_id: String) -> Result<(), String> {
+    remote::close_telnet_session(&session_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_session_command_history(
+    session: Option<remote::RemoteSessionConfig>,
+) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        remote::get_session_command_history(session.as_ref())
+    })
+    .await
+    .map_err(|e| format!("Failed to read native command history: {}", e))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+// ==========================================
+// Session log persistent storage and management
+// ==========================================
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LogFileInfo {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified_ts: u64,
+}
+
+fn sanitize_log_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect()
+}
+
+fn epoch_secs_to_datetime_str(secs: u64) -> (String, String) {
+    let days = secs / 86400;
+    let rem_secs = secs % 86400;
+    let hours = rem_secs / 3600;
+    let minutes = (rem_secs % 3600) / 60;
+    let seconds = rem_secs % 60;
+
+    let z = days as i64 + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+
+    let date_str = format!("{:04}-{:02}-{:02}", y, m, d);
+    let time_str = format!("{:02}:{:02}:{:02}", hours, minutes, seconds);
+    (date_str, time_str)
+}
+
+fn resolve_log_dir(custom_dir: Option<String>) -> Result<std::path::PathBuf, String> {
+    if let Some(d) = custom_dir.filter(|s| !s.trim().is_empty()) {
+        Ok(std::path::PathBuf::from(d.trim()))
+    } else {
+        #[cfg(target_os = "windows")]
+        let base = std::env::var("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::var("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        Ok(base.join("Documents").join("AITerminal").join("logs"))
+    }
+}
+
+static SESSION_LOG_FILES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
+#[tauri::command]
+fn get_default_log_dir() -> Result<String, String> {
+    resolve_log_dir(None).map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn append_session_log(
+    session_id: String,
+    session_name: String,
+    host: Option<String>,
+    custom_dir: Option<String>,
+    content: String,
+) -> Result<(), String> {
+    if content.is_empty() {
+        return Ok(());
+    }
+    let log_dir = resolve_log_dir(custom_dir)?;
+    std::fs::create_dir_all(&log_dir).map_err(|e| format!("Failed to create log directory: {}", e))?;
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (date_str, time_str) = epoch_secs_to_datetime_str(now_secs);
+
+    // Each session has its own independent log file based on session_id
+    // Commands within session lifetime append to dedicated file; new sessions create new log files
+    let filename = {
+        let mut guard = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(existing) = map.get(&session_id) {
+            existing.clone()
+        } else {
+            let time_file_str = time_str.replace(':', "-");
+            let clean_target = host.as_deref().unwrap_or(&session_name);
+            let clean_name = sanitize_log_filename(clean_target);
+            let candidate = format!("{}_{}_{}.log", clean_name, date_str, time_file_str);
+            let final_name = if log_dir.join(&candidate).exists() {
+                let short_id: String = session_id
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .take(6)
+                    .collect();
+                format!("{}_{}_{}_{}.log", clean_name, date_str, time_file_str, short_id)
+            } else {
+                candidate
+            };
+            map.insert(session_id.clone(), final_name.clone());
+            final_name
+        }
+    };
+    let file_path = log_dir.join(&filename);
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file_path)
+        .map_err(|e| format!("Failed to open log file: {}", e))?;
+
+    use std::io::Write;
+    let formatted_chunk = format!("[{}] {}\n", time_str, content.trim_end());
+    file.write_all(formatted_chunk.as_bytes())
+        .map_err(|e| format!("Failed to write log file: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn list_session_logs(
+    session_id: String,
+    session_name: String,
+    host: Option<String>,
+    custom_dir: Option<String>,
+) -> Result<Vec<LogFileInfo>, String> {
+    let log_dir = resolve_log_dir(custom_dir)?;
+    if !log_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let clean_target = host.as_deref().unwrap_or(&session_name);
+    let target_prefix = sanitize_log_filename(clean_target).to_lowercase();
+    let name_prefix = sanitize_log_filename(&session_name).to_lowercase();
+    let id_clean = sanitize_log_filename(&session_id).to_lowercase();
+
+    // Check if session is local terminal
+    let is_local_session = host.as_deref().map(|h| h.trim().is_empty()).unwrap_or(true)
+        && (name_prefix.contains("local")
+            || name_prefix.contains("本地")
+            || name_prefix.contains("powershell")
+            || id_clean.contains("local"));
+
+    let mut logs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&log_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let lower_name = fname.to_lowercase();
+                if lower_name.ends_with(".log") {
+                    let is_match = lower_name.starts_with(&target_prefix)
+                        || lower_name.starts_with(&name_prefix)
+                        || lower_name.contains(&id_clean)
+                        || (is_local_session && (lower_name.contains("本地") || lower_name.contains("local") || lower_name.contains("powershell")));
+                    if is_match {
+                        let metadata = entry.metadata().ok();
+                        let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let modified_ts = metadata
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        logs.push(LogFileInfo {
+                            name: fname,
+                            path: path.to_string_lossy().to_string(),
+                            size_bytes,
+                            modified_ts,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    logs.sort_by(|a, b| b.modified_ts.cmp(&a.modified_ts));
+    Ok(logs)
+}
+
+#[tauri::command]
+fn list_all_session_logs(custom_dir: Option<String>) -> Result<Vec<LogFileInfo>, String> {
+    let log_dir = resolve_log_dir(custom_dir)?;
+    if !log_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut logs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&log_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let lower_name = fname.to_lowercase();
+                if lower_name.ends_with(".log") {
+                    let metadata = entry.metadata().ok();
+                    let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let modified_ts = metadata
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    logs.push(LogFileInfo {
+                        name: fname,
+                        path: path.to_string_lossy().to_string(),
+                        size_bytes,
+                        modified_ts,
+                    });
+                }
+            }
+        }
+    }
+    logs.sort_by(|a, b| b.modified_ts.cmp(&a.modified_ts));
+    Ok(logs)
+}
+
+#[tauri::command]
+fn read_session_log_content(path: String, max_bytes: Option<usize>) -> Result<String, String> {
+    let p = std::path::Path::new(&path);
+    if !p.is_file() {
+        return Err("Log file does not exist".to_string());
+    }
+    let mut file = std::fs::File::open(p).map_err(|e| format!("Failed to open log file: {}", e))?;
+    use std::io::Read;
+    let limit = max_bytes.unwrap_or(1024 * 1024);
+    let mut buf = Vec::new();
+    let _ = (&mut file).take(limit as u64).read_to_end(&mut buf);
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+#[tauri::command]
+fn delete_session_log(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if p.is_file() {
+        std::fs::remove_file(p).map_err(|e| format!("Failed to delete log file: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_log_folder(path: Option<String>) -> Result<(), String> {
+    let target_dir = resolve_log_dir(path)?;
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("Failed to create log directory: {}", e))?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(&target_dir)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&target_dir).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&target_dir).spawn();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn pick_log_directory() -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let ps_cmd = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = "Select AITerminal Session Log Directory"
+if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $d.SelectedPath
+}
+"#;
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", ps_cmd])
+            .output()
+            .map_err(|e| format!("Failed to open directory picker: {}", e))?;
+        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !res.is_empty() && std::path::Path::new(&res).is_dir() {
+            return Ok(Some(res));
+        }
+        return Ok(None);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(None)
+    }
+}
+
+pub fn run() {
+    log_debug("[RUST RUN] Entered run()!".to_string());
+    let pty_manager = PtyManager::new();
+    let command_manager = CommandManager::new();
+
+    // Pre-warm local persistent PowerShell / Bash channel and Tab completion cache on startup
+    std::thread::spawn(|| {
+        let _ = completion::complete_input("", 0, None, None);
+        remote::prewarm_persistent_local_shell(None);
+    });
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                let window = webview.window();
+                let _ = window.center();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        })
+        .setup(|app| {
+            log_debug("[RUST SETUP] Entered setup hook!".to_string());
+            // Explicitly set native window and taskbar icons (WM_SETICON) for release builds
+            let icon_opt = app
+                .default_window_icon()
+                .cloned()
+                .or_else(|| {
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/icon.ico")).ok()
+                })
+                .or_else(|| {
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")).ok()
+                });
+
+            if let Some(icon) = icon_opt {
+                use tauri::Manager;
+                for window in app.webview_windows().values() {
+                    let _ = window.set_icon(icon.clone());
+                }
+            }
+
+            // Log startup info and fallback display logic
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                use tauri::Manager;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if let Some(w) = handle.get_webview_window("main") {
+                    if let Ok(u) = w.url() {
+                        log_debug(format!("[APP STARTUP] Webview window url is: {}", u));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2000));
+                if let Some(w) = handle.get_webview_window("main") {
+                    if !w.is_visible().unwrap_or(true) {
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                }
+            });
+            Ok(())
+        })
+        .manage(pty_manager)
+        .manage(command_manager)
+        .invoke_handler(tauri::generate_handler![
+            log_debug,
+            spawn_pty,
+            write_pty,
+            resize_pty,
+            close_pty,
+            check_ai_intent,
+            ask_ai,
+            review_command_execution,
+            assess_command_risk,
+            test_ai_connection,
+            execute_system_command,
+            cancel_system_command,
+            get_tab_completions,
+            list_serial_ports,
+            execute_session_command,
+            get_session_system_metrics,
+            stop_session_monitor,
+            reconnect_ssh_session,
+            check_host_port_reachable,
+            get_session_command_history,
+            spawn_interactive_command,
+            prewarm_interactive_session,
+            show_main_window,
+            get_default_log_dir,
+            append_session_log,
+            close_session_log,
+            append_native_command_history,
+            list_session_logs,
+            list_all_session_logs,
+            read_session_log_content,
+            delete_session_log,
+            open_log_folder,
+            pick_log_directory,
+            connect_telnet_session,
+            send_telnet_login_credential,
+            close_telnet_session,
+            cancel_telnet_command,
+            send_telnet_input,
+            probe_switch_help,
+            check_telnet_alive
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+
+

@@ -824,6 +824,7 @@ Important guidelines:
         goal: &str,
         command: &str,
         output: &str,
+        context: Option<&str>,
         api_key: Option<String>,
         base_url: Option<String>,
         model: Option<String>,
@@ -842,7 +843,7 @@ Important guidelines:
             }
         };
 
-        match Self::call_llm_for_review(goal, command, output, &effective_key, base_url, model, custom_system_prompt, environment.as_deref(), language.as_deref()).await {
+        match Self::call_llm_for_review(goal, command, output, context, &effective_key, base_url, model, custom_system_prompt, environment.as_deref(), language.as_deref()).await {
             Ok(rev) => Ok(rev),
             Err(err) => {
                 eprintln!("[AI Review LLM Error] {}. Falling back to heuristic review.", err);
@@ -863,6 +864,7 @@ Important guidelines:
         goal: &str,
         command: &str,
         output: &str,
+        context: Option<&str>,
         api_key: &str,
         base_url: Option<String>,
         model: Option<String>,
@@ -889,13 +891,6 @@ Important guidelines:
             || shell_name.to_lowercase().contains("comware")
             || shell_name.to_lowercase().contains("cisco");
         let is_target_linux = !is_network_device && (shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash"));
-        let sample_next_cmd = if is_network_device {
-            "display interface brief"
-        } else if is_target_linux {
-            "ps aux --sort=-%mem | head -n 6"
-        } else {
-            "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 Name, @{Name='Memory(MB)';Expression={[math]::Round($_.WorkingSet64/1MB,2)}}"
-        };
         let env_rules = if is_en {
             if is_network_device {
                 "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! next_command MUST be a valid network CLI command (e.g., display interface brief, display ip routing-table, display this). Strictly DO NOT generate Linux or Windows commands!"
@@ -921,38 +916,55 @@ Current host operating system terminal environment: {}.
 {}
 User's overall goal: "{}".
 Command just executed: "{}".
-Terminal output provided below.
+Terminal output and session context provided below.
 
 Please perform an in-depth diagnostic review:
-1. Core summary: A concise conclusion of the command outcome (e.g., "Successfully located 1 file", "Successfully retrieved interface status", or "Execution error: path not found or permission denied").
+1. Core summary: A concise conclusion of the command outcome (e.g., "Successfully located 1 file", "Successfully entered target view and resolved syntax error", or "Execution error: path not found").
 2. Structured table table_headers / table_rows (optional):
    - Only when output naturally forms multi-column records or metrics (e.g. interfaces, routing table, disk partitions, process lists, port status) where a table significantly improves clarity, extract into an appropriate table.
-   - Column headers MUST flexibly fit the actual data (typically 2 to 6 columns, e.g. ["Interface", "Status", "Protocol", "IP Address"] or ["File / Path", "Size", "Permissions"]). DO NOT force a rigid 5-column structure!
-   - For regular configurations, text logs, single-value status checks, ping summaries, or non-tabular output, strictly set "table_headers" and "table_rows" to null!
+   - Column headers MUST flexibly fit the actual data (typically 2 to 6 columns). DO NOT force a rigid 5-column structure!
+   - For regular configurations, text logs, single-value status checks, or clean state switches, strictly set "table_headers" and "table_rows" to null!
 3. Possible causes and analysis: List of diagnostic points explaining key factors in English.
 4. Recommendation: Actionable advice for the user in English.
-5. Next command next_command:
-   - If goal is not yet achieved or command failed, you MUST provide the next best command to troubleshoot/progress.
-   - If goal is completely achieved, set next_command to null.
+5. Next command next_command & Goal Completion is_goal_met (CRITICALLY IMPORTANT):
+   - [ISSUE RESOLVED / GOAL FULFILLED]: If the user's initial goal was asking about an error (e.g., "why did it error", "troubleshoot failure", "check error"), and the command just executed was a fix/remediation that ran cleanly with NO error output (e.g. view mismatch or abbreviation resolved by entering system/interface view, with zero new error messages):
+     * You MUST set is_goal_met to true!
+     * You MUST set next_command to null!
+     * summary should clearly state that the previous issue is resolved, and recommendation should inform the user they can proceed with normal operations.
+   - [STRICTLY FORBIDDEN: PHANTOM TROUBLESHOOTING]: If the executed command ran cleanly with no error output, NEVER invent follow-up commands or treat unrelated operational states (such as an unused port being physically DOWN) as a "new error"! If there is no real failure, set is_goal_met to true and next_command to null to finish cleanly.
+   - [ONLY GENERATE NEXT_COMMAND WHEN GENUINELY NEEDED]: Provide next_command only when the current command genuinely failed/errored or when executing a multi-step workflow where subsequent steps are still required.
    - [CRITICAL SAFETY RULE - BACKUP BEFORE MODIFYING FILES]: If the next command involves modifying, updating, or overwriting existing configuration or data files, it MUST include a backup step first (e.g. Linux: cp -p <file> <file>.bak; Windows PowerShell: Copy-Item <file> "<file>.bak_$(Get-Date -Format yyyyMMddHHmmss)") to guarantee safe rollback!
    - Command must strictly match {} syntax, plain text without markdown fences!
-6. is_goal_met: Boolean (true/false).
 
 Language constraint: You MUST write summary, analysis, recommendation, table_headers, and table_rows entirely in English!
 Strictly return a valid JSON object without markdown codeblock wrapper:
+Example when goal is met (Clean completion):
 {{
-  "summary": "Successfully retrieved current system information",
+  "summary": "Command executed successfully and resolved previous issue",
   "table_headers": null,
   "table_rows": null,
   "analysis": [
     "Output indicates normal operational status",
     "No syntax or permission errors encountered"
   ],
-  "recommendation": "Suggest inspecting specific parameters if further tuning is needed",
-  "next_command": "{}",
+  "recommendation": "Environment is ready. You can proceed with normal operations without further troubleshooting.",
+  "next_command": null,
+  "is_goal_met": true
+}}
+
+Example when goal is NOT met (Genuine error requiring next step):
+{{
+  "summary": "Execution error: parameter invalid or permission denied",
+  "table_headers": null,
+  "table_rows": null,
+  "analysis": [
+    "Command failed due to missing administrative privileges"
+  ],
+  "recommendation": "Elevate permissions or use compatible parameters.",
+  "next_command": "sudo ...",
   "is_goal_met": false
 }}"#,
-                shell_name, env_rules, goal, command, shell_name, sample_next_cmd
+                shell_name, env_rules, goal, command, shell_name
             )
         } else {
             format!(
@@ -961,37 +973,54 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
 {}
 用户提出的运维总目标："{}"。
 刚刚在终端中执行的命令："{}"。
-终端返回了实际执行输出内容。
+终端返回了实际执行输出内容与上下文。
 
-请根据执行输出进行深度复盘诊断：
-1. 一句话核心结论 summary：清晰说明执行结果（例如：“已成功定位到 1 处文件” 或 “已成功获取接口状态列表” 或 “执行报错：路径不存在或无权限访问”）。
+请根据执行输出与终端上下文进行深度复盘诊断：
+1. 一句话核心结论 summary：清晰说明执行结果（例如：“已成功定位到 1 处文件” 或 “已成功修复此前错误并进入目标视图” 或 “执行报错：路径不存在或无权限访问”）。
 2. 结构化表格 table_headers / table_rows（可选）：
    - 只有在命令输出包含明确的多维列表或量化指标（例如多端口状态、多接口统计、磁盘分区、进程列表等）且以表格呈现明显更易阅读时，才提取为表格。
    - 列名完全根据实际数据灵活自适应（列数通常在 2~6 列，例如 ["接口", "物理状态", "协议状态", "IP地址"]，或 ["文件/路径", "大小", "权限"] 等），切勿生搬硬套固定的 5 列！
    - 对于常规配置内容、单行提示、普通文本日志、网络连通性简报或非表格结构输出，一律将 "table_headers" 和 "table_rows" 设为 null，切勿强行生造成表格！
 3. 可能原因及分析 analysis：分析列表，每条说明一个关键因素或原因（支持提取关键数值或路径）。
 4. 总结建议 recommendation：给出给用户的总结行动建议。
-5. 下一步推荐命令 next_command（【极其关键】）：
-   - 如果目标尚未完全达成（或上一条命令报错/失败/无结果），你【必须】根据报错原因或当前缺失的信息进行【自我修正与排障】，提供下一步最佳命令（例如：改用兼容参数、扩大或缩小检索范围、切换到安全目录等），驱动 Agent 继续自主执行！
-   - 只有在总目标【已完全达成】时，next_command 才设为 null。
+5. 下一步推荐命令 next_command 与目标达成判定 is_goal_met（【极其关键】）：
+   - 【错误已修复/目标已达成识别】：如果用户最初的目标是咨询/排查报错（如“为什么报错了”、“怎么回事”、“排查错误”），而刚刚执行的命令已经成功修复了该错误（例如：此前的视图不匹配或缩写错误已通过进入系统视图/接口视图解决，或者配置已生效，命令输出中未出现任何新错误）：
+     * 判定目标已彻底达成：必须将 is_goal_met 设为 true！
+     * 必须将 next_command 设为 null！
+     * summary 应明确指出“此前报错已成功修复/目标已达成”，并在 recommendation 中告知用户可以继续后续业务操作。
+   - 【严禁无病呻吟/捕风捉影】：若刚刚执行的命令输出正常且无任何错误回显，绝对严禁将正常的非错误状态（例如交换机上尚未插线的端口处于 DOWN 状态、或正常的配置回显）强行当作“新的报错”来无限继续排查！若无需进一步修复，必须将 is_goal_met 设为 true，next_command 设为 null，结束排障流程！
+   - 【真正需要继续下一步的情况】：只有在当前命令执行出现真实报错（如语法错误、权限拒绝、连接失败、或配置未下发成功），或者用户的目标是明确的持续性运维任务（如“将10个端口配置为vlan 10”）且当前只完成了其中一步时，才需要给出真实的下一步命令 next_command，并将 is_goal_met 设为 false！
    - 【核心安全准则·修改文件必须先备份】：如果下一步排障或修复命令涉及修改/覆盖现有配置文件或脚本，该命令【必须先执行备份】（例如 Linux 下使用 cp -p <file> <file>.bak，Windows 下使用 Copy-Item 先行备份），确保操作具有可回滚性！
    - 命令必须严格符合 {} 语法，输出纯命令字符串，严禁包含 markdown 代码块包裹！
-6. 目标是否达成 is_goal_met：布尔值 (true/false)。只有在用户最终目标完全实现时才为 true。
 
-必须严格返回纯 JSON 对象，禁止使用 ```json 等任何 markdown 标记包裹，格式如下：
+必须严格返回纯 JSON 对象，禁止使用 ```json 等任何 markdown 标记包裹。
+格式示范（目标达成/排障完成时）：
 {{
-  "summary": "已成功获取当前执行结果",
+  "summary": "已成功纠正此前错误并进入目标视图，操作已就绪",
   "table_headers": null,
   "table_rows": null,
   "analysis": [
-    "执行输出显示当前运行状态正常",
+    "执行输出显示命令已成功下发执行",
     "未检测到命令语法错误或权限异常"
   ],
-  "recommendation": "可根据需要进一步检查具体模块配置",
-  "next_command": "{}",
+  "recommendation": "当前环境已就绪，您可以直接进行后续业务配置，无需继续排查",
+  "next_command": null,
+  "is_goal_met": true
+}}
+
+格式示范（仍有报错需继续排障或多步任务未完成时）：
+{{
+  "summary": "执行报错：权限不足或参数不匹配",
+  "table_headers": null,
+  "table_rows": null,
+  "analysis": [
+    "输出包含明确的报错标识"
+  ],
+  "recommendation": "建议切换管理员权限重试",
+  "next_command": "sudo ...",
   "is_goal_met": false
 }}"#,
-                shell_name, env_rules, goal, command, shell_name, sample_next_cmd
+                shell_name, env_rules, goal, command, shell_name
             )
         };
 
@@ -1010,15 +1039,26 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
             output.to_string()
         };
 
+        let context_str = context.unwrap_or("").trim();
+        let context_block = if !context_str.is_empty() {
+            if is_en {
+                format!("\nRecent Terminal Context & Command History:\n<terminal_context>\n{}\n</terminal_context>\n", context_str)
+            } else {
+                format!("\n近期终端会话上下文与历史交互记录：\n<terminal_context>\n{}\n</terminal_context>\n", context_str)
+            }
+        } else {
+            String::new()
+        };
+
         let user_content = if is_en {
             format!(
-                "User Goal: {}\nExecuted Command: {}\n\nTerminal Output:\n<terminal_output>\n{}\n</terminal_output>",
-                goal, command, trimmed_output
+                "User Goal: {}\nExecuted Command: {}\n{}Terminal Output Just Produced:\n<terminal_output>\n{}\n</terminal_output>",
+                goal, command, context_block, trimmed_output
             )
         } else {
             format!(
-                "用户原始目标: {}\n执行的命令: {}\n\n终端实际输出:\n<terminal_output>\n{}\n</terminal_output>",
-                goal, command, trimmed_output
+                "用户原始目标: {}\n执行的命令: {}\n{}刚刚执行的终端输出:\n<terminal_output>\n{}\n</terminal_output>",
+                goal, command, context_block, trimmed_output
             )
         };
 
@@ -1167,8 +1207,48 @@ Strictly return a valid JSON object without markdown codeblock wrapper:
             trimmed
         };
 
-        if let Ok(parsed) = serde_json::from_str::<ReviewJson>(json_str) {
+        if let Ok(mut parsed) = serde_json::from_str::<ReviewJson>(json_str) {
             let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
+
+            // Safety guard: If the executed command succeeded with NO error output,
+            // and the user's goal was asking about an error (e.g. "为什么报错"),
+            // prevent the LLM from hallucinating an infinite troubleshooting loop!
+            let lower_out = output.to_lowercase();
+            let has_out_err = lower_out.contains("% unrecognized")
+                || lower_out.contains("% wrong")
+                || lower_out.contains("% invalid")
+                || lower_out.contains("% ambiguous")
+                || lower_out.contains("% incomplete")
+                || lower_out.contains("syntax error")
+                || lower_out.contains("error:")
+                || lower_out.contains("command not found")
+                || lower_out.contains("permission denied");
+
+            let lower_goal = goal.to_lowercase();
+            let is_diag_goal = lower_goal.contains("为什么")
+                || lower_goal.contains("报错")
+                || lower_goal.contains("排查")
+                || lower_goal.contains("排障")
+                || lower_goal.contains("why")
+                || lower_goal.contains("error")
+                || lower_goal.contains("troubleshoot");
+
+            if !has_out_err && is_diag_goal {
+                let summary_text = parsed.summary.as_deref().unwrap_or("");
+                let lower_sum = summary_text.to_lowercase();
+                if lower_sum.contains("正常")
+                    || lower_sum.contains("成功")
+                    || lower_sum.contains("success")
+                    || lower_sum.contains("未出现任何报错")
+                    || lower_sum.contains("无报错")
+                    || lower_sum.contains("未报错")
+                    || parsed.is_goal_met == Some(false)
+                {
+                    parsed.is_goal_met = Some(true);
+                    parsed.next_command = None;
+                }
+            }
+
             return Ok(ExecutionReview {
                 goal: goal.to_string(),
                 executed_command: command.to_string(),

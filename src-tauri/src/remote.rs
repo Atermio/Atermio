@@ -646,12 +646,14 @@ pub fn clean_switch_final_output(raw_output: &str, trimmed_cmd: &str) -> String 
     }
 
     // Strip echoed command from start of stdout if present
+    let first_cmd = trimmed_cmd.lines().next().unwrap_or("").trim();
     if let Some(first) = clean_lines.first() {
         let ft = first.trim();
-        let is_echo = if ft == trimmed_cmd {
+        let is_echo = if ft == trimmed_cmd || (!first_cmd.is_empty() && ft == first_cmd) {
             true
-        } else if ft.ends_with(trimmed_cmd) {
-            let prefix = ft[..ft.len() - trimmed_cmd.len()].trim();
+        } else if ft.ends_with(trimmed_cmd) || (!first_cmd.is_empty() && ft.ends_with(first_cmd)) {
+            let cmd_to_strip = if ft.ends_with(trimmed_cmd) { trimmed_cmd } else { first_cmd };
+            let prefix = ft[..ft.len() - cmd_to_strip.len()].trim();
             prefix.is_empty()
                 || prefix.starts_with('<')
                 || prefix.starts_with('[')
@@ -1165,13 +1167,16 @@ where
         }
     }
 
-    let normalized_cmd = command.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
-    let payload = format!("{}\r\n", normalized_cmd);
-    if let Err(e) = sess_guard.stream.write_all(payload.as_bytes()).and_then(|_| sess_guard.stream.flush()) {
-        drop(sess_guard);
-        close_telnet_session(session_id);
-        return Err(format!("Telnet session write failed (connection lost): {}", e));
-    }
+    let raw_cmd_lines: Vec<&str> = command
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let effective_lines: Vec<&str> = if raw_cmd_lines.is_empty() {
+        vec![""]
+    } else {
+        raw_cmd_lines
+    };
 
     let mut full_output = String::new();
     let mut line_buffer = String::new();
@@ -1180,51 +1185,25 @@ where
     let mut last_activity = Instant::now();
     let max_idle = Duration::from_secs(60);
 
-    loop {
-        // 1. Check if user cancelled execution / pressed Ctrl+C
+    for (cmd_idx, current_line) in effective_lines.iter().enumerate() {
         if is_cancelled() {
-            let _ = sess_guard.stream.write_all(b"q\x03\r\n");
-            let _ = sess_guard.stream.flush();
-            std::thread::sleep(Duration::from_millis(80));
-            let _ = sess_guard.stream.set_nonblocking(true);
-            while let Ok(n) = sess_guard.stream.read(&mut buf) {
-                if n == 0 { break; }
-                let chunk = String::from_utf8_lossy(&buf[..n]);
-                full_output.push_str(&chunk);
-            }
-            let _ = sess_guard.stream.set_nonblocking(false);
-
-            let trimmed = full_output.trim_end();
-            if let Some(last_line) = trimmed.lines().last() {
-                let l = last_line.trim();
-                if is_telnet_prompt(l) {
-                    sess_guard.last_prompt = l.to_string();
-                }
-            }
-
-            let cleaned_stdout = clean_switch_final_output(&full_output, trimmed_cmd);
-            return Ok(CommandOutputResult {
-                stdout: cleaned_stdout,
-                stderr: String::new(),
-                exit_code: 0,
-                duration_ms: start.elapsed().as_millis() as u64,
-                cwd: None,
-                hostname: Some(sess_guard.last_prompt.clone()),
-            });
+            break;
         }
 
-        // 2. Process user interactive input (Space, Enter, Q, C, Ctrl+C during pager, or auto-page toggle)
-        while let Ok(user_input) = input_rx.try_recv() {
-            last_activity = Instant::now();
-            let is_stop = user_input == "\x03"
-                || user_input == "q"
-                || user_input == "Q"
-                || user_input == "c"
-                || user_input == "C"
-                || user_input == "PAGER_STOP"
-                || user_input == "PAGER_QUIT";
+        // Send current command line to switch
+        let line_payload = format!("{}\r\n", current_line);
+        if let Err(e) = sess_guard.stream.write_all(line_payload.as_bytes()).and_then(|_| sess_guard.stream.flush()) {
+            drop(sess_guard);
+            close_telnet_session(session_id);
+            return Err(format!("Telnet session write failed (connection lost): {}", e));
+        }
 
-            if is_stop {
+        let line_start_len = full_output.len();
+        let trimmed_line = current_line.trim();
+
+        loop {
+            // 1. Check if user cancelled execution / pressed Ctrl+C
+            if is_cancelled() {
                 let _ = sess_guard.stream.write_all(b"q\x03\r\n");
                 let _ = sess_guard.stream.flush();
                 std::thread::sleep(Duration::from_millis(80));
@@ -1247,21 +1226,199 @@ where
                 let cleaned_stdout = clean_switch_final_output(&full_output, trimmed_cmd);
                 return Ok(CommandOutputResult {
                     stdout: cleaned_stdout,
-                    stderr: String::new(),
-                    exit_code: 0,
+                    stderr: "^C".to_string(),
+                    exit_code: 130,
                     duration_ms: start.elapsed().as_millis() as u64,
                     cwd: None,
                     hostname: Some(sess_guard.last_prompt.clone()),
                 });
-            } else if user_input == "AUTO_PAGE_ALL" {
-                auto_page = true;
+            }
+
+            // 2. Process user interactive input (Space, Enter, Q, C, Ctrl+C during pager, or auto-page toggle)
+            while let Ok(user_input) = input_rx.try_recv() {
+                last_activity = Instant::now();
+                let is_stop = user_input == "\x03"
+                    || user_input == "q"
+                    || user_input == "Q"
+                    || user_input == "c"
+                    || user_input == "C"
+                    || user_input == "PAGER_STOP"
+                    || user_input == "PAGER_QUIT";
+
+                if is_stop {
+                    let _ = sess_guard.stream.write_all(b"q\x03\r\n");
+                    let _ = sess_guard.stream.flush();
+                    std::thread::sleep(Duration::from_millis(80));
+                    let _ = sess_guard.stream.set_nonblocking(true);
+                    while let Ok(n) = sess_guard.stream.read(&mut buf) {
+                        if n == 0 { break; }
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        full_output.push_str(&chunk);
+                    }
+                    let _ = sess_guard.stream.set_nonblocking(false);
+
+                    let trimmed = full_output.trim_end();
+                    if let Some(last_line) = trimmed.lines().last() {
+                        let l = last_line.trim();
+                        if is_telnet_prompt(l) {
+                            sess_guard.last_prompt = l.to_string();
+                        }
+                    }
+
+                    let cleaned_stdout = clean_switch_final_output(&full_output, trimmed_cmd);
+                    return Ok(CommandOutputResult {
+                        stdout: cleaned_stdout,
+                        stderr: String::new(),
+                        exit_code: 0,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        cwd: None,
+                        hostname: Some(sess_guard.last_prompt.clone()),
+                    });
+                } else if user_input == "AUTO_PAGE_ALL" {
+                    auto_page = true;
+                    let _ = sess_guard.stream.write_all(b" ");
+                    let _ = sess_guard.stream.flush();
+                } else if user_input == "STOP_AUTO_PAGE" {
+                    auto_page = false;
+                } else {
+                    let _ = sess_guard.stream.write_all(user_input.as_bytes());
+                    let _ = sess_guard.stream.flush();
+                }
+            }
+
+            if last_activity.elapsed() > max_idle {
+                break;
+            }
+
+            // Fast advance if auto-page is active and line_buffer contains pager marker
+            if auto_page && (line_buffer.contains("---- More") || line_buffer.contains("--More--")) {
                 let _ = sess_guard.stream.write_all(b" ");
                 let _ = sess_guard.stream.flush();
-            } else if user_input == "STOP_AUTO_PAGE" {
-                auto_page = false;
-            } else {
-                let _ = sess_guard.stream.write_all(user_input.as_bytes());
-                let _ = sess_guard.stream.flush();
+                line_buffer.clear();
+            }
+
+            let _ = sess_guard.stream.set_read_timeout(Some(Duration::from_millis(40)));
+            match sess_guard.stream.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    last_activity = Instant::now();
+                    let clean = process_telnet_iac(&mut sess_guard.stream, &buf[..n]);
+                    let raw_chunk = String::from_utf8_lossy(&clean);
+                    let chunk_str = raw_chunk.replace("\r\r\n", "\r\n").replace("\r\0", "");
+
+                    line_buffer.push_str(&chunk_str);
+                    full_output.push_str(&chunk_str);
+
+                    // Stream lines in real-time only when full newline is reached (prevents partial word chops)
+                    while let Some(pos) = line_buffer.find('\n') {
+                        let raw_line = line_buffer[..pos].to_string();
+                        line_buffer = line_buffer[pos + 1..].to_string();
+
+                        let line_clean = apply_backspaces(&raw_line);
+                        let line_trimmed_cr = line_clean.trim_end_matches('\r');
+                        let mut line_final = clean_telnet_pager_markers(line_trimmed_cr);
+                        if line_final.ends_with("^C") {
+                            line_final = line_final.trim_end_matches("^C").trim_end().to_string();
+                        }
+                        let t = line_final.trim();
+
+                        let is_prompt_line = (t.starts_with('<') && t.contains('>'))
+                            || (t.starts_with('[') && t.contains(']'))
+                            || is_telnet_prompt(t);
+                        if is_help_query && (t.starts_with('%') || (is_prompt_line && t != "<cr>" && !t.contains("  "))) {
+                            continue;
+                        }
+                        let is_echo = (cmd_idx == 0 || effective_lines.len() == 1)
+                            && (t == trimmed_line || (t.ends_with(trimmed_line) && (t.starts_with('<') || t.starts_with('['))));
+                        if !t.is_empty()
+                            && !is_telnet_prompt(t)
+                            && !is_echo
+                            && t != "^C"
+                            && !t.starts_with("^C")
+                        {
+                            on_chunk(&line_final);
+                        }
+                    }
+
+                    // If pagination indicator appears without newline (---- More ----), emit it so UI pager activates
+                    if line_buffer.contains("---- More") || line_buffer.contains("--More--") {
+                        if auto_page {
+                            let _ = sess_guard.stream.write_all(b" ");
+                            let _ = sess_guard.stream.flush();
+                            line_buffer.clear();
+                        } else {
+                            let more_clean = apply_backspaces(&line_buffer);
+                            let t = more_clean.trim_end_matches('\r');
+                            let line_final = clean_telnet_pager_markers(t);
+                            let ft = line_final.trim();
+                            if ft == "---- More ----" || ft == "--More--" || (ft.starts_with("---- More") && ft.ends_with("----")) {
+                                on_chunk(ft);
+                                line_buffer.clear();
+                            } else if !ft.is_empty() {
+                                on_chunk(&line_final);
+                                line_buffer.clear();
+                            }
+                        }
+                    }
+
+                    // Check if prompt has returned for this command line
+                    let section = &full_output[line_start_len..];
+                    let trimmed = section.trim_end();
+                    if let Some(last_line) = trimmed.lines().last() {
+                        let l = last_line.trim();
+                        if is_telnet_prompt(l) && (!trimmed_line.is_empty() || !section.trim().is_empty()) {
+                            sess_guard.last_prompt = l.to_string();
+                            // Brief wait to ensure no trailing bytes for this command
+                            std::thread::sleep(Duration::from_millis(35));
+                            while let Ok(extra_n) = sess_guard.stream.read(&mut buf) {
+                                if extra_n == 0 { break; }
+                                let extra_clean = process_telnet_iac(&mut sess_guard.stream, &buf[..extra_n]);
+                                let extra_raw = String::from_utf8_lossy(&extra_clean);
+                                let extra_str = extra_raw.replace("\r\r\n", "\r\n").replace("\r\0", "");
+                                line_buffer.push_str(&extra_str);
+                                full_output.push_str(&extra_str);
+                                while let Some(pos) = line_buffer.find('\n') {
+                                    let raw_line = line_buffer[..pos].to_string();
+                                    line_buffer = line_buffer[pos + 1..].to_string();
+                                    let line_clean = apply_backspaces(&raw_line);
+                                    let line_trimmed_cr = line_clean.trim_end_matches('\r');
+                                    let line_final = clean_telnet_pager_markers(line_trimmed_cr);
+                                    let t = line_final.trim();
+                                    let is_echo_extra = (cmd_idx == 0 || effective_lines.len() == 1)
+                                        && (t == trimmed_line || (t.ends_with(trimmed_line) && (t.starts_with('<') || t.starts_with('['))));
+                                    if !t.is_empty() && !is_telnet_prompt(t) && !is_echo_extra {
+                                        on_chunk(&line_final);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                Ok(0) => {
+                    // Remote closed TCP connection during command execution (FIN/EOF)
+                    drop(sess_guard);
+                    close_telnet_session(session_id);
+                    return Err("Telnet connection closed by remote switch (session timed out or disconnected)".to_string());
+                }
+                Ok(_) => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let section = &full_output[line_start_len..];
+                    let trimmed = section.trim_end();
+                    if let Some(last_line) = trimmed.lines().last() {
+                        let l = last_line.trim();
+                        if is_telnet_prompt(l) && (!trimmed_line.is_empty() || !section.trim().is_empty()) {
+                            sess_guard.last_prompt = l.to_string();
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    drop(sess_guard);
+                    close_telnet_session(session_id);
+                    return Err(format!("Telnet connection error: {}", e));
+                }
             }
         }
 
@@ -1269,131 +1426,9 @@ where
             break;
         }
 
-        // Fast advance if auto-page is active and line_buffer contains pager marker
-        if auto_page && (line_buffer.contains("---- More") || line_buffer.contains("--More--")) {
-            let _ = sess_guard.stream.write_all(b" ");
-            let _ = sess_guard.stream.flush();
-            line_buffer.clear();
-        }
-
-        let _ = sess_guard.stream.set_read_timeout(Some(Duration::from_millis(40)));
-        match sess_guard.stream.read(&mut buf) {
-            Ok(n) if n > 0 => {
-                last_activity = Instant::now();
-                let clean = process_telnet_iac(&mut sess_guard.stream, &buf[..n]);
-                let raw_chunk = String::from_utf8_lossy(&clean);
-                let chunk_str = raw_chunk.replace("\r\r\n", "\r\n").replace("\r\0", "");
-
-                line_buffer.push_str(&chunk_str);
-                full_output.push_str(&chunk_str);
-
-                // Stream lines in real-time only when full newline is reached (prevents partial word chops)
-                while let Some(pos) = line_buffer.find('\n') {
-                    let raw_line = line_buffer[..pos].to_string();
-                    line_buffer = line_buffer[pos + 1..].to_string();
-
-                    let line_clean = apply_backspaces(&raw_line);
-                    let line_trimmed_cr = line_clean.trim_end_matches('\r');
-                    let mut line_final = clean_telnet_pager_markers(line_trimmed_cr);
-                    if line_final.ends_with("^C") {
-                        line_final = line_final.trim_end_matches("^C").trim_end().to_string();
-                    }
-                    let t = line_final.trim();
-
-                    let is_prompt_line = (t.starts_with('<') && t.contains('>'))
-                        || (t.starts_with('[') && t.contains(']'))
-                        || is_telnet_prompt(t);
-                    if is_help_query && (t.starts_with('%') || (is_prompt_line && t != "<cr>" && !t.contains("  "))) {
-                        continue;
-                    }
-                    let is_echo = t == trimmed_cmd
-                        || (t.ends_with(trimmed_cmd) && (t.starts_with('<') || t.starts_with('[')));
-                    if !t.is_empty()
-                        && !is_telnet_prompt(t)
-                        && !is_echo
-                        && t != "^C"
-                        && !t.starts_with("^C")
-                    {
-                        on_chunk(&line_final);
-                    }
-                }
-
-                // If pagination indicator appears without newline (---- More ----), emit it so UI pager activates
-                if line_buffer.contains("---- More") || line_buffer.contains("--More--") {
-                    if auto_page {
-                        let _ = sess_guard.stream.write_all(b" ");
-                        let _ = sess_guard.stream.flush();
-                        line_buffer.clear();
-                    } else {
-                        let more_clean = apply_backspaces(&line_buffer);
-                        let t = more_clean.trim_end_matches('\r');
-                        let line_final = clean_telnet_pager_markers(t);
-                        let ft = line_final.trim();
-                        if ft == "---- More ----" || ft == "--More--" || (ft.starts_with("---- More") && ft.ends_with("----")) {
-                            on_chunk(ft);
-                            line_buffer.clear();
-                        } else if !ft.is_empty() {
-                            on_chunk(&line_final);
-                            line_buffer.clear();
-                        }
-                    }
-                }
-
-                // Check if final switch prompt has returned (meaning command completed)
-                let trimmed = full_output.trim_end();
-                if let Some(last_line) = trimmed.lines().last() {
-                    let l = last_line.trim();
-                    if is_telnet_prompt(l) && full_output.len() > trimmed_cmd.len() {
-                        sess_guard.last_prompt = l.to_string();
-                        // Brief wait to ensure no trailing bytes
-                        std::thread::sleep(Duration::from_millis(40));
-                        while let Ok(extra_n) = sess_guard.stream.read(&mut buf) {
-                            if extra_n == 0 { break; }
-                            let extra_clean = process_telnet_iac(&mut sess_guard.stream, &buf[..extra_n]);
-                            let extra_raw = String::from_utf8_lossy(&extra_clean);
-                            let extra_str = extra_raw.replace("\r\r\n", "\r\n").replace("\r\0", "");
-                            line_buffer.push_str(&extra_str);
-                            full_output.push_str(&extra_str);
-                            while let Some(pos) = line_buffer.find('\n') {
-                                let raw_line = line_buffer[..pos].to_string();
-                                line_buffer = line_buffer[pos + 1..].to_string();
-                                let line_clean = apply_backspaces(&raw_line);
-                                let line_trimmed_cr = line_clean.trim_end_matches('\r');
-                                let line_final = clean_telnet_pager_markers(line_trimmed_cr);
-                                let t = line_final.trim();
-                                if !t.is_empty() && !is_telnet_prompt(t) && t != trimmed_cmd {
-                                    on_chunk(&line_final);
-                                }
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            Ok(0) => {
-                // Remote closed TCP connection during command execution (FIN/EOF)
-                drop(sess_guard);
-                close_telnet_session(session_id);
-                return Err("Telnet connection closed by remote switch (session timed out or disconnected)".to_string());
-            }
-            Ok(_) => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
-                let trimmed = full_output.trim_end();
-                if let Some(last_line) = trimmed.lines().last() {
-                    let l = last_line.trim();
-                    if is_telnet_prompt(l) && full_output.len() > trimmed_cmd.len() {
-                        sess_guard.last_prompt = l.to_string();
-                        break;
-                    }
-                }
-            }
-            Err(e) => {
-                drop(sess_guard);
-                close_telnet_session(session_id);
-                return Err(format!("Telnet connection error: {}", e));
-            }
+        // Small pacing delay between batch commands so switch processor is ready
+        if cmd_idx + 1 < effective_lines.len() {
+            std::thread::sleep(Duration::from_millis(60));
         }
     }
 
