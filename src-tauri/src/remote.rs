@@ -1043,9 +1043,17 @@ pub fn check_telnet_session_alive(session_id: &str) -> bool {
     let Some(arc) = sess_arc else { return false; };
     let sess = arc.lock().unwrap_or_else(|e| e.into_inner());
     let _ = sess.stream.set_nonblocking(true);
-    let mut check_buf = [0u8; 1];
+    let mut check_buf = [0u8; 1024];
     let is_dead = match sess.stream.peek(&mut check_buf) {
         Ok(0) => true,
+        Ok(n) if n > 0 => {
+            let peeked = String::from_utf8_lossy(&check_buf[..n]).to_lowercase();
+            peeked.contains("timed out")
+                || peeked.contains("timeout")
+                || peeked.contains("closed by")
+                || peeked.contains("connection closed")
+                || peeked.contains("disconnect")
+        }
         Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset
             || e.kind() == std::io::ErrorKind::ConnectionAborted
             || e.kind() == std::io::ErrorKind::BrokenPipe
@@ -1677,6 +1685,7 @@ pub fn run_ssh_command(
 
 /// Persistent SSH interactive command channel for low latency (<30ms) execution
 struct PersistentSshShell {
+    child: std::process::Child,
     child_pid: u32,
     stdin: std::process::ChildStdin,
     line_rx: std::sync::mpsc::Receiver<String>,
@@ -1982,6 +1991,7 @@ fn spawn_persistent_ssh_shell(
     };
 
     Ok(PersistentSshShell {
+        child,
         child_pid,
         stdin,
         line_rx,
@@ -1992,6 +2002,32 @@ fn spawn_persistent_ssh_shell(
         welcome_banner,
         alive: true,
     })
+}
+
+/// Fast liveliness check for an established persistent SSH shell
+pub fn check_ssh_session_alive(session_id: &str) -> bool {
+    let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return false; };
+    let Some(shell_arc) = map.get(session_id).cloned() else { return false; };
+    let Ok(mut shell) = shell_arc.lock() else { return false; };
+    if !shell.alive {
+        map.remove(session_id);
+        return false;
+    }
+    let is_dead = match shell.child.try_wait() {
+        Ok(Some(_status)) => true,
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    if is_dead {
+        shell.alive = false;
+        kill_pid_tree(shell.child_pid);
+        let _ = shell.child.kill();
+        map.remove(session_id);
+        false
+    } else {
+        true
+    }
 }
 
 /// Pre-warms persistent SSH command channel in background

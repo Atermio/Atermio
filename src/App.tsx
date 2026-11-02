@@ -894,14 +894,37 @@ export function App() {
     setActiveSessions((prev) =>
       prev.map((s) => {
         if (s.id !== sessionId) return s;
+        // Security rule: Only sessions with explicitly saved password in persistent config may retain password
+        const savedMatch = savedSessions.find((saved) => saved.id === s.savedId || saved.id === s.id);
+        const hasSavedConfigPassword = Boolean((savedMatch?.password || '').trim());
         return {
           ...s,
           user: user || s.user,
-          password: pass !== undefined ? pass : s.password,
+          password: hasSavedConfigPassword ? (pass !== undefined ? pass : s.password) : s.password,
         };
       })
     );
-  }, []);
+  }, [savedSessions]);
+
+  // Jump-Host session launcher: opens a dedicated tab with jumpHost pre-configured
+  const handleOpenJumpSession = useCallback(
+    (target: { host: string; port?: number; user?: string; jumpHost?: string; name?: string }) => {
+      const newActiveSession: Session = {
+        id: `ssh-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+        name: target.name || `${target.user ? `${target.user}@` : ''}${target.host}`,
+        type: 'ssh',
+        host: target.host,
+        port: target.port || 22,
+        user: target.user || 'root',
+        jumpHost: target.jumpHost,
+        groupId: 'default',
+        active: true,
+      };
+      setActiveSessions((prev) => [...prev, newActiveSession]);
+      setActiveSessionId(newActiveSession.id);
+    },
+    []
+  );
 
   // Group operations (supports multi-level hierarchical tree)
   const handleAddGroup = (name: string, parentId?: string | null) => {
@@ -1819,6 +1842,7 @@ export function App() {
                       onOpenSettings={() => setIsSettingsOpen(true)}
                       onUpdateSessionStatus={(status) => handleUpdateSessionStatus(sess.id, status)}
                       onUpdateSessionCredentials={(user, pass) => handleUpdateSessionCredentials(sess.id, user, pass)}
+                      onOpenJumpSession={handleOpenJumpSession}
                     />
                   </div>
                 </div>

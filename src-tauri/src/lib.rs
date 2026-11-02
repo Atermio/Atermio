@@ -258,32 +258,26 @@ fn spawn_interactive_command(
             // Chained subshells cause kernel SIGTTIN/SIGTTOU without proper foreground control
             // Use exec env to replace child process so inner ssh directly handles terminal prompts
             let mut effective_cmd = trimmed_cmd.to_string();
-            // Inject SSH performance optimization flags (disable GSSAPI/DNS reverse lookup delays)
+            // Inject SSH performance optimization flags (disable GSSAPI/DNS delays, keepalive, skip hostkey prompts)
             if trimmed_cmd.starts_with("ssh ") || trimmed_cmd == "ssh" || trimmed_cmd.starts_with("sudo ssh ") {
                 let mut fast_opts = String::new();
                 if !trimmed_cmd.contains("ConnectTimeout") {
                     fast_opts.push_str(" -o ConnectTimeout=10");
                 }
+                if !trimmed_cmd.contains("StrictHostKeyChecking") {
+                    fast_opts.push_str(" -o StrictHostKeyChecking=no");
+                }
+                if !trimmed_cmd.contains("UserKnownHostsFile") {
+                    fast_opts.push_str(" -o UserKnownHostsFile=/dev/null");
+                }
+                if !trimmed_cmd.contains("LogLevel") {
+                    fast_opts.push_str(" -o LogLevel=ERROR");
+                }
                 if !trimmed_cmd.contains("GSSAPIAuthentication") {
                     fast_opts.push_str(" -o GSSAPIAuthentication=no");
                 }
-                if !trimmed_cmd.contains("GSSAPIKeyExchange") {
-                    fast_opts.push_str(" -o GSSAPIKeyExchange=no");
-                }
                 if !trimmed_cmd.contains("AddressFamily") {
                     fast_opts.push_str(" -o AddressFamily=inet");
-                }
-                if !trimmed_cmd.contains("IPQoS") {
-                    fast_opts.push_str(" -o IPQoS=none");
-                }
-                if !trimmed_cmd.contains("CanonicalizeHostname") {
-                    fast_opts.push_str(" -o CanonicalizeHostname=no");
-                }
-                if !trimmed_cmd.contains("UpdateHostKeys") {
-                    fast_opts.push_str(" -o UpdateHostKeys=no");
-                }
-                if !trimmed_cmd.contains("VerifyHostKeyDNS") {
-                    fast_opts.push_str(" -o VerifyHostKeyDNS=no");
                 }
                 if !trimmed_cmd.contains("ServerAliveInterval") {
                     fast_opts.push_str(" -o ServerAliveInterval=15");
@@ -610,6 +604,22 @@ fn probe_switch_help(session_id: String, current_input: String) -> Result<String
 #[tauri::command]
 fn check_telnet_alive(session_id: String) -> bool {
     remote::check_telnet_session_alive(&session_id)
+}
+
+#[tauri::command]
+fn check_ssh_alive(session_id: String) -> bool {
+    remote::check_ssh_session_alive(&session_id)
+}
+
+#[tauri::command]
+fn check_session_alive(session_id: String, session_type: String) -> bool {
+    if session_type == "telnet" {
+        remote::check_telnet_session_alive(&session_id)
+    } else if session_type == "ssh" {
+        remote::check_ssh_session_alive(&session_id)
+    } else {
+        true
+    }
 }
 
 #[tauri::command]
@@ -1299,7 +1309,9 @@ pub fn run() {
             cancel_telnet_command,
             send_telnet_input,
             probe_switch_help,
-            check_telnet_alive
+            check_telnet_alive,
+            check_ssh_alive,
+            check_session_alive
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

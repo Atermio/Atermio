@@ -4,26 +4,40 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
-import { colorizeStreamPayload } from '../utils/terminalColorizer';
 import { getActiveTheme, useTheme } from '../utils/theme';
+import { isAiIntent } from '../utils/aiIntent';
 
 interface InteractiveTerminalProps {
-  /** PTY session ID (also used as event suffix) */
+  /** PTY session ID */
   id: string;
   /** Remote session config (null represents local) */
   remoteSession: any | null;
   command: string;
   cwd: string | null;
   isActive?: boolean;
-  /** Prior history commands and output (injected into xterm normal buffer for scrolling) */
+  /** Prior history commands and output */
   initialHistory?: string;
-  /** Program exit callback: exit code + transcript text */
+  /** Program exit callback */
   onExit: (exitCode: number, transcript: string) => void;
+  /** Callback when remote prompt changes (e.g. [root@ksai ~]#, root@ksai:/home/ks#, or [root@T100-DEV ~]#) */
+  onPromptChange?: (prompt: string) => void;
+  /** Callback when remote session prompts for password (e.g. 密码： or password: ) */
+  onPasswordPromptChange?: (isPassword: boolean) => void;
+  /** Callback when remote command finishes and prompt is ready for next input */
+  onCommandFinished?: () => void;
+  /** Callback to focus bottom input bar on canvas click or typing */
+  onFocusInput?: () => void;
+  /** Callback when user types @ai directly on terminal screen */
+  onAiQuery?: (query: string) => void;
+  /** Register buffer content reader for AI context */
+  onRegisterBufferReader?: (fn: () => string) => void;
+  /** Whether intelligent agent mode is currently active */
+  isAgentActive?: boolean;
 }
 
 /**
- * Genuine PTY viewport: for fullscreen/interactive programs like top, htop, watch, vim, less, man, and REPLs.
- * Keyboard input, window sizing, buffer management, and scrolling are handled natively by xterm.js.
+ * Genuine PTY viewport: for interactive programs, su, nested ssh, top, htop, watch, vim, nano, etc.
+ * Renders seamlessly within AgentStreamView without duplicate toolbars or extra dialogs.
  */
 export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   id,
@@ -33,6 +47,13 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   isActive = true,
   initialHistory,
   onExit,
+  onPromptChange,
+  onPasswordPromptChange,
+  onCommandFinished,
+  onFocusInput,
+  onAiQuery,
+  onRegisterBufferReader,
+  isAgentActive = false,
 }) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -40,13 +61,47 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   const isUserScrolledUpRef = useRef(false);
   const pendingPtyChunksRef = useRef<string[]>([]);
   const performScrollRef = useRef<(deltaY: number, lineCount?: number) => void>(() => {});
+  const currentLineRef = useRef<string>('');
+
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
+  const onPromptChangeRef = useRef(onPromptChange);
+  onPromptChangeRef.current = onPromptChange;
+  const onPasswordPromptChangeRef = useRef(onPasswordPromptChange);
+  onPasswordPromptChangeRef.current = onPasswordPromptChange;
+  const onCommandFinishedRef = useRef(onCommandFinished);
+  onCommandFinishedRef.current = onCommandFinished;
+  const onFocusInputRef = useRef(onFocusInput);
+  onFocusInputRef.current = onFocusInput;
+  const onAiQueryRef = useRef(onAiQuery);
+  onAiQueryRef.current = onAiQuery;
+  const isAgentActiveRef = useRef(isAgentActive);
+  isAgentActiveRef.current = isAgentActive;
 
   const { theme } = useTheme();
 
-  // Pre-fill prior history output into normal buffer for top/htop commands so users can scroll up to view history.
-  // Other fullscreen programs (watch, vim, nano) strictly follow native Linux behavior, using exclusive alternate screen.
+  // Helper to extract buffer context for AI reasoning
+  const getBufferContext = (): string => {
+    if (!termRef.current) return '';
+    const buf = termRef.current.buffer.active;
+    const lines: string[] = [];
+    const start = Math.max(0, buf.baseY + buf.cursorY - 40);
+    const end = buf.baseY + buf.cursorY;
+    for (let i = start; i <= end; i++) {
+      const l = buf.getLine(i);
+      if (l) {
+        lines.push(l.translateToString(true));
+      }
+    }
+    return lines.filter(Boolean).join('\n');
+  };
+
+  useEffect(() => {
+    if (onRegisterBufferReader) {
+      onRegisterBufferReader(getBufferContext);
+    }
+  }, [onRegisterBufferReader]);
+
   const isTop = /^(sudo(\s+-[a-zA-Z]+(\s+\S+)?)*\s+)?(top|htop)\b/i.test(command.trim());
 
   useEffect(() => {
@@ -62,13 +117,14 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     let disposed = false;
     let exited = false;
     const unlisteners: UnlistenFn[] = [];
+    const transcriptChunks: string[] = [];
 
     const activeTerminalTheme = getActiveTheme().terminal;
 
     const term = new Terminal({
       fontFamily: '"Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace',
-      fontSize: 13,
-      lineHeight: 1.15,
+      fontSize: 12,
+      lineHeight: 1.4,
       cursorBlink: true,
       allowProposedApi: true,
       scrollback: 10000,
@@ -76,22 +132,16 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       fastScrollSensitivity: 5,
       convertEol: false,
       macOptionIsMeta: true,
-      theme: activeTerminalTheme,
+      theme: {
+        ...activeTerminalTheme,
+        background: activeTerminalTheme.background || '#0c1220',
+      },
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
     termRef.current = term;
     fitRef.current = fit;
-    // Focus terminal immediately after open to prevent outer inputs from retaining focus
-    const ensureFocus = () => {
-      if (disposed || exited) return;
-      term.focus();
-    };
-    ensureFocus();
-    requestAnimationFrame(ensureFocus);
-    setTimeout(ensureFocus, 50);
-    setTimeout(ensureFocus, 150);
 
     const safeFit = () => {
       if (!host.clientWidth || !host.clientHeight) return;
@@ -103,48 +153,50 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     };
     safeFit();
 
-    // Pre-fill prior history output into normal buffer for top commands.
-    // Appends rows of newlines to push history into scrollback buffer,
-    // preventing top's initial screen redraw (\x1b[H\x1b[J) from overwriting history lines.
-    if (isTop && initialHistory) {
+    // Pre-fill prior history so all previous terminal stream output remains visible and scrollable
+    if (initialHistory) {
       const historyFormatted = initialHistory.replace(/\r?\n/g, '\r\n');
-      const padRows = Math.max(term.rows || 24, 30);
-      term.write(historyFormatted + '\r\n' + '\r\n'.repeat(padRows), () => {
-        term.scrollToBottom();
-      });
-    } else {
-      const trimmedCmd = command.trim();
-      const isSshOrShell = /^(sudo(\s+-[a-zA-Z]+(\s+\S+)?)*\s+)?(ssh|sftp|telnet|ftp|su\b|sudo\s+-i|sudo\s+-s)/i.test(trimmedCmd);
-      if (isSshOrShell) {
-        term.write(`\x1b[1;38;2;52;211;153m[● NESTED SESSION]\x1b[0m \x1b[38;2;103;232;249m${trimmedCmd}\x1b[0m\r\n\x1b[90mConnecting to remote host with xterm-256color...\x1b[0m\r\n\r\n`);
+      if (isTop) {
+        const padRows = Math.max(term.rows || 24, 30);
+        term.write(historyFormatted + '\r\n' + '\r\n'.repeat(padRows), () => {
+          term.scrollToBottom();
+        });
+      } else {
+        term.write(historyFormatted + '\r\n', () => {
+          term.scrollToBottom();
+        });
       }
     }
 
-    // Unified smooth scroll wheel / page-up logic (allowing smooth history inspection in top/htop)
+    const finish = (code: number) => {
+      if (exited) return;
+      exited = true;
+      const fullTranscript = transcriptChunks.join('');
+      onExitRef.current(code, fullTranscript);
+    };
+
+    // Unified smooth scroll wheel / page-up logic
     const performScroll = (deltaY: number, lineCount: number = 3) => {
       if (!isTop || !termRef.current) return;
-      const term = termRef.current;
+      const t = termRef.current;
 
       if (deltaY < 0) {
-        // Scroll up: smoothly scroll up to inspect prior output
-        term.scrollLines(-lineCount);
-        isUserScrolledUpRef.current = term.buffer.active.viewportY < term.buffer.active.baseY;
+        t.scrollLines(-lineCount);
+        isUserScrolledUpRef.current = t.buffer.active.viewportY < t.buffer.active.baseY;
       } else {
-        // Scroll down: smoothly scroll down toward latest content
-        term.scrollLines(lineCount);
-        if (term.buffer.active.viewportY >= term.buffer.active.baseY) {
+        t.scrollLines(lineCount);
+        if (t.buffer.active.viewportY >= t.buffer.active.baseY) {
           isUserScrolledUpRef.current = false;
-          // Viewport reached bottom: flush backlog of live frames immediately
           const chunks = pendingPtyChunksRef.current.splice(0);
           if (chunks.length) {
-            term.write(chunks.join(''));
+            t.write(chunks.join(''));
           }
         }
       }
     };
     performScrollRef.current = performScroll;
 
-    // Key shortcuts: Ctrl+C copy/interrupt, Ctrl+V paste, PageUp/PageDown smooth scroll
+    // Key shortcuts: Ctrl+C copy/interrupt, Ctrl+V paste
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== 'keydown') return true;
       const key = ev.key.toLowerCase();
@@ -189,10 +241,37 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       }
     });
 
+    // Keystroke forwarding & @ai interception on direct canvas typing
     const dataSub = term.onData((data) => {
       if (exited) return;
+
+      // Intercept @ai query or natural language in Agent mode typed directly onto xterm canvas
+      if (data === '\r' || data === '\n') {
+        const line = currentLineRef.current.trim();
+        const sessionType = remoteSession?.session_type || 'ssh';
+        const isExplicitAi = /^(@ai|\/ai|\?)\s+/i.test(line);
+        const isNaturalLanguage = isAgentActiveRef.current && isAiIntent(line, sessionType);
+
+        if (isExplicitAi || isNaturalLanguage) {
+          // Erase the typed line cleanly with Ctrl+U (line-discard) without triggering ^C in shell
+          invoke('write_pty', { id, data: '\x15' }).catch(() => {});
+          currentLineRef.current = '';
+          const query = line.replace(/^(@ai|\/ai|\?)\s+/i, '').trim();
+          if (query && onAiQueryRef.current) {
+            onAiQueryRef.current(query);
+          }
+          return;
+        }
+        currentLineRef.current = '';
+      } else if (data === '\x03' || data === '\x15') {
+        currentLineRef.current = '';
+      } else if (data === '\x7f' || data === '\x08') {
+        currentLineRef.current = currentLineRef.current.slice(0, -1);
+      } else if (!data.startsWith('\x1b') && data.charCodeAt(0) >= 32) {
+        currentLineRef.current += data;
+      }
+
       if (isTop && isUserScrolledUpRef.current) {
-        // User interaction: immediately pull back to bottom and render latest live dashboard
         isUserScrolledUpRef.current = false;
         term.scrollToBottom();
         const chunks = pendingPtyChunksRef.current.splice(0);
@@ -205,91 +284,81 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       }
       invoke('write_pty', { id, data }).catch(() => {});
     });
+
     const resizeSub = term.onResize(({ cols, rows }) => {
       if (exited) return;
       invoke('resize_pty', { id, cols, rows }).catch(() => {});
     });
 
-    const finish = (code: number) => {
-      if (exited) return;
-      exited = true;
-      // For screen-clearing TUI programs (vim/watch/htop), do not append trailing screen on exit.
-      // For more/less/ssh/man/git/apt, retain output to match native terminal behavior.
-      const isAlternateScreenExclusive = /^(top|watch|htop|atop|btop|vim|vi|nano|micro|emacs|tmux|screen)\b/i.test(command.trim());
-      if (isAlternateScreenExclusive) {
-        onExitRef.current(code, '');
-        return;
-      }
-      const buf = term.buffer.normal;
-      const lines: string[] = [];
-      for (let i = 0; i < buf.length; i++) {
-        lines.push(buf.getLine(i)?.translateToString(true) ?? '');
-      }
-      while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
-      while (lines.length && !lines[0].trim()) lines.shift();
-      onExitRef.current(code, lines.join('\n'));
-    };
-
-    const start = async () => {
+    // PTY initialization & output listeners
+    const startPty = async () => {
       unlisteners.push(
-        await listen<string>(`pty-data-${id}`, (e) => {
-          let payload = e.payload;
-          if (isTop) {
-            // Intercept mouse capture mode sequences so wheel scrolling remains dedicated to buffer history
-            payload = payload.replace(/\x1b\[\?(?:9|100[0-7]|1015)[hl]/g, '');
+        await listen<string>(`pty-data-${id}`, (event) => {
+          if (exited || disposed) return;
+          const raw = event.payload;
+          if (!raw) return;
 
-            if (isUserScrolledUpRef.current) {
-              // When user is scrolling history, buffer live frames to avoid polluting scrollback buffer
-              pendingPtyChunksRef.current.push(payload);
-              if (pendingPtyChunksRef.current.length > 10) {
-                pendingPtyChunksRef.current.shift();
-              }
-              return;
+          // Detect prompt changes from remote output
+          // 1. CentOS / RHEL / Fedora format: [root@ksai ~]# or [ks@ksai ~]$ or [root@T100-DEV ~]#
+          // 2. Debian / Ubuntu / Kali / Docker format: root@ksai:/home/ks# or ks@ksai:~$ or root@container:/#
+          // 3. Network switch / router format: <BL3F-JG10-10.0.0.27> or [BL3F-JG10-10.0.0.27]
+          // 4. Database REPL format: mysql> or postgres=# or sqlite>
+          const promptMatch = raw.match(/(?:\[[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[^\]]*\][#$]|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$\r\n]*[#$]|<[a-zA-Z0-9_.-]+>|\[[a-zA-Z0-9_.-]+\][#$>](?:\s|$)|(?:mysql|mariadb|postgres|sqlite|redis)[^>\r\n]*>)/);
+          if (promptMatch && onPromptChangeRef.current) {
+            onPromptChangeRef.current(promptMatch[0].trim());
+          }
+
+          // Detect password prompt (e.g. 密码： or password: )
+          const isPasswordPrompt = /(?:password|密码|passcode)[：:]\s*$/i.test(raw.trimEnd());
+          if (onPasswordPromptChangeRef.current) {
+            onPasswordPromptChangeRef.current(isPasswordPrompt);
+          }
+
+          transcriptChunks.push(raw);
+          if (transcriptChunks.length > 500) {
+            transcriptChunks.splice(0, 100);
+          }
+
+          if (isTop && isUserScrolledUpRef.current) {
+            pendingPtyChunksRef.current.push(raw);
+            if (pendingPtyChunksRef.current.length > 100) {
+              pendingPtyChunksRef.current.shift();
             }
+            return;
           }
 
-          let writeData = payload;
-          if (!isTop && termRef.current) {
-            const isAlt = termRef.current.buffer.active.type === 'alternate';
-            writeData = colorizeStreamPayload(payload, isAlt);
-          }
-
-          term.write(writeData);
+          term.write(raw);
         })
       );
-      unlisteners.push(await listen<number>(`pty-exit-${id}`, (e) => finish(Number(e.payload))));
+
+      unlisteners.push(
+        await listen<any>(`pty-exit-${id}`, (event) => {
+          const code = typeof event.payload === 'number' ? event.payload : (event.payload?.exit_code ?? 0);
+          finish(code);
+        })
+      );
+
       if (disposed) return;
       safeFit();
+
       try {
         await invoke('spawn_interactive_command', {
           id,
           session: remoteSession,
           command,
           cwd,
-          cols: term.cols,
-          rows: term.rows,
+          cols: term.cols || 80,
+          rows: term.rows || 24,
         });
-      } catch (err) {
-        term.write(`\r\n\x1b[31m${String(err)}\x1b[0m\r\n`);
-        setTimeout(() => finish(-1), 50);
-        return;
-      }
-      term.focus();
-    };
-    start();
-
-    // Keyboard fallback: if focus slips to body, pull focus back to xterm input area on keypress
-    const handleGlobalKeyDown = (_ev: KeyboardEvent) => {
-      if (disposed || exited) return;
-      const active = document.activeElement;
-      if (!active || active === document.body || active === host || active.tagName === 'BODY') {
-        term.focus();
+      } catch (err: any) {
+        const msg = typeof err === 'string' ? err : err?.message || String(err);
+        term.write(`\r\n\x1b[31m[Error launching interactive session: ${msg}]\x1b[0m\r\n`);
+        setTimeout(() => finish(-1), 2000);
       }
     };
-    window.addEventListener('keydown', handleGlobalKeyDown, true);
 
-    // Intercept mouse wheel during capture phase before xterm.js stopPropagation.
-    // Top mechanism: scrolling up views normal history; scrolling down returns to live top dashboard.
+    startPty();
+
     const handleHostWheel = (e: WheelEvent) => {
       if (isTop && termRef.current) {
         e.preventDefault();
@@ -300,14 +369,12 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     };
     host.addEventListener('wheel', handleHostWheel, { capture: true, passive: false });
 
-
     const ro = new ResizeObserver(() => safeFit());
     ro.observe(host);
 
     return () => {
       disposed = true;
       host.removeEventListener('wheel', handleHostWheel, { capture: true });
-      window.removeEventListener('keydown', handleGlobalKeyDown, true);
       ro.disconnect();
       unlisteners.forEach((u) => u());
       scrollSub.dispose();
@@ -320,11 +387,9 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       termRef.current = null;
       fitRef.current = null;
     };
-    // Start once on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
-  // Re-fit size and focus when switching back to tab/pane
   useEffect(() => {
     if (!isActive) return;
     const t = setTimeout(() => {
@@ -334,31 +399,24 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         /* ignore */
       }
       termRef.current?.focus();
-    }, 30);
+    }, 40);
     return () => clearTimeout(t);
   }, [isActive]);
 
   return (
     <div
-      className="absolute inset-0 z-40 bg-[#090d16] px-2 py-1.5 outline-none focus:outline-none"
+      className="w-full h-full relative overflow-hidden bg-[#0c1220] select-text px-4 py-2 cursor-text"
       onWheel={(e) => {
         if (isTop && termRef.current) {
           e.preventDefault();
           performScrollRef.current(e.deltaY, 3);
         }
       }}
-      // Stop propagation: prevent outer click from pulling focus back to command bar
       onClick={(e) => {
         e.stopPropagation();
         termRef.current?.focus();
       }}
-      onMouseDown={(e) => {
-        // Note: do NOT call e.preventDefault() here, which would prevent scrollbar dragging
-        e.stopPropagation();
-        termRef.current?.focus();
-      }}
       onContextMenu={(e) => {
-        // Right-click: copy if text selected, otherwise paste (PuTTY / Windows Terminal behavior)
         e.preventDefault();
         e.stopPropagation();
         const term = termRef.current;

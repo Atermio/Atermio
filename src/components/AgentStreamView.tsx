@@ -4,17 +4,61 @@ import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent } from '../utils/aiIntent';
-import { renderTerminalColorizedOutput, colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine } from '../utils/terminalColorizer';
-import { isInteractiveCommand } from '../utils/interactiveCommands';
+import { renderTerminalColorizedOutput, colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine, stripTerminalEscapes } from '../utils/terminalColorizer';
+import { isSubshellCommand, isFullscreenTuiCommand, isInteractiveCommand, isRequiresTtyOutput, rememberInteractiveCommand } from '../utils/interactiveCommands';
 import { InteractiveTerminal } from './InteractiveTerminal';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles } from 'lucide-react';
+import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play } from 'lucide-react';
 import { RemoteStatusBar } from './RemoteStatusBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
+
+// Prompt and password detection regexes for native subshell integration
+const PROMPT_REGEX = /(?:(?:\([a-zA-Z0-9_.-]+\)\s*)?(?:\[[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[^\]]*\][#$]|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$\r\n]*[#$]|<[a-zA-Z0-9_.-]+>|\[[a-zA-Z0-9_.-]+\][#$>](?:\s|$)|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[#$]|\bbash-[0-9.]+#[ ]?|\bsh-[0-9.]+#[ ]?))/;
+const PASSWORD_PROMPT_REGEX = /(?:password|密码|passcode|passphrase|\[sudo\] password for [^:]+)[：:]\s*$/i;
+const CONFIRM_PROMPT_REGEX = /(?:\(yes\/no(?:\/\[fingerprint\])?\)\?|\[y\/n\]\??)\s*$/i;
+
+function stripAnsiForPrompt(str: string): string {
+  return stripTerminalEscapes(str, false);
+}
+
+function cleanSubshellStreamText(raw: string, cmd?: string, prompt?: string): string {
+  let text = stripTerminalEscapes(raw, true)
+    .replace(/\r\r\n/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+  let lines = text.split('\n');
+
+  if (cmd && lines.length > 0) {
+    const firstClean = stripTerminalEscapes(lines[0], false).trim();
+    const cmdClean = cmd.trim();
+    if (firstClean === cmdClean || firstClean.endsWith(cmdClean)) {
+      lines.shift();
+    }
+  }
+
+  if (prompt && lines.length > 0) {
+    const lastClean = stripTerminalEscapes(lines[lines.length - 1], false).trim();
+    const promptClean = stripTerminalEscapes(prompt, false).trim();
+    if (lastClean === promptClean || lastClean.endsWith(promptClean)) {
+      lines.pop();
+    }
+  }
+
+  // Filter out stray lines that contain ONLY ANSI color resets or escape codes with no printable characters
+  lines = lines.filter((line) => {
+    const clean = stripTerminalEscapes(line, false).trim();
+    if (!clean && (line.includes('\x1b') || line.trim() === '[m' || line.trim() === '[0m')) {
+      return false;
+    }
+    return true;
+  });
+
+  return lines.join('\n').trim();
+}
 
 // Stopwatch badge component to avoid full viewport re-renders
 interface RunningCommandBadgeProps {
@@ -122,6 +166,35 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     initialHistory?: string;
   } | null>(null);
 
+  // Active subshell (su, sudo -i, nested ssh, etc.) running natively inside the stream view
+  const [activeSubshell, setActiveSubshell] = useState<{
+    id: string;
+    command: string;
+    prompt: string;
+    parentPrompt: string;
+  } | null>(null);
+  const activeSubshellRef = useRef<{
+    id: string;
+    command: string;
+    prompt: string;
+    parentPrompt: string;
+  } | null>(null);
+  const [isSubshellPasswordPrompt, setIsSubshellPasswordPrompt] = useState<boolean>(false);
+  const [subshellConfirmPrompt, setSubshellConfirmPrompt] = useState<string | null>(null);
+  const isSubshellStartingRef = useRef<boolean>(false);
+  const startupBlockIdRef = useRef<string | null>(null);
+  const currentSubshellCmdRef = useRef<{
+    id: string;
+    cmd: string;
+    accumulated: string;
+    goal?: string;
+    isAiTriggered?: boolean;
+  } | null>(null);
+  const subshellUnlistenersRef = useRef<(() => void)[]>([]);
+
+  const bufferReaderRef = useRef<(() => string) | null>(null);
+  const [isInteractivePasswordPrompt, setIsInteractivePasswordPrompt] = useState<boolean>(false);
+
   const userScrolledUpRef = useRef<boolean>(false);
 
   // Remote terminal login stage ('idle': normal execution; 'need_user': waiting for username; 'need_password': waiting for password; 'authenticating': authenticating)
@@ -131,6 +204,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const MAX_AUTH_RETRIES = 3;
   const authRetryCountRef = useRef<number>(0);
   const authAbortedRef = useRef<boolean>(false);
+  // Explicitly saved password in session configuration (immutable throughout session lifetime)
+  const isPasswordConfiguredRef = useRef<boolean>(Boolean((session.password || '').trim()));
   const [runtimeUser, setRuntimeUser] = useState<string>(() => (session.user || '').trim());
   const [runtimePassword, setRuntimePassword] = useState<string>(() => session.password || '');
   const [loginPromptStage, setLoginPromptStage] = useState<LoginPromptStage>('idle');
@@ -167,7 +242,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return (
       out.includes('CommandNotFoundException') ||
       out.includes('command not found') ||
+      out.includes('未找到命令') ||
+      out.includes('找不到命令') ||
+      out.includes('命令未找到') ||
+      out.includes('未找到该命令') ||
+      out.includes('无此命令') ||
       out.includes('无法将') ||
+      out.includes('不是内部或外部命令') ||
       out.includes('is not recognized as an internal or external command') ||
       out.includes('Unknown command') ||
       out.includes('% Ambiguous command') ||
@@ -466,6 +547,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Format standard terminal prompt (e.g. [root@v8-nginx ~]# or login prompt)
   const getFormattedPrompt = (cwdOverride?: string, hostOverride?: string): string => {
+    if (activeSubshellRef.current?.prompt) {
+      const p = activeSubshellRef.current.prompt.trim();
+      return p.endsWith(' ') ? p : `${p} `;
+    }
+    if (isInteractivePasswordPrompt) {
+      return (remoteHostname && remoteHostname.includes('密码')) ? '密码: ' : 'Password: ';
+    }
     if (loginPromptStage === 'need_user') {
       return session.type === 'telnet' ? 'login: ' : 'login as: ';
     }
@@ -494,7 +582,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const user = runtimeUser || session.user || (session.type === 'ssh' ? 'root' : 'baiyong');
 
     if (session.type === 'ssh') {
-      const host = hostOverride || remoteHostname || session.host || 'localhost';
+      const hn = (hostOverride || remoteHostname || '').trim();
+      if (
+        /^\[.+\][#$]$/.test(hn) ||
+        /^<.+>$/.test(hn) ||
+        /^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$]*[#$]$/.test(hn) ||
+        /^[a-zA-Z0-9_.-]+[#$>]$/.test(hn)
+      ) {
+        return hn.endsWith(' ') ? hn : `${hn} `;
+      }
+      const host = hn || session.host || 'localhost';
       let shortDir = '~';
       if (dirRaw === '~' || dirRaw === `/root` || dirRaw === `/home/${user}`) {
         shortDir = '~';
@@ -639,28 +736,36 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [isPagerPaused, isAutoPagingAll, session.id]);
 
-  // Periodic liveliness check for network switch (Telnet) connections to detect remote idle timeout
+  // Periodic proactive liveliness check for network switch (Telnet) & SSH connections to detect remote idle timeout
   useEffect(() => {
-    if (session.type !== 'telnet' || session.connectionStatus !== 'connected' || isExecuting || loginPromptStage !== 'idle') {
+    if (
+      (session.type !== 'telnet' && session.type !== 'ssh') ||
+      session.connectionStatus !== 'connected' ||
+      isExecuting ||
+      loginPromptStage !== 'idle'
+    ) {
       return;
     }
     const timer = setInterval(() => {
-      invoke<boolean>('check_telnet_alive', { sessionId: session.id })
+      invoke<boolean>('check_session_alive', { sessionId: session.id, sessionType: session.type })
         .then((alive) => {
           if (!alive && session.connectionStatus === 'connected') {
-            if (!session.password) {
+            if (!isPasswordConfiguredRef.current) {
               setRuntimePassword('');
             }
             onUpdateSessionStatus?.('error');
-            const reason = 'Telnet connection closed by remote switch (session timed out)';
+            const reason =
+              session.type === 'telnet'
+                ? t('telnet_closed_by_remote')
+                : t('ssh_session_timed_out_reconnect');
             setDisconnectReason(reason);
             notifySessionTimeoutInTerminal(reason);
           }
         })
         .catch(() => {});
-    }, 4000);
+    }, 3000);
     return () => clearInterval(timer);
-  }, [session.id, session.type, session.connectionStatus, isExecuting, loginPromptStage]);
+  }, [session.id, session.type, session.connectionStatus, isExecuting, loginPromptStage, t]);
 
   // Immediately abort pagination and terminate switch command without trailing More or ^C
   const handleStopSwitchPager = useCallback(async () => {
@@ -762,7 +867,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   }, [isPagerActive, session.id, handleStopSwitchPager]);
   const isRemoteNotConnected = session.type !== 'local' && session.connectionStatus !== 'connected';
   const isLoginPrompt = loginPromptStage !== 'idle';
-  const isInputDisabled = isBusy || !!activeInteractiveSession || loginPromptStage === 'authenticating' || (isRemoteNotConnected && !isLoginPrompt);
+  const isInputDisabled =
+    (activeInteractiveSession ? true : (isBusy && !isSubshellPasswordPrompt)) ||
+    loginPromptStage === 'authenticating' ||
+    (isRemoteNotConnected && !isLoginPrompt);
 
 
   const [activeTabCandidates, setActiveTabCandidates] = useState<string[]>([]);
@@ -1055,6 +1163,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Manually cancel running command via SIGINT so processes output summary before exit
   const handleCancelExecution = async (blockId: string) => {
+    if (activeSubshellRef.current) {
+      try {
+        await invoke('write_pty', { id: activeSubshellRef.current.id, data: '\x03' });
+      } catch (err) {
+        console.error('Subshell SIGINT error:', err);
+      }
+      setIsExecuting(false);
+      setShowPendingBar(false);
+      return;
+    }
+
     if (activeInteractiveSession && activeInteractiveSession.id === blockId) {
       try {
         await invoke('write_pty', { id: blockId, data: '\x03' });
@@ -1445,7 +1564,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
     // Security: Wipe runtime temporary password immediately on disconnect if not explicitly saved
-    if (!session.password) {
+    if (!isPasswordConfiguredRef.current) {
       setRuntimePassword('');
     }
     setDisconnectReason(reason);
@@ -1509,20 +1628,26 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       // Security rule: Only explicitly configured/saved passwords can be used for auto-reconnect!
       // In-memory runtime temporary passwords MUST NEVER allow passwordless reconnection once session drops!
-      const hasConfiguredPassword = Boolean((session.password || '').trim());
+      const hasConfiguredPassword = isPasswordConfiguredRef.current;
       if (!hasConfiguredPassword) {
         setRuntimePassword('');
       }
 
       if (session.type === 'telnet') {
         const effectiveUser = (session.user || runtimeUser || '').trim();
-        const effectivePass = hasConfiguredPassword ? session.password!.trim() : '';
+        const effectivePass = hasConfiguredPassword ? (session.password || '').trim() : '';
+        if (!hasConfiguredPassword) {
+          setLoginPromptStage('need_password');
+          setIsReconnecting(false);
+          setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+          return;
+        }
         await handleConnectTelnetSession(effectiveUser, effectivePass);
         return;
       }
 
       const effectiveUser = (session.user || runtimeUser || '').trim();
-      const effectivePass = hasConfiguredPassword ? session.password!.trim() : '';
+      const effectivePass = hasConfiguredPassword ? (session.password || '').trim() : '';
 
       if (!effectiveUser) {
         setLoginPromptStage('need_user');
@@ -1662,6 +1787,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const handleInteractiveExit = (exitCode: number, transcript: string) => {
     const sess = activeInteractiveSession;
     setActiveInteractiveSession(null);
+    setIsInteractivePasswordPrompt(false);
     runningExecutionIdRef.current = null;
     setIsExecuting(false);
 
@@ -1684,7 +1810,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const logText = `[${new Date().toLocaleTimeString()}] $ ${sess.command} (Interactive exit code: ${exitCode})\n${cleanTranscript}\n`;
       appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
     }
-    if (cleanTranscript) {
+
+    // Only append an output block if there was an actual launch error
+    // Never dump raw TUI redraw frames, ANSI cursor positioning codes, or cursor shape sequences into stream blocks
+    const isLaunchError =
+      cleanTranscript.startsWith('[Error launching interactive session:') ||
+      (exitCode !== 0 && cleanTranscript.length > 0 && cleanTranscript.length < 300 && !cleanTranscript.includes('\x1b') && !cleanTranscript.includes('[>'));
+    if (isLaunchError) {
       setBlocks((prev) => [
         ...prev,
         {
@@ -1694,7 +1826,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           data: {
             command: sess?.command,
             output: cleanTranscript,
-            status: 'completed',
+            status: 'error',
             exitCode,
             duration: 0,
             isWelcome: false,
@@ -1709,13 +1841,471 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }, 50);
   };
 
+  // Assemble comprehensive recent terminal context (device prompt, CWD, recent commands & output errors) for LLM
+  const buildTerminalContextForAi = useCallback((): string => {
+    const parts: string[] = [];
+
+    const effectivePrompt = activeSubshellRef.current?.prompt || remoteHostname;
+    if (effectivePrompt) {
+      parts.push(`设备提示符 / 主机: ${effectivePrompt}`);
+    }
+    if (currentCwd && currentCwd !== '~') {
+      parts.push(`当前工作目录: ${currentCwd}`);
+    }
+
+    if (bufferReaderRef.current) {
+      try {
+        const bufText = bufferReaderRef.current();
+        if (bufText && bufText.trim()) {
+          parts.push(`[当前终端屏幕显示内容]:\n${bufText.trim()}`);
+        }
+      } catch {}
+    }
+
+    // Collect recent command history and outputs (last 16 interactions)
+    const recentHistory: string[] = [];
+    const relevantBlocks = blocks
+      .filter((b) => b.type === 'command_output' || b.type === 'user_prompt')
+      .slice(-16);
+
+    let pendingPrompt = '';
+    for (const b of relevantBlocks) {
+      if (b.type === 'user_prompt') {
+        if (!b.data.isWelcome && !b.data.isAiIntent) {
+          pendingPrompt = b.data.promptText || '';
+        }
+      } else if (b.type === 'command_output') {
+        const cmd = b.data.command || pendingPrompt;
+        const rawOut = (b.data.output || '').trim();
+        const maxLen = 1200;
+        const displayOut = rawOut.length > maxLen
+          ? `${rawOut.slice(0, 600)}\n...[output truncated]...\n${rawOut.slice(-500)}`
+          : rawOut;
+        if (cmd || displayOut) {
+          recentHistory.push(`$ ${cmd}\n${displayOut || '(no output)'}`);
+        }
+        pendingPrompt = '';
+      }
+    }
+
+    if (recentHistory.length > 0) {
+      parts.push(`[近期终端执行的命令与输出记录]:\n${recentHistory.join('\n\n')}`);
+    }
+
+    return parts.join('\n\n');
+  }, [remoteHostname, currentCwd, blocks]);
+
+  // Unified trigger for AI execution review
+  const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string) => {
+    setIsAiReviewing(true);
+    const reviewToken = ++aiOperationTokenRef.current;
+    scrollToBottom(true);
+    try {
+      const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
+      const goalToSend = masker ? masker.mask(goal || cmd) : (goal || cmd);
+      const cmdToSend = masker ? masker.mask(cmd) : cmd;
+      const outToSend = masker ? masker.mask(cleanOutput) : cleanOutput;
+      const terminalContext = buildTerminalContextForAi();
+      const contextToSend = masker ? masker.mask(terminalContext) : terminalContext;
+
+      const rawRev: ExecutionReview = await invoke('review_command_execution', {
+        goal: goalToSend,
+        command: cmdToSend,
+        output: outToSend,
+        context: contextToSend,
+        apiKey: aiConfig.apiKey ? aiConfig.apiKey.trim() : null,
+        baseUrl: aiConfig.baseUrl ? aiConfig.baseUrl.trim() : null,
+        model: aiConfig.model ? aiConfig.model.trim() : null,
+        systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
+        environment: getEnvironmentDescription(),
+        language: lang,
+      });
+
+      if (reviewToken !== aiOperationTokenRef.current) return;
+
+      const rev: ExecutionReview = masker ? masker.restoreReview(rawRev) : rawRev;
+
+      if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
+        const reviewLog = `[${new Date().toLocaleTimeString()}] [AI REVIEW]\nSummary: ${rev.summary}\n${rev.recommendation ? `Recommendation: ${rev.recommendation}\n` : ''}${rev.next_command ? `Suggested Next Command: ${rev.next_command}\n` : ''}`;
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, reviewLog).catch(() => {});
+      }
+
+      const reviewBlockId = `review-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: reviewBlockId,
+          type: 'ai_review',
+          timestamp: Date.now(),
+          data: {
+            review: rev,
+            goal: goal || cmd,
+            agentStep,
+          },
+        },
+      ]);
+      scrollToBottom(true);
+    } catch (revErr) {
+      if (reviewToken === aiOperationTokenRef.current) console.error('Review error:', revErr);
+    } finally {
+      if (reviewToken === aiOperationTokenRef.current) setIsAiReviewing(false);
+      scrollToBottom(true);
+    }
+  };
+
+  // Subshell exit handler
+  const handleSubshellExit = () => {
+    subshellUnlistenersRef.current.forEach((u) => u());
+    subshellUnlistenersRef.current = [];
+    setSubshellConfirmPrompt(null);
+    const lastBlockId = currentSubshellCmdRef.current?.id || startupBlockIdRef.current;
+    if (lastBlockId) {
+      setBlocks((prev) =>
+        prev.map((b) =>
+          b.id === lastBlockId && b.data.status === 'running'
+            ? { ...b, data: { ...b.data, status: 'completed' } }
+            : b
+        )
+      );
+    }
+    if (activeSubshellRef.current) {
+      const parent = activeSubshellRef.current.parentPrompt;
+      setActiveSubshell(null);
+      activeSubshellRef.current = null;
+      isSubshellStartingRef.current = false;
+      startupBlockIdRef.current = null;
+      currentSubshellCmdRef.current = null;
+      setIsSubshellPasswordPrompt(false);
+      setIsExecuting(false);
+      setRemoteHostname(parent);
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+    }
+  };
+
+  // Subshell streaming data processor
+  const handleSubshellPtyData = (rawChunk: string) => {
+    const cleanChunk = stripAnsiForPrompt(rawChunk);
+
+    // 1. Password prompt detection (e.g. 密码： or Password: or [sudo] password for ks: )
+    const isPass = PASSWORD_PROMPT_REGEX.test(cleanChunk.trimEnd());
+    if (isPass) {
+      setIsSubshellPasswordPrompt(true);
+      setSubshellConfirmPrompt(null);
+      setIsExecuting(false);
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      return;
+    }
+
+    // 2. Interactive confirmation prompt (e.g. Are you sure you want to continue connecting (yes/no)? )
+    const isConfirm = CONFIRM_PROMPT_REGEX.test(cleanChunk.trimEnd());
+    if (isConfirm) {
+      setSubshellConfirmPrompt('(yes/no)? ');
+      setIsExecuting(false);
+      const targetBlockId = currentSubshellCmdRef.current?.id || startupBlockIdRef.current;
+      if (targetBlockId) {
+        setBlocks((prev) =>
+          prev.map((b) => {
+            if (b.id !== targetBlockId) return b;
+            const currentOut = b.data.output || '';
+            const cleanRaw = cleanSubshellStreamText(rawChunk);
+            return {
+              ...b,
+              data: {
+                ...b.data,
+                output: currentOut ? `${currentOut}\n${cleanRaw}` : cleanRaw,
+              },
+            };
+          })
+        );
+      }
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      return;
+    }
+
+    // 2.5 Subshell termination notice (logout, Connection to ... closed., exit, etc.)
+    const isLogoutNotice = /^(?:logout|Connection to \S+ closed\.|\[Process completed\])/im.test(cleanChunk.trim());
+    if (isLogoutNotice) {
+      handleSubshellExit();
+      invoke('close_pty', { id: activeSubshellRef.current?.id || '' }).catch(() => {});
+      return;
+    }
+
+    // 3. Prompt match detection
+    const promptMatch = cleanChunk.match(PROMPT_REGEX);
+    if (promptMatch) {
+      const newPrompt = promptMatch[0].trim();
+      setSubshellConfirmPrompt(null);
+      if (activeSubshellRef.current) {
+        activeSubshellRef.current.prompt = newPrompt;
+        setActiveSubshell((prev) => (prev ? { ...prev, prompt: newPrompt } : null));
+        setRemoteHostname(newPrompt);
+      }
+
+      if (currentSubshellCmdRef.current) {
+        const { id: cmdBlockId, cmd, accumulated, goal, isAiTriggered } = currentSubshellCmdRef.current;
+        const fullOutput = accumulated + rawChunk;
+        const cleaned = cleanSubshellStreamText(fullOutput, cmd, newPrompt);
+        const isNotFound = isCommandNotFoundOutput(cleaned);
+        const hasError = isNotFound || /(?:error|failed|permission denied|command not found)/i.test(cleaned);
+
+        setBlocks((prev) =>
+          prev.map((b) =>
+            b.id === cmdBlockId
+              ? { ...b, data: { ...b.data, output: cleaned, status: hasError ? 'error' : 'success' } }
+              : b
+          )
+        );
+        currentSubshellCmdRef.current = null;
+        setIsExecuting(false);
+
+        // For manual commands that are unrecognized (e.g. command not found / 未找到命令):
+        // Do NOT auto-execute AI review! The UI will render the interactive prompt pill:
+        // "未识别命令 {cmd}，是否由 AI 协助排查？ [交由 AI 诊断并排查]"
+        // Only auto-trigger review if:
+        // a) Explicitly AI-triggered command (isAiTriggered === true)
+        // b) Other runtime error that is not an unrecognized command
+        if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode)) {
+          triggerAiReview(cleaned, cmd, goal);
+        }
+      } else if (isSubshellStartingRef.current) {
+        isSubshellStartingRef.current = false;
+        const startBlockId = startupBlockIdRef.current;
+        if (startBlockId) {
+          setBlocks((prev) =>
+            prev
+              .map((b) =>
+                b.id === startBlockId
+                  ? { ...b, data: { ...b.data, status: 'success' } }
+                  : b
+              )
+              .filter((b) => b.id !== startBlockId || Boolean(b.data.output && b.data.output.trim()))
+          );
+        }
+        setIsExecuting(false);
+      }
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      return;
+    }
+
+    // 4. Regular streaming text
+    if (currentSubshellCmdRef.current) {
+      currentSubshellCmdRef.current.accumulated += rawChunk;
+      const cmdBlockId = currentSubshellCmdRef.current.id;
+      const partialClean = cleanSubshellStreamText(currentSubshellCmdRef.current.accumulated);
+      setBlocks((prev) =>
+        prev.map((b) =>
+          b.id === cmdBlockId
+            ? { ...b, data: { ...b.data, output: partialClean } }
+            : b
+        )
+      );
+    } else if (isSubshellStartingRef.current && startupBlockIdRef.current) {
+      const startBlockId = startupBlockIdRef.current;
+      setBlocks((prev) =>
+        prev.map((b) => {
+          if (b.id !== startBlockId) return b;
+          const currentOut = b.data.output || '';
+          const full = currentOut ? `${currentOut}${rawChunk}` : rawChunk;
+          return {
+            ...b,
+            data: {
+              ...b.data,
+              output: cleanSubshellStreamText(full),
+            },
+          };
+        })
+      );
+    }
+  };
+
+  // Launch persistent background subshell (su, sudo -i, nested ssh, etc.) within the stream view
+  const startSubshell = async (cmd: string, parentPrompt: string) => {
+    subshellUnlistenersRef.current.forEach((u) => u());
+    subshellUnlistenersRef.current = [];
+
+    const ptyId = `pty-sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const outputBlockId = `output-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    startupBlockIdRef.current = outputBlockId;
+    isSubshellStartingRef.current = true;
+    runningExecutionIdRef.current = ptyId;
+    setIsExecuting(true);
+    setShowPendingBar(false);
+
+    const userPromptBlock: StreamBlock = {
+      id: `user-prompt-${Date.now()}`,
+      type: 'user_prompt',
+      timestamp: Date.now(),
+      data: {
+        promptText: cmd,
+        promptPrefix: parentPrompt,
+      },
+    };
+
+    const newOutputBlock: StreamBlock = {
+      id: outputBlockId,
+      type: 'command_output',
+      timestamp: Date.now(),
+      data: {
+        command: cmd,
+        output: '',
+        status: 'running',
+      },
+    };
+
+    setBlocks((prev) => {
+      const alreadyHasPrompt =
+        prev.length > 0 &&
+        prev[prev.length - 1].type === 'user_prompt' &&
+        prev[prev.length - 1].data?.promptText === cmd;
+      return alreadyHasPrompt ? [...prev, newOutputBlock] : [...prev, userPromptBlock, newOutputBlock];
+    });
+
+    activeSubshellRef.current = {
+      id: ptyId,
+      command: cmd,
+      prompt: parentPrompt,
+      parentPrompt,
+    };
+    setActiveSubshell({
+      id: ptyId,
+      command: cmd,
+      prompt: parentPrompt,
+      parentPrompt,
+    });
+
+    const unlistenData = await listen<string>(`pty-data-${ptyId}`, (event) => {
+      const chunk = event.payload;
+      if (!chunk) return;
+      handleSubshellPtyData(chunk);
+    });
+
+    const unlistenExit = await listen<any>(`pty-exit-${ptyId}`, () => {
+      handleSubshellExit();
+    });
+
+    subshellUnlistenersRef.current.push(unlistenData, unlistenExit);
+
+    const effectiveUser = runtimeUser || session.user;
+    const effectivePass = (session.password || '').trim() || (session.connectionStatus === 'connected' ? runtimePassword : '');
+    const remoteSession = session.type !== 'local' ? {
+      id: session.id,
+      name: session.name,
+      session_type: session.type,
+      host: session.host || null,
+      port: session.port || null,
+      user: effectiveUser || null,
+      password: effectivePass || null,
+      key_path: session.keyPath || null,
+      jump_host: session.jumpHost || null,
+      serial_port: session.serialPort || null,
+      baud_rate: session.baudRate || null,
+      data_bits: session.dataBits || null,
+      stop_bits: session.stopBits || null,
+      parity: session.parity || null,
+    } : null;
+
+    try {
+      await invoke('spawn_interactive_command', {
+        id: ptyId,
+        session: remoteSession,
+        command: cmd,
+        cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
+        cols: calculateTermCols(),
+        rows: 24,
+      });
+    } catch (err: any) {
+      const msg = typeof err === 'string' ? err : err?.message || String(err);
+      setBlocks((prev) =>
+        prev.map((b) =>
+          b.id === outputBlockId
+            ? { ...b, data: { ...b.data, output: `[Error starting session: ${msg}]`, status: 'error' } }
+            : b
+        )
+      );
+      handleSubshellExit();
+    }
+  };
+
+  /**
+   * Launch command in real interactive PTY (xterm.js) and record it into learned storage
+   */
+  const launchInteractivePty = (actualCmd: string) => {
+    rememberInteractiveCommand(actualCmd);
+    const ptyId = `pty-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    runningExecutionIdRef.current = ptyId;
+    setIsExecuting(true);
+    setShowPendingBar(false);
+
+    // Sync interactive command into history stack
+    if (actualCmd && historyRef.current[historyRef.current.length - 1] !== actualCmd) {
+      historyRef.current.push(actualCmd);
+      historyIndexRef.current = historyRef.current.length;
+    }
+
+    const isTop = /^(sudo(\s+-[a-zA-Z]+(\s+\S+)?)*\s+)?(top|htop)\b/i.test(actualCmd.trim());
+    const historyLines: string[] = [];
+    if (isTop) {
+      const recentBlocks = blocks.slice(-30);
+      for (const b of recentBlocks) {
+        if (b.type === 'user_prompt') {
+          if (!b.data.isWelcome) {
+            const prefix = b.data.promptPrefix || getFormattedPrompt();
+            historyLines.push(colorizePromptToAnsi(prefix, b.data.promptText || ''));
+          }
+        } else if (b.type === 'command_output') {
+          if (b.data.bannerInfo) {
+            historyLines.push(colorizeBannerToAnsi(b.data.bannerInfo));
+          }
+          if (b.data.output) {
+            historyLines.push(colorizeOutputToAnsi(b.data.output));
+          }
+        }
+      }
+    }
+    historyLines.push(colorizePromptToAnsi(getFormattedPrompt(), actualCmd));
+    const initialHistory = historyLines.join('\r\n');
+
+    const effectiveUser = runtimeUser || session.user;
+    const effectivePass = (session.password || '').trim() || (session.connectionStatus === 'connected' ? runtimePassword : '');
+    const remoteSession = session.type !== 'local' ? {
+      id: session.id,
+      name: session.name,
+      session_type: session.type,
+      host: session.host || null,
+      port: session.port || null,
+      user: effectiveUser || null,
+      password: effectivePass || null,
+      key_path: session.keyPath || null,
+      jump_host: session.jumpHost || null,
+      serial_port: session.serialPort || null,
+      baud_rate: session.baudRate || null,
+      data_bits: session.dataBits || null,
+      stop_bits: session.stopBits || null,
+      parity: session.parity || null,
+    } : null;
+
+    inputRef.current?.blur();
+    setActiveInteractiveSession({
+      id: ptyId,
+      command: actualCmd,
+      remoteSession,
+      cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
+      promptPrefix: getFormattedPrompt(),
+      initialHistory,
+    });
+  };
+
   /**
    * Run terminal command
    * @param command Command to execute
    * @param goal Corresponding goal
    * @param isAiTriggered Whether triggered by AI (false for manual commands, skips review)
    */
-  const executeCommand = async (command: string, goal: string, isAiTriggered: boolean = false) => {
+  const executeCommand = async (
+    command: string,
+    goal: string,
+    isAiTriggered: boolean = false
+  ) => {
     if (!command.trim()) return;
 
     let actualCmd = command;
@@ -1775,61 +2365,77 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       command: actualCmd,
     }).catch(() => {});
 
-    // Check if full-screen interactive program (top, htop, watch, vim, nano, etc.): launch native PTY
-    if (isInteractiveCommand(actualCmd, session.type)) {
-      const ptyId = `pty-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      runningExecutionIdRef.current = ptyId;
+    // 1. If inside active subshell (su, nested ssh), execute command in subshell PTY
+    if (activeSubshellRef.current) {
+      const sub = activeSubshellRef.current;
+      const trimmed = actualCmd.trim();
+      const isExitCmd = trimmed === 'exit' || trimmed === 'logout' || /^exit\s+[0-9]*$/i.test(trimmed);
+
+      const outputBlockId = `output-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      runningExecutionIdRef.current = outputBlockId;
       setIsExecuting(true);
       setShowPendingBar(false);
 
-      // Sync interactive command into history stack
-      if (actualCmd && historyRef.current[historyRef.current.length - 1] !== actualCmd) {
-        historyRef.current.push(actualCmd);
-        historyIndexRef.current = historyRef.current.length;
+      const subOutputBlock: StreamBlock = {
+        id: outputBlockId,
+        type: 'command_output',
+        timestamp: Date.now(),
+        data: {
+          command: actualCmd,
+          output: '',
+          status: 'running',
+          isAiTriggered,
+        },
+      };
+
+      if (isAiTriggered) {
+        const aiPromptBlock: StreamBlock = {
+          id: `ai-prompt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: actualCmd,
+            promptPrefix: sub.prompt || getFormattedPrompt(),
+            isAiIntent: false,
+            isAiExecutedCmd: true,
+          },
+        };
+        setBlocks((prev) => [...prev, aiPromptBlock, subOutputBlock]);
+      } else {
+        setBlocks((prev) => [...prev, subOutputBlock]);
       }
 
-      // Convert previous history to ANSI colored format and write to xterm normal buffer
-      // Allows scrolling up inside interactive programs with consistent prompt and syntax colors
-      const historyLines: string[] = [];
-      const recentBlocks = blocks.slice(-200);
-      for (const b of recentBlocks) {
-        if (b.type === 'user_prompt') {
-          if (!b.data.isWelcome) {
-            const prefix = b.data.promptPrefix || getFormattedPrompt();
-            historyLines.push(colorizePromptToAnsi(prefix, b.data.promptText || ''));
-          }
-        } else if (b.type === 'command_output') {
-          if (b.data.bannerInfo) {
-            historyLines.push(colorizeBannerToAnsi(b.data.bannerInfo));
-          }
-          if (b.data.output) {
-            historyLines.push(colorizeOutputToAnsi(b.data.output));
-          }
-        } else if (b.type === 'interactive_output') {
-          if (b.data.output) {
-            historyLines.push(colorizeOutputToAnsi(b.data.output));
-          }
-        }
-      }
-      if (historyLines.length === 0) {
-        historyLines.push(
-          `\x1b[1;38;2;52;211;153m[● AITerminal Connected: ${session.name || session.host || session.type}]\x1b[0m`,
-          `\x1b[38;2;103;232;249m[Protocol: ${session.type.toUpperCase()} | Terminal: xterm-256color | TrueColor: Enabled]\x1b[0m`
-        );
-      }
-      // Append submitted interactive command line with highlighted colors
-      historyLines.push(colorizePromptToAnsi(getFormattedPrompt(), actualCmd));
-      const initialHistory = historyLines.join('\r\n');
+      currentSubshellCmdRef.current = {
+        id: outputBlockId,
+        cmd: actualCmd,
+        accumulated: '',
+        goal,
+        isAiTriggered,
+      };
 
-      inputRef.current?.blur();
-      setActiveInteractiveSession({
-        id: ptyId,
-        command: actualCmd,
-        remoteSession,
-        cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
-        promptPrefix: getFormattedPrompt(),
-        initialHistory,
-      });
+      invoke('write_pty', { id: sub.id, data: `${actualCmd}\r` }).catch(() => {});
+
+      // For exit/logout: proactively safeguard against hanging subshells by scheduling an exit check
+      if (isExitCmd) {
+        setTimeout(() => {
+          if (activeSubshellRef.current?.id === sub.id) {
+            handleSubshellExit();
+            invoke('close_pty', { id: sub.id }).catch(() => {});
+          }
+        }, 600);
+      }
+      return;
+    }
+
+    // 2. Check if subshell command (su, sudo -i, ssh host): launch persistent background PTY in stream view
+    if (isSubshellCommand(actualCmd, session.type)) {
+      startSubshell(actualCmd, getFormattedPrompt());
+      return;
+    }
+
+    // 3. Check if full-screen interactive TUI program (top, htop, watch, vim, nano, claude, python, etc.): launch native full-screen PTY
+    if (isFullscreenTuiCommand(actualCmd, session.type) || isInteractiveCommand(actualCmd, session.type)) {
+      launchInteractivePty(actualCmd);
       return;
     }
 
@@ -1974,7 +2580,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           setRuntimePassword('');
         }
         if (res.exit_code === 255 || isNetworkErr) {
-          if (!session.password) {
+          if (!isPasswordConfiguredRef.current) {
             setRuntimePassword('');
           }
           onUpdateSessionStatus?.('error');
@@ -2041,61 +2647,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       // AI review triggered for AI tasks or automated troubleshooting
       // Standard shell commands do not trigger AI review
       if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode)) {
-        setIsAiReviewing(true);
-        const reviewToken = ++aiOperationTokenRef.current;
-        scrollToBottom(true);
-        try {
-          const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
-          const goalToSend = masker ? masker.mask(goal || command) : (goal || command);
-          const cmdToSend = masker ? masker.mask(command) : command;
-          const outToSend = masker ? masker.mask(cleanOutput) : cleanOutput;
-          const terminalContext = buildTerminalContextForAi();
-          const contextToSend = masker ? masker.mask(terminalContext) : terminalContext;
-
-          const rawRev: ExecutionReview = await invoke('review_command_execution', {
-            goal: goalToSend,
-            command: cmdToSend,
-            output: outToSend,
-            context: contextToSend,
-            apiKey: aiConfig.apiKey ? aiConfig.apiKey.trim() : null,
-            baseUrl: aiConfig.baseUrl ? aiConfig.baseUrl.trim() : null,
-            model: aiConfig.model ? aiConfig.model.trim() : null,
-            systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
-            environment: getEnvironmentDescription(),
-            language: lang,
-          });
-
-          if (reviewToken !== aiOperationTokenRef.current) return;
-
-          const rev: ExecutionReview = masker ? masker.restoreReview(rawRev) : rawRev;
-
-          if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
-            const reviewLog = `[${new Date().toLocaleTimeString()}] [AI REVIEW]\nSummary: ${rev.summary}\n${rev.recommendation ? `Recommendation: ${rev.recommendation}\n` : ''}${rev.next_command ? `Suggested Next Command: ${rev.next_command}\n` : ''}`;
-            appendSessionLog(session.id, session.name || session.host || session.type, session.host, reviewLog).catch(() => {});
-          }
-
-          // Append metrics table and recommendation card
-          const reviewBlockId = `review-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          setBlocks((prev) => [
-            ...prev,
-            {
-              id: reviewBlockId,
-              type: 'ai_review',
-              timestamp: Date.now(),
-              data: {
-                review: rev,
-                goal: goal || command,
-                agentStep,
-              },
-            },
-          ]);
-          scrollToBottom(true);
-        } catch (revErr) {
-          if (reviewToken === aiOperationTokenRef.current) console.error('Review error:', revErr);
-        } finally {
-          if (reviewToken === aiOperationTokenRef.current) setIsAiReviewing(false);
-          scrollToBottom(true);
-        }
+        await triggerAiReview(cleanOutput, command, goal);
       }
     } catch (cmdErr) {
       const errStr = String(cmdErr);
@@ -2104,7 +2656,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
       }
       if (session.type !== 'local') {
-        if (!session.password) {
+        if (!isPasswordConfiguredRef.current) {
           setRuntimePassword('');
         }
         onUpdateSessionStatus?.('error');
@@ -2139,50 +2691,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }, 30);
     }
   };
-
-  // Assemble comprehensive recent terminal context (device prompt, CWD, recent commands & output errors) for LLM
-  const buildTerminalContextForAi = useCallback((): string => {
-    const parts: string[] = [];
-
-    if (remoteHostname) {
-      parts.push(`设备提示符 / 主机: ${remoteHostname}`);
-    }
-    if (currentCwd && currentCwd !== '~') {
-      parts.push(`当前工作目录: ${currentCwd}`);
-    }
-
-    // Collect recent command history and outputs (last 16 interactions)
-    const recentHistory: string[] = [];
-    const relevantBlocks = blocks
-      .filter((b) => b.type === 'command_output' || b.type === 'user_prompt')
-      .slice(-16);
-
-    let pendingPrompt = '';
-    for (const b of relevantBlocks) {
-      if (b.type === 'user_prompt') {
-        if (!b.data.isWelcome && !b.data.isAiIntent) {
-          pendingPrompt = b.data.promptText || '';
-        }
-      } else if (b.type === 'command_output') {
-        const cmd = b.data.command || pendingPrompt;
-        const rawOut = (b.data.output || '').trim();
-        const maxLen = 1200;
-        const displayOut = rawOut.length > maxLen
-          ? `${rawOut.slice(0, 600)}\n...[output truncated]...\n${rawOut.slice(-500)}`
-          : rawOut;
-        if (cmd || displayOut) {
-          recentHistory.push(`$ ${cmd}\n${displayOut || '(no output)'}`);
-        }
-        pendingPrompt = '';
-      }
-    }
-
-    if (recentHistory.length > 0) {
-      parts.push(`[近期终端执行的命令与输出记录]:\n${recentHistory.join('\n\n')}`);
-    }
-
-    return parts.join('\n\n');
-  }, [remoteHostname, currentCwd, blocks]);
 
   // Submit input (supports custom text and force AI trigger)
   const handleSubmit = async (overrideText?: string, forceAi?: boolean) => {
@@ -2526,6 +3034,91 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     const raw = (overrideText !== undefined ? overrideText : input).trim();
     const promptSnapshot = getFormattedPrompt();
+
+    // Handling commands / password within active background subshells (su, nested ssh, etc.)
+    if (activeSubshellRef.current) {
+      if (isSubshellPasswordPrompt) {
+        const enteredPass = overrideText !== undefined ? overrideText : input;
+        setInput('');
+        setIsSubshellPasswordPrompt(false);
+        setIsExecuting(true);
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredPass}\r` }).catch(() => {});
+        return;
+      }
+
+      if (subshellConfirmPrompt) {
+        const enteredVal = (overrideText !== undefined ? overrideText : input).trim();
+        setInput('');
+        setSubshellConfirmPrompt(null);
+        setIsExecuting(true);
+        const confirmBlock: StreamBlock = {
+          id: `confirm-prompt-${Date.now()}`,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: enteredVal,
+            promptPrefix: subshellConfirmPrompt,
+            isAiIntent: false,
+          },
+        };
+        setBlocks((prev) => [...prev, confirmBlock]);
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredVal}\r` }).catch(() => {});
+        return;
+      }
+
+      if (/^(exit|logout)\b/i.test(raw)) {
+        setInput('');
+        setActiveTabCandidates([]);
+        if (historyRef.current[historyRef.current.length - 1] !== raw) {
+          historyRef.current.push(raw);
+        }
+        historyIndexRef.current = historyRef.current.length;
+        const exitBlock: StreamBlock = {
+          id: `user-prompt-${Date.now()}`,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: raw,
+            promptPrefix: promptSnapshot,
+            isAiIntent: false,
+          },
+        };
+        setBlocks((prev) => [...prev, exitBlock]);
+        setIsExecuting(true);
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${raw}\r` }).catch(() => {});
+        return;
+      }
+
+      if (/^(clear|cls)\b/i.test(raw)) {
+        setInput('');
+        setActiveTabCandidates([]);
+        setBlocks([]);
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${raw}\r` }).catch(() => {});
+        return;
+      }
+
+      if (!raw) {
+        setInput('');
+        setActiveTabCandidates([]);
+        const promptPrefix = activeSubshellRef.current.prompt || promptSnapshot;
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `empty-prompt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            type: 'user_prompt',
+            timestamp: Date.now(),
+            data: {
+              promptText: '',
+              promptPrefix: promptPrefix,
+              isAiIntent: false,
+            },
+          },
+        ]);
+        scrollToBottom(true);
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: '\r' }).catch(() => {});
+        return;
+      }
+    }
 
     // Standard terminal exit or logout command
     if (/^(exit|logout)\b/i.test(raw)) {
@@ -3362,6 +3955,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setInput('');
         scrollToBottom(true);
       }
+    } else if ((e.ctrlKey || e.metaKey) && (e.key === 'd' || e.key === 'D')) {
+      if (!input && activeSubshellRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: '\x04' }).catch(() => {});
+        return;
+      }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'l' || e.key === 'L')) {
       e.preventDefault();
       lastTabTimeRef.current = 0;
@@ -3444,6 +4044,127 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     scrollToBottom(true);
   };
 
+  // Unified command line input component (reused in both default stream mode and interactive sessions)
+  const renderCommandLineInput = () => (
+    <div
+      className={`flex items-start gap-2 pt-0.5 pb-6 min-w-0 ${
+        isInputDisabled ? 'cursor-not-allowed opacity-60' : ''
+      }`}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!isInputDisabled) {
+          inputRef.current?.focus({ preventScroll: true });
+        }
+      }}
+    >
+      <div className="flex items-center flex-shrink-0 font-mono text-xs select-none pt-0.5">
+        <span
+          className={`${
+            isRemoteNotConnected && !isLoginPrompt
+              ? 'text-slate-400'
+              : 'text-emerald-400'
+          } font-semibold`}
+        >
+          {isSubshellPasswordPrompt
+            ? (lang === 'zh-CN' ? '密码: ' : 'Password: ')
+            : subshellConfirmPrompt
+            ? subshellConfirmPrompt
+            : (activeSubshell?.prompt ? activeSubshell.prompt.trimStart() : getFormattedPrompt().trimStart())}
+        </span>
+        {(loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt) && (
+          <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5" />
+        )}
+        {loginPromptStage === 'authenticating' && (
+          <div className="inline-flex items-center gap-1.5 text-[11px] text-cyan-300 font-mono ml-2 py-0.5">
+            <RefreshCw className="w-3 h-3 animate-spin text-cyan-400 flex-shrink-0" />
+            <span className="opacity-90">{t('input_placeholder_auth')}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="flex-1 relative flex items-start min-w-0">
+        {loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt ? (
+          <input
+            ref={inputRef as React.RefObject<HTMLInputElement>}
+            type="password"
+            value={input}
+            disabled={isInputDisabled}
+            onChange={(e) => {
+              if (isInputDisabled) return;
+              setInput(e.target.value);
+              lastTabTimeRef.current = 0;
+              lastTabCandidatesRef.current = [];
+              pendingDoubleTabRef.current = false;
+              setActiveTabCandidates([]);
+              setSelectedCandidateIndex(-1);
+            }}
+            onKeyDown={handleKeyDown}
+            readOnly={isInputDisabled}
+            className="w-full bg-transparent border-none outline-none font-mono text-xs opacity-0 caret-transparent selection:bg-transparent p-0 m-0 pt-0.5 pointer-events-auto"
+            placeholder=""
+            autoComplete="new-password"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            data-lpignore="true"
+            data-1p-ignore="true"
+            autoFocus
+          />
+        ) : (
+          <textarea
+            ref={inputRef as React.RefObject<HTMLTextAreaElement>}
+            rows={1}
+            value={input}
+            disabled={isInputDisabled}
+            readOnly={isInputDisabled}
+            onChange={(e) => {
+              if (isInputDisabled) return;
+              setInput(e.target.value);
+              e.target.style.height = 'auto';
+              e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
+              lastTabTimeRef.current = 0;
+              lastTabCandidatesRef.current = [];
+              pendingDoubleTabRef.current = false;
+              setActiveTabCandidates([]);
+              setSelectedCandidateIndex(-1);
+            }}
+            onKeyDown={handleKeyDown}
+            className={`w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all pt-0.5 ${
+              isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
+            }`}
+            placeholder={
+              loginPromptStage === 'authenticating'
+                ? ''
+                : loginPromptStage === 'need_user'
+                ? t('input_placeholder_user')
+                : isSubshellPasswordPrompt
+                ? ''
+                : subshellConfirmPrompt
+                ? (lang === 'zh-CN' ? '输入 yes 或 no 确认，或按 Ctrl+C 取消...' : 'Type "yes" or "no" to confirm, or Ctrl+C to cancel...')
+                : isRemoteNotConnected && !isLoginPrompt
+                ? session.connectionStatus === 'connecting'
+                  ? t('input_placeholder_connecting')
+                  : t('input_placeholder_disconnected')
+                : isAiThinking
+                ? t('input_placeholder_ai_thinking')
+                : isPagerActive
+                ? t('pager_placeholder')
+                : isExecuting
+                ? t('input_placeholder_executing')
+                : isAiReviewing
+                ? t('input_placeholder_ai_reviewing')
+                : isAgentActive
+                ? t('input_placeholder_agent')
+                : t('input_placeholder_shell')
+            }
+            autoFocus={!isInputDisabled}
+            spellCheck={false}
+          />
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <div
       className="flex-1 min-h-0 flex flex-col overflow-hidden font-mono select-text relative"
@@ -3454,23 +4175,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       onClick={handleContainerClick}
       onContextMenu={handleContextMenu}
     >
-      {activeInteractiveSession && (
-        <InteractiveTerminal
-          id={activeInteractiveSession.id}
-          remoteSession={activeInteractiveSession.remoteSession}
-          command={activeInteractiveSession.command}
-          cwd={activeInteractiveSession.cwd}
-          isActive={isActive}
-          initialHistory={activeInteractiveSession.initialHistory}
-          onExit={handleInteractiveExit}
-        />
-      )}
       {/* Terminal main scroll viewport */}
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
         onWheel={handleWheel}
-        className="flex-1 overflow-y-auto px-4 py-3 space-y-1.5 custom-scrollbar cursor-text"
+        className={`flex-1 overflow-y-auto px-4 py-3 space-y-1.5 custom-scrollbar cursor-text ${
+          activeInteractiveSession ? 'hidden' : ''
+        }`}
       >
         {(() => {
           const lastReviewIndex = blocks.map((b) => b?.type).lastIndexOf('ai_review');
@@ -3532,6 +4244,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
             // Standard command output stream rendering
             if (block.type === 'command_output') {
+              if (!block.data.bannerInfo && !block.data.output && block.data.status !== 'running') {
+                return null;
+              }
               return (
                 <div key={block.id} className="py-0.5 select-text">
                   {block.data.bannerInfo ? (
@@ -3586,7 +4301,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   ) : (
                     <>
                       {renderTerminalColorizedOutput(block.data.output)}
-                      {block.data.status === 'error' && isAgentActive && isCommandNotFoundOutput(block.data.output) && (
+                      {isRequiresTtyOutput(block.data.output) && (
+                        <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-950/40 border border-amber-500/30 text-xs">
+                          <Terminal className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                          <span className="text-slate-300">
+                            {t('tty_required_hint').replace('{cmd}', block.data.command)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => launchInteractivePty(block.data.command)}
+                            className="px-2.5 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium text-[11px] transition-colors flex items-center gap-1 cursor-pointer shadow-xs"
+                          >
+                            <Play className="w-3 h-3" />
+                            <span>{t('rerun_in_interactive_terminal')}</span>
+                          </button>
+                        </div>
+                      )}
+                      {block.data.status === 'error' && isAgentActive && isCommandNotFoundOutput(block.data.output) && !isRequiresTtyOutput(block.data.output) && (
                         <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-950/40 border border-indigo-500/30 text-xs">
                           <Bot className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0 animate-pulse" />
                           <span className="text-slate-300">
@@ -3596,7 +4327,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                           </span>
                           <button
                             type="button"
-                            onClick={() => handleSubmit(block.data.command, true)}
+                            onClick={() => {
+                              const diagQuery = t('ask_ai_diagnose_command_error').replace('{cmd}', block.data.command);
+                              handleSubmit(diagQuery, true);
+                            }}
                             className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-[11px] transition-colors flex items-center gap-1 cursor-pointer shadow-xs"
                           >
                             <Sparkles className="w-3 h-3" />
@@ -3751,117 +4485,24 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
-        {/* Native command line input with auto-growing height */}
-        <div
-          className={`flex items-start gap-2 pt-0.5 pb-6 min-w-0 ${
-            isInputDisabled ? 'cursor-not-allowed opacity-60' : ''
-          }`}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!isInputDisabled) {
-              inputRef.current?.focus({ preventScroll: true });
-            }
-          }}
-        >
-          <div className="flex items-center flex-shrink-0 font-mono text-xs select-none pt-0.5">
-            <span
-              className={`${
-                isRemoteNotConnected && !isLoginPrompt
-                  ? 'text-slate-400'
-                  : 'text-emerald-400'
-              } font-semibold`}
-            >
-              {getFormattedPrompt().trimStart()}
-            </span>
-            {loginPromptStage === 'need_password' && (
-              <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5" />
-            )}
-            {loginPromptStage === 'authenticating' && (
-              <div className="inline-flex items-center gap-1.5 text-[11px] text-cyan-300 font-mono ml-2 py-0.5">
-                <RefreshCw className="w-3 h-3 animate-spin text-cyan-400 flex-shrink-0" />
-                <span className="opacity-90">{t('input_placeholder_auth')}</span>
-              </div>
-            )}
-          </div>
-
-          <div className="flex-1 relative flex items-start min-w-0">
-            {loginPromptStage === 'need_password' ? (
-              <input
-                ref={inputRef as React.RefObject<HTMLInputElement>}
-                type="password"
-                value={input}
-                disabled={isBusy || !!activeInteractiveSession}
-                onChange={(e) => {
-                  if (isBusy || !!activeInteractiveSession) return;
-                  setInput(e.target.value);
-                  lastTabTimeRef.current = 0;
-                  lastTabCandidatesRef.current = [];
-                  pendingDoubleTabRef.current = false;
-                  setActiveTabCandidates([]);
-                  setSelectedCandidateIndex(-1);
-                }}
-                onKeyDown={handleKeyDown}
-                readOnly={isBusy || !!activeInteractiveSession}
-                className="w-full bg-transparent border-none outline-none font-mono text-xs opacity-0 caret-transparent selection:bg-transparent p-0 m-0 pt-0.5 pointer-events-auto"
-                placeholder=""
-                autoComplete="new-password"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                data-lpignore="true"
-                data-1p-ignore="true"
-                autoFocus
-              />
-            ) : (
-              <textarea
-                ref={inputRef as React.RefObject<HTMLTextAreaElement>}
-                rows={1}
-                value={input}
-                disabled={isInputDisabled}
-                readOnly={isInputDisabled}
-                onChange={(e) => {
-                  if (isInputDisabled) return;
-                  setInput(e.target.value);
-                  e.target.style.height = 'auto';
-                  e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
-                  lastTabTimeRef.current = 0;
-                  lastTabCandidatesRef.current = [];
-                  pendingDoubleTabRef.current = false;
-                  setActiveTabCandidates([]);
-                  setSelectedCandidateIndex(-1);
-                }}
-                onKeyDown={handleKeyDown}
-                className={`w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all pt-0.5 ${
-                  isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
-                }`}
-                placeholder={
-                  loginPromptStage === 'authenticating'
-                    ? ''
-                    : loginPromptStage === 'need_user'
-                    ? t('input_placeholder_user')
-                    : isRemoteNotConnected && !isLoginPrompt
-                    ? session.connectionStatus === 'connecting'
-                      ? t('input_placeholder_connecting')
-                      : t('input_placeholder_disconnected')
-                    : isAiThinking
-                    ? t('input_placeholder_ai_thinking')
-                    : isPagerActive
-                    ? t('pager_placeholder')
-                    : isExecuting
-                    ? t('input_placeholder_executing')
-                    : isAiReviewing
-                    ? t('input_placeholder_ai_reviewing')
-                    : isAgentActive
-                    ? t('input_placeholder_agent')
-                    : t('input_placeholder_shell')
-                }
-                autoFocus={!isInputDisabled}
-                spellCheck={false}
-              />
-            )}
-          </div>
-        </div>
+        {/* Unified Native command line input */}
+        {renderCommandLineInput()}
       </div>
+
+      {/* Full-screen interactive PTY viewport */}
+      {activeInteractiveSession && (
+        <div className="flex-1 min-h-0 relative w-full h-full bg-[#0c1220]">
+          <InteractiveTerminal
+            id={activeInteractiveSession.id}
+            remoteSession={activeInteractiveSession.remoteSession}
+            command={activeInteractiveSession.command}
+            cwd={activeInteractiveSession.cwd}
+            isActive={isActive}
+            initialHistory={activeInteractiveSession.initialHistory}
+            onExit={handleInteractiveExit}
+          />
+        </div>
+      )}
 
       {/* Terminal right-click context menu */}
       {contextMenu && (

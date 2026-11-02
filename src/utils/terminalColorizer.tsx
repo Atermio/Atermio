@@ -142,21 +142,76 @@ function mapAnsi256Color(idx: number): string {
   if (idx === 4 || idx === 12 || idx === 27 || idx === 33 || idx === 39 || idx === 45 || idx === 75) return 'text-cyan-300 font-bold';
   if (idx === 5 || idx === 13 || idx === 135 || idx === 141 || idx === 201) return 'text-purple-300 font-medium';
   if (idx === 6 || idx === 14 || idx === 44 || idx === 51 || idx === 87) return 'text-cyan-300 font-medium';
-  if (idx >= 232 && idx <= 246) return 'text-slate-400';
+  if (idx >= 232 && idx <= 255) {
+    if (idx < 240) return 'text-slate-500';
+    if (idx < 248) return 'text-slate-400';
+    return 'text-slate-200';
+  }
+  if (idx >= 16 && idx <= 231) {
+    const val = idx - 16;
+    const r = Math.floor(val / 36);
+    const g = Math.floor((val % 36) / 6);
+    const b = val % 6;
+    if (r === g && g === b) return 'text-slate-300';
+    if (g > r && g >= b) return 'text-emerald-400 font-semibold';
+    if (b > r && b > g) return 'text-cyan-300 font-bold';
+    if (r > g && r > b) return 'text-rose-400 font-medium';
+    if (r >= 3 && g >= 3 && b <= 2) return 'text-amber-300 font-medium';
+    if (r >= 3 && b >= 3 && g <= 2) return 'text-purple-300 font-medium';
+  }
   return 'text-sky-300';
+}
+
+/**
+ * Strips all non-color terminal escape codes, OSC sequences, DEC modes, and control characters.
+ * When preserveColors is true, keeps SGR color sequences \x1b[...m.
+ */
+export function stripTerminalEscapes(str: string, preserveColors: boolean = false): string {
+  if (!str) return '';
+
+  let res = str
+    // 1. OSC sequences: \x1b] ... (\x07 | \x1b\ | \n | $) or raw ^] ... ^G, or unescaped ]0;title
+    .replace(/(?:\x1b\]|\x9d|\]0;)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|[\r\n]|$)/g, '')
+    .replace(/\^\][^\^]*(?:\^G|[\r\n]|$)/g, '')
+    // 2. DEC private mode sequences: \x1b[?...[a-zA-Z] or [?...[a-zA-Z] (e.g. ?2004l, ?1004l, ?25h, ?9001l, etc.)
+    .replace(/(?:\x1b\[|\x9b|\[)\?[0-9;]*[a-zA-Z]/g, '')
+    // 3. Terminal modes, character set selections, and keypad sequences
+    .replace(/\x1b[=><]/g, '')
+    .replace(/\x1b\([AB012]/g, '')
+    // 4. Standalone bell, backspace, and non-printable control characters (preserving \n, \r and \t)
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g, '');
+
+  if (preserveColors) {
+    // Normalize orphaned ANSI SGR codes without ESC (e.g. [34m, [1m, [38;5;34m, [m) into valid \x1b[...m
+    res = res.replace(/(?<!\x1b)\[((?:\d+(?:;\d+)*)?m)/g, '\x1b[$1');
+    // Strip non-SGR CSI codes (everything other than lowercase m)
+    res = res.replace(/(?:\x1b\[|\x9b)[\d;?><=]*[\x20-\x2f]*[A-Za-ln-z]/g, '');
+    // Strip any dangling ESC/C1 characters not part of \x1b[...m
+    res = res.replace(/\x1b(?!\[[0-9;:]*m)/g, '');
+    res = res.replace(/\x9b(?!\[?[0-9;:]*m)/g, '');
+  } else {
+    // Strip all CSI codes including colors and orphaned unescaped SGR codes
+    res = res.replace(/(?:\x1b\[|\x9b)[\d;?><=]*[\x20-\x2f]*[a-zA-Z]/g, '');
+    res = res.replace(/(?<!\x1b)\[(?:\d+(?:;\d+)*)?m/g, '');
+    // Strip all remaining ESC characters
+    res = res.replace(/[\x1b\x9b\x9c\x9d]/g, '');
+  }
+
+  return res;
 }
 
 /**
  * Parse lines with native ANSI escape color sequences (ls --color, grep, Cargo, Git, Docker, etc.)
  */
 function parseAnsiLine(rawLine: string): React.ReactNode[] | null {
-  if (!rawLine.includes('\x1b[')) return null;
-
-  // Strip non-color control sequences (e.g. \x1b[K clear line, \x1b[?25h cursor control)
-  const line = rawLine.replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, '');
+  const line = stripTerminalEscapes(rawLine, true);
   if (!line.includes('\x1b[')) return null;
 
-  const regex = /\x1b\[([0-9;]*)m/g;
+  // If there are no printable visible characters at all, return null
+  const visible = stripTerminalEscapes(line, false).trim();
+  if (!visible) return null;
+
+  const regex = /\x1b\[([0-9;:]*)m/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   const elements: React.ReactNode[] = [];
@@ -194,7 +249,7 @@ function parseAnsiLine(rawLine: string): React.ReactNode[] | null {
       isItalic = false;
       isUnderline = false;
     } else {
-      const codes = codeStr.split(';').map((c) => parseInt(c, 10));
+      const codes = codeStr.split(/[;:]/).map((c) => parseInt(c, 10));
       let i = 0;
       while (i < codes.length) {
         const code = codes[i];
@@ -212,13 +267,33 @@ function parseAnsiLine(rawLine: string): React.ReactNode[] | null {
           isItalic = true;
         } else if (code === 4) {
           isUnderline = true;
+        } else if (code === 22) {
+          isBold = false;
+          isDim = false;
+        } else if (code === 23) {
+          isItalic = false;
+        } else if (code === 24) {
+          isUnderline = false;
+        } else if (code === 39) {
+          currentColor = undefined;
         } else if (code === 38 && codes[i + 1] === 5 && codes[i + 2] !== undefined) {
           currentColor = mapAnsi256Color(codes[i + 2]);
           i += 2;
-        } else if (code === 38 && codes[i + 1] === 2) {
+        } else if (code === 38 && codes[i + 1] === 2 && codes[i + 4] !== undefined) {
+          const r = codes[i + 2];
+          const g = codes[i + 3];
+          const b = codes[i + 4];
+          if (g > r && g >= b) currentColor = 'text-emerald-400 font-semibold';
+          else if (b > r && b > g) currentColor = 'text-cyan-300 font-bold';
+          else if (r > g && r > b) currentColor = 'text-rose-400 font-medium';
+          else if (r > 150 && g > 150 && b < 100) currentColor = 'text-amber-300 font-medium';
+          else if (r > 150 && b > 150 && g < 100) currentColor = 'text-purple-300 font-medium';
+          else currentColor = 'text-sky-300';
           i += 4;
         } else if (code === 48 && codes[i + 1] === 5) {
           i += 2;
+        } else if (code === 48 && codes[i + 1] === 2) {
+          i += 4;
         } else if (ANSI_COLOR_MAP[code]) {
           currentColor = ANSI_COLOR_MAP[code];
         }
@@ -352,23 +427,40 @@ function colorizeLine(line: string, index: number): React.ReactNode {
   try {
     return colorizeLineInner(line, index);
   } catch (_e) {
+    const clean = stripTerminalEscapes(line, false);
+    if (!clean.trim() && line.trim()) return null;
     return (
       <div key={index} className="text-slate-200 leading-relaxed font-mono whitespace-pre-wrap break-all select-text">
-        {line}
+        {clean}
       </div>
     );
   }
 }
 
-function colorizeLineInner(line: string, index: number): React.ReactNode {
+function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
+  // If line has no visible printable text, or is solely a stray reset token [m / [0m
+  const cleanLine = stripTerminalEscapes(rawLine, false).trim();
+  if (!cleanLine || cleanLine === '[m' || cleanLine === '[0m') {
+    if (rawLine.trim() !== '') {
+      // It was an ANSI escape code or stray reset token on its own line, suppress it completely
+      return null;
+    }
+  }
+
   // 0. Native ANSI escape sequence parsing (supports ls --color, grep, Cargo, Vite, Docker, Git, etc.)
-  const ansiElements = parseAnsiLine(line);
+  const ansiElements = parseAnsiLine(rawLine);
   if (ansiElements) {
     return (
       <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
         {ansiElements}
       </div>
     );
+  }
+
+  // Ensure line is completely cleaned of any non-printable or escape characters
+  const line = stripTerminalEscapes(rawLine, false);
+  if (!line.trim() && rawLine.trim()) {
+    return null;
   }
 
   // 0.5 Network switch pagination pause indicator (---- More ---- / --More--)
@@ -872,7 +964,7 @@ export function colorizeBannerToAnsi(bannerInfo: {
  */
 export function colorizeLineToAnsi(line: string): string {
   if (!line || !line.trim()) return line;
-  if (/\x1b\[(?:[0-9;]*;)?(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])m/.test(line)) return line;
+  if (line.includes('\x1b[') || line.includes('\x9b') || /(?<!\x1b)\[[0-9;:]*m/.test(line)) return line;
 
   const prefixMatch = line.match(/^((?:\r|\x1b\[[0-9;?]*[a-zA-Z])+)(.*)$/);
   const prefix = prefixMatch ? prefixMatch[1] : '';

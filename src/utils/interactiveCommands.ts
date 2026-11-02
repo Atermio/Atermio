@@ -1,13 +1,21 @@
 /**
- * Determines if a command must run in real PTY for native interactive behavior.
+ * Dynamic Interactive & TTY Command Detection System
  *
- * These programs require alternate screen buffer, raw input, or cursor positioning.
- * Standard pipe execution causes errors (e.g. top: failed tty get) or broken layouts.
- * Handled directly by xterm.js + PTY.
+ * Implements a multi-layered, adaptive architecture:
+ * 1. Dynamic Persistent Store: Self-learning cache of commands learned at runtime (localStorage).
+ * 2. Runtime TTY Error Detection: Detects missing TTY / stdin requirements from arbitrary tool outputs.
+ * 3. Generalized Syntactic Heuristics:
+ *    - Bare invocation heuristic (typing a standalone tool name without arguments)
+ *    - Interactive naming conventions (-tui, repl, chat, agent, wizard)
+ *    - Interactive subcommands (run, chat, repl, console, attach)
+ *    - Batch / quiet / non-interactive flag exclusion (-y, -q, -p, --print, -c, pipes, redirects)
+ * 4. Fast Baseline Table: Zero-latency baseline for classic Unix tools (top, vim, nano, less, su, ssh).
  */
 
-// Full-screen / dynamic dashboard programs
-const FULLSCREEN_PROGRAMS = new Set([
+const STORAGE_KEY_INTERACTIVE_COMMANDS = 'aiterminal_dynamic_interactive_commands';
+
+/** Fast baseline set for classic full-screen / dynamic dashboard programs */
+const BASELINE_FULLSCREEN_PROGRAMS = new Set([
   'top', 'htop', 'atop', 'btop', 'bpytop', 'gtop', 'glances', 'nmon', 'iotop', 'iftop',
   'nload', 'nethogs', 'bmon', 'slurm', 'powertop',
   'watch',
@@ -17,36 +25,151 @@ const FULLSCREEN_PROGRAMS = new Set([
   'visudo', 'vipw', 'vigr', 'sudoedit',
   'alsamixer', 'nmtui', 'nmtui-edit', 'nmtui-connect', 'setup', 'system-config-network-tui',
   'dialog', 'whiptail', 'sl', 'cmatrix',
+  'claude', 'aider', 'gemini-cli', 'chatgpt', 'sgpt',
 ]);
 
-// Pager programs (more, less, etc.)
+/** Pager programs (more, less, etc.) */
 const PAGER_PROGRAMS = new Set([
   'more', 'less', 'most', 'man', 'info', 'pinfo', 'fzf', 'peco',
 ]);
 
-// Remote login and connection utilities
+/** Remote login and connection utilities */
 const REMOTE_PROGRAMS = new Set([
   'ssh', 'telnet', 'sftp', 'ftp', 'lftp', 'mosh', 'rlogin', 'rsh', 'minicom', 'picocom',
 ]);
 
-// REPL / interactive interpreters: enter interactive mode without scripts or -c/-e
+/** REPL / interactive interpreters */
 const REPL_PROGRAMS = new Set([
-  'python', 'python2', 'python3', 'ipython', 'node', 'deno', 'irb', 'pry', 'php', 'lua', 'R', 'ghci', 'scala', 'erl', 'iex',
+  'python', 'python2', 'python3', 'ipython', 'node', 'deno', 'irb', 'pry', 'php', 'lua', 'r', 'ghci', 'scala', 'erl', 'iex',
   'mysql', 'mariadb', 'psql', 'sqlite3', 'redis-cli', 'mongo', 'mongosh', 'clickhouse-client', 'cqlsh', 'influx',
   'bash', 'sh', 'zsh', 'fish', 'ksh', 'csh', 'tcsh', 'dash', 'pwsh', 'powershell', 'cmd',
   'gdb', 'lldb', 'bc', 'dc', 'nslookup',
 ]);
 
-// Package managers interactive install/remove (prompts for confirmation [Y/n] without -y / -q)
+/** Package managers interactive install/remove (prompts for confirmation [Y/n] without -y / -q) */
 const PKG_MANAGERS = new Set([
   'apt', 'apt-get', 'yum', 'dnf', 'pacman', 'zypper', 'apk',
 ]);
 
-// Flags indicating that REPL programs are running non-interactively
-const NON_INTERACTIVE_REPL_FLAGS = /(^|\s)(-c|-e|--eval|--execute|-m|--version|-V|--help|-h|-f|--file|-E|-p)(\s|=|$)/;
+/**
+ * Standard non-interactive query / batch utilities commonly run bare or in scripts.
+ * These commands produce one-off text and do NOT require an interactive TTY when run bare.
+ */
+const STANDARD_NON_INTERACTIVE_UTILITIES = new Set([
+  'ls', 'll', 'la', 'l', 'dir', 'vdir', 'pwd', 'cd', 'date', 'whoami', 'uptime', 'id', 'uname', 'hostname',
+  'free', 'df', 'du', 'ps', 'arch', 'cal', 'env', 'printenv', 'clear', 'cls',
+  'groups', 'w', 'last', 'history', 'dmesg', 'sync',
+  'cat', 'type', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'find', 'curl', 'wget', 'ping',
+  'ip', 'ifconfig', 'netstat', 'ss', 'echo', 'touch', 'mkdir', 'cp', 'mv', 'rm',
+  'chmod', 'chown', 'tar', 'zip', 'unzip', 'gzip', 'kill', 'killall',
+  'git', 'cargo', 'npm', 'pnpm', 'yarn', 'docker', 'podman', 'kubectl', 'go', 'rustc',
+  'true', 'false', 'test', 'expr', 'basename', 'dirname', 'wc', 'sort', 'uniq',
+]);
+
+/** Flags indicating that an otherwise interactive tool is running non-interactively or in batch mode */
+const BATCH_OR_NON_INTERACTIVE_FLAGS = /(^|\s)(-[a-zA-Z]*([yYqQspcvhVb]|print|version|help)|--yes|--assumeyes|--quiet|--silent|--print|--version|--help|--batch|--non-interactive|--noninteractive|--no-interaction|-c\b|-e\b|-m\b)(\s|=|$)/i;
+
+/** Interactive tool naming conventions (suffixes) */
+const INTERACTIVE_NAME_SUFFIX_REGEX = /(?:-tui|_tui|tui$|repl$|shell$|chat$|agent$|top$|wizard$)/i;
+
+/** Interactive subcommands: e.g. ollama run, gh copilot, docker run -it */
+const INTERACTIVE_SUBCOMMAND_REGEX = /^(run|chat|repl|shell|console|attach|interactive|wizard)\b/i;
+
+// ---------------------------------------------------------------------------
+// 1. Dynamic Self-Learning Store
+// ---------------------------------------------------------------------------
+
+export function getLearnedInteractiveCommands(): Set<string> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_INTERACTIVE_COMMANDS);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) {
+      const filtered = arr
+        .map((s) => String(s).toLowerCase().trim())
+        .filter((s) => Boolean(s) && !STANDARD_NON_INTERACTIVE_UTILITIES.has(s));
+      if (filtered.length !== arr.length) {
+        localStorage.setItem(STORAGE_KEY_INTERACTIVE_COMMANDS, JSON.stringify(filtered));
+      }
+      return new Set(filtered);
+    }
+  } catch (_e) {
+    /* ignore parse error */
+  }
+  return new Set();
+}
+
+export function rememberInteractiveCommand(progOrCmd: string): void {
+  try {
+    const { prog } = unwrapCommand(progOrCmd);
+    if (!prog) return;
+    const lower = prog.toLowerCase().trim();
+    if (!lower || STANDARD_NON_INTERACTIVE_UTILITIES.has(lower)) return;
+    const set = getLearnedInteractiveCommands();
+    set.add(lower);
+    localStorage.setItem(STORAGE_KEY_INTERACTIVE_COMMANDS, JSON.stringify(Array.from(set)));
+  } catch (_e) {
+    /* ignore storage error */
+  }
+}
+
+export function forgetInteractiveCommand(prog: string): void {
+  try {
+    const lower = prog.toLowerCase().trim();
+    const set = getLearnedInteractiveCommands();
+    set.delete(lower);
+    localStorage.setItem(STORAGE_KEY_INTERACTIVE_COMMANDS, JSON.stringify(Array.from(set)));
+  } catch (_e) {
+    /* ignore storage error */
+  }
+}
+
+export function resetLearnedInteractiveCommands(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEY_INTERACTIVE_COMMANDS);
+  } catch (_e) {
+    /* ignore */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Runtime TTY Requirement Detection
+// ---------------------------------------------------------------------------
+
+const TTY_DEMAND_PATTERNS = [
+  /warning:\s*no\s*stdin\s*data\s*received/i,
+  /input\s*must\s*be\s*provided\s*either\s*through\s*stdin/i,
+  /the\s*input\s*device\s*is\s*not\s*a\s*tty/i,
+  /stdin\s*(?:is\s*)?not\s*a\s*tty/i,
+  /stdout\s*(?:is\s*)?not\s*a\s*tty/i,
+  /not\s*a\s*(?:tty|terminal)/i,
+  /inappropriate\s*ioctl\s*for\s*device/i,
+  /must\s*be\s*run\s*(?:from|in)\s*a\s*terminal/i,
+  /requires\s*(?:an?\s*)?interactive\s*terminal/i,
+  /cannot\s*open\s*\/dev\/tty/i,
+  /raw\s*mode\s*(?:is\s*)?not\s*supported/i,
+  /terminal\s*(?:is\s*)?not\s*fully\s*functional/i,
+  /interactive\s*mode\s*is\s*not\s*supported/i,
+  /TERM\s*environment\s*variable\s*not\s*set/i,
+  /failed\s*to\s*get\s*terminal\s*size/i,
+  /failed\s*tty\s*get/i,
+  /could\s*not\s*detect\s*a\s*terminal/i,
+];
+
+/**
+ * Inspects execution output to detect whether any command failed or warned due to missing TTY/stdin.
+ */
+export function isRequiresTtyOutput(output: string): boolean {
+  if (!output) return false;
+  return TTY_DEMAND_PATTERNS.some((pattern) => pattern.test(output));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Command Parsing & Lexical Helpers
+// ---------------------------------------------------------------------------
 
 /** Safely tokenize argument string into tokens, respecting quotes and escapes */
-function tokenizeArgs(s: string): string[] {
+export function tokenizeArgs(s: string): string[] {
   const tokens: string[] = [];
   const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|(\S+)/g;
   let m: RegExpExecArray | null;
@@ -57,7 +180,7 @@ function tokenizeArgs(s: string): string[] {
 }
 
 /** Split command line by top-level pipe character '|' (ignoring pipes inside quotes) */
-function splitPipeline(cmd: string): string[] {
+export function splitPipeline(cmd: string): string[] {
   const segments: string[] = [];
   let cur = '';
   let inSingle = false;
@@ -112,14 +235,14 @@ export function unwrapCommand(cmd: string): { prog: string; rest: string } {
   }
   const first = s.match(/^(\S+)\s*([\s\S]*)$/);
   if (!first) return { prog: '', rest: '' };
-  const prog = first[1].replace(/^.*[\\/]/, ''); // Strip path prefix: /usr/bin/top -> top
+  const rawProg = first[1].replace(/^.*[\\/]/, ''); // Strip path prefix: /usr/bin/top -> top
+  const prog = rawProg.replace(/\.(exe|cmd|bat|ps1)$/i, '');
   return { prog, rest: first[2] || '' };
 }
 
 /** Accurately determine whether an ssh command is an interactive remote shell session */
 function isSshInteractive(rest: string): boolean {
   const tokens = tokenizeArgs(rest);
-  // OpenSSH flags with explicit arguments
   const argFlags = new Set([
     'p', 'i', 'l', 'o', 'c', 'm', 'b', 'B', 'D', 'E', 'e', 'F', 'I', 'J', 'L', 'O', 'Q', 'R', 'S', 'W', 'w'
   ]);
@@ -132,7 +255,6 @@ function isSshInteractive(rest: string): boolean {
       if (/^-t+$/i.test(t)) forceInteractive = true;
       const opt = t.slice(1, 2);
       if (argFlags.has(opt)) {
-        // If '-p 22', skip next token
         if (t.length === 2 && i + 1 < tokens.length) {
           i++;
         }
@@ -143,88 +265,145 @@ function isSshInteractive(rest: string): boolean {
   }
 
   if (forceInteractive) return true;
-  // positionals[0] is remote destination [user@]hostname. If no further positional args, it is interactive
   return positionals.length <= 1;
 }
 
-export function isInteractiveCommand(command: string, sessionType: string): boolean {
+// ---------------------------------------------------------------------------
+// 4. Subshell & TUI Classification
+// ---------------------------------------------------------------------------
+
+/**
+ * Checks if command starts an interactive subshell (su, sudo -i, nested ssh)
+ * that should stream inline within AgentStreamView.
+ */
+export function isSubshellCommand(command: string, sessionType: string): boolean {
+  if (sessionType !== 'ssh' && sessionType !== 'local') return false;
+  const raw = command.trim();
+  if (!raw) return false;
+  const { prog, rest } = unwrapCommand(raw);
+  if (!prog) return false;
+  const lower = prog.toLowerCase();
+
+  // 1. User switch / privilege escalation interactive shells (su, sudo -i, sudo -s, sudo su)
+  if (/^sudo\s+(-i|-s|su\b)/i.test(raw) || (lower === 'su' && !/(^|\s)-c(\s|$)/.test(rest))) {
+    return true;
+  }
+
+  // 2. Remote interactive shell login (ssh otherhost, telnet switch)
+  if (lower === 'ssh') {
+    return isSshInteractive(rest);
+  }
+  if (lower === 'telnet') {
+    return !/(^|\s)-l\s+\S+\s+-f\b/.test(rest);
+  }
+
+  return false;
+}
+
+/**
+ * Checks if command is a full-screen interactive TUI program (top, vim, claude, aider, etc.)
+ * that requires an alternate screen buffer or raw PTY control.
+ */
+export function isFullscreenTuiCommand(command: string, sessionType: string): boolean {
   if (sessionType !== 'ssh' && sessionType !== 'local') return false;
   const raw = command.trim();
   if (!raw) return false;
 
-  // 1. Pipeline commands: if the last stage is a pager (more, less, fzf, etc.), delegate to PTY
+  // Pipeline check: if piped into pager (more, less, fzf), delegate to PTY
   const pipeSegments = splitPipeline(raw);
   if (pipeSegments.length > 1) {
     const lastSeg = pipeSegments[pipeSegments.length - 1];
     const { prog: lastProg, rest: lastRest } = unwrapCommand(lastSeg);
     const lastLower = lastProg.toLowerCase();
     if (PAGER_PROGRAMS.has(lastLower)) {
-      // If output is redirected to file, no interaction needed
       const hasOutputRedirect = /(^|\s)\d?>{1,2}\s*\S/.test(lastRest);
       if (!hasOutputRedirect) return true;
     }
     return false;
   }
 
-  // Output redirected to file (> or >>)
+  // If entire command redirects output to file (> or >>), it is non-interactive batch
   const hasFileRedirect = /(^|\s)\d?>{1,2}\s*\S/.test(raw);
   if (hasFileRedirect) return false;
 
   const { prog, rest } = unwrapCommand(raw);
   if (!prog) return false;
   const lower = prog.toLowerCase();
+  const trimmedRest = rest.trim();
 
-  // 2. User switch / privilege escalation interactive shells
-  if (/^sudo\s+(-i|-s|su\b)/.test(raw) || (lower === 'su' && !/(^|\s)-c(\s|$)/.test(rest))) return true;
+  // 1. If explicit batch / quiet / print / version flags are present, it is non-interactive
+  if (BATCH_OR_NON_INTERACTIVE_FLAGS.test(trimmedRest)) {
+    return false;
+  }
 
-  // 3. top and watch
+  // 2. Baseline classic TUI programs (top, htop, watch, vim, nano, claude, etc.)
   if (lower === 'top') {
-    // top -b is batch text mode
-    if (/(^|\s)-[a-zA-Z]*b/.test(rest)) return false;
-    return true;
+    return !/(^|\s)-[a-zA-Z]*b/.test(rest);
   }
   if (lower === 'watch') return true;
+  if (PAGER_PROGRAMS.has(lower)) return true;
+  if (BASELINE_FULLSCREEN_PROGRAMS.has(lower)) return true;
 
-  // 4. Pager programs (more, less, most, man, info)
-  if (PAGER_PROGRAMS.has(lower)) {
+  // 3. Dynamically learned interactive programs from user sessions
+  const learned = getLearnedInteractiveCommands();
+  if (learned.has(lower)) {
     return true;
   }
 
-  // 5. Remote login utilities (ssh, telnet, sftp, ftp, lftp, mosh)
+  // 4. Interactive subcommands (e.g. ollama run model, docker run -it, kubectl exec -it)
+  if (INTERACTIVE_SUBCOMMAND_REGEX.test(trimmedRest)) {
+    return true;
+  }
+
+  // 5. Container interactive sessions (-it or -ti)
+  if (lower === 'docker' || lower === 'podman' || lower === 'kubectl') {
+    return /(^|\s)-(it|ti|[a-z]*t[a-z]*i|[a-z]*i[a-z]*t)(\s|$)/.test(rest);
+  }
+
+  // 6. Generic interactive naming conventions (-tui, repl, chat, agent, wizard)
+  if (INTERACTIVE_NAME_SUFFIX_REGEX.test(lower)) {
+    return true;
+  }
+
+  // 7. Bare invocation heuristic for known REPLs, interactive suffixes, or learned tools
+  if (!trimmedRest && (REPL_PROGRAMS.has(lower) || INTERACTIVE_NAME_SUFFIX_REGEX.test(lower))) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Universal interactive command gatekeeper.
+ * Returns true if command requires real PTY (subshell or fullscreen TUI).
+ */
+export function isInteractiveCommand(command: string, sessionType: string): boolean {
+  if (sessionType !== 'ssh' && sessionType !== 'local') return false;
+  const raw = command.trim();
+  if (!raw) return false;
+
+  if (isSubshellCommand(raw, sessionType)) return true;
+  if (isFullscreenTuiCommand(raw, sessionType)) return true;
+
+  const { prog, rest } = unwrapCommand(raw);
+  if (!prog) return false;
+  const lower = prog.toLowerCase();
+
+  // Remote programs with non-interactive flags or batch files
   if (REMOTE_PROGRAMS.has(lower)) {
-    if (lower === 'ssh') {
-      return isSshInteractive(rest);
-    }
-    if (lower === 'sftp') {
-      return !/(^|\s)-b\s+\S+/.test(rest); // sftp -b batchfile
-    }
-    if (lower === 'ftp') {
-      return !/(^|\s)-s:\S+/.test(rest);
-    }
+    if (lower === 'sftp') return !/(^|\s)-b\s+\S+/.test(rest);
+    if (lower === 'ftp') return !/(^|\s)-s:\S+/.test(rest);
     return true;
   }
 
-  // 6. System configuration and interactive tools
+  // System configuration and interactive tools
   if (lower === 'passwd') return true;
   if (/^(fdisk|cfdisk|gdisk|parted)$/.test(lower)) return true;
   if (lower === 'crontab') return /(^|\s)-e(\s|$)/.test(rest);
   if (lower === 'systemctl') return /^(edit)\b/.test(rest.trim());
   if (lower === 'mtr') return !/(^|\s)(-r|--report|-w|--report-wide|-j|--json|-c\s*\d+)/.test(rest);
 
-  // 7. Git interactive commands (git commit, git log / diff, git add -p, git rebase -i)
-  if (lower === 'git') {
-    const trimmedRest = rest.trim();
-    if (/^(add\s+(-p|-i|--patch|--interactive)|rebase\s+(-i|--interactive))\b/.test(trimmedRest)) return true;
-    if (/^commit\b/.test(trimmedRest) && !/(^|\s)(-m\b|--message\b|-F\b|--no-edit\b|-C\b)/.test(trimmedRest)) return true;
-    if (/^(log|diff|show)\b/.test(trimmedRest) && !/(^|\s)--no-pager(\s|$)/.test(trimmedRest)) return true;
-  }
-
-  // 8. Container interactive mode
-  if (lower === 'docker' || lower === 'podman' || lower === 'kubectl') {
-    return /(^|\s)-(it|ti|[a-z]*t[a-z]*i|[a-z]*i[a-z]*t)(\s|$)/.test(rest) && /\b(exec|run|attach)\b/.test(rest);
-  }
-
-  // 9. Package managers without -y / -q flags
+  // Package managers without -y / -q flags
   if (PKG_MANAGERS.has(lower)) {
     const tokens = tokenizeArgs(rest);
     const hasAssumeyes = tokens.some((t) => /^(-y|--yes|--assumeyes|-q|--quiet|--noconfirm)$/i.test(t));
@@ -236,14 +415,9 @@ export function isInteractiveCommand(command: string, sessionType: string): bool
     }
   }
 
-  // 10. Fullscreen TUI programs (vim, nano, htop, etc.)
-  if (FULLSCREEN_PROGRAMS.has(lower)) {
-    return true;
-  }
-
-  // 11. REPL / database client shells
+  // REPL / database client shells
   if (REPL_PROGRAMS.has(lower) || REPL_PROGRAMS.has(prog)) {
-    if (NON_INTERACTIVE_REPL_FLAGS.test(` ${rest}`)) return false;
+    if (BATCH_OR_NON_INTERACTIVE_FLAGS.test(` ${rest}`)) return false;
     if (/^(mysql|mariadb|psql|clickhouse-client|cqlsh|influx|mongo|mongosh)$/.test(lower)) {
       return true;
     }

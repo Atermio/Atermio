@@ -10,24 +10,23 @@ import { useTheme } from '../utils/theme';
 function isCommandSafe(cmd: string): boolean {
   const lower = cmd.toLowerCase().trim();
   const dangerousPatterns = [
-    /\brm\b/i,
-    /\bremove-item\b/i,
-    /\bdel\b/i,
-    /\bformat\b/i,
-    /\bkill\b/i,
-    /\btaskkill\b/i,
-    /\bstop-process\b/i,
-    /\breboot\b/i,
-    /\bshutdown\b/i,
+    /(?:^|[;&|\s])rm\s+(-[a-z0-9]*[rf]|[a-z0-9_\-\.\/\*]+)/i,
+    /(?:^|[;&|\s])(del|erase|remove-item)\s+[a-z0-9_\-\.\/\*\\]+/i,
+    /(?:^|[;&|\s])format\s+[a-z]:/i,
+    /\bmkfs(\.[a-z0-9]+)?\b/i,
     /\bdiskpart\b/i,
-    /\bchmod\b/i,
-    /\bchown\b/i,
-    /\bmv\b/i,
-    /\bmove-item\b/i,
-    /\btruncate\b/i,
-    /\bdrop\b/i,
-    /\bdelete\b/i,
-    />\s*[^&]/, // Redirection overwriting file
+    /\bfdisk\b/i,
+    /\bparted\b/i,
+    /\b(kill\s+-9|killall|pkill|taskkill|stop-process)\b/i,
+    /\b(shutdown|reboot|poweroff|init\s+[06])\b/i,
+    /\bchmod\s+(-[a-z0-9]*r|777)\b/i,
+    /\bchown\s+-[a-z0-9]*r\b/i,
+    /(?:^|[;&|\s])mv\s+/i,
+    /(?:^|[;&|\s])move-item\s+/i,
+    /\btruncate\s+(table\s+)?\w+/i,
+    /\bdrop\s+(database|table|index|view|schema)\b/i,
+    /\bdd\s+if=/i,
+    /(?:^|[^&|=>\-])>\s*[^&|>\s]/, // Direct file overwrite redirect (excluding 2>&1, ->, =>, >>)
   ];
 
   for (const pattern of dangerousPatterns) {

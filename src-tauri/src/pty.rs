@@ -178,7 +178,13 @@ impl PtyManager {
             .map_err(|e| format!("Failed to write to PTY: {}", e))?;
 
         let data_event = format!("pty-data-{}", id);
+        let exit_event = format!("pty-exit-{}", id);
         let app_reader = app.clone();
+        let sessions_arc = Arc::clone(&self.sessions);
+        let sessions_arc_reader = Arc::clone(&self.sessions);
+        let id_reader = id.clone();
+        let exit_event_reader = exit_event.clone();
+
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             let mut carry: Vec<u8> = Vec::new();
@@ -209,6 +215,21 @@ impl PtyManager {
             if !carry.is_empty() {
                 let _ = app_reader.emit(&data_event, String::from_utf8_lossy(&carry).to_string());
             }
+
+            // Output pipe has reached EOF (remote host or shell exited).
+            // Prevent deadlock on Windows ConPTY where ssh.exe blocks on stdin console thread:
+            // Allow 120ms for normal termination, then cleanly reap the child and emit pty-exit.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let mut guard = sessions_arc_reader.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut sess) = guard.remove(&id_reader) {
+                let code = sess.child.try_wait().ok().flatten().map(|s| s.exit_code() as i32).unwrap_or(0);
+                let _ = sess.child.kill();
+                drop(guard);
+                if let Some(p) = sess.cleanup_file {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = app_reader.emit(&exit_event_reader, code);
+            }
         });
 
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -222,8 +243,6 @@ impl PtyManager {
         );
 
         // Exit monitor thread: removes session and notifies frontend with exit code
-        let sessions_arc = Arc::clone(&self.sessions);
-        let exit_event = format!("pty-exit-{}", id);
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(60));
             let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());

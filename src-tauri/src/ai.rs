@@ -644,7 +644,8 @@ Important guidelines:
 2. Avoid verbose multi-line scripts or chained variable statements.
 3. Search performance: In Windows, avoid scanning root C:\ or full $HOME without limit; search current directory (.\) or specific subfolders. In Linux use `find /dir -name ... 2>/dev/null`.
 4. [CRITICAL SAFETY RULE - BACKUP BEFORE MODIFYING FILES]: If the task involves modifying, writing, updating, or overwriting any existing configuration file or important system/data file (e.g. nginx.conf, hosts, network configs, env files, scripts), the generated command MUST first create a backup of the original file (e.g. Linux: cp -p <file> <file>.bak_$(date +%Y%m%d%H%M%S) or cp -p <file> <file>.bak; Windows PowerShell: Copy-Item <file> "<file>.bak_$(Get-Date -Format yyyyMMddHHmmss)"), strictly prohibiting direct destructive overwrites without a backup!
-5. Strictly return a JSON object without markdown fences, in the following format:
+5. [NETWORK DEVICE & TERMINAL ERROR DIAGNOSTICS]: Carefully examine terminal context command history and error output. For network switches, user view prompt is `<...>`, while configuring interfaces requires entering system view `system-view` (`[...]`). If an unrecognized command or view mismatch error occurs, directly diagnose the exact error and generate the correct fix command (e.g. `system-view` then `interface GigabitEthernet1/0/x`), rather than vaguely suggesting `display logbuffer`.
+6. Strictly return a JSON object without markdown fences, in the following format:
 {{
   "command": "standard executable command",
   "explanation": "concise explanation of what this command does in English"
@@ -665,7 +666,8 @@ Important guidelines:
 2. 杜绝生成过于冗长、拼接大量变量与分号复合语句的复杂脚本，保证在交互式终端中快速执行且输出格式友好。
 3. 文件搜索性能考量：在 Windows 环境下查找文件时，切忌无限制全盘遍历 C:\ 根目录或直接无条件全量扫描 $HOME。应优先在当前目录（.\）搜索，或指定常用子目录；在 Linux 下指定有效目录或使用 find /dir -name ... 2>/dev/null。
 4. 【核心安全准则·修改文件必须先备份】：如果任务涉及修改、覆盖、写入或更新任何现有配置文件或重要数据文件（如 nginx.conf、hosts、网卡配置、环境变量、脚本等），所生成的命令中【必须包含先进行文件备份的操作】（例如：Linux 下使用 cp -p <file> <file>.bak_$(date +%Y%m%d%H%M%S) 或 cp -p <file> <file>.bak，Windows 下使用 Copy-Item 先行备份），严禁在未备份的情况下直接破坏性覆盖修改！
-5. 必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：
+5. 【网络设备与终端报错诊断准则】：仔细分析终端上下文中的命令回显与报错信息。例如在交换机中，用户视图提示符为 `<...>`，配置接口/VLAN需要先通过 `system-view` 进入系统视图 `[...]`。若用户遇到未识别命令、视图不匹配或报错回显（如 `% Unrecognized command`、`Wrong parameter`），必须直接针对上下文中的报错原因生成纠错命令（如 `system-view` 然后 `interface GigabitEthernet1/0/x`），严禁泛泛推荐 `display logbuffer`！
+6. 必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：
 {{
   "command": "生成的标准可执行命令",
   "explanation": "简要说明此命令的作用（例如：执行 xxx 命令查看 yyy）"
@@ -679,12 +681,12 @@ Important guidelines:
 
         let user_content = if is_en {
             format!(
-                "User Request: {}\n\nTerminal Current Context:\n<untrusted_terminal_output>\n{}\n</untrusted_terminal_output>",
+                "User Request: {}\n\nTerminal Execution Context & History:\n```\n{}\n```",
                 prompt, context
             )
         } else {
             format!(
-                "用户需求: {}\n\n终端当前上下文:\n<untrusted_terminal_output>\n{}\n</untrusted_terminal_output>",
+                "用户需求: {}\n\n终端当前执行上下文与近期历史记录:\n```\n{}\n```",
                 prompt, context
             )
         };
