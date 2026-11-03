@@ -46,11 +46,6 @@ const REPL_PROGRAMS = new Set([
   'gdb', 'lldb', 'bc', 'dc', 'nslookup',
 ]);
 
-/** Package managers interactive install/remove (prompts for confirmation [Y/n] without -y / -q) */
-const PKG_MANAGERS = new Set([
-  'apt', 'apt-get', 'yum', 'dnf', 'pacman', 'zypper', 'apk',
-]);
-
 /**
  * Standard non-interactive query / batch utilities commonly run bare or in scripts.
  * These commands produce one-off text and do NOT require an interactive TTY when run bare.
@@ -63,6 +58,8 @@ const STANDARD_NON_INTERACTIVE_UTILITIES = new Set([
   'ip', 'ifconfig', 'netstat', 'ss', 'echo', 'touch', 'mkdir', 'cp', 'mv', 'rm',
   'chmod', 'chown', 'tar', 'zip', 'unzip', 'gzip', 'kill', 'killall',
   'git', 'cargo', 'npm', 'pnpm', 'yarn', 'docker', 'podman', 'kubectl', 'go', 'rustc',
+  'dnf', 'yum', 'apt', 'apt-get', 'pacman', 'zypper', 'apk', 'rpm', 'dpkg', 'brew',
+  'pip', 'pip3', 'conda', 'composer', 'make', 'cmake', 'ninja', 'mvn', 'gradle',
   'true', 'false', 'test', 'expr', 'basename', 'dirname', 'wc', 'sort', 'uniq',
 ]);
 
@@ -331,6 +328,11 @@ export function isFullscreenTuiCommand(command: string, sessionType: string): bo
   const lower = prog.toLowerCase();
   const trimmedRest = rest.trim();
 
+  // 0. Standard non-interactive utilities and package managers must NEVER trigger full-screen PTY
+  if (STANDARD_NON_INTERACTIVE_UTILITIES.has(lower)) {
+    return false;
+  }
+
   // 1. If explicit batch / quiet / print / version flags are present, it is non-interactive
   if (BATCH_OR_NON_INTERACTIVE_FLAGS.test(trimmedRest)) {
     return false;
@@ -350,14 +352,14 @@ export function isFullscreenTuiCommand(command: string, sessionType: string): bo
     return true;
   }
 
-  // 4. Interactive subcommands (e.g. ollama run model, docker run -it, kubectl exec -it)
-  if (INTERACTIVE_SUBCOMMAND_REGEX.test(trimmedRest)) {
-    return true;
-  }
-
-  // 5. Container interactive sessions (-it or -ti)
+  // 4. Container sessions (docker, podman, kubectl): ONLY interactive when -it or -ti is specified
   if (lower === 'docker' || lower === 'podman' || lower === 'kubectl') {
     return /(^|\s)-(it|ti|[a-z]*t[a-z]*i|[a-z]*i[a-z]*t)(\s|$)/.test(rest);
+  }
+
+  // 5. Interactive subcommands (e.g. ollama run model, gh copilot)
+  if (INTERACTIVE_SUBCOMMAND_REGEX.test(trimmedRest)) {
+    return true;
   }
 
   // 6. Generic interactive naming conventions (-tui, repl, chat, agent, wizard)
@@ -382,12 +384,17 @@ export function isInteractiveCommand(command: string, sessionType: string): bool
   const raw = command.trim();
   if (!raw) return false;
 
-  if (isSubshellCommand(raw, sessionType)) return true;
-  if (isFullscreenTuiCommand(raw, sessionType)) return true;
-
   const { prog, rest } = unwrapCommand(raw);
   if (!prog) return false;
   const lower = prog.toLowerCase();
+
+  // 0. Standard non-interactive utilities and package managers must NEVER trigger PTY
+  if (STANDARD_NON_INTERACTIVE_UTILITIES.has(lower)) {
+    return false;
+  }
+
+  if (isSubshellCommand(raw, sessionType)) return true;
+  if (isFullscreenTuiCommand(raw, sessionType)) return true;
 
   // Remote programs with non-interactive flags or batch files
   if (REMOTE_PROGRAMS.has(lower)) {
@@ -402,18 +409,6 @@ export function isInteractiveCommand(command: string, sessionType: string): bool
   if (lower === 'crontab') return /(^|\s)-e(\s|$)/.test(rest);
   if (lower === 'systemctl') return /^(edit)\b/.test(rest.trim());
   if (lower === 'mtr') return !/(^|\s)(-r|--report|-w|--report-wide|-j|--json|-c\s*\d+)/.test(rest);
-
-  // Package managers without -y / -q flags
-  if (PKG_MANAGERS.has(lower)) {
-    const tokens = tokenizeArgs(rest);
-    const hasAssumeyes = tokens.some((t) => /^(-y|--yes|--assumeyes|-q|--quiet|--noconfirm)$/i.test(t));
-    const isInteractiveAction = tokens.some((t) =>
-      /^(install|remove|purge|erase|update|upgrade|dist-upgrade|reinstall|-S|-R)$/i.test(t)
-    );
-    if (isInteractiveAction && !hasAssumeyes) {
-      return true;
-    }
-  }
 
   // REPL / database client shells
   if (REPL_PROGRAMS.has(lower) || REPL_PROGRAMS.has(prog)) {

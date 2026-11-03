@@ -81,7 +81,7 @@ pub fn build_ssh_pty_args_and_envs(
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-o".into(),
-        "ConnectTimeout=5".into(),
+        "ConnectTimeout=10".into(),
         "-o".into(),
         "ServerAliveInterval=15".into(),
         "-o".into(),
@@ -89,7 +89,7 @@ pub fn build_ssh_pty_args_and_envs(
         "-o".into(),
         "AddressFamily=inet".into(),
         "-o".into(),
-        "NumberOfPasswordPrompts=1".into(),
+        "NumberOfPasswordPrompts=3".into(),
         "-o".into(),
         "TCPKeepAlive=yes".into(),
         "-o".into(),
@@ -101,6 +101,10 @@ pub fn build_ssh_pty_args_and_envs(
         "-o".into(),
         "CheckHostIP=no".into(),
     ];
+    let algo_args = remote::get_ssh_algorithm_args(sess.ssh_algorithms.as_deref());
+    for arg in algo_args {
+        args.push(arg);
+    }
     if sess.key_path.is_some() {
         args.push("-o".into());
         args.push("PreferredAuthentications=publickey".into());
@@ -119,36 +123,18 @@ pub fn build_ssh_pty_args_and_envs(
 
     let mut cleanup: Option<std::path::PathBuf> = None;
     if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        #[cfg(target_os = "windows")]
-        let (path, content) = (
-            std::env::temp_dir().join(format!("aiterminal_pty_askpass_{}_{}.bat", std::process::id(), ts)),
-            "@echo off\r\necho %AITERMINAL_SSH_PWD%\r\n".to_string(),
-        );
-        #[cfg(not(target_os = "windows"))]
-        let (path, content) = (
-            std::env::temp_dir().join(format!("aiterminal_pty_askpass_{}_{}.sh", std::process::id(), ts)),
-            "#!/bin/sh\necho \"$AITERMINAL_SSH_PWD\"\n".to_string(),
-        );
-        if std::fs::write(&path, content).is_ok() {
-            #[cfg(not(target_os = "windows"))]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-            }
-            envs.push(("SSH_ASKPASS".into(), path.to_string_lossy().to_string()));
-            envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
-            envs.push(("AITERMINAL_SSH_PWD".into(), pass.to_string()));
+        if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "pty") {
+            envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
+            envs.push(("SSH_ASKPASS_REQUIRE".into(), "prefer".into()));
             envs.push(("DISPLAY".into(), "1".into()));
-            cleanup = Some(path);
+            cleanup = Some(auth_dir);
         }
     }
 
     args.push(target);
-    args.push(remote_cmd.to_string());
+    if !remote_cmd.trim().is_empty() {
+        args.push(remote_cmd.to_string());
+    }
 
     (resolve_ssh_binary(), args, envs, cleanup)
 }
@@ -187,6 +173,10 @@ fn spawn_interactive_command(
     let envs: Vec<(String, String)> = vec![
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
+        ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
+        ("PYTHONLEGACYWINDOWSSTDIO".to_string(), "0".to_string()),
+        ("LC_ALL".to_string(), "C.UTF-8".to_string()),
+        ("LANG".to_string(), "zh_CN.UTF-8".to_string()),
     ];
 
     if let Some(sess) = session.as_ref().filter(|s| s.session_type == "telnet") {
@@ -228,8 +218,8 @@ fn spawn_interactive_command(
             || trimmed_cmd.starts_with("sudo ssh ");
 
         // Acquire warmed SSH PTY channel if available for instant startup
-        // Isolation: do not reuse warmed channel for nested ssh/telnet/su sessions; create dedicated clean channel
-        if !is_nested_session && state.try_claim_standby_pty(
+        // Isolation: do not reuse warmed channel for login shells or nested ssh/telnet/su sessions; create dedicated clean channel
+        if !trimmed_cmd.is_empty() && !is_nested_session && state.try_claim_standby_pty(
             app.clone(),
             &session_key,
             &id,
@@ -328,8 +318,12 @@ fn spawn_interactive_command(
                 rows.max(5),
                 cols.max(20)
             );
-            let run_part = format!("exec {}", command);
-            format!("{}{}{}{}", cd_part, hist_part, env_part, run_part)
+            if command.trim().is_empty() {
+                String::new()
+            } else {
+                let run_part = format!("exec {}", command);
+                format!("{}{}{}{}", cd_part, hist_part, env_part, run_part)
+            }
         };
         let (program, args, envs, cleanup) = build_ssh_pty_args_and_envs(&sess, &remote_cmd);
         return state.spawn_program(app, id, cols, rows, program, args, envs, None, cleanup);
@@ -344,15 +338,34 @@ fn spawn_interactive_command(
         .or_else(|| std::env::var("HOME").ok());
 
     #[cfg(target_os = "windows")]
-    let (program, args) = (
-        "cmd.exe".to_string(),
-        vec![
-            "/c".to_string(),
-            command.clone(),
-        ],
-    );
+    let (program, args) = if command.trim().is_empty() {
+        (
+            "powershell.exe".to_string(),
+            vec![
+                "-NoLogo".to_string(),
+                "-NoExit".to_string(),
+                "-Command".to_string(),
+                "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new()".to_string(),
+            ],
+        )
+    } else {
+        (
+            "cmd.exe".to_string(),
+            vec![
+                "/c".to_string(),
+                command.clone(),
+            ],
+        )
+    };
     #[cfg(not(target_os = "windows"))]
-    let (program, args) = ("bash".to_string(), vec!["-lc".to_string(), command.clone()]);
+    let (program, args) = if command.trim().is_empty() {
+        (
+            std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()),
+            vec!["-l".to_string()],
+        )
+    } else {
+        ("bash".to_string(), vec!["-lc".to_string(), command.clone()])
+    };
 
     state.spawn_program(app, id, cols, rows, program, args, envs, local_cwd, None)
 }

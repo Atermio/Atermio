@@ -122,7 +122,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     const activeTerminalTheme = getActiveTheme().terminal;
 
     const term = new Terminal({
-      fontFamily: '"Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace',
+      fontFamily: '"JetBrainsMonoNL NFM", "JetBrainsMonoNL NFM Regular", "JetBrainsMonoNL Nerd Font Mono", "JetBrainsMonoNL Nerd Font", "JetBrainsMono NFM", "JetBrainsMono Nerd Font", "CaskaydiaCove Nerd Font", "Cascadia Code NF", "Cascadia Mono NF", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "JetBrains Mono", Consolas, "Segoe UI Emoji", "Segoe UI Symbol", monospace',
       fontSize: 12,
       lineHeight: 1.4,
       cursorBlink: true,

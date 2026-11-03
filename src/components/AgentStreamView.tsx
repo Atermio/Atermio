@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, TabCompletionResult } from '../types';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
@@ -117,6 +117,7 @@ interface AgentStreamViewProps {
   aiConfig: AiConfig;
   isActive?: boolean;
   isAgentActive?: boolean;
+  onSwitchToNativeMode?: () => void;
   onToggleAgent?: () => void;
   onOpenSettings?: () => void;
   onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
@@ -132,6 +133,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   aiConfig,
   isActive = true,
   isAgentActive = true,
+  onSwitchToNativeMode,
   onToggleAgent,
   onOpenSettings,
   onUpdateSessionStatus,
@@ -503,7 +505,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
             basePrev = lines.join('\n');
           }
-          const nextOut = basePrev ? `${basePrev}\n${incoming}` : incoming;
+          const isPromptContinuation = /[:：?？]\s*$/.test(basePrev) || /\b(?:\[y\/n\]|\(y\/n\)|\[yes\/no\]|\(yes\/no\))\s*$/i.test(basePrev);
+          const nextOut = basePrev
+            ? (isPromptContinuation ? `${basePrev}${basePrev.endsWith(' ') ? '' : ' '}${incoming}` : `${basePrev}\n${incoming}`)
+            : incoming;
           return {
             ...b,
             data: {
@@ -684,6 +689,57 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     })()
   );
 
+  // Real-time detection of switch / command interactive confirmation or credential prompt
+  // e.g. switch save -> [Y/N]:, public-key -> [Y/N]:, nested telnet/ssh -> login:, Password:
+  const interactivePromptInfo = useMemo(() => {
+    if (!isExecuting) return null;
+    const runningBlock = blocks.slice().reverse().find((b) => b.type === 'command_output' && b.data.status === 'running');
+    if (!runningBlock || runningBlock.type !== 'command_output') return null;
+    const out = (runningBlock.data.output || '').trimEnd();
+    const lastLine = out.split('\n').pop()?.trim() || '';
+    const lower = lastLine.toLowerCase();
+
+    if (
+      lower.includes('[y/n]') ||
+      lower.includes('(y/n)') ||
+      lower.includes('[yes/no]') ||
+      lower.includes('(yes/no)') ||
+      lower.includes('are you sure') ||
+      lower.includes('confirm to replace') ||
+      lower.includes('overwrite?[y/n]') ||
+      lower.includes('overwrite? [y/n]') ||
+      /\b(?:y\/n|yes\/no)\b/i.test(lastLine)
+    ) {
+      return { type: 'confirm' as const, prompt: lastLine };
+    }
+
+    if (/(?:password|密码|passcode)[：:]\s*$/i.test(lastLine)) {
+      return { type: 'password' as const, prompt: lastLine };
+    }
+
+    if (/(?:login|username|user name)[：:]\s*$/i.test(lastLine)) {
+      return { type: 'username' as const, prompt: lastLine };
+    }
+
+    // Any prompt ending with ':' or '?' that is waiting for user interactive input (e.g. Please input the file name...:)
+    if (lastLine.endsWith(':') || lastLine.endsWith('：') || lastLine.endsWith('?') || lastLine.endsWith('？')) {
+      if (!lastLine.startsWith('[') && !lastLine.startsWith('%')) {
+        return { type: 'text' as const, prompt: lastLine };
+      }
+    }
+
+    return null;
+  }, [isExecuting, blocks]);
+
+  const isInteractivePromptWaiting = Boolean(interactivePromptInfo);
+
+  // Auto-focus input box whenever remote device requires interactive response
+  useEffect(() => {
+    if (interactivePromptInfo) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [interactivePromptInfo]);
+
   useEffect(() => {
     if (isPagerPaused && !hasPagerTriggered) {
       setHasPagerTriggered(true);
@@ -739,6 +795,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   // Periodic proactive liveliness check for network switch (Telnet) & SSH connections to detect remote idle timeout
   useEffect(() => {
     if (
+      !isActive ||
       (session.type !== 'telnet' && session.type !== 'ssh') ||
       session.connectionStatus !== 'connected' ||
       isExecuting ||
@@ -868,7 +925,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const isRemoteNotConnected = session.type !== 'local' && session.connectionStatus !== 'connected';
   const isLoginPrompt = loginPromptStage !== 'idle';
   const isInputDisabled =
-    (activeInteractiveSession ? true : (isBusy && !isSubshellPasswordPrompt)) ||
+    (activeInteractiveSession ? true : (isBusy && !isSubshellPasswordPrompt && !isInteractivePromptWaiting)) ||
     loginPromptStage === 'authenticating' ||
     (isRemoteNotConnected && !isLoginPrompt);
 
@@ -1268,6 +1325,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       data_bits: session.dataBits || null,
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
+      ssh_algorithms: session.sshAlgorithms || 'legacy',
     };
 
     try {
@@ -1387,6 +1445,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         data_bits: session.dataBits || null,
         stop_bits: session.stopBits || null,
         parity: session.parity || null,
+        ssh_algorithms: session.sshAlgorithms || 'legacy',
       };
 
       if (session.type === 'ssh') {
@@ -1535,6 +1594,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setLoginPromptStage('idle');
         setDisconnectReason(errMsg);
         onUpdateSessionStatus?.('error');
+        const isSwitchSuspected = /timed out|switch|router/i.test(errMsg);
+        const displayMsg = isSwitchSuspected
+          ? `${t('remote_conn_failed')}${errMsg}\n\n💡 ${t('switch_device_detected_tip')}`
+          : `${t('remote_conn_failed')}${errMsg}`;
         setBlocks((prev) => [
           ...prev,
           {
@@ -1543,7 +1606,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             timestamp: Date.now(),
             data: {
               command: '',
-              output: `${t('remote_conn_failed')}${errMsg}`,
+              output: displayMsg,
               status: 'error',
             },
           },
@@ -1678,6 +1741,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         data_bits: session.dataBits || null,
         stop_bits: session.stopBits || null,
         parity: session.parity || null,
+        ssh_algorithms: session.sshAlgorithms || 'legacy',
       };
 
       if (session.type === 'ssh') {
@@ -2202,6 +2266,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       data_bits: session.dataBits || null,
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
+      ssh_algorithms: session.sshAlgorithms || 'legacy',
     } : null;
 
     try {
@@ -2282,6 +2347,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       data_bits: session.dataBits || null,
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
+      ssh_algorithms: session.sshAlgorithms || 'legacy',
     } : null;
 
     inputRef.current?.blur();
@@ -2351,6 +2417,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       data_bits: session.dataBits || null,
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
+      ssh_algorithms: session.sshAlgorithms || 'legacy',
     } : null;
 
     // Record command into internal history stack for Up arrow recall
@@ -2573,20 +2640,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       // Sync remote session connection status accurately
       if (session.type !== 'local') {
-        const isNetworkErr = /connection timed out|connection refused|no route to host|host key verification failed|会话连接已超时或断开/i.test(cleanOutput);
         const isAuthErr = /permission denied|authentication failed/i.test(cleanOutput);
-        if (isAuthErr) {
+        if (isAuthErr && res.exit_code !== 0) {
           setLoginPromptStage('need_password');
           setRuntimePassword('');
         }
-        if (res.exit_code === 255 || isNetworkErr) {
+        // Never treat remote command application errors (like curl Connection Refused) as SSH transport disconnect
+        const isSshExit255 = res.exit_code === 255;
+        const isTransportDropped = isSshExit255 && /(?:connection.*(?:closed|reset|timed out)|network is unreachable|broken pipe)/i.test(res.stderr || '');
+        if (isTransportDropped) {
           if (!isPasswordConfiguredRef.current) {
             setRuntimePassword('');
           }
           onUpdateSessionStatus?.('error');
-          setDisconnectReason(cleanOutput || 'SSH connection timed out or disconnected');
+          setDisconnectReason(res.stderr || 'SSH connection dropped');
           hasAppendedTimeoutNoticeRef.current = true;
-        } else if (res.exit_code === 0) {
+        } else {
           onUpdateSessionStatus?.('connected');
           setDisconnectReason(null);
           hasAppendedTimeoutNoticeRef.current = false;
@@ -2655,7 +2724,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Error)\n${errStr}\n`;
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
       }
-      if (session.type !== 'local') {
+      const isConnectionDropped =
+        /timed out or disconnected|connection.*(?:closed|reset)|broken pipe|network is unreachable|channel disconnected/i.test(errStr);
+      if (session.type !== 'local' && isConnectionDropped) {
         if (!isPasswordConfiguredRef.current) {
           setRuntimePassword('');
         }
@@ -2670,9 +2741,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 ...b,
                 data: {
                   ...b.data,
-                  output: b.data.output
-                    ? `${b.data.output}\n${t('session_timeout_disconnected')}${errStr}`
-                    : `${t('session_timeout_disconnected')}${errStr}`,
+                  output: isConnectionDropped
+                    ? b.data.output
+                      ? `${b.data.output}\n${t('session_timeout_disconnected')}${errStr}`
+                      : `${t('session_timeout_disconnected')}${errStr}`
+                    : b.data.output
+                      ? `${b.data.output}\n${errStr}`
+                      : errStr,
                   status: 'error',
                 },
               }
@@ -2695,6 +2770,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   // Submit input (supports custom text and force AI trigger)
   const handleSubmit = async (overrideText?: string, forceAi?: boolean) => {
     if (isInputDisabled) return;
+
+    // Interactive input forwarding during running command (e.g. switch save [Y/N], public-key [Y/N], nested telnet/ssh)
+    if (isExecuting && isInteractivePromptWaiting) {
+      const enteredVal = overrideText !== undefined ? overrideText : input;
+      setInput('');
+      if (session.type === 'telnet') {
+        invoke('send_telnet_input', { sessionId: session.id, input: `${enteredVal}\r\n` }).catch(() => {});
+      } else if (activeSubshellRef.current) {
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredVal}\r\n` }).catch(() => {});
+      }
+      scrollToBottom(true);
+      return;
+    }
 
     // Interactive login: username input stage
     if (loginPromptStage === 'need_user') {
@@ -2833,6 +2921,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         },
       ]);
       scrollToBottom(true);
+      onUpdateSessionCredentials?.(enteredUser, runtimePassword || session.password || '');
 
       const needsPass = session.authType !== 'key' && !runtimePassword && !session.password;
       if (needsPass) {
@@ -3513,6 +3602,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         data_bits: session.dataBits || null,
         stop_bits: session.stopBits || null,
         parity: session.parity || null,
+        ssh_algorithms: session.sshAlgorithms || 'legacy',
       } : null;
 
       const res: TabCompletionResult = await invoke('get_tab_completions', {
@@ -3772,6 +3862,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       e.preventDefault();
       return;
+    }
+
+    // Instant single-key confirmation for switch prompts ([Y/N])
+    if (isExecuting && interactivePromptInfo?.type === 'confirm') {
+      const key = e.key.toLowerCase();
+      if ((key === 'y' || key === 'n') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleSubmit(e.key);
+        return;
+      }
     }
 
     // Network Switch (Telnet / Serial) instant CLI help on '?' or '？' key press
@@ -4069,9 +4169,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             ? (lang === 'zh-CN' ? '密码: ' : 'Password: ')
             : subshellConfirmPrompt
             ? subshellConfirmPrompt
+            : interactivePromptInfo
+            ? (interactivePromptInfo.type === 'confirm'
+                ? '[Y/N] > '
+                : interactivePromptInfo.type === 'password'
+                ? (lang === 'zh-CN' ? '密码: ' : 'Password: ')
+                : interactivePromptInfo.type === 'username'
+                ? (lang === 'zh-CN' ? '用户名: ' : 'Username: ')
+                : '> ')
             : (activeSubshell?.prompt ? activeSubshell.prompt.trimStart() : getFormattedPrompt().trimStart())}
         </span>
-        {(loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt) && (
+        {(loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt || interactivePromptInfo?.type === 'password') && (
           <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5" />
         )}
         {loginPromptStage === 'authenticating' && (
@@ -4083,7 +4191,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       </div>
 
       <div className="flex-1 relative flex items-start min-w-0">
-        {loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt ? (
+        {loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt || interactivePromptInfo?.type === 'password' ? (
           <input
             ref={inputRef as React.RefObject<HTMLInputElement>}
             type="password"
@@ -4141,6 +4249,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 ? ''
                 : subshellConfirmPrompt
                 ? (lang === 'zh-CN' ? '输入 yes 或 no 确认，或按 Ctrl+C 取消...' : 'Type "yes" or "no" to confirm, or Ctrl+C to cancel...')
+                : isInteractivePromptWaiting
+                ? interactivePromptInfo?.type === 'confirm'
+                  ? (lang === 'zh-CN' ? '按 Y 或 N 键直接确认，或按 Ctrl+C 取消...' : 'Press Y or N to confirm, or Ctrl+C to cancel...')
+                  : interactivePromptInfo?.type === 'username'
+                  ? (lang === 'zh-CN' ? '请输入用户名...' : 'Enter username...')
+                  : (lang === 'zh-CN' ? '请输入内容确认，或按 Ctrl+C 取消...' : 'Type input to confirm, or Ctrl+C to cancel...')
                 : isRemoteNotConnected && !isLoginPrompt
                 ? session.connectionStatus === 'connecting'
                   ? t('input_placeholder_connecting')
@@ -4290,7 +4404,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     <>
                       {/* Real-time streaming output rendering (ping, top, tail, etc.) */}
                       {block.data.output && renderTerminalColorizedOutput(block.data.output)}
-                      {showPendingBar && !hasPagerTriggered ? (
+                      {showPendingBar && !hasPagerTriggered && !isInteractivePromptWaiting ? (
                         <RunningCommandBadge
                           command={block.data.command}
                           hasOutput={!!block.data.output}
@@ -4472,16 +4586,29 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 <span className="text-rose-400/90 ml-2 text-[11px]">({disconnectReason})</span>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={handleManualReconnect}
-              disabled={isReconnecting}
-              className="flex items-center gap-1.5 px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer transition-colors shadow-sm flex-shrink-0"
-              title={t('reconnect_btn_tip')}
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isReconnecting ? 'animate-spin' : ''}`} />
-              <span>{isReconnecting ? t('reconnecting') : t('manual_reconnect')}</span>
-            </button>
+            <div className="flex items-center gap-2 flex-shrink-0">
+              {onSwitchToNativeMode && (
+                <button
+                  type="button"
+                  onClick={onSwitchToNativeMode}
+                  className="flex items-center gap-1.5 px-3 py-1 rounded bg-emerald-600/80 hover:bg-emerald-600 text-white text-xs font-semibold cursor-pointer transition-colors shadow-sm"
+                  title={t('switch_to_native_mode')}
+                >
+                  <Terminal className="w-3.5 h-3.5" />
+                  <span>{t('switch_to_native_mode')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleManualReconnect}
+                disabled={isReconnecting}
+                className="flex items-center gap-1.5 px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer transition-colors shadow-sm"
+                title={t('reconnect_btn_tip')}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isReconnecting ? 'animate-spin' : ''}`} />
+                <span>{isReconnecting ? t('reconnecting') : t('manual_reconnect')}</span>
+              </button>
+            </div>
           </div>
         )}
 

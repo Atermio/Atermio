@@ -191,7 +191,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
       e.preventDefault();
       const target = matchedSessions[selectedIndex];
       if (target) {
-        onOpenSavedSession(target);
+        const matchingActive = activeSessions.find(
+          (s) =>
+            s.savedId === target.id ||
+            s.id === target.id ||
+            (
+              s.name === target.name &&
+              s.type === target.type &&
+              s.host === target.host &&
+              s.port === target.port &&
+              s.serialPort === target.serialPort
+            )
+        );
+        if (matchingActive) {
+          onSelectActiveSession(matchingActive.id);
+        } else {
+          onOpenSavedSession(target);
+        }
       }
     } else if (e.key === 'Escape') {
       e.preventDefault();
@@ -544,6 +560,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       ? 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent'
                       : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200 border border-transparent'
                   }`}
+                  onClick={() => {
+                    if (matchingActive) {
+                      onSelectActiveSession(matchingActive.id);
+                    }
+                  }}
                   onDoubleClick={() => onOpenSavedSession(session)}
                   onContextMenu={(e) => {
                     e.preventDefault();
@@ -810,7 +831,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <div
                       key={session.id}
                       data-search-idx={idx}
-                      onClick={() => setSelectedIndex(idx)}
+                      onClick={() => {
+                        setSelectedIndex(idx);
+                        const matchingActive = activeSessions.find(
+                          (s) =>
+                            s.savedId === session.id ||
+                            s.id === session.id ||
+                            (
+                              s.name === session.name &&
+                              s.type === session.type &&
+                              s.host === session.host &&
+                              s.port === session.port &&
+                              s.serialPort === session.serialPort
+                            )
+                        );
+                        if (matchingActive) {
+                          onSelectActiveSession(matchingActive.id);
+                        }
+                      }}
                       onDoubleClick={() => onOpenSavedSession(session)}
                       className={`group relative w-full flex flex-col px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer ${
                         isSelected

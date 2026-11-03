@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RemoteSessionConfig {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub session_type: String, // "local", "ssh", "telnet", "serial"
     pub host: Option<String>,
     pub port: Option<u16>,
@@ -21,6 +24,8 @@ pub struct RemoteSessionConfig {
     pub data_bits: Option<u8>,
     pub stop_bits: Option<u8>,
     pub parity: Option<String>,
+    #[serde(default)]
+    pub ssh_algorithms: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -315,6 +320,123 @@ pub fn process_telnet_iac(stream: &mut TcpStream, buf: &[u8]) -> Vec<u8> {
     clean
 }
 
+pub fn get_ssh_algorithm_args(mode: Option<&str>) -> Vec<String> {
+    let mode_str = mode.unwrap_or("legacy");
+    match mode_str {
+        "standard" => Vec::new(),
+        "all" => vec![
+            "-o".into(),
+            "HostKeyAlgorithms=+ssh-rsa,ssh-dss".into(),
+            "-o".into(),
+            "PubkeyAcceptedKeyTypes=+ssh-rsa,ssh-dss".into(),
+            "-o".into(),
+            "PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-dss".into(),
+            "-o".into(),
+            "KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1,diffie-hellman-group-exchange-sha256".into(),
+            "-o".into(),
+            "Ciphers=+3des-cbc,aes128-cbc,aes192-cbc,aes256-cbc,aes128-ctr,aes192-ctr,aes256-ctr".into(),
+            "-o".into(),
+            "MACs=+hmac-sha1,hmac-sha1-96,hmac-md5,hmac-md5-96,hmac-sha2-256,hmac-sha2-512".into(),
+        ],
+        _ => vec![
+            // "legacy" (default compatible)
+            "-o".into(),
+            "HostKeyAlgorithms=+ssh-rsa".into(),
+            "-o".into(),
+            "PubkeyAcceptedKeyTypes=+ssh-rsa".into(),
+            "-o".into(),
+            "PubkeyAcceptedAlgorithms=+ssh-rsa".into(),
+            "-o".into(),
+            "KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1,diffie-hellman-group-exchange-sha256".into(),
+            "-o".into(),
+            "Ciphers=+aes128-cbc,3des-cbc,aes192-cbc,aes256-cbc,aes128-ctr,aes192-ctr,aes256-ctr".into(),
+            "-o".into(),
+            "MACs=+hmac-sha1,hmac-sha1-96,hmac-md5,hmac-md5-96,hmac-sha2-256,hmac-sha2-512".into(),
+        ],
+    }
+}
+
+/// Creates an askpass script and temporary password file in an isolated directory
+pub fn create_ssh_askpass_dir(pass: &str, tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let temp_dir = std::env::temp_dir();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let auth_dir = temp_dir.join(format!("aiterminal_auth_{}_{}_{}", tag, std::process::id(), ts));
+    if std::fs::create_dir_all(&auth_dir).is_err() {
+        return None;
+    }
+    let pwd_file = auth_dir.join("pwd.txt");
+    if std::fs::write(&pwd_file, pass.as_bytes()).is_err() {
+        let _ = std::fs::remove_dir_all(&auth_dir);
+        return None;
+    }
+
+    #[cfg(target_os = "windows")]
+    let (script_name, script_content) = ("askpass.cmd", "@type \"%~dp0pwd.txt\"\r\n");
+    #[cfg(not(target_os = "windows"))]
+    let (script_name, script_content) = ("askpass.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/pwd.txt\"\n");
+
+    let script_path = auth_dir.join(script_name);
+    if std::fs::write(&script_path, script_content).is_err() {
+        let _ = std::fs::remove_dir_all(&auth_dir);
+        return None;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    Some((script_path, auth_dir))
+}
+
+pub fn is_interactive_prompt_text(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    // 1. Explicit [Y/N] or (y/n) confirmation queries (save, public-key local create rsa, overwrite, etc.)
+    if lower.contains("[y/n]") || lower.contains("(y/n)") || lower.contains("[yes/no]") || lower.contains("(yes/no)") {
+        return true;
+    }
+    if lower.contains("are you sure")
+        || lower.contains("confirm to replace")
+        || lower.contains("continue?[y/n]")
+        || lower.contains("continue? [y/n]")
+        || lower.contains("overwrite?[y/n]")
+        || lower.contains("overwrite? [y/n]")
+    {
+        return true;
+    }
+    // 2. Interactive prompts ending with ':' or '?' (login:, Password:, Please input the file name...:, modulus[default = 1024]:)
+    let last_line = trimmed.lines().last().unwrap_or(trimmed).trim();
+    if last_line.ends_with(':') || last_line.ends_with('：') || last_line.ends_with('?') || last_line.ends_with('？') {
+        if !last_line.starts_with('[') && !last_line.starts_with('%') {
+            return true;
+        }
+        let last_lower = last_line.to_lowercase();
+        if last_lower.contains("login")
+            || last_lower.contains("password")
+            || last_lower.contains("username")
+            || last_lower.contains("user name")
+            || last_lower.contains("passcode")
+            || last_lower.contains("passphrase")
+            || last_lower.contains("input")
+            || last_lower.contains("file name")
+            || last_lower.contains("sure")
+            || last_lower.contains("[y/n]")
+            || last_lower.contains("(y/n)")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_telnet_prompt(s: &str) -> bool {
     let trimmed = s.trim_end();
     if trimmed.is_empty() || trimmed.ends_with(':') {
@@ -334,24 +456,46 @@ pub fn is_telnet_prompt(s: &str) -> bool {
         if l.starts_with('#') {
             return false;
         }
+        // Shell commands, redirects, or scripts are NEVER device prompts
+        if l.contains("2>")
+            || l.contains("1>")
+            || l.contains("&>")
+            || l.contains(">&")
+            || l.contains("/dev/null")
+            || l.contains("expand_aliases")
+            || l.contains("shopt")
+            || l.contains("export ")
+            || l.contains("printf ")
+            || l.contains("HISTFILE")
+        {
+            return false;
+        }
 
         // 1. H3C Comware / Huawei VRP prompt: <hostname> or [hostname] or [hostname-view]
         // Examples: <BL3F-JG10-10.0.0.27>, [BL3F-JG10-10.0.0.27], [BL3F-JG10-10.0.0.27-Vlan-interface300]
         if (l.starts_with('<') && l.ends_with('>')) || (l.starts_with('[') && l.ends_with(']')) {
-            if l.len() >= 3 && l.chars().any(|c| c.is_alphanumeric()) {
+            let inner = &l[1..l.len() - 1].trim();
+            if inner.len() >= 1 && !inner.contains(' ') && !inner.contains(';') && inner.chars().any(|c| c.is_alphanumeric()) {
                 return true;
             }
         }
 
         // 2. Cisco IOS / Arista EOS / Linux shell prompt: Hostname# or Hostname> or user@host:~$
         // Must end with '#', '>', or '$' and have an alphanumeric hostname before it (no spaces before prompt char)
-        // Examples: "Router#", "Switch(config)#", "Switch(config-if)#", "admin@host:~$"
         if l.ends_with('#') || l.ends_with('>') || l.ends_with('$') {
-            if l.len() >= 2 && !l.starts_with('#') && !l.contains("  ") {
-                let prefix = &l[..l.len() - 1].trim_end();
-                if !prefix.is_empty() && !prefix.starts_with('#') && prefix.chars().any(|c| c.is_alphanumeric()) {
+            // Linux prompt: [root@ks ~]# or user@host:~$
+            if l.starts_with('[') && (l.contains('@') || l.contains('~')) {
+                return true;
+            }
+            if l.contains('@') && l.contains(':') && !l.contains(';') {
+                return true;
+            }
+            // Device prompt: single word or Name(config)#, no spaces
+            if !l.contains(' ') && !l.contains(';') && !l.contains('|') && !l.contains('\'') && !l.contains('"') {
+                let prefix = &l[..l.len() - 1].trim();
+                if !prefix.is_empty() && prefix.chars().any(|c| c.is_alphanumeric()) {
                     if let Some(last_char) = prefix.chars().last() {
-                        if last_char.is_alphanumeric() || last_char == ')' || last_char == ']' || last_char == '~' {
+                        if last_char.is_alphanumeric() || last_char == ')' || last_char == ']' {
                             return true;
                         }
                     }
@@ -1366,6 +1510,16 @@ where
                                 line_buffer.clear();
                             }
                         }
+                    } else if is_interactive_prompt_text(&line_buffer) {
+                        // Real-time emission of interactive prompts without newline (e.g. [Y/N]:, login:, Password:)
+                        let prompt_clean = apply_backspaces(&line_buffer);
+                        let t = prompt_clean.trim_end_matches('\r');
+                        let line_final = clean_telnet_pager_markers(t);
+                        let ft = line_final.trim();
+                        if !ft.is_empty() {
+                            on_chunk(&line_final);
+                            line_buffer.clear();
+                        }
                     }
 
                     // Check if prompt has returned for this command line
@@ -1412,6 +1566,16 @@ where
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if !line_buffer.trim().is_empty() {
+                        let clean = apply_backspaces(&line_buffer);
+                        let trimmed_cr = clean.trim_end_matches('\r');
+                        let line_final = clean_telnet_pager_markers(trimmed_cr);
+                        let ft = line_final.trim();
+                        if !ft.is_empty() && !is_telnet_prompt(ft) && ft != "---- More ----" && ft != "--More--" {
+                            on_chunk(&line_final);
+                            line_buffer.clear();
+                        }
+                    }
                     let section = &full_output[line_start_len..];
                     let trimmed = section.trim_end();
                     if let Some(last_line) = trimmed.lines().last() {
@@ -1489,6 +1653,7 @@ pub fn spawn_ssh_child(
     key_path: Option<&str>,
     jump_host: Option<&str>,
     command: &str,
+    ssh_algorithms: Option<&str>,
 ) -> Result<(std::process::Child, Option<std::path::PathBuf>), String> {
     let username = user.unwrap_or("root");
     let target = format!("{}@{}", username, host);
@@ -1519,6 +1684,11 @@ pub fn spawn_ssh_child(
         "-n", // Redirect stdin from /dev/null to prevent hanging
     ]);
 
+    let algo_args = get_ssh_algorithm_args(ssh_algorithms);
+    for arg in algo_args {
+        cmd.arg(arg);
+    }
+
     // Bastion proxy jump host support (ProxyJump)
     if let Some(jump) = jump_host {
         let trimmed_jump = jump.trim();
@@ -1535,40 +1705,12 @@ pub fn spawn_ssh_child(
 
     // Configure askpass script for automated credential injection
     let mut temp_askpass_file: Option<std::path::PathBuf> = None;
-    if let Some(pass) = password {
-        if !pass.is_empty() {
-            let temp_dir = std::env::temp_dir();
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-
-            #[cfg(target_os = "windows")]
-            {
-                let askpass_path = temp_dir.join(format!("aiterminal_askpass_{}_{}.bat", std::process::id(), timestamp));
-                let script_content = "@echo off\r\necho %AITERMINAL_SSH_PWD%\r\n";
-                if std::fs::write(&askpass_path, script_content).is_ok() {
-                    cmd.env("SSH_ASKPASS", &askpass_path);
-                    cmd.env("SSH_ASKPASS_REQUIRE", "force");
-                    cmd.env("AITERMINAL_SSH_PWD", pass);
-                    cmd.env("DISPLAY", "1");
-                    temp_askpass_file = Some(askpass_path);
-                }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let askpass_path = temp_dir.join(format!("aiterminal_askpass_{}_{}.sh", std::process::id(), timestamp));
-                let script_content = "#!/bin/sh\necho \"$AITERMINAL_SSH_PWD\"\n";
-                if std::fs::write(&askpass_path, script_content).is_ok() {
-                    let _ = std::fs::set_permissions(&askpass_path, std::fs::Permissions::from_mode(0o755));
-                    cmd.env("SSH_ASKPASS", &askpass_path);
-                    cmd.env("SSH_ASKPASS_REQUIRE", "force");
-                    cmd.env("AITERMINAL_SSH_PWD", pass);
-                    cmd.env("DISPLAY", "1");
-                    temp_askpass_file = Some(askpass_path);
-                }
-            }
+    if let Some(pass) = password.filter(|p| !p.is_empty()) {
+        if let Some((script_path, auth_dir)) = create_ssh_askpass_dir(pass, "mon") {
+            cmd.env("SSH_ASKPASS", &script_path);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            cmd.env("DISPLAY", "1");
+            temp_askpass_file = Some(auth_dir);
         }
     }
 
@@ -1619,7 +1761,7 @@ pub fn run_ssh_command(
     timeout_ms: u64,
 ) -> Result<CommandOutputResult, String> {
     let start = Instant::now();
-    let (child, temp_askpass_file) = spawn_ssh_child(host, port, user, password, key_path, jump_host, command)?;
+    let (child, temp_askpass_file) = spawn_ssh_child(host, port, user, password, key_path, jump_host, command, None)?;
     let child_pid = child.id();
 
     let timeout = Duration::from_millis(timeout_ms.max(1500));
@@ -1656,7 +1798,11 @@ pub fn run_ssh_command(
     };
 
     if let Some(ref p) = temp_askpass_file {
-        let _ = std::fs::remove_file(p);
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(p);
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     let output = output_res?;
@@ -1695,6 +1841,8 @@ struct PersistentSshShell {
     os_kernel: Option<String>,
     welcome_banner: Option<String>,
     alive: bool,
+    is_switch: bool,
+    last_prompt: String,
 }
 
 static PERSISTENT_SSH_SHELLS: Mutex<Option<HashMap<String, Arc<Mutex<PersistentSshShell>>>>> = Mutex::new(None);
@@ -1716,16 +1864,17 @@ fn kill_pid_tree(pid: u32) {
     }
 }
 
-/// Creates and handshakes a persistent SSH interactive shell pipe
-fn spawn_persistent_ssh_shell(
+fn spawn_ssh_child_process(
     host: &str,
     port: u16,
     user: Option<&str>,
     password: Option<&str>,
     key_path: Option<&str>,
     jump_host: Option<&str>,
-    initial_cwd: Option<&str>,
-) -> Result<PersistentSshShell, String> {
+    ssh_algorithms: Option<&str>,
+    use_pty: bool,
+    remote_cmd: Option<&str>,
+) -> Result<(std::process::Child, Option<std::path::PathBuf>), String> {
     let username = user.unwrap_or("root");
     let target = format!("{}@{}", username, host);
 
@@ -1767,8 +1916,18 @@ fn spawn_persistent_ssh_shell(
         "NumberOfPasswordPrompts=1",
         "-o",
         "BatchMode=no",
-        "-T",
     ]);
+
+    if use_pty {
+        cmd.arg("-tt");
+    } else {
+        cmd.arg("-T");
+    }
+
+    let algo_args = get_ssh_algorithm_args(ssh_algorithms);
+    for arg in algo_args {
+        cmd.arg(arg);
+    }
 
     if key_path.is_none() || key_path.map(|k| k.is_empty()).unwrap_or(true) {
         if password.is_some() {
@@ -1795,47 +1954,19 @@ fn spawn_persistent_ssh_shell(
     }
 
     let mut temp_askpass_file: Option<std::path::PathBuf> = None;
-    if let Some(pass) = password {
-        if !pass.is_empty() {
-            let temp_dir = std::env::temp_dir();
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-
-            #[cfg(target_os = "windows")]
-            {
-                let askpass_path = temp_dir.join(format!("aiterminal_shell_askpass_{}_{}.bat", std::process::id(), timestamp));
-                let script_content = "@echo off\r\necho %AITERMINAL_SSH_PWD%\r\n";
-                if std::fs::write(&askpass_path, script_content).is_ok() {
-                    cmd.env("SSH_ASKPASS", &askpass_path);
-                    cmd.env("SSH_ASKPASS_REQUIRE", "force");
-                    cmd.env("AITERMINAL_SSH_PWD", pass);
-                    cmd.env("DISPLAY", "1");
-                    temp_askpass_file = Some(askpass_path);
-                }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let askpass_path = temp_dir.join(format!("aiterminal_shell_askpass_{}_{}.sh", std::process::id(), timestamp));
-                let script_content = "#!/bin/sh\necho \"$AITERMINAL_SSH_PWD\"\n";
-                if std::fs::write(&askpass_path, script_content).is_ok() {
-                    let _ = std::fs::set_permissions(&askpass_path, std::fs::Permissions::from_mode(0o755));
-                    cmd.env("SSH_ASKPASS", &askpass_path);
-                    cmd.env("SSH_ASKPASS_REQUIRE", "force");
-                    cmd.env("AITERMINAL_SSH_PWD", pass);
-                    cmd.env("DISPLAY", "1");
-                    temp_askpass_file = Some(askpass_path);
-                }
-            }
+    if let Some(pass) = password.filter(|p| !p.is_empty()) {
+        if let Some((script_path, auth_dir)) = create_ssh_askpass_dir(pass, "shell") {
+            cmd.env("SSH_ASKPASS", &script_path);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            cmd.env("DISPLAY", "1");
+            temp_askpass_file = Some(auth_dir);
         }
     }
 
-    // Load environment and alias functions once during handshake for fast execution
-    let bootstrap_cmd = "export TERM=xterm-256color; (exec bash --norc --noprofile -s 2>&1 || exec sh -s 2>&1)";
     cmd.arg(&target);
-    cmd.arg(bootstrap_cmd);
+    if let Some(rcmd) = remote_cmd {
+        cmd.arg(rcmd);
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -1848,12 +1979,46 @@ fn spawn_persistent_ssh_shell(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| {
+    let child = cmd.spawn().map_err(|e| {
         if let Some(ref p) = temp_askpass_file {
-            let _ = std::fs::remove_file(p);
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
         }
         format!("Failed to start persistent SSH channel (target: {}): {}", target, e)
     })?;
+
+    Ok((child, temp_askpass_file))
+}
+
+/// Creates and handshakes a persistent SSH interactive shell pipe (supports Linux bash and Network Switch CLI)
+fn spawn_persistent_ssh_shell(
+    host: &str,
+    port: u16,
+    user: Option<&str>,
+    password: Option<&str>,
+    key_path: Option<&str>,
+    jump_host: Option<&str>,
+    initial_cwd: Option<&str>,
+    ssh_algorithms: Option<&str>,
+) -> Result<PersistentSshShell, String> {
+    // =========================================================================
+    // Phase 1: Standard Linux / Unix Server connection (uses -T and bootstrap exec bash)
+    // =========================================================================
+    let bootstrap_cmd = "export TERM=xterm-256color; export PYTHONUNBUFFERED=1; (exec bash --norc --noprofile -s 2>&1 || exec sh -s 2>&1)";
+    let (mut child, temp_askpass_file) = spawn_ssh_child_process(
+        host,
+        port,
+        user,
+        password,
+        key_path,
+        jump_host,
+        ssh_algorithms,
+        false, // use -T: disables PTY echo completely for Linux AST execution
+        Some(bootstrap_cmd),
+    )?;
 
     let child_pid = child.id();
     let mut stdin = child.stdin.take().ok_or("Failed to open SSH stdin pipe")?;
@@ -1862,16 +2027,26 @@ fn spawn_persistent_ssh_shell(
     let line_tx_out = line_tx.clone();
 
     std::thread::spawn(move || {
-        let reader = std::io::BufReader::new(stdout);
-        for line_res in reader.lines() {
-            match line_res {
-                Ok(l) => {
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while let Ok(1) = reader.read(&mut byte) {
+            let b = byte[0];
+            if b == b'\n' || b == b'\r' {
+                if !buf.is_empty() {
+                    let l = String::from_utf8_lossy(&buf).to_string();
+                    buf.clear();
                     if line_tx_out.send(l).is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
+            } else {
+                buf.push(b);
             }
+        }
+        if !buf.is_empty() {
+            let _ = line_tx_out.send(String::from_utf8_lossy(&buf).to_string());
         }
     });
 
@@ -1898,7 +2073,7 @@ fn spawn_persistent_ssh_shell(
         });
     }
 
-    // Send environment initialization and ready handshake probe
+    // Send Linux environment initialization and ready handshake probe
     let cd_init = match initial_cwd {
         Some(dir) if !dir.trim().is_empty() && dir.trim() != "~" => {
             let escaped = dir.trim().replace('\'', "'\\''");
@@ -1910,19 +2085,8 @@ fn spawn_persistent_ssh_shell(
         "shopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi; __llog=\"\"; if command -v lastlog >/dev/null 2>&1; then __l=$(lastlog -u \"$USER\" 2>/dev/null | tail -n 1); if [ -n \"$__l\" ] && ! echo \"$__l\" | grep -q 'Never logged in'; then __from=$(echo \"$__l\" | awk '{{print $3}}'); __date=$(echo \"$__l\" | awk '{{$1=$2=$3=\"\"; print substr($0,4)}}'); [ -n \"$__date\" ] && [ \"$__from\" != \"Username\" ] && {{ [ -n \"$__from\" ] && [ \"$__from\" != \"-\" ] && __llog=\"Last login: $__date from $__from\" || __llog=\"Last login: $__date\"; }}; fi; fi; if [ -z \"$__llog\" ]; then __row=$(last -n 5 \"$USER\" 2>/dev/null | grep -v 'still logged in' | grep -v 'reboot' | grep -v 'wtmp' | grep -v '^$' | head -n 2 | tail -n 1); if [ -n \"$__row\" ]; then __from=$(echo \"$__row\" | awk '{{print $3}}'); __dt=$(echo \"$__row\" | awk '{{for(i=4;i<=NF;i++) if($i ~ /^[0-9]{{2}}:[0-9]{{2}}/ || $i ~ /^\\(/) break; else printf \"%s \", $i; if($i ~ /^[0-9]{{2}}:[0-9]{{2}}/) printf \"%s\", $i; print \"\"}}'); [ -n \"$__from\" ] && [ \"$__from\" != \"-\" ] && [ \"${{__from#pts/}}\" = \"$__from\" ] && __llog=\"Last login: $__dt from $__from\" || __llog=\"Last login: $__dt\"; fi; fi; [ -n \"$__llog\" ] && echo \"$__llog\";\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
         cd_init
     );
+    let _ = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush());
 
-    if let Err(e) = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush()) {
-        let _ = child.kill();
-        std::thread::spawn(move || {
-            kill_pid_tree(child_pid);
-        });
-        if let Some(ref p) = temp_askpass_file {
-            let _ = std::fs::remove_file(p);
-        }
-        return Err(format!("Failed to write SSH initialization script: {}", e));
-    }
-
-    // Wait for handshake completion (up to 7s)
     let wait_start = Instant::now();
     let mut ssh_errors: Vec<String> = Vec::new();
     let mut banner_lines: Vec<String> = Vec::new();
@@ -1931,7 +2095,7 @@ fn spawn_persistent_ssh_shell(
     let mut init_os_name: Option<String> = None;
     let mut init_os_kernel: Option<String> = None;
 
-    while wait_start.elapsed() < Duration::from_millis(7000) {
+    while wait_start.elapsed() < Duration::from_millis(3000) {
         match line_rx.recv_timeout(Duration::from_millis(25)) {
             Ok(line) => {
                 let trimmed = line.trim();
@@ -1955,7 +2119,6 @@ fn spawn_persistent_ssh_shell(
                         || err_msg.to_lowercase().contains("authentication failed");
                     ssh_errors.push(err_msg.to_string());
                     if is_auth_failure {
-                        // Instant return on auth failure (0ms wait, no lag)
                         break;
                     }
                 } else {
@@ -1965,43 +2128,220 @@ fn spawn_persistent_ssh_shell(
                     }
                 }
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(_status)) = child.try_wait() {
+                    // Process exited immediately (e.g. switch rejected exec command)
+                    break;
+                }
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if ready {
+        let welcome_banner = if banner_lines.is_empty() {
+            None
+        } else {
+            Some(banner_lines.join("\n").trim().to_string())
+        };
+
+        return Ok(PersistentSshShell {
+            child,
+            child_pid,
+            stdin,
+            line_rx,
+            askpass_file: temp_askpass_file,
+            hostname: init_hostname,
+            os_name: init_os_name,
+            os_kernel: init_os_kernel,
+            welcome_banner,
+            alive: true,
+            is_switch: false,
+            last_prompt: String::new(),
+        });
+    }
+
+    // Clean up Phase 1 resources
+    let _ = child.kill();
+    std::thread::spawn(move || {
+        kill_pid_tree(child_pid);
+    });
+    if let Some(ref p) = temp_askpass_file {
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(p);
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    // If authentication failed on Phase 1, return error immediately
+    if ssh_errors.iter().any(|e| {
+        let el = e.to_lowercase();
+        el.contains("permission denied") || el.contains("authentication failed")
+    }) {
+        return Err(format!("SSH connection failed: {}", ssh_errors.join("; ")));
+    }
+
+    // =========================================================================
+    // Phase 2: Network Switch / Router Appliance mode (uses -tt, NO bootstrap exec, NO bash init)
+    // =========================================================================
+    let (mut switch_child, switch_askpass) = spawn_ssh_child_process(
+        host,
+        port,
+        user,
+        password,
+        key_path,
+        jump_host,
+        ssh_algorithms,
+        true, // use_pty = true (-tt)
+        None, // interactive shell, no exec command
+    )?;
+
+    let switch_pid = switch_child.id();
+    let mut switch_stdin = switch_child.stdin.take().ok_or("Failed to open SSH switch stdin pipe")?;
+    let switch_stdout = switch_child.stdout.take().ok_or("Failed to open SSH switch stdout pipe")?;
+    let (sw_tx, sw_rx) = std::sync::mpsc::channel::<String>();
+    let sw_tx_out = sw_tx.clone();
+
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(switch_stdout);
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while let Ok(1) = reader.read(&mut byte) {
+            let b = byte[0];
+            if b == b'\n' || b == b'\r' {
+                if !buf.is_empty() {
+                    let l = String::from_utf8_lossy(&buf).to_string();
+                    buf.clear();
+                    if sw_tx_out.send(l).is_err() {
+                        break;
+                    }
+                }
+            } else {
+                buf.push(b);
+                if buf.len() >= 3 && (b == b'>' || b == b']' || b == b'#') {
+                    let curr_str = String::from_utf8_lossy(&buf);
+                    let trimmed = curr_str.trim();
+                    if is_telnet_prompt(trimmed) {
+                        let l = curr_str.to_string();
+                        buf.clear();
+                        if sw_tx_out.send(l).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !buf.is_empty() {
+            let _ = sw_tx_out.send(String::from_utf8_lossy(&buf).to_string());
+        }
+    });
+
+    if let Some(err_pipe) = switch_child.stderr.take() {
+        let sw_tx_err = sw_tx.clone();
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(err_pipe);
+            for line_res in reader.lines() {
+                match line_res {
+                    Ok(err_line) => {
+                        let t = err_line.trim();
+                        if !t.is_empty()
+                            && !t.starts_with("Warning: Permanently added")
+                            && !t.contains("to the list of known hosts")
+                        {
+                            if sw_tx_err.send(format!("__AITERMINAL_SSH_ERR__\t{}", t)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    // Send probe newline to trigger switch prompt if device is idle
+    let _ = switch_stdin.write_all(b"\r\n").and_then(|_| switch_stdin.flush());
+
+    let sw_wait_start = Instant::now();
+    let mut sw_errors: Vec<String> = Vec::new();
+    let mut sw_banner_lines: Vec<String> = Vec::new();
+    let mut sw_ready = false;
+    let mut sw_last_prompt = String::new();
+
+    while sw_wait_start.elapsed() < Duration::from_millis(4500) {
+        match sw_rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(line) => {
+                if let Some(err_msg) = line.strip_prefix("__AITERMINAL_SSH_ERR__\t") {
+                    let is_auth_failure = err_msg.to_lowercase().contains("permission denied")
+                        || err_msg.to_lowercase().contains("authentication failed");
+                    sw_errors.push(err_msg.to_string());
+                    if is_auth_failure {
+                        break;
+                    }
+                } else {
+                    let clean = apply_backspaces(&line);
+                    let t = clean.trim();
+                    if !t.is_empty() {
+                        if is_telnet_prompt(t) {
+                            sw_last_prompt = t.to_string();
+                            sw_ready = true;
+                            break;
+                        }
+                        sw_banner_lines.push(clean);
+                    }
+                }
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    if !ready {
-        let _ = child.kill();
-        std::thread::spawn(move || {
-            kill_pid_tree(child_pid);
+    if sw_ready {
+        let welcome_banner = if sw_banner_lines.is_empty() {
+            None
+        } else {
+            Some(sw_banner_lines.join("\n").trim().to_string())
+        };
+
+        return Ok(PersistentSshShell {
+            child: switch_child,
+            child_pid: switch_pid,
+            stdin: switch_stdin,
+            line_rx: sw_rx,
+            askpass_file: switch_askpass,
+            hostname: Some(sw_last_prompt.clone()),
+            os_name: Some("Network Switch CLI".to_string()),
+            os_kernel: None,
+            welcome_banner,
+            alive: true,
+            is_switch: true,
+            last_prompt: sw_last_prompt,
         });
-        if let Some(ref p) = temp_askpass_file {
-            let _ = std::fs::remove_file(p);
-        }
-        if !ssh_errors.is_empty() {
-            return Err(format!("SSH connection failed: {}", ssh_errors.join("; ")));
-        }
-        return Err("SSH handshake timed out, please verify network and credentials".to_string());
     }
 
-    let welcome_banner = if banner_lines.is_empty() {
-        None
-    } else {
-        Some(banner_lines.join("\n").trim().to_string())
-    };
+    // Clean up Phase 2 resources on failure
+    let _ = switch_child.kill();
+    std::thread::spawn(move || {
+        kill_pid_tree(switch_pid);
+    });
+    if let Some(ref p) = switch_askpass {
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(p);
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 
-    Ok(PersistentSshShell {
-        child,
-        child_pid,
-        stdin,
-        line_rx,
-        askpass_file: temp_askpass_file,
-        hostname: init_hostname,
-        os_name: init_os_name,
-        os_kernel: init_os_kernel,
-        welcome_banner,
-        alive: true,
-    })
+    if !sw_errors.is_empty() {
+        return Err(format!("SSH connection failed: {}", sw_errors.join("; ")));
+    }
+    if !ssh_errors.is_empty() {
+        return Err(format!("SSH connection failed: {}", ssh_errors.join("; ")));
+    }
+    Err("SSH handshake timed out, please verify network and credentials.".to_string())
 }
 
 /// Fast liveliness check for an established persistent SSH shell
@@ -2056,6 +2396,7 @@ pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
         sess.key_path.as_deref(),
         sess.jump_host.as_deref(),
         None,
+        sess.ssh_algorithms.as_deref(),
     ) {
         {
             let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2080,6 +2421,7 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
         sess.key_path.as_deref(),
         sess.jump_host.as_deref(),
         cwd,
+        sess.ssh_algorithms.as_deref(),
     )?;
 
     let detected_hn = new_shell.hostname.clone();
@@ -2157,6 +2499,7 @@ where
                     sess.key_path.as_deref(),
                     sess.jump_host.as_deref(),
                     cwd,
+                    sess.ssh_algorithms.as_deref(),
                 )?;
                 let arc = Arc::new(Mutex::new(new_shell));
                 let mut guard2 = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2177,6 +2520,109 @@ where
 
         // Flush any stale data from pipe
         while shell.line_rx.try_recv().is_ok() {}
+
+        if shell.is_switch {
+            let trimmed_cmd = command.trim();
+            let mut full_output = String::new();
+            let cmd_payload = format!("{}\r\n", trimmed_cmd);
+            if shell.stdin.write_all(cmd_payload.as_bytes()).and_then(|_| shell.stdin.flush()).is_err() {
+                shell.alive = false;
+                kill_pid_tree(shell.child_pid);
+                if let Some(p) = shell.askpass_file.take() {
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+                drop(shell);
+                let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(map) = guard.as_mut() {
+                    map.remove(session_id);
+                }
+                if attempt == 0 {
+                    continue;
+                }
+                return Err("SSH switch session disconnected".to_string());
+            }
+
+            let start_time = Instant::now();
+            let mut last_activity = Instant::now();
+            let max_idle = Duration::from_secs(30);
+
+            loop {
+                if is_cancelled() {
+                    let _ = shell.stdin.write_all(b"\x03\r\n").and_then(|_| shell.stdin.flush());
+                    return Ok(CommandOutputResult {
+                        stdout: clean_switch_final_output(&full_output, trimmed_cmd),
+                        stderr: "^C".to_string(),
+                        exit_code: 130,
+                        duration_ms: start_time.elapsed().as_millis() as u64,
+                        cwd: None,
+                        hostname: Some(shell.last_prompt.clone()),
+                    });
+                }
+
+                match shell.line_rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(line) => {
+                        last_activity = Instant::now();
+                        let clean_line = apply_backspaces(&line);
+                        let trimmed = clean_line.trim();
+
+                        // Auto-paging for switch
+                        if trimmed.contains("---- More ----") || trimmed.contains("-- More --") {
+                            let _ = shell.stdin.write_all(b" ").and_then(|_| shell.stdin.flush());
+                            continue;
+                        }
+
+                        // Check if command is finished by matching prompt
+                        if is_telnet_prompt(trimmed) && trimmed != trimmed_cmd {
+                            shell.last_prompt = trimmed.to_string();
+                            break;
+                        }
+
+                        full_output.push_str(&clean_line);
+                        full_output.push('\n');
+                        on_chunk(&clean_line);
+
+                        if trimmed.ends_with("[Y/N]:") || trimmed.ends_with("(Y/N):") || trimmed.ends_with("? [Y/N]") {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if last_activity.elapsed() > Duration::from_millis(500) && !full_output.is_empty() {
+                            let trimmed_out = full_output.trim_end();
+                            if let Some(last_l) = trimmed_out.lines().last() {
+                                if is_telnet_prompt(last_l.trim()) {
+                                    shell.last_prompt = last_l.trim().to_string();
+                                    break;
+                                }
+                                let lt = last_l.trim();
+                                if lt.ends_with(':') || lt.ends_with('：') || lt.ends_with('?') || lt.ends_with('？') || lt.ends_with("[Y/N]") || lt.ends_with("(Y/N)") {
+                                    break;
+                                }
+                            }
+                        }
+                        if last_activity.elapsed() > max_idle {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        shell.alive = false;
+                        break;
+                    }
+                }
+            }
+
+            return Ok(CommandOutputResult {
+                stdout: clean_switch_final_output(&full_output, trimmed_cmd),
+                stderr: String::new(),
+                exit_code: 0,
+                duration_ms: start_time.elapsed().as_millis() as u64,
+                cwd: None,
+                hostname: Some(shell.last_prompt.clone()),
+            });
+        }
 
         let cd_prefix = match cwd {
             Some(dir) if !dir.trim().is_empty() && dir.trim() != "~" => {
@@ -2215,7 +2661,7 @@ where
         // 3. Upon receiving __AITERM_SIGINT__, immediately output printf "^C" (without newline), matching
         //    the first newline emitted by ping upon receiving SIGINT.
         let payload = format!(
-            "{{\n{}{}set -m 2>/dev/null\n(\n  trap ':' INT QUIT 2>/dev/null\n  {{\n    {}\n  }} </dev/null\n  __aiterm_sub_ec=$?\n  printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$(pwd 2>/dev/null)\"\n  exit $__aiterm_sub_ec\n) &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  if LC_NUMERIC=C read -r -t 0.02 __aiterm_ctrl 2>/dev/null; then\n    if [ \"$__aiterm_ctrl\" = \"__AITERM_SIGINT__\" ]; then\n      __aiterm_cancelled=1\n      printf \"^C\"\n      kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n      break\n    fi\n  fi\ndone\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\nif [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
+            "{{\n{}{}export PYTHONUNBUFFERED=1 2>/dev/null\nset -m 2>/dev/null\n(\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {{\n    {}\n  }}\n  __aiterm_sub_ec=$?\n  printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$(pwd 2>/dev/null)\"\n  exit $__aiterm_sub_ec\n) &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  if LC_NUMERIC=C read -r -t 0.02 __aiterm_ctrl 2>/dev/null; then\n    if [ \"$__aiterm_ctrl\" = \"__AITERM_SIGINT__\" ]; then\n      __aiterm_cancelled=1\n      printf \"^C\"\n      kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n      break\n    fi\n  fi\ndone\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\nif [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
             cd_prefix, history_record_stmt, command, subdone_prefix, meta_prefix
         );
 
@@ -2258,7 +2704,11 @@ where
                     shell.alive = false;
                     kill_pid_tree(shell.child_pid);
                     if let Some(p) = shell.askpass_file.take() {
-                        let _ = std::fs::remove_file(p);
+                        if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        } else {
+                            let _ = std::fs::remove_file(&p);
+                        }
                     }
                     drop(shell);
                     {
@@ -2353,7 +2803,11 @@ where
             shell.alive = false;
             kill_pid_tree(shell.child_pid);
             if let Some(p) = shell.askpass_file.take() {
-                let _ = std::fs::remove_file(p);
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
             }
             drop(shell);
             {
@@ -2584,16 +3038,26 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     let tx_err = line_tx.clone();
 
     std::thread::spawn(move || {
-        let reader = std::io::BufReader::new(stdout);
-        for line_res in reader.lines() {
-            match line_res {
-                Ok(l) => {
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while let Ok(1) = reader.read(&mut byte) {
+            let b = byte[0];
+            if b == b'\n' || b == b'\r' {
+                if !buf.is_empty() {
+                    let l = String::from_utf8_lossy(&buf).to_string();
+                    buf.clear();
                     if line_tx.send(l).is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
+            } else {
+                buf.push(b);
             }
+        }
+        if !buf.is_empty() {
+            let _ = line_tx.send(String::from_utf8_lossy(&buf).to_string());
         }
     });
 
@@ -3263,7 +3727,7 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
     // only real physical/business NIC network traffic is counted.
     let continuous_script = "bash -c 'echo \"===OS_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; uname -srm; cat /etc/os-release 2>/dev/null; grep -c processor /proc/cpuinfo 2>/dev/null; echo \"===OS_END===\"; while true; do echo \"===BLOCK_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; echo \"IP=$(ip route get 1.1.1.1 2>/dev/null | awk \"{for(i=1;i<=NF;i++)if(\\$i==\\\"src\\\"){print \\$(i+1);exit}}\" || hostname -I 2>/dev/null | awk \"{print \\$1}\")\"; cat /proc/uptime 2>/dev/null; awk -F: \"NR>2 {ifname=\\$1; gsub(/^[ \\t]+|[ \\t]+$/, \\\"\\\", ifname); split(\\$2, f, \\\" \\\"); if (ifname==\\\"lo\\\") next; all_rx+=f[1]; all_tx+=f[9]; if (ifname !~ /^(lo|docker[0-9]*|veth[0-9a-zA-Z]*|br-[0-9a-f]+|virbr[0-9]*|vnet[0-9]*|tun[0-9]*|tap[0-9]*|cni[0-9]*|flannel[0-9.]*|cali[0-9a-zA-Z]*|dummy[0-9]*|kube[0-9a-zA-Z-]*|wg[0-9]*|sit[0-9]*)/) {rx+=f[1]; tx+=f[9]; matched++}} END {if (matched > 0) print (rx?rx:0), (tx?tx:0); else print (all_rx?all_rx:0), (all_tx?all_tx:0)}\" /proc/net/dev 2>/dev/null; grep \"^cpu \" /proc/stat 2>/dev/null; cat /proc/meminfo 2>/dev/null | grep -E \"^(MemTotal|MemAvailable|MemFree|Buffers|Cached):\" 2>/dev/null; df -Pm 2>/dev/null | awk \"NR>1 && \\$1 !~ /^(tmpfs|devtmpfs|squashfs|overlay|efivarfs|none|udev|cgroup)/ && \\$6 !~ /^\\/(dev|proc|sys|run)/ {print \\\"DISK=\\\" \\$1 \\\"|\\\" \\$6 \\\"|\\\" \\$2 \\\"|\\\" \\$3}\"; echo \"===BLOCK_END===\"; sleep 1.5; done'";
 
-    let (mut child, temp_askpass) = spawn_ssh_child(host, port, user, password, key_path, sess.jump_host.as_deref(), continuous_script)?;
+    let (mut child, temp_askpass) = spawn_ssh_child(host, port, user, password, key_path, sess.jump_host.as_deref(), continuous_script, sess.ssh_algorithms.as_deref())?;
     let child_pid = child.id();
     let stdout = child.stdout.take().ok_or("Failed to capture SSH output stream")?;
     let stderr = child.stderr.take();
@@ -3432,7 +3896,11 @@ pub fn stop_session_monitor(session_id: &str) {
         if let Some(handle) = map.remove(session_id) {
             kill_pid_tree(handle.child_pid);
             if let Some(p) = handle.askpass_file {
-                let _ = std::fs::remove_file(p);
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(p);
+                } else {
+                    let _ = std::fs::remove_file(p);
+                }
             }
         }
     }
@@ -3445,7 +3913,11 @@ pub fn stop_session_monitor(session_id: &str) {
                 shell.alive = false;
                 kill_pid_tree(shell.child_pid);
                 if let Some(p) = shell.askpass_file.take() {
-                    let _ = std::fs::remove_file(p);
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(p);
+                    } else {
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
             }
         }

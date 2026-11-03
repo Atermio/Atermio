@@ -5,6 +5,14 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
+fn safe_remove_path(p: std::path::PathBuf) {
+    if p.is_dir() {
+        let _ = std::fs::remove_dir_all(&p);
+    } else {
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
 pub struct PtySession {
     pub master: Box<dyn MasterPty + Send>,
     pub writer: Box<dyn Write + Send>,
@@ -255,7 +263,7 @@ impl PtyManager {
                     let removed = guard.remove(&id);
                     drop(guard);
                     if let Some(p) = removed.and_then(|s| s.cleanup_file) {
-                        let _ = std::fs::remove_file(p);
+                        safe_remove_path(p);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     let _ = app.emit(&exit_event, st.exit_code() as i32);
@@ -266,7 +274,7 @@ impl PtyManager {
                     let removed = guard.remove(&id);
                     drop(guard);
                     if let Some(p) = removed.and_then(|s| s.cleanup_file) {
-                        let _ = std::fs::remove_file(p);
+                        safe_remove_path(p);
                     }
                     let _ = app.emit(&exit_event, -1i32);
                     break;
@@ -417,7 +425,7 @@ impl PtyManager {
         // Verify child process is alive
         if standby.child.try_wait().ok().flatten().is_some() {
             if let Some(p) = standby.cleanup_file {
-                let _ = std::fs::remove_file(p);
+                safe_remove_path(p);
             }
             return false;
         }
@@ -467,7 +475,9 @@ impl PtyManager {
         } else {
             String::new()
         };
-        let run_part = if command.contains('|') {
+        let run_part = if command.trim().is_empty() {
+            "stty sane 2>/dev/null; stty echo 2>/dev/null".to_string()
+        } else if command.contains('|') {
             format!("stty sane 2>/dev/null; stty echo 2>/dev/null; {}; exit $?", command)
         } else {
             format!("stty sane 2>/dev/null; stty echo 2>/dev/null; exec {}", command)
@@ -505,7 +515,7 @@ impl PtyManager {
                     let removed = guard.remove(&id_str);
                     drop(guard);
                     if let Some(p) = removed.and_then(|s| s.cleanup_file) {
-                        let _ = std::fs::remove_file(p);
+                        safe_remove_path(p);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     let _ = app.emit(&exit_event, st.exit_code() as i32);
@@ -516,7 +526,7 @@ impl PtyManager {
                     let removed = guard.remove(&id_str);
                     drop(guard);
                     if let Some(p) = removed.and_then(|s| s.cleanup_file) {
-                        let _ = std::fs::remove_file(p);
+                        safe_remove_path(p);
                     }
                     let _ = app.emit(&exit_event, -1i32);
                     break;
@@ -533,7 +543,7 @@ impl PtyManager {
         if let Some(mut standby) = guard.remove(session_key) {
             let _ = standby.child.kill();
             if let Some(p) = standby.cleanup_file.take() {
-                let _ = std::fs::remove_file(p);
+                safe_remove_path(p);
             }
         }
     }
@@ -578,7 +588,7 @@ impl PtyManager {
         if let Some(mut session) = sessions.remove(id) {
             let _ = session.child.kill();
             if let Some(p) = session.cleanup_file.take() {
-                let _ = std::fs::remove_file(p);
+                safe_remove_path(p);
             }
         }
         Ok(())

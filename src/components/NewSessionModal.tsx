@@ -84,6 +84,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [authType, setAuthType] = useState<'password' | 'key'>('password');
   const [keyPath, setKeyPath] = useState('');
   const [jumpHost, setJumpHost] = useState('');
+  const [sshAlgorithms, setSshAlgorithms] = useState<'legacy' | 'standard' | 'all'>('legacy');
+  const [defaultMode, setDefaultMode] = useState<'native' | 'shell' | 'agent'>('agent');
   const [showPassword, setShowPassword] = useState(false);
   const [savePassword, setSavePassword] = useState(true);
 
@@ -146,6 +148,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setAuthType(initialData.authType || 'password');
       setKeyPath(initialData.keyPath || '');
       setJumpHost(initialData.jumpHost || '');
+      setSshAlgorithms(initialData.sshAlgorithms || 'legacy');
+      setDefaultMode(initialData.defaultMode || 'agent');
       setSerialPort(initialData.serialPort || 'COM1');
       setBaudRate(initialData.baudRate || 9600);
       setIsCustomName(true);
@@ -158,6 +162,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setAuthType('password');
       setKeyPath('');
       setJumpHost('');
+      setSshAlgorithms('legacy');
+      setDefaultMode('agent');
       setSerialPort('COM1');
       setBaudRate(9600);
       setName('SSH: 127.0.0.1');
@@ -178,6 +184,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     if (newType === 'telnet') defaultPort = 23;
     if (newType === 'rdp') defaultPort = 3389;
     setPort(defaultPort);
+
+    if (newType === 'telnet' || newType === 'serial') {
+      setDefaultMode('native');
+    }
 
     if (newType === 'serial') {
       refreshPorts();
@@ -211,6 +221,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setType('ssh');
     } else if (newPort === 23 && type !== 'telnet') {
       setType('telnet');
+      setDefaultMode('native');
     } else if (newPort === 3389 && type !== 'rdp') {
       setType('rdp');
     }
@@ -264,6 +275,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         authType: type === 'ssh' ? authType : undefined,
         keyPath: type === 'ssh' && authType === 'key' ? keyPath : undefined,
         jumpHost: type === 'ssh' && jumpHost ? jumpHost : undefined,
+        sshAlgorithms: type === 'ssh' ? sshAlgorithms : undefined,
+        defaultMode: type !== 'rdp' ? defaultMode : undefined,
         serialPort: type === 'serial' ? serialPort : undefined,
         baudRate: type === 'serial' ? Number(baudRate) : undefined,
         dataBits: type === 'serial' ? 8 : undefined,
@@ -502,11 +515,15 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
               {/* Username */}
               <div>
-                <label className="text-[11px] font-medium text-slate-400 mb-1 block">{t('username')}</label>
+                <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                  {t('username')}
+                  {(type === 'ssh' || type === 'telnet') && <span className="text-rose-400 ml-1">*</span>}
+                </label>
                 <input
                   type="text"
                   value={user}
                   onChange={(e) => setUser(e.target.value)}
+                  required={type === 'ssh' || type === 'telnet'}
                   placeholder={t('username_placeholder')}
                   className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
@@ -606,6 +623,46 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                     placeholder={t('jump_host_placeholder')}
                     className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                   />
+                </div>
+              )}
+
+              {/* SSH Algorithm Compatibility */}
+              {type === 'ssh' && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-medium text-slate-400">
+                      {t('ssh_algorithms_label')}
+                    </label>
+                  </div>
+                  <select
+                    value={sshAlgorithms}
+                    onChange={(e) => setSshAlgorithms(e.target.value as any)}
+                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="legacy">{t('ssh_algo_legacy')}</option>
+                    <option value="standard">{t('ssh_algo_standard')}</option>
+                    <option value="all">{t('ssh_algo_all')}</option>
+                  </select>
+                </div>
+              )}
+
+              {/* Default Terminal Mode */}
+              {type !== 'rdp' && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-medium text-slate-400">
+                      {t('default_mode_label')}
+                    </label>
+                  </div>
+                  <select
+                    value={defaultMode}
+                    onChange={(e) => setDefaultMode(e.target.value as any)}
+                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="agent">{t('mode_agent_desc')}</option>
+                    <option value="shell">{t('mode_shell_desc')}</option>
+                    <option value="native">{t('mode_native_desc')}</option>
+                  </select>
                 </div>
               )}
             </div>

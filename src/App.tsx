@@ -894,17 +894,14 @@ export function App() {
     setActiveSessions((prev) =>
       prev.map((s) => {
         if (s.id !== sessionId) return s;
-        // Security rule: Only sessions with explicitly saved password in persistent config may retain password
-        const savedMatch = savedSessions.find((saved) => saved.id === s.savedId || saved.id === s.id);
-        const hasSavedConfigPassword = Boolean((savedMatch?.password || '').trim());
         return {
           ...s,
-          user: user || s.user,
-          password: hasSavedConfigPassword ? (pass !== undefined ? pass : s.password) : s.password,
+          user: user !== undefined ? user : s.user,
+          password: pass !== undefined ? pass : s.password,
         };
       })
     );
-  }, [savedSessions]);
+  }, []);
 
   // Jump-Host session launcher: opens a dedicated tab with jumpHost pre-configured
   const handleOpenJumpSession = useCallback(

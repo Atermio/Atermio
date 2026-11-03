@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
-import { Terminal as TerminalIcon, Bot } from 'lucide-react';
+import { NativeTerminal } from './NativeTerminal';
+import { Terminal as TerminalIcon, Bot, Layers } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 
@@ -19,6 +20,8 @@ interface TerminalViewProps {
   onCloseSession?: () => void;
 }
 
+export type TerminalWorkbenchMode = 'native' | 'shell' | 'agent';
+
 export const TerminalView: React.FC<TerminalViewProps> = ({
   session,
   aiConfig,
@@ -34,21 +37,46 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
-  // Mode switcher: 'agent' (AI features enabled) vs 'shell' (AI features disabled, pure shell)
-  // Default to 'agent' mode to offer the full Alibaba Cloud Workbench experience!
-  const [activeMode, setActiveMode] = useState<'agent' | 'shell'>('agent');
+  // Mode switcher: 'native' (pure xterm) vs 'shell' (modern block terminal) vs 'agent' (AI smart workbench)
+  const [activeMode, setActiveMode] = useState<TerminalWorkbenchMode>(() => {
+    if (session.defaultMode) return session.defaultMode;
+    try {
+      const saved = localStorage.getItem(`aiterminal_mode_${session.id}`);
+      if (saved === 'native' || saved === 'shell' || saved === 'agent') return saved as TerminalWorkbenchMode;
+    } catch {}
+    return 'agent';
+  });
+
+  // Lazy activation: mount on first visit; once activated, remain permanently in DOM under CSS hidden
+  const [nativeActivated, setNativeActivated] = useState<boolean>(() => activeMode === 'native');
+  const [streamActivated, setStreamActivated] = useState<boolean>(() => activeMode !== 'native');
+
+  const handleModeChange = (mode: TerminalWorkbenchMode) => {
+    setActiveMode(mode);
+    if (mode === 'native') setNativeActivated(true);
+    if (mode !== 'native') setStreamActivated(true);
+    try {
+      localStorage.setItem(`aiterminal_mode_${session.id}`, mode);
+    } catch {}
+  };
 
   // Global hotkey: Ctrl+Shift+I to toggle between Shell and Agent mode
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'I' || e.key === 'i')) {
         e.preventDefault();
-        setActiveMode((prev) => (prev === 'agent' ? 'shell' : 'agent'));
+        setActiveMode((prev) => {
+          const next = prev === 'agent' ? 'shell' : 'agent';
+          try {
+            localStorage.setItem(`aiterminal_mode_${session.id}`, next);
+          } catch {}
+          return next;
+        });
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [session.id]);
 
   return (
     <div
@@ -74,35 +102,52 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           </span>
         </div>
 
-        {/* Right: Alibaba Cloud Workbench segmented mode switcher */}
+        {/* Right: Tri-mode workbench switcher */}
         <div className="flex items-center gap-2">
           <div className="bg-[#070b14] p-0.5 rounded-lg border border-slate-800 flex items-center gap-0.5 shadow-inner">
+            {/* 1. Native Terminal Mode */}
             <button
               type="button"
-              onClick={() => setActiveMode('shell')}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded text-xs transition-all cursor-pointer ${
+              onClick={() => handleModeChange('native')}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-all cursor-pointer ${
+                activeMode === 'native'
+                  ? 'bg-emerald-600/90 text-white font-medium shadow-sm shadow-emerald-900/40 ring-1 ring-emerald-400/30'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
+              }`}
+              title={t('native_mode_tip')}
+            >
+              <TerminalIcon className="w-3.5 h-3.5 text-emerald-300" />
+              <span>{t('native_terminal')}</span>
+            </button>
+
+            {/* 2. Modern Block Terminal Mode */}
+            <button
+              type="button"
+              onClick={() => handleModeChange('shell')}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-all cursor-pointer ${
                 activeMode === 'shell'
-                  ? 'bg-slate-700/90 text-white font-medium shadow-sm'
+                  ? 'bg-indigo-650 text-white font-medium shadow-sm shadow-indigo-900/40 ring-1 ring-indigo-400/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
               title={t('terminal_mode_tip')}
             >
-              <TerminalIcon className="w-3.5 h-3.5 text-emerald-400" />
+              <Layers className="w-3.5 h-3.5 text-indigo-300" />
               <span>{t('terminal')}</span>
             </button>
 
+            {/* 3. Intelligent Agent Mode */}
             <button
               type="button"
-              onClick={() => setActiveMode('agent')}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded text-xs transition-all cursor-pointer ${
+              onClick={() => handleModeChange('agent')}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-all cursor-pointer ${
                 activeMode === 'agent'
-                  ? 'bg-blue-600 text-white font-medium shadow-md shadow-blue-600/30'
+                  ? 'bg-blue-600 text-white font-medium shadow-md shadow-blue-600/30 ring-1 ring-blue-400/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
               title={t('agent_mode_tip')}
             >
-            <Bot className="w-3.5 h-3.5 text-cyan-300" />
-			<span>{t('agent_mode')}</span>
+              <Bot className="w-3.5 h-3.5 text-cyan-300" />
+              <span>{t('agent_mode')}</span>
             </button>
           </div>
         </div>
@@ -110,20 +155,47 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
       {/* Unified Terminal Viewport */}
       <div className="flex-1 min-h-0 relative overflow-hidden flex flex-col">
-        <AgentStreamView
-          session={session}
-          aiConfig={aiConfig}
-          isActive={isActive}
-          isAgentActive={activeMode === 'agent'}
-          onToggleAgent={() => setActiveMode((prev) => (prev === 'agent' ? 'shell' : 'agent'))}
-          onOpenSettings={onOpenSettings}
-          onUpdateSessionStatus={onUpdateSessionStatus}
-          onUpdateSessionCredentials={onUpdateSessionCredentials}
-          onSplitScreen={onSplitScreen}
-          isSplitMode={isSplitMode}
-          onCloseSplit={onCloseSplit}
-          onCloseSession={onCloseSession}
-        />
+        {nativeActivated && (
+          <div className={`w-full h-full flex-1 flex flex-col ${activeMode === 'native' ? '' : 'hidden'}`}>
+            <NativeTerminal
+              session={session}
+              isActive={isActive && activeMode === 'native'}
+              onUpdateSessionStatus={(status) => {
+                if (activeMode === 'native') {
+                  onUpdateSessionStatus?.(status);
+                }
+              }}
+              onUpdateSessionCredentials={onUpdateSessionCredentials}
+              onOpenSettings={onOpenSettings}
+              onSplitScreen={onSplitScreen}
+              isSplitMode={isSplitMode}
+              onCloseSplit={onCloseSplit}
+            />
+          </div>
+        )}
+        {streamActivated && (
+          <div className={`w-full h-full flex-1 flex flex-col ${activeMode !== 'native' ? '' : 'hidden'}`}>
+            <AgentStreamView
+              session={session}
+              aiConfig={aiConfig}
+              isActive={isActive && activeMode !== 'native'}
+              isAgentActive={activeMode === 'agent'}
+              onSwitchToNativeMode={() => handleModeChange('native')}
+              onToggleAgent={() => handleModeChange(activeMode === 'agent' ? 'shell' : 'agent')}
+              onOpenSettings={onOpenSettings}
+              onUpdateSessionStatus={(status) => {
+                if (activeMode !== 'native') {
+                  onUpdateSessionStatus?.(status);
+                }
+              }}
+              onUpdateSessionCredentials={onUpdateSessionCredentials}
+              onSplitScreen={onSplitScreen}
+              isSplitMode={isSplitMode}
+              onCloseSplit={onCloseSplit}
+              onCloseSession={onCloseSession}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

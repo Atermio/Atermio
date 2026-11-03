@@ -21,6 +21,8 @@ export interface Session {
   authType?: 'password' | 'key';
   keyPath?: string;
   jumpHost?: string; // Bastion / Jump host (ProxyJump)
+  sshAlgorithms?: 'legacy' | 'standard' | 'all';
+  defaultMode?: 'native' | 'shell' | 'agent';
   serialPort?: string;
   baudRate?: number;
   dataBits?: number;

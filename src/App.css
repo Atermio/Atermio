@@ -1,6 +1,18 @@
 @import "tailwindcss";
 @import "@xterm/xterm/css/xterm.css";
 
+@font-face {
+  font-family: 'JetBrainsMonoNL NFM';
+  src: url('/fonts/JetBrainsMonoNLNerdFontMono-Regular.ttf') format('truetype'),
+       local('JetBrainsMonoNL NFM Regular'),
+       local('JetBrainsMonoNL NFM'),
+       local('JetBrainsMonoNL Nerd Font Mono'),
+       local('JetBrainsMono Nerd Font');
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+}
+
 html, body, #root {
   width: 100%;
   height: 100%;
@@ -182,7 +194,7 @@ html, body, #root {
 }
 
 pre, code, .font-mono {
-  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace !important;
+  font-family: "JetBrainsMonoNL NFM", "JetBrainsMonoNL NFM Regular", "JetBrainsMonoNL Nerd Font Mono", "JetBrainsMonoNL Nerd Font", "JetBrainsMono NFM", "JetBrainsMono Nerd Font", "CaskaydiaCove Nerd Font", "Cascadia Code NF", "Cascadia Mono NF", "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", "Segoe UI Emoji", "Segoe UI Symbol", monospace !important;
   tab-size: 8;
   -moz-tab-size: 8;
   font-variant-numeric: tabular-nums;
