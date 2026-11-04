@@ -348,8 +348,8 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
   }, []);
 
   useEffect(() => {
-    // Disable background system metrics polling for network switches (telnet) and serial connections
-    if (session.type === 'telnet' || session.type === 'serial') {
+    // Disable background system metrics polling for network switches (telnet / switch SSH) and serial connections
+    if (session.type === 'telnet' || session.type === 'serial' || metrics?.os_name === 'Network Switch CLI') {
       return;
     }
     setFetchError(null);
@@ -357,10 +357,10 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     // 2.0s polling interval with EMA smoothing
     const interval = setInterval(fetchMetrics, 2000);
     return () => clearInterval(interval);
-  }, [session.id, session.type, session.host, session.connectNonce, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics]);
+  }, [session.id, session.type, session.host, session.connectNonce, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics, metrics?.os_name]);
 
-  // Completely disable bottom status bar for switch (telnet) and serial environments
-  if (session.type === 'telnet' || session.type === 'serial') {
+  // Completely disable bottom status bar for switch (telnet / switch SSH) and serial environments
+  if (session.type === 'telnet' || session.type === 'serial' || metrics?.os_name === 'Network Switch CLI') {
     return null;
   }
 

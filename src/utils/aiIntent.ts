@@ -70,7 +70,7 @@ const CONVERSATIONAL_PREFIXES = [
  * @param input User input text
  * @param sessionType Session type ('telnet' | 'serial' | 'ssh' | 'local')
  */
-export function isAiIntent(input: string, sessionType?: string): boolean {
+export function isAiIntent(input: string, sessionType?: string, isSwitch?: boolean): boolean {
   const trimmed = input.trim();
   if (!trimmed) {
     return false;
@@ -105,16 +105,40 @@ export function isAiIntent(input: string, sessionType?: string): boolean {
 
   const hasInternationalScript = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0370-\u03ff\u00c0-\u024f]/.test(trimmed);
 
-  // 3. Specialized authoritative network appliance differentiation (Telnet / Serial)
-  if (sessionType === 'telnet' || sessionType === 'serial') {
+  // 3. Specialized authoritative network appliance differentiation (Telnet / Serial / Switch SSH)
+  if (isSwitch || sessionType === 'telnet' || sessionType === 'serial') {
     // Network devices NEVER have Chinese / non-ASCII commands; any Chinese text is authoritative AI intent
     if (hasInternationalScript) {
       return true;
     }
 
+    // Explicit English natural language questions (e.g. "how to enter system?", "what is vlan 10?", "why is port down?")
+    const words = lower.replace(/[?？.,!]+$/, '').split(/\s+/).filter(Boolean);
+    if (words.length >= 2) {
+      const actionVerbs = new Set([
+        'how', 'what', 'why', 'can', 'could', 'should', 'would', 'is', 'are', 'do', 'does', 'did',
+        'explain', 'tell', 'help', 'check', 'find', 'which', 'who', 'where', 'please'
+      ]);
+      if (actionVerbs.has(words[0])) {
+        return true;
+      }
+      if (
+        words.includes('how') ||
+        words.includes('why') ||
+        words.includes('what') ||
+        words.includes('explain') ||
+        words.includes('please') ||
+        lower.includes('how to') ||
+        lower.includes('how do') ||
+        lower.includes('what is')
+      ) {
+        return true;
+      }
+    }
+
     // On network switch/router CLI, '?' or commands ending with '?' (e.g. "?", "？", "dis ?", "display ？")
     // are standard native CLI help requests, NEVER natural language AI intent!
-    if (trimmed === '?' || trimmed === '？' || trimmed.endsWith('?') || trimmed.endsWith('？') || trimmed.includes('?') || trimmed.includes('？')) {
+    if (trimmed === '?' || trimmed === '？' || trimmed.endsWith('?') || trimmed.endsWith('？')) {
       return false;
     }
 
@@ -131,7 +155,6 @@ export function isAiIntent(input: string, sessionType?: string): boolean {
     }
 
     // If first word does not match any network command, check for English natural language
-    const words = lower.split(/\s+/).filter(Boolean);
     if (words.length >= 2) {
       const actionVerbs = new Set(['how', 'what', 'why', 'can', 'explain', 'show', 'tell', 'help', 'check', 'find']);
       if (actionVerbs.has(words[0])) {

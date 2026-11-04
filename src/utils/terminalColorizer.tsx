@@ -447,7 +447,19 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     }
   }
 
-  // 0. Native ANSI escape sequence parsing (supports ls --color, grep, Cargo, Vite, Docker, Git, etc.)
+  // 0. Network switch pagination pause indicator (check FIRST so ANSI styling sequences don't bypass pager detection)
+  if (isPagerMarker(cleanLine)) {
+    return (
+      <div key={index} className="leading-relaxed font-mono select-none my-1">
+        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-bold bg-cyan-950/90 text-cyan-300 border border-cyan-500/50 shadow-[0_0_8px_rgba(6,182,212,0.35)] tracking-wider">
+          <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
+          <span>---- More ----</span>
+        </span>
+      </div>
+    );
+  }
+
+  // 0.1 Native ANSI escape sequence parsing (supports ls --color, grep, Cargo, Vite, Docker, Git, etc.)
   const ansiElements = parseAnsiLine(rawLine);
   if (ansiElements) {
     return (
@@ -461,23 +473,6 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   const line = stripTerminalEscapes(rawLine, false);
   if (!line.trim() && rawLine.trim()) {
     return null;
-  }
-
-  // 0.5 Network switch pagination pause indicator (---- More ---- / --More--)
-  const trimmedPager = line.trim();
-  if (
-    trimmedPager === '---- More ----' ||
-    trimmedPager === '--More--' ||
-    (trimmedPager.startsWith('---- More') && trimmedPager.endsWith('----'))
-  ) {
-    return (
-      <div key={index} className="leading-relaxed font-mono select-none my-1">
-        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-bold bg-cyan-950/90 text-cyan-300 border border-cyan-500/50 shadow-[0_0_8px_rgba(6,182,212,0.35)] tracking-wider">
-          <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
-          <span>{trimmedPager}</span>
-        </span>
-      </div>
-    );
   }
 
   // 1. Linux ls -l / ll header line: "total 128"
@@ -789,21 +784,68 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
  * Eliminates VT100 backspaces (\b / \x08 / \x7f) and associated erased spaces
  */
 export function applyBackspaces(text: string): string {
-  if (!text.includes('\b') && !text.includes('\x08') && !text.includes('\x7f')) {
+  if (!text) return '';
+  if (!text.includes('\b') && !text.includes('\x08') && !text.includes('\x7f') && !text.includes('\r')) {
     return text;
   }
-  const chars: string[] = [];
+  const lines: string[] = [];
+  let currentLine: string[] = [];
+  let col = 0;
+
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === '\b' || c === '\x08' || c === '\x7f') {
-      if (chars.length > 0 && chars[chars.length - 1] !== '\n') {
-        chars.pop();
+      col = Math.max(0, col - 1);
+    } else if (c === '\r') {
+      if (i + 1 < text.length && text[i + 1] === '\n') {
+        // CRLF: standard line break
+        lines.push(currentLine.join(''));
+        currentLine = [];
+        col = 0;
+        i++; // skip \n
+      } else {
+        // Bare \r: Carriage return to column 0 without creating an extra newline
+        col = 0;
       }
+    } else if (c === '\n') {
+      lines.push(currentLine.join(''));
+      currentLine = [];
+      col = 0;
     } else {
-      chars.push(c);
+      while (currentLine.length < col) {
+        currentLine.push(' ');
+      }
+      if (col < currentLine.length) {
+        currentLine[col] = c;
+      } else {
+        currentLine.push(c);
+      }
+      col++;
     }
   }
-  return chars.join('');
+  if (currentLine.length > 0) {
+    lines.push(currentLine.join(''));
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Detects whether a line or fragment is a network switch pager marker
+ * (e.g. ---- More ----, --More--, or wrapped/fragmented ---- More / ----)
+ */
+export function isPagerMarker(text: string): boolean {
+  if (!text) return false;
+  const t = stripTerminalEscapes(text, false).trim();
+  return (
+    t === '---- More ----' ||
+    t === '--More--' ||
+    t === '---- More' ||
+    t === '----' ||
+    t.includes('---- More') ||
+    (t.startsWith('---- More') && t.endsWith('----')) ||
+    t.includes('---- More ----') ||
+    t.includes('--More--')
+  );
 }
 
 /**
@@ -811,9 +853,10 @@ export function applyBackspaces(text: string): string {
  * and strips terminal erasure spaces left by switch paging prompts while preserving indentation.
  */
 export function cleanPagerLine(line: string): string {
-  const trimmed = line.trim();
-  if (trimmed === '---- More ----' || trimmed === '--More--' || (trimmed.startsWith('---- More') && trimmed.endsWith('----'))) {
-    return trimmed;
+  if (!line) return '';
+  const stripped = stripTerminalEscapes(line, false).trim();
+  if (isPagerMarker(stripped)) {
+    return '---- More ----';
   }
   let res = line;
 
@@ -918,9 +961,40 @@ export function renderTerminalColorizedOutput(output: string): React.ReactNode {
 
     if (lines.length === 0) return null;
 
+    // In network switch paging output, ensure only the last active pager pause marker is kept;
+    // previous pagination pauses that have been scrolled past must not remain in the output.
+    const filteredLines: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const t = stripTerminalEscapes(l, false).trim();
+      const isPager = isPagerMarker(t);
+      if (isPager) {
+        // Check if there are any non-empty content lines after this pager marker
+        let hasContentAfter = false;
+        for (let j = i + 1; j < lines.length; j++) {
+          const nextTrimmed = stripTerminalEscapes(lines[j], false).trim();
+          if (nextTrimmed !== '' && !isPagerMarker(nextTrimmed)) {
+            hasContentAfter = true;
+            break;
+          }
+        }
+        if (hasContentAfter) {
+          // Scrolled past: do not render this earlier pager marker
+          continue;
+        }
+        // Deduplicate consecutive pager marker lines (e.g. "---- More" followed by "----")
+        if (filteredLines.length > 0 && isPagerMarker(filteredLines[filteredLines.length - 1])) {
+          continue;
+        }
+      }
+      filteredLines.push(l);
+    }
+
+    if (filteredLines.length === 0) return null;
+
     return (
       <div className="font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
-        {lines.map((line, idx) => colorizeLine(line, idx))}
+        {filteredLines.map((line, idx) => colorizeLine(line, idx))}
       </div>
     );
   } catch (_err) {

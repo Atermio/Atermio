@@ -625,6 +625,11 @@ fn check_ssh_alive(session_id: String) -> bool {
 }
 
 #[tauri::command]
+fn check_ssh_session_is_switch(session_id: String) -> bool {
+    remote::is_ssh_session_switch(&session_id)
+}
+
+#[tauri::command]
 fn check_session_alive(session_id: String, session_type: String) -> bool {
     if session_type == "telnet" {
         remote::check_telnet_session_alive(&session_id)
@@ -1324,6 +1329,7 @@ pub fn run() {
             probe_switch_help,
             check_telnet_alive,
             check_ssh_alive,
+            check_ssh_session_is_switch,
             check_session_alive
         ])
         .run(tauri::generate_context!())

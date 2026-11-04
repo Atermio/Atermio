@@ -13,6 +13,15 @@ pub fn prewarm_remote_host_commands(sess: &crate::remote::RemoteSessionConfig) {
     if sess.session_type != "ssh" {
         return;
     }
+    // Network switch CLI appliances do not support Linux bash compgen
+    if crate::remote::is_ssh_session_switch(&sess.id) {
+        return;
+    }
+    if let Some(prompt) = crate::remote::get_telnet_session_prompt(&sess.id) {
+        if prompt.starts_with('<') || prompt.starts_with('[') {
+            return;
+        }
+    }
     let host = match sess.host.as_deref() {
         Some(h) if !h.is_empty() => h,
         _ => return,
@@ -1086,7 +1095,17 @@ pub fn complete_input(
     // 0. Live probe directly against remote network switch CLI (<10ms ultra-low latency)
     // Directly queries the connected hardware for complete, vendor-specific, dynamic keywords/parameters
     if let Some(sess) = session_opt {
-        if sess.session_type == "telnet" {
+        let is_switch_session = sess.session_type == "telnet" || {
+            if sess.session_type == "ssh" {
+                crate::remote::get_telnet_session_prompt(&sess.id)
+                    .map(|p| p.starts_with('<') || p.starts_with('['))
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        };
+
+        if is_switch_session {
             let prompt_opt = crate::remote::get_telnet_session_prompt(&sess.id);
             if let Some(live_cands) = crate::remote::probe_telnet_completion(&sess.id, before_cursor) {
                 if !live_cands.is_empty() {
