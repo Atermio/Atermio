@@ -40,6 +40,7 @@ pub struct ActiveDeviceSession {
     pub current_state: Arc<Mutex<ScreenState>>,
     pub active_stream_id: Arc<Mutex<Option<String>>>,
     pub is_alive: Arc<AtomicBool>,
+    pub active_cmd_id: Arc<AtomicU64>,
     pub host: String,
     pub port: u16,
     pub banner: Arc<Mutex<String>>,
@@ -72,6 +73,38 @@ impl DeviceSessionManager {
     /// Returns the last detected prompt string for the session.
     pub fn get_prompt(&self, id: &str) -> Option<String> {
         get_active_prompt(id)
+    }
+
+    /// Returns the currently active command ID (if awaiting input like Pager/Confirm/Password), or 0 if idle.
+    pub fn get_active_cmd_id(&self, id: &str) -> u64 {
+        let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(id).map(|s| s.active_cmd_id.load(Ordering::SeqCst)).unwrap_or(0)
+    }
+
+    /// Answers the currently active awaiting command (e.g. Pager space, Confirm Y/N, Password).
+    pub fn answer_active(
+        &self,
+        id: &str,
+        text: &str,
+        secret: bool,
+        submit: bool,
+    ) -> Result<(), String> {
+        let sess = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
+        };
+        let req_id = sess.active_cmd_id.load(Ordering::SeqCst);
+        let cmd_tx = sess.cmd_tx.clone();
+        let answer_cmd = Command::Answer {
+            id: req_id,
+            text: text.to_string(),
+            secret,
+            submit,
+        };
+        tokio::spawn(async move {
+            let _ = cmd_tx.send(answer_cmd).await;
+        });
+        Ok(())
     }
 
     /// Sends raw user keystrokes to the device session (for interactive terminal tabs).
@@ -236,6 +269,7 @@ impl DeviceSessionManager {
         let current_state = Arc::new(Mutex::new(ScreenState::Unknown { line: String::new() }));
         let active_stream_id = Arc::new(Mutex::new(None));
         let is_alive = Arc::new(AtomicBool::new(true));
+        let active_cmd_id = Arc::new(AtomicU64::new(0));
         let banner_text = Arc::new(Mutex::new(String::new()));
 
         // Select vendor profile based on session config hints
@@ -292,6 +326,7 @@ impl DeviceSessionManager {
             current_state: Arc::clone(&current_state),
             active_stream_id: Arc::clone(&active_stream_id),
             is_alive: Arc::clone(&is_alive),
+            active_cmd_id: Arc::clone(&active_cmd_id),
             host,
             port,
             banner: Arc::clone(&banner_text),
@@ -552,11 +587,11 @@ impl DeviceSessionManager {
         let mut rx = sess.broadcast_tx.subscribe();
         let _ = sess.cmd_tx.send(Command::SendRaw(cmd_to_send.into_bytes())).await;
 
-        let deadline = Instant::now() + Duration::from_millis(2000);
+        let deadline = Instant::now() + Duration::from_millis(2500);
         let mut help_lines = Vec::new();
 
         while Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            match tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
                 Ok(Ok(Event::Output(lines))) => {
                     for line in lines {
                         let t = line.trim();
@@ -572,23 +607,27 @@ impl DeviceSessionManager {
                             help_lines.push(line);
                         }
                     }
+                }
+                Ok(Ok(Event::State(ScreenState::PromptWithInput { .. })))
+                | Ok(Ok(Event::State(ScreenState::Prompt { .. }))) => {
                     if !help_lines.is_empty() {
                         break;
                     }
                 }
-                Ok(Ok(Event::State(ScreenState::Prompt { .. }))) => {
+                _ => {
                     if !help_lines.is_empty() {
                         break;
                     }
                 }
-                _ => {}
             }
         }
 
-        // Clean up probed text so device prompt buffer remains clean
-        let _ = sess.cmd_tx.send(Command::SendRaw(vec![0x15])).await;
+        // Clean up probed text so device prompt buffer remains clean:
+        // Send exact backspaces to erase the typed characters from the switch line buffer.
+        // (Do NOT send 0x15 as H3C Comware completely ignores it).
         let backspaces = vec![0x08; raw_trimmed.chars().count() + 1];
         let _ = sess.cmd_tx.send(Command::SendRaw(backspaces)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
 
         Ok(help_lines.join("\n"))
     }
@@ -617,20 +656,23 @@ impl DeviceSessionManager {
         *sess.active_stream_id.lock().unwrap() = Some(execution_id.to_string());
 
         let cmd_id = NEXT_CMD_ID.fetch_add(1, Ordering::SeqCst);
+        sess.active_cmd_id.store(cmd_id, Ordering::SeqCst);
         let mut rx = sess.broadcast_tx.subscribe();
 
         // Send Command::Run to the actor
-        sess.cmd_tx
+        if let Err(e) = sess
+            .cmd_tx
             .send(Command::Run {
                 id: cmd_id,
                 line: command.to_string(),
                 opts: RunOpts { auto_page: is_ai },
             })
             .await
-            .map_err(|e| {
-                *sess.active_stream_id.lock().unwrap() = None;
-                format!("Failed to dispatch command to session actor: {}", e)
-            })?;
+        {
+            sess.active_cmd_id.store(0, Ordering::SeqCst);
+            *sess.active_stream_id.lock().unwrap() = None;
+            return Err(format!("Failed to dispatch command to session actor: {}", e));
+        }
 
         let mut output_lines: Vec<String> = Vec::new();
         let cmd_tx_clone = sess.cmd_tx.clone();
@@ -694,7 +736,8 @@ impl DeviceSessionManager {
             }
         };
 
-        // Detach execution stream ID
+        // Detach execution stream ID and clear active cmd id
+        sess.active_cmd_id.store(0, Ordering::SeqCst);
         *sess.active_stream_id.lock().unwrap() = None;
         res
     }

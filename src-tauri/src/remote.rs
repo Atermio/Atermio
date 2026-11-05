@@ -45,7 +45,7 @@ pub fn is_network_device_session(sess: &RemoteSessionConfig) -> bool {
     if name_lower.contains("switch") || name_lower.contains("交换机") || name_lower.contains("router") || name_lower.contains("路由器") {
         return true;
     }
-    sess.ssh_algorithms.is_some()
+    false
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2474,6 +2474,17 @@ fn spawn_persistent_ssh_shell(
             ("Linux".to_string(), clean_hn)
         };
 
+        // When connected to a Linux/Unix server under PTY mode, disable echo to avoid leaking commands or scripts
+        if !is_real_switch {
+            let _ = switch_stdin.write_all(b"stty -echo 2>/dev/null\n").and_then(|_| switch_stdin.flush());
+            let drain_start = Instant::now();
+            while drain_start.elapsed() < Duration::from_millis(300) {
+                if sw_rx.recv_timeout(Duration::from_millis(30)).is_err() {
+                    break;
+                }
+            }
+        }
+
         return Ok(PersistentSshShell {
             child: switch_child,
             child_pid: switch_pid,
@@ -2630,6 +2641,29 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
         net_download_speed: "0.0 KB/s".to_string(),
         welcome_banner,
     })
+}
+
+/// Helper to detect and filter out leaked internal bash compound execution AST statements
+/// when an interactive PTY shell unexpectedly echoes commands.
+fn is_leaked_bash_wrapper_line(s: &str) -> bool {
+    let t = s.trim();
+    if t == ">" || t == "{" || t == "}" || t == "(" || t == ")" {
+        return true;
+    }
+    t.starts_with("> ")
+        || t.starts_with("export COLUMNS=")
+        || t.starts_with("export PYTHONUNBUFFERED=")
+        || t.starts_with("set -m")
+        || t.starts_with("set +m")
+        || t.starts_with("trap ':' INT QUIT")
+        || t.starts_with("history -s ")
+        || t.starts_with("__aiterm_")
+        || t.starts_with("while kill -0")
+        || t.starts_with("if LC_NUMERIC=C read")
+        || t.starts_with("if [ \"$__aiterm_")
+        || t.starts_with("wait $__aiterm_")
+        || (t.starts_with("cd '") && t.ends_with("2>/dev/null;"))
+        || t == "cd ~ 2>/dev/null;"
 }
 
 /// Executes command through persistent SSH interactive channel with streaming output
@@ -3054,7 +3088,12 @@ where
                         clean_lines.push(err_msg.to_string());
                         on_chunk(err_msg);
                     } else {
-                        if clean_lines.is_empty() && line.trim().is_empty() {
+                        let trimmed = line.trim();
+                        // Defense-in-depth: if remote shell had PTY echo enabled, filter out leaked bash compound AST script
+                        if is_leaked_bash_wrapper_line(trimmed) {
+                            continue;
+                        }
+                        if clean_lines.is_empty() && trimmed.is_empty() {
                             continue;
                         }
                         clean_lines.push(line.clone());
@@ -5221,26 +5260,10 @@ pub fn probe_switch_help(session_id: &str, current_input: &str) -> Result<String
                 std::thread::sleep(Duration::from_millis(30));
             }
 
-            // Safely clear the probe line on switch using backspaces (\x08) followed by \r\n on the empty line
-            let backspaces = vec![0x08u8; 80];
+            // Safely clear the probe line on switch using exact backspaces (\x08)
+            let backspaces = vec![0x08u8; cmd_to_send.chars().count() + 2];
             let _ = shell.stdin.write_all(&backspaces).and_then(|_| shell.stdin.flush());
-            std::thread::sleep(Duration::from_millis(35));
-
-            // Send \r on the empty line to reset switch to fresh prompt and flush all leftover bytes through the reader thread
-            let _ = shell.stdin.write_all(b"\r").and_then(|_| shell.stdin.flush());
-
-            // Drain until the fresh prompt arrives and channel is quiet
-            let drain_start = Instant::now();
-            while drain_start.elapsed() < Duration::from_millis(400) {
-                if let Ok(line) = shell.line_rx.recv_timeout(Duration::from_millis(35)) {
-                    let clean = apply_backspaces(&line);
-                    let t = clean.trim();
-                    if is_telnet_prompt(t) {
-                        shell.last_prompt = t.to_string();
-                        break;
-                    }
-                }
-            }
+            std::thread::sleep(Duration::from_millis(50));
             while shell.line_rx.try_recv().is_ok() {}
 
             raw_joined

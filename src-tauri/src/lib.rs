@@ -998,10 +998,23 @@ fn send_telnet_input(
     input: String,
 ) -> Result<(), String> {
     if device_state.has_session(&session_id) {
-        let is_stop = input == "\x03" || input == "PAGER_STOP" || input == "PAGER_QUIT";
+        let is_stop = input == "\x03" || input == "PAGER_STOP" || input == "PAGER_QUIT" || input == "q";
         if is_stop {
             return device_state.interrupt(&session_id);
         }
+        let active_id = device_state.get_active_cmd_id(&session_id);
+        if active_id > 0 {
+            let (answer_text, submit) = if input == " " || input == "AUTO_PAGE_ALL" {
+                (" ".to_string(), false)
+            } else if input == "\r" || input == "\r\n" || input == "\n" {
+                ("\r".to_string(), false)
+            } else {
+                let trimmed = input.trim_end_matches(&['\r', '\n'][..]);
+                (trimmed.to_string(), true)
+            };
+            return device_state.answer_active(&session_id, &answer_text, false, submit);
+        }
+
         let payload = if input == " " || input == "AUTO_PAGE_ALL" {
             b" ".to_vec()
         } else if input.ends_with('\r') || input.ends_with("\r\n") {

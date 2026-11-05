@@ -101,6 +101,43 @@ impl EventSink for TauriDeviceEventSink {
                         }
                     }
                 }
+                Event::NeedInput { state: ScreenState::Pager, .. } | Event::State(ScreenState::Pager) => {
+                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    if let Some(exec_id) = active_id {
+                        let _ = app.emit(
+                            "command-output-chunk",
+                            serde_json::json!({
+                                "execution_id": exec_id,
+                                "line": "---- More ----",
+                            }),
+                        );
+                    }
+                }
+                Event::NeedInput { state: ScreenState::Confirm { question, default }, .. } => {
+                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    if let Some(exec_id) = active_id {
+                        let def_str = default.map(|b| if b { " [Y/N](Y): " } else { " [Y/N](N): " }).unwrap_or(" [Y/N]: ");
+                        let _ = app.emit(
+                            "command-output-chunk",
+                            serde_json::json!({
+                                "execution_id": exec_id,
+                                "line": format!("{}{}", question, def_str),
+                            }),
+                        );
+                    }
+                }
+                Event::NeedInput { state: ScreenState::Password { .. }, .. } => {
+                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    if let Some(exec_id) = active_id {
+                        let _ = app.emit(
+                            "command-output-chunk",
+                            serde_json::json!({
+                                "execution_id": exec_id,
+                                "line": "Password: ",
+                            }),
+                        );
+                    }
+                }
                 _ => {}
             }
         }
