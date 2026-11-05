@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "id": "h3c-comware7-save-multistep-synthetic",
+  "meta": {
+    "vendor": "h3c",
+    "os": "comware7",
+    "transport": "ssh-pty",
+    "sanitized": true,
+    "synthetic": true,
+    "notes": "TRANSCRIBED sample 3. Three different prompt kinds in a row: confirm [Y/N], default-value input (Enter accepts), confirm again. None of the prompts ends with a newline. Replace with a real capture."
+  },
+  "setup": { "hostname": "SW-TEST-01" },
+  "events": [
+    { "t": 0, "dir": "rx", "text": "<SW-TEST-01>", "expect": { "state": "IDLE" } },
+    { "t": 1000, "dir": "tx", "text": "save\r" },
+    {
+      "t": 1040,
+      "dir": "rx",
+      "text": "save\r\nThe current configuration will be written to the device. Are you sure? [Y/N]:",
+      "expect": {
+        "state": "AWAIT_INPUT",
+        "kind": "confirm",
+        "cursor_line": "The current configuration will be written to the device. Are you sure? [Y/N]:"
+      }
+    },
+    { "t": 3000, "dir": "tx", "text": "y\r" },
+    {
+      "t": 3030,
+      "dir": "rx",
+      "text": "y\r\nPlease input the file name(*.cfg)[flash:/startup.cfg]\r\n(To leave the existing filename unchanged, press the enter key):",
+      "expect": {
+        "state": "AWAIT_INPUT",
+        "kind": "default_value",
+        "cursor_line": "(To leave the existing filename unchanged, press the enter key):"
+      }
+    },
+    { "t": 5000, "dir": "tx", "text": "\r" },
+    {
+      "t": 5030,
+      "dir": "rx",
+      "text": "\r\nflash:/startup.cfg exists, overwrite? [Y/N]:",
+      "expect": {
+        "state": "AWAIT_INPUT",
+        "kind": "confirm",
+        "cursor_line": "flash:/startup.cfg exists, overwrite? [Y/N]:"
+      }
+    },
+    { "t": 6000, "dir": "tx", "text": "y\r" },
+    { "t": 6040, "dir": "rx", "text": "y\r\nValidating file. Please wait...\r\n" },
+    {
+      "t": 7900,
+      "dir": "rx",
+      "text": "Saved the current configuration to mainboard device successfully.\r\n<SW-TEST-01>",
+      "expect": { "state": "IDLE", "prompt": "<SW-TEST-01>" }
+    }
+  ],
+  "final": { "exit_state": "IDLE" }
+}

@@ -53,3 +53,6 @@ Thumbs.db
 *.njsproj
 *.sln
 *.sw?
+
+# Test
+# replaykit/ is now part of the project codebase

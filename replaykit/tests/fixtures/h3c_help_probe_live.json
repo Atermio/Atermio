@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "id": "h3c-comware7-help-probe-live",
+  "meta": {
+    "vendor": "h3c",
+    "os": "comware7",
+    "transport": "telnet",
+    "cols": 80,
+    "rows": 24,
+    "device": "H3C-S5560",
+    "sw_version": "Comware v7",
+    "captured": "2026-11-04",
+    "sanitized": true,
+    "notes": "LIVE capture of keyword probe 'dis cu?'. Prompt redrawn without CRLF."
+  },
+  "setup": {
+    "hostname": "SW-TEST-01",
+    "state": "IDLE"
+  },
+  "events": [
+    {
+      "t": 0,
+      "dir": "tx",
+      "text": "dis cu?"
+    },
+    {
+      "t": 17,
+      "dir": "rx",
+      "text": "di"
+    },
+    {
+      "t": 17,
+      "dir": "rx",
+      "text": "s"
+    },
+    {
+      "t": 17,
+      "dir": "rx",
+      "text": " "
+    },
+    {
+      "t": 18,
+      "dir": "rx",
+      "text": "cu"
+    },
+    {
+      "t": 31,
+      "dir": "rx",
+      "text": "?\r\u0000"
+    },
+    {
+      "t": 31,
+      "dir": "rx",
+      "text": "\r\n"
+    },
+    {
+      "t": 60,
+      "dir": "rx",
+      "text": "  current-configuration  Current configuration"
+    },
+    {
+      "t": 60,
+      "dir": "rx",
+      "text": "\r\u0000\r\n\r\u0000\r\n"
+    },
+    {
+      "t": 68,
+      "dir": "rx",
+      "text": "<SW-TEST-01>dis cu"
+    }
+  ]
+}

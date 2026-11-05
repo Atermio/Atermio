@@ -1,0 +1,11 @@
+[package]
+name = "replaykit"
+version = "0.1.0"
+edition = "2021"
+# async fn in traits (AFIT) needs 1.75+
+rust-version = "1.75"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vt100 = "=0.18.1"

@@ -26,6 +26,26 @@ pub struct RemoteSessionConfig {
     pub parity: Option<String>,
     #[serde(default)]
     pub ssh_algorithms: Option<String>,
+    #[serde(default)]
+    pub device_type: Option<String>,
+}
+
+/// Helper to determine if a session targets a network switch/router appliance rather than standard Linux server.
+pub fn is_network_device_session(sess: &RemoteSessionConfig) -> bool {
+    if let Some(ref dt) = sess.device_type {
+        let dt_lower = dt.to_lowercase();
+        if dt_lower.contains("switch") || dt_lower.contains("router") || dt_lower.contains("network") {
+            return true;
+        }
+        if dt_lower.contains("server") || dt_lower.contains("linux") {
+            return false;
+        }
+    }
+    let name_lower = sess.name.to_lowercase();
+    if name_lower.contains("switch") || name_lower.contains("交换机") || name_lower.contains("router") || name_lower.contains("路由器") {
+        return true;
+    }
+    sess.ssh_algorithms.is_some()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2110,184 +2130,187 @@ fn spawn_persistent_ssh_shell(
     jump_host: Option<&str>,
     initial_cwd: Option<&str>,
     ssh_algorithms: Option<&str>,
+    is_switch_hint: bool,
 ) -> Result<PersistentSshShell, String> {
-    // =========================================================================
-    // Phase 1: Standard Linux / Unix Server connection (uses -T and bootstrap exec bash)
-    // =========================================================================
-    let bootstrap_cmd = "export TERM=xterm-256color; export PYTHONUNBUFFERED=1; (exec bash --norc --noprofile -s 2>&1 || exec sh -s 2>&1)";
-    let (mut child, temp_askpass_file) = spawn_ssh_child_process(
-        host,
-        port,
-        user,
-        password,
-        key_path,
-        jump_host,
-        ssh_algorithms,
-        false, // use -T: disables PTY echo completely for Linux AST execution
-        Some(bootstrap_cmd),
-    )?;
+    if !is_switch_hint {
+        // =========================================================================
+        // Phase 1: Standard Linux / Unix Server connection (uses -T and bootstrap exec bash)
+        // =========================================================================
+        let bootstrap_cmd = "export TERM=xterm-256color; export PYTHONUNBUFFERED=1; (exec bash --norc --noprofile -s 2>&1 || exec sh -s 2>&1)";
+        let (mut child, temp_askpass_file) = spawn_ssh_child_process(
+            host,
+            port,
+            user,
+            password,
+            key_path,
+            jump_host,
+            ssh_algorithms,
+            false, // use -T: disables PTY echo completely for Linux AST execution
+            Some(bootstrap_cmd),
+        )?;
 
-    let child_pid = child.id();
-    let mut stdin = child.stdin.take().ok_or("Failed to open SSH stdin pipe")?;
-    let stdout = child.stdout.take().ok_or("Failed to open SSH stdout pipe")?;
-    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
-    let line_tx_out = line_tx.clone();
+        let child_pid = child.id();
+        let mut stdin = child.stdin.take().ok_or("Failed to open SSH stdin pipe")?;
+        let stdout = child.stdout.take().ok_or("Failed to open SSH stdout pipe")?;
+        let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+        let line_tx_out = line_tx.clone();
 
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut buf = Vec::new();
-        let mut byte = [0u8; 1];
-        while let Ok(1) = reader.read(&mut byte) {
-            let b = byte[0];
-            if b == b'\n' || b == b'\r' {
-                if !buf.is_empty() {
-                    let l = String::from_utf8_lossy(&buf).to_string();
-                    buf.clear();
-                    if line_tx_out.send(l).is_err() {
-                        break;
-                    }
-                }
-            } else {
-                buf.push(b);
-            }
-        }
-        if !buf.is_empty() {
-            let _ = line_tx_out.send(String::from_utf8_lossy(&buf).to_string());
-        }
-    });
-
-    if let Some(err_pipe) = child.stderr.take() {
-        let line_tx_err = line_tx.clone();
         std::thread::spawn(move || {
-            let reader = std::io::BufReader::new(err_pipe);
-            for line_res in reader.lines() {
-                match line_res {
-                    Ok(err_line) => {
-                        let t = err_line.trim();
-                        if !t.is_empty()
-                            && !t.starts_with("Warning: Permanently added")
-                            && !t.contains("to the list of known hosts")
-                        {
-                            if line_tx_err.send(format!("__AITERMINAL_SSH_ERR__\t{}", t)).is_err() {
-                                break;
-                            }
+            use std::io::Read;
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while let Ok(1) = reader.read(&mut byte) {
+                let b = byte[0];
+                if b == b'\n' || b == b'\r' {
+                    if !buf.is_empty() {
+                        let l = String::from_utf8_lossy(&buf).to_string();
+                        buf.clear();
+                        if line_tx_out.send(l).is_err() {
+                            break;
                         }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-    }
-
-    // Send Linux environment initialization and ready handshake probe
-    let cd_init = match initial_cwd {
-        Some(dir) if !dir.trim().is_empty() && dir.trim() != "~" => {
-            let escaped = dir.trim().replace('\'', "'\\''");
-            format!("cd '{}' 2>/dev/null;\n", escaped)
-        }
-        _ => String::new(),
-    };
-    let init_script = format!(
-        "shopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
-        cd_init
-    );
-    let _ = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush());
-
-    let wait_start = Instant::now();
-    let mut ssh_errors: Vec<String> = Vec::new();
-    let mut banner_lines: Vec<String> = Vec::new();
-    let mut ready = false;
-    let mut init_hostname: Option<String> = None;
-    let mut init_os_name: Option<String> = None;
-    let mut init_os_kernel: Option<String> = None;
-
-    while wait_start.elapsed() < Duration::from_millis(8000) {
-        match line_rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(line) => {
-                let trimmed = line.trim();
-                if trimmed == "__AITERMINAL_SHELL_READY__" || trimmed.starts_with("__AITERMINAL_SHELL_READY__\t") {
-                    if let Some(rest) = trimmed.strip_prefix("__AITERMINAL_SHELL_READY__\t") {
-                        let parts: Vec<&str> = rest.split('\t').collect();
-                        if let Some(hn) = parts.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                            init_hostname = Some(hn.to_string());
-                        }
-                        if let Some(os) = parts.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                            init_os_name = Some(os.to_string());
-                        }
-                        if let Some(kern) = parts.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                            init_os_kernel = Some(kern.to_string());
-                        }
-                    }
-                    ready = true;
-                    break;
-                } else if let Some(err_msg) = line.strip_prefix("__AITERMINAL_SSH_ERR__\t") {
-                    let is_auth_failure = err_msg.to_lowercase().contains("permission denied")
-                        || err_msg.to_lowercase().contains("authentication failed");
-                    ssh_errors.push(err_msg.to_string());
-                    if is_auth_failure {
-                        break;
                     }
                 } else {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        banner_lines.push(line);
+                    buf.push(b);
+                }
+            }
+            if !buf.is_empty() {
+                let _ = line_tx_out.send(String::from_utf8_lossy(&buf).to_string());
+            }
+        });
+
+        if let Some(err_pipe) = child.stderr.take() {
+            let line_tx_err = line_tx.clone();
+            std::thread::spawn(move || {
+                let reader = std::io::BufReader::new(err_pipe);
+                for line_res in reader.lines() {
+                    match line_res {
+                        Ok(err_line) => {
+                            let t = err_line.trim();
+                            if !t.is_empty()
+                                && !t.starts_with("Warning: Permanently added")
+                                && !t.contains("to the list of known hosts")
+                            {
+                                if line_tx_err.send(format!("__AITERMINAL_SSH_ERR__\t{}", t)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(Some(_status)) = child.try_wait() {
-                    // Process exited immediately (e.g. switch rejected exec command)
-                    break;
-                }
-                continue;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            });
         }
-    }
 
-    if ready {
-        let welcome_banner = if banner_lines.is_empty() {
-            None
-        } else {
-            Some(banner_lines.join("\n").trim().to_string())
+        // Send Linux environment initialization and ready handshake probe
+        let cd_init = match initial_cwd {
+            Some(dir) if !dir.trim().is_empty() && dir.trim() != "~" => {
+                let escaped = dir.trim().replace('\'', "'\\''");
+                format!("cd '{}' 2>/dev/null;\n", escaped)
+            }
+            _ => String::new(),
         };
+        let init_script = format!(
+            "shopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
+            cd_init
+        );
+        let _ = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush());
 
-        return Ok(PersistentSshShell {
-            child,
-            child_pid,
-            stdin,
-            line_rx,
-            askpass_file: temp_askpass_file,
-            hostname: init_hostname,
-            os_name: init_os_name,
-            os_kernel: init_os_kernel,
-            welcome_banner,
-            alive: true,
-            is_switch: false,
-            last_prompt: String::new(),
-        });
-    }
+        let wait_start = Instant::now();
+        let mut ssh_errors: Vec<String> = Vec::new();
+        let mut banner_lines: Vec<String> = Vec::new();
+        let mut ready = false;
+        let mut init_hostname: Option<String> = None;
+        let mut init_os_name: Option<String> = None;
+        let mut init_os_kernel: Option<String> = None;
 
-    // Clean up Phase 1 resources
-    let _ = child.kill();
-    std::thread::spawn(move || {
-        kill_pid_tree(child_pid);
-    });
-    if let Some(ref p) = temp_askpass_file {
-        if p.is_dir() {
-            let _ = std::fs::remove_dir_all(p);
-        } else {
-            let _ = std::fs::remove_file(p);
+        while wait_start.elapsed() < Duration::from_millis(8000) {
+            match line_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    if trimmed == "__AITERMINAL_SHELL_READY__" || trimmed.starts_with("__AITERMINAL_SHELL_READY__\t") {
+                        if let Some(rest) = trimmed.strip_prefix("__AITERMINAL_SHELL_READY__\t") {
+                            let parts: Vec<&str> = rest.split('\t').collect();
+                            if let Some(hn) = parts.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                init_hostname = Some(hn.to_string());
+                            }
+                            if let Some(os) = parts.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                init_os_name = Some(os.to_string());
+                            }
+                            if let Some(kern) = parts.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                init_os_kernel = Some(kern.to_string());
+                            }
+                        }
+                        ready = true;
+                        break;
+                    } else if let Some(err_msg) = line.strip_prefix("__AITERMINAL_SSH_ERR__\t") {
+                        let is_auth_failure = err_msg.to_lowercase().contains("permission denied")
+                            || err_msg.to_lowercase().contains("authentication failed");
+                        ssh_errors.push(err_msg.to_string());
+                        if is_auth_failure {
+                            break;
+                        }
+                    } else {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            banner_lines.push(line);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(_status)) = child.try_wait() {
+                        // Process exited immediately (e.g. switch rejected exec command)
+                        break;
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
-    }
 
-    // If authentication failed on Phase 1, return error immediately
-    if ssh_errors.iter().any(|e| {
-        let el = e.to_lowercase();
-        el.contains("permission denied") || el.contains("authentication failed")
-    }) {
-        return Err(format!("SSH connection failed: {}", ssh_errors.join("; ")));
+        if ready {
+            let welcome_banner = if banner_lines.is_empty() {
+                None
+            } else {
+                Some(banner_lines.join("\n").trim().to_string())
+            };
+
+            return Ok(PersistentSshShell {
+                child,
+                child_pid,
+                stdin,
+                line_rx,
+                askpass_file: temp_askpass_file,
+                hostname: init_hostname,
+                os_name: init_os_name,
+                os_kernel: init_os_kernel,
+                welcome_banner,
+                alive: true,
+                is_switch: false,
+                last_prompt: String::new(),
+            });
+        }
+
+        // Clean up Phase 1 resources
+        let _ = child.kill();
+        std::thread::spawn(move || {
+            kill_pid_tree(child_pid);
+        });
+        if let Some(ref p) = temp_askpass_file {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+
+        // If authentication failed on Phase 1, return error immediately
+        if ssh_errors.iter().any(|e| {
+            let el = e.to_lowercase();
+            el.contains("permission denied") || el.contains("authentication failed")
+        }) {
+            return Err(format!("SSH connection failed: {}", ssh_errors.join("; ")));
+        }
     }
 
     // =========================================================================
@@ -2477,9 +2500,6 @@ fn spawn_persistent_ssh_shell(
     if !sw_errors.is_empty() {
         return Err(format!("SSH connection failed: {}", sw_errors.join("; ")));
     }
-    if !ssh_errors.is_empty() {
-        return Err(format!("SSH connection failed: {}", ssh_errors.join("; ")));
-    }
     Err("SSH handshake timed out, please verify network and credentials.".to_string())
 }
 
@@ -2527,6 +2547,7 @@ pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
 
     let host = sess.host.as_deref().unwrap_or("127.0.0.1");
     let port = sess.port.unwrap_or(22);
+    let is_switch_hint = is_network_device_session(sess);
     if let Ok(shell) = spawn_persistent_ssh_shell(
         host,
         port,
@@ -2536,6 +2557,7 @@ pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
         sess.jump_host.as_deref(),
         None,
         sess.ssh_algorithms.as_deref(),
+        is_switch_hint,
     ) {
         {
             let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2552,6 +2574,7 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
 
     let host = sess.host.as_deref().unwrap_or("127.0.0.1");
     let port = sess.port.unwrap_or(22);
+    let is_switch_hint = is_network_device_session(sess);
     let new_shell = spawn_persistent_ssh_shell(
         host,
         port,
@@ -2561,6 +2584,7 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
         sess.jump_host.as_deref(),
         cwd,
         sess.ssh_algorithms.as_deref(),
+        is_switch_hint,
     )?;
 
     let detected_hn = new_shell.hostname.clone();
@@ -2630,6 +2654,7 @@ where
                 Arc::clone(existing)
             } else {
                 drop(guard);
+                let is_switch_hint = is_network_device_session(sess);
                 let new_shell = spawn_persistent_ssh_shell(
                     host,
                     port,
@@ -2639,6 +2664,7 @@ where
                     sess.jump_host.as_deref(),
                     cwd,
                     sess.ssh_algorithms.as_deref(),
+                    is_switch_hint,
                 )?;
                 let arc = Arc::new(Mutex::new(new_shell));
                 let mut guard2 = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
