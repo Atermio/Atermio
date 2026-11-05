@@ -153,6 +153,15 @@ async fn test_live_h3c_switch_device_session() {
                                     submit: true,
                                 }).await.unwrap();
                             }
+                            ScreenState::Pager => {
+                                println!("-> Got PAGER NeedInput! Answering with ' '");
+                                cmd_tx.send(Command::Answer {
+                                    id: *id,
+                                    text: " ".into(),
+                                    secret: false,
+                                    submit: false,
+                                }).await.unwrap();
+                            }
                             _ => {
                                 println!("-> Unhandled NeedInput state: {:?}", state);
                             }
@@ -161,12 +170,12 @@ async fn test_live_h3c_switch_device_session() {
                     Event::Ready { prompt } => {
                         println!("[EVENT] Session is Ready! Prompt: {prompt}");
                         ready = true;
-                        // 1. First command: display version
-                        println!("-> Running command: display version");
+                        // 1. First command: display current-configuration with manual paging
+                        println!("-> Running command: display current-configuration (manual paging)");
                         cmd_tx.send(Command::Run {
                             id: 100,
-                            line: "display version".into(),
-                            opts: RunOpts::default(),
+                            line: "display current-configuration".into(),
+                            opts: RunOpts { auto_page: false },
                         }).await.unwrap();
                     }
                     Event::Output(lines) => {

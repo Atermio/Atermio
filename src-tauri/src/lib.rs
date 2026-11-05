@@ -992,7 +992,7 @@ fn cancel_telnet_command(
 }
 
 #[tauri::command]
-fn send_telnet_input(
+async fn send_telnet_input(
     device_state: State<'_, DeviceSessionManager>,
     session_id: String,
     input: String,

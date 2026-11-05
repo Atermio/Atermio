@@ -94,16 +94,24 @@ impl DeviceSessionManager {
             guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
         };
         let req_id = sess.active_cmd_id.load(Ordering::SeqCst);
-        let cmd_tx = sess.cmd_tx.clone();
-        let answer_cmd = Command::Answer {
+        let cmd = Command::Answer {
             id: req_id,
             text: text.to_string(),
             secret,
             submit,
         };
-        tokio::spawn(async move {
-            let _ = cmd_tx.send(answer_cmd).await;
-        });
+        if sess.cmd_tx.try_send(cmd).is_err() {
+            let cmd_tx = sess.cmd_tx.clone();
+            let answer_cmd = Command::Answer {
+                id: req_id,
+                text: text.to_string(),
+                secret,
+                submit,
+            };
+            tauri::async_runtime::spawn(async move {
+                let _ = cmd_tx.send(answer_cmd).await;
+            });
+        }
         Ok(())
     }
 
@@ -114,11 +122,14 @@ impl DeviceSessionManager {
             guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
         };
 
-        let cmd_tx = sess.cmd_tx.clone();
-        let payload = data.to_vec();
-        tokio::spawn(async move {
-            let _ = cmd_tx.send(Command::SendRaw(payload)).await;
-        });
+        let cmd = Command::SendRaw(data.to_vec());
+        if sess.cmd_tx.try_send(cmd).is_err() {
+            let cmd_tx = sess.cmd_tx.clone();
+            let payload = data.to_vec();
+            tauri::async_runtime::spawn(async move {
+                let _ = cmd_tx.send(Command::SendRaw(payload)).await;
+            });
+        }
 
         Ok(())
     }
@@ -137,16 +148,24 @@ impl DeviceSessionManager {
             guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
         };
 
-        let cmd_tx = sess.cmd_tx.clone();
-        let answer_cmd = Command::Answer {
+        let cmd = Command::Answer {
             id: req_id,
             text: text.to_string(),
             secret,
             submit,
         };
-        tokio::spawn(async move {
-            let _ = cmd_tx.send(answer_cmd).await;
-        });
+        if sess.cmd_tx.try_send(cmd).is_err() {
+            let cmd_tx = sess.cmd_tx.clone();
+            let answer_cmd = Command::Answer {
+                id: req_id,
+                text: text.to_string(),
+                secret,
+                submit,
+            };
+            tauri::async_runtime::spawn(async move {
+                let _ = cmd_tx.send(answer_cmd).await;
+            });
+        }
 
         Ok(())
     }
@@ -158,10 +177,12 @@ impl DeviceSessionManager {
             guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
         };
 
-        let cmd_tx = sess.cmd_tx.clone();
-        tokio::spawn(async move {
-            let _ = cmd_tx.send(Command::Interrupt).await;
-        });
+        if sess.cmd_tx.try_send(Command::Interrupt).is_err() {
+            let cmd_tx = sess.cmd_tx.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = cmd_tx.send(Command::Interrupt).await;
+            });
+        }
 
         Ok(())
     }
@@ -173,10 +194,12 @@ impl DeviceSessionManager {
             guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
         };
 
-        let cmd_tx = sess.cmd_tx.clone();
-        tokio::spawn(async move {
-            let _ = cmd_tx.send(Command::Resize { cols, rows }).await;
-        });
+        if sess.cmd_tx.try_send(Command::Resize { cols, rows }).is_err() {
+            let cmd_tx = sess.cmd_tx.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = cmd_tx.send(Command::Resize { cols, rows }).await;
+            });
+        }
 
         Ok(())
     }
@@ -191,10 +214,12 @@ impl DeviceSessionManager {
         if let Some(sess) = opt_sess {
             sess.is_alive.store(false, Ordering::SeqCst);
             sess.is_logged_in.store(false, Ordering::SeqCst);
-            let cmd_tx = sess.cmd_tx.clone();
-            tokio::spawn(async move {
-                let _ = cmd_tx.send(Command::Close).await;
-            });
+            if sess.cmd_tx.try_send(Command::Close).is_err() {
+                let cmd_tx = sess.cmd_tx.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = cmd_tx.send(Command::Close).await;
+                });
+            }
         }
     }
 
