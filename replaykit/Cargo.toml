@@ -8,4 +8,6 @@ rust-version = "1.75"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# pinned: engine relies on on_scroll + capture APIs verified against 0.18.1
 vt100 = "=0.18.1"
+encoding_rs = "0.8"

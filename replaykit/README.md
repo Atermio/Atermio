@@ -86,3 +86,20 @@ Pipeline: `Transport.read -> TelnetFilter.feed -> (data -> ScreenEngine, replies
 * Prompt learning: `seed_hostname()` or two sightings with `activity=true` in between. A known host makes `<h>`, `[h-view]`, `h(config)#` known. Provisional prompts carry `learned:false`: a DeviceSession should not send commands on them blindly after a long silence.
 * Finding from the real `save` fixture: third prompt kind `(To leave the existing filename unchanged, press the enter key):` is `Input{default:""}`.
 * Limits: a multi-line question is classified from the cursor line only; localisation lists (Chinese etc.) are minimal; `Unknown` means "keep waiting", never "send".
+
+## Phase 3: `session.rs`, `profile.rs`, `charset.rs`
+
+`DeviceSession<T: Transport, C: CommandSource, E: EventSink>`; `run()` is a plain `async fn` (no runtime dependency, no `select!`).
+Tokio wiring (business layer): implement `CommandSource::try_recv` over `mpsc::Receiver::try_recv` and `EventSink::send` over `Sender::try_send`/`send` (return `false` when closed), then `tokio::spawn(async move { s.run().await })`.
+`poll_ms` (default 20) is the command latency; every loop turn is one `Transport::read(poll_ms)`.
+
+* **Commands**: `SendRaw`, `Run{id,line,opts}`, `Answer{id,text,secret,submit}`, `Interrupt`, `Resize`, `Close`. `id 0` is reserved for login questions before the first prompt.
+* **Events**: `Output`, `State` (on change), `Bell`, `Ready`, `NeedInput{id,state}`, `Done{id,lines,end_prompt,outcome,truncated}`, `Diag`, `Closed`.
+* **Run**: clear pending input (vendor chain, one step per quiet point, a slow device gets `clear_step_wait_ms`) -> send -> auto-page / `NeedInput` / wait -> `Done` when a prompt is back AND the device reacted (data arrived and the echo line was committed). Outcomes: Completed, TimedOut, Interrupted, ClearFailed, Rejected (CR/LF in line or id 0), PageLimit, Closed.
+* **Queueing**: runs are serialized; `SendRaw` during a run is held until it ends; `Interrupt` preempts.
+* **Answers**: `submit:false` for single-key answers (no Enter). A secret answer is written and never copied into an event.
+* **EOF** is a quiet point: what is on screen is final (prompt + close completes the run).
+* `SessionConfig::auto_disable_paging` runs the profile's paging-disable commands silently (`Diag` only) after the first prompt.
+* `VendorProfile::{h3c,huawei,cisco,linux}`: clear chain, pager keys, paging-disable, backspace byte. No Ctrl-K on H3C/Huawei; Ctrl-X not in the chain until a capture confirms it.
+* `charset.rs`: streaming GBK/UTF-8 -> UTF-8 (split multibyte chars safe).
+* Not in this step: login retry policy, `startup_timeout`, per-command `idle_timeout` override, output rate limiting for the sink (the sink decides), OSC 133 markers.

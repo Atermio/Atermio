@@ -14,9 +14,12 @@
 //!   DeviceSession actor (state machine)                            [Phase 3]
 //! ```
 
+pub mod charset;
 pub mod chunking;
 pub mod engine;
 pub mod fixture;
+pub mod profile;
+pub mod session;
 pub mod recorder;
 pub mod classify;
 pub mod replay;
