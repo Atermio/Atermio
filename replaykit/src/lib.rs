@@ -18,11 +18,15 @@ pub mod chunking;
 pub mod engine;
 pub mod fixture;
 pub mod recorder;
+pub mod classify;
 pub mod replay;
+pub mod telnet;
 pub mod testutil;
 pub mod transport;
 
 pub use chunking::ChunkSpec;
+pub use classify::{Classifier, ScreenState};
+pub use telnet::{TelnetConfig, TelnetFilter};
 pub use engine::{Diagnostics, ScreenEngine, Snapshot};
 pub use fixture::{Dir, Event, Expect, Fixture, FixtureError, Meta};
 pub use recorder::RecordingTransport;

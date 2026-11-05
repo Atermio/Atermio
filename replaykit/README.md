@@ -76,3 +76,13 @@ Checklist before committing a capture: remove `synthetic`, set `device` / `sw_ve
 * vt100 0.18.1 quirk found by tests: growing the grid with scrollback 0 inserts blank rows at the top and moves the cursor down. `resize` re-fingerprints for this.
 * Not handled (by design): rewrites of already committed rows by cursor-up redraws produce a second emission of the changed row; alt screen output is dropped.
 * Input must be UTF-8 after the IAC filter and decoder. Split multibyte chars / split ESC are fine.
+
+## Phase 2, step 2: `telnet.rs` + `classify.rs`
+
+Pipeline: `Transport.read -> TelnetFilter.feed -> (data -> ScreenEngine, replies -> Transport.write_all) -> Classifier.observe(snapshot, activity)`.
+
+* `TelnetFilter`: streaming IAC state machine, `CR NUL -> CR`, `IAC IAC`, SB/SE (bounded), answers TTYPE / NAWS / ECHO / SGA, refuses the rest, never answers a state it is already in. `set_window()` returns NAWS bytes. `encode_outgoing()` for tx (IAC doubling, `CR -> CR NUL`). Replies must go to the wire, never to the screen.
+* `Classifier`: `Prompt / PromptWithInput / Pager / Confirm{default} / Input{default} / Password / Login / AnyKey / FullScreen / Unknown`. Rule order is documented at the top of `classify.rs`. Known prompts are matched BEFORE suffix rules, so typed text cannot look like a password/confirm request.
+* Prompt learning: `seed_hostname()` or two sightings with `activity=true` in between. A known host makes `<h>`, `[h-view]`, `h(config)#` known. Provisional prompts carry `learned:false`: a DeviceSession should not send commands on them blindly after a long silence.
+* Finding from the real `save` fixture: third prompt kind `(To leave the existing filename unchanged, press the enter key):` is `Input{default:""}`.
+* Limits: a multi-line question is classified from the cursor line only; localisation lists (Chinese etc.) are minimal; `Unknown` means "keep waiting", never "send".
