@@ -887,6 +887,12 @@ pub fn clean_switch_final_output(raw_output: &str, trimmed_cmd: &str) -> String 
 
 /// Retrieves the last detected prompt string for a live Telnet or SSH Switch session
 pub fn get_telnet_session_prompt(session_id: &str) -> Option<String> {
+    if let Some(prompt) = crate::device::manager::get_active_prompt(session_id) {
+        if !prompt.is_empty() {
+            return Some(prompt);
+        }
+    }
+
     {
         let guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prompt) = guard.as_ref()

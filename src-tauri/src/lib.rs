@@ -1,9 +1,11 @@
 pub mod ai;
 pub mod completion;
+pub mod device;
 pub mod pty;
 pub mod remote;
 
 use ai::{AiEngine, AiSuggestion, ExecutionReview, RiskLevel};
+use device::DeviceSessionManager;
 use pty::{PtyManager, SpawnPtyOptions};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -27,8 +29,16 @@ fn log_debug(msg: String) {
 }
 
 #[tauri::command]
-fn write_pty(state: State<'_, PtyManager>, id: String, data: String) -> Result<(), String> {
-    state.write(&id, &data)
+fn write_pty(
+    pty_state: State<'_, PtyManager>,
+    device_state: State<'_, DeviceSessionManager>,
+    id: String,
+    data: String,
+) -> Result<(), String> {
+    if device_state.has_session(&id) {
+        return device_state.send_raw(&id, data.as_bytes());
+    }
+    pty_state.write(&id, &data)
 }
 
 /// Safely wraps a string into POSIX shell single-quoted literal
@@ -383,17 +393,28 @@ fn show_main_window(app: AppHandle) {
 
 #[tauri::command]
 fn resize_pty(
-    state: State<'_, PtyManager>,
+    pty_state: State<'_, PtyManager>,
+    device_state: State<'_, DeviceSessionManager>,
     id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    state.resize(&id, cols, rows)
+    if device_state.has_session(&id) {
+        return device_state.resize(&id, cols, rows);
+    }
+    pty_state.resize(&id, cols, rows)
 }
 
 #[tauri::command]
-fn close_pty(state: State<'_, PtyManager>, id: String) -> Result<(), String> {
-    state.close(&id)
+fn close_pty(
+    pty_state: State<'_, PtyManager>,
+    device_state: State<'_, DeviceSessionManager>,
+    id: String,
+) -> Result<(), String> {
+    if device_state.has_session(&id) {
+        device_state.close_session(&id);
+    }
+    pty_state.close(&id)
 }
 
 #[tauri::command]
@@ -610,12 +631,26 @@ async fn get_tab_completions(
 
 #[allow(dead_code)]
 #[tauri::command]
-fn probe_switch_help(session_id: String, current_input: String) -> Result<String, String> {
-    remote::probe_switch_help(&session_id, &current_input)
+async fn probe_switch_help(
+    device_state: State<'_, DeviceSessionManager>,
+    session_id: String,
+    current_input: String,
+) -> Result<String, String> {
+    if device_state.has_session(&session_id) {
+        return device_state.probe_help(&session_id, &current_input).await;
+    }
+    tokio::task::spawn_blocking(move || {
+        remote::probe_switch_help(&session_id, &current_input)
+    })
+    .await
+    .map_err(|e| format!("Switch help probe task failed: {}", e))?
 }
 
 #[tauri::command]
-fn check_telnet_alive(session_id: String) -> bool {
+fn check_telnet_alive(device_state: State<'_, DeviceSessionManager>, session_id: String) -> bool {
+    if device_state.has_session(&session_id) {
+        return device_state.is_alive(&session_id);
+    }
     remote::check_telnet_session_alive(&session_id)
 }
 
@@ -630,8 +665,15 @@ fn check_ssh_session_is_switch(session_id: String) -> bool {
 }
 
 #[tauri::command]
-fn check_session_alive(session_id: String, session_type: String) -> bool {
+fn check_session_alive(
+    device_state: State<'_, DeviceSessionManager>,
+    session_id: String,
+    session_type: String,
+) -> bool {
     if session_type == "telnet" {
+        if device_state.has_session(&session_id) {
+            return device_state.is_alive(&session_id);
+        }
         remote::check_telnet_session_alive(&session_id)
     } else if session_type == "ssh" {
         remote::check_ssh_session_alive(&session_id)
@@ -649,6 +691,7 @@ fn list_serial_ports() -> Result<Vec<String>, String> {
 async fn execute_session_command(
     app: AppHandle,
     state: State<'_, CommandManager>,
+    device_state: State<'_, DeviceSessionManager>,
     session: Option<remote::RemoteSessionConfig>,
     execution_id: Option<String>,
     command: String,
@@ -688,12 +731,45 @@ async fn execute_session_command(
                 });
             }
             "telnet" => {
-                let sess_clone = sess.clone();
                 let exec_id = execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let is_ai = is_ai_triggered.unwrap_or(false);
+
+                // 1. If device session is already registered in DeviceSessionManager, execute through it
+                if device_state.has_session(&sess.id) {
+                    let state_inner = state.inner().clone();
+                    let exec_id_clone = exec_id.clone();
+                    return device_state
+                        .execute_command(
+                            &sess.id,
+                            &exec_id,
+                            &command,
+                            is_ai,
+                            move || state_inner.is_cancelled(&exec_id_clone),
+                        )
+                        .await;
+                }
+
+                // 2. Otherwise auto-connect and execute through DeviceSessionManager
+                let connect_res = device_state.connect_telnet(app.clone(), sess, None).await;
+                if connect_res.is_ok() && device_state.has_session(&sess.id) {
+                    let state_inner = state.inner().clone();
+                    let exec_id_clone = exec_id.clone();
+                    return device_state
+                        .execute_command(
+                            &sess.id,
+                            &exec_id,
+                            &command,
+                            is_ai,
+                            move || state_inner.is_cancelled(&exec_id_clone),
+                        )
+                        .await;
+                }
+
+                // 3. Fallback to legacy runner if connection could not be established via manager
+                let sess_clone = sess.clone();
                 let exec_id_for_cleanup = exec_id.clone();
                 let state_inner = state.inner().clone();
                 let app_for_telnet = app.clone();
-                let is_ai = is_ai_triggered.unwrap_or(false);
 
                 let res = tokio::task::spawn_blocking(move || {
                     let id_emit = exec_id.clone();
@@ -881,42 +957,69 @@ async fn check_host_port_reachable(
 
 #[tauri::command]
 async fn connect_telnet_session(
+    app: AppHandle,
+    device_state: State<'_, DeviceSessionManager>,
     session: remote::RemoteSessionConfig,
     language: Option<String>,
 ) -> Result<remote::TelnetConnectResult, String> {
-    tokio::task::spawn_blocking(move || {
-        remote::connect_telnet_session(&session, language.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Telnet connect execution error: {}", e))?
+    device_state
+        .connect_telnet(app, &session, language.as_deref())
+        .await
 }
 
 #[tauri::command]
 async fn send_telnet_login_credential(
+    device_state: State<'_, DeviceSessionManager>,
     session_id: String,
     input_text: String,
     stage: String,
     language: Option<String>,
 ) -> Result<remote::TelnetAuthResult, String> {
-    tokio::task::spawn_blocking(move || {
-        remote::send_telnet_login_credential(&session_id, &input_text, &stage, language.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Telnet auth execution error: {}", e))?
+    device_state
+        .send_telnet_login_credential(&session_id, &input_text, &stage, language.as_deref())
+        .await
 }
 
 #[tauri::command]
-fn cancel_telnet_command(session_id: String) -> Result<(), String> {
+fn cancel_telnet_command(
+    device_state: State<'_, DeviceSessionManager>,
+    session_id: String,
+) -> Result<(), String> {
+    if device_state.has_session(&session_id) {
+        return device_state.interrupt(&session_id);
+    }
     remote::cancel_telnet_command(&session_id)
 }
 
 #[tauri::command]
-fn send_telnet_input(session_id: String, input: String) -> Result<(), String> {
+fn send_telnet_input(
+    device_state: State<'_, DeviceSessionManager>,
+    session_id: String,
+    input: String,
+) -> Result<(), String> {
+    if device_state.has_session(&session_id) {
+        let is_stop = input == "\x03" || input == "PAGER_STOP" || input == "PAGER_QUIT";
+        if is_stop {
+            return device_state.interrupt(&session_id);
+        }
+        let payload = if input == " " || input == "AUTO_PAGE_ALL" {
+            b" ".to_vec()
+        } else if input.ends_with('\r') || input.ends_with("\r\n") {
+            input.into_bytes()
+        } else {
+            format!("{}\r", input).into_bytes()
+        };
+        return device_state.send_raw(&session_id, &payload);
+    }
     remote::send_telnet_input(&session_id, &input)
 }
 
 #[tauri::command]
-fn close_telnet_session(session_id: String) -> Result<(), String> {
+fn close_telnet_session(
+    device_state: State<'_, DeviceSessionManager>,
+    session_id: String,
+) -> Result<(), String> {
+    device_state.close_session(&session_id);
     remote::close_telnet_session(&session_id);
     Ok(())
 }
@@ -1228,6 +1331,7 @@ pub fn run() {
     log_debug("[RUST RUN] Entered run()!".to_string());
     let pty_manager = PtyManager::new();
     let command_manager = CommandManager::new();
+    let device_manager = DeviceSessionManager::new();
 
     // Pre-warm local persistent PowerShell / Bash channel and Tab completion cache on startup
     std::thread::spawn(|| {
@@ -1287,6 +1391,7 @@ pub fn run() {
         })
         .manage(pty_manager)
         .manage(command_manager)
+        .manage(device_manager)
         .invoke_handler(tauri::generate_handler![
             log_debug,
             spawn_pty,

@@ -1,0 +1,701 @@
+use std::collections::HashMap;
+use std::net::ToSocketAddrs;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use replaykit::classify::ScreenState;
+use replaykit::profile::VendorProfile;
+use replaykit::session::{
+    Command, DeviceSession, Event, Outcome, RunOpts, SessionConfig,
+};
+use replaykit::telnet::TelnetConfig;
+use tauri::AppHandle;
+use tokio::sync::{broadcast, mpsc};
+
+use crate::device::channel::{TauriDeviceEventSink, TokioCommandSource};
+use crate::device::transport::TokioTcpTransport;
+use crate::remote::{RemoteSessionConfig, TelnetAuthResult, TelnetConnectResult};
+use crate::CommandOutputResult;
+
+static NEXT_CMD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Global registry of active network device sessions.
+static GLOBAL_SESSIONS: LazyLock<Mutex<HashMap<String, Arc<ActiveDeviceSession>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Returns the last prompt recorded for an active device session, if one exists.
+pub fn get_active_prompt(session_id: &str) -> Option<String> {
+    let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(session_id).and_then(|s| s.last_prompt.lock().unwrap().clone())
+}
+
+/// Represents an active, managed network device session running the DeviceSession actor.
+pub struct ActiveDeviceSession {
+    pub session_id: String,
+    pub cmd_tx: mpsc::Sender<Command>,
+    pub broadcast_tx: broadcast::Sender<Event>,
+    pub last_prompt: Arc<Mutex<Option<String>>>,
+    pub is_logged_in: Arc<AtomicBool>,
+    pub current_state: Arc<Mutex<ScreenState>>,
+    pub active_stream_id: Arc<Mutex<Option<String>>>,
+    pub is_alive: Arc<AtomicBool>,
+    pub host: String,
+    pub port: u16,
+    pub banner: Arc<Mutex<String>>,
+    _task_handle: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone, Default)]
+pub struct DeviceSessionManager;
+
+impl DeviceSessionManager {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Checks if a session with the given ID exists and is still alive.
+    pub fn has_session(&self, id: &str) -> bool {
+        let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.get(id) {
+            sess.is_alive.load(Ordering::SeqCst)
+        } else {
+            false
+        }
+    }
+
+    /// Checks whether the underlying connection is alive.
+    pub fn is_alive(&self, id: &str) -> bool {
+        self.has_session(id)
+    }
+
+    /// Returns the last detected prompt string for the session.
+    pub fn get_prompt(&self, id: &str) -> Option<String> {
+        get_active_prompt(id)
+    }
+
+    /// Sends raw user keystrokes to the device session (for interactive terminal tabs).
+    pub fn send_raw(&self, id: &str, data: &[u8]) -> Result<(), String> {
+        let sess = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
+        };
+
+        let cmd_tx = sess.cmd_tx.clone();
+        let payload = data.to_vec();
+        tokio::spawn(async move {
+            let _ = cmd_tx.send(Command::SendRaw(payload)).await;
+        });
+
+        Ok(())
+    }
+
+    /// Answers an interactive NeedInput prompt.
+    pub fn answer(
+        &self,
+        id: &str,
+        req_id: u64,
+        text: &str,
+        secret: bool,
+        submit: bool,
+    ) -> Result<(), String> {
+        let sess = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
+        };
+
+        let cmd_tx = sess.cmd_tx.clone();
+        let answer_cmd = Command::Answer {
+            id: req_id,
+            text: text.to_string(),
+            secret,
+            submit,
+        };
+        tokio::spawn(async move {
+            let _ = cmd_tx.send(answer_cmd).await;
+        });
+
+        Ok(())
+    }
+
+    /// Sends an interrupt (Ctrl+C) to cancel any running command.
+    pub fn interrupt(&self, id: &str) -> Result<(), String> {
+        let sess = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
+        };
+
+        let cmd_tx = sess.cmd_tx.clone();
+        tokio::spawn(async move {
+            let _ = cmd_tx.send(Command::Interrupt).await;
+        });
+
+        Ok(())
+    }
+
+    /// Resizes the virtual terminal window and issues NAWS window negotiation if applicable.
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let sess = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(id).cloned().ok_or_else(|| format!("Session '{}' not found", id))?
+        };
+
+        let cmd_tx = sess.cmd_tx.clone();
+        tokio::spawn(async move {
+            let _ = cmd_tx.send(Command::Resize { cols, rows }).await;
+        });
+
+        Ok(())
+    }
+
+    /// Closes and cleans up a device session.
+    pub fn close_session(&self, id: &str) {
+        let opt_sess = {
+            let mut guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(id)
+        };
+
+        if let Some(sess) = opt_sess {
+            sess.is_alive.store(false, Ordering::SeqCst);
+            sess.is_logged_in.store(false, Ordering::SeqCst);
+            let cmd_tx = sess.cmd_tx.clone();
+            tokio::spawn(async move {
+                let _ = cmd_tx.send(Command::Close).await;
+            });
+        }
+    }
+
+    /// Establishes or retrieves a Telnet session using the DeviceSession actor.
+    pub async fn connect_telnet(
+        &self,
+        app: AppHandle,
+        sess_cfg: &RemoteSessionConfig,
+        language: Option<&str>,
+    ) -> Result<TelnetConnectResult, String> {
+        let session_id = sess_cfg.id.clone();
+        let host = sess_cfg.host.as_deref().unwrap_or("127.0.0.1").to_string();
+        let port = sess_cfg.port.unwrap_or(23);
+
+        // Check if an existing healthy session is already established
+        {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&session_id) {
+                if existing.is_alive.load(Ordering::SeqCst) && existing.is_logged_in.load(Ordering::SeqCst) {
+                    let banner = existing.banner.lock().unwrap().clone();
+                    let prompt = existing.last_prompt.lock().unwrap().clone();
+                    return Ok(TelnetConnectResult {
+                        banner,
+                        is_logged_in: true,
+                        prompt,
+                        needs_user: false,
+                        needs_password: false,
+                        error: None,
+                    });
+                }
+            }
+        }
+
+        // Clean up any stale dead session
+        self.close_session(&session_id);
+
+        let is_zh = language.map(|l| l.starts_with("zh")).unwrap_or(false);
+        let addr_str = format!("{}:{}", host, port);
+        let socket_addrs: Vec<std::net::SocketAddr> = addr_str
+            .to_socket_addrs()
+            .map_err(|e| format!("Failed to resolve {}: {}", addr_str, e))?
+            .collect();
+
+        if socket_addrs.is_empty() {
+            return Err(if is_zh {
+                format!("主机 '{}' 未解析到有效 IP 地址", host)
+            } else {
+                format!("Host '{}' has no resolved IP address", host)
+            });
+        }
+
+        let stream = tokio::time::timeout(
+            Duration::from_millis(4000),
+            tokio::net::TcpStream::connect(&socket_addrs[0]),
+        )
+        .await
+        .map_err(|_| {
+            if is_zh {
+                format!("连接超时 (4000ms): 目标主机未响应 [{}]", addr_str)
+            } else {
+                format!("Connection timeout (4000ms): host unresponsive [{}]", addr_str)
+            }
+        })?
+        .map_err(|e| format!("TCP connection failed: {}", e))?;
+
+        let transport = TokioTcpTransport::new(stream);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
+        let (broadcast_tx, mut initial_rx) = broadcast::channel::<Event>(256);
+
+        let last_prompt = Arc::new(Mutex::new(None));
+        let is_logged_in = Arc::new(AtomicBool::new(false));
+        let current_state = Arc::new(Mutex::new(ScreenState::Unknown { line: String::new() }));
+        let active_stream_id = Arc::new(Mutex::new(None));
+        let is_alive = Arc::new(AtomicBool::new(true));
+        let banner_text = Arc::new(Mutex::new(String::new()));
+
+        // Select vendor profile based on session config hints
+        let profile = if let Some(ref dt) = sess_cfg.device_type {
+            VendorProfile::by_name(dt).unwrap_or_else(VendorProfile::h3c)
+        } else {
+            let name_lower = sess_cfg.name.to_lowercase();
+            if name_lower.contains("huawei") || name_lower.contains("vrp") {
+                VendorProfile::huawei()
+            } else if name_lower.contains("cisco") || name_lower.contains("ios") {
+                VendorProfile::cisco()
+            } else if name_lower.contains("linux") {
+                VendorProfile::linux()
+            } else {
+                VendorProfile::h3c()
+            }
+        };
+
+        let mut cfg = SessionConfig::new(profile);
+        cfg.hostname_hint = Some(host.clone());
+        cfg.telnet = Some(TelnetConfig::default());
+        cfg.rows = 24;
+        cfg.cols = 80;
+        cfg.ask_settle_ms = 40;
+        cfg.startup_timeout_ms = 12_000;
+
+        let source = TokioCommandSource::new(cmd_rx);
+        let sink = TauriDeviceEventSink::new(
+            session_id.clone(),
+            Some(app.clone()),
+            Arc::clone(&last_prompt),
+            Arc::clone(&is_logged_in),
+            Arc::clone(&current_state),
+            Arc::clone(&active_stream_id),
+            broadcast_tx.clone(),
+        );
+
+        let mut session = DeviceSession::new(transport, source, sink, cfg);
+        let is_alive_clone = Arc::clone(&is_alive);
+        let is_logged_in_clone = Arc::clone(&is_logged_in);
+
+        let task_handle = tokio::spawn(async move {
+            let _ = session.run().await;
+            is_alive_clone.store(false, Ordering::SeqCst);
+            is_logged_in_clone.store(false, Ordering::SeqCst);
+        });
+
+        let active_session = Arc::new(ActiveDeviceSession {
+            session_id: session_id.clone(),
+            cmd_tx: cmd_tx.clone(),
+            broadcast_tx: broadcast_tx.clone(),
+            last_prompt: Arc::clone(&last_prompt),
+            is_logged_in: Arc::clone(&is_logged_in),
+            current_state: Arc::clone(&current_state),
+            active_stream_id: Arc::clone(&active_stream_id),
+            is_alive: Arc::clone(&is_alive),
+            host,
+            port,
+            banner: Arc::clone(&banner_text),
+            _task_handle: task_handle,
+        });
+
+        {
+            let mut guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(session_id.clone(), Arc::clone(&active_session));
+        }
+
+        // Automated initial authentication sequence
+        let user_opt = sess_cfg.user.clone().filter(|u| !u.trim().is_empty());
+        let pass_opt = sess_cfg.password.clone().filter(|p| !p.trim().is_empty());
+
+        let timeout_deadline = Instant::now() + Duration::from_secs(12);
+        let mut banner_lines = Vec::new();
+
+        while Instant::now() < timeout_deadline {
+            match tokio::time::timeout(Duration::from_millis(300), initial_rx.recv()).await {
+                Ok(Ok(ev)) => match ev {
+                    Event::Output(lines) => {
+                        banner_lines.extend(lines);
+                    }
+                    Event::NeedInput { id, state } => {
+                        match state {
+                            ScreenState::Login { .. } => {
+                                if let Some(ref u) = user_opt {
+                                    let _ = cmd_tx.send(Command::Answer {
+                                        id,
+                                        text: u.clone(),
+                                        secret: false,
+                                        submit: true,
+                                    }).await;
+                                } else {
+                                    let banner = banner_lines.join("\n");
+                                    *banner_text.lock().unwrap() = banner.clone();
+                                    return Ok(TelnetConnectResult {
+                                        banner,
+                                        is_logged_in: false,
+                                        prompt: None,
+                                        needs_user: true,
+                                        needs_password: false,
+                                        error: None,
+                                    });
+                                }
+                            }
+                            ScreenState::Password { .. } => {
+                                if let Some(ref p) = pass_opt {
+                                    let _ = cmd_tx.send(Command::Answer {
+                                        id,
+                                        text: p.clone(),
+                                        secret: true,
+                                        submit: true,
+                                    }).await;
+                                } else {
+                                    let banner = banner_lines.join("\n");
+                                    *banner_text.lock().unwrap() = banner.clone();
+                                    return Ok(TelnetConnectResult {
+                                        banner,
+                                        is_logged_in: false,
+                                        prompt: None,
+                                        needs_user: false,
+                                        needs_password: true,
+                                        error: None,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Event::Ready { prompt } => {
+                        let banner = banner_lines.join("\n");
+                        *banner_text.lock().unwrap() = banner.clone();
+                        return Ok(TelnetConnectResult {
+                            banner,
+                            is_logged_in: true,
+                            prompt: Some(prompt),
+                            needs_user: false,
+                            needs_password: false,
+                            error: None,
+                        });
+                    }
+                    Event::Closed(reason) => {
+                        return Err(format!("Telnet session closed during startup: {:?}", reason));
+                    }
+                    _ => {}
+                },
+                Ok(Err(_)) => {
+                    // Channel lagged or closed
+                    break;
+                }
+                Err(_) => {
+                    // Receive timed out, continue checking deadline
+                }
+            }
+        }
+
+        // If loop finished without Ready: check if we got a prompt
+        if is_logged_in.load(Ordering::SeqCst) {
+            let banner = banner_lines.join("\n");
+            *banner_text.lock().unwrap() = banner.clone();
+            let prompt = last_prompt.lock().unwrap().clone();
+            Ok(TelnetConnectResult {
+                banner,
+                is_logged_in: true,
+                prompt,
+                needs_user: false,
+                needs_password: false,
+                error: None,
+            })
+        } else {
+            let banner = banner_lines.join("\n");
+            *banner_text.lock().unwrap() = banner.clone();
+            Ok(TelnetConnectResult {
+                banner,
+                is_logged_in: false,
+                prompt: None,
+                needs_user: user_opt.is_none(),
+                needs_password: pass_opt.is_none(),
+                error: Some(if is_zh {
+                    "登录认证超时或凭证不正确".to_string()
+                } else {
+                    "Login authentication timed out or invalid credentials".to_string()
+                }),
+            })
+        }
+    }
+
+    /// Handles credential submission for interactive username / password prompts.
+    pub async fn send_telnet_login_credential(
+        &self,
+        session_id: &str,
+        input_text: &str,
+        stage: &str,
+        language: Option<&str>,
+    ) -> Result<TelnetAuthResult, String> {
+        let sess = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(session_id).cloned().ok_or_else(|| {
+                let is_zh = language.map(|l| l.starts_with("zh")).unwrap_or(false);
+                if is_zh {
+                    format!("会话 '{}' 不存在或已断开", session_id)
+                } else {
+                    format!("Session '{}' not found or disconnected", session_id)
+                }
+            })?
+        };
+
+        let mut rx = sess.broadcast_tx.subscribe();
+        let is_secret = stage == "password";
+
+        sess.cmd_tx
+            .send(Command::Answer {
+                id: 0,
+                text: input_text.to_string(),
+                secret: is_secret,
+                submit: true,
+            })
+            .await
+            .map_err(|e| format!("Failed to deliver credential: {}", e))?;
+
+        let timeout_deadline = Instant::now() + Duration::from_secs(8);
+        let mut output_lines = Vec::new();
+
+        while Instant::now() < timeout_deadline {
+            match tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+                Ok(Ok(ev)) => match ev {
+                    Event::Output(lines) => {
+                        output_lines.extend(lines);
+                    }
+                    Event::NeedInput { state, .. } => match state {
+                        ScreenState::Password { .. } => {
+                            return Ok(TelnetAuthResult {
+                                output: output_lines.join("\n"),
+                                is_logged_in: false,
+                                prompt: None,
+                                needs_password: true,
+                                error: None,
+                            });
+                        }
+                        ScreenState::Login { .. } => {
+                            let is_zh = language.map(|l| l.starts_with("zh")).unwrap_or(false);
+                            return Ok(TelnetAuthResult {
+                                output: output_lines.join("\n"),
+                                is_logged_in: false,
+                                prompt: None,
+                                needs_password: false,
+                                error: Some(if is_zh {
+                                    "用户名或密码错误，请重新输入".to_string()
+                                } else {
+                                    "Incorrect username or password, please try again".to_string()
+                                }),
+                            });
+                        }
+                        _ => {}
+                    },
+                    Event::Ready { prompt } => {
+                        return Ok(TelnetAuthResult {
+                            output: output_lines.join("\n"),
+                            is_logged_in: true,
+                            prompt: Some(prompt),
+                            needs_password: false,
+                            error: None,
+                        });
+                    }
+                    Event::Closed(reason) => {
+                        return Err(format!("Session closed: {:?}", reason));
+                    }
+                    _ => {}
+                },
+                Ok(Err(_)) => break,
+                Err(_) => {}
+            }
+        }
+
+        if sess.is_logged_in.load(Ordering::SeqCst) {
+            let prompt = sess.last_prompt.lock().unwrap().clone();
+            Ok(TelnetAuthResult {
+                output: output_lines.join("\n"),
+                is_logged_in: true,
+                prompt,
+                needs_password: false,
+                error: None,
+            })
+        } else {
+            let is_zh = language.map(|l| l.starts_with("zh")).unwrap_or(false);
+            Ok(TelnetAuthResult {
+                output: output_lines.join("\n"),
+                is_logged_in: false,
+                prompt: None,
+                needs_password: false,
+                error: Some(if is_zh {
+                    "认证超时，未收到有效设备响应".to_string()
+                } else {
+                    "Authentication timeout: no valid response from device".to_string()
+                }),
+            })
+        }
+    }
+
+    /// Queries interactive CLI command autocomplete help ('?') on the remote device without submitting a newline.
+    pub async fn probe_help(&self, session_id: &str, current_input: &str) -> Result<String, String> {
+        let sess = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(session_id).cloned().ok_or_else(|| {
+                format!("Active device session '{}' not found", session_id)
+            })?
+        };
+
+        let raw_trimmed = current_input.trim_end_matches('？');
+        let cmd_to_send = if raw_trimmed.ends_with('?') {
+            raw_trimmed.to_string()
+        } else {
+            format!("{}?", raw_trimmed)
+        };
+
+        let mut rx = sess.broadcast_tx.subscribe();
+        let _ = sess.cmd_tx.send(Command::SendRaw(cmd_to_send.into_bytes())).await;
+
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        let mut help_lines = Vec::new();
+
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Ok(Event::Output(lines))) => {
+                    for line in lines {
+                        let t = line.trim();
+                        if !t.is_empty()
+                            && (line.starts_with(' ')
+                                || line.starts_with('\t')
+                                || t.contains("  ")
+                                || t.starts_with('%')
+                                || t.starts_with('(')
+                                || t.starts_with('^')
+                                || t == "<cr>")
+                        {
+                            help_lines.push(line);
+                        }
+                    }
+                    if !help_lines.is_empty() {
+                        break;
+                    }
+                }
+                Ok(Ok(Event::State(ScreenState::Prompt { .. }))) => {
+                    if !help_lines.is_empty() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Clean up probed text so device prompt buffer remains clean
+        let _ = sess.cmd_tx.send(Command::SendRaw(vec![0x15])).await;
+        let backspaces = vec![0x08; raw_trimmed.chars().count() + 1];
+        let _ = sess.cmd_tx.send(Command::SendRaw(backspaces)).await;
+
+        Ok(help_lines.join("\n"))
+    }
+
+    /// Executes a command on the active device session with streaming chunks and cancellation.
+    pub async fn execute_command<C>(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        command: &str,
+        is_ai: bool,
+        is_cancelled: C,
+    ) -> Result<CommandOutputResult, String>
+    where
+        C: Fn() -> bool + Send + 'static,
+    {
+        let start = Instant::now();
+        let sess = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(session_id).cloned().ok_or_else(|| {
+                format!("Active device session '{}' not found", session_id)
+            })?
+        };
+
+        // Attach active stream execution_id for command-output-chunk emission
+        *sess.active_stream_id.lock().unwrap() = Some(execution_id.to_string());
+
+        let cmd_id = NEXT_CMD_ID.fetch_add(1, Ordering::SeqCst);
+        let mut rx = sess.broadcast_tx.subscribe();
+
+        // Send Command::Run to the actor
+        sess.cmd_tx
+            .send(Command::Run {
+                id: cmd_id,
+                line: command.to_string(),
+                opts: RunOpts { auto_page: is_ai },
+            })
+            .await
+            .map_err(|e| {
+                *sess.active_stream_id.lock().unwrap() = None;
+                format!("Failed to dispatch command to session actor: {}", e)
+            })?;
+
+        let mut output_lines: Vec<String> = Vec::new();
+        let cmd_tx_clone = sess.cmd_tx.clone();
+
+        let res = loop {
+            if is_cancelled() {
+                let _ = cmd_tx_clone.send(Command::Interrupt).await;
+            }
+
+            match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(ev)) => match ev {
+                    Event::Output(lines) => {
+                        output_lines.extend(lines);
+                    }
+                    Event::Done {
+                        id,
+                        outcome,
+                        lines,
+                        end_prompt,
+                        ..
+                    } if id == cmd_id => {
+                        let final_lines = if lines.is_empty() {
+                            output_lines
+                        } else {
+                            lines
+                        };
+
+                        let (exit_code, stderr) = match outcome {
+                            Outcome::Completed => (0, String::new()),
+                            Outcome::Interrupted => (130, "^C".to_string()),
+                            Outcome::TimedOut => (124, "Command execution timed out".to_string()),
+                            Outcome::ClearFailed => (1, "Failed to clear pending input buffer".to_string()),
+                            Outcome::Rejected => (2, "Command line was rejected".to_string()),
+                            Outcome::PageLimit => (0, String::new()),
+                            Outcome::Closed => (1, "Connection closed by remote device".to_string()),
+                        };
+
+                        let stdout = final_lines.join("\n");
+                        let hostname = end_prompt.or_else(|| sess.last_prompt.lock().unwrap().clone());
+
+                        break Ok(CommandOutputResult {
+                            stdout,
+                            stderr,
+                            exit_code,
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            cwd: None,
+                            hostname,
+                        });
+                    }
+                    Event::Closed(reason) => {
+                        break Err(format!("Device session disconnected during execution: {:?}", reason));
+                    }
+                    _ => {}
+                },
+                Ok(Err(_)) => {
+                    // Buffer lagged or closed
+                }
+                Err(_) => {
+                    // Receive timeout, check cancellation on next iteration
+                }
+            }
+        };
+
+        // Detach execution stream ID
+        *sess.active_stream_id.lock().unwrap() = None;
+        res
+    }
+}
