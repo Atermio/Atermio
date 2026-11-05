@@ -145,10 +145,19 @@ async fn test_live_h3c_switch_device_session() {
                                 }).await.unwrap();
                             }
                             ScreenState::Confirm { default, question } => {
-                                println!("-> Answering Confirm (question={:?}, default={:?}) with 'N'", question, default);
+                                println!("-> Answering Confirm (question={:?}, default={:?}) with 'Y'", question, default);
                                 cmd_tx.send(Command::Answer {
                                     id: *id,
-                                    text: "N".into(),
+                                    text: "Y".into(),
+                                    secret: false,
+                                    submit: true,
+                                }).await.unwrap();
+                            }
+                            ScreenState::Input { label, default } => {
+                                println!("-> Got INPUT NeedInput (label={:?}, default={:?}), answering with empty submit (Enter)", label, default);
+                                cmd_tx.send(Command::Answer {
+                                    id: *id,
+                                    text: "".into(),
                                     secret: false,
                                     submit: true,
                                 }).await.unwrap();
@@ -179,7 +188,7 @@ async fn test_live_h3c_switch_device_session() {
                         }).await.unwrap();
                     }
                     Event::Output(lines) => {
-                        println!("[EVENT] Output chunk: {} lines", lines.len());
+                        println!("[EVENT] Output chunk: {} lines -> {:?}", lines.len(), lines);
                     }
                     Event::Done { id, outcome, lines, end_prompt, .. } => {
                         println!("[EVENT] Command Done (id={}, outcome={:?}, end_prompt={:?}, lines={})", id, outcome, end_prompt, lines.len());

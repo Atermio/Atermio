@@ -998,7 +998,10 @@ async fn send_telnet_input(
     input: String,
 ) -> Result<(), String> {
     if device_state.has_session(&session_id) {
-        let is_stop = input == "\x03" || input == "PAGER_STOP" || input == "PAGER_QUIT" || input == "q";
+        if input == "STOP_AUTO_PAGE" {
+            return Ok(());
+        }
+        let is_stop = input == "\x03" || input == "PAGER_STOP" || input == "PAGER_QUIT";
         if is_stop {
             return device_state.interrupt(&session_id);
         }

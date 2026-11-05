@@ -101,7 +101,7 @@ impl EventSink for TauriDeviceEventSink {
                         }
                     }
                 }
-                Event::NeedInput { state: ScreenState::Pager, .. } | Event::State(ScreenState::Pager) => {
+                Event::NeedInput { state: ScreenState::Pager, .. } => {
                     let active_id = self.active_stream_id.lock().unwrap().clone();
                     if let Some(exec_id) = active_id {
                         let _ = app.emit(
@@ -116,24 +116,76 @@ impl EventSink for TauriDeviceEventSink {
                 Event::NeedInput { state: ScreenState::Confirm { question, default }, .. } => {
                     let active_id = self.active_stream_id.lock().unwrap().clone();
                     if let Some(exec_id) = active_id {
-                        let def_str = default.map(|b| if b { " [Y/N](Y): " } else { " [Y/N](N): " }).unwrap_or(" [Y/N]: ");
+                        let q = question.trim_end();
+                        let line = if q.ends_with(':') || q.ends_with('：') || q.ends_with('?') {
+                            format!("{} ", q)
+                        } else {
+                            let def_str = default.map(|b| if b { " [Y/N](Y): " } else { " [Y/N](N): " }).unwrap_or(" [Y/N]: ");
+                            format!("{}{}", q, def_str)
+                        };
                         let _ = app.emit(
                             "command-output-chunk",
                             serde_json::json!({
                                 "execution_id": exec_id,
-                                "line": format!("{}{}", question, def_str),
+                                "line": line,
                             }),
                         );
                     }
                 }
-                Event::NeedInput { state: ScreenState::Password { .. }, .. } => {
+                Event::NeedInput { state: ScreenState::Input { label, default }, .. } => {
+                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    if let Some(exec_id) = active_id {
+                        let l = label.trim_end();
+                        let line = if l.ends_with(':') || l.ends_with('：') || l.ends_with('?') {
+                            format!("{} ", l)
+                        } else if !default.is_empty() {
+                            format!("{}[{}]: ", l, default)
+                        } else {
+                            format!("{}: ", l)
+                        };
+                        let _ = app.emit(
+                            "command-output-chunk",
+                            serde_json::json!({
+                                "execution_id": exec_id,
+                                "line": line,
+                            }),
+                        );
+                    }
+                }
+                Event::NeedInput { state: ScreenState::Password { label }, .. } => {
+                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    if let Some(exec_id) = active_id {
+                        let prompt = if label.is_empty() { "Password: ".to_string() } else { format!("{} ", label.trim_end()) };
+                        let _ = app.emit(
+                            "command-output-chunk",
+                            serde_json::json!({
+                                "execution_id": exec_id,
+                                "line": prompt,
+                            }),
+                        );
+                    }
+                }
+                Event::NeedInput { state: ScreenState::Login { label }, .. } => {
+                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    if let Some(exec_id) = active_id {
+                        let prompt = if label.is_empty() { "login: ".to_string() } else { format!("{} ", label.trim_end()) };
+                        let _ = app.emit(
+                            "command-output-chunk",
+                            serde_json::json!({
+                                "execution_id": exec_id,
+                                "line": prompt,
+                            }),
+                        );
+                    }
+                }
+                Event::NeedInput { state: ScreenState::AnyKey, .. } => {
                     let active_id = self.active_stream_id.lock().unwrap().clone();
                     if let Some(exec_id) = active_id {
                         let _ = app.emit(
                             "command-output-chunk",
                             serde_json::json!({
                                 "execution_id": exec_id,
-                                "line": "Password: ",
+                                "line": "Press any key to continue...",
                             }),
                         );
                     }

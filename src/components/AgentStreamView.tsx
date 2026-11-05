@@ -529,10 +529,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
             basePrev = lines.join('\n');
           }
+          let cleanIncoming = incoming;
+          const prevNonEmpty = basePrev.split('\n').filter((l: string) => l.trim().length > 0).pop()?.trim();
+          if (prevNonEmpty) {
+            const incomingLines = cleanIncoming.split('\n');
+            const firstInc = incomingLines[0]?.trim();
+            if (firstInc && (firstInc === prevNonEmpty || firstInc.replace(/\s+/g, '') === prevNonEmpty.replace(/\s+/g, ''))) {
+              cleanIncoming = incomingLines.slice(1).join('\n');
+            }
+          }
           const isPromptContinuation = /[:：?？]\s*$/.test(basePrev) || /\b(?:\[y\/n\]|\(y\/n\)|\[yes\/no\]|\(yes\/no\))\s*$/i.test(basePrev);
           const nextOut = basePrev
-            ? (isPromptContinuation ? `${basePrev}${basePrev.endsWith(' ') ? '' : ' '}${incoming}` : `${basePrev.endsWith('\n') ? basePrev : `${basePrev}\n`}${incoming}`)
-            : incoming;
+            ? (!cleanIncoming
+                ? basePrev
+                : isPromptContinuation
+                ? `${basePrev}${basePrev.endsWith(' ') ? '' : ' '}${cleanIncoming}`
+                : `${basePrev.endsWith('\n') ? basePrev : `${basePrev}\n`}${cleanIncoming}`)
+            : cleanIncoming;
           return {
             ...b,
             data: {
@@ -751,8 +764,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return { type: 'username' as const, prompt: lastLine };
     }
 
-    // Explicit interactive query prompts ending with ':' with known keywords (e.g. Please input the file name...:, [flash:/startup.cfg]:, modulus[default = 1024]:)
-    if (lastLine.endsWith(':') || lastLine.endsWith('：')) {
+    // Explicit interactive query prompts ending with ':', '：', or containing bracketed defaults like [flash:/startup.cfg]
+    if (
+      lastLine.endsWith(':') ||
+      lastLine.endsWith('：') ||
+      /\[.*\]$/.test(lastLine) ||
+      /\(.*\)$/.test(lastLine)
+    ) {
       if (
         !lastLine.startsWith('%') &&
         (
