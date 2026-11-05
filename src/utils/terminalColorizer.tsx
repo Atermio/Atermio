@@ -754,7 +754,11 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     line.includes('无法将') ||
     line.includes('找不到路径') ||
     line.includes('拒绝访问') ||
-    line.includes('Permission denied')
+    line.includes('Permission denied') ||
+    line.includes('Unrecognized command') ||
+    line.includes('Ambiguous command') ||
+    line.includes('Incomplete command') ||
+    line.includes('Invalid input')
   ) {
     return (
       <div key={index} className="text-rose-400 leading-relaxed font-mono whitespace-pre-wrap break-all select-text">
@@ -897,7 +901,7 @@ export function cleanPagerLine(line: string): string {
   return res;
 }
 
-export function renderTerminalColorizedOutput(output: string): React.ReactNode {
+export function renderTerminalColorizedOutput(output: string, isSwitch?: boolean): React.ReactNode {
   if (!output) return null;
   try {
     const cleanBackspaces = applyBackspaces(output);
@@ -940,7 +944,13 @@ export function renderTerminalColorizedOutput(output: string): React.ReactNode {
     // previous pagination pauses that have been scrolled past must not remain in the output.
     const filteredLines: string[] = [];
     for (let i = 0; i < lines.length; i++) {
-      const l = lines[i];
+      let l = lines[i];
+      // On network switch appliances, the switch computes error caret position assuming 0 spaces after prompt.
+      // Since the UI renders a cosmetic space between the prompt and command, offset the caret line by +1 space
+      // to achieve 100% exact character alignment under the invalid token.
+      if (isSwitch && /^\s+\^\s*$/.test(l)) {
+        l = ` ${l}`;
+      }
       const t = stripTerminalEscapes(l, false).trim();
       const isPager = isPagerMarker(t);
       if (isPager) {
@@ -1167,9 +1177,15 @@ export function colorizeStreamPayload(payload: string, isAlternate: boolean = fa
   return out.join('');
 }
 
-export function colorizeOutputToAnsi(output: string): string {
+export function colorizeOutputToAnsi(output: string, isSwitch?: boolean): string {
   if (!output) return '';
   const lines = output.split(/\r?\n/);
-  return lines.map(colorizeLineToAnsi).join('\r\n');
+  return lines.map((l) => {
+    let line = l;
+    if (isSwitch && /^\s+\^\s*$/.test(line)) {
+      line = ` ${line}`;
+    }
+    return colorizeLineToAnsi(line);
+  }).join('\r\n');
 }
 

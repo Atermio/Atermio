@@ -2429,7 +2429,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             historyLines.push(colorizeBannerToAnsi(b.data.bannerInfo));
           }
           if (b.data.output) {
-            historyLines.push(colorizeOutputToAnsi(b.data.output));
+            historyLines.push(colorizeOutputToAnsi(b.data.output, isSwitch));
           }
         }
       }
@@ -4528,7 +4528,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
               return (
                 <div key={block.id} className="pt-0.5 pb-0.5 font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
-                  <span className="text-emerald-400 font-semibold">{prefixText} </span>
+                  <span className="text-emerald-400 font-semibold">{prefixText ? `${prefixText} ` : ''}</span>
                   <span className="text-slate-100 font-medium">{block.data.promptText}</span>
                 </div>
               );
@@ -4605,7 +4605,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   ) : block.data.status === 'running' ? (
                     <>
                       {/* Real-time streaming output rendering (ping, top, tail, etc.) */}
-                      {block.data.output && renderTerminalColorizedOutput(block.data.output)}
+                      {block.data.output && renderTerminalColorizedOutput(block.data.output, isSwitch)}
                       {showPendingBar && !isSwitch && !isRemoteSwitch && session.type !== 'telnet' && session.type !== 'serial' && !isPagerActive && !hasPagerTriggered && !isPagerPaused && !isInteractivePromptWaiting ? (
                         <RunningCommandBadge
                           command={block.data.command}
@@ -4616,7 +4616,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     </>
                   ) : (
                     <>
-                      {renderTerminalColorizedOutput(block.data.output)}
+                      {renderTerminalColorizedOutput(block.data.output, isSwitch)}
                       {isRequiresTtyOutput(block.data.output) && (
                         <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-950/40 border border-amber-500/30 text-xs">
                           <Terminal className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
