@@ -58,6 +58,14 @@ pub struct SessionConfig {
     pub cols: u16,
     /// Run the profile's paging-disable commands once the first prompt is reached.
     pub auto_disable_paging: bool,
+    /// Stream raw UTF-8 bytes to the UI terminal emulator (after IAC & charset decoding).
+    pub emit_raw: bool,
+    /// Mid-session replay or known prompt: skip Starting phase, begin immediately in Ready phase.
+    pub assume_ready: Option<String>,
+    /// Settle window for non-Pager NeedInput before emitting (defaults to 0 for instant tests, 120 for real).
+    pub ask_settle_ms: u64,
+    /// Timeout for initial prompt arrival before failing with timeout.
+    pub startup_timeout_ms: u64,
 }
 
 impl SessionConfig {
@@ -78,6 +86,10 @@ impl SessionConfig {
             rows: 50,
             cols: 200,
             auto_disable_paging: false,
+            emit_raw: true,
+            assume_ready: None,
+            ask_settle_ms: 0,
+            startup_timeout_ms: 30_000,
         }
     }
 }
@@ -126,6 +138,8 @@ pub enum Outcome {
 /// Session -> business layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// Raw UTF-8 bytes for xterm.js (after Telnet IAC stripping and charset decoding).
+    Raw(Vec<u8>),
     /// Newly committed output lines (streamed).
     Output(Vec<String>),
     /// Classifier result, only when it changed.
@@ -259,6 +273,7 @@ pub struct DeviceSession<T: Transport, C: CommandSource, E: EventSink> {
     last_state: Option<ScreenState>,
     internal_seq: u64,
     cmds_closed: bool,
+    need_input_settle: Option<(ScreenState, u64)>,
 }
 
 impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
@@ -267,6 +282,12 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
         if let Some(h) = &cfg.hostname_hint {
             cls.seed_hostname(h);
         }
+        let (phase, last_state) = if let Some(p) = &cfg.assume_ready {
+            cls.seed_hostname(p.trim_matches(['<', '>', '[', ']', '#', '$', '%']));
+            (Phase::Ready, Some(ScreenState::Prompt { prompt: p.clone(), learned: true }))
+        } else {
+            (Phase::Starting, None)
+        };
         DeviceSession {
             tel: cfg.telnet.clone().map(TelnetFilter::new),
             dec: CharsetDecoder::new(cfg.charset),
@@ -276,7 +297,7 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
             cmds,
             ev,
             cfg,
-            phase: Phase::Starting,
+            phase,
             active: None,
             run_q: VecDeque::new(),
             raw_q: VecDeque::new(),
@@ -284,9 +305,10 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
             want_eval: false,
             last_touch: 0,
             last_flush: 0,
-            last_state: None,
+            last_state,
             internal_seq: 0,
             cmds_closed: false,
+            need_input_settle: None,
         }
     }
 
@@ -524,6 +546,9 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
             None => raw.to_vec(),
         };
         let utf8 = self.dec.decode(&decoded_in);
+        if self.cfg.emit_raw && !utf8.is_empty() {
+            self.emit(Event::Raw(utf8.clone()))?;
+        }
         self.eng.feed(&utf8);
         let now = self.t.now_ms();
         self.dirty = true;
@@ -576,6 +601,9 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
         }
         if (self.dirty || self.want_eval) && now.saturating_sub(self.last_touch) >= self.cfg.quiet_ms {
             self.evaluate().await?;
+        }
+        if self.phase == Phase::Starting && now >= self.cfg.startup_timeout_ms {
+            return self.fail(format!("startup timed out after {} ms waiting for first prompt", self.cfg.startup_timeout_ms)).await;
         }
         let timed_out = match &self.active {
             Some(a) if a.step != Step::Awaiting => {
@@ -723,12 +751,31 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                 self.send(&next).await?;
                 self.active.as_mut().expect("active").last_progress = now;
             }
-            s @ (ScreenState::Pager
-            | ScreenState::Confirm { .. }
+            s @ (ScreenState::Confirm { .. }
             | ScreenState::Input { .. }
             | ScreenState::Password { .. }
             | ScreenState::AnyKey
             | ScreenState::FullScreen) => {
+                if self.cfg.ask_settle_ms > 0 {
+                    match &self.need_input_settle {
+                        Some((cand, at)) if cand == &s => {
+                            if now.saturating_sub(*at) < self.cfg.ask_settle_ms {
+                                self.want_eval = true;
+                                return Ok(());
+                            }
+                            self.need_input_settle = None;
+                        }
+                        _ => {
+                            self.need_input_settle = Some((s, now));
+                            self.want_eval = true;
+                            return Ok(());
+                        }
+                    }
+                }
+                self.active.as_mut().expect("active").step = Step::Awaiting;
+                self.emit(Event::NeedInput { id, state: s })?;
+            }
+            s @ ScreenState::Pager => {
                 self.active.as_mut().expect("active").step = Step::Awaiting;
                 self.emit(Event::NeedInput { id, state: s })?;
             }

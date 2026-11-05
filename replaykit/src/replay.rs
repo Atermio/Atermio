@@ -92,6 +92,7 @@ pub struct ReplayTransport {
     resizes: Vec<(u16, u16)>,
     problems: Vec<String>,
     closed: bool,
+    ignore_negotiation_writes: bool,
 }
 
 impl ReplayTransport {
@@ -126,7 +127,13 @@ impl ReplayTransport {
             resizes: Vec::new(),
             problems: Vec::new(),
             closed: false,
+            ignore_negotiation_writes: false,
         })
+    }
+
+    pub fn with_ignore_negotiation_writes(mut self, yes: bool) -> Self {
+        self.ignore_negotiation_writes = yes;
+        self
     }
 
     /// Interactive mode: fail `read` with `TimedOut` once the client has not written a
@@ -264,6 +271,9 @@ impl ReplayTransport {
         while !data.is_empty() {
             let idx = self.cursor;
             if idx >= self.events.len() || self.events[idx].dir != Dir::Tx {
+                if self.ignore_negotiation_writes && data.iter().all(|b| matches!(*b, 255 | 250..=254 | 0..=32)) {
+                    return Ok(());
+                }
                 let next = match self.events.get(idx) {
                     Some(e) => format!("next fixture event #{idx} is {:?}", e.dir),
                     None => "fixture has no more events".to_string(),
