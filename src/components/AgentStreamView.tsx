@@ -4527,13 +4527,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
 
               return (
-                <div key={block.id} className="flex items-start gap-1.5 pt-0.5 pb-0.5 select-text">
-                  <div className="flex items-center flex-shrink-0 font-mono text-xs select-text">
-                    <span className="text-emerald-400 font-semibold">{prefixText}</span>
-                  </div>
-                  <div className="text-slate-100 text-xs font-mono font-medium leading-relaxed whitespace-pre-wrap break-all select-text min-h-[18px]">
-                    {block.data.promptText}
-                  </div>
+                <div key={block.id} className="pt-0.5 pb-0.5 font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
+                  <span className="text-emerald-400 font-semibold">{prefixText} </span>
+                  <span className="text-slate-100 font-medium">{block.data.promptText}</span>
                 </div>
               );
             }
@@ -4637,13 +4633,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                           </button>
                         </div>
                       )}
-                      {block.data.status === 'error' && isAgentActive && isCommandNotFoundOutput(block.data.output) && !isRequiresTtyOutput(block.data.output) && (
+                      {aiConfig.enabled && isCommandNotFoundOutput(block.data.output) && !isRequiresTtyOutput(block.data.output) && (
                         <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-950/40 border border-indigo-500/30 text-xs">
                           <Bot className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0 animate-pulse" />
                           <span className="text-slate-300">
-                            {lang === 'zh-CN'
-                              ? t('cmd_unrecognized_ask_ai').replace('{cmd}', block.data.command)
-                              : `Unrecognized command "${block.data.command}". Ask AI for diagnosis?`}
+                            {t('cmd_unrecognized_ask_ai').replace('{cmd}', block.data.command)}
                           </span>
                           <button
                             type="button"

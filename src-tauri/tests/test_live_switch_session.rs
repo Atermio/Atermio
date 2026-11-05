@@ -180,11 +180,11 @@ async fn test_live_h3c_switch_device_session() {
                         println!("[EVENT] Session is Ready! Prompt: {prompt}");
                         ready = true;
                         // 1. First command: display current-configuration with manual paging
-                        println!("-> Running command: display current-configuration (manual paging)");
+                        println!("-> Running command: int gi1/0/10");
                         cmd_tx.send(Command::Run {
                             id: 100,
-                            line: "display current-configuration".into(),
-                            opts: RunOpts { auto_page: false },
+                            line: "int gi1/0/10".into(),
+                            opts: RunOpts::default(),
                         }).await.unwrap();
                     }
                     Event::Output(lines) => {
@@ -194,15 +194,23 @@ async fn test_live_h3c_switch_device_session() {
                         println!("[EVENT] Command Done (id={}, outcome={:?}, end_prompt={:?}, lines={})", id, outcome, end_prompt, lines.len());
                         if *id == 100 {
                             assert_eq!(*outcome, Outcome::Completed);
-                            version_done = true;
-                            // 2. Second command: interactive save (test confirmation flow)
-                            println!("-> Running command: save");
+                            println!("-> int gi1/0/10 completed! Now running display current-configuration (manual paging)");
                             cmd_tx.send(Command::Run {
                                 id: 101,
+                                line: "display current-configuration".into(),
+                                opts: RunOpts { auto_page: false },
+                            }).await.unwrap();
+                        } else if *id == 101 {
+                            assert_eq!(*outcome, Outcome::Completed);
+                            version_done = true;
+                            // 3. Third command: interactive save (test confirmation flow)
+                            println!("-> Running command: save");
+                            cmd_tx.send(Command::Run {
+                                id: 102,
                                 line: "save".into(),
                                 opts: RunOpts::default(),
                             }).await.unwrap();
-                        } else if *id == 101 {
+                        } else if *id == 102 {
                             assert_eq!(*outcome, Outcome::Completed);
                             save_done = true;
                             break;

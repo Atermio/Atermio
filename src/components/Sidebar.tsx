@@ -801,7 +801,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Middle main scrollable area */}
-      <div className="flex-1 overflow-y-auto px-2 py-2 space-y-3">
+      <div className="flex-1 overflow-y-auto px-2 py-2 space-y-3 mr-1.5 custom-scrollbar">
         {isSearching ? (
           <div>
             <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider px-1.5 py-0.5 flex items-center justify-between">
@@ -1204,7 +1204,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onDoubleClick={() => {
           setSidebarWidth(256);
         }}
-        className={`absolute top-0 -right-1 w-2.5 h-full cursor-col-resize z-10 flex items-center justify-center transition-colors group ${
+        className={`absolute top-0 -right-1 w-2 h-full cursor-col-resize z-20 flex items-center justify-center transition-colors group ${
           isDragging ? 'bg-indigo-500/80 shadow-[0_0_8px_rgba(99,102,241,0.6)]' : 'hover:bg-indigo-500/35'
         }`}
         title={t('sidebar_drag_tip')}

@@ -894,31 +894,6 @@ export function cleanPagerLine(line: string): string {
     }
   }
 
-  // 3. Strip switch pager erasure spaces (>= 15 leading spaces) left on lines
-  let leadSpaces = 0;
-  while (leadSpaces < res.length && res[leadSpaces] === ' ') {
-    leadSpaces++;
-  }
-  if (leadSpaces >= 15) {
-    const remainder = res.slice(15);
-    if (remainder.startsWith(' ')) {
-      const innerTrimmed = remainder.trimStart();
-      const firstWord = (innerTrimmed.split(/\s+/)[0] || '').toLowerCase();
-      const topKeywords = [
-        '#', 'vlan', 'interface', 'undo', 'sysname', 'stp', 'return', 'quit',
-        'display', 'version', 'telnet', 'irf', 'lldp', 'password-recovery',
-        'user-interface', 'ip', 'radius', 'domain', 'local-user', 'acl'
-      ];
-      if (topKeywords.includes(firstWord)) {
-        res = remainder.slice(1);
-      } else {
-        res = remainder;
-      }
-    } else {
-      res = remainder;
-    }
-  }
-
   return res;
 }
 
