@@ -251,3 +251,13 @@ pre, code, .font-mono {
   width: 100% !important;
 }
 
+/* Flow Canvas XtermBlock instances: hug content height and prevent internal scrollbars */
+.xterm-block-canvas .xterm {
+  height: auto !important;
+}
+
+.xterm-block-canvas .xterm-viewport {
+  overflow-y: hidden !important;
+}
+
+

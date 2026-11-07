@@ -1,3 +1,4 @@
+import "./utils/browserPolyfill";
 import ReactDOM from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import App from "./App";

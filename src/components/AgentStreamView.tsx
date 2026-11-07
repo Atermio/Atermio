@@ -629,15 +629,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       const promptName = rawPrompt.replace(/^\s+/, '');
       if ((promptName.startsWith('<') && promptName.endsWith('>')) || (promptName.startsWith('[') && promptName.endsWith(']'))) {
-        return promptName.endsWith(' ') ? promptName : `${promptName} `;
+        return promptName.trim();
       }
-      if (promptName.endsWith('>') || promptName.endsWith('#')) {
-        return promptName;
+      if (promptName.endsWith('>') || promptName.endsWith('#') || promptName.endsWith('$')) {
+        return promptName.trim();
       }
-      if (promptName.endsWith('$')) {
-        return promptName.endsWith(' ') ? promptName : `${promptName} `;
-      }
-      return `<${promptName}> `;
+      return `<${promptName.trim()}>`;
     }
 
     const dirRaw = cwdOverride ?? currentCwd ?? '~';
@@ -3452,6 +3449,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         });
 
         if (helpOutput && helpOutput.trim()) {
+          const isHelpError = isCommandNotFoundOutput(helpOutput) || helpOutput.includes('% Invalid input') || helpOutput.includes('% Ambiguous') || helpOutput.includes('% Unrecognized');
           setBlocks((prev) => [
             ...prev,
             {
@@ -3462,7 +3460,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 command: raw,
                 promptPrefix: promptSnapshot,
                 output: helpOutput,
-                status: 'info',
+                status: isHelpError ? 'error' : 'info',
               },
             },
           ]);
@@ -4540,10 +4538,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               }
 
               const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
+              const hasNoSep = isSwitch || prefixText.endsWith('>') || prefixText.endsWith('#') || prefixText.endsWith(']');
+              const sep = hasNoSep ? '' : ' ';
 
               return (
                 <div key={block.id} className="pt-0.5 pb-0.5 font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
-                  <span className="text-emerald-400 font-semibold">{prefixText ? `${prefixText} ` : ''}</span>
+                  <span className="text-emerald-400 font-semibold">{prefixText ? `${prefixText}${sep}` : ''}</span>
                   <span className="text-slate-100 font-medium">{block.data.promptText}</span>
                 </div>
               );

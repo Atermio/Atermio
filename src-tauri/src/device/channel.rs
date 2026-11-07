@@ -64,17 +64,17 @@ impl EventSink for TauriDeviceEventSink {
         // 1. Maintain internal session state
         match &event {
             Event::Ready { prompt } => {
-                *self.last_prompt.lock().unwrap() = Some(prompt.clone());
+                *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = Some(prompt.clone());
                 self.is_logged_in.store(true, Ordering::SeqCst);
             }
             Event::State(st) => {
-                *self.current_state.lock().unwrap() = st.clone();
+                *self.current_state.lock().unwrap_or_else(|e| e.into_inner()) = st.clone();
                 if let ScreenState::Prompt { prompt, .. } = st {
-                    *self.last_prompt.lock().unwrap() = Some(prompt.clone());
+                    *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = Some(prompt.clone());
                 }
             }
             Event::Done { end_prompt: Some(p), .. } => {
-                *self.last_prompt.lock().unwrap() = Some(p.clone());
+                *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
             }
             _ => {}
         }
@@ -88,7 +88,7 @@ impl EventSink for TauriDeviceEventSink {
                     let _ = app.emit(&event_name, text);
                 }
                 Event::Output(lines) => {
-                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(exec_id) = active_id {
                         for line in lines {
                             let _ = app.emit(
@@ -102,7 +102,7 @@ impl EventSink for TauriDeviceEventSink {
                     }
                 }
                 Event::NeedInput { state: ScreenState::Pager, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(exec_id) = active_id {
                         let _ = app.emit(
                             "command-output-chunk",
@@ -114,7 +114,7 @@ impl EventSink for TauriDeviceEventSink {
                     }
                 }
                 Event::NeedInput { state: ScreenState::Confirm { question, default }, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(exec_id) = active_id {
                         let q = question.trim_end();
                         let line = if q.ends_with(':') || q.ends_with('：') || q.ends_with('?') {
@@ -133,7 +133,7 @@ impl EventSink for TauriDeviceEventSink {
                     }
                 }
                 Event::NeedInput { state: ScreenState::Input { label, default }, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(exec_id) = active_id {
                         let l = label.trim_end();
                         let line = if l.ends_with(':') || l.ends_with('：') || l.ends_with('?') {
@@ -153,7 +153,7 @@ impl EventSink for TauriDeviceEventSink {
                     }
                 }
                 Event::NeedInput { state: ScreenState::Password { label }, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(exec_id) = active_id {
                         let prompt = if label.is_empty() { "Password: ".to_string() } else { format!("{} ", label.trim_end()) };
                         let _ = app.emit(
@@ -166,7 +166,7 @@ impl EventSink for TauriDeviceEventSink {
                     }
                 }
                 Event::NeedInput { state: ScreenState::Login { label }, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(exec_id) = active_id {
                         let prompt = if label.is_empty() { "login: ".to_string() } else { format!("{} ", label.trim_end()) };
                         let _ = app.emit(
@@ -179,7 +179,7 @@ impl EventSink for TauriDeviceEventSink {
                     }
                 }
                 Event::NeedInput { state: ScreenState::AnyKey, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap().clone();
+                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(exec_id) = active_id {
                         let _ = app.emit(
                             "command-output-chunk",

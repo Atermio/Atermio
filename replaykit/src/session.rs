@@ -689,10 +689,11 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                 let mut b = line.into_bytes();
                 b.extend_from_slice(&self.cfg.profile.enter);
                 self.send(&b).await?;
-                let a = self.active.as_mut().expect("active");
-                a.step = Step::Waiting;
-                a.saw_data = false;
-                a.last_progress = now;
+                if let Some(a) = self.active.as_mut() {
+                    a.step = Step::Waiting;
+                    a.saw_data = false;
+                    a.last_progress = now;
+                }
             }
             ScreenState::PromptWithInput { input, .. } => {
                 let (idx, step_at) = {
@@ -709,9 +710,10 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                 };
                 let bytes = self.cfg.profile.clear_bytes(&step, &input);
                 self.send(&bytes).await?;
-                let a = self.active.as_mut().expect("active");
-                a.clear_idx += 1;
-                a.step_at = now;
+                if let Some(a) = self.active.as_mut() {
+                    a.clear_idx += 1;
+                    a.step_at = now;
+                }
                 self.want_eval = true;
             }
             ScreenState::Pager => {
@@ -749,7 +751,9 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                 }
                 let next = self.cfg.profile.pager.next.clone();
                 self.send(&next).await?;
-                self.active.as_mut().expect("active").last_progress = now;
+                if let Some(a) = self.active.as_mut() {
+                    a.last_progress = now;
+                }
             }
             s @ (ScreenState::Confirm { .. }
             | ScreenState::Input { .. }
@@ -772,11 +776,15 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                         }
                     }
                 }
-                self.active.as_mut().expect("active").step = Step::Awaiting;
+                if let Some(a) = self.active.as_mut() {
+                    a.step = Step::Awaiting;
+                }
                 self.emit(Event::NeedInput { id, state: s })?;
             }
             s @ ScreenState::Pager => {
-                self.active.as_mut().expect("active").step = Step::Awaiting;
+                if let Some(a) = self.active.as_mut() {
+                    a.step = Step::Awaiting;
+                }
                 self.emit(Event::NeedInput { id, state: s })?;
             }
             ScreenState::Prompt { .. } if reacted => {

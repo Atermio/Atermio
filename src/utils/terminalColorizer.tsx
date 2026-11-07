@@ -901,7 +901,7 @@ export function cleanPagerLine(line: string): string {
   return res;
 }
 
-export function renderTerminalColorizedOutput(output: string, isSwitch?: boolean): React.ReactNode {
+export function renderTerminalColorizedOutput(output: string, _isSwitch?: boolean): React.ReactNode {
   if (!output) return null;
   try {
     const cleanBackspaces = applyBackspaces(output);
@@ -944,13 +944,7 @@ export function renderTerminalColorizedOutput(output: string, isSwitch?: boolean
     // previous pagination pauses that have been scrolled past must not remain in the output.
     const filteredLines: string[] = [];
     for (let i = 0; i < lines.length; i++) {
-      let l = lines[i];
-      // On network switch appliances, the switch computes error caret position assuming 0 spaces after prompt.
-      // Since the UI renders a cosmetic space between the prompt and command, offset the caret line by +1 space
-      // to achieve 100% exact character alignment under the invalid token.
-      if (isSwitch && /^\s+\^\s*$/.test(l)) {
-        l = ` ${l}`;
-      }
+      const l = lines[i];
       const t = stripTerminalEscapes(l, false).trim();
       const isPager = isPagerMarker(t);
       if (isPager) {

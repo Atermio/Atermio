@@ -291,7 +291,12 @@ impl ScreenEngine {
         let (cr, _) = s.cursor_position();
         // Rows we believe are taken but that were rewritten since: forget from there on.
         for i in 0..self.taken.len() {
-            if all.get(i).map(|t| fp(t)) != Some(self.taken[i]) {
+            let wrapped = s.row_wrapped(i as u16);
+            let mut text = all.get(i).cloned().unwrap_or_default();
+            if !wrapped {
+                text.truncate(text.trim_end().len());
+            }
+            if fp(&text) != self.taken[i] {
                 self.taken.truncate(i);
                 break;
             }

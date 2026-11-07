@@ -27,7 +27,7 @@ static GLOBAL_SESSIONS: LazyLock<Mutex<HashMap<String, Arc<ActiveDeviceSession>>
 /// Returns the last prompt recorded for an active device session, if one exists.
 pub fn get_active_prompt(session_id: &str) -> Option<String> {
     let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get(session_id).and_then(|s| s.last_prompt.lock().unwrap().clone())
+    guard.get(session_id).and_then(|s| s.last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 /// Represents an active, managed network device session running the DeviceSession actor.
@@ -239,8 +239,8 @@ impl DeviceSessionManager {
             let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get(&session_id) {
                 if existing.is_alive.load(Ordering::SeqCst) && existing.is_logged_in.load(Ordering::SeqCst) {
-                    let banner = existing.banner.lock().unwrap().clone();
-                    let prompt = existing.last_prompt.lock().unwrap().clone();
+                    let banner = existing.banner.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let prompt = existing.last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     return Ok(TelnetConnectResult {
                         banner,
                         is_logged_in: true,
@@ -392,7 +392,7 @@ impl DeviceSessionManager {
                                     }).await;
                                 } else {
                                     let banner = banner_lines.join("\n");
-                                    *banner_text.lock().unwrap() = banner.clone();
+                                    *banner_text.lock().unwrap_or_else(|e| e.into_inner()) = banner.clone();
                                     return Ok(TelnetConnectResult {
                                         banner,
                                         is_logged_in: false,
@@ -413,7 +413,7 @@ impl DeviceSessionManager {
                                     }).await;
                                 } else {
                                     let banner = banner_lines.join("\n");
-                                    *banner_text.lock().unwrap() = banner.clone();
+                                    *banner_text.lock().unwrap_or_else(|e| e.into_inner()) = banner.clone();
                                     return Ok(TelnetConnectResult {
                                         banner,
                                         is_logged_in: false,
@@ -429,7 +429,7 @@ impl DeviceSessionManager {
                     }
                     Event::Ready { prompt } => {
                         let banner = banner_lines.join("\n");
-                        *banner_text.lock().unwrap() = banner.clone();
+                        *banner_text.lock().unwrap_or_else(|e| e.into_inner()) = banner.clone();
                         return Ok(TelnetConnectResult {
                             banner,
                             is_logged_in: true,
@@ -457,8 +457,8 @@ impl DeviceSessionManager {
         // If loop finished without Ready: check if we got a prompt
         if is_logged_in.load(Ordering::SeqCst) {
             let banner = banner_lines.join("\n");
-            *banner_text.lock().unwrap() = banner.clone();
-            let prompt = last_prompt.lock().unwrap().clone();
+            *banner_text.lock().unwrap_or_else(|e| e.into_inner()) = banner.clone();
+            let prompt = last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
             Ok(TelnetConnectResult {
                 banner,
                 is_logged_in: true,
@@ -469,7 +469,7 @@ impl DeviceSessionManager {
             })
         } else {
             let banner = banner_lines.join("\n");
-            *banner_text.lock().unwrap() = banner.clone();
+            *banner_text.lock().unwrap_or_else(|e| e.into_inner()) = banner.clone();
             Ok(TelnetConnectResult {
                 banner,
                 is_logged_in: false,
@@ -573,7 +573,7 @@ impl DeviceSessionManager {
         }
 
         if sess.is_logged_in.load(Ordering::SeqCst) {
-            let prompt = sess.last_prompt.lock().unwrap().clone();
+            let prompt = sess.last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
             Ok(TelnetAuthResult {
                 output: output_lines.join("\n"),
                 is_logged_in: true,
@@ -719,7 +719,7 @@ impl DeviceSessionManager {
         };
 
         // Attach active stream execution_id for command-output-chunk emission
-        *sess.active_stream_id.lock().unwrap() = Some(execution_id.to_string());
+        *sess.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(execution_id.to_string());
 
         let cmd_id = NEXT_CMD_ID.fetch_add(1, Ordering::SeqCst);
         sess.active_cmd_id.store(cmd_id, Ordering::SeqCst);
@@ -736,7 +736,7 @@ impl DeviceSessionManager {
             .await
         {
             sess.active_cmd_id.store(0, Ordering::SeqCst);
-            *sess.active_stream_id.lock().unwrap() = None;
+            *sess.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(format!("Failed to dispatch command to session actor: {}", e));
         }
 
@@ -785,7 +785,7 @@ impl DeviceSessionManager {
                         }
 
                         let stdout = final_lines.join("\n");
-                        let hostname = end_prompt.or_else(|| sess.last_prompt.lock().unwrap().clone());
+                        let hostname = end_prompt.or_else(|| sess.last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone());
 
                         break Ok(CommandOutputResult {
                             stdout,
@@ -812,7 +812,7 @@ impl DeviceSessionManager {
 
         // Detach execution stream ID and clear active cmd id
         sess.active_cmd_id.store(0, Ordering::SeqCst);
-        *sess.active_stream_id.lock().unwrap() = None;
+        *sess.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
         res
     }
 }
