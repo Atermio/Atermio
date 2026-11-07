@@ -4,9 +4,10 @@ import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent } from '../utils/aiIntent';
-import { renderTerminalColorizedOutput, colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine, stripTerminalEscapes, isPagerMarker } from '../utils/terminalColorizer';
+import { colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine, stripTerminalEscapes, isPagerMarker } from '../utils/terminalColorizer';
 import { isSubshellCommand, isFullscreenTuiCommand, isInteractiveCommand, isRequiresTtyOutput, rememberInteractiveCommand } from '../utils/interactiveCommands';
 import { InteractiveTerminal } from './InteractiveTerminal';
+import { XtermBlock } from './XtermBlock';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play } from 'lucide-react';
@@ -630,7 +631,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if ((promptName.startsWith('<') && promptName.endsWith('>')) || (promptName.startsWith('[') && promptName.endsWith(']'))) {
         return promptName.endsWith(' ') ? promptName : `${promptName} `;
       }
-      if (promptName.endsWith('>') || promptName.endsWith('#') || promptName.endsWith('$')) {
+      if (promptName.endsWith('>') || promptName.endsWith('#')) {
+        return promptName;
+      }
+      if (promptName.endsWith('$')) {
         return promptName.endsWith(' ') ? promptName : `${promptName} `;
       }
       return `<${promptName}> `;
@@ -2318,6 +2322,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       timestamp: Date.now(),
       data: {
         command: cmd,
+        promptPrefix: parentPrompt,
         output: '',
         status: 'running',
       },
@@ -2616,12 +2621,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const outputBlockId = `output-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     runningExecutionIdRef.current = outputBlockId;
 
+    const promptSnapshot = getFormattedPrompt();
     const newOutputBlock: StreamBlock = {
       id: outputBlockId,
       type: 'command_output',
       timestamp: Date.now(),
       data: {
         command,
+        promptPrefix: promptSnapshot,
         output: '',
         status: 'running',
         isAiTriggered,
@@ -2629,7 +2636,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     };
 
     if (isAiTriggered) {
-      const promptSnapshot = getFormattedPrompt();
       const aiPromptBlock: StreamBlock = {
         id: `ai-prompt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         type: 'user_prompt',
@@ -3453,7 +3459,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               type: 'command_output',
               timestamp: Date.now(),
               data: {
-                command: '',
+                command: raw,
+                promptPrefix: promptSnapshot,
                 output: helpOutput,
                 status: 'info',
               },
@@ -3972,7 +3979,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             type: 'command_output',
             timestamp: Date.now(),
             data: {
-              command: '',
+              command: `${currentInput}?`,
+              promptPrefix: promptSnapshot,
               output: helpOutput,
               status: 'info',
             },
@@ -4518,6 +4526,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 return null;
               }
 
+              // In Flow Canvas mode: if this user_prompt is immediately followed by a command_output block
+              // that renders this command, we let XtermBlock render the prompt + command together
+              // on the unified terminal grid, preventing duplicate prompts and guaranteeing exact column alignment.
+              const nextBlock = blocks[idx + 1];
+              if (
+                nextBlock &&
+                nextBlock.type === 'command_output' &&
+                !nextBlock.data?.bannerInfo &&
+                (nextBlock.data?.command === block.data.promptText || !block.data.promptText)
+              ) {
+                return null;
+              }
+
               const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
 
               return (
@@ -4598,8 +4619,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     </div>
                   ) : block.data.status === 'running' ? (
                     <>
-                      {/* Real-time streaming output rendering (ping, top, tail, etc.) */}
-                      {block.data.output && renderTerminalColorizedOutput(block.data.output, isSwitch)}
+                      {/* Real-time streaming output rendering via Flow Canvas XtermBlock */}
+                      <XtermBlock
+                        prompt={block.data.promptPrefix}
+                        command={block.data.command}
+                        content={block.data.output || ''}
+                        status="running"
+                        isSwitch={isSwitch}
+                      />
                       {showPendingBar && !isSwitch && !isRemoteSwitch && session.type !== 'telnet' && session.type !== 'serial' && !isPagerActive && !hasPagerTriggered && !isPagerPaused && !isInteractivePromptWaiting ? (
                         <RunningCommandBadge
                           command={block.data.command}
@@ -4610,7 +4637,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     </>
                   ) : (
                     <>
-                      {renderTerminalColorizedOutput(block.data.output, isSwitch)}
+                      <XtermBlock
+                        prompt={block.data.promptPrefix}
+                        command={block.data.command}
+                        content={block.data.output || ''}
+                        status={block.data.status}
+                        isSwitch={isSwitch}
+                        executionTimeMs={block.data.durationMs}
+                      />
                       {isRequiresTtyOutput(block.data.output) && (
                         <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-950/40 border border-amber-500/30 text-xs">
                           <Terminal className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />

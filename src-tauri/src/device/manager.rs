@@ -766,7 +766,7 @@ impl DeviceSessionManager {
                             lines
                         };
 
-                        let (mut exit_code, mut stderr) = match outcome {
+                        let (mut exit_code, stderr) = match outcome {
                             Outcome::Completed => (0, String::new()),
                             Outcome::Interrupted => (130, "^C".to_string()),
                             Outcome::TimedOut => (124, "Command execution timed out".to_string()),
@@ -778,17 +778,10 @@ impl DeviceSessionManager {
 
                         // Inspect switch output for command syntax or permission errors:
                         // Network appliances (H3C, Huawei, Cisco, Ruijie) print error banners (% Invalid input, etc.)
-                        // rather than process exit codes. Map such errors to exit_code: 1.
-                        if exit_code == 0 {
-                            if let Some(err_msg) = detect_switch_error(&final_lines) {
-                                exit_code = 1;
-                                // If final_lines already contains the error line, do NOT duplicate it into stderr!
-                                // The frontend concatenates stdout + stderr; setting stderr here would cause the
-                                // switch error banner to be rendered twice.
-                                if stderr.is_empty() && !final_lines.iter().any(|l| l.contains(&err_msg)) {
-                                    stderr = err_msg;
-                                }
-                            }
+                        // rather than process exit codes. Map such errors to exit_code: 1 without modifying stderr
+                        // since final_lines already contains the exact raw switch error output in stdout.
+                        if exit_code == 0 && detect_switch_error(&final_lines).is_some() {
+                            exit_code = 1;
                         }
 
                         let stdout = final_lines.join("\n");
