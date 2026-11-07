@@ -306,6 +306,10 @@ impl DeviceSessionManager {
                 VendorProfile::huawei()
             } else if name_lower.contains("cisco") || name_lower.contains("ios") {
                 VendorProfile::cisco()
+            } else if name_lower.contains("ruijie") || name_lower.contains("rgos") {
+                VendorProfile::ruijie()
+            } else if name_lower.contains("zte") || name_lower.contains("maipu") || name_lower.contains("arista") {
+                VendorProfile::cisco()
             } else if name_lower.contains("linux") {
                 VendorProfile::linux()
             } else {
@@ -602,15 +606,11 @@ impl DeviceSessionManager {
             })?
         };
 
-        let raw_trimmed = current_input.trim_end_matches('？');
-        let cmd_to_send = if raw_trimmed.ends_with('?') {
-            raw_trimmed.to_string()
-        } else {
-            format!("{}?", raw_trimmed)
-        };
+        let base_input = current_input.trim_end_matches(['?', '？']).to_string();
+        let cmd_to_send = format!("{}?", base_input);
 
         let mut rx = sess.broadcast_tx.subscribe();
-        let _ = sess.cmd_tx.send(Command::SendRaw(cmd_to_send.into_bytes())).await;
+        let _ = sess.cmd_tx.send(Command::SendRaw(cmd_to_send.clone().into_bytes())).await;
 
         let deadline = Instant::now() + Duration::from_millis(2500);
         let mut help_lines = Vec::new();
@@ -620,17 +620,20 @@ impl DeviceSessionManager {
                 Ok(Ok(Event::Output(lines))) => {
                     for line in lines {
                         let t = line.trim();
-                        if !t.is_empty()
-                            && (line.starts_with(' ')
-                                || line.starts_with('\t')
-                                || t.contains("  ")
-                                || t.starts_with('%')
-                                || t.starts_with('(')
-                                || t.starts_with('^')
-                                || t == "<cr>")
-                        {
-                            help_lines.push(line);
+                        if t.is_empty() {
+                            continue;
                         }
+                        // Skip probe command echo lines (e.g. "show run?", "<SW>show run?", "show run")
+                        if t == cmd_to_send
+                            || t == base_input
+                            || t.ends_with(&cmd_to_send)
+                            || t.ends_with(&format!(">{}", cmd_to_send))
+                            || t.ends_with(&format!("#{}", cmd_to_send))
+                            || t.ends_with(&format!("]{}", cmd_to_send))
+                        {
+                            continue;
+                        }
+                        help_lines.push(line);
                     }
                 }
                 Ok(Ok(Event::State(ScreenState::PromptWithInput { .. })))
@@ -639,22 +642,60 @@ impl DeviceSessionManager {
                         break;
                     }
                 }
-                _ => {
-                    if !help_lines.is_empty() {
-                        break;
-                    }
-                }
+                _ => {}
             }
         }
 
         // Clean up probed text so device prompt buffer remains clean:
         // Send exact backspaces to erase the typed characters from the switch line buffer.
-        // (Do NOT send 0x15 as H3C Comware completely ignores it).
-        let backspaces = vec![0x08; raw_trimmed.chars().count() + 1];
-        let _ = sess.cmd_tx.send(Command::SendRaw(backspaces)).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Wait until device processes backspaces and returns to Prompt.
+        if !base_input.is_empty() {
+            let backspaces = vec![0x08; base_input.chars().count()];
+            let _ = sess.cmd_tx.send(Command::SendRaw(backspaces)).await;
+            let cleanup_deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < cleanup_deadline {
+                match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                    Ok(Ok(Event::State(ScreenState::Prompt { .. }))) => break,
+                    _ => {}
+                }
+            }
+        }
 
         Ok(help_lines.join("\n"))
+    }
+
+    /// Probes live autocomplete candidates directly against the connected device hardware.
+    pub async fn probe_completion(
+        &self,
+        session_id: &str,
+        input: &str,
+        cursor_pos: usize,
+    ) -> crate::completion::TabCompletionResult {
+        let cursor = cursor_pos.min(input.len());
+        let before_cursor = &input[..cursor];
+        let replace_start = before_cursor.rfind(' ').map(|idx| idx + 1).unwrap_or(0);
+        let raw_token = &before_cursor[replace_start..];
+
+        let help_output = match self.probe_help(session_id, before_cursor).await {
+            Ok(out) => out,
+            Err(_) => {
+                return crate::completion::TabCompletionResult {
+                    token: raw_token.to_string(),
+                    replace_start,
+                    replace_end: before_cursor.len(),
+                    candidates: Vec::new(),
+                };
+            }
+        };
+
+        let candidates = parse_switch_help_candidates(&help_output, raw_token);
+
+        crate::completion::TabCompletionResult {
+            token: raw_token.to_string(),
+            replace_start,
+            replace_end: before_cursor.len(),
+            candidates,
+        }
     }
 
     /// Executes a command on the active device session with streaming chunks and cancellation.
@@ -725,7 +766,7 @@ impl DeviceSessionManager {
                             lines
                         };
 
-                        let (exit_code, stderr) = match outcome {
+                        let (mut exit_code, mut stderr) = match outcome {
                             Outcome::Completed => (0, String::new()),
                             Outcome::Interrupted => (130, "^C".to_string()),
                             Outcome::TimedOut => (124, "Command execution timed out".to_string()),
@@ -734,6 +775,21 @@ impl DeviceSessionManager {
                             Outcome::PageLimit => (0, String::new()),
                             Outcome::Closed => (1, "Connection closed by remote device".to_string()),
                         };
+
+                        // Inspect switch output for command syntax or permission errors:
+                        // Network appliances (H3C, Huawei, Cisco, Ruijie) print error banners (% Invalid input, etc.)
+                        // rather than process exit codes. Map such errors to exit_code: 1.
+                        if exit_code == 0 {
+                            if let Some(err_msg) = detect_switch_error(&final_lines) {
+                                exit_code = 1;
+                                // If final_lines already contains the error line, do NOT duplicate it into stderr!
+                                // The frontend concatenates stdout + stderr; setting stderr here would cause the
+                                // switch error banner to be rendered twice.
+                                if stderr.is_empty() && !final_lines.iter().any(|l| l.contains(&err_msg)) {
+                                    stderr = err_msg;
+                                }
+                            }
+                        }
 
                         let stdout = final_lines.join("\n");
                         let hostname = end_prompt.or_else(|| sess.last_prompt.lock().unwrap().clone());
@@ -766,4 +822,91 @@ impl DeviceSessionManager {
         *sess.active_stream_id.lock().unwrap() = None;
         res
     }
+}
+
+/// Inspects command execution output lines from network switches to detect command errors.
+/// Network switches (H3C, Huawei, Cisco, Ruijie) print error banners rather than returning Unix exit codes.
+fn detect_switch_error(lines: &[String]) -> Option<String> {
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with('%') {
+            let lower = trimmed.to_lowercase();
+            if lower.contains("invalid input")
+                || lower.contains("unrecognized command")
+                || lower.contains("unknown command")
+                || lower.contains("ambiguous command")
+                || lower.contains("incomplete command")
+                || lower.contains("wrong parameter")
+                || lower.contains("too many parameters")
+                || lower.contains("bad command")
+                || lower.contains("syntax error")
+            {
+                return Some(trimmed.to_string());
+            }
+        } else if trimmed.starts_with("Error:") || trimmed.starts_with("error:") {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts valid command autocomplete candidates from real switch/router CLI '?' help responses.
+/// Works uniformly across Cisco, Ruijie, H3C, Huawei, ZTE, Maipu, and other vendors without offline command tables.
+pub fn parse_switch_help_candidates(raw_text: &str, token: &str) -> Vec<String> {
+    let token_lower = token.to_lowercase();
+    let mut candidates = Vec::new();
+
+    for line in raw_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('%')
+            || trimmed.starts_with('^')
+            || trimmed.starts_with('(')
+            || trimmed.contains("---- More")
+            || trimmed.contains("--More--")
+            || trimmed.ends_with(':')
+            || trimmed.ends_with('>')
+            || trimmed.ends_with('#')
+            || trimmed.ends_with(']')
+        {
+            continue;
+        }
+
+        let has_col_gap = line.contains("  ");
+        if has_col_gap {
+            let cols: Vec<&str> = trimmed
+                .split("  ")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if cols.len() >= 2 && cols[1].contains(' ') {
+                let cmd = cols[0].trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '/');
+                if !cmd.is_empty() && cmd != "cr" && (token_lower.is_empty() || cmd.to_lowercase().starts_with(&token_lower)) {
+                    if !candidates.contains(&cmd.to_string()) {
+                        candidates.push(cmd.to_string());
+                    }
+                }
+            } else {
+                for col in cols {
+                    let cmd = col.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '/');
+                    if !cmd.is_empty() && cmd != "cr" && (token_lower.is_empty() || cmd.to_lowercase().starts_with(&token_lower)) {
+                        if !candidates.contains(&cmd.to_string()) {
+                            candidates.push(cmd.to_string());
+                        }
+                    }
+                }
+            }
+        } else {
+            for p in trimmed.split_whitespace() {
+                let cmd = p.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '/');
+                if !cmd.is_empty() && cmd != "cr" && (token_lower.is_empty() || cmd.to_lowercase().starts_with(&token_lower)) {
+                    if !candidates.contains(&cmd.to_string()) {
+                        candidates.push(cmd.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    candidates
 }

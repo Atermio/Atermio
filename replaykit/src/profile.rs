@@ -74,6 +74,18 @@ impl VendorProfile {
         }
     }
 
+    pub fn ruijie() -> Self {
+        VendorProfile {
+            name: "ruijie".into(),
+            enter: b"\r".to_vec(),
+            backspace: 0x08,
+            clear: vec![ClearStep::Keys(vec![0x15]), ClearStep::ExactBackspaces { margin: 0 }, ClearStep::CtrlC],
+            pager: PagerSpec { next: b" ".to_vec(), quit: b"q".to_vec() },
+            paging_disable: vec!["terminal length 0".into()],
+            help_key: Some(b'?'),
+        }
+    }
+
     pub fn linux() -> Self {
         VendorProfile {
             name: "linux".into(),
@@ -91,6 +103,7 @@ impl VendorProfile {
             "h3c" | "comware" => Some(Self::h3c()),
             "huawei" | "vrp" => Some(Self::huawei()),
             "cisco" | "ios" => Some(Self::cisco()),
+            "ruijie" | "rgos" => Some(Self::ruijie()),
             "linux" | "unix" | "bash" => Some(Self::linux()),
             _ => None,
         }

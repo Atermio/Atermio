@@ -282,7 +282,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     session.type === 'telnet' ||
     session.type === 'serial' ||
     isRemoteSwitch ||
-    (remoteHostname && !remoteHostname.includes('@') && (remoteHostname.trim().startsWith('<') || remoteHostname.trim().startsWith('[')))
+    (remoteHostname && !remoteHostname.includes('@') && (remoteHostname.trim().startsWith('<') || remoteHostname.trim().startsWith('[') || remoteHostname.trim().endsWith('#') || remoteHostname.trim().endsWith('>')))
   );
 
   // Query backend whether the persistent SSH session is connected to a network switch
@@ -1559,7 +1559,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (res?.hostname) {
           setRemoteHostname(res.hostname);
         }
-        if (res?.os_name === 'Network Switch CLI' || (res?.hostname && !res.hostname.includes('@') && (res.hostname.includes('>') || res.hostname.includes(']')))) {
+        if (res?.os_name === 'Network Switch CLI' || (res?.hostname && !res.hostname.includes('@') && (res.hostname.includes('>') || res.hostname.includes(']') || res.hostname.endsWith('#')))) {
           setIsRemoteSwitch(true);
         }
         setDisconnectReason(null);
@@ -1858,7 +1858,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (res?.hostname) {
           setRemoteHostname(res.hostname);
         }
-        if (res?.os_name === 'Network Switch CLI' || (res?.hostname && !res.hostname.includes('@') && (res.hostname.includes('>') || res.hostname.includes(']')))) {
+        if (res?.os_name === 'Network Switch CLI' || (res?.hostname && !res.hostname.includes('@') && (res.hostname.includes('>') || res.hostname.includes(']') || res.hostname.endsWith('#')))) {
           setIsRemoteSwitch(true);
         }
         setDisconnectReason(null);
@@ -2670,7 +2670,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       if (res.hostname) {
         setRemoteHostname(res.hostname);
-        if (!res.hostname.includes('@') && (res.hostname.includes('>') || res.hostname.includes(']'))) {
+        if (!res.hostname.includes('@') && (res.hostname.includes('>') || res.hostname.includes(']') || res.hostname.endsWith('#'))) {
           setIsRemoteSwitch(true);
         }
       }
@@ -3943,25 +3943,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const promptSnapshot = getFormattedPrompt();
 
     // Insert user prompt line showing `<switch> cmd?`
-    setBlocks((prev) => {
-      const last = prev[prev.length - 1];
-      if (last && last.type === 'user_prompt' && last.data.promptText === `${currentInput}?`) {
-        return prev;
-      }
-      return [
-        ...prev,
-        {
-          id: `switch-help-prompt-${Date.now()}`,
-          type: 'user_prompt',
-          timestamp: Date.now(),
-          data: {
-            promptText: `${currentInput}?`,
-            promptPrefix: promptSnapshot,
-            isAiIntent: false,
-          },
+    setBlocks((prev) => [
+      ...prev,
+      {
+        id: `switch-help-prompt-${Date.now()}`,
+        type: 'user_prompt',
+        timestamp: Date.now(),
+        data: {
+          promptText: `${currentInput}?`,
+          promptPrefix: promptSnapshot,
+          isAiIntent: false,
         },
-      ];
-    });
+      },
+    ]);
     scrollToBottom(true);
 
     try {
@@ -4633,7 +4627,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                           </button>
                         </div>
                       )}
-                      {aiConfig.enabled && isCommandNotFoundOutput(block.data.output) && !isRequiresTtyOutput(block.data.output) && (
+                      {aiConfig.enabled && block.data.status === 'error' && Boolean(block.data.command?.trim()) && isCommandNotFoundOutput(block.data.output) && !isRequiresTtyOutput(block.data.output) && (
                         <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-950/40 border border-indigo-500/30 text-xs">
                           <Bot className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0 animate-pulse" />
                           <span className="text-slate-300">
@@ -4886,7 +4880,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           onUpdateSessionStatus={onUpdateSessionStatus}
           onHostnameDetected={(hn) => {
             setRemoteHostname((prev) => prev || hn);
-            if (hn && !hn.includes('@') && (hn.includes('>') || hn.includes(']'))) {
+            if (hn && !hn.includes('@') && (hn.includes('>') || hn.includes(']') || hn.endsWith('#'))) {
               setIsRemoteSwitch(true);
             }
           }}

@@ -695,344 +695,6 @@ fn has_builtin_command_options(cmd: &str) -> bool {
     )
 }
 
-/// Unified native Tab completion dispatcher
-
-pub fn get_network_device_completions(before_cursor: &str, prompt: Option<&str>) -> Option<TabCompletionResult> {
-    let replace_start = before_cursor.rfind(' ').map(|idx| idx + 1).unwrap_or(0);
-    let raw_token = &before_cursor[replace_start..];
-    let token_lower = raw_token.to_lowercase();
-    let words: Vec<&str> = before_cursor.split_whitespace().collect();
-
-    let is_typing_new_word = before_cursor.ends_with(' ');
-    // Index of the token currently being typed: 0-based
-    let current_word_idx = if is_typing_new_word { words.len() } else { words.len().saturating_sub(1) };
-
-    let is_user_view = prompt.map(|p| p.trim().starts_with('<')).unwrap_or(false);
-
-    // 1. Top level command completion (word 0)
-    if current_word_idx == 0 {
-        let top_cmds: &[&str] = if is_user_view {
-            // User view (<hostname>): only general monitoring and navigation commands are available
-            &[
-                "display", "system-view", "quit", "return", "save", "reset",
-                "reboot", "ping", "tracert", "terminal", "screen-length", "clock",
-                "debugging", "dir", "more", "delete", "copy", "install"
-            ]
-        } else {
-            // System view ([hostname]) or unknown: all commands including interface configuration
-            &[
-                "display", "system-view", "interface", "undo", "quit", "return", "save", "reset",
-                "reboot", "ping", "tracert", "terminal", "screen-length", "clock", "debugging",
-                "vlan", "ip", "acl", "ospf", "bgp", "stp", "lldp", "dhcp", "show", "configure", "enable"
-            ]
-        };
-        let candidates: Vec<String> = top_cmds
-            .iter()
-            .filter(|cmd| cmd.starts_with(&token_lower) && *cmd != &token_lower)
-            .map(|s| s.to_string())
-            .collect();
-        if !candidates.is_empty() {
-            return Some(TabCompletionResult {
-                token: raw_token.to_string(),
-                replace_start,
-                replace_end: before_cursor.len(),
-                candidates,
-            });
-        }
-    }
-
-    let first_cmd = words.first().map(|s| s.to_lowercase()).unwrap_or_default();
-
-    // 2. Subcommands for display / dis
-    if first_cmd == "display" || first_cmd == "dis" {
-        if current_word_idx == 1 {
-            const DIS_SUBCMDS: &[&str] = &[
-                "current-configuration", "this", "version", "interface", "ip", "vlan", "mac-address",
-                "arp", "device", "users", "history-command", "cpu-usage", "memory", "clock",
-                "logbuffer", "trapbuffer", "stp", "lldp", "link-aggregation", "diagnostic-information",
-                "transceiver", "power", "fan", "environment", "temperature", "acl", "bgp", "ospf", "vrrp"
-            ];
-            let candidates: Vec<String> = DIS_SUBCMDS
-                .iter()
-                .filter(|cmd| {
-                    if token_lower.is_empty() {
-                        true
-                    } else if token_lower == "cur" || token_lower == "curr" {
-                        **cmd == "current-configuration"
-                    } else if token_lower == "ver" {
-                        **cmd == "version"
-                    } else if token_lower == "th" {
-                        **cmd == "this"
-                    } else if token_lower == "int" {
-                        **cmd == "interface"
-                    } else {
-                        cmd.starts_with(&token_lower)
-                    }
-                })
-                .map(|s| s.to_string())
-                .collect();
-            if !candidates.is_empty() {
-                return Some(TabCompletionResult {
-                    token: raw_token.to_string(),
-                    replace_start,
-                    replace_end: before_cursor.len(),
-                    candidates,
-                });
-            }
-        } else if current_word_idx == 2 {
-            let second_cmd = words.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
-            if second_cmd == "ip" {
-                const IP_SUBCMDS: &[&str] = &[
-                    "routing-table", "interface", "route-static", "pool", "address", "vpn-instance"
-                ];
-                let candidates: Vec<String> = IP_SUBCMDS
-                    .iter()
-                    .filter(|cmd| {
-                        if token_lower.is_empty() {
-                            true
-                        } else if token_lower == "route" || token_lower == "rou" || token_lower == "rt" {
-                            **cmd == "routing-table"
-                        } else if token_lower == "int" {
-                            **cmd == "interface"
-                        } else {
-                            cmd.starts_with(&token_lower)
-                        }
-                    })
-                    .map(|s| s.to_string())
-                    .collect();
-                if !candidates.is_empty() {
-                    return Some(TabCompletionResult {
-                        token: raw_token.to_string(),
-                        replace_start,
-                        replace_end: before_cursor.len(),
-                        candidates,
-                    });
-                }
-            } else if second_cmd == "interface" || second_cmd == "int" {
-                const INT_SUBCMDS: &[&str] = &[
-                    "brief", "description", "GigabitEthernet", "Ten-GigabitEthernet", "Vlan-interface", "LoopBack", "Bridge-Aggregation"
-                ];
-                let candidates: Vec<String> = INT_SUBCMDS
-                    .iter()
-                    .filter(|cmd| {
-                        if token_lower.is_empty() {
-                            true
-                        } else if token_lower == "br" {
-                            cmd.to_lowercase() == "brief"
-                        } else if token_lower == "de" || token_lower == "desc" {
-                            cmd.to_lowercase() == "description"
-                        } else {
-                            cmd.to_lowercase().starts_with(&token_lower)
-                        }
-                    })
-                    .map(|s| s.to_string())
-                    .collect();
-                if !candidates.is_empty() {
-                    return Some(TabCompletionResult {
-                        token: raw_token.to_string(),
-                        replace_start,
-                        replace_end: before_cursor.len(),
-                        candidates,
-                    });
-                }
-            } else if second_cmd == "current-configuration" || second_cmd == "cur" || second_cmd == "curr" || second_cmd == "cu" {
-                const CURR_SUBCMDS: &[&str] = &["interface", "configuration", "by-linenum"];
-                let candidates: Vec<String> = CURR_SUBCMDS
-                    .iter()
-                    .filter(|cmd| token_lower.is_empty() || cmd.starts_with(&token_lower))
-                    .map(|s| s.to_string())
-                    .collect();
-                if !candidates.is_empty() {
-                    return Some(TabCompletionResult {
-                        token: raw_token.to_string(),
-                        replace_start,
-                        replace_end: before_cursor.len(),
-                        candidates,
-                    });
-                }
-            }
-        } else if current_word_idx == 3 {
-            let second_cmd = words.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
-            let third_cmd = words.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
-            if second_cmd == "ip" && (third_cmd == "interface" || third_cmd == "int") {
-                const IP_INT_SUBCMDS: &[&str] = &[
-                    "brief", "description", "GigabitEthernet", "Ten-GigabitEthernet", "Vlan-interface", "LoopBack"
-                ];
-                let candidates: Vec<String> = IP_INT_SUBCMDS
-                    .iter()
-                    .filter(|cmd| {
-                        if token_lower.is_empty() {
-                            true
-                        } else if token_lower == "br" {
-                            cmd.to_lowercase() == "brief"
-                        } else if token_lower == "de" || token_lower == "desc" {
-                            cmd.to_lowercase() == "description"
-                        } else {
-                            cmd.to_lowercase().starts_with(&token_lower)
-                        }
-                    })
-                    .map(|s| s.to_string())
-                    .collect();
-                if !candidates.is_empty() {
-                    return Some(TabCompletionResult {
-                        token: raw_token.to_string(),
-                        replace_start,
-                        replace_end: before_cursor.len(),
-                        candidates,
-                    });
-                }
-            } else if second_cmd == "ip" && (third_cmd == "routing-table" || third_cmd == "route" || third_cmd == "rou" || third_cmd == "rt") {
-                const IP_RT_SUBCMDS: &[&str] = &["vpn-instance", "protocol", "statistics", "summary"];
-                let candidates: Vec<String> = IP_RT_SUBCMDS
-                    .iter()
-                    .filter(|cmd| token_lower.is_empty() || cmd.starts_with(&token_lower))
-                    .map(|s| s.to_string())
-                    .collect();
-                if !candidates.is_empty() {
-                    return Some(TabCompletionResult {
-                        token: raw_token.to_string(),
-                        replace_start,
-                        replace_end: before_cursor.len(),
-                        candidates,
-                    });
-                }
-            }
-        }
-    }
-
-    // 3. Subcommands for interface / int
-    if first_cmd == "interface" || first_cmd == "int" {
-        const INT_TYPES: &[&str] = &[
-            "GigabitEthernet", "Ten-GigabitEthernet", "Vlan-interface", "LoopBack", "Bridge-Aggregation", "NULL0"
-        ];
-        let candidates: Vec<String> = INT_TYPES
-            .iter()
-            .filter(|cmd| token_lower.is_empty() || cmd.to_lowercase().starts_with(&token_lower))
-            .map(|s| s.to_string())
-            .collect();
-        if !candidates.is_empty() {
-            return Some(TabCompletionResult {
-                token: raw_token.to_string(),
-                replace_start,
-                replace_end: before_cursor.len(),
-                candidates,
-            });
-        }
-    }
-
-    // 4. Subcommands for undo
-    if first_cmd == "undo" {
-        const UNDO_SUBCMDS: &[&str] = &[
-            "shutdown", "ip", "vlan", "interface", "debugging", "acl", "ospf", "bgp", "info-center"
-        ];
-        let candidates: Vec<String> = UNDO_SUBCMDS
-            .iter()
-            .filter(|cmd| token_lower.is_empty() || cmd.starts_with(&token_lower))
-            .map(|s| s.to_string())
-            .collect();
-        if !candidates.is_empty() {
-            return Some(TabCompletionResult {
-                token: raw_token.to_string(),
-                replace_start,
-                replace_end: before_cursor.len(),
-                candidates,
-            });
-        }
-    }
-
-    // 5. Subcommands for Cisco show
-    if first_cmd == "show" || first_cmd == "sh" {
-        if current_word_idx == 1 {
-            const SHOW_SUBCMDS: &[&str] = &[
-                "running-config", "startup-config", "interfaces", "ip", "version", "vlan",
-                "mac", "arp", "users", "history", "clock", "logging", "route"
-            ];
-            let candidates: Vec<String> = SHOW_SUBCMDS
-                .iter()
-                .filter(|cmd| {
-                    if token_lower.is_empty() {
-                        true
-                    } else if token_lower == "run" {
-                        **cmd == "running-config"
-                    } else if token_lower == "start" {
-                        **cmd == "startup-config"
-                    } else {
-                        cmd.starts_with(&token_lower)
-                    }
-                })
-                .map(|s| s.to_string())
-                .collect();
-            if !candidates.is_empty() {
-                return Some(TabCompletionResult {
-                    token: raw_token.to_string(),
-                    replace_start,
-                    replace_end: before_cursor.len(),
-                    candidates,
-                });
-            }
-        } else if current_word_idx == 2 {
-            let second_cmd = words.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
-            if second_cmd == "ip" {
-                const SHOW_IP_SUBCMDS: &[&str] = &[
-                    "interface", "route", "arp", "bgp", "ospf", "nat", "dhcp", "access-lists"
-                ];
-                let candidates: Vec<String> = SHOW_IP_SUBCMDS
-                    .iter()
-                    .filter(|cmd| {
-                        if token_lower.is_empty() {
-                            true
-                        } else if token_lower == "int" {
-                            **cmd == "interface"
-                        } else {
-                            cmd.starts_with(&token_lower)
-                        }
-                    })
-                    .map(|s| s.to_string())
-                    .collect();
-                if !candidates.is_empty() {
-                    return Some(TabCompletionResult {
-                        token: raw_token.to_string(),
-                        replace_start,
-                        replace_end: before_cursor.len(),
-                        candidates,
-                    });
-                }
-            }
-        } else if current_word_idx == 3 {
-            let second_cmd = words.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
-            let third_cmd = words.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
-            if second_cmd == "ip" && (third_cmd == "interface" || third_cmd == "int") {
-                const SHOW_IP_INT_SUBCMDS: &[&str] = &["brief", "description"];
-                let candidates: Vec<String> = SHOW_IP_INT_SUBCMDS
-                    .iter()
-                    .filter(|cmd| {
-                        if token_lower.is_empty() {
-                            true
-                        } else if token_lower == "br" {
-                            cmd.to_lowercase() == "brief"
-                        } else if token_lower == "desc" || token_lower == "de" {
-                            cmd.to_lowercase() == "description"
-                        } else {
-                            cmd.starts_with(&token_lower)
-                        }
-                    })
-                    .map(|s| s.to_string())
-                    .collect();
-                if !candidates.is_empty() {
-                    return Some(TabCompletionResult {
-                        token: raw_token.to_string(),
-                        replace_start,
-                        replace_end: before_cursor.len(),
-                        candidates,
-                    });
-                }
-            }
-        }
-    }
-
-    None
-}
-
 pub fn complete_input(
     input_line: &str,
     cursor_pos: usize,
@@ -1067,79 +729,16 @@ pub fn complete_input(
         None
     };
 
-    // Network device CLI command completion (Telnet / Serial / Switch commands)
-    let is_net_session = session_opt
-        .map(|s| s.session_type == "telnet" || s.session_type == "serial")
-        .unwrap_or(false);
-    let first_cmd_cand = words.first().map(|s| s.to_lowercase()).unwrap_or_default();
-    let is_net_cmd = first_cmd_cand == "dis"
-        || first_cmd_cand == "display"
-        || first_cmd_cand == "sys"
-        || first_cmd_cand == "system-view"
-        || first_cmd_cand == "undo"
-        || first_cmd_cand == "un"
-        || first_cmd_cand == "interface"
-        || first_cmd_cand == "int"
-        || first_cmd_cand == "vlan"
-        || first_cmd_cand == "port"
-        || first_cmd_cand == "quit"
-        || first_cmd_cand == "q"
-        || first_cmd_cand == "save"
-        || first_cmd_cand == "sa"
-        || first_cmd_cand == "return"
-        || first_cmd_cand == "reboot"
-        || first_cmd_cand == "reset"
-        || first_cmd_cand == "show"
-        || first_cmd_cand == "sh";
-
-    // 0. Live probe directly against remote network switch CLI (<10ms ultra-low latency)
-    // Directly queries the connected hardware for complete, vendor-specific, dynamic keywords/parameters
+    // Network switch sessions (Telnet / Serial) are handled purely by live hardware probe
+    // in get_tab_completions. All offline command trees have been stripped.
     if let Some(sess) = session_opt {
-        let is_switch_session = sess.session_type == "telnet" || {
-            if sess.session_type == "ssh" {
-                crate::remote::get_telnet_session_prompt(&sess.id)
-                    .map(|p| p.starts_with('<') || p.starts_with('['))
-                    .unwrap_or(false)
-            } else {
-                false
-            }
-        };
-
-        if is_switch_session {
-            let prompt_opt = crate::remote::get_telnet_session_prompt(&sess.id);
-            if let Some(live_cands) = crate::remote::probe_telnet_completion(&sess.id, before_cursor) {
-                if !live_cands.is_empty() {
-                    let matched: Vec<String> = live_cands
-                        .into_iter()
-                        .filter(|c| token_lower.is_empty() || c.to_lowercase().starts_with(&token_lower))
-                        .collect();
-                    if !matched.is_empty() {
-                        return TabCompletionResult {
-                            token: raw_token.to_string(),
-                            replace_start,
-                            replace_end: before_cursor.len(),
-                            candidates: matched,
-                        };
-                    }
-                }
-            }
-            // Fall back to offline network command tree with view awareness
-            if let Some(net_res) = get_network_device_completions(before_cursor, prompt_opt.as_deref()) {
-                return net_res;
-            }
+        if sess.session_type == "telnet" || sess.session_type == "serial" {
             return TabCompletionResult {
                 token: raw_token.to_string(),
                 replace_start,
                 replace_end: before_cursor.len(),
                 candidates: Vec::new(),
             };
-        }
-    }
-
-    // 0.5 In-memory command tree fallback for network devices (when offline, disconnected, or pre-login)
-    if is_net_session || is_net_cmd {
-        if let Some(net_res) = get_network_device_completions(before_cursor, None) {
-            return net_res;
         }
     }
 
@@ -1513,24 +1112,29 @@ pub fn complete_input(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[test]
-    fn test_network_device_view_sensitive_completions() {
-        // In User View (<hostname>), 'in' should ONLY complete to 'install', never 'interface'
-        let user_view = Some("<BL3F-JG10-10.0.0.27>");
-        let res_user = get_network_device_completions("in", user_view).expect("should produce completion");
-        assert!(res_user.candidates.contains(&"install".to_string()));
-        assert!(!res_user.candidates.contains(&"interface".to_string()));
+    fn test_parse_live_switch_help_candidates() {
+        use crate::device::manager::parse_switch_help_candidates;
 
-        // In System View ([hostname]), 'in' should complete to 'interface'
-        let sys_view = Some("[BL3F-JG10-10.0.0.27]");
-        let res_sys = get_network_device_completions("in", sys_view).expect("should produce completion");
-        assert!(res_sys.candidates.contains(&"interface".to_string()));
+        // 1. Ruijie unprivileged view ('>'): 'show run?' produces '% Unrecognized command.' -> 0 candidates!
+        let ruijie_user_help = "% Unrecognized command.";
+        let cands = parse_switch_help_candidates(ruijie_user_help, "run");
+        assert!(cands.is_empty(), "Unrecognized command in user mode must yield 0 candidates");
 
-        // 'dis cu' should complete to 'current-configuration' in both views
-        let res_dis_cu = get_network_device_completions("dis cu", user_view).expect("should produce completion");
-        assert_eq!(res_dis_cu.candidates, vec!["current-configuration".to_string()]);
+        // 2. Ruijie privileged view ('#'): 'show run?' produces 'running-config' -> 1 candidate!
+        let ruijie_priv_help = "running-config";
+        let cands_priv = parse_switch_help_candidates(ruijie_priv_help, "run");
+        assert_eq!(cands_priv, vec!["running-config".to_string()]);
+
+        // 3. Ruijie 'show r?' produces 'reboot-reason  reload'
+        let ruijie_show_r = "reboot-reason  reload";
+        let cands_r = parse_switch_help_candidates(ruijie_show_r, "r");
+        assert_eq!(cands_r, vec!["reboot-reason".to_string(), "reload".to_string()]);
+
+        // 4. H3C 'di?' produces multi-line help with descriptions
+        let h3c_di = "  diagnostic-logfile  Diagnostic log file configuration\r\n  dir                 Display files and directories on the storage media\r\n  display             Display current system information";
+        let cands_h3c = parse_switch_help_candidates(h3c_di, "di");
+        assert_eq!(cands_h3c, vec!["diagnostic-logfile".to_string(), "dir".to_string(), "display".to_string()]);
     }
 }
-

@@ -621,7 +621,16 @@ async fn get_tab_completions(
     cursor_pos: usize,
     cwd: Option<String>,
     session: Option<remote::RemoteSessionConfig>,
+    device_state: State<'_, DeviceSessionManager>,
 ) -> Result<completion::TabCompletionResult, String> {
+    // 1. If connected to a live network switch, query the real hardware directly:
+    if let Some(ref sess) = session {
+        if device_state.has_session(&sess.id) {
+            return Ok(device_state.probe_completion(&sess.id, &input, cursor_pos).await);
+        }
+    }
+
+    // 2. Otherwise (local PowerShell/cmd, or Linux SSH host), use standard OS completions:
     tokio::task::spawn_blocking(move || {
         completion::complete_input(&input, cursor_pos, cwd, session.as_ref())
     })
