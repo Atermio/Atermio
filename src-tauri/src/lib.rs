@@ -628,9 +628,43 @@ async fn get_tab_completions(
         if device_state.has_session(&sess.id) {
             return Ok(device_state.probe_completion(&sess.id, &input, cursor_pos).await);
         }
+
+        // 2. If connected to a live SSH network switch, query via SSH switch probe:
+        if remote::is_ssh_session_switch(&sess.id) || remote::is_network_device_session(sess) {
+            let sess_id = sess.id.clone();
+            let input_clone = input.clone();
+            return tokio::task::spawn_blocking(move || {
+                let cursor = cursor_pos.min(input_clone.len());
+                let before_cursor = &input_clone[..cursor];
+                let replace_start = before_cursor.rfind(' ').map(|idx| idx + 1).unwrap_or(0);
+                let raw_token = &before_cursor[replace_start..];
+
+                let help_output = match remote::probe_switch_help(&sess_id, before_cursor) {
+                    Ok(out) => out,
+                    Err(_) => {
+                        return completion::TabCompletionResult {
+                            token: raw_token.to_string(),
+                            replace_start,
+                            replace_end: before_cursor.len(),
+                            candidates: Vec::new(),
+                        };
+                    }
+                };
+
+                let candidates = crate::device::manager::parse_switch_help_candidates(&help_output, raw_token);
+                completion::TabCompletionResult {
+                    token: raw_token.to_string(),
+                    replace_start,
+                    replace_end: before_cursor.len(),
+                    candidates,
+                }
+            })
+            .await
+            .map_err(|e| format!("SSH switch Tab completion failed: {}", e));
+        }
     }
 
-    // 2. Otherwise (local PowerShell/cmd, or Linux SSH host), use standard OS completions:
+    // 3. Otherwise (local PowerShell/cmd, or Linux SSH host), use standard OS completions:
     tokio::task::spawn_blocking(move || {
         completion::complete_input(&input, cursor_pos, cwd, session.as_ref())
     })

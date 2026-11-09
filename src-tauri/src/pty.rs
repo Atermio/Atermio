@@ -364,6 +364,7 @@ impl PtyManager {
                                 carry.extend_from_slice(&buf[..n]);
 
                                 // Suppress echoed internal shell startup commands (export LINES=... stty sane ...)
+                                // Also hold back preliminary prompt text (e.g. "bash-5.1#") redrawn during PTY resize
                                 if suppress_echo_clone.load(std::sync::atomic::Ordering::SeqCst) {
                                     let carry_lossy = String::from_utf8_lossy(&carry);
                                     if carry_lossy.contains("export LINES=") || carry_lossy.contains("stty sane") {
@@ -377,6 +378,9 @@ impl PtyManager {
                                     } else if carry.len() > 2048 {
                                         // Safety timeout: reset suppression if pattern wasn't seen in first 2KB
                                         suppress_echo_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    } else {
+                                        // Hold back preliminary prompt bytes until the startup command line arrives and is drained
+                                        continue;
                                     }
                                 }
 

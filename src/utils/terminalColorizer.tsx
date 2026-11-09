@@ -922,21 +922,8 @@ export function renderTerminalColorizedOutput(output: string, _isSwitch?: boolea
     while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === '') {
       rawLines.pop();
     }
-    // Deduplicate consecutive empty lines to at most one empty line
-    const lines: string[] = [];
-    let prevBlank = false;
-    for (const l of rawLines) {
-      const isBlank = l.trim() === '';
-      if (isBlank) {
-        if (!prevBlank) {
-          lines.push('');
-          prevBlank = true;
-        }
-      } else {
-        lines.push(l);
-        prevBlank = false;
-      }
-    }
+    // Preserve authentic line spacing from command output
+    const lines = rawLines;
 
     if (lines.length === 0) return null;
 

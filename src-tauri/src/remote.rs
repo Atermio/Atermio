@@ -2445,12 +2445,13 @@ fn spawn_persistent_ssh_shell(
             Some(sw_banner_lines.join("\n").trim().to_string())
         };
 
-        let is_real_switch = ((sw_last_prompt.starts_with('<') && sw_last_prompt.ends_with('>'))
-            || (sw_last_prompt.starts_with('[') && sw_last_prompt.ends_with(']') && !sw_last_prompt.contains('@'))
-            || (!sw_last_prompt.contains('@') && (sw_last_prompt.ends_with('#') || sw_last_prompt.ends_with('>'))))
-            && !sw_last_prompt.contains("shopt")
-            && !sw_last_prompt.contains("2>")
-            && !sw_last_prompt.contains("expand_aliases");
+        let is_real_switch = is_switch_hint
+            || (((sw_last_prompt.starts_with('<') && sw_last_prompt.ends_with('>'))
+                || (sw_last_prompt.starts_with('[') && sw_last_prompt.ends_with(']') && !sw_last_prompt.contains('@'))
+                || (!sw_last_prompt.contains('@') && (sw_last_prompt.ends_with('#') || sw_last_prompt.ends_with('>'))))
+                && !sw_last_prompt.contains("shopt")
+                && !sw_last_prompt.contains("2>")
+                && !sw_last_prompt.contains("expand_aliases"));
 
         let (os_name, detected_hostname) = if is_real_switch {
             ("Network Switch CLI".to_string(), sw_last_prompt.clone())
@@ -3381,22 +3382,20 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     let tx_err = line_tx.clone();
 
     std::thread::spawn(move || {
-        use std::io::Read;
+        use std::io::BufRead;
         let mut reader = std::io::BufReader::new(stdout);
         let mut buf = Vec::new();
-        let mut byte = [0u8; 1];
-        while let Ok(1) = reader.read(&mut byte) {
-            let b = byte[0];
-            if b == b'\n' || b == b'\r' {
-                if !buf.is_empty() {
-                    let l = decode_local_output(&buf);
-                    buf.clear();
-                    if line_tx.send(l).is_err() {
-                        break;
-                    }
-                }
-            } else {
-                buf.push(b);
+        while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+            if n == 0 {
+                break;
+            }
+            while buf.ends_with(b"\n") || buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            let l = decode_local_output(&buf);
+            buf.clear();
+            if line_tx.send(l).is_err() {
+                break;
             }
         }
         if !buf.is_empty() {
@@ -3405,22 +3404,20 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     });
 
     std::thread::spawn(move || {
-        use std::io::Read;
+        use std::io::BufRead;
         let mut reader = std::io::BufReader::new(stderr);
         let mut buf = Vec::new();
-        let mut byte = [0u8; 1];
-        while let Ok(1) = reader.read(&mut byte) {
-            let b = byte[0];
-            if b == b'\n' || b == b'\r' {
-                if !buf.is_empty() {
-                    let l = decode_local_output(&buf);
-                    buf.clear();
-                    if !l.trim().is_empty() && tx_err.send(l).is_err() {
-                        break;
-                    }
-                }
-            } else {
-                buf.push(b);
+        while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+            if n == 0 {
+                break;
+            }
+            while buf.ends_with(b"\n") || buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            let l = decode_local_output(&buf);
+            buf.clear();
+            if !l.trim().is_empty() && tx_err.send(l).is_err() {
+                break;
             }
         }
         if !buf.is_empty() {
@@ -5220,9 +5217,10 @@ pub fn probe_switch_help(session_id: &str, current_input: &str) -> Result<String
                 .ok_or_else(|| "Switch session disconnected".to_string())?;
 
             let mut shell = ssh_arc.lock().unwrap_or_else(|e| e.into_inner());
-            if !shell.alive || !shell.is_switch {
-                return Err("Session is not an active network switch shell".to_string());
+            if !shell.alive {
+                return Err("Switch session disconnected".to_string());
             }
+            shell.is_switch = true;
 
             // Drain any pending lines from channel
             while shell.line_rx.try_recv().is_ok() {}

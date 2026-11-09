@@ -1263,6 +1263,25 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [input]);
 
+  // Restore focus to command input when an interactive program (top, htop, etc.) exits
+  const prevInteractiveSessionRef = useRef<any>(null);
+  useEffect(() => {
+    if (prevInteractiveSessionRef.current && !activeInteractiveSession) {
+      const focus = () => {
+        if (inputRef.current && !inputRef.current.disabled) {
+          inputRef.current.focus({ preventScroll: true });
+        }
+      };
+      requestAnimationFrame(() => {
+        focus();
+        setTimeout(focus, 50);
+        setTimeout(focus, 150);
+        setTimeout(focus, 300);
+      });
+    }
+    prevInteractiveSessionRef.current = activeInteractiveSession;
+  }, [activeInteractiveSession]);
+
   // Paste text into terminal input box (smart cursor positioning)
   const pasteTextToInput = (text: string) => {
     if (!text || isInputDisabled) return;
@@ -1963,6 +1982,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const sess = activeInteractiveSession;
     setActiveInteractiveSession(null);
     setIsInteractivePasswordPrompt(false);
+    setIsSubshellPasswordPrompt(false);
     runningExecutionIdRef.current = null;
     setIsExecuting(false);
 
@@ -4504,6 +4524,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         ref={scrollContainerRef}
         onScroll={handleScroll}
         onWheel={handleWheel}
+        onClick={handleContainerClick}
         className={`flex-1 overflow-y-auto px-4 py-3 space-y-1.5 custom-scrollbar cursor-text ${
           activeInteractiveSession ? 'hidden' : ''
         }`}

@@ -307,6 +307,10 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
               return;
             }
           }
+          // In fullscreen interactive programs (top, htop, etc.), ignore any raw preliminary shell prompts (e.g. bash-5.1#)
+          if (/^bash-[0-9.]+[#$]\s*$/.test(raw.trim())) {
+            return;
+          }
           if (!raw) return;
 
           // Detect prompt changes from remote output
