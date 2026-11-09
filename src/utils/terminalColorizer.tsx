@@ -976,7 +976,8 @@ export function renderTerminalColorizedOutput(output: string, _isSwitch?: boolea
  * Formats prompt and command into ANSI color string
  */
 export function colorizePromptToAnsi(promptPrefix: string, commandText: string): string {
-  const coloredPrompt = `\x1b[1;38;2;52;211;153m${promptPrefix}\x1b[0m`;
+  const cleanPrefix = (promptPrefix || '').trim();
+  const coloredPrompt = `\x1b[1;38;2;52;211;153m${cleanPrefix}\x1b[0m`;
   const coloredCmd = commandText ? ` \x1b[1;37m${commandText}\x1b[0m` : '';
   return `${coloredPrompt}${coloredCmd}`;
 }

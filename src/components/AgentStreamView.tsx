@@ -234,6 +234,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const tabReplaceRangeRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const isTabFetchingRef = useRef<boolean>(false);
   const pendingDoubleTabRef = useRef<boolean>(false);
+  const [isInputFocused, setIsInputFocused] = useState<boolean>(true);
 
   // Deduplicate SIGINT ^C indicator in terminal output
   const appendCtrlC = (currentText: string | undefined): string => {
@@ -307,6 +308,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setTimeout(() => {
         if (!inputRef.current?.disabled) {
           inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
         }
       }, 50);
     }
@@ -632,24 +634,28 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       const promptName = rawPrompt.replace(/^\s+/, '');
       if (promptName !== '<cr>' && ((promptName.startsWith('<') && promptName.endsWith('>')) || (promptName.startsWith('[') && promptName.endsWith(']')))) {
-        return promptName;
+        return `${promptName} `;
       }
       if (promptName.endsWith('>') || promptName.endsWith('#') || promptName.endsWith('$')) {
-        return promptName;
+        return `${promptName} `;
       }
-      return `<${promptName.trim()}>`;
+      return `<${promptName.trim()}> `;
     }
 
     const dirRaw = cwdOverride ?? currentCwd ?? '~';
     const user = runtimeUser || session.user || (session.type === 'ssh' ? 'root' : 'baiyong');
 
     if (session.type === 'ssh') {
-      const hn = (hostOverride || remoteHostname || '').trim();
+      const rawHn = (hostOverride || remoteHostname || '').trim();
+      // Exclude preliminary bash / sh version prompt leaks (e.g. bash-5.1#, sh-4.4$)
+      const hn = /^bash-[0-9.]+[#$]?$/i.test(rawHn) || /^sh-[0-9.]+[#$]?$/i.test(rawHn) ? '' : rawHn;
       if (
-        /^\[.+\][#$]$/.test(hn) ||
-        /^<.+>$/.test(hn) ||
-        /^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$]*[#$]$/.test(hn) ||
-        /^[a-zA-Z0-9_.-]+[#$>]$/.test(hn)
+        hn && (
+          /^\[.+\][#$]$/.test(hn) ||
+          /^<.+>$/.test(hn) ||
+          /^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$]*[#$]$/.test(hn) ||
+          /^[a-zA-Z0-9_.-]+[#$>]$/.test(hn)
+        )
       ) {
         return hn.endsWith(' ') ? hn : `${hn} `;
       }
@@ -810,6 +816,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   useEffect(() => {
     if (interactivePromptInfo) {
       inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
     }
   }, [interactivePromptInfo]);
 
@@ -1186,6 +1193,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (!isExecuting && !isAiThinking && !isAiReviewing && !isInputDisabled) {
       scrollToBottom(true);
       inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
     }
   }, [isExecuting, isAiThinking, isAiReviewing, isInputDisabled]);
 
@@ -1253,6 +1261,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
     inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
   };
 
   // Dynamically adjust command textarea height for multiline inputs without internal scrollbar
@@ -1267,20 +1276,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const prevInteractiveSessionRef = useRef<any>(null);
   useEffect(() => {
     if (prevInteractiveSessionRef.current && !activeInteractiveSession) {
-      const focus = () => {
+      const timer = setTimeout(() => {
         try {
           window.focus();
         } catch {}
         if (inputRef.current && !inputRef.current.disabled) {
           inputRef.current.focus({ preventScroll: true });
+          setIsInputFocused(true);
         }
-      };
-      requestAnimationFrame(() => {
-        focus();
-        setTimeout(focus, 50);
-        setTimeout(focus, 150);
-        setTimeout(focus, 300);
-      });
+      }, 60);
+      return () => clearTimeout(timer);
     }
     prevInteractiveSessionRef.current = activeInteractiveSession;
   }, [activeInteractiveSession]);
@@ -1514,6 +1519,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         scrollToBottom(true);
         setTimeout(() => {
           inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
         }, 50);
       } else {
         // Not logged in yet: maintain 'connecting' status and show interactive login prompt
@@ -1526,6 +1532,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         scrollToBottom(true);
         setTimeout(() => {
           inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
         }, 50);
       }
     } catch (err: any) {
@@ -1747,6 +1754,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       scrollToBottom(true);
       setTimeout(() => {
         inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
       }, 50);
     }
   };
@@ -1935,6 +1943,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setBlocks((prev) => [...prev, ...bannerBlocks]);
         scrollToBottom(true);
         inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
       } else {
         await connectWithCredentials(effectiveUser, effectivePass);
       }
@@ -2034,15 +2043,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     scrollToBottom(true);
-    try {
-      window.focus();
-    } catch {}
     setTimeout(() => {
       try {
         window.focus();
       } catch {}
-      inputRef.current?.focus({ preventScroll: true });
-    }, 50);
+      if (inputRef.current && !inputRef.current.disabled) {
+        inputRef.current.focus({ preventScroll: true });
+        setIsInputFocused(true);
+      }
+    }, 60);
   };
 
   // Assemble comprehensive recent terminal context (device prompt, CWD, recent commands & output errors) for LLM
@@ -2469,7 +2478,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     }
     historyLines.push(colorizePromptToAnsi(getFormattedPrompt(), actualCmd));
-    const initialHistory = historyLines.join('\r\n');
+    const cleanHistoryLines = historyLines.filter((l) => !/bash-[0-9.]+[#$]/.test(l) && !/sh-[0-9.]+[#$]/.test(l));
+    const initialHistory = cleanHistoryLines.join('\r\n');
 
     const effectiveUser = runtimeUser || session.user;
     const effectivePass = (session.password || '').trim() || (session.connectionStatus === 'connected' ? runtimePassword : '');
@@ -2903,6 +2913,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setTimeout(() => {
         scrollToBottom(true);
         inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
       }, 30);
     }
   };
@@ -3656,6 +3667,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           if (isInputDisabled) return;
           setInput(customEv.detail.command);
           inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
         }
       }
     };
@@ -4025,6 +4037,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       // Keep user's typed command in the input box so they can continue typing seamlessly
       setTimeout(() => {
         inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
         const pos = currentInput.length;
         inputRef.current?.setSelectionRange(pos, pos);
       }, 30);
@@ -4375,6 +4388,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       )
     );
     inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
   };
 
   // Clear terminal stream history
@@ -4393,6 +4407,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         e.stopPropagation();
         if (!isInputDisabled) {
           inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
         }
       }}
     >
@@ -4458,61 +4473,74 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             autoFocus
           />
         ) : (
-          <textarea
-            ref={inputRef as React.RefObject<HTMLTextAreaElement>}
-            rows={1}
-            value={input}
-            disabled={isInputDisabled}
-            readOnly={isInputDisabled}
-            onChange={(e) => {
-              if (isInputDisabled) return;
-              setInput(e.target.value);
-              e.target.style.height = 'auto';
-              e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
-              lastTabTimeRef.current = 0;
-              lastTabCandidatesRef.current = [];
-              pendingDoubleTabRef.current = false;
-              setActiveTabCandidates([]);
-              setSelectedCandidateIndex(-1);
-            }}
-            onKeyDown={handleKeyDown}
-            className={`w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all terminal-active-input ${
-              isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
-            }`}
-            placeholder={
-              loginPromptStage === 'authenticating'
-                ? ''
-                : loginPromptStage === 'need_user'
-                ? t('input_placeholder_user')
-                : isSubshellPasswordPrompt
-                ? ''
-                : subshellConfirmPrompt
-                ? t('input_placeholder_subshell_confirm')
-                : isInteractivePromptWaiting
-                ? interactivePromptInfo?.type === 'confirm'
-                  ? t('input_placeholder_interactive_confirm')
-                  : interactivePromptInfo?.type === 'username'
+          <>
+            <textarea
+              ref={inputRef as React.RefObject<HTMLTextAreaElement>}
+              rows={1}
+              value={input}
+              disabled={isInputDisabled}
+              readOnly={isInputDisabled}
+              onFocus={() => setIsInputFocused(true)}
+              onBlur={() => setIsInputFocused(false)}
+              onChange={(e) => {
+                if (isInputDisabled) return;
+                setInput(e.target.value);
+                e.target.style.height = 'auto';
+                e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
+                lastTabTimeRef.current = 0;
+                lastTabCandidatesRef.current = [];
+                pendingDoubleTabRef.current = false;
+                setActiveTabCandidates([]);
+                setSelectedCandidateIndex(-1);
+              }}
+              onKeyDown={handleKeyDown}
+              className={`w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 ${
+                input === '' ? 'caret-transparent' : 'caret-cyan-400'
+              } selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all ${
+                isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
+              }`}
+              placeholder={
+                loginPromptStage === 'authenticating'
+                  ? ''
+                  : loginPromptStage === 'need_user'
                   ? t('input_placeholder_user')
-                  : t('input_placeholder_interactive_input')
-                : isRemoteNotConnected && !isLoginPrompt
-                ? session.connectionStatus === 'connecting'
-                  ? t('input_placeholder_connecting')
-                  : t('input_placeholder_disconnected')
-                : isAiThinking
-                ? t('input_placeholder_ai_thinking')
-                : isPagerActive
-                ? t('pager_placeholder')
-                : isExecuting
-                ? t('input_placeholder_executing')
-                : isAiReviewing
-                ? t('input_placeholder_ai_reviewing')
-                : isAgentActive
-                ? t('input_placeholder_agent')
-                : t('input_placeholder_shell')
-            }
-            autoFocus={!isInputDisabled}
-            spellCheck={false}
-          />
+                  : isSubshellPasswordPrompt
+                  ? ''
+                  : subshellConfirmPrompt
+                  ? t('input_placeholder_subshell_confirm')
+                  : isInteractivePromptWaiting
+                  ? interactivePromptInfo?.type === 'confirm'
+                    ? t('input_placeholder_interactive_confirm')
+                    : interactivePromptInfo?.type === 'username'
+                    ? t('input_placeholder_user')
+                    : t('input_placeholder_interactive_input')
+                  : isRemoteNotConnected && !isLoginPrompt
+                  ? session.connectionStatus === 'connecting'
+                    ? t('input_placeholder_connecting')
+                    : t('input_placeholder_disconnected')
+                  : isAiThinking
+                  ? t('input_placeholder_ai_thinking')
+                  : isPagerActive
+                  ? t('pager_placeholder')
+                  : isExecuting
+                  ? t('input_placeholder_executing')
+                  : isAiReviewing
+                  ? t('input_placeholder_ai_reviewing')
+                  : isAgentActive
+                  ? t('input_placeholder_agent')
+                  : t('input_placeholder_shell')
+              }
+              autoFocus={!isInputDisabled}
+              spellCheck={false}
+            />
+            {/* Dedicated hardware-accelerated blinking terminal cursor bar when input is empty and focused */}
+            {input === '' && !isInputDisabled && isInputFocused && !isSubshellPasswordPrompt && !interactivePromptInfo?.type && loginPromptStage === 'idle' && (
+              <span
+                className="absolute left-0 top-[2px] w-[2px] h-[15px] bg-cyan-400 terminal-cursor-blink pointer-events-none select-none z-10 shadow-[0_0_4px_rgba(6,182,212,0.8)]"
+                aria-hidden="true"
+              />
+            )}
+          </>
         )}
       </div>
     </div>
@@ -4558,7 +4586,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               }
 
               const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
-              const displayPrefix = isSwitch ? prefixText : (prefixText ? `${prefixText} ` : '');
+              const displayPrefix = prefixText ? `${prefixText} ` : '';
 
               return (
                 <div key={block.id} className="pt-0.5 pb-0.5 font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">
@@ -4584,6 +4612,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     onFillIn={(cmd) => {
                       setInput(cmd);
                       inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
                     }}
                     onCancel={() => handleCancelBlock(block.id)}
                     onReExecute={(cmd) => executeCommand(cmd, block.data.goal, true)}
@@ -4726,6 +4755,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     onFillInNext={(cmd) => {
                       setInput(cmd);
                       inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
                     }}
                   />
                 </div>
@@ -4805,6 +4835,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                       const pos = range.start + cand.length;
                       inputRef.current?.setSelectionRange(pos, pos);
                       inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
                     }, 0);
                   }}
                   className={`px-2 py-0.5 rounded text-[11px] font-mono transition-all cursor-pointer ${
@@ -4918,6 +4949,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             if (sel) {
               setInput(`${t('ask_ai_diagnose_output')}${sel.slice(0, 150)}`);
               inputRef.current?.focus({ preventScroll: true });
+    setIsInputFocused(true);
             }
           }}
           onClose={() => setContextMenu(null)}

@@ -155,7 +155,14 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
 
     // Pre-fill prior history so all previous terminal stream output remains visible and scrollable
     if (initialHistory) {
-      const historyFormatted = initialHistory.replace(/\r?\n/g, '\r\n');
+      let historyFormatted = initialHistory.replace(/\r?\n/g, '\r\n');
+      if (isTop) {
+        historyFormatted = historyFormatted
+          .replace(/^bash-[0-9.]+[#$]\s*/gim, '')
+          .replace(/\r\nbash-[0-9.]+[#$]\s*/gim, '\r\n')
+          .replace(/^sh-[0-9.]+[#$]\s*/gim, '')
+          .replace(/\r\nsh-[0-9.]+[#$]\s*/gim, '\r\n');
+      }
       if (isTop) {
         const padRows = Math.max(term.rows || 24, 30);
         term.write(historyFormatted + '\r\n' + '\r\n'.repeat(padRows), () => {
@@ -308,8 +315,12 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
             }
           }
           // In fullscreen interactive programs (top, htop, etc.), ignore any raw preliminary shell prompts (e.g. bash-5.1#)
-          if (/bash-[0-9.]+[#$]/.test(raw)) {
-            raw = raw.replace(/^bash-[0-9.]+[#$]\s*/g, '').replace(/\r?\nbash-[0-9.]+[#$]\s*/g, '\n');
+          if (/bash-[0-9.]+[#$]/.test(raw) || /sh-[0-9.]+[#$]/.test(raw)) {
+            raw = raw
+              .replace(/^bash-[0-9.]+[#$]\s*/gi, '')
+              .replace(/\r?\nbash-[0-9.]+[#$]\s*/gi, '\n')
+              .replace(/^sh-[0-9.]+[#$]\s*/gi, '')
+              .replace(/\r?\nsh-[0-9.]+[#$]\s*/gi, '\n');
             if (!raw.trim()) {
               return;
             }

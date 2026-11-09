@@ -367,9 +367,12 @@ impl PtyManager {
                                 // Also hold back preliminary prompt text (e.g. "bash-5.1#") redrawn during PTY resize
                                 if suppress_echo_clone.load(std::sync::atomic::Ordering::SeqCst) {
                                     let carry_lossy = String::from_utf8_lossy(&carry);
-                                    if carry_lossy.contains("export LINES=") || carry_lossy.contains("stty sane") {
-                                        if let Some(newline_pos) = carry.iter().position(|&b| b == b'\n') {
-                                            carry.drain(..=newline_pos);
+                                    let marker_pos = carry_lossy.find("export LINES=")
+                                        .or_else(|| carry_lossy.find("stty sane"))
+                                        .or_else(|| carry_lossy.find("exec "));
+                                    if let Some(pos) = marker_pos {
+                                        if let Some(rel_nl) = carry[pos..].iter().position(|&b| b == b'\n') {
+                                            carry.drain(..=(pos + rel_nl));
                                             suppress_echo_clone.store(false, std::sync::atomic::Ordering::SeqCst);
                                         } else {
                                             // Whole line has not arrived yet; await next packet
