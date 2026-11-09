@@ -901,7 +901,7 @@ export function cleanPagerLine(line: string): string {
   return res;
 }
 
-export function renderTerminalColorizedOutput(output: string, isSwitch?: boolean): React.ReactNode {
+export function renderTerminalColorizedOutput(output: string, _isSwitch?: boolean): React.ReactNode {
   if (!output) return null;
   try {
     const cleanBackspaces = applyBackspaces(output);
@@ -973,13 +973,7 @@ export function renderTerminalColorizedOutput(output: string, isSwitch?: boolean
 
     return (
       <div className="font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">
-        {filteredLines.map((line, idx) => {
-          let l = line;
-          if (isSwitch && /^\s+\^\s*$/.test(l)) {
-            l = ` ${l}`;
-          }
-          return colorizeLine(l, idx);
-        })}
+        {filteredLines.map((line, idx) => colorizeLine(line, idx))}
       </div>
     );
   } catch (_err) {
@@ -1177,15 +1171,9 @@ export function colorizeStreamPayload(payload: string, isAlternate: boolean = fa
   return out.join('');
 }
 
-export function colorizeOutputToAnsi(output: string, isSwitch?: boolean): string {
+export function colorizeOutputToAnsi(output: string, _isSwitch?: boolean): string {
   if (!output) return '';
   const lines = output.split(/\r?\n/);
-  return lines.map((l) => {
-    let line = l;
-    if (isSwitch && /^\s+\^\s*$/.test(line)) {
-      line = ` ${line}`;
-    }
-    return colorizeLineToAnsi(line);
-  }).join('\r\n');
+  return lines.map((l) => colorizeLineToAnsi(l)).join('\r\n');
 }
 

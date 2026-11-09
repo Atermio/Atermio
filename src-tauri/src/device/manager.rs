@@ -612,11 +612,18 @@ impl DeviceSessionManager {
         let mut rx = sess.broadcast_tx.subscribe();
         let _ = sess.cmd_tx.send(Command::SendRaw(cmd_to_send.clone().into_bytes())).await;
 
-        let deadline = Instant::now() + Duration::from_millis(2500);
+        let deadline = Instant::now() + Duration::from_millis(600);
         let mut help_lines = Vec::new();
+        let mut got_output = false;
 
         while Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+            let wait_time = if got_output {
+                Duration::from_millis(60)
+            } else {
+                Duration::from_millis(150)
+            };
+
+            match tokio::time::timeout(wait_time, rx.recv()).await {
                 Ok(Ok(Event::Output(lines))) => {
                     for line in lines {
                         let t = line.trim();
@@ -658,6 +665,7 @@ impl DeviceSessionManager {
 
                         if !help_lines.contains(&clean_line) {
                             help_lines.push(clean_line);
+                            got_output = true;
                         }
                     }
                 }
@@ -667,19 +675,24 @@ impl DeviceSessionManager {
                         break;
                     }
                 }
+                Err(_) => {
+                    // Quiet window elapsed: once output has arrived and no more bytes arrive, finish immediately
+                    if got_output {
+                        break;
+                    }
+                }
                 _ => {}
             }
         }
 
         // Clean up probed text so device prompt buffer remains clean:
         // Send exact backspaces to erase the typed characters from the switch line buffer.
-        // Wait until device processes backspaces and returns to Prompt.
         if !base_input.is_empty() {
             let backspaces = vec![0x08; base_input.chars().count()];
             let _ = sess.cmd_tx.send(Command::SendRaw(backspaces)).await;
-            let cleanup_deadline = Instant::now() + Duration::from_millis(300);
+            let cleanup_deadline = Instant::now() + Duration::from_millis(50);
             while Instant::now() < cleanup_deadline {
-                match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                match tokio::time::timeout(Duration::from_millis(25), rx.recv()).await {
                     Ok(Ok(Event::State(ScreenState::Prompt { .. }))) => break,
                     _ => {}
                 }
@@ -749,6 +762,8 @@ impl DeviceSessionManager {
         let cmd_id = NEXT_CMD_ID.fetch_add(1, Ordering::SeqCst);
         sess.active_cmd_id.store(cmd_id, Ordering::SeqCst);
         let mut rx = sess.broadcast_tx.subscribe();
+        // Discard any residual broadcast events before new command dispatches
+        while rx.try_recv().is_ok() {}
 
         // Send Command::Run to the actor
         if let Err(e) = sess

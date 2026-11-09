@@ -49,8 +49,11 @@ function cleanSubshellStreamText(raw: string, cmd?: string, prompt?: string): st
     }
   }
 
-  // Filter out stray lines that contain ONLY ANSI color resets or escape codes with no printable characters
+  // Filter out stray lines that contain ONLY ANSI color resets or internal shell startup lines
   lines = lines.filter((line) => {
+    if (line.includes('export LINES=') && (line.includes('stty sane') || line.includes('HISTFILE'))) {
+      return false;
+    }
     const clean = stripTerminalEscapes(line, false).trim();
     if (!clean && (line.includes('\x1b') || line.trim() === '[m' || line.trim() === '[0m')) {
       return false;
@@ -629,12 +632,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       const promptName = rawPrompt.replace(/^\s+/, '');
       if ((promptName.startsWith('<') && promptName.endsWith('>')) || (promptName.startsWith('[') && promptName.endsWith(']'))) {
-        return promptName.endsWith(' ') ? promptName : `${promptName} `;
+        return promptName;
       }
       if (promptName.endsWith('>') || promptName.endsWith('#') || promptName.endsWith('$')) {
-        return promptName.endsWith(' ') ? promptName : `${promptName} `;
+        return promptName;
       }
-      return `<${promptName.trim()}> `;
+      return `<${promptName.trim()}>`;
     }
 
     const dirRaw = cwdOverride ?? currentCwd ?? '~';
@@ -4525,7 +4528,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               }
 
               const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
-              const displayPrefix = prefixText ? `${prefixText} ` : '';
+              const displayPrefix = isSwitch ? prefixText : (prefixText ? `${prefixText} ` : '');
 
               return (
                 <div key={block.id} className="pt-0.5 pb-0.5 font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">

@@ -295,7 +295,18 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       unlisteners.push(
         await listen<string>(`pty-data-${id}`, (event) => {
           if (exited || disposed) return;
-          const raw = event.payload;
+          let raw = event.payload;
+          if (!raw) return;
+
+          // Suppress any echoed internal shell startup commands (e.g. export LINES=... stty sane ...)
+          if (raw.includes('export LINES=') || raw.includes('stty sane')) {
+            const newlineIdx = raw.indexOf('\n');
+            if (newlineIdx !== -1) {
+              raw = raw.substring(newlineIdx + 1);
+            } else {
+              return;
+            }
+          }
           if (!raw) return;
 
           // Detect prompt changes from remote output

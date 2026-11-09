@@ -28,6 +28,7 @@ struct StandbyPty {
     cleanup_file: Option<std::path::PathBuf>,
     active_target_id: Arc<Mutex<Option<String>>>,
     is_ready: Arc<std::sync::atomic::AtomicBool>,
+    suppress_startup_echo: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Default)]
@@ -346,6 +347,8 @@ impl PtyManager {
             let active_id_clone = Arc::clone(&active_target_id);
             let is_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let is_ready_clone = Arc::clone(&is_ready);
+            let suppress_startup_echo = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let suppress_echo_clone = Arc::clone(&suppress_startup_echo);
 
             let app_clone = app.clone();
             std::thread::spawn(move || {
@@ -359,6 +362,24 @@ impl PtyManager {
                             let opt_id = active_id_clone.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             if let Some(target_id) = opt_id {
                                 carry.extend_from_slice(&buf[..n]);
+
+                                // Suppress echoed internal shell startup commands (export LINES=... stty sane ...)
+                                if suppress_echo_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                                    let carry_lossy = String::from_utf8_lossy(&carry);
+                                    if carry_lossy.contains("export LINES=") || carry_lossy.contains("stty sane") {
+                                        if let Some(newline_pos) = carry.iter().position(|&b| b == b'\n') {
+                                            carry.drain(..=newline_pos);
+                                            suppress_echo_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        } else {
+                                            // Whole line has not arrived yet; await next packet
+                                            continue;
+                                        }
+                                    } else if carry.len() > 2048 {
+                                        // Safety timeout: reset suppression if pattern wasn't seen in first 2KB
+                                        suppress_echo_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                }
+
                                 let valid_up_to = match std::str::from_utf8(&carry) {
                                     Ok(_) => carry.len(),
                                     Err(e) => {
@@ -372,7 +393,9 @@ impl PtyManager {
                                 if valid_up_to > 0 {
                                     let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
                                     let text = String::from_utf8_lossy(&chunk).to_string();
-                                    let _ = app_clone.emit(&format!("pty-data-{}", target_id), text);
+                                    if !text.is_empty() {
+                                        let _ = app_clone.emit(&format!("pty-data-{}", target_id), text);
+                                    }
                                 }
                             } else {
                                 // Discard initial MOTD banner and prompt in warmup phase
@@ -397,6 +420,7 @@ impl PtyManager {
                 cleanup_file,
                 active_target_id,
                 is_ready,
+                suppress_startup_echo,
             };
 
             let mut guard = standby_ptys.lock().unwrap_or_else(|e| e.into_inner());
@@ -451,7 +475,8 @@ impl PtyManager {
             pixel_height: 0,
         });
 
-        // Route data events to target id
+        // Route data events to target id and suppress startup echo
+        standby.suppress_startup_echo.store(true, std::sync::atomic::Ordering::SeqCst);
         *standby.active_target_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_id.to_string());
 
         // Send startup command sequence: resize, history, and cwd

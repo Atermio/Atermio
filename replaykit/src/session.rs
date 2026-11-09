@@ -681,6 +681,8 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
         let now = self.t.now_ms();
         match st {
             ScreenState::Prompt { .. } => {
+                // Discard any residual screen lines from pre-command probes or raw keystrokes
+                let _ = self.eng.drain_committed();
                 let (line, id) = {
                     let a = self.active.as_ref().expect("active");
                     (a.line.clone(), a.id)
