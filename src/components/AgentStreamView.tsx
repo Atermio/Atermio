@@ -4894,7 +4894,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       {/* Full-screen interactive PTY viewport */}
       {activeInteractiveSession && (
-        <div className="flex-1 min-h-0 relative w-full h-full bg-[#0c1220]">
+        <div
+          className="flex-1 min-h-0 relative w-full h-full"
+          style={{
+            backgroundColor: theme.terminal.background || '#0c1220',
+          }}
+        >
           <InteractiveTerminal
             id={activeInteractiveSession.id}
             remoteSession={activeInteractiveSession.remoteSession}

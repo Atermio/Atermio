@@ -163,16 +163,9 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
           .replace(/^sh-[0-9.]+[#$]\s*/gim, '')
           .replace(/\r\nsh-[0-9.]+[#$]\s*/gim, '\r\n');
       }
-      if (isTop) {
-        const padRows = Math.max(term.rows || 24, 30);
-        term.write(historyFormatted + '\r\n' + '\r\n'.repeat(padRows), () => {
-          term.scrollToBottom();
-        });
-      } else {
-        term.write(historyFormatted + '\r\n', () => {
-          term.scrollToBottom();
-        });
-      }
+      term.write(historyFormatted + '\r\n', () => {
+        term.scrollToBottom();
+      });
     }
 
     const finish = (code: number) => {
@@ -434,7 +427,10 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
 
   return (
     <div
-      className="w-full h-full relative overflow-hidden bg-[#0c1220] select-text px-4 py-2 cursor-text"
+      className="w-full h-full relative overflow-hidden select-text px-4 py-2 cursor-text"
+      style={{
+        backgroundColor: theme.terminal.background || '#0c1220',
+      }}
       onWheel={(e) => {
         if (isTop && termRef.current) {
           e.preventDefault();

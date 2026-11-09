@@ -252,6 +252,12 @@ pre, code, .font-mono {
 }
 
 /* Flow Canvas XtermBlock instances: hug content height and transparent viewport */
+.xterm,
+.xterm .xterm-viewport,
+.xterm .xterm-screen {
+  background-color: transparent !important;
+}
+
 .xterm-block-canvas .xterm {
   height: auto !important;
 }

@@ -707,6 +707,10 @@ pub fn apply_backspaces(s: &str) -> String {
 /// and strips any terminal erasure spaces left by switch paging prompts while preserving line indentation.
 pub fn clean_telnet_pager_markers(line: &str) -> String {
     let trimmed = line.trim();
+    // Do not alter error caret indicator lines: every leading space is column-significant for alignment!
+    if trimmed == "^" {
+        return line.to_string();
+    }
     // If the line is purely a standalone pager marker, keep it for pager UI pause detection
     if trimmed == "---- More ----" || trimmed == "--More--" {
         return line.to_string();
@@ -803,11 +807,15 @@ pub fn clean_switch_final_output(raw_output: &str, trimmed_cmd: &str) -> String 
     }
 
     let mut clean_s = s.to_string();
+    let mut detected_prompt = String::new();
     loop {
         let trimmed = clean_s.trim_end();
         if let Some(last_line) = trimmed.lines().last() {
             let l = last_line.trim();
             if is_telnet_prompt(l) {
+                if detected_prompt.is_empty() {
+                    detected_prompt = l.to_string();
+                }
                 if let Some(idx) = clean_s.rfind(last_line) {
                     clean_s = clean_s[..idx].to_string();
                     continue;
@@ -880,6 +888,19 @@ pub fn clean_switch_final_output(raw_output: &str, trimmed_cmd: &str) -> String 
             clean_lines.pop();
         } else {
             break;
+        }
+    }
+
+    // If the device prompt naturally had no space after bracket (e.g. H3C / Huawei <Sysname>cmd or [Sysname]cmd),
+    // but the frontend UI renders a space between prompt and command (<Sysname> cmd),
+    // shift any error caret line (e.g. "                     ^") right by 1 space so it aligns perfectly with the command.
+    let is_bracketed_prompt = (detected_prompt.starts_with('<') && detected_prompt.ends_with('>'))
+        || (detected_prompt.starts_with('[') && detected_prompt.ends_with(']'));
+    if is_bracketed_prompt {
+        for line in &mut clean_lines {
+            if line.trim() == "^" {
+                *line = format!(" {}", line);
+            }
         }
     }
 
@@ -5653,5 +5674,23 @@ mod tests {
         let raw_cr = "<BL3F-JG10-10.0.0.27>dis cu\r\n#\r\n stp global enable\r\n#\r\n interface NULL0\r\n\r\n<cr>\r\n<BL3F-JG10-10.0.0.27>";
         let cleaned_cr = clean_switch_final_output(raw_cr, "dis cu");
         assert!(!cleaned_cr.contains("<cr>"));
+
+        // H3C unrecognized command caret alignment: prompt <BL3F-JG10-10.0.0.27> has 21 chars without space
+        // UI renders prompt with space (22 chars before cmd), so caret must be shifted right by 1 space (from 21 to 22 spaces)
+        let raw_h3c_err = "<BL3F-JG10-10.0.0.27>dsi int br\r\n                     ^\r\n % Unrecognized command found at '^' position.\r\n<BL3F-JG10-10.0.0.27>";
+        let cleaned_h3c_err = clean_switch_final_output(raw_h3c_err, "dsi int br");
+        assert_eq!(
+            cleaned_h3c_err,
+            "                      ^\n % Unrecognized command found at '^' position."
+        );
+
+        // Ruijie unrecognized command caret alignment: unbracketed prompt JXXF_Jifang_sw9> naturally includes space in hardware calculation
+        // Caret line spaces must NOT be shifted
+        let raw_ruijie_err = "JXXF_Jifang_sw9> show running-config\r\n               ^\r\n% Invalid input detected at '^' marker.\r\nJXXF_Jifang_sw9>";
+        let cleaned_ruijie_err = clean_switch_final_output(raw_ruijie_err, "show running-config");
+        assert_eq!(
+            cleaned_ruijie_err,
+            "               ^\n% Invalid input detected at '^' marker."
+        );
     }
 }
