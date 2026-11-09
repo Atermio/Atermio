@@ -28,7 +28,6 @@ struct StandbyPty {
     cleanup_file: Option<std::path::PathBuf>,
     active_target_id: Arc<Mutex<Option<String>>>,
     is_ready: Arc<std::sync::atomic::AtomicBool>,
-    suppress_startup_echo: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Default)]
@@ -347,8 +346,6 @@ impl PtyManager {
             let active_id_clone = Arc::clone(&active_target_id);
             let is_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let is_ready_clone = Arc::clone(&is_ready);
-            let suppress_startup_echo = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let suppress_echo_clone = Arc::clone(&suppress_startup_echo);
 
             let app_clone = app.clone();
             std::thread::spawn(move || {
@@ -362,30 +359,6 @@ impl PtyManager {
                             let opt_id = active_id_clone.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             if let Some(target_id) = opt_id {
                                 carry.extend_from_slice(&buf[..n]);
-
-                                // Suppress echoed internal shell startup commands (export LINES=... stty sane ...)
-                                // Also hold back preliminary prompt text (e.g. "bash-5.1#") redrawn during PTY resize
-                                if suppress_echo_clone.load(std::sync::atomic::Ordering::SeqCst) {
-                                    let carry_lossy = String::from_utf8_lossy(&carry);
-                                    let marker_pos = carry_lossy.find("export LINES=")
-                                        .or_else(|| carry_lossy.find("stty sane"))
-                                        .or_else(|| carry_lossy.find("exec "));
-                                    if let Some(pos) = marker_pos {
-                                        if let Some(rel_nl) = carry[pos..].iter().position(|&b| b == b'\n') {
-                                            carry.drain(..=(pos + rel_nl));
-                                            suppress_echo_clone.store(false, std::sync::atomic::Ordering::SeqCst);
-                                        } else {
-                                            // Whole line has not arrived yet; await next packet
-                                            continue;
-                                        }
-                                    } else if carry.len() > 2048 {
-                                        // Safety timeout: reset suppression if pattern wasn't seen in first 2KB
-                                        suppress_echo_clone.store(false, std::sync::atomic::Ordering::SeqCst);
-                                    } else {
-                                        // Hold back preliminary prompt bytes until the startup command line arrives and is drained
-                                        continue;
-                                    }
-                                }
 
                                 let valid_up_to = match std::str::from_utf8(&carry) {
                                     Ok(_) => carry.len(),
@@ -427,7 +400,6 @@ impl PtyManager {
                 cleanup_file,
                 active_target_id,
                 is_ready,
-                suppress_startup_echo,
             };
 
             let mut guard = standby_ptys.lock().unwrap_or_else(|e| e.into_inner());
@@ -482,8 +454,7 @@ impl PtyManager {
             pixel_height: 0,
         });
 
-        // Route data events to target id and suppress startup echo
-        standby.suppress_startup_echo.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Route data events to target id
         *standby.active_target_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_id.to_string());
 
         // Send startup command sequence: resize, history, and cwd
@@ -494,7 +465,7 @@ impl PtyManager {
             _ => String::new(),
         };
         let env_part = format!(
-            "export LINES={} COLUMNS={} TERM=xterm-256color; ",
+            "export LINES={} COLUMNS={} TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; ",
             rows.max(5),
             cols.max(20)
         );
@@ -514,7 +485,7 @@ impl PtyManager {
         } else {
             format!("stty sane 2>/dev/null; stty echo 2>/dev/null; exec {}", command)
         };
-        let exec_cmd = format!("{}{}{}{}\n", cd_part, env_part, hist_part, run_part);
+        let exec_cmd = format!("{}{}{}{}\r\n", cd_part, env_part, hist_part, run_part);
         if standby.writer.write_all(exec_cmd.as_bytes()).is_err() {
             return false;
         }
