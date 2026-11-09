@@ -633,7 +633,32 @@ impl DeviceSessionManager {
                         {
                             continue;
                         }
-                        help_lines.push(line);
+
+                        // Clean out any trailing device prompt string that was glued to the end without newline
+                        let clean_line = if let Some(idx) = line.rfind('<') {
+                            if line[idx..].contains('>') {
+                                line[..idx].trim_end().to_string()
+                            } else {
+                                line
+                            }
+                        } else if let Some(idx) = line.rfind(&format!("{}>", base_input)) {
+                            line[..idx].trim_end().to_string()
+                        } else {
+                            line
+                        };
+
+                        let clean_trim = clean_line.trim();
+                        if clean_trim.is_empty()
+                            || clean_trim == cmd_to_send
+                            || clean_trim == base_input
+                            || clean_trim.ends_with(&cmd_to_send)
+                        {
+                            continue;
+                        }
+
+                        if !help_lines.contains(&clean_line) {
+                            help_lines.push(clean_line);
+                        }
                     }
                 }
                 Ok(Ok(Event::State(ScreenState::PromptWithInput { .. })))

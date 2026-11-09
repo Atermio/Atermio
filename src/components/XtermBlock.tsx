@@ -21,7 +21,7 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
   command,
   content,
   status = 'success',
-  isSwitch = false,
+  isSwitch: _isSwitch = false,
   executionTimeMs,
   className = '',
 }) => {
@@ -45,8 +45,7 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
       const reset = '\x1b[0m';
       const promptStr = prompt || '';
       const hasTrailingSpace = promptStr.endsWith(' ');
-      const isSwitchPrompt = isSwitch || promptStr.endsWith('>') || promptStr.endsWith('#') || promptStr.endsWith(']');
-      const promptSep = isSwitchPrompt || hasTrailingSpace ? '' : ' ';
+      const promptSep = hasTrailingSpace ? '' : ' ';
       const pText = promptStr ? `${pColor}${promptStr}${reset}${promptSep}` : '';
       const cText = command ? `${cColor}${command}${reset}` : '';
       stream += `${pText}${cText}\r\n`;
@@ -63,10 +62,18 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
     const dims = fitRef.current?.proposeDimensions();
     const cols = dims ? Math.max(40, dims.cols) : term.cols;
 
-    // Buffer length includes wrapped lines as rendered by xterm's internal parser
-    const bufferRows = term.buffer.active.length;
-    const rawLineCount = (prompt || command ? 1 : 0) + (content ? content.split(/\r?\n/).length : 0);
-    const targetRows = Math.max(1, bufferRows, rawLineCount);
+    // Scan for actual used rows from bottom of buffer to avoid viewport height over-allocation
+    let lastUsedRow = 0;
+    const buf = term.buffer.active;
+    for (let i = buf.length - 1; i >= 0; i--) {
+      const line = buf.getLine(i);
+      if (line && line.translateToString(true).trim().length > 0) {
+        lastUsedRow = i + 1;
+        break;
+      }
+    }
+    const rawLineCount = (prompt || command ? 1 : 0) + (content ? content.trim().split(/\r?\n/).length : 0);
+    const targetRows = Math.max(1, lastUsedRow, rawLineCount);
 
     setRenderedRows(targetRows);
     term.resize(cols, targetRows);

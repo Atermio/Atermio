@@ -7,7 +7,7 @@ import { isAiIntent } from '../utils/aiIntent';
 import { colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine, stripTerminalEscapes, isPagerMarker } from '../utils/terminalColorizer';
 import { isSubshellCommand, isFullscreenTuiCommand, isInteractiveCommand, isRequiresTtyOutput, rememberInteractiveCommand } from '../utils/interactiveCommands';
 import { InteractiveTerminal } from './InteractiveTerminal';
-import { XtermBlock } from './XtermBlock';
+import { TerminalFlowBlock } from './TerminalFlowBlock';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play } from 'lucide-react';
@@ -629,12 +629,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       const promptName = rawPrompt.replace(/^\s+/, '');
       if ((promptName.startsWith('<') && promptName.endsWith('>')) || (promptName.startsWith('[') && promptName.endsWith(']'))) {
-        return promptName.trim();
+        return promptName.endsWith(' ') ? promptName : `${promptName} `;
       }
       if (promptName.endsWith('>') || promptName.endsWith('#') || promptName.endsWith('$')) {
-        return promptName.trim();
+        return promptName.endsWith(' ') ? promptName : `${promptName} `;
       }
-      return `<${promptName.trim()}>`;
+      return `<${promptName.trim()}> `;
     }
 
     const dirRaw = cwdOverride ?? currentCwd ?? '~';
@@ -661,11 +661,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         shortDir = parts.length > 0 ? parts[parts.length - 1] : '~';
       }
       const promptChar = user === 'root' ? '#' : '$';
-      return `[${user}@${host} ${shortDir}]${promptChar}`;
+      return `[${user}@${host} ${shortDir}]${promptChar} `;
     }
 
     if (session.type === 'serial') {
-      return `[${session.serialPort || 'COM1'}]>`;
+      return `[${session.serialPort || 'COM1'}]> `;
     }
 
     // Local terminal: display user, host, and current directory
@@ -676,7 +676,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       shortLocalDir = parts.length > 0 ? parts[parts.length - 1] : norm;
     }
     const localHost = hostOverride || remoteHostname;
-    return localHost ? `[${user}@${localHost} ${shortLocalDir}]❯` : `${user} ${shortLocalDir} ❯`;
+    return localHost ? `[${user}@${localHost} ${shortLocalDir}]❯ ` : `${user} ${shortLocalDir} ❯ `;
   };
 
   const [isAiReviewing, setIsAiReviewing] = useState<boolean>(false);
@@ -4524,26 +4524,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 return null;
               }
 
-              // In Flow Canvas mode: if this user_prompt is immediately followed by a command_output block
-              // that renders this command, we let XtermBlock render the prompt + command together
-              // on the unified terminal grid, preventing duplicate prompts and guaranteeing exact column alignment.
-              const nextBlock = blocks[idx + 1];
-              if (
-                nextBlock &&
-                nextBlock.type === 'command_output' &&
-                !nextBlock.data?.bannerInfo &&
-                (nextBlock.data?.command === block.data.promptText || !block.data.promptText)
-              ) {
-                return null;
-              }
-
               const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
-              const hasNoSep = isSwitch || prefixText.endsWith('>') || prefixText.endsWith('#') || prefixText.endsWith(']');
-              const sep = hasNoSep ? '' : ' ';
+              const displayPrefix = prefixText ? `${prefixText} ` : '';
 
               return (
-                <div key={block.id} className="pt-0.5 pb-0.5 font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
-                  <span className="text-emerald-400 font-semibold">{prefixText ? `${prefixText}${sep}` : ''}</span>
+                <div key={block.id} className="pt-0.5 pb-0.5 font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">
+                  <span className="text-emerald-400 font-semibold">{displayPrefix}</span>
                   <span className="text-slate-100 font-medium">{block.data.promptText}</span>
                 </div>
               );
@@ -4619,11 +4605,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     </div>
                   ) : block.data.status === 'running' ? (
                     <>
-                      {/* Real-time streaming output rendering via Flow Canvas XtermBlock */}
-                      <XtermBlock
-                        prompt={block.data.promptPrefix}
+                      {/* Real-time streaming output rendering via Flow Canvas TerminalFlowBlock */}
+                      <TerminalFlowBlock
                         command={block.data.command}
-                        content={block.data.output || ''}
+                        output={block.data.output || ''}
                         status="running"
                         isSwitch={isSwitch}
                       />
@@ -4637,10 +4622,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     </>
                   ) : (
                     <>
-                      <XtermBlock
-                        prompt={block.data.promptPrefix}
+                      <TerminalFlowBlock
                         command={block.data.command}
-                        content={block.data.output || ''}
+                        output={block.data.output || ''}
                         status={block.data.status}
                         isSwitch={isSwitch}
                         executionTimeMs={block.data.durationMs}

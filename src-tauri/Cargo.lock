@@ -21,6 +21,7 @@ dependencies = [
 name = "aiterminal"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "portable-pty",
  "replaykit",
  "reqwest 0.12.28",

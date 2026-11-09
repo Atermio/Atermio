@@ -430,7 +430,7 @@ function colorizeLine(line: string, index: number): React.ReactNode {
     const clean = stripTerminalEscapes(line, false);
     if (!clean.trim() && line.trim()) return null;
     return (
-      <div key={index} className="text-slate-200 leading-relaxed font-mono whitespace-pre-wrap break-all select-text">
+      <div key={index} className="text-slate-200 leading-snug font-mono whitespace-pre-wrap break-all select-text">
         {clean}
       </div>
     );
@@ -450,7 +450,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   // 0. Network switch pagination pause indicator (check FIRST so ANSI styling sequences don't bypass pager detection)
   if (isPagerMarker(cleanLine)) {
     return (
-      <div key={index} className="leading-relaxed font-mono select-none my-1">
+      <div key={index} className="leading-snug font-mono select-none my-1">
         <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-bold bg-cyan-950/90 text-cyan-300 border border-cyan-500/50 shadow-[0_0_8px_rgba(6,182,212,0.35)] tracking-wider">
           <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
           <span>---- More ----</span>
@@ -463,7 +463,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   const ansiElements = parseAnsiLine(rawLine);
   if (ansiElements) {
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         {ansiElements}
       </div>
     );
@@ -479,7 +479,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   const totalMatch = line.match(/^(\s*(?:total|总用量)\s+)(\d+[KMGTPB]?\s*)$/i);
   if (totalMatch) {
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         <span className="text-slate-400">{totalMatch[1]}</span>
         <span className="text-amber-300 font-semibold">{totalMatch[2]}</span>
       </div>
@@ -505,7 +505,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
       : 'text-slate-400';
 
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         <span className={permColor}>{permPart}</span>
         <span className="text-slate-400">{ownerPart}</span>
         <span className="text-amber-300">{sizePart}</span>
@@ -531,7 +531,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   const dirHeaderMatch = line.match(/^(\s*)(Directory|目录):\s*(.+)$/i);
   if (dirHeaderMatch) {
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         <span className="text-slate-500 font-semibold">{dirHeaderMatch[1] + dirHeaderMatch[2]}: </span>
         <span className="text-cyan-400 font-bold">{dirHeaderMatch[3]}</span>
       </div>
@@ -541,28 +541,28 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   // 3.5. Linux top system summary header
   if (/^top\s*-\s*\d{2}:\d{2}:\d{2}/i.test(line)) {
     return (
-      <div key={index} className="text-cyan-300 font-semibold leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="text-cyan-300 font-semibold leading-snug whitespace-pre-wrap break-all font-mono select-text">
         {line}
       </div>
     );
   }
   if (/^Last login:\s+/i.test(line)) {
     return (
-      <div key={index} className="text-slate-400 font-mono leading-relaxed whitespace-pre-wrap break-all select-text">
+      <div key={index} className="text-slate-400 font-mono leading-snug whitespace-pre-wrap break-all select-text">
         {line}
       </div>
     );
   }
   if (/^Last failed login:\s+/i.test(line)) {
     return (
-      <div key={index} className="text-rose-400 font-mono leading-relaxed whitespace-pre-wrap break-all select-text">
+      <div key={index} className="text-rose-400 font-mono leading-snug whitespace-pre-wrap break-all select-text">
         {line}
       </div>
     );
   }
   if (/^(?:Tasks|任务|%Cpu\(s\)|[KMGTPEi]?[iB]?\s*Mem\s*[:：]|[KMGTPEi]?[iB]?\s*Swap\s*[:：])/i.test(line)) {
     return (
-      <div key={index} className="text-slate-300 leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="text-slate-300 leading-snug whitespace-pre-wrap break-all font-mono select-text">
         {colorizeTokensInline(line)}
       </div>
     );
@@ -580,7 +580,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     return (
       <div
         key={index}
-        className="text-cyan-300 font-semibold border-b border-slate-800/80 pb-0.5 leading-relaxed whitespace-pre-wrap break-all font-mono select-text"
+        className="text-cyan-300 font-semibold border-b border-slate-800/80 pb-0.5 leading-snug whitespace-pre-wrap break-all font-mono select-text"
       >
         {line}
       </div>
@@ -601,7 +601,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   if (pwshDirMatch) {
     const [, modePart, datePart, name] = pwshDirMatch;
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         <span className="text-cyan-500 font-medium">{modePart}</span>
         <span className="text-slate-400">{datePart}</span>
         <span className="text-cyan-300 font-bold">{name}</span>
@@ -617,7 +617,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     const [, prefixPart, length, spacePart, fileName] = pwshFileMatch;
     const nameColor = getFileNameColor(fileName);
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         <span className="text-slate-400">{prefixPart}</span>
         <span className="text-amber-400">{length}</span>
         <span>{spacePart}</span>
@@ -639,7 +639,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
       /(time=[0-9.<]+\s*ms|时间[=<][0-9.]+\s*ms|icmp_seq=\d+|ttl=\d+|TTL=\d+|\b\d{1,3}(?:\.\d{1,3}){3}\b|\b\d+(?:\.\d+)?%\s*packet loss)/gi
     );
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         {pingParts.map((p, pIdx) => {
           if (!p) return null;
           if (/^(time=[0-9.<]+\s*ms|时间[=<][0-9.]+\s*ms)$/i.test(p)) {
@@ -694,7 +694,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     const [, label, rest] = freeMatch;
     const valParts = rest.split(/(\b\d+(?:\.\d+)?[BKMGTPEi]+\b)/g);
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         <span className="text-cyan-400 font-bold">{label}</span>
         {valParts.map((vp, i) =>
           /^\d+(?:\.\d+)?[BKMGTPEi]+$/.test(vp) ? (
@@ -715,7 +715,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   if (line.startsWith('On branch ') || line.startsWith('位于分支 ')) {
     const branchName = line.replace(/^(On branch|位于分支)\s*/, '');
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         <span className="text-slate-400">On branch </span>
         <span className="text-cyan-400 font-bold">{branchName}</span>
       </div>
@@ -723,21 +723,21 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   }
   if (line.includes('modified:') || line.includes('修改：')) {
     return (
-      <div key={index} className="text-rose-400 font-mono leading-relaxed whitespace-pre-wrap break-all select-text">
+      <div key={index} className="text-rose-400 font-mono leading-snug whitespace-pre-wrap break-all select-text">
         {line}
       </div>
     );
   }
   if (line.includes('new file:') || line.includes('新文件：') || line.includes('Changes to be committed:')) {
     return (
-      <div key={index} className="text-emerald-400 font-mono leading-relaxed whitespace-pre-wrap break-all select-text">
+      <div key={index} className="text-emerald-400 font-mono leading-snug whitespace-pre-wrap break-all select-text">
         {line}
       </div>
     );
   }
   if (line.startsWith('commit ') && /^[0-9a-f]{7,40}$/i.test(line.split(' ')[1] || '')) {
     return (
-      <div key={index} className="leading-relaxed whitespace-pre-wrap break-all font-mono select-text">
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         <span className="text-amber-400 font-bold">{line}</span>
       </div>
     );
@@ -761,7 +761,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     line.includes('Invalid input')
   ) {
     return (
-      <div key={index} className="text-rose-400 leading-relaxed font-mono whitespace-pre-wrap break-all select-text">
+      <div key={index} className="text-rose-400 leading-snug font-mono whitespace-pre-wrap break-all select-text">
         {line}
       </div>
     );
@@ -769,12 +769,12 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
 
   // 12. Empty or pure whitespace lines should preserve standard terminal line height without inflating
   if (!line || !line.trim()) {
-    return <div key={index} className="h-4 font-mono select-text" />;
+    return <div key={index} className="h-3.5 font-mono select-text" />;
   }
 
   // 13. Inline token coloring (IPs, ports, status flags)
   return (
-    <div key={index} className="text-slate-200 leading-relaxed font-mono whitespace-pre-wrap break-all select-text">
+    <div key={index} className="text-slate-200 leading-snug font-mono whitespace-pre-wrap break-all select-text">
       {colorizeTokensInline(line)}
     </div>
   );
@@ -901,7 +901,7 @@ export function cleanPagerLine(line: string): string {
   return res;
 }
 
-export function renderTerminalColorizedOutput(output: string, _isSwitch?: boolean): React.ReactNode {
+export function renderTerminalColorizedOutput(output: string, isSwitch?: boolean): React.ReactNode {
   if (!output) return null;
   try {
     const cleanBackspaces = applyBackspaces(output);
@@ -972,13 +972,19 @@ export function renderTerminalColorizedOutput(output: string, _isSwitch?: boolea
     if (filteredLines.length === 0) return null;
 
     return (
-      <div className="font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
-        {filteredLines.map((line, idx) => colorizeLine(line, idx))}
+      <div className="font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">
+        {filteredLines.map((line, idx) => {
+          let l = line;
+          if (isSwitch && /^\s+\^\s*$/.test(l)) {
+            l = ` ${l}`;
+          }
+          return colorizeLine(l, idx);
+        })}
       </div>
     );
   } catch (_err) {
     return (
-      <div className="font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all">
+      <div className="font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">
         {output}
       </div>
     );

@@ -1932,7 +1932,7 @@ pub fn run_ssh_command(
     let output = output_res?;
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    let raw_stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let raw_stderr = decode_local_output(&output.stderr);
     let filtered_lines: Vec<&str> = raw_stderr
         .lines()
         .filter(|line| {
@@ -1944,7 +1944,7 @@ pub fn run_ssh_command(
     let clean_stderr = filtered_lines.join("\n");
 
     Ok(CommandOutputResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stdout: decode_local_output(&output.stdout),
         stderr: clean_stderr,
         exit_code: output.status.code().unwrap_or(0),
         duration_ms,
@@ -3316,6 +3316,23 @@ struct PersistentLocalShell {
     alive: bool,
 }
 
+/// Decodes raw output bytes from local shell/processes.
+/// Tries UTF-8 first. If invalid UTF-8 bytes are found (e.g. Windows console tools like
+/// ipconfig.exe, ping.exe outputting GBK / CP936 on Simplified Chinese Windows),
+/// falls back to GBK decoding to prevent mojibake diamonds (\u{FFFD}).
+pub fn decode_local_output(buf: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(buf) {
+        s.to_string()
+    } else {
+        let (cow, _, had_errors) = encoding_rs::GBK.decode(buf);
+        if !had_errors {
+            cow.to_string()
+        } else {
+            String::from_utf8_lossy(buf).to_string()
+        }
+    }
+}
+
 static PERSISTENT_LOCAL_SHELL_POOL: Mutex<Vec<Arc<Mutex<PersistentLocalShell>>>> = Mutex::new(Vec::new());
 
 fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentLocalShell, String> {
@@ -3372,7 +3389,7 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
             let b = byte[0];
             if b == b'\n' || b == b'\r' {
                 if !buf.is_empty() {
-                    let l = String::from_utf8_lossy(&buf).to_string();
+                    let l = decode_local_output(&buf);
                     buf.clear();
                     if line_tx.send(l).is_err() {
                         break;
@@ -3383,26 +3400,39 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
             }
         }
         if !buf.is_empty() {
-            let _ = line_tx.send(String::from_utf8_lossy(&buf).to_string());
+            let _ = line_tx.send(decode_local_output(&buf));
         }
     });
 
     std::thread::spawn(move || {
-        let reader = std::io::BufReader::new(stderr);
-        for line_res in reader.lines() {
-            match line_res {
-                Ok(l) => {
-                    if !l.trim().is_empty() {
-                        let _ = tx_err.send(l);
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(stderr);
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while let Ok(1) = reader.read(&mut byte) {
+            let b = byte[0];
+            if b == b'\n' || b == b'\r' {
+                if !buf.is_empty() {
+                    let l = decode_local_output(&buf);
+                    buf.clear();
+                    if !l.trim().is_empty() && tx_err.send(l).is_err() {
+                        break;
                     }
                 }
-                Err(_) => break,
+            } else {
+                buf.push(b);
+            }
+        }
+        if !buf.is_empty() {
+            let l = decode_local_output(&buf);
+            if !l.trim().is_empty() {
+                let _ = tx_err.send(l);
             }
         }
     });
 
     let init_script = if cfg!(target_os = "windows") {
-        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$OutputEncoding = [System.Text.Encoding]::UTF8\nfunction prompt { \"\" }\nfunction ll { Get-ChildItem -Force @args }\nfunction la { Get-ChildItem -Force @args }\n[Console]::Out.WriteLine(\"__AITERMINAL_LOCAL_READY__\")\n[Console]::Out.Flush()\n"
+        "chcp 65001 >$null\n[Console]::InputEncoding = [System.Text.Encoding]::UTF8\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$OutputEncoding = [System.Text.Encoding]::UTF8\nfunction prompt { \"\" }\nfunction ll { Get-ChildItem -Force @args }\nfunction la { Get-ChildItem -Force @args }\n[Console]::Out.WriteLine(\"__AITERMINAL_LOCAL_READY__\")\n[Console]::Out.Flush()\n"
     } else {
         "shopt -s expand_aliases 2>/dev/null\nunalias ll la 2>/dev/null\nll() { ls -l --color=always \"$@\"; }\nla() { ls -A --color=always \"$@\"; }\necho \"__AITERMINAL_LOCAL_READY__\"\n"
     };
@@ -4732,7 +4762,7 @@ fn get_windows_net_bytes() -> (Option<u64>, Option<u64>) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     if let Ok(output) = cmd.output() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = decode_local_output(&output.stdout);
         for line in stdout.lines() {
             let trim = line.trim();
             let parts: Vec<&str> = trim.split_whitespace().collect();
@@ -5514,6 +5544,21 @@ mod tests {
         if let (Some(r), Some(t)) = (rx, tx) {
             assert!(r > 0 || t > 0, "Network RX/TX should be positive");
         }
+    }
+
+    #[test]
+    fn test_decode_local_output_gbk_and_utf8() {
+        // UTF-8 string: "以太网"
+        let utf8_bytes = "以太网".as_bytes();
+        assert_eq!(decode_local_output(utf8_bytes), "以太网");
+
+        // GBK bytes for "以太网"
+        let (gbk_bytes, _, _) = encoding_rs::GBK.encode("以太网");
+        assert_eq!(decode_local_output(&gbk_bytes), "以太网");
+
+        // ASCII string
+        let ascii_bytes = b"Ethernet adapter";
+        assert_eq!(decode_local_output(ascii_bytes), "Ethernet adapter");
     }
 
     #[test]

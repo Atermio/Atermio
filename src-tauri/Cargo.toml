@@ -28,6 +28,7 @@ uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "brotli", "deflate"] }
 serialport = "4"
 replaykit = { path = "../replaykit" }
+encoding_rs = "0.8"
 
 [features]
 default = ["custom-protocol"]
