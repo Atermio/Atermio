@@ -4673,6 +4673,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                         output={block.data.output || ''}
                         status="running"
                         isSwitch={isSwitch}
+                        promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
                       />
                       {showPendingBar && !isSwitch && !isRemoteSwitch && session.type !== 'telnet' && session.type !== 'serial' && !isPagerActive && !hasPagerTriggered && !isPagerPaused && !isInteractivePromptWaiting ? (
                         <RunningCommandBadge
@@ -4690,6 +4691,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                         status={block.data.status}
                         isSwitch={isSwitch}
                         executionTimeMs={block.data.durationMs}
+                        promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
                       />
                       {isRequiresTtyOutput(block.data.output) && (
                         <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-950/40 border border-amber-500/30 text-xs">

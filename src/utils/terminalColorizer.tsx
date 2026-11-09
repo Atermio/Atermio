@@ -859,6 +859,10 @@ export function isPagerMarker(text: string): boolean {
 export function cleanPagerLine(line: string): string {
   if (!line) return '';
   const stripped = stripTerminalEscapes(line, false).trim();
+  // Do not alter error caret indicator lines: every leading space is column-significant for alignment!
+  if (stripped === '^') {
+    return line;
+  }
   if (isPagerMarker(stripped)) {
     return '---- More ----';
   }
@@ -901,7 +905,12 @@ export function cleanPagerLine(line: string): string {
   return res;
 }
 
-export function renderTerminalColorizedOutput(output: string, _isSwitch?: boolean): React.ReactNode {
+export function renderTerminalColorizedOutput(
+  output: string,
+  _isSwitch?: boolean,
+  promptPrefix?: string,
+  _command?: string
+): React.ReactNode {
   if (!output) return null;
   try {
     const cleanBackspaces = applyBackspaces(output);
@@ -958,9 +967,29 @@ export function renderTerminalColorizedOutput(output: string, _isSwitch?: boolea
 
     if (filteredLines.length === 0) return null;
 
+    // Check if the current context has a bracketed switch prompt (<Sysname> or [Sysname], e.g. H3C / Huawei).
+    // On physical H3C / Huawei switch consoles, commands are typed immediately after '>' or ']' without a space (<Sysname>cmd).
+    // In our UI, a space is inserted after the prompt for clean readability (<Sysname> cmd).
+    // Therefore, any switch error caret (^) pointing to the command offset must be shifted right by 1 space to align perfectly.
+    // Unbracketed switch prompts (like Ruijie 'JXXF_Jifang_sw9>' or Cisco 'Switch#') already include a space natively on the device.
+    const cleanPrefix = (promptPrefix || '').trim();
+    const isBracketed = Boolean(
+      (cleanPrefix.startsWith('<') && cleanPrefix.endsWith('>')) ||
+      (cleanPrefix.startsWith('[') && cleanPrefix.endsWith(']')) ||
+      normalized.includes("found at '^' position.")
+    );
+
+    const linesToRender = filteredLines.map((line) => {
+      const stripped = stripTerminalEscapes(line, false);
+      if (stripped.trim() === '^' && isBracketed) {
+        return ' ' + line;
+      }
+      return line;
+    });
+
     return (
       <div className="font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">
-        {filteredLines.map((line, idx) => colorizeLine(line, idx))}
+        {linesToRender.map((line, idx) => colorizeLine(line, idx))}
       </div>
     );
   } catch (_err) {
@@ -1159,9 +1188,23 @@ export function colorizeStreamPayload(payload: string, isAlternate: boolean = fa
   return out.join('');
 }
 
-export function colorizeOutputToAnsi(output: string, _isSwitch?: boolean): string {
+export function colorizeOutputToAnsi(output: string, _isSwitch?: boolean, promptPrefix?: string): string {
   if (!output) return '';
+  const cleanPrefix = (promptPrefix || '').trim();
+  const isBracketed = Boolean(
+    (cleanPrefix.startsWith('<') && cleanPrefix.endsWith('>')) ||
+    (cleanPrefix.startsWith('[') && cleanPrefix.endsWith(']')) ||
+    output.includes("found at '^' position.")
+  );
   const lines = output.split(/\r?\n/);
-  return lines.map((l) => colorizeLineToAnsi(l)).join('\r\n');
+  return lines
+    .map((l) => {
+      const stripped = stripTerminalEscapes(l, false);
+      if (stripped.trim() === '^' && isBracketed) {
+        return colorizeLineToAnsi(' ' + l);
+      }
+      return colorizeLineToAnsi(l);
+    })
+    .join('\r\n');
 }
 

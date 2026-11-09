@@ -891,19 +891,6 @@ pub fn clean_switch_final_output(raw_output: &str, trimmed_cmd: &str) -> String 
         }
     }
 
-    // If the device prompt naturally had no space after bracket (e.g. H3C / Huawei <Sysname>cmd or [Sysname]cmd),
-    // but the frontend UI renders a space between prompt and command (<Sysname> cmd),
-    // shift any error caret line (e.g. "                     ^") right by 1 space so it aligns perfectly with the command.
-    let is_bracketed_prompt = (detected_prompt.starts_with('<') && detected_prompt.ends_with('>'))
-        || (detected_prompt.starts_with('[') && detected_prompt.ends_with(']'));
-    if is_bracketed_prompt {
-        for line in &mut clean_lines {
-            if line.trim() == "^" {
-                *line = format!(" {}", line);
-            }
-        }
-    }
-
     clean_lines.join("\n")
 }
 
@@ -5675,13 +5662,12 @@ mod tests {
         let cleaned_cr = clean_switch_final_output(raw_cr, "dis cu");
         assert!(!cleaned_cr.contains("<cr>"));
 
-        // H3C unrecognized command caret alignment: prompt <BL3F-JG10-10.0.0.27> has 21 chars without space
-        // UI renders prompt with space (22 chars before cmd), so caret must be shifted right by 1 space (from 21 to 22 spaces)
+        // H3C unrecognized command: preserves authentic device error caret output without tampering
         let raw_h3c_err = "<BL3F-JG10-10.0.0.27>dsi int br\r\n                     ^\r\n % Unrecognized command found at '^' position.\r\n<BL3F-JG10-10.0.0.27>";
         let cleaned_h3c_err = clean_switch_final_output(raw_h3c_err, "dsi int br");
         assert_eq!(
             cleaned_h3c_err,
-            "                      ^\n % Unrecognized command found at '^' position."
+            "                     ^\n % Unrecognized command found at '^' position."
         );
 
         // Ruijie unrecognized command caret alignment: unbracketed prompt JXXF_Jifang_sw9> naturally includes space in hardware calculation

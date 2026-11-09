@@ -10,6 +10,7 @@ interface TerminalFlowBlockProps {
   isSwitch?: boolean;
   executionTimeMs?: number;
   className?: string;
+  promptPrefix?: string;
 }
 
 export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = ({
@@ -19,6 +20,7 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = ({
   isSwitch = false,
   executionTimeMs,
   className = '',
+  promptPrefix,
 }) => {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -73,7 +75,7 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = ({
       {/* Terminal View Container - Seamless with terminal flow, 100% selectable across blocks */}
       {!isCollapsed ? (
         <div className="w-full select-text">
-          {renderTerminalColorizedOutput(output, isSwitch)}
+          {renderTerminalColorizedOutput(output, isSwitch, promptPrefix, command)}
         </div>
       ) : (
         <div
