@@ -308,8 +308,11 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
             }
           }
           // In fullscreen interactive programs (top, htop, etc.), ignore any raw preliminary shell prompts (e.g. bash-5.1#)
-          if (/^bash-[0-9.]+[#$]\s*$/.test(raw.trim())) {
-            return;
+          if (/bash-[0-9.]+[#$]/.test(raw)) {
+            raw = raw.replace(/^bash-[0-9.]+[#$]\s*/g, '').replace(/\r?\nbash-[0-9.]+[#$]\s*/g, '\n');
+            if (!raw.trim()) {
+              return;
+            }
           }
           if (!raw) return;
 

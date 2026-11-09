@@ -160,7 +160,7 @@ fn prewarm_interactive_session(
     if session.session_type == "ssh" {
         let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
             &session,
-            "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; if [ -x /bin/bash ]; then exec /bin/bash --norc -i; elif command -v bash >/dev/null 2>&1; then exec bash --norc -i; else exec sh -i; fi",
+            "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; if [ -x /bin/bash ]; then exec /bin/bash --norc --noprofile -s; elif command -v bash >/dev/null 2>&1; then exec bash --norc --noprofile -s; else exec sh -s; fi",
         );
         state.prewarm_ssh_pty(app, session.id, prog, args, envs, cleanup);
     }
@@ -245,7 +245,7 @@ fn spawn_interactive_command(
             std::thread::spawn(move || {
                 let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
                     &sess_prewarm,
-                    "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; if [ -x /bin/bash ]; then exec /bin/bash --norc -i; elif command -v bash >/dev/null 2>&1; then exec bash --norc -i; else exec sh -i; fi",
+                    "export LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; if [ -x /bin/bash ]; then exec /bin/bash --norc --noprofile -s; elif command -v bash >/dev/null 2>&1; then exec bash --norc --noprofile -s; else exec sh -s; fi",
                 );
                 state_prewarm.prewarm_ssh_pty(app_prewarm, sess_prewarm.id, prog, args, envs, cleanup);
             });

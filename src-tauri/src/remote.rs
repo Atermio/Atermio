@@ -825,7 +825,8 @@ pub fn clean_switch_final_output(raw_output: &str, trimmed_cmd: &str) -> String 
             line_final = line_final.trim_end_matches("^C").trim_end().to_string();
         }
         let t = line_final.trim();
-        if t == "^C"
+        if t == "<cr>"
+            || t == "^C"
             || t.starts_with("^C")
             || t == "---- More ----"
             || t == "--More--"
@@ -2922,13 +2923,18 @@ where
                 }
             }
 
+            let safe_hn = if shell.last_prompt != "<cr>" && !shell.last_prompt.is_empty() {
+                Some(shell.last_prompt.clone())
+            } else {
+                None
+            };
             return Ok(CommandOutputResult {
                 stdout: clean_switch_final_output(&full_output, trimmed_cmd),
                 stderr: String::new(),
                 exit_code: 0,
                 duration_ms: start_time.elapsed().as_millis() as u64,
                 cwd: None,
-                hostname: Some(shell.last_prompt.clone()),
+                hostname: safe_hn,
             });
         }
 
@@ -4916,9 +4922,7 @@ pub fn probe_telnet_completion(session_id: &str, current_input: &str) -> Option<
                             }
                         }
                         let last_line = text.lines().last().unwrap_or("").trim();
-                        let is_genuine_prompt = (last_line.starts_with('<') || last_line.starts_with('['))
-                            && !last_line.contains('?')
-                            && !last_line.ends_with('?');
+                        let is_genuine_prompt = last_line != "<cr>" && is_telnet_prompt(last_line);
                         if is_genuine_prompt && received_candidates {
                             break;
                         }
@@ -4977,11 +4981,9 @@ pub fn probe_telnet_completion(session_id: &str, current_input: &str) -> Option<
                         if (clean.starts_with("  ") || clean.starts_with('\t')) && !t.starts_with('<') && !t.starts_with('[') {
                             received_candidates = true;
                         }
-                        let is_genuine_prompt = (t.starts_with('<') || t.starts_with('['))
-                            && !t.contains('?')
-                            && !t.ends_with('?');
+                        let is_genuine_prompt = t != "<cr>" && is_telnet_prompt(&t);
                         resp_lines.push(clean);
-                        if is_genuine_prompt && received_candidates {
+                        if is_genuine_prompt && received_candidates && t != "<cr>" {
                             shell.last_prompt = t;
                             break;
                         }
@@ -5176,9 +5178,7 @@ pub fn probe_switch_help(session_id: &str, current_input: &str) -> Result<String
 
                             if let Some(last_line) = text.lines().last() {
                                 let trimmed_last = last_line.trim();
-                                let is_prompt = (trimmed_last.starts_with('<') && trimmed_last.contains('>'))
-                                    || (trimmed_last.starts_with('[') && trimmed_last.contains(']'))
-                                    || is_telnet_prompt(trimmed_last);
+                                let is_prompt = trimmed_last != "<cr>" && is_telnet_prompt(trimmed_last);
                                 if is_prompt && received_help_content {
                                     break;
                                 }
@@ -5258,13 +5258,11 @@ pub fn probe_switch_help(session_id: &str, current_input: &str) -> Result<String
                                 received_help_content = true;
                             }
 
-                            let is_prompt = (chunk_str.starts_with('<') && chunk_str.contains('>'))
-                                || (chunk_str.starts_with('[') && chunk_str.contains(']'))
-                                || is_telnet_prompt(&chunk_str);
+                            let is_prompt = chunk_str != "<cr>" && is_telnet_prompt(&chunk_str);
 
                             resp_lines.push(clean);
 
-                            if is_prompt && received_help_content {
+                            if is_prompt && received_help_content && chunk_str != "<cr>" {
                                 shell.last_prompt = chunk_str;
                                 break;
                             }
@@ -5650,5 +5648,10 @@ mod tests {
         let raw_cisco = "Switch#show running-config\r\nBuilding configuration...\r\nhostname Switch\r\n--More--\r\n^C\r\nSwitch#";
         let cleaned_cisco = clean_switch_final_output(raw_cisco, "show running-config");
         assert_eq!(cleaned_cisco, "Building configuration...\nhostname Switch");
+
+        // Switch help/output containing <cr> must be stripped
+        let raw_cr = "<BL3F-JG10-10.0.0.27>dis cu\r\n#\r\n stp global enable\r\n#\r\n interface NULL0\r\n\r\n<cr>\r\n<BL3F-JG10-10.0.0.27>";
+        let cleaned_cr = clean_switch_final_output(raw_cr, "dis cu");
+        assert!(!cleaned_cr.contains("<cr>"));
     }
 }

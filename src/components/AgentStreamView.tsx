@@ -627,11 +627,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     // Network Switch CLI appliances (H3C Comware, Huawei VRP, Cisco IOS, etc.)
     if (isSwitch) {
       let rawPrompt = (remoteHostname || session.host || 'switch').trim();
-      if (rawPrompt.includes('More') || rawPrompt.includes('----')) {
+      if (rawPrompt.includes('More') || rawPrompt.includes('----') || rawPrompt === '<cr>' || rawPrompt.startsWith('%')) {
         rawPrompt = session.host || 'switch';
       }
       const promptName = rawPrompt.replace(/^\s+/, '');
-      if ((promptName.startsWith('<') && promptName.endsWith('>')) || (promptName.startsWith('[') && promptName.endsWith(']'))) {
+      if (promptName !== '<cr>' && ((promptName.startsWith('<') && promptName.endsWith('>')) || (promptName.startsWith('[') && promptName.endsWith(']')))) {
         return promptName;
       }
       if (promptName.endsWith('>') || promptName.endsWith('#') || promptName.endsWith('$')) {
@@ -1268,6 +1268,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   useEffect(() => {
     if (prevInteractiveSessionRef.current && !activeInteractiveSession) {
       const focus = () => {
+        try {
+          window.focus();
+        } catch {}
         if (inputRef.current && !inputRef.current.disabled) {
           inputRef.current.focus({ preventScroll: true });
         }
@@ -2031,7 +2034,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     scrollToBottom(true);
+    try {
+      window.focus();
+    } catch {}
     setTimeout(() => {
+      try {
+        window.focus();
+      } catch {}
       inputRef.current?.focus({ preventScroll: true });
     }, 50);
   };
@@ -2694,7 +2703,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (res.cwd) {
         setCurrentCwd(res.cwd);
       }
-      if (res.hostname) {
+      if (res.hostname && res.hostname.trim() !== '<cr>' && !res.hostname.includes('More') && !res.hostname.startsWith('%')) {
         setRemoteHostname(res.hostname);
         if (!res.hostname.includes('@') && (res.hostname.includes('>') || res.hostname.includes(']') || res.hostname.endsWith('#'))) {
           setIsRemoteSwitch(true);
@@ -4467,7 +4476,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               setSelectedCandidateIndex(-1);
             }}
             onKeyDown={handleKeyDown}
-            className={`w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all ${
+            className={`w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 caret-cyan-400 selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all terminal-active-input ${
               isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
             }`}
             placeholder={

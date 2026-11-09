@@ -263,4 +263,19 @@ pre, code, .font-mono {
   background-color: transparent !important;
 }
 
+/* Terminal blinking caret animation: guaranteed continuous blinking independent of Chromium idle timer or OS focus */
+@keyframes terminal-caret-blink {
+  0%, 100% {
+    caret-color: #22d3ee;
+  }
+  50% {
+    caret-color: transparent;
+  }
+}
+
+.terminal-active-input {
+  caret-color: #22d3ee !important;
+  animation: terminal-caret-blink 1s step-end infinite;
+}
+
 
