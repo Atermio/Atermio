@@ -3017,7 +3017,7 @@ where
             if is_cancelled() && !cancel_sent {
                 cancel_sent = true;
                 cancel_time = Some(Instant::now());
-                let _ = shell.stdin.write_all(b"__AITERM_SIGINT__\n").and_then(|_| shell.stdin.flush());
+                let _ = shell.stdin.write_all(b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08__AITERM_SIGINT__\n").and_then(|_| shell.stdin.flush());
             }
 
             if let Some(t) = cancel_time {

@@ -193,6 +193,11 @@ export function stripTerminalEscapes(str: string, preserveColors: boolean = fals
     // Strip all CSI codes including colors and orphaned unescaped SGR codes
     res = res.replace(/(?:\x1b\[|\x9b)[\d;?><=]*[\x20-\x2f]*[a-zA-Z]/g, '');
     res = res.replace(/(?<!\x1b)\[(?:\d+(?:;\d+)*)?m/g, '');
+    // Strip corrupted CSI sequences where ESC became 0 or was lost
+    res = res.replace(/(?:\x00|0)?\[\??\d*(?:;\d+)*[a-zA-Z=]/g, '');
+    res = res.replace(/(?:\x00|0)?\[K/g, '');
+    res = res.replace(/(?:\x00|0)?\[H/g, '');
+    res = res.replace(/(?:\x00|0)?\[2J/g, '');
     // Strip all remaining ESC characters
     res = res.replace(/[\x1b\x9b\x9c\x9d]/g, '');
   }

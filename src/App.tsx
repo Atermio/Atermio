@@ -50,6 +50,7 @@ import {
   addSavedSession,
   updateSavedSession,
   deleteSavedSession,
+  saveAllSessions,
 } from './utils/sessionStorage';
 import { useI18n } from './utils/i18n';
 import { useTheme } from './utils/theme';
@@ -100,6 +101,12 @@ export function App() {
 
   // Snippets modal state
   const [isSnippetsOpen, setIsSnippetsOpen] = useState(false);
+
+  // File Manager state (Requirement 1 & 2: left sidebar default, bottom dock when showLocalFiles is true)
+  const [isFileManagerOpen, setIsFileManagerOpen] = useState(false);
+  const [showLocalFiles, setShowLocalFiles] = useState(false);
+  const [isFileManagerFullscreen, setIsFileManagerFullscreen] = useState(false);
+  const [terminalCwd, setTerminalCwd] = useState('~');
 
   // Tab width mode ('auto' | 'compact' | 'standard' | 'wide')
   type TabWidthMode = 'auto' | 'compact' | 'standard' | 'wide';
@@ -674,6 +681,11 @@ export function App() {
     if (editingTabId === sessionId) return;
     if ((e.target as HTMLElement).closest('button, input')) return;
 
+    const capturedEl = e.currentTarget;
+    try {
+      capturedEl.setPointerCapture(e.pointerId);
+    } catch {}
+
     const startX = e.clientX;
     const startY = e.clientY;
 
@@ -725,7 +737,6 @@ export function App() {
       draggedEl.style.transform = `translate3d(${deltaX}px, 0, 0)`;
       draggedEl.style.transition = 'none';
       draggedEl.style.zIndex = '50';
-      draggedEl.style.pointerEvents = 'none';
 
       // 2. Real-time visual center crossing detection for slot positioning
       const currentCenter = initialCenter + deltaX;
@@ -776,6 +787,10 @@ export function App() {
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
 
+      try {
+        capturedEl.releasePointerCapture(e.pointerId);
+      } catch {}
+
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
 
@@ -791,7 +806,6 @@ export function App() {
         el.style.transform = '';
         el.style.transition = 'none';
         el.style.zIndex = '';
-        el.style.pointerEvents = '';
       });
 
       // Commit state reorder immediately
@@ -948,6 +962,14 @@ export function App() {
   const handleDeleteSavedSession = (id: string) => {
     deleteSavedSession(id);
     setSavedSessions(getSavedSessions());
+  };
+
+  const handleMoveSessionToGroup = (sessionId: string, targetGroupId: string) => {
+    setSavedSessions((prev) => {
+      const updated = prev.map((s) => (s.id === sessionId ? { ...s, groupId: targetGroupId } : s));
+      saveAllSessions(updated);
+      return updated;
+    });
   };
 
   const getSessionIcon = (type: Session['type']) => {
@@ -1507,6 +1529,7 @@ export function App() {
             setIsNewSessionOpen(true);
           }}
           onDeleteSavedSession={handleDeleteSavedSession}
+          onMoveSessionToGroup={handleMoveSessionToGroup}
           onAddGroup={handleAddGroup}
           onRenameGroup={handleRenameGroup}
           onDeleteGroup={handleDeleteGroup}
@@ -1514,6 +1537,23 @@ export function App() {
           onOpenSettings={() => setIsSettingsOpen(true)}
           onViewSessionLogs={(sess) => setSessionLogsState({ isOpen: true, session: sess })}
           isAiEnabled={aiConfig.enabled}
+          isFileManagerOpen={isFileManagerOpen}
+          onToggleFileManager={() => {
+            setIsFileManagerFullscreen(false);
+            setIsFileManagerOpen((prev) => !prev);
+          }}
+          showLocalFiles={showLocalFiles}
+          onToggleShowLocalFiles={() => {
+            setIsFileManagerFullscreen(false);
+            setShowLocalFiles((prev) => !prev);
+          }}
+          onCloseFileManager={() => {
+            setIsFileManagerFullscreen(false);
+            setIsFileManagerOpen(false);
+          }}
+          isFileManagerFullscreen={isFileManagerFullscreen}
+          onToggleFileManagerFullscreen={() => setIsFileManagerFullscreen((prev) => !prev)}
+          terminalCwd={terminalCwd}
         />
 
         {/* Right main workspace */}
@@ -1840,6 +1880,24 @@ export function App() {
                       onUpdateSessionStatus={(status) => handleUpdateSessionStatus(sess.id, status)}
                       onUpdateSessionCredentials={(user, pass) => handleUpdateSessionCredentials(sess.id, user, pass)}
                       onOpenJumpSession={handleOpenJumpSession}
+                      isFileManagerOpen={isFileManagerOpen}
+                      showLocalFiles={showLocalFiles}
+                      onToggleShowLocalFiles={() => {
+                        setIsFileManagerFullscreen(false);
+                        setShowLocalFiles((prev) => !prev);
+                      }}
+                      onCloseFileManager={() => {
+                        setIsFileManagerFullscreen(false);
+                        setIsFileManagerOpen(false);
+                      }}
+                      isFileManagerFullscreen={isFileManagerFullscreen}
+                      onToggleFileManagerFullscreen={() => setIsFileManagerFullscreen((prev) => !prev)}
+                      onAutoOpenFileManager={() => {
+                        setIsFileManagerOpen(true);
+                        setShowLocalFiles(false);
+                        setIsFileManagerFullscreen(false);
+                      }}
+                      onCwdChange={setTerminalCwd}
                     />
                   </div>
                 </div>

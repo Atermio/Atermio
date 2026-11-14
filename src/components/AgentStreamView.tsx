@@ -130,6 +130,7 @@ interface AgentStreamViewProps {
   isSplitMode?: boolean;
   onCloseSplit?: () => void;
   onCloseSession?: () => void;
+  onCwdChange?: (cwd: string) => void;
 }
 
 export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
@@ -146,6 +147,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   isSplitMode,
   onCloseSplit,
   onCloseSession,
+  onCwdChange,
 }) => {
   const { theme } = useTheme();
   const { t, lang } = useI18n();
@@ -274,6 +276,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Current working directory and remote hostname state
   const [currentCwd, setCurrentCwd] = useState<string>('~');
+  useEffect(() => {
+    if (currentCwd && currentCwd !== '~') {
+      onCwdChange?.(currentCwd);
+    }
+  }, [currentCwd, onCwdChange]);
   const [remoteHostname, setRemoteHostname] = useState<string>('');
   const [isRemoteSwitch, setIsRemoteSwitch] = useState<boolean>(false);
   const [disconnectReason, setDisconnectReason] = useState<string | null>(null);
@@ -1357,7 +1364,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const handleCancelExecution = async (blockId: string) => {
     if (activeSubshellRef.current) {
       try {
-        await invoke('write_pty', { id: activeSubshellRef.current.id, data: '\x03' });
+        await invoke('write_pty', { id: activeSubshellRef.current.id, data: '\x03\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r\n' });
       } catch (err) {
         console.error('Subshell SIGINT error:', err);
       }
@@ -1368,7 +1375,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     if (activeInteractiveSession && activeInteractiveSession.id === blockId) {
       try {
-        await invoke('write_pty', { id: blockId, data: '\x03' });
+        await invoke('write_pty', { id: blockId, data: '\x03\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r\n' });
       } catch (err) {
         console.error('PTY SIGINT error:', err);
       }
@@ -2652,7 +2659,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     // 3. Check if full-screen interactive TUI program (top, htop, watch, vim, nano, claude, python, etc.): launch native full-screen PTY
-    if (isFullscreenTuiCommand(actualCmd, session.type) || isInteractiveCommand(actualCmd, session.type)) {
+    const isZmodem = /^(rz|sz|rc|zc)\b/i.test(actualCmd.trim());
+    if (isZmodem || isFullscreenTuiCommand(actualCmd, session.type) || isInteractiveCommand(actualCmd, session.type)) {
       launchInteractivePty(actualCmd);
       return;
     }

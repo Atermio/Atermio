@@ -26,6 +26,7 @@ const BASELINE_FULLSCREEN_PROGRAMS = new Set([
   'alsamixer', 'nmtui', 'nmtui-edit', 'nmtui-connect', 'setup', 'system-config-network-tui',
   'dialog', 'whiptail', 'sl', 'cmatrix',
   'claude', 'aider', 'gemini-cli', 'chatgpt', 'sgpt',
+  'rz', 'sz', 'rc', 'zc',
 ]);
 
 /** Pager programs (more, less, etc.) */

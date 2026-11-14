@@ -45,13 +45,30 @@ export async function getDefaultLogDir(): Promise<string> {
   }
 }
 
+import { stripTerminalEscapes } from './terminalColorizer';
+
+export function stripAnsi(text: string): string {
+  if (!text) return '';
+  // 1. Comprehensive terminal escape code removal (OSC, DEC, CSI, and control characters)
+  let res = stripTerminalEscapes(text, false);
+  // 2. Extra safety pass for orphaned or corrupted CSI sequences (e.g. 0[0m, 0[1m, 0[01;34m, 0[K, 0[H, 0[2J, 0[?25h, 0[?2004l, 0[?1h=, [0m, [K)
+  res = res
+    .replace(/(?:\x00|0)?\[\??\d*(?:;\d+)*[a-zA-Z=]/g, '')
+    .replace(/(?:\x00|0)?\[K/g, '')
+    .replace(/(?:\x00|0)?\[H/g, '')
+    .replace(/(?:\x00|0)?\[2J/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  return res;
+}
+
 export async function appendSessionLog(
   sessionId: string,
   sessionName: string,
   host?: string,
   content: string = ''
 ): Promise<void> {
-  if (!isAutoLogEnabled() || !content.trim()) return;
+  const cleaned = stripAnsi(content);
+  if (!isAutoLogEnabled() || !cleaned.trim()) return;
   const customDir = getCustomLogDir() || undefined;
   try {
     await invoke('append_session_log', {
@@ -59,7 +76,7 @@ export async function appendSessionLog(
       sessionName,
       host: host || null,
       customDir: customDir || null,
-      content,
+      content: cleaned,
     });
   } catch (err) {
     console.error('Failed to append session log:', err);
@@ -99,10 +116,11 @@ export async function listAllSessionLogs(): Promise<LogFileInfo[]> {
 
 export async function readSessionLogContent(path: string, maxBytes?: number): Promise<string> {
   try {
-    return await invoke<string>('read_session_log_content', {
+    const raw = await invoke<string>('read_session_log_content', {
       path,
       maxBytes: maxBytes || null,
     });
+    return stripAnsi(raw);
   } catch (err) {
     throw new Error(String(err));
   }

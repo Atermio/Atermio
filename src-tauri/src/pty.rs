@@ -568,6 +568,23 @@ impl PtyManager {
         }
     }
 
+    pub fn write_raw(&self, id: &str, data: &[u8]) -> Result<(), String> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(id) {
+            session
+                .writer
+                .write_all(data)
+                .map_err(|e| format!("Write failed: {}", e))?;
+            session
+                .writer
+                .flush()
+                .map_err(|e| format!("Flush failed: {}", e))?;
+            Ok(())
+        } else {
+            Err(format!("Session {} not found", id))
+        }
+    }
+
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
         let sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get(id) {

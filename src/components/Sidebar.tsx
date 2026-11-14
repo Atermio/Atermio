@@ -7,7 +7,6 @@ import {
   Monitor,
   Cpu,
   Plus,
-  Settings,
   Folder,
   FolderOpen,
   ChevronDown,
@@ -21,9 +20,11 @@ import {
   Layers,
   FileText,
   Search,
+  FolderTree,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
+import { FileManager } from './FileManager';
 
 interface SidebarProps {
   // Active session tabs
@@ -42,14 +43,25 @@ interface SidebarProps {
   onNewSessionInGroup: (groupId: string) => void;
   onEditSavedSession: (session: SavedSession) => void;
   onDeleteSavedSession: (id: string) => void;
+  onMoveSessionToGroup?: (sessionId: string, targetGroupId: string) => void;
   onAddGroup: (name: string, parentId?: string | null) => void;
   onRenameGroup: (id: string, newName: string) => void;
   onDeleteGroup: (id: string) => void;
   onToggleGroupCollapse: (id: string) => void;
 
-  onOpenSettings: () => void;
+  onOpenSettings?: () => void;
   onViewSessionLogs?: (session: SavedSession) => void;
   isAiEnabled: boolean;
+
+  // File Manager integration props
+  isFileManagerOpen?: boolean;
+  onToggleFileManager?: () => void;
+  showLocalFiles?: boolean;
+  onToggleShowLocalFiles?: () => void;
+  onCloseFileManager?: () => void;
+  isFileManagerFullscreen?: boolean;
+  onToggleFileManagerFullscreen?: () => void;
+  terminalCwd?: string;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -66,13 +78,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNewSessionInGroup,
   onEditSavedSession,
   onDeleteSavedSession,
+  onMoveSessionToGroup,
   onAddGroup,
   onRenameGroup,
   onDeleteGroup,
   onToggleGroupCollapse,
-  onOpenSettings,
+  onOpenSettings: _onOpenSettings,
   onViewSessionLogs,
   isAiEnabled: _isAiEnabled,
+  isFileManagerOpen = false,
+  onToggleFileManager,
+  showLocalFiles = false,
+  onToggleShowLocalFiles,
+  onCloseFileManager,
+  isFileManagerFullscreen = false,
+  onToggleFileManagerFullscreen,
+  terminalCwd,
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
@@ -131,6 +152,69 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editGroupName, setEditGroupName] = useState('');
+  const [draggedSavedSession, setDraggedSavedSession] = useState<SavedSession | null>(null);
+  const [dragCursorPos, setDragCursorPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [hoveredGroupId, setHoveredGroupId] = useState<string | null>(null);
+
+  // Pointer-based saved session drag into groups (100% reliable across WebView2)
+  const handleSavedSessionPointerDown = (e: React.PointerEvent, session: SavedSession) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button, input')) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let isDraggingSession = false;
+
+    const handlePointerMove = (moveEvt: PointerEvent) => {
+      const delta = Math.hypot(moveEvt.clientX - startX, moveEvt.clientY - startY);
+      if (!isDraggingSession) {
+        if (delta > 5) {
+          isDraggingSession = true;
+          setDraggedSavedSession(session);
+          document.body.style.cursor = 'grabbing';
+          document.body.style.userSelect = 'none';
+        } else {
+          return;
+        }
+      }
+
+      setDragCursorPos({ x: moveEvt.clientX, y: moveEvt.clientY });
+
+      const el = document.elementFromPoint(moveEvt.clientX, moveEvt.clientY);
+      const groupEl = el?.closest('[data-group-id]') as HTMLElement | null;
+      const targetGid = groupEl?.getAttribute('data-group-id') || null;
+      setHoveredGroupId(targetGid);
+    };
+
+    const handlePointerUp = (upEvt: PointerEvent) => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+
+      if (isDraggingSession) {
+        const el = document.elementFromPoint(upEvt.clientX, upEvt.clientY);
+        const groupEl = el?.closest('[data-group-id]') as HTMLElement | null;
+        const targetGid = groupEl?.getAttribute('data-group-id');
+        if (targetGid && targetGid !== session.groupId) {
+          if (onMoveSessionToGroup) {
+            onMoveSessionToGroup(session.id, targetGid);
+          } else {
+            onEditSavedSession({ ...session, groupId: targetGid });
+          }
+        }
+      }
+
+      setDraggedSavedSession(null);
+      setHoveredGroupId(null);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+  };
 
   // Session search and keyboard navigation state
   const [searchQuery, setSearchQuery] = useState('');
@@ -414,9 +498,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               group,
             });
           }}
+          data-group-id={group.id}
           style={{ paddingLeft: `${6 + Math.min(depth, 3) * 5}px` }}
-          className={`group relative flex items-center justify-between pr-2 py-1.5 transition-colors cursor-pointer ${
-            theme.isLight
+          className={`group relative flex items-center justify-between pr-2 py-1.5 transition-all cursor-pointer ${
+            hoveredGroupId === group.id
+              ? 'ring-2 ring-indigo-400 bg-indigo-500/30 !text-white shadow-md'
+              : theme.isLight
               ? isRoot
                 ? 'bg-slate-100/90 hover:bg-slate-200/80 text-slate-800'
                 : 'bg-slate-150/70 hover:bg-slate-200/70 text-slate-800'
@@ -576,7 +663,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       session,
                     });
                   }}
-                  title={isCurrentActive ? t('connected_active') : t('double_click_to_open')}
+                  onPointerDown={(e) => handleSavedSessionPointerDown(e, session)}
+                  title={`${isCurrentActive ? t('connected_active') : t('double_click_to_open')} (${t('session_drag_tip')})`}
                 >
                   <div className="flex items-center gap-2 truncate flex-1 min-w-0 mr-1">
                     {getIcon(session.type, isCurrentActive ? 'w-3.5 h-3.5' : 'w-3 h-3')}
@@ -705,8 +793,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }}
       className="h-full border-r flex flex-col justify-between select-none relative flex-shrink-0"
     >
-      {/* Top title and quick actions */}
-      <div className="flex-shrink-0">
+      {/* Sidebar Content: File Manager OR Session Tree (Preserved in DOM to prevent reloads) */}
+      <div className={`flex-1 min-h-0 flex flex-col overflow-hidden ${isFileManagerOpen && !showLocalFiles ? '' : 'hidden'}`}>
+        <FileManager
+          session={currentActiveSession}
+          terminalCwd={terminalCwd}
+          isOpen={isFileManagerOpen && !showLocalFiles}
+          onClose={onCloseFileManager || onToggleFileManager}
+          isFullscreen={isFileManagerFullscreen}
+          onToggleFullscreen={onToggleFileManagerFullscreen}
+          layoutMode="sidebar"
+          showLocalFiles={false}
+          onToggleShowLocalFiles={onToggleShowLocalFiles}
+        />
+      </div>
+
+      <div className={`flex-1 min-h-0 flex flex-col justify-between overflow-hidden ${isFileManagerOpen && !showLocalFiles ? 'hidden' : ''}`}>
+        {/* Top title and quick actions */}
+        <div className="flex-shrink-0">
         <div className="h-11 px-3 border-b border-slate-800/80 flex items-center justify-between">
           <div className="flex items-center gap-2 text-slate-300">
             <FolderOpen className="w-4 h-4 text-indigo-400" />
@@ -978,15 +1082,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </>
         )}
       </div>
+      </div>
 
-      {/* Bottom settings entry */}
+      {/* Bottom File Manager entry (Harmonized with Indigo / Dark Slate Theme) */}
       <div className="p-2 border-t border-slate-800/80 flex-shrink-0">
         <button
-          onClick={onOpenSettings}
-          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
+          type="button"
+          onClick={onToggleFileManager}
+          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs transition-colors cursor-pointer ${
+            isFileManagerOpen
+              ? 'text-slate-200 bg-slate-800/80 hover:bg-slate-800 font-medium'
+              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+          }`}
+          title={isFileManagerOpen ? t('session_manager') : t('file_manager')}
         >
-          <Settings className="w-4 h-4 text-slate-400" />
-          <span>{t('settings')}</span>
+          <div className="flex items-center gap-2">
+            {isFileManagerOpen ? (
+              <Terminal className="w-4 h-4 text-indigo-400" />
+            ) : (
+              <FolderTree className="w-4 h-4 text-slate-400" />
+            )}
+            <span>{isFileManagerOpen ? t('session_manager') : t('file_manager')}</span>
+          </div>
+          {isFileManagerOpen && (
+            <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shadow-sm shadow-indigo-500/50" />
+          )}
         </button>
       </div>
 
@@ -1193,18 +1313,63 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </>
       )}
 
-      {/* Sidebar resize drag handle */}
+      {/* Ghost indicator for dragging session into group */}
+      {draggedSavedSession && (
+        <div
+          style={{ left: dragCursorPos.x + 12, top: dragCursorPos.y + 12 }}
+          className="fixed z-[99999] pointer-events-none px-2.5 py-1.5 rounded-lg bg-indigo-600/95 text-white text-xs shadow-2xl flex items-center gap-1.5 border border-indigo-400 select-none animate-in fade-in backdrop-blur-sm"
+        >
+          <Folder className="w-3.5 h-3.5 text-indigo-200" />
+          <span className="font-medium">{getSessionDisplayName(draggedSavedSession.name, draggedSavedSession.type)}</span>
+          {hoveredGroupId && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-800/80 font-mono">
+              &rarr; {groups.find((g) => g.id === hoveredGroupId)?.name ? getGroupDisplayName(groups.find((g) => g.id === hoveredGroupId)!) : hoveredGroupId}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Sidebar resize drag handle (Global Pointer Events - 100% smooth) */}
       <div
-        onMouseDown={(e) => {
+        onPointerDown={(e) => {
           e.preventDefault();
-          dragStartXRef.current = e.clientX;
-          dragStartWidthRef.current = sidebarWidth;
-          setIsDragging(true);
+          const startX = e.clientX;
+          const startWidth = sidebarWidth;
+          let moved = false;
+
+          const handlePointerMove = (moveEvt: PointerEvent) => {
+            const deltaX = moveEvt.clientX - startX;
+            if (!moved) {
+              if (Math.abs(deltaX) > 2) {
+                moved = true;
+                setIsDragging(true);
+                document.body.style.cursor = 'col-resize';
+                document.body.style.userSelect = 'none';
+              }
+            }
+            if (moved) {
+              const nextWidth = Math.min(Math.max(startWidth + deltaX, 180), 600);
+              setSidebarWidth(nextWidth);
+            }
+          };
+
+          const handlePointerUp = () => {
+            window.removeEventListener('pointermove', handlePointerMove);
+            window.removeEventListener('pointerup', handlePointerUp);
+            window.removeEventListener('pointercancel', handlePointerUp);
+            setIsDragging(false);
+            document.body.style.cursor = '';
+            document.body.style.userSelect = '';
+          };
+
+          window.addEventListener('pointermove', handlePointerMove);
+          window.addEventListener('pointerup', handlePointerUp);
+          window.addEventListener('pointercancel', handlePointerUp);
         }}
         onDoubleClick={() => {
           setSidebarWidth(256);
         }}
-        className={`absolute top-0 -right-1 w-2 h-full cursor-col-resize z-20 flex items-center justify-center transition-colors group ${
+        className={`absolute top-0 -right-1.5 w-3.5 h-full cursor-col-resize z-40 flex items-center justify-center transition-colors group select-none ${
           isDragging ? 'bg-indigo-500/80 shadow-[0_0_8px_rgba(99,102,241,0.6)]' : 'hover:bg-indigo-500/35'
         }`}
         title={t('sidebar_drag_tip')}

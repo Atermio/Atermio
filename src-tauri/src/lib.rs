@@ -2,6 +2,7 @@ pub mod ai;
 pub mod completion;
 pub mod device;
 pub mod pty;
+pub mod file_manager;
 pub mod remote;
 
 use ai::{AiEngine, AiSuggestion, ExecutionReview, RiskLevel};
@@ -39,6 +40,54 @@ fn write_pty(
         return device_state.send_raw(&id, data.as_bytes());
     }
     pty_state.write(&id, &data)
+}
+
+#[tauri::command]
+fn write_pty_raw(
+    pty_state: State<'_, PtyManager>,
+    device_state: State<'_, DeviceSessionManager>,
+    id: String,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    if device_state.has_session(&id) {
+        return device_state.send_raw(&id, &data);
+    }
+    pty_state.write_raw(&id, &data)
+}
+
+#[tauri::command]
+fn save_zmodem_file(
+    filename: String,
+    data: Vec<u8>,
+    target_dir: Option<String>,
+) -> Result<String, String> {
+    let dest_dir = if let Some(d) = target_dir.filter(|s| !s.trim().is_empty()) {
+        std::path::PathBuf::from(d)
+    } else {
+        #[cfg(target_os = "windows")]
+        let base = std::env::var("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::var("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let downloads = base.join("Downloads");
+        if downloads.exists() {
+            downloads
+        } else {
+            base.join("Documents").join("AITerminal").join("downloads")
+        }
+    };
+
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("Failed to create download directory: {}", e))?;
+
+    let file_path = dest_dir.join(&filename);
+    std::fs::write(&file_path, &data)
+        .map_err(|e| format!("Failed to write downloaded file: {}", e))?;
+
+    Ok(file_path.to_string_lossy().to_string())
 }
 
 /// Safely wraps a string into POSIX shell single-quoted literal
@@ -1160,6 +1209,186 @@ fn get_default_log_dir() -> Result<String, String> {
     resolve_log_dir(None).map(|p| p.to_string_lossy().to_string())
 }
 
+/// Strips ANSI escape sequences (CSI, OSC, 2-char escapes) and control characters
+/// from terminal output while preserving standard whitespace, tabs, newlines and UTF-8 characters.
+pub fn strip_ansi_and_control_chars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+
+        // 1. Check for ESC (0x1b / 27) sequences
+        if b == 0x1b {
+            i += 1;
+            if i >= len {
+                break;
+            }
+            match bytes[i] {
+                // CSI: ESC [ ... (terminates on byte 0x40..=0x7E, like 'm', 'K', 'H', 'J', etc., or '=')
+                b'[' => {
+                    i += 1;
+                    while i < len {
+                        let c = bytes[i];
+                        if (0x40..=0x7E).contains(&c) || c == b'=' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // OSC: ESC ] ... (terminates on BEL (0x07) or ST (ESC \))
+                b']' => {
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // 2-character escape sequences (e.g. ESC ( B, ESC ) 0, ESC # 8, ESC % G)
+                b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' => {
+                    i += 2;
+                }
+                // Single-character ESC codes (ESC =, ESC >, ESC M, ESC 7, ESC 8, etc.)
+                _ => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // 2. Control characters: keep only '\n' (0x0A) and '\t' (0x09)
+        // Skip null (0x00), bell (0x07), backspace (0x08), vertical tab (0x0B), form feed (0x0C), carriage return (0x0D), DEL (0x7F)
+        if b < 0x20 {
+            if b == b'\n' {
+                out.push('\n');
+            } else if b == b'\t' {
+                out.push('\t');
+            }
+            i += 1;
+            continue;
+        } else if b == 0x7F {
+            // DEL
+            i += 1;
+            continue;
+        }
+
+        // 2.1 Corrupted CSI sequence where ESC became '0' (e.g. 0[0m, 0[1m, 0[01;34m, 0[K, 0[H, 0[2J, 0[?25h, 0[?2004l)
+        if b == b'0' && i + 1 < len && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            if j < len && bytes[j] == b'?' {
+                j += 1;
+            }
+            while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                j += 1;
+            }
+            if j < len && ((0x40..=0x7E).contains(&bytes[j]) || bytes[j] == b'=') {
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // 2.2 Orphaned unescaped CSI sequences (e.g. [0m, [1m, [01;34m, [K, [H, [2J)
+        if b == b'[' {
+            let mut j = i + 1;
+            if j < len && bytes[j] == b'?' {
+                j += 1;
+            }
+            while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                j += 1;
+            }
+            if j < len && (bytes[j] == b'm' || bytes[j] == b'K' || bytes[j] == b'H' || bytes[j] == b'J' || bytes[j] == b'=') {
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // 3. Normal UTF-8 codepoint
+        let ch_len = if (b & 0x80) == 0 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else if (b & 0xF8) == 0xF0 {
+            4
+        } else {
+            1
+        };
+
+        if i + ch_len <= len {
+            if let Ok(s) = std::str::from_utf8(&bytes[i..i + ch_len]) {
+                out.push_str(s);
+            }
+            i += ch_len;
+        } else {
+            i += 1;
+        }
+    }
+
+    // 4. Secondary pass: strip any orphaned unescaped CSI sequences (e.g. [0m, [01;34m, [1m, [K, [H, [2J, [?25h, [?2004l, [?1h=)
+    // that might have lost their initial ESC byte or were generated by fragmented stream chunks
+    let mut cleaned_orphans = String::with_capacity(out.len());
+    let out_bytes = out.as_bytes();
+    let out_len = out_bytes.len();
+    let mut j = 0;
+    while j < out_len {
+        if out_bytes[j] == b'[' {
+            let mut k = j + 1;
+            if k < out_len && out_bytes[k] == b'?' {
+                k += 1;
+            }
+            while k < out_len && (out_bytes[k].is_ascii_digit() || out_bytes[k] == b';') {
+                k += 1;
+            }
+            if k < out_len && (
+                out_bytes[k] == b'm'
+                || out_bytes[k] == b'K'
+                || out_bytes[k] == b'H'
+                || out_bytes[k] == b'J'
+                || out_bytes[k] == b'h'
+                || out_bytes[k] == b'l'
+                || out_bytes[k] == b'='
+            ) {
+                // If it ends with '=', also consume following characters if any (e.g. [?1h=)
+                if out_bytes[k] == b'=' {
+                    k += 1;
+                }
+                j = k;
+                continue;
+            }
+        }
+        cleaned_orphans.push(out_bytes[j] as char);
+        j += 1;
+    }
+
+    // Collapse excessive consecutive blank lines produced by full screen redraws (e.g. top/htop/clear)
+    let mut cleaned_lines = Vec::new();
+    let mut consecutive_empty = 0;
+    for line in cleaned_orphans.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty <= 1 {
+                cleaned_lines.push("");
+            }
+        } else {
+            consecutive_empty = 0;
+            cleaned_lines.push(line);
+        }
+    }
+    cleaned_lines.join("\n")
+}
+
 #[tauri::command]
 fn append_session_log(
     session_id: String,
@@ -1171,6 +1400,12 @@ fn append_session_log(
     if content.is_empty() {
         return Ok(());
     }
+
+    let cleaned_content = strip_ansi_and_control_chars(&content);
+    if cleaned_content.trim().is_empty() {
+        return Ok(());
+    }
+
     let log_dir = resolve_log_dir(custom_dir)?;
     std::fs::create_dir_all(&log_dir).map_err(|e| format!("Failed to create log directory: {}", e))?;
 
@@ -1215,7 +1450,14 @@ fn append_session_log(
         .map_err(|e| format!("Failed to open log file: {}", e))?;
 
     use std::io::Write;
-    let formatted_chunk = format!("[{}] {}\n", time_str, content.trim_end());
+    let trimmed = cleaned_content.trim_start();
+    let has_timestamp = trimmed.starts_with('[') && trimmed.len() > 9 && trimmed[1..9].chars().all(|c| c.is_ascii_digit() || c == ':');
+    let formatted_chunk = if has_timestamp {
+        format!("{}\n", cleaned_content.trim_end())
+    } else {
+        format!("[{}] {}\n", time_str, cleaned_content.trim_end())
+    };
+
     file.write_all(formatted_chunk.as_bytes())
         .map_err(|e| format!("Failed to write log file: {}", e))?;
     Ok(())
@@ -1322,10 +1564,11 @@ fn read_session_log_content(path: String, max_bytes: Option<usize>) -> Result<St
     }
     let mut file = std::fs::File::open(p).map_err(|e| format!("Failed to open log file: {}", e))?;
     use std::io::Read;
-    let limit = max_bytes.unwrap_or(1024 * 1024);
+    let limit = max_bytes.unwrap_or(2 * 1024 * 1024);
     let mut buf = Vec::new();
     let _ = (&mut file).take(limit as u64).read_to_end(&mut buf);
-    Ok(String::from_utf8_lossy(&buf).to_string())
+    let raw_text = String::from_utf8_lossy(&buf).to_string();
+    Ok(strip_ansi_and_control_chars(&raw_text))
 }
 
 #[tauri::command]
@@ -1400,6 +1643,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_drag::init())
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
                 let window = webview.window();
@@ -1451,10 +1695,12 @@ pub fn run() {
         .manage(pty_manager)
         .manage(command_manager)
         .manage(device_manager)
+        .manage(file_manager::FileManagerState::new())
         .invoke_handler(tauri::generate_handler![
             log_debug,
             spawn_pty,
             write_pty,
+            write_pty_raw,
             resize_pty,
             close_pty,
             check_ai_intent,
@@ -1494,7 +1740,30 @@ pub fn run() {
             check_telnet_alive,
             check_ssh_alive,
             check_ssh_session_is_switch,
-            check_session_alive
+            check_session_alive,
+            file_manager::list_remote_directory,
+            file_manager::list_local_directory,
+            file_manager::read_remote_file,
+            file_manager::write_remote_file,
+            file_manager::create_remote_directory,
+            file_manager::create_remote_file,
+            file_manager::delete_remote_item,
+            file_manager::rename_remote_item,
+            file_manager::delete_local_item,
+            file_manager::rename_local_item,
+            file_manager::start_file_download,
+            file_manager::start_file_upload,
+            file_manager::pause_file_transfer,
+            file_manager::cancel_file_transfer,
+            file_manager::pick_local_file_to_upload,
+            file_manager::pick_local_folder_to_upload,
+            file_manager::pick_local_save_path,
+            file_manager::prepare_remote_file_for_drag,
+            file_manager::download_remote_file_to_temp,
+            file_manager::get_desktop_dir,
+            file_manager::open_path_in_os,
+            file_manager::read_local_file_bytes,
+            save_zmodem_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

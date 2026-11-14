@@ -8,6 +8,8 @@ import { Session } from '../types';
 import { useTheme, getActiveTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 import { TerminalContextMenu } from './TerminalContextMenu';
+import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
+import { Upload, Download, X } from 'lucide-react';
 
 interface NativeTerminalProps {
   session: Session;
@@ -47,6 +49,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   const isPromptingUserRef = useRef<boolean>(false);
   const loginBufferRef = useRef<string>('');
   const startPtySessionRef = useRef<((u?: string) => Promise<void>) | null>(null);
+  const zmodemHandlerRef = useRef<ZmodemHandler | null>(null);
+  const [zmodemState, setZmodemState] = useState<ZmodemTransferState | null>(null);
 
   // Sync theme changes
   useEffect(() => {
@@ -213,6 +217,9 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         return;
       }
       term.scrollToBottom();
+      if (data === '\x03' && zmodemHandlerRef.current) {
+        zmodemHandlerRef.current.abort();
+      }
       invoke('write_pty', { id: ptyId, data }).catch(() => {});
     });
 
@@ -238,12 +245,28 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       sessionUnlisteners.forEach((u) => u());
       sessionUnlisteners = [];
 
+      // Initialize ZMODEM protocol handler for rz/sz/rc/zc
+      zmodemHandlerRef.current = new ZmodemHandler(
+        ptyId,
+        (data: Uint8Array) => {
+          if (disposed) return;
+          term.write(data);
+        },
+        (state) => {
+          setZmodemState(state);
+        }
+      );
+
       // 1. Listen for PTY output
       const u1 = await listen<string>(`pty-data-${ptyId}`, (event) => {
         if (disposed) return;
         const raw = event.payload;
         if (raw) {
-          term.write(raw);
+          if (zmodemHandlerRef.current) {
+            zmodemHandlerRef.current.consume(raw);
+          } else {
+            term.write(raw);
+          }
         }
       });
 
@@ -305,6 +328,10 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
 
     return () => {
       disposed = true;
+      if (zmodemHandlerRef.current) {
+        zmodemHandlerRef.current.abort();
+        zmodemHandlerRef.current = null;
+      }
       unlisteners.forEach((u) => u());
       sessionUnlisteners.forEach((u) => u());
       try {
@@ -351,6 +378,55 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         className="w-full h-full flex-1 overflow-hidden px-2 py-1"
         onClick={() => termRef.current?.focus()}
       />
+
+      {/* Floating ZMODEM Transfer Status Card */}
+      {zmodemState && (
+        <div className="absolute bottom-4 right-4 z-40 w-80 p-3 bg-[#0c1220]/95 border border-indigo-500/50 rounded-xl shadow-2xl backdrop-blur-md flex flex-col gap-2 font-sans animate-in fade-in slide-in-from-bottom-2">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className={`w-6 h-6 rounded-lg flex items-center justify-center ${zmodemState.type === 'upload' ? 'bg-indigo-500/20 text-indigo-400' : 'bg-emerald-500/20 text-emerald-400'}`}>
+                {zmodemState.type === 'upload' ? <Upload className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
+              </div>
+              <span className="text-xs font-semibold text-white">
+                {zmodemState.type === 'upload' ? t('zmodem_upload_title') : t('zmodem_download_title')}
+              </span>
+            </div>
+            <button
+              onClick={() => zmodemHandlerRef.current?.abort()}
+              className="p-1 text-slate-400 hover:text-white rounded hover:bg-slate-800 transition-colors cursor-pointer"
+              title={t('cancel')}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between text-[11px] text-slate-300">
+            <span className="font-mono truncate max-w-[180px]">{zmodemState.fileName}</span>
+            <span className="text-slate-400 font-mono">{zmodemState.percentage}%</span>
+          </div>
+
+          {/* Progress bar */}
+          <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+            <div
+              className={`h-full transition-all duration-150 ${zmodemState.status === 'completed' ? 'bg-emerald-500' : zmodemState.status === 'error' ? 'bg-rose-500' : 'bg-indigo-500'}`}
+              style={{ width: `${zmodemState.percentage}%` }}
+            />
+          </div>
+
+          <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono">
+            <span>{zmodemState.speed}</span>
+            <span>
+              {zmodemState.status === 'completed' ? (
+                <span className="text-emerald-400 font-medium">{t('zmodem_transfer_complete')}</span>
+              ) : zmodemState.status === 'error' ? (
+                <span className="text-rose-400 font-medium">{zmodemState.error || t('zmodem_transfer_failed')}</span>
+              ) : (
+                <span>{(zmodemState.transferredBytes / 1024).toFixed(0)} KB / {(zmodemState.fileSize / 1024).toFixed(0)} KB</span>
+              )}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Reconnect notice bar if disconnected */}
       {!isConnected && (

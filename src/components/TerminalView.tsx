@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
 import { NativeTerminal } from './NativeTerminal';
+import { FileManager } from './FileManager';
 import { Terminal as TerminalIcon, Bot, Layers } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
@@ -18,6 +19,14 @@ interface TerminalViewProps {
   isSplitMode?: boolean;
   onCloseSplit?: () => void;
   onCloseSession?: () => void;
+  isFileManagerOpen?: boolean;
+  showLocalFiles?: boolean;
+  onToggleShowLocalFiles?: () => void;
+  onCloseFileManager?: () => void;
+  onAutoOpenFileManager?: () => void;
+  isFileManagerFullscreen?: boolean;
+  onToggleFileManagerFullscreen?: () => void;
+  onCwdChange?: (cwd: string) => void;
 }
 
 export type TerminalWorkbenchMode = 'native' | 'shell' | 'agent';
@@ -34,9 +43,18 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   isSplitMode,
   onCloseSplit,
   onCloseSession,
+  isFileManagerOpen = false,
+  showLocalFiles = false,
+  onToggleShowLocalFiles,
+  onCloseFileManager,
+  onAutoOpenFileManager,
+  isFileManagerFullscreen = false,
+  onToggleFileManagerFullscreen,
+  onCwdChange,
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
+
   // Mode switcher: 'native' (pure xterm) vs 'shell' (modern block terminal) vs 'agent' (AI smart workbench)
   const [activeMode, setActiveMode] = useState<TerminalWorkbenchMode>(() => {
     if (session.defaultMode) return session.defaultMode;
@@ -50,6 +68,28 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   // Lazy activation: mount on first visit; once activated, remain permanently in DOM under CSS hidden
   const [nativeActivated, setNativeActivated] = useState<boolean>(() => activeMode === 'native');
   const [streamActivated, setStreamActivated] = useState<boolean>(() => activeMode !== 'native');
+
+  // Terminal cwd & File Manager state
+  const [terminalCwd, setTerminalCwd] = useState<string>('~');
+  const hasAutoOpenedRef = useRef<number | null>(null);
+
+  // Requirement: ssh连接上服务器后自动打开文件管理 (Auto-open on SSH connect -> defaults to sidebar)
+  useEffect(() => {
+    if (session.type === 'ssh' && session.connectionStatus === 'connected') {
+      const nonce = session.connectNonce || 1;
+      if (hasAutoOpenedRef.current !== nonce) {
+        hasAutoOpenedRef.current = nonce;
+        try {
+          const autoOpen = localStorage.getItem('aiterminal_sftp_auto_open');
+          if (autoOpen !== 'false') {
+            onAutoOpenFileManager?.();
+          }
+        } catch {
+          onAutoOpenFileManager?.();
+        }
+      }
+    }
+  }, [session.type, session.connectionStatus, session.connectNonce, onAutoOpenFileManager]);
 
   const handleModeChange = (mode: TerminalWorkbenchMode) => {
     setActiveMode(mode);
@@ -102,8 +142,9 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           </span>
         </div>
 
-        {/* Right: Tri-mode workbench switcher */}
+        {/* Right Toolbar Controls */}
         <div className="flex items-center gap-2">
+          {/* Tri-mode workbench switcher */}
           <div className="bg-[#070b14] p-0.5 rounded-lg border border-slate-800 flex items-center gap-0.5 shadow-inner">
             {/* 1. Native Terminal Mode */}
             <button
@@ -155,46 +196,67 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
       {/* Unified Terminal Viewport */}
       <div className="flex-1 min-h-0 relative overflow-hidden flex flex-col">
-        {nativeActivated && (
-          <div className={`w-full h-full flex-1 flex flex-col ${activeMode === 'native' ? '' : 'hidden'}`}>
-            <NativeTerminal
-              session={session}
-              isActive={isActive && activeMode === 'native'}
-              onUpdateSessionStatus={(status) => {
-                if (activeMode === 'native') {
-                  onUpdateSessionStatus?.(status);
-                }
-              }}
-              onUpdateSessionCredentials={onUpdateSessionCredentials}
-              onOpenSettings={onOpenSettings}
-              onSplitScreen={onSplitScreen}
-              isSplitMode={isSplitMode}
-              onCloseSplit={onCloseSplit}
-            />
-          </div>
-        )}
-        {streamActivated && (
-          <div className={`w-full h-full flex-1 flex flex-col ${activeMode !== 'native' ? '' : 'hidden'}`}>
-            <AgentStreamView
-              session={session}
-              aiConfig={aiConfig}
-              isActive={isActive && activeMode !== 'native'}
-              isAgentActive={activeMode === 'agent'}
-              onSwitchToNativeMode={() => handleModeChange('native')}
-              onToggleAgent={() => handleModeChange(activeMode === 'agent' ? 'shell' : 'agent')}
-              onOpenSettings={onOpenSettings}
-              onUpdateSessionStatus={(status) => {
-                if (activeMode !== 'native') {
-                  onUpdateSessionStatus?.(status);
-                }
-              }}
-              onUpdateSessionCredentials={onUpdateSessionCredentials}
-              onSplitScreen={onSplitScreen}
-              isSplitMode={isSplitMode}
-              onCloseSplit={onCloseSplit}
-              onCloseSession={onCloseSession}
-            />
-          </div>
+        <div className={`w-full flex-1 min-h-0 relative flex flex-col ${isActive && isFileManagerOpen && showLocalFiles && isFileManagerFullscreen ? 'hidden' : ''}`}>
+          {nativeActivated && (
+            <div className={`w-full h-full flex-1 flex flex-col ${activeMode === 'native' ? '' : 'hidden'}`}>
+              <NativeTerminal
+                session={session}
+                isActive={isActive && activeMode === 'native'}
+                onUpdateSessionStatus={(status) => {
+                  if (activeMode === 'native') {
+                    onUpdateSessionStatus?.(status);
+                  }
+                }}
+                onUpdateSessionCredentials={onUpdateSessionCredentials}
+                onOpenSettings={onOpenSettings}
+                onSplitScreen={onSplitScreen}
+                isSplitMode={isSplitMode}
+                onCloseSplit={onCloseSplit}
+              />
+            </div>
+          )}
+          {streamActivated && (
+            <div className={`w-full h-full flex-1 flex flex-col ${activeMode !== 'native' ? '' : 'hidden'}`}>
+              <AgentStreamView
+                session={session}
+                aiConfig={aiConfig}
+                isActive={isActive && activeMode !== 'native'}
+                isAgentActive={activeMode === 'agent'}
+                onSwitchToNativeMode={() => handleModeChange('native')}
+                onToggleAgent={() => handleModeChange(activeMode === 'agent' ? 'shell' : 'agent')}
+                onOpenSettings={onOpenSettings}
+                onUpdateSessionStatus={(status) => {
+                  if (activeMode !== 'native') {
+                    onUpdateSessionStatus?.(status);
+                  }
+                }}
+                onUpdateSessionCredentials={onUpdateSessionCredentials}
+                onSplitScreen={onSplitScreen}
+                isSplitMode={isSplitMode}
+                onCloseSplit={onCloseSplit}
+                onCloseSession={onCloseSession}
+                onCwdChange={(cwd) => {
+                  setTerminalCwd(cwd);
+                  onCwdChange?.(cwd);
+                }}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* FTP/SFTP File Manager Panel in Dock Mode (When showLocalFiles is TRUE) */}
+        {isActive && isFileManagerOpen && showLocalFiles && (
+          <FileManager
+            session={session}
+            terminalCwd={terminalCwd}
+            isOpen={true}
+            onClose={onCloseFileManager}
+            isFullscreen={isFileManagerFullscreen}
+            onToggleFullscreen={onToggleFileManagerFullscreen}
+            layoutMode="dock"
+            showLocalFiles={true}
+            onToggleShowLocalFiles={onToggleShowLocalFiles}
+          />
         )}
       </div>
     </div>
