@@ -1,10 +1,15 @@
-import { SavedSession, SessionGroup, Snippet } from '../types';
+import { SavedSession, SessionGroup, Snippet, AiSkill, KbConfig, McpServerConfig } from '../types';
 import { getSavedSessions, saveAllSessions, getSavedGroups, saveGroups } from './sessionStorage';
+import { getSavedAiSkills, saveAiSkills } from './aiSkills';
+import { getKbConfig, saveKbConfig, getSavedMcpServers, saveMcpServers } from './aiEcosystem';
 
 export interface BackupData {
   sessions: SavedSession[];
   groups: SessionGroup[];
   snippets: Snippet[];
+  skills?: AiSkill[];
+  kbConfig?: KbConfig;
+  mcpServers?: McpServerConfig[];
 }
 
 export interface EncryptedBackupEnvelope {
@@ -87,6 +92,9 @@ async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey>
 export function collectCurrentBackupData(): BackupData {
   const sessions = getSavedSessions();
   const groups = getSavedGroups();
+  const skills = getSavedAiSkills();
+  const kbConfig = getKbConfig();
+  const mcpServers = getSavedMcpServers();
   let snippets: Snippet[] = [];
   try {
     const rawSnippets = localStorage.getItem('aiterminal_snippets');
@@ -94,7 +102,7 @@ export function collectCurrentBackupData(): BackupData {
   } catch {
     snippets = [];
   }
-  return { sessions, groups, snippets };
+  return { sessions, groups, snippets, skills, kbConfig, mcpServers };
 }
 
 /**
@@ -282,6 +290,37 @@ export function applyBackupData(
   saveAllSessions(finalSessions);
   saveGroups(finalGroups);
   localStorage.setItem('aiterminal_snippets', JSON.stringify(finalSnippets));
+  if (Array.isArray(backup.skills) && backup.skills.length > 0) {
+    if (mode === 'overwrite') {
+      saveAiSkills(backup.skills);
+    } else {
+      const skillMap = new Map<string, AiSkill>();
+      getSavedAiSkills().forEach((sk) => skillMap.set(sk.id, sk));
+      backup.skills.forEach((sk) => skillMap.set(sk.id, sk));
+      saveAiSkills(Array.from(skillMap.values()));
+    }
+  }
+  if (backup.kbConfig && typeof backup.kbConfig === 'object') {
+    if (mode === 'overwrite') {
+      saveKbConfig(backup.kbConfig);
+    } else {
+      const curKb = getKbConfig();
+      saveKbConfig({
+        enabled: backup.kbConfig.enabled,
+        sources: Array.from(new Set([...(curKb.sources || []), ...(backup.kbConfig.sources || [])])),
+      });
+    }
+  }
+  if (Array.isArray(backup.mcpServers) && backup.mcpServers.length > 0) {
+    if (mode === 'overwrite') {
+      saveMcpServers(backup.mcpServers);
+    } else {
+      const mcpMap = new Map<string, McpServerConfig>();
+      getSavedMcpServers().forEach((m) => mcpMap.set(m.id, m));
+      backup.mcpServers.forEach((m) => mcpMap.set(m.id, m));
+      saveMcpServers(Array.from(mcpMap.values()));
+    }
+  }
 
   // Dispatch custom event to notify components to refresh
   window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));

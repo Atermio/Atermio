@@ -1,0 +1,2052 @@
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import {
+  Bot,
+  X,
+  Send,
+  Paperclip,
+  Wrench,
+  BookOpen,
+  Trash2,
+  FileDown,
+  Play,
+  CornerDownLeft,
+  FileDiff,
+  Copy,
+  Check,
+  Sparkles,
+  Loader2,
+  Layers,
+  Terminal,
+  Image as ImageIcon,
+  FileText,
+  Zap,
+  ShieldCheck,
+  ShieldAlert,
+  AlertTriangle,
+  Clock,
+  XCircle,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react';
+import {
+  Session,
+  AiConfig,
+  AiAttachment,
+  AiSkill,
+  ApprovalMode,
+  RiskLevel,
+  CopilotToolStep,
+  CopilotCommandStep,
+  CopilotChatMessage,
+  AiChatResponse,
+  ProposedFileEdit,
+} from '../types';
+import { useI18n } from '../utils/i18n';
+import {
+  getSavedAiSkills,
+  isAiToolsEnabled,
+  setAiToolsEnabled,
+  resolveSlashSkillFromInput,
+} from '../utils/aiSkills';
+import {
+  getKbConfig,
+  saveKbConfig,
+  getSavedMcpServers,
+  getApprovalMode,
+  setGlobalApprovalMode,
+  isAutoApprovedUnderRule,
+  extractRunnableCommandText,
+} from '../utils/aiEcosystem';
+import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
+import { isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
+import { MarkdownRenderer } from './MarkdownRenderer';
+
+export interface PaneContextSnapshot {
+  sessionId: string;
+  sessionName: string;
+  sessionType: string;
+  host?: string;
+  recentText: string;
+}
+
+export interface AiCopilotDrawerProps {
+  isOpen: boolean;
+  onClose: () => void;
+  activeSession?: Session | null;
+  visiblePaneSnapshots: PaneContextSnapshot[];
+  aiConfig: AiConfig;
+  onExecuteInTerminal: (command: string) => void;
+  onInsertInTerminal: (command: string) => void;
+  onOpenFileDiff: (edit: { path?: string; content: string; description?: string }) => void;
+  onOpenSettingsTab?: (tab: string) => void;
+}
+
+interface CmdExecTracker {
+  executionReqId: string;
+  handledBy: 'stream' | 'native';
+  blockId?: string;
+  command: string;
+  phase:
+    | 'waiting_approval'
+    | 'auto_approved_safe'
+    | 'auto_approved_full'
+    | 'manual_approved'
+    | 'executing'
+    | 'completed'
+    | 'error'
+    | 'rejected';
+  approvalRuleUsed?: 'manual' | 'safe' | 'full';
+  exitCode?: number;
+  durationMs?: number;
+  outputPreview?: string;
+  expandedOutput?: boolean;
+}
+
+function buildRemoteSessionPayload(session?: Session | null) {
+  if (!session) return null;
+  return {
+    id: session.id,
+    name: session.name,
+    session_type: session.type,
+    host: session.host || null,
+    port: session.port || null,
+    user: session.user || null,
+    password: session.password || null,
+    key_path: session.keyPath || null,
+    jump_host: session.jumpHost || null,
+    ssh_algorithms: session.sshAlgorithms || null,
+    serial_port: session.serialPort || null,
+    baud_rate: session.baudRate || null,
+    data_bits: session.dataBits || null,
+    stop_bits: session.stopBits || null,
+    parity: session.parity || null,
+    flow_control: session.flowControl || null,
+    x11_forwarding: Boolean(session.x11Forwarding),
+  };
+}
+
+function resolveSessionEnvironmentLabel(session?: Session | null): string {
+  if (!session) return 'Local Host Shell';
+  switch (session.type) {
+    case 'ssh':
+      return `Linux Bash via SSH (${session.host || 'remote'})`;
+    case 'telnet':
+      return `Network Switch / Router CLI via Telnet (${session.host || 'device'})`;
+    case 'serial':
+      return `Hardware Serial Console (${session.serialPort || 'UART'} @ ${session.baudRate || 9600})`;
+    case 'vnc':
+      return `VNC Remote Desktop (${session.host || 'desktop'}:${session.port || 5900})`;
+    case 'rdp':
+      return `Windows / Linux RDP Remote Desktop (${session.host || 'desktop'}:${session.port || 3389})`;
+    case 'spice':
+      return `QEMU / KVM / Proxmox SPICE Console (${session.host || 'vm'}:${session.port || 5900})`;
+    case 'x11':
+      return `X11 Graphical Display Server (:0 / TCP 6000)`;
+    default:
+      return navigator.userAgent.includes('Win') ? 'Windows PowerShell' : 'Linux / macOS Shell';
+  }
+}
+
+interface CopilotCodeCardProps {
+  cardKey: string;
+  codeBody: string;
+  langTag: string;
+  isAssistant: boolean;
+  isRunnableSession: boolean;
+  approvalMode: ApprovalMode;
+  tracker?: CmdExecTracker;
+  onStartRunWithApproval: (cardKey: string, codeBody: string, risk: RiskLevel, reason?: string) => void;
+  onApprovePendingCmd: (cardKey: string) => void;
+  onRejectPendingCmd: (cardKey: string) => void;
+  onToggleOutput: (cardKey: string) => void;
+  onInsertInTerminal: (cmd: string) => void;
+  onOpenFileDiff: (edit: { content: string }) => void;
+}
+
+const CopilotCodeBlockCard: React.FC<CopilotCodeCardProps> = ({
+  cardKey,
+  codeBody,
+  langTag,
+  isAssistant,
+  isRunnableSession,
+  tracker,
+  onStartRunWithApproval,
+  onApprovePendingCmd,
+  onRejectPendingCmd,
+  onToggleOutput,
+  onInsertInTerminal,
+  onOpenFileDiff,
+}) => {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const [riskInfo, setRiskInfo] = useState<{ level: RiskLevel; reason?: string }>({
+    level: 'safe',
+  });
+
+  const nonShellLangs = ['json', 'yaml', 'yml', 'toml', 'xml', 'html', 'css', 'ini', 'conf', 'markdown', 'md'];
+  const isConfigOrDataBlock = nonShellLangs.includes(langTag.toLowerCase());
+  const canExecuteAsCommand = isAssistant && isRunnableSession && !isConfigOrDataBlock;
+
+  useEffect(() => {
+    if (!canExecuteAsCommand) return;
+    let cancelled = false;
+    const runnable = extractRunnableCommandText(codeBody);
+    invoke<[RiskLevel, string | null]>('assess_command_risk', { command: runnable })
+      .then((res) => {
+        if (!cancelled && Array.isArray(res)) {
+          setRiskInfo({ level: res[0] || 'safe', reason: res[1] || undefined });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [codeBody, canExecuteAsCommand]);
+
+  const handleCopy = () => {
+    navigator.clipboard.writeText(codeBody);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  return (
+    <div className="my-2.5 rounded-xl border border-slate-800/90 bg-[#070b14] overflow-hidden shadow-sm">
+      {/* Code Header & Action Toolbar */}
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-900/85 border-b border-slate-800/80 text-[11px] text-slate-400 flex-wrap">
+        <div className="flex items-center gap-1.5">
+          <span className="font-mono uppercase text-slate-300 font-semibold">
+            {langTag || 'shell'}
+          </span>
+          {canExecuteAsCommand && (
+            <span
+              title={riskInfo.reason || ''}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] border ${
+                riskInfo.level === 'critical'
+                  ? 'bg-rose-950/80 border-rose-600/50 text-rose-300'
+                  : riskInfo.level === 'warning'
+                  ? 'bg-amber-950/80 border-amber-600/50 text-amber-300'
+                  : 'bg-emerald-950/60 border-emerald-700/40 text-emerald-300'
+              }`}
+            >
+              {riskInfo.level === 'critical' ? (
+                <ShieldAlert className="w-2.5 h-2.5" />
+              ) : riskInfo.level === 'warning' ? (
+                <AlertTriangle className="w-2.5 h-2.5" />
+              ) : (
+                <ShieldCheck className="w-2.5 h-2.5" />
+              )}
+              <span>
+                {riskInfo.level === 'critical'
+                  ? t('copilot_risk_critical_badge')
+                  : riskInfo.level === 'warning'
+                  ? t('copilot_risk_warning_badge')
+                  : t('copilot_risk_safe_badge')}
+              </span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1">
+          {canExecuteAsCommand && (
+            <>
+              <button
+                type="button"
+                disabled={tracker?.phase === 'executing' || tracker?.phase === 'waiting_approval'}
+                onClick={() =>
+                  onStartRunWithApproval(cardKey, codeBody, riskInfo.level, riskInfo.reason)
+                }
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/25 hover:bg-indigo-500/40 disabled:opacity-45 border border-indigo-500/35 text-indigo-200 font-medium transition-colors cursor-pointer"
+                title={t('copilot_run_cmd')}
+              >
+                <Play className="w-3 h-3" />
+                <span>{t('copilot_run_cmd')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onInsertInTerminal(extractRunnableCommandText(codeBody))}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors cursor-pointer"
+                title={t('copilot_insert_cmd')}
+              >
+                <CornerDownLeft className="w-3 h-3" />
+                <span>{t('copilot_insert_cmd')}</span>
+              </button>
+            </>
+          )}
+          {isAssistant && (
+            <button
+              type="button"
+              onClick={() => onOpenFileDiff({ content: codeBody })}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/30 text-sky-300 transition-colors cursor-pointer"
+              title={t('copilot_diff_apply_btn')}
+            >
+              <FileDiff className="w-3 h-3" />
+              <span>Diff</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer"
+            title={t('copy')}
+          >
+            {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+          </button>
+        </div>
+      </div>
+
+      {/* Code Body */}
+      <pre className="p-3 text-xs font-mono text-slate-200 overflow-x-auto whitespace-pre leading-relaxed">
+        {codeBody}
+      </pre>
+
+      {/* Risk Warning Note */}
+      {canExecuteAsCommand && riskInfo.reason && (
+        <div className="px-3 py-1.5 bg-amber-950/25 border-t border-amber-800/35 text-[11px] text-amber-300 flex items-center gap-1.5">
+          <AlertTriangle className="w-3 h-3 shrink-0 text-amber-400" />
+          <span>
+            {t('risk_tip_label')}
+            {riskInfo.reason}
+          </span>
+        </div>
+      )}
+
+      {/* Live Approval & Execution Process Stepper */}
+      {tracker && (
+        <div className="px-3 py-2 border-t border-slate-800/90 bg-[#0b1222] space-y-1.5 text-[11px]">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            {/* Phase Status Indicator */}
+            <div className="flex items-center gap-1.5 min-w-0">
+              {tracker.phase === 'waiting_approval' && (
+                <>
+                  <Clock className="w-3.5 h-3.5 text-amber-400 animate-pulse shrink-0" />
+                  <span className="text-amber-300 font-medium">
+                    {t('copilot_cmd_waiting_approval')}
+                  </span>
+                </>
+              )}
+              {tracker.phase === 'auto_approved_safe' && (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span className="text-sky-300 font-medium">
+                    {t('copilot_cmd_auto_approved_safe')}
+                  </span>
+                </>
+              )}
+              {tracker.phase === 'auto_approved_full' && (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="text-emerald-300 font-medium">
+                    {t('copilot_cmd_auto_approved_full')}
+                  </span>
+                </>
+              )}
+              {tracker.phase === 'executing' && (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
+                  <span className="text-indigo-300 font-medium">
+                    {tracker.approvalRuleUsed === 'safe'
+                      ? `${t('copilot_cmd_auto_approved_safe')} → ${t('copilot_cmd_executing')}`
+                      : tracker.approvalRuleUsed === 'full'
+                      ? `${t('copilot_cmd_auto_approved_full')} → ${t('copilot_cmd_executing')}`
+                      : `${t('copilot_cmd_manual_approved')} → ${t('copilot_cmd_executing')}`}
+                  </span>
+                </>
+              )}
+              {tracker.phase === 'completed' && (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="text-emerald-300 font-medium">
+                    {t('copilot_cmd_completed')}
+                    {tracker.durationMs !== undefined ? ` (${tracker.durationMs}ms)` : ''}
+                  </span>
+                </>
+              )}
+              {tracker.phase === 'error' && (
+                <>
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  <span className="text-rose-300 font-medium">
+                    {t('copilot_cmd_error')}
+                    {tracker.exitCode !== undefined ? ` (Exit ${tracker.exitCode})` : ''}
+                  </span>
+                </>
+              )}
+              {tracker.phase === 'rejected' && (
+                <>
+                  <XCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span className="text-slate-400">{t('copilot_cmd_rejected')}</span>
+                </>
+              )}
+            </div>
+
+            {/* Inline Approve / Reject Controls or Output Toggle */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {tracker.phase === 'waiting_approval' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onApprovePendingCmd(cardKey)}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors cursor-pointer"
+                  >
+                    <Check className="w-3 h-3" />
+                    <span>{t('copilot_approve_btn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRejectPendingCmd(cardKey)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-rose-950/60 border border-slate-700 text-slate-300 hover:text-rose-300 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                    <span>{t('copilot_reject_btn')}</span>
+                  </button>
+                </>
+              )}
+
+              {tracker.outputPreview &&
+                (tracker.phase === 'completed' || tracker.phase === 'error') && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleOutput(cardKey)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-300 cursor-pointer"
+                  >
+                    {tracker.expandedOutput ? (
+                      <>
+                        <ChevronUp className="w-3 h-3" />
+                        <span>{t('copilot_hide_output')}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="w-3 h-3" />
+                        <span>{t('copilot_view_output')}</span>
+                      </>
+                    )}
+                  </button>
+                )}
+            </div>
+          </div>
+
+          {tracker.expandedOutput && tracker.outputPreview && (
+            <pre className="p-2 rounded bg-[#060911] border border-slate-800/80 text-[11px] font-mono text-slate-300 max-h-40 overflow-auto whitespace-pre-wrap break-all">
+              {tracker.outputPreview}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
+  isOpen,
+  onClose,
+  activeSession,
+  visiblePaneSnapshots,
+  aiConfig,
+  onExecuteInTerminal,
+  onInsertInTerminal,
+  onOpenFileDiff,
+  onOpenSettingsTab,
+}) => {
+  const { t, lang } = useI18n();
+  const [messages, setMessages] = useState<CopilotChatMessage[]>([]);
+  const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<AiAttachment[]>([]);
+  const [isThinking, setIsThinking] = useState(false);
+  const [liveToolSteps, setLiveToolSteps] = useState<CopilotToolStep[]>([]);
+  const [liveCmdSteps, setLiveCmdSteps] = useState<CopilotCommandStep[]>([]);
+  const [expandedCmdStepIds, setExpandedCmdStepIds] = useState<Record<string, boolean>>({});
+  const [contextScope, setContextScope] = useState<'active' | 'all_panes'>('active');
+  const [approvalMode, setApprovalModeState] = useState<ApprovalMode>(() => getApprovalMode());
+  const [toolsOn, setToolsOn] = useState<boolean>(() => isAiToolsEnabled());
+  const [kbOn, setKbOn] = useState<boolean>(() => getKbConfig().enabled);
+  const [skills, setSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
+  const [showSkillsMenu, setShowSkillsMenu] = useState(false);
+  const [toastText, setToastText] = useState<string | null>(null);
+  const [cmdTrackers, setCmdTrackers] = useState<Record<string, CmdExecTracker>>({});
+  const [drawerWidth, setDrawerWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('aiterminal_copilot_width'));
+      if (Number.isFinite(saved) && saved >= 320 && saved <= 960) {
+        return saved;
+      }
+    } catch {}
+    return 450;
+  });
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const targetEl = e.currentTarget;
+    try {
+      targetEl.setPointerCapture(e.pointerId);
+    } catch {}
+
+    const startX = e.clientX;
+    const startW = drawerWidth;
+    let latestW = startW;
+    let rafId: number | null = null;
+
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: PointerEvent) => {
+      const maxAllowed = Math.min(960, Math.max(360, window.innerWidth - 280));
+      latestW = Math.min(maxAllowed, Math.max(320, Math.round(startW + (startX - ev.clientX))));
+      setDrawerWidth(latestW);
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          window.dispatchEvent(new Event('resize'));
+        });
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      try {
+        targetEl.releasePointerCapture(e.pointerId);
+      } catch {}
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      try {
+        localStorage.setItem('aiterminal_copilot_width', String(latestW));
+      } catch {}
+      window.dispatchEvent(new Event('resize'));
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const handleResetDrawerWidth = () => {
+    setDrawerWidth(450);
+    try {
+      localStorage.setItem('aiterminal_copilot_width', '450');
+    } catch {}
+    setTimeout(() => window.dispatchEvent(new Event('resize')), 20);
+  };
+
+  const activeReqIdRef = useRef<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Sync skills, KB, tools, and global approval mode
+  useEffect(() => {
+    const refreshMeta = () => {
+      setSkills(getSavedAiSkills());
+      setKbOn(getKbConfig().enabled);
+      setToolsOn(isAiToolsEnabled());
+    };
+    const onApprovalModeChanged = (e: Event) => {
+      const mode = (e as CustomEvent<{ mode?: ApprovalMode }>).detail?.mode;
+      if (mode === 'manual' || mode === 'safe' || mode === 'full') {
+        setApprovalModeState(mode);
+      }
+    };
+    window.addEventListener('aiterminal_skills_updated', refreshMeta);
+    window.addEventListener('aiterminal_kb_updated', refreshMeta);
+    window.addEventListener('aiterminal_approval_mode_changed', onApprovalModeChanged);
+    return () => {
+      window.removeEventListener('aiterminal_skills_updated', refreshMeta);
+      window.removeEventListener('aiterminal_kb_updated', refreshMeta);
+      window.removeEventListener('aiterminal_approval_mode_changed', onApprovalModeChanged);
+    };
+  }, []);
+
+  // Listen to backend live Copilot tool & command approval / execution progress events
+  useEffect(() => {
+    let disposed = false;
+    let unlistenTool: (() => void) | null = null;
+    let unlistenCmd: (() => void) | null = null;
+
+    listen<CopilotToolStep>('copilot-tool-step', (ev) => {
+      if (disposed) return;
+      const step = ev.payload;
+      if (!step || step.request_id !== activeReqIdRef.current) return;
+      setLiveToolSteps((prev) => {
+        const idx = prev.findIndex((s) => s.step_id === step.step_id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = step;
+          return next;
+        }
+        return [...prev, step];
+      });
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenTool = fn;
+        }
+      })
+      .catch(() => {});
+
+    listen<CopilotCommandStep>('copilot-cmd-step', (ev) => {
+      if (disposed) return;
+      const step = ev.payload;
+      if (!step || step.request_id !== activeReqIdRef.current) return;
+      setLiveCmdSteps((prev) => {
+        const idx = prev.findIndex((s) => s.step_id === step.step_id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = step;
+          return next;
+        }
+        return [...prev, step];
+      });
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenCmd = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlistenTool?.();
+      unlistenCmd?.();
+    };
+  }, []);
+
+  // Listen to terminal command approval & execution state updates from AgentStreamView
+  useEffect(() => {
+    const onExecState = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail as {
+        executionReqId?: string;
+        handledBy?: 'stream' | 'native';
+        blockId?: string;
+        phase?: CmdExecTracker['phase'];
+        exitCode?: number;
+        durationMs?: number;
+        outputPreview?: string;
+      };
+      if (!detail?.executionReqId || !detail.phase) return;
+      setCmdTrackers((prev) => {
+        const targetEntry = Object.entries(prev).find(
+          ([, tr]) => tr.executionReqId === detail.executionReqId
+        );
+        if (!targetEntry) return prev;
+        const [cardKey, cur] = targetEntry;
+        return {
+          ...prev,
+          [cardKey]: {
+            ...cur,
+            handledBy: detail.handledBy || cur.handledBy,
+            blockId: detail.blockId ?? cur.blockId,
+            phase: detail.phase!,
+            exitCode: detail.exitCode ?? cur.exitCode,
+            durationMs: detail.durationMs ?? cur.durationMs,
+            outputPreview: detail.outputPreview ?? cur.outputPreview,
+          },
+        };
+      });
+    };
+    window.addEventListener('aiterminal-copilot-exec-state', onExecState);
+    return () => window.removeEventListener('aiterminal-copilot-exec-state', onExecState);
+  }, []);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages, isThinking, liveToolSteps, liveCmdSteps, isOpen]);
+
+  const showToast = (msg: string) => {
+    setToastText(msg);
+    setTimeout(() => setToastText(null), 2600);
+  };
+
+  const handleSetApprovalRule = (mode: ApprovalMode) => {
+    setApprovalModeState(mode);
+    setGlobalApprovalMode(mode);
+  };
+
+  const handleResolveToolApproval = async (stepId: string, approved: boolean) => {
+    try {
+      await invoke('resolve_copilot_tool_approval', { stepId, approved });
+    } catch {
+      // Ignore if waiter already timed out
+    }
+  };
+
+  const handleResolveCmdStepApproval = async (stepId: string, approved: boolean) => {
+    try {
+      await invoke('resolve_copilot_cmd_approval', { stepId, approved });
+    } catch {
+      // Ignore if waiter already timed out
+    }
+  };
+
+  const toggleCmdStepOutput = (stepId: string) => {
+    setExpandedCmdStepIds((prev) => ({
+      ...prev,
+      [stepId]: !prev[stepId],
+    }));
+  };
+
+  const handleStartRunWithApproval = useCallback(
+    (cardKey: string, rawCodeBody: string, riskLevel: RiskLevel, riskReason?: string) => {
+      if (!activeSession) return;
+      const runnableCmd = extractRunnableCommandText(rawCodeBody);
+      if (!runnableCmd) return;
+
+      const executionReqId = `cop-exec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const ruleUsed: 'manual' | 'safe' | 'full' = isAutoApprovedUnderRule(approvalMode, riskLevel)
+        ? approvalMode === 'full'
+          ? 'full'
+          : 'safe'
+        : 'manual';
+
+      const initialPhase: CmdExecTracker['phase'] =
+        ruleUsed === 'full'
+          ? 'auto_approved_full'
+          : ruleUsed === 'safe'
+          ? 'auto_approved_safe'
+          : 'waiting_approval';
+
+      // Register tracker immediately so operator sees approval status right away
+      setCmdTrackers((prev) => ({
+        ...prev,
+        [cardKey]: {
+          executionReqId,
+          handledBy: 'stream',
+          command: runnableCmd,
+          phase: initialPhase,
+          approvalRuleUsed: ruleUsed,
+        },
+      }));
+
+      const submitDetail = {
+        executionReqId,
+        targetSessionId: activeSession.id,
+        command: runnableCmd,
+        explanation: runnableCmd.split('\n')[0].slice(0, 120),
+        riskLevel,
+        riskReason,
+        handled: false,
+      };
+
+      window.dispatchEvent(
+        new CustomEvent('aiterminal-copilot-submit-command', { detail: submitDetail })
+      );
+
+      // Fallback when active terminal tab is in Native PTY / Serial mode (not AgentStreamView)
+      if (!submitDetail.handled) {
+        if (ruleUsed === 'safe' || ruleUsed === 'full') {
+          setCmdTrackers((prev) => ({
+            ...prev,
+            [cardKey]: {
+              executionReqId,
+              handledBy: 'native',
+              command: runnableCmd,
+              phase: ruleUsed === 'full' ? 'auto_approved_full' : 'auto_approved_safe',
+              approvalRuleUsed: ruleUsed,
+            },
+          }));
+          setTimeout(() => {
+            onExecuteInTerminal(runnableCmd);
+            setCmdTrackers((prev) => ({
+              ...prev,
+              [cardKey]: {
+                ...prev[cardKey],
+                handledBy: 'native',
+                phase: 'completed',
+              },
+            }));
+          }, 350);
+        } else {
+          setCmdTrackers((prev) => ({
+            ...prev,
+            [cardKey]: {
+              executionReqId,
+              handledBy: 'native',
+              command: runnableCmd,
+              phase: 'waiting_approval',
+              approvalRuleUsed: 'manual',
+            },
+          }));
+        }
+      }
+    },
+    [activeSession, approvalMode, onExecuteInTerminal]
+  );
+
+  const handleApprovePendingCmd = useCallback(
+    (cardKey: string) => {
+      const tr = cmdTrackers[cardKey];
+      if (!tr) return;
+      if (tr.handledBy === 'stream' && tr.blockId) {
+        window.dispatchEvent(
+          new CustomEvent('aiterminal-copilot-decision', {
+            detail: { blockId: tr.blockId, decision: 'approve' },
+          })
+        );
+      } else {
+        onExecuteInTerminal(tr.command);
+        setCmdTrackers((prev) => ({
+          ...prev,
+          [cardKey]: {
+            ...tr,
+            phase: 'completed',
+          },
+        }));
+      }
+    },
+    [cmdTrackers, onExecuteInTerminal]
+  );
+
+  const handleRejectPendingCmd = useCallback(
+    (cardKey: string) => {
+      const tr = cmdTrackers[cardKey];
+      if (!tr) return;
+      if (tr.handledBy === 'stream' && tr.blockId) {
+        window.dispatchEvent(
+          new CustomEvent('aiterminal-copilot-decision', {
+            detail: { blockId: tr.blockId, decision: 'reject' },
+          })
+        );
+      } else {
+        setCmdTrackers((prev) => ({
+          ...prev,
+          [cardKey]: {
+            ...tr,
+            phase: 'rejected',
+          },
+        }));
+      }
+    },
+    [cmdTrackers]
+  );
+
+  const handleToggleOutput = useCallback((cardKey: string) => {
+    setCmdTrackers((prev) => {
+      const cur = prev[cardKey];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [cardKey]: { ...cur, expandedOutput: !cur.expandedOutput },
+      };
+    });
+  }, []);
+
+  const buildTerminalContextText = useCallback((): string => {
+    if (contextScope === 'all_panes' && visiblePaneSnapshots.length > 1) {
+      return visiblePaneSnapshots
+        .map(
+          (p, idx) =>
+            `=== [Pane #${idx + 1}: ${p.sessionName} (${p.sessionType.toUpperCase()}${
+              p.host ? ` @ ${p.host}` : ''
+            })] ===\n${p.recentText || '(No recent terminal output)'}`
+        )
+        .join('\n\n');
+    }
+    const activeSnap =
+      visiblePaneSnapshots.find((p) => p.sessionId === activeSession?.id) ||
+      visiblePaneSnapshots[0];
+    if (!activeSnap) {
+      return activeSession
+        ? `Session: ${activeSession.name} (${activeSession.type})`
+        : 'Local Terminal';
+    }
+    return `Session: ${activeSnap.sessionName} (${activeSnap.sessionType.toUpperCase()}${
+      activeSnap.host ? ` @ ${activeSnap.host}` : ''
+    })\n${activeSnap.recentText || '(No recent terminal output)'}`;
+  }, [contextScope, visiblePaneSnapshots, activeSession]);
+
+  const sendCopilotTurn = useCallback(
+    async (overridePrompt?: string, extraAttachments?: AiAttachment[]) => {
+      const rawPrompt = (overridePrompt !== undefined ? overridePrompt : input).trim();
+      const mergedAtts = extraAttachments ? [...attachments, ...extraAttachments] : [...attachments];
+      if ((!rawPrompt && mergedAtts.length === 0) || isThinking) return;
+
+      const { skill: matchedSkill, remainingPrompt } = resolveSlashSkillFromInput(rawPrompt, skills);
+      const displayPrompt =
+        rawPrompt || mergedAtts.map((a) => `[${a.name}]`).join(' ');
+
+      const userMsg: CopilotChatMessage = {
+        id: `u-${Date.now()}`,
+        role: 'user',
+        content: displayPrompt,
+        timestamp: Date.now(),
+        attachments: mergedAtts.length > 0 ? mergedAtts : undefined,
+        matchedSkill: matchedSkill?.slashCommand,
+      };
+
+      const reqId = `cop-req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      activeReqIdRef.current = reqId;
+      setLiveToolSteps([]);
+      setLiveCmdSteps([]);
+
+      const nextHistory = [...messages, userMsg];
+      setMessages(nextHistory);
+      if (overridePrompt === undefined) setInput('');
+      setAttachments([]);
+      setIsThinking(true);
+
+      const privacyEnabled = isPrivacyMaskingEnabled();
+      const masker = new PrivacyMasker(activeSession, aiConfig.apiKey ? [aiConfig.apiKey] : []);
+      const rawCtx = buildTerminalContextText();
+      const safeCtx = privacyEnabled ? masker.mask(rawCtx) : rawCtx;
+
+      if (activeSession && isAutoLogAiEnabled()) {
+        appendSessionLog(
+          activeSession.id,
+          activeSession.name,
+          activeSession.host,
+          `\n[AI PROMPT] (Copilot) ${displayPrompt}\n`
+        );
+      }
+
+      try {
+        const kbCfg = getKbConfig();
+        const mcpServers = getSavedMcpServers();
+
+        const combinedSystemPrompt = [
+          aiConfig.systemPrompt?.trim() || '',
+          matchedSkill ? `[Active Skill ${matchedSkill.name}]:\n${matchedSkill.instructions}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const apiHistory = nextHistory.map((m, idx) => {
+          const textToMask =
+            idx === nextHistory.length - 1 && matchedSkill ? remainingPrompt : m.content;
+          return {
+            role: m.role,
+            content: privacyEnabled ? masker.mask(textToMask) : textToMask,
+            attachments: m.attachments?.map((att) => ({
+              name: att.name,
+              kind: att.kind,
+              content:
+                att.kind === 'text' && privacyEnabled ? masker.mask(att.content) : att.content,
+              mime_type: att.mimeType || null,
+            })),
+          };
+        });
+
+        const resp = await invoke<AiChatResponse>('ask_ai_chat', {
+          requestId: reqId,
+          approvalMode,
+          history: apiHistory,
+          terminalContext: safeCtx,
+          apiKey: aiConfig.apiKey || null,
+          baseUrl: aiConfig.baseUrl || null,
+          model: aiConfig.model || null,
+          systemPrompt: combinedSystemPrompt || null,
+          environment: resolveSessionEnvironmentLabel(activeSession),
+          language: lang,
+          toolsEnabled: toolsOn,
+          sessionContext: buildRemoteSessionPayload(activeSession),
+          kbSources: kbCfg.sources,
+          kbEnabled: kbOn,
+          mcpServers,
+        });
+
+        const restoredReply = privacyEnabled ? masker.restore(resp.reply) : resp.reply;
+        const restoredCmds = (resp.suggested_commands || []).map((c) =>
+          privacyEnabled ? masker.restore(c) : c
+        );
+        const restoredCommandSteps: CopilotCommandStep[] | undefined = resp.command_steps?.map(
+          (cs) => ({
+            ...cs,
+            command: privacyEnabled ? masker.restore(cs.command) : cs.command,
+            explanation: privacyEnabled ? masker.restore(cs.explanation) : cs.explanation,
+            output: cs.output
+              ? privacyEnabled
+                ? masker.restore(cs.output)
+                : cs.output
+              : undefined,
+          })
+        );
+        const restoredEdits: ProposedFileEdit[] = (resp.proposed_file_edits || []).map((ed) => ({
+          path: privacyEnabled ? masker.restore(ed.path) : ed.path,
+          content: privacyEnabled ? masker.restore(ed.content) : ed.content,
+          description: privacyEnabled ? masker.restore(ed.description) : ed.description,
+        }));
+
+        const assistantMsgId = `a-${Date.now()}`;
+        const assistantMsg: CopilotChatMessage = {
+          id: assistantMsgId,
+          role: 'assistant',
+          content: restoredReply,
+          timestamp: Date.now(),
+          usedTools: resp.used_tools,
+          toolSteps: resp.tool_steps,
+          commandSteps: restoredCommandSteps,
+          kbHits: resp.kb_hits,
+          suggestedCommands: restoredCmds,
+          proposedFileEdits: restoredEdits,
+        };
+
+        setMessages((prev) => [...prev, assistantMsg]);
+
+        // Fallback Command Approval Hook for non-tool models that only emit Markdown command fences:
+        // Automatically stage the primary runnable code block into Command Approval (or auto-run under Safe/Full)
+        const canRunOnActive =
+          !activeSession || ['local', 'ssh', 'telnet', 'serial'].includes(activeSession.type);
+        if (
+          canRunOnActive &&
+          (!restoredCommandSteps || restoredCommandSteps.length === 0) &&
+          restoredCmds.length > 0
+        ) {
+          const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+          const nonShell = new Set([
+            'json',
+            'yaml',
+            'yml',
+            'toml',
+            'xml',
+            'html',
+            'css',
+            'ini',
+            'conf',
+            'markdown',
+            'md',
+          ]);
+          let fenceIdx = 0;
+          let matchedBlock: { idx: number; code: string } | null = null;
+          let mMatch: RegExpExecArray | null;
+          while ((mMatch = fenceRegex.exec(restoredReply)) !== null) {
+            const langTag = (mMatch[1] || '').trim().toLowerCase();
+            const body = (mMatch[2] || '').trim();
+            if (!nonShell.has(langTag) && extractRunnableCommandText(body)) {
+              matchedBlock = { idx: fenceIdx, code: body };
+              break;
+            }
+            fenceIdx += 1;
+          }
+
+          if (matchedBlock) {
+            const firstBlock = matchedBlock;
+            const runnable = extractRunnableCommandText(firstBlock.code);
+            if (runnable && !runnable.includes('<')) {
+              invoke<[RiskLevel, string | null]>('assess_command_risk', { command: runnable })
+                .then((riskRes) => {
+                  const rLevel: RiskLevel = Array.isArray(riskRes) ? riskRes[0] || 'safe' : 'safe';
+                  const rReason = Array.isArray(riskRes) ? riskRes[1] || undefined : undefined;
+                  const cardKey = `${assistantMsgId}-code-${firstBlock.idx}`;
+                  const autoOk = isAutoApprovedUnderRule(approvalMode, rLevel);
+                  if (!autoOk || restoredCmds.length === 1) {
+                    handleStartRunWithApproval(cardKey, firstBlock.code, rLevel, rReason);
+                  }
+                })
+                .catch(() => {});
+            }
+          }
+        }
+
+        if (activeSession && isAutoLogAiEnabled()) {
+          appendSessionLog(
+            activeSession.id,
+            activeSession.name,
+            activeSession.host,
+            `[AI PLAN] (Copilot) ${restoredReply.slice(0, 1200)}\n`
+          );
+        }
+      } catch (err: any) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `err-${Date.now()}`,
+            role: 'assistant',
+            content: `⚠️ **Error**: ${String(err)}`,
+            timestamp: Date.now(),
+          },
+        ]);
+      } finally {
+        activeReqIdRef.current = null;
+        setLiveToolSteps([]);
+        setLiveCmdSteps([]);
+        setIsThinking(false);
+      }
+    },
+    [
+      input,
+      attachments,
+      isThinking,
+      skills,
+      messages,
+      activeSession,
+      aiConfig,
+      buildTerminalContextText,
+      approvalMode,
+      lang,
+      toolsOn,
+      kbOn,
+      handleStartRunWithApproval,
+    ]
+  );
+
+  // Global listener for external "Ask AI with Screen" / diagnostic events
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail as {
+        prompt?: string;
+        attachment?: AiAttachment;
+        autoSend?: boolean;
+      };
+      if (!detail) return;
+      if (detail.autoSend) {
+        sendCopilotTurn(
+          detail.prompt || t('vnc_ask_ai_default_prompt'),
+          detail.attachment ? [detail.attachment] : undefined
+        );
+      } else {
+        if (detail.prompt) setInput(detail.prompt);
+        if (detail.attachment) {
+          setAttachments((prev) => [...prev, detail.attachment!]);
+        }
+        setTimeout(() => textareaRef.current?.focus(), 80);
+      }
+    };
+    window.addEventListener('aiterminal-copilot-ask', handler);
+    return () => window.removeEventListener('aiterminal-copilot-ask', handler);
+  }, [sendCopilotTurn, t]);
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    files.forEach((file) => {
+      if (file.size > 4 * 1024 * 1024) {
+        showToast(t('ai_attachment_too_large'));
+        return;
+      }
+      const isImg = file.type.startsWith('image/');
+      const reader = new FileReader();
+      reader.onload = () => {
+        setAttachments((prev) => [
+          ...prev,
+          {
+            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name,
+            kind: isImg ? 'image' : 'text',
+            content: String(reader.result || ''),
+            sizeBytes: file.size,
+            mimeType: file.type || undefined,
+          },
+        ]);
+      };
+      if (isImg) reader.readAsDataURL(file);
+      else reader.readAsText(file);
+    });
+    e.target.value = '';
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    for (const item of items) {
+      if (item.type.startsWith('image/')) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        e.preventDefault();
+        const reader = new FileReader();
+        reader.onload = () => {
+          setAttachments((prev) => [
+            ...prev,
+            {
+              id: `paste-${Date.now()}`,
+              name: `screenshot_${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`,
+              kind: 'image',
+              content: String(reader.result || ''),
+              sizeBytes: blob.size,
+              mimeType: blob.type,
+            },
+          ]);
+        };
+        reader.readAsDataURL(blob);
+      }
+    }
+  };
+
+  const toggleTools = () => {
+    const next = !toolsOn;
+    setToolsOn(next);
+    setAiToolsEnabled(next);
+  };
+
+  const toggleKb = () => {
+    const cur = getKbConfig();
+    const next = !kbOn;
+    setKbOn(next);
+    saveKbConfig({ ...cur, enabled: next });
+  };
+
+  const handleExportPostMortem = () => {
+    const nowIso = new Date().toISOString();
+    const hostHeader = activeSession
+      ? `${activeSession.name} (${activeSession.type.toUpperCase()}${
+          activeSession.host ? ` - ${activeSession.host}` : ''
+        })`
+      : 'Local Workstation';
+    const ctxSnapshot = buildTerminalContextText();
+
+    const lines: string[] = [
+      `# AITerminal Operations & Incident Post-Mortem Report`,
+      ``,
+      `- **Generated At**: ${nowIso}`,
+      `- **Target Environment**: ${hostHeader}`,
+      `- **Approval Policy**: ${approvalMode.toUpperCase()}`,
+      `- **AI Model**: ${aiConfig.model || 'gpt-4o-mini'}`,
+      ``,
+      `## 1. Diagnostic Conversation & Action Timeline`,
+      ``,
+    ];
+
+    for (const m of messages) {
+      const ts = new Date(m.timestamp).toLocaleTimeString();
+      const speaker = m.role === 'user' ? 'Operator' : 'AI Copilot';
+      lines.push(`### [${ts}] ${speaker}`);
+      if (m.kbHits && m.kbHits.length > 0) {
+        lines.push(`> Knowledge Base Referenced: ${m.kbHits.join(', ')}`);
+      }
+      if (m.commandSteps && m.commandSteps.length > 0) {
+        lines.push(
+          `> Command Approval & Execution Log: ${m.commandSteps
+            .map(
+              (cs) =>
+                `\`${cs.command}\` [${cs.approval_state} -> ${cs.exec_state}${
+                  cs.exit_code !== undefined ? `, exit=${cs.exit_code}` : ''
+                }]`
+            )
+            .join('; ')}`
+        );
+      }
+      if (m.toolSteps && m.toolSteps.length > 0) {
+        lines.push(
+          `> Tool Approval Trace: ${m.toolSteps
+            .map((s) => `${s.tool_name} [${s.approval_state} -> ${s.exec_state}]`)
+            .join(', ')}`
+        );
+      }
+      lines.push('');
+      lines.push(m.content);
+      lines.push('');
+    }
+
+    lines.push(`## 2. Terminal Context Snapshot`);
+    lines.push('```text');
+    lines.push(ctxSnapshot.slice(-8000));
+    lines.push('```');
+    lines.push('');
+
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `postmortem_${nowIso.slice(0, 10)}_${
+      activeSession?.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'session'
+    }.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast(t('copilot_postmortem_saved'));
+  };
+
+  const renderCommandStepsPanel = (steps: CopilotCommandStep[], isLiveStream: boolean) => {
+    if (!steps || steps.length === 0) return null;
+    const hasPendingApproval = steps.some((s) => s.approval_state === 'waiting_approval');
+    const allAutoApproved = steps.every(
+      (s) =>
+        s.approval_state === 'auto_approved_safe' || s.approval_state === 'auto_approved_full'
+    );
+
+    return (
+      <div
+        className={`mb-3 rounded-xl border p-2.5 space-y-2 ${
+          hasPendingApproval
+            ? 'border-amber-500/50 bg-amber-950/20 shadow-md shadow-amber-950/20'
+            : 'border-indigo-500/35 bg-[#080f1f]'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2 text-[11px] font-semibold">
+          <div className="flex items-center gap-1.5 text-indigo-200">
+            <Terminal className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span>
+              {isLiveStream
+                ? t('copilot_cmd_panel_live')
+                : hasPendingApproval
+                ? t('copilot_pending_cmd_header')
+                : allAutoApproved
+                ? t('copilot_auto_executed_header')
+                : t('copilot_cmd_panel_title')}
+            </span>
+          </div>
+          <span className="px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700/80 text-[10px] font-mono text-slate-300">
+            {steps.length}
+          </span>
+        </div>
+
+        {steps.map((step) => {
+          const isWaiting = step.approval_state === 'waiting_approval';
+          const isRejected = step.approval_state === 'rejected';
+          const isRunning = step.exec_state === 'running';
+          const isError = step.exec_state === 'error';
+          const isExpanded =
+            expandedCmdStepIds[step.step_id] ?? (isLiveStream || steps.length === 1);
+
+          return (
+            <div
+              key={step.step_id}
+              className={`rounded-lg border p-2.5 space-y-1.5 text-[11px] ${
+                isWaiting
+                  ? 'bg-[#12131f] border-amber-500/50'
+                  : isRejected
+                  ? 'bg-slate-950/60 border-slate-800 text-slate-400'
+                  : isError
+                  ? 'bg-rose-950/20 border-rose-600/40'
+                  : 'bg-[#060a14] border-slate-800/90'
+              }`}
+            >
+              {/* Top Row: Approval Status + Risk Badge */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  {isWaiting ? (
+                    <Clock className="w-3.5 h-3.5 text-amber-400 animate-pulse shrink-0" />
+                  ) : isRunning ? (
+                    <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
+                  ) : isRejected ? (
+                    <XCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  ) : isError ? (
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  ) : (
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  )}
+                  <span
+                    className={`font-semibold ${
+                      isWaiting
+                        ? 'text-amber-300'
+                        : isRejected
+                        ? 'text-slate-400'
+                        : step.approval_state === 'auto_approved_full'
+                        ? 'text-emerald-300'
+                        : step.approval_state === 'auto_approved_safe'
+                        ? 'text-sky-300'
+                        : 'text-indigo-300'
+                    }`}
+                  >
+                    {isWaiting
+                      ? t('copilot_pending_cmd_header')
+                      : isRejected
+                      ? t('copilot_cmd_rejected')
+                      : step.approval_state === 'auto_approved_full'
+                      ? t('copilot_cmd_auto_approved_full')
+                      : step.approval_state === 'auto_approved_safe'
+                      ? t('copilot_cmd_auto_approved_safe')
+                      : t('copilot_cmd_manual_approved')}
+                  </span>
+                </div>
+
+                {/* Command Risk Badge */}
+                <span
+                  title={step.risk_reason || ''}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] border ${
+                    step.risk_level === 'critical'
+                      ? 'bg-rose-950/80 border-rose-600/50 text-rose-300'
+                      : step.risk_level === 'warning'
+                      ? 'bg-amber-950/80 border-amber-600/50 text-amber-300'
+                      : 'bg-emerald-950/60 border-emerald-700/40 text-emerald-300'
+                  }`}
+                >
+                  <span>
+                    {step.risk_level === 'critical'
+                      ? t('copilot_risk_critical_badge')
+                      : step.risk_level === 'warning'
+                      ? t('copilot_risk_warning_badge')
+                      : t('copilot_risk_safe_badge')}
+                  </span>
+                </span>
+              </div>
+
+              {/* Command Line Box */}
+              <div className="rounded-md bg-slate-950 border border-slate-800/90 px-2.5 py-1.5 font-mono text-xs text-cyan-200 overflow-x-auto whitespace-pre-wrap break-all">
+                <span className="text-emerald-400 select-none mr-1.5">$</span>
+                {step.command}
+              </div>
+
+              {/* Explanation & Risk Warning */}
+              {step.explanation && (
+                <div className="text-[11px] text-slate-400 leading-snug">{step.explanation}</div>
+              )}
+              {step.risk_reason && (
+                <div className="text-[10px] text-amber-300 flex items-center gap-1">
+                  <AlertTriangle className="w-3 h-3 shrink-0 text-amber-400" />
+                  <span>
+                    {t('risk_tip_label')}
+                    {step.risk_reason}
+                  </span>
+                </div>
+              )}
+
+              {/* Bottom Action Bar: Approve/Reject Buttons OR Execution Metrics + Output Toggle */}
+              <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
+                <div className="flex items-center gap-2 text-[10px] text-slate-400 font-mono">
+                  {isRunning && <span className="text-indigo-300">{t('copilot_cmd_executing')}</span>}
+                  {step.exit_code !== undefined && (
+                    <span
+                      className={
+                        step.exit_code === 0 ? 'text-emerald-400' : 'text-rose-400 font-semibold'
+                      }
+                    >
+                      {t('copilot_cmd_exit_code')}: {step.exit_code}
+                    </span>
+                  )}
+                  {step.duration_ms !== undefined && <span>{step.duration_ms}ms</span>}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {isLiveStream && isWaiting && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleResolveCmdStepApproval(step.step_id, true)}
+                        className="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] shadow-xs transition-colors cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                        <span>{t('copilot_approve_btn')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleResolveCmdStepApproval(step.step_id, false)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-rose-950/70 border border-slate-700 text-slate-300 hover:text-rose-300 text-[11px] transition-colors cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                        <span>{t('copilot_reject_btn')}</span>
+                      </button>
+                    </>
+                  )}
+
+                  {(step.exec_state === 'completed' || step.exec_state === 'error') && (
+                    <button
+                      type="button"
+                      onClick={() => toggleCmdStepOutput(step.step_id)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-[10px] text-slate-300 cursor-pointer"
+                    >
+                      {isExpanded ? (
+                        <>
+                          <ChevronUp className="w-3 h-3" />
+                          <span>{t('copilot_hide_output')}</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="w-3 h-3" />
+                          <span>{t('copilot_view_output')}</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Command Execution Output */}
+              {isExpanded && (step.exec_state === 'completed' || step.exec_state === 'error') && (
+                <pre className="mt-1 p-2 rounded-md bg-[#04070e] border border-slate-800/80 text-[11px] font-mono text-slate-300 max-h-44 overflow-auto whitespace-pre-wrap break-all">
+                  {step.output && step.output.trim() ? step.output : t('copilot_cmd_no_output')}
+                </pre>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderToolStepsTimeline = (steps: CopilotToolStep[], isLiveStream: boolean) => {
+    if (!steps || steps.length === 0) return null;
+    return (
+      <div className="mb-2.5 rounded-xl border border-slate-800/90 bg-[#080e1b] p-2.5 space-y-1.5">
+        <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+          <Wrench className="w-3 h-3 text-sky-400" />
+          <span>{t('copilot_approval_trace_title')}</span>
+        </div>
+        {steps.map((step) => {
+          const isWaiting = step.approval_state === 'waiting_approval';
+          const isRejected = step.approval_state === 'rejected';
+          const isRunning = step.exec_state === 'running';
+          return (
+            <div
+              key={step.step_id}
+              className={`rounded-lg px-2.5 py-1.5 border text-[11px] space-y-1 ${
+                isWaiting
+                  ? 'bg-amber-950/30 border-amber-500/45 text-amber-200'
+                  : isRejected
+                  ? 'bg-slate-900/70 border-slate-800 text-slate-400'
+                  : 'bg-slate-900/75 border-slate-800/90 text-slate-200'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {isWaiting ? (
+                    <Clock className="w-3 h-3 text-amber-400 animate-pulse shrink-0" />
+                  ) : isRunning ? (
+                    <Loader2 className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
+                  ) : isRejected ? (
+                    <XCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                  ) : (
+                    <Check className="w-3 h-3 text-emerald-400 shrink-0" />
+                  )}
+                  <code className="font-mono text-[11px] text-cyan-300 font-semibold truncate">
+                    {step.tool_name}
+                  </code>
+                </div>
+
+                {/* Approval Badge */}
+                <span
+                  className={`px-1.5 py-0.2 rounded text-[10px] border ${
+                    isWaiting
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                      : isRejected
+                      ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                      : step.approval_state === 'manual_approved'
+                      ? 'bg-indigo-500/20 border-indigo-500/40 text-indigo-300'
+                      : step.approval_state === 'auto_approved_full'
+                      ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                      : 'bg-sky-500/15 border-sky-500/35 text-sky-300'
+                  }`}
+                >
+                  {isWaiting
+                    ? step.approval_mode === 'safe'
+                      ? t('copilot_tool_waiting_unsafe')
+                      : t('copilot_tool_waiting')
+                    : isRejected
+                    ? t('copilot_tool_rejected')
+                    : step.approval_state === 'manual_approved'
+                    ? t('copilot_tool_manual_approved')
+                    : step.approval_state === 'auto_approved_full'
+                    ? t('copilot_tool_auto_full')
+                    : t('copilot_tool_auto_safe')}
+                </span>
+              </div>
+
+              {step.args_summary && (
+                <div className="font-mono text-[10px] text-slate-400 truncate">
+                  {step.args_summary}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-400">
+                  {isRunning
+                    ? t('copilot_tool_running')
+                    : step.exec_state === 'completed'
+                    ? `${t('copilot_tool_done')}${
+                        step.duration_ms !== undefined ? ` · ${step.duration_ms}ms` : ''
+                      }`
+                    : ''}
+                </span>
+
+                {isLiveStream && isWaiting && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleResolveToolApproval(step.step_id, true)}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[10px] cursor-pointer"
+                    >
+                      <Check className="w-2.5 h-2.5" />
+                      <span>{t('copilot_approve_btn')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleResolveToolApproval(step.step_id, false)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-rose-950/60 border border-slate-700 text-slate-300 hover:text-rose-300 text-[10px] cursor-pointer"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                      <span>{t('copilot_reject_btn')}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  if (!isOpen) return null;
+
+  const isRunnableSession =
+    !activeSession || ['local', 'ssh', 'telnet', 'serial'].includes(activeSession.type);
+
+  return (
+    <aside
+      style={{ width: `${drawerWidth}px` }}
+      className="shrink-0 h-full flex flex-col border-l border-slate-800/80 bg-[#0c1220] text-slate-200 select-text relative z-30 shadow-2xl"
+    >
+      {/* Left-Edge Interactive Width Resizer Handle */}
+      <div
+        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={handleResizePointerDown}
+        onDoubleClick={handleResetDrawerWidth}
+        title={t('copilot_resize_tip')}
+        className="absolute -left-1 top-0 bottom-0 w-2 z-40 cursor-col-resize group select-none"
+      >
+        <div className="w-[2px] h-full mx-auto bg-transparent group-hover:bg-indigo-500/80 group-active:bg-indigo-400 transition-colors" />
+      </div>
+
+      {/* Drawer Header */}
+      <div className="px-4 py-3 border-b border-slate-800/80 bg-slate-950/70 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-1.5 rounded-xl bg-gradient-to-br from-indigo-500/25 to-sky-500/25 border border-indigo-500/40 text-indigo-300">
+            <Bot className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-white truncate">{t('copilot_title')}</h3>
+            <p className="text-[11px] text-slate-400 truncate">{t('copilot_subtitle')}</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            onClick={handleExportPostMortem}
+            disabled={messages.length === 0}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-slate-800/80 disabled:opacity-35 transition-colors cursor-pointer"
+            title={t('copilot_export_postmortem_tip')}
+          >
+            <FileDown className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => setMessages([])}
+            disabled={messages.length === 0}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-slate-800/80 disabled:opacity-35 transition-colors cursor-pointer"
+            title={t('copilot_clear_chat')}
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+          <button
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer"
+            title={t('close')}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Context, Synchronized Approval Rules & Ecosystem Bar */}
+      <div className="px-3.5 py-2 border-b border-slate-800/80 bg-slate-900/45 space-y-1.5 text-[11px]">
+        <div className="flex items-center justify-between gap-1.5 flex-wrap">
+          <div className="flex items-center rounded-lg bg-slate-950 p-0.5 border border-slate-800/90">
+            <button
+              onClick={() => setContextScope('active')}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
+                contextScope === 'active'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Terminal className="w-3 h-3" />
+              {t('copilot_ctx_active')}
+            </button>
+            {visiblePaneSnapshots.length > 1 && (
+              <button
+                onClick={() => setContextScope('all_panes')}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
+                  contextScope === 'all_panes'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Layers className="w-3 h-3" />
+                {t('copilot_ctx_all_panes', { count: visiblePaneSnapshots.length })}
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              onClick={toggleKb}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onOpenSettingsTab?.('kb');
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border transition-colors cursor-pointer ${
+                kbOn
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-500'
+              }`}
+              title={t('kb_enable_desc')}
+            >
+              <BookOpen className="w-3 h-3" />
+              KB
+            </button>
+            <button
+              onClick={toggleTools}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onOpenSettingsTab?.('mcp');
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border transition-colors cursor-pointer ${
+                toolsOn
+                  ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-500'
+              }`}
+              title={t('ai_tools_tip')}
+            >
+              <Wrench className="w-3 h-3" />
+              {t('ai_tools_label')}
+            </button>
+          </div>
+        </div>
+
+        {/* Synchronized Global Approval Policy Bar (Manual / Safe Auto / Full Auto) */}
+        <div className="flex items-center justify-between rounded-lg bg-slate-950/90 border border-slate-800/90 px-2 py-1">
+          <span className="text-[10px] text-slate-400 font-medium">{t('approval_label')}:</span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => handleSetApprovalRule('manual')}
+              className={`px-2 py-0.5 rounded text-[10px] transition-all cursor-pointer ${
+                approvalMode === 'manual'
+                  ? 'bg-slate-700 text-white font-semibold shadow-xs'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title={t('mode_manual_title')}
+            >
+              {t('approval_manual_short')}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetApprovalRule('safe')}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] transition-all cursor-pointer ${
+                approvalMode === 'safe'
+                  ? 'bg-blue-600 text-white font-semibold shadow-xs'
+                  : 'text-slate-400 hover:text-blue-300'
+              }`}
+              title={t('mode_safe_title')}
+            >
+              <ShieldCheck className="w-2.5 h-2.5 text-blue-200" />
+              <span>{t('approval_safe_short')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetApprovalRule('full')}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] transition-all cursor-pointer ${
+                approvalMode === 'full'
+                  ? 'bg-emerald-600 text-white font-semibold shadow-xs'
+                  : 'text-slate-400 hover:text-emerald-300'
+              }`}
+              title={t('mode_full_title')}
+            >
+              <ShieldAlert className="w-2.5 h-2.5 text-emerald-200" />
+              <span>{t('approval_full_short')}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {toastText && (
+        <div className="mx-3 mt-2 px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs flex items-center gap-1.5">
+          <Check className="w-3.5 h-3.5 shrink-0" />
+          <span>{toastText}</span>
+        </div>
+      )}
+
+      {/* Conversation Stream */}
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3 space-y-3">
+        {messages.length === 0 && !isThinking ? (
+          <div className="h-full flex flex-col items-center justify-center text-center px-3 py-6">
+            <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500/20 to-sky-500/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400 mb-3">
+              <Sparkles className="w-6 h-6" />
+            </div>
+            <h4 className="text-sm font-semibold text-white mb-1.5">
+              {t('copilot_empty_title')}
+            </h4>
+            <p className="text-xs text-slate-400 leading-relaxed mb-5">
+              {t('copilot_empty_desc')}
+            </p>
+            <div className="w-full space-y-2">
+              {[
+                t('copilot_quick_diagnose'),
+                t('copilot_quick_kb'),
+                ...(visiblePaneSnapshots.length > 1 ? [t('copilot_quick_compare')] : []),
+              ].map((q, idx) => (
+                <button
+                  key={idx}
+                  onClick={() => {
+                    if (idx === 2) setContextScope('all_panes');
+                    sendCopilotTurn(q);
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-xl bg-slate-900/70 hover:bg-slate-800/90 border border-slate-800/90 hover:border-indigo-500/40 text-xs text-slate-300 transition-all flex items-center justify-between cursor-pointer"
+                >
+                  <span className="truncate">{q}</span>
+                  <Send className="w-3 h-3 text-indigo-400 shrink-0 ml-2" />
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          messages.map((m) => (
+            <div
+              key={m.id}
+              className={`rounded-2xl p-3 text-xs border ${
+                m.role === 'user'
+                  ? 'bg-indigo-600/15 border-indigo-500/30 ml-5 text-slate-100'
+                  : 'bg-slate-900/65 border-slate-800/90 mr-1 text-slate-200'
+              }`}
+            >
+              {/* Badges for Skill & Knowledge Base */}
+              {(m.matchedSkill || (m.kbHits && m.kbHits.length > 0)) && (
+                <div className="flex flex-wrap gap-1.5 mb-2">
+                  {m.matchedSkill && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-violet-500/15 border border-violet-500/35 text-violet-300">
+                      <Zap className="w-2.5 h-2.5" />
+                      {m.matchedSkill}
+                    </span>
+                  )}
+                  {m.kbHits?.map((hit, idx) => (
+                    <span
+                      key={`kb-${idx}`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 border border-emerald-500/35 text-emerald-300"
+                    >
+                      <BookOpen className="w-2.5 h-2.5" />
+                      {t('kb_hits_badge')}: {hit}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* Persisted Command Approval & Auto-Executed Commands Panel */}
+              {m.commandSteps &&
+                m.commandSteps.length > 0 &&
+                renderCommandStepsPanel(m.commandSteps, false)}
+
+              {/* Persisted Tool Approval & Execution Timeline */}
+              {m.toolSteps && m.toolSteps.length > 0
+                ? renderToolStepsTimeline(m.toolSteps, false)
+                : m.usedTools &&
+                  m.usedTools.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mb-2">
+                      {m.usedTools.map((tl, idx) => (
+                        <span
+                          key={`tl-${idx}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-sky-500/15 border border-sky-500/35 text-sky-300 font-mono"
+                        >
+                          <Wrench className="w-2.5 h-2.5" />
+                          {tl}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+              {/* User Attachments Preview */}
+              {m.attachments && m.attachments.length > 0 && (
+                <div className="flex flex-wrap gap-2 mb-2">
+                  {m.attachments.map((att) =>
+                    att.kind === 'image' ? (
+                      <img
+                        key={att.id}
+                        src={att.content}
+                        alt={att.name}
+                        className="max-h-32 rounded-lg border border-slate-700/80 object-contain"
+                      />
+                    ) : (
+                      <span
+                        key={att.id}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-950/80 border border-slate-800 text-[11px] text-slate-300"
+                      >
+                        <FileText className="w-3 h-3 text-sky-400" />
+                        {att.name}
+                      </span>
+                    )
+                  )}
+                </div>
+              )}
+
+              {/* Full GitHub-Flavored Markdown & Approval-Hooked Code Blocks */}
+              <MarkdownRenderer
+                content={m.content}
+                renderCodeBlock={(codeBody, langTag, blockIdx) => {
+                  const cardKey = `${m.id}-code-${blockIdx}`;
+                  return (
+                    <CopilotCodeBlockCard
+                      cardKey={cardKey}
+                      codeBody={codeBody}
+                      langTag={langTag}
+                      isAssistant={m.role === 'assistant'}
+                      isRunnableSession={isRunnableSession}
+                      approvalMode={approvalMode}
+                      tracker={cmdTrackers[cardKey]}
+                      onStartRunWithApproval={handleStartRunWithApproval}
+                      onApprovePendingCmd={handleApprovePendingCmd}
+                      onRejectPendingCmd={handleRejectPendingCmd}
+                      onToggleOutput={handleToggleOutput}
+                      onInsertInTerminal={onInsertInTerminal}
+                      onOpenFileDiff={onOpenFileDiff}
+                    />
+                  );
+                }}
+              />
+
+              {/* Staged Side-by-Side File Diff Cards */}
+              {m.proposedFileEdits && m.proposedFileEdits.length > 0 && (
+                <div className="mt-3 space-y-2">
+                  {m.proposedFileEdits.map((ed, idx) => (
+                    <div
+                      key={idx}
+                      className="p-2.5 rounded-xl bg-indigo-950/35 border border-indigo-500/40 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold text-indigo-300 flex items-center gap-1">
+                          <FileDiff className="w-3.5 h-3.5 shrink-0" />
+                          <span>{t('copilot_staged_edit_title')}</span>
+                        </div>
+                        <div className="font-mono text-[11px] text-white truncate mt-0.5">
+                          {ed.path}
+                        </div>
+                        {ed.description && (
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {ed.description}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        onClick={() => onOpenFileDiff(ed)}
+                        className="shrink-0 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium transition-colors cursor-pointer"
+                      >
+                        {t('copilot_review_diff_btn')}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))
+        )}
+
+        {/* Live Thinking & Real-Time Command / Tool Approval Card */}
+        {isThinking && (
+          <div className="rounded-2xl p-3 bg-slate-900/65 border border-slate-800/90 text-xs space-y-2">
+            {liveCmdSteps.length > 0 && renderCommandStepsPanel(liveCmdSteps, true)}
+            {liveToolSteps.length > 0 && renderToolStepsTimeline(liveToolSteps, true)}
+            <div className="text-slate-400 flex items-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-indigo-400 shrink-0" />
+              <span>{t('copilot_thinking')}</span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Composer */}
+      <div className="p-3 border-t border-slate-800/80 bg-slate-950/80 relative">
+        {showSkillsMenu && (
+          <div className="absolute bottom-full left-3 right-3 mb-2 max-h-52 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-950 shadow-2xl z-50 p-1.5 space-y-1">
+            {skills
+              .filter((s) => s.enabled)
+              .map((s) => (
+                <button
+                  key={s.id}
+                  onClick={() => {
+                    setInput((prev) => `${s.slashCommand} ${prev}`.trim() + ' ');
+                    setShowSkillsMenu(false);
+                    textareaRef.current?.focus();
+                  }}
+                  className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-800/90 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <span className="font-mono text-indigo-400 mr-2">{s.slashCommand}</span>
+                    <span className="text-slate-200 font-medium">{s.name}</span>
+                    <p className="text-[11px] text-slate-400 truncate">{s.description}</p>
+                  </div>
+                </button>
+              ))}
+          </div>
+        )}
+
+        {attachments.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 mb-2">
+            {attachments.map((att) => (
+              <span
+                key={att.id}
+                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700/80 text-[11px] text-slate-200"
+              >
+                {att.kind === 'image' ? (
+                  <ImageIcon className="w-3 h-3 text-amber-400" />
+                ) : (
+                  <FileText className="w-3 h-3 text-sky-400" />
+                )}
+                <span className="max-w-[140px] truncate">{att.name}</span>
+                <button
+                  onClick={() =>
+                    setAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                  }
+                  className="text-slate-400 hover:text-rose-400 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
+        <textarea
+          ref={textareaRef}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onPaste={handlePaste}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              sendCopilotTurn();
+            }
+          }}
+          rows={3}
+          placeholder={t('copilot_input_placeholder')}
+          className="w-full px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800 focus:border-indigo-500/60 focus:outline-none text-xs text-slate-100 placeholder-slate-500 resize-none"
+        />
+
+        <div className="flex items-center justify-between mt-2">
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept=".log,.txt,.md,.json,.yaml,.yml,.toml,.conf,.cfg,.ini,.sh,.ps1,.py,.csv,image/*"
+              onChange={handleFileChange}
+              className="hidden"
+            />
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 transition-colors cursor-pointer"
+              title={t('ai_attach_tip')}
+            >
+              <Paperclip className="w-3.5 h-3.5 text-sky-400" />
+              {t('ai_attach_btn')}
+            </button>
+            <button
+              onClick={() => setShowSkillsMenu((v) => !v)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 transition-colors cursor-pointer"
+              title={t('ai_skills_tip')}
+            >
+              <Zap className="w-3.5 h-3.5 text-violet-400" />
+              {t('ai_skills_btn')}
+            </button>
+          </div>
+
+          <button
+            onClick={() => sendCopilotTurn()}
+            disabled={isThinking || (!input.trim() && attachments.length === 0)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 hover:from-indigo-400 hover:to-sky-400 disabled:opacity-45 text-white text-xs font-semibold shadow-md shadow-indigo-500/20 transition-all cursor-pointer"
+          >
+            {isThinking ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Send className="w-3.5 h-3.5" />
+            )}
+            {t('copilot_send_btn')}
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+};

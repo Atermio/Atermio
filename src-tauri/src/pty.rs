@@ -13,6 +13,31 @@ fn safe_remove_path(p: std::path::PathBuf) {
     }
 }
 
+/// Sweeps stale temporary SSH askpass directories older than 10 minutes on startup
+pub fn cleanup_stale_auth_dirs() {
+    let temp_dir = std::env::temp_dir();
+    let now = std::time::SystemTime::now();
+    if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("aiterminal_auth_") {
+                    let is_stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|mtime| now.duration_since(mtime).ok())
+                        .map(|age| age.as_secs() > 600)
+                        .unwrap_or(false);
+                    if is_stale {
+                        safe_remove_path(path);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct PtySession {
     pub master: Box<dyn MasterPty + Send>,
     pub writer: Box<dyn Write + Send>,
@@ -234,7 +259,7 @@ impl PtyManager {
                 let _ = sess.child.kill();
                 drop(guard);
                 if let Some(p) = sess.cleanup_file {
-                    let _ = std::fs::remove_file(p);
+                    safe_remove_path(p);
                 }
                 let _ = app_reader.emit(&exit_event_reader, code);
             }
@@ -303,6 +328,9 @@ impl PtyManager {
                 // Skip warmup if a living unused warmed channel exists
                 if let Some(existing) = guard.get_mut(&session_key) {
                     if existing.child.try_wait().ok().flatten().is_none() {
+                        if let Some(p) = cleanup_file {
+                            safe_remove_path(p);
+                        }
                         return;
                     }
                 }
@@ -316,7 +344,12 @@ impl PtyManager {
                 pixel_height: 0,
             }) {
                 Ok(p) => p,
-                Err(_) => return,
+                Err(_) => {
+                    if let Some(p) = cleanup_file {
+                        safe_remove_path(p);
+                    }
+                    return;
+                }
             };
 
             let mut cmd = CommandBuilder::new(&program);
@@ -327,19 +360,36 @@ impl PtyManager {
                 cmd.env(k, v);
             }
 
-            let child = match pair.slave.spawn_command(cmd) {
+            let mut child = match pair.slave.spawn_command(cmd) {
                 Ok(c) => c,
-                Err(_) => return,
+                Err(_) => {
+                    if let Some(p) = cleanup_file {
+                        safe_remove_path(p);
+                    }
+                    return;
+                }
             };
             drop(pair.slave);
 
             let mut reader = match pair.master.try_clone_reader() {
                 Ok(r) => r,
-                Err(_) => return,
+                Err(_) => {
+                    let _ = child.kill();
+                    if let Some(p) = cleanup_file {
+                        safe_remove_path(p);
+                    }
+                    return;
+                }
             };
             let writer = match pair.master.take_writer() {
                 Ok(w) => w,
-                Err(_) => return,
+                Err(_) => {
+                    let _ = child.kill();
+                    if let Some(p) = cleanup_file {
+                        safe_remove_path(p);
+                    }
+                    return;
+                }
             };
 
             let active_target_id = Arc::new(Mutex::new(None::<String>));
@@ -487,6 +537,10 @@ impl PtyManager {
         };
         let exec_cmd = format!("{}{}{}{}\r\n", cd_part, env_part, hist_part, run_part);
         if standby.writer.write_all(exec_cmd.as_bytes()).is_err() {
+            let _ = standby.child.kill();
+            if let Some(p) = standby.cleanup_file.take() {
+                safe_remove_path(p);
+            }
             return false;
         }
         let _ = standby.writer.flush();

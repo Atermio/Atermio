@@ -21,6 +21,7 @@ import {
   FileText,
   Search,
   FolderTree,
+  AppWindow,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
@@ -384,6 +385,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
         return <Cpu className={`${className} text-rose-400`} />;
       case 'rdp':
         return <Monitor className={`${className} text-cyan-400`} />;
+      case 'vnc':
+        return <Monitor className={`${className} text-sky-400`} />;
+      case 'spice':
+        return <Layers className={`${className} text-purple-400`} />;
+      case 'x11':
+        return <AppWindow className={`${className} text-fuchsia-400`} />;
     }
   };
 
@@ -927,9 +934,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     ? `${session.user ? session.user + '@' : ''}${session.host || ''}${session.port ? ':' + session.port : ''}`
                     : session.type === 'serial'
                     ? `${session.serialPort || ''}${session.baudRate ? '@' + session.baudRate : ''}`
-                    : session.type === 'rdp'
-                    ? `${session.host || ''}`
-                    : 'Local Shell';
+                    : session.type === 'rdp' || session.type === 'vnc' || session.type === 'spice'
+                    ? `${session.host || ''}${session.port ? ':' + session.port : ''}`
+                    : t('local_console');
 
                   return (
                     <div

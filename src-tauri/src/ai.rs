@@ -1,4 +1,24 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use tauri::Emitter;
+
+static COPILOT_APPROVAL_WAITERS: OnceLock<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>> =
+    OnceLock::new();
+
+fn approval_waiters() -> &'static Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>> {
+    COPILOT_APPROVAL_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn resolve_tool_approval_waiter(step_id: &str, approved: bool) -> bool {
+    if let Ok(mut map) = approval_waiters().lock() {
+        if let Some(tx) = map.remove(step_id) {
+            let _ = tx.send(approved);
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -9,12 +29,108 @@ pub enum RiskLevel {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AiAttachmentPayload {
+    pub name: String,
+    pub kind: String, // "text" | "image"
+    pub content: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AiSuggestion {
     pub prompt: String,
     pub command: String,
     pub explanation: String,
     pub risk_level: RiskLevel,
     pub risk_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb_hits: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AiChatMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub attachments: Option<Vec<AiAttachmentPayload>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ProposedFileEdit {
+    pub path: String,
+    pub content: String,
+    pub description: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CopilotToolStep {
+    pub request_id: String,
+    pub step_id: String,
+    pub tool_name: String,
+    pub args_summary: String,
+    pub risk_level: RiskLevel,
+    pub approval_mode: String,
+    pub approval_state: String,
+    pub exec_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CopilotCommandStep {
+    pub request_id: String,
+    pub step_id: String,
+    pub command: String,
+    pub explanation: String,
+    pub risk_level: RiskLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_reason: Option<String>,
+    pub approval_mode: String,
+    pub approval_state: String,
+    pub exec_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CopilotMirrorBlockPayload {
+    pub step_id: String,
+    pub session_id: String,
+    pub command: String,
+    pub explanation: String,
+    pub risk_level: RiskLevel,
+    pub approval_state: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub output: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AiChatResponse {
+    pub reply: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_steps: Option<Vec<CopilotToolStep>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_steps: Option<Vec<CopilotCommandStep>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb_hits: Option<Vec<String>>,
+    #[serde(default)]
+    pub suggested_commands: Vec<String>,
+    #[serde(default)]
+    pub proposed_file_edits: Vec<ProposedFileEdit>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -255,21 +371,30 @@ impl AiEngine {
     pub fn assess_risk(command: &str) -> (RiskLevel, Option<String>) {
         let cmd = command.trim();
 
-        // Level 3: Critical (irreversible deletion, disk format, firewall cutoff)
+        // Level 3: Critical (irreversible deletion, disk format, firewall cutoff, switch config wipe)
+        let cmd_lower = cmd.to_lowercase();
         let critical_patterns = [
             ("rm -rf /", "Attempting to recursively delete root or critical system directory"),
             ("rm -rf *", "Indiscriminate batch deletion of all files in current directory"),
             ("mkfs", "Formatting disk or creating filesystem"),
             ("dd if=", "Direct sector-level overwrite on block storage device"),
-            ("iptables -F", "Flushing all firewall rules may disconnect remote session"),
+            ("iptables -f", "Flushing all firewall rules may disconnect remote session"),
             ("shutdown", "Shutting down system will terminate remote connection"),
-            ("reboot", "Rebooting server will terminate all running services"),
+            ("reboot", "Rebooting server or appliance will terminate all running services"),
+            ("stop-computer", "Shutting down Windows host will terminate the session"),
+            ("restart-computer", "Rebooting Windows host will interrupt running workloads"),
+            ("format-volume", "Formatting disk volume destroys all stored data"),
+            ("clear-disk", "Clearing partition table destroys disk contents"),
+            ("reset saved-configuration", "Wiping saved switch/router startup configuration"),
+            ("write erase", "Erasing NVRAM startup configuration on network device"),
+            ("erase startup-config", "Erasing startup configuration on network device"),
+            ("delete /unreserved", "Permanently deleting flash file without recycle bin recovery"),
             (":(){ :|:& };:", "Fork bomb will exhaust process table and crash the system"),
             ("> /dev/sda", "Overwriting primary disk block device"),
         ];
 
         for (pattern, reason) in critical_patterns {
-            if cmd.contains(pattern) {
+            if cmd_lower.contains(pattern) {
                 return (RiskLevel::Critical, Some(reason.to_string()));
             }
         }
@@ -278,19 +403,47 @@ impl AiEngine {
         let warning_patterns = [
             ("systemctl restart", "Restarting daemon service may impact live operations"),
             ("systemctl stop", "Stopping core system service"),
+            ("systemctl start", "Starting daemon service changes runtime state"),
+            ("systemctl enable", "Changing boot-time service enablement"),
+            ("systemctl disable", "Disabling boot-time service"),
+            ("restart-service", "Restarting Windows service may briefly interrupt clients"),
+            ("stop-service", "Stopping Windows service"),
+            ("stop-process", "Terminating running process may cause unsaved data loss"),
+            ("taskkill", "Force terminating processes"),
             ("kill -9", "Force killing process may cause unsaved data loss"),
+            ("kill ", "Sending signal to running process"),
             ("killall", "Terminating all processes by name"),
+            ("pkill", "Terminating processes by pattern"),
+            ("rm ", "Deleting files or directories"),
+            ("remove-item", "Deleting files or directories"),
             ("chmod 777", "Granting global read/write/execute permissions introduces severe security risks"),
-            ("chmod -R", "Recursively modifying file permissions"),
-            ("chown -R", "Recursively modifying file ownership"),
+            ("chmod ", "Modifying file permissions"),
+            ("chown ", "Modifying file ownership"),
             ("sed -i", "Directly modifying configuration file in-place"),
+            ("yum install", "Installing system packages"),
+            ("yum remove", "Removing system packages"),
+            ("dnf install", "Installing system packages"),
+            ("dnf remove", "Removing system packages"),
+            ("apt install", "Installing system packages"),
+            ("apt remove", "Removing system packages"),
+            ("apt-get install", "Installing system packages"),
+            ("apt-get remove", "Removing system packages"),
+            ("docker stop", "Stopping running container"),
+            ("docker rm", "Removing container"),
+            ("docker restart", "Restarting container"),
+            ("kubectl delete", "Deleting Kubernetes resource"),
+            ("kubectl apply", "Applying Kubernetes manifest"),
+            ("firewall-cmd --add", "Modifying live firewall rule"),
+            ("firewall-cmd --remove", "Removing live firewall rule"),
+            ("undo ", "Removing configuration directive on network device"),
+            ("shutdown", "Disabling interface or system state"),
             ("drop database", "Dropping database causes irreversible data loss"),
             ("drop table", "Dropping database table causes data loss"),
             ("truncate", "Truncating database table data"),
         ];
 
         for (pattern, reason) in warning_patterns {
-            if cmd.to_lowercase().contains(pattern) {
+            if cmd_lower.contains(pattern) {
                 return (RiskLevel::Warning, Some(reason.to_string()));
             }
         }
@@ -511,7 +664,522 @@ impl AiEngine {
         Err(format!("Connection test failed: all probed endpoints were unsuccessful [{}]. Last error: {}", candidate_urls.join(", "), last_error))
     }
 
+    /// Discovers tools across all enabled MCP servers cleanly with fault isolation
+    async fn discover_enabled_mcp_tools(
+        mcp_servers: &[crate::mcp::McpServerConfig],
+    ) -> Vec<(crate::mcp::McpServerConfig, crate::mcp::McpToolInfo)> {
+        let mut out = Vec::new();
+        for srv in mcp_servers.iter().filter(|s| s.enabled) {
+            if let Ok(tools) = crate::mcp::discover_server_tools(srv).await {
+                for t in tools {
+                    out.push((srv.clone(), t));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns JSON schema definitions of built-in read-only diagnostic tools, KB tools, Command Execution tool, and MCP tools
+    fn build_agent_tools_schema(
+        is_network_device: bool,
+        kb_enabled: bool,
+        allow_file_proposal: bool,
+        allow_command_exec: bool,
+        mcp_tools: &[(crate::mcp::McpServerConfig, crate::mcp::McpToolInfo)],
+    ) -> serde_json::Value {
+        let mut arr: Vec<serde_json::Value> = Vec::new();
+
+        if allow_command_exec {
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "execute_terminal_command",
+                    "description": "Execute a shell or network CLI command on the active terminal session through the operator's Command Approval Policy (Manual / Safe Auto / Full Auto) and return its real stdout/stderr and exit code.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "description": "Single concise shell or CLI command matching the active OS/device (e.g. 'free -h && swapon --show', 'ps aux --sort=-%mem | head -n 10', 'df -hT', 'display memory-usage')."
+                            },
+                            "explanation": {
+                                "type": "string",
+                                "description": "Concise human-readable reason for executing this command."
+                            }
+                        },
+                        "required": ["command", "explanation"]
+                    }
+                }
+            }));
+        }
+
+        if !is_network_device {
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "get_system_metrics",
+                    "description": "Read live CPU, memory, disk usage, network throughput, OS info, and uptime of the active terminal host.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {},
+                        "required": []
+                    }
+                }
+            }));
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "list_directory",
+                    "description": "List files and directories at a given path on the active host (read-only).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Directory path to inspect (e.g. '.', '/etc/nginx', 'C:\\logs')."
+                            }
+                        },
+                        "required": []
+                    }
+                }
+            }));
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file_snippet",
+                    "description": "Read up to 6KB snippet of a configuration, script, or log file on the active host (read-only).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "File path to read."
+                            }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }));
+        }
+
+        arr.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "probe_tcp_port",
+                "description": "Test TCP reachability and RTT latency to a target host and port.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "host": { "type": "string", "description": "Target hostname or IPv4/IPv6 address." },
+                        "port": { "type": "integer", "description": "Target TCP port (1-65535)." }
+                    },
+                    "required": ["host", "port"]
+                }
+            }
+        }));
+        arr.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "list_serial_ports",
+                "description": "Enumerate available hardware RS-232 and USB-UART serial ports on the workstation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }
+        }));
+
+        if kb_enabled {
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "search_knowledge_base",
+                    "description": "Search local DevOps manuals, environment topology docs, switch/server runbooks, and SOP notes by keyword or phrase.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Keywords, IP/VLAN, error code, hostname, or operational topic to search."
+                            },
+                            "top_k": {
+                                "type": "integer",
+                                "description": "Max number of relevant chunks to return (default 4)."
+                            }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }));
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "read_knowledge_doc",
+                    "description": "Read full lines from a local knowledge base manual or runbook returned by search_knowledge_base.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Document path or filename from the knowledge base."
+                            },
+                            "start_line": {
+                                "type": "integer",
+                                "description": "1-based starting line number (default 1)."
+                            },
+                            "max_lines": {
+                                "type": "integer",
+                                "description": "Maximum lines to read (default 120)."
+                            }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }));
+        }
+
+        if allow_file_proposal && !is_network_device {
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "propose_file_edit",
+                    "description": "Stage a safe Side-by-Side Diff approval card for creating or modifying a configuration/script file (with automatic backup upon user approval). Never modifies disk without user confirmation.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Full target file path on the active local or SSH host (e.g. '/etc/nginx/conf.d/app.conf')."
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "Complete updated file content to review in Side-by-Side Diff."
+                            },
+                            "description": {
+                                "type": "string",
+                                "description": "Concise summary of what changed and why."
+                            }
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            }));
+        }
+
+        for (_, mcp_tool) in mcp_tools {
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": mcp_tool.qualified_name,
+                    "description": mcp_tool.description,
+                    "parameters": mcp_tool.input_schema
+                }
+            }));
+        }
+
+        serde_json::Value::Array(arr)
+    }
+
+    /// Executes a diagnostic, Knowledge Base, or external MCP tool requested by the LLM
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_agent_tool(
+        tool_name: &str,
+        args_json: &str,
+        session_context: Option<&crate::remote::RemoteSessionConfig>,
+        kb_sources: &[String],
+        mcp_tools: &[(crate::mcp::McpServerConfig, crate::mcp::McpToolInfo)],
+        kb_hits_out: &mut Vec<String>,
+        proposed_edits_out: &mut Vec<ProposedFileEdit>,
+    ) -> String {
+        let args: serde_json::Value =
+            serde_json::from_str(args_json).unwrap_or_else(|_| serde_json::json!({}));
+
+        if tool_name == "propose_file_edit" {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let description = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Proposed configuration update")
+                .to_string();
+            if path.is_empty() {
+                return "Error: `path` is required for propose_file_edit".to_string();
+            }
+            proposed_edits_out.push(ProposedFileEdit {
+                path: path.clone(),
+                content,
+                description,
+            });
+            return format!(
+                "Staged Side-by-Side Diff approval card for '{}'. Waiting for user review in UI.",
+                path
+            );
+        }
+
+        if tool_name.starts_with("mcp__") {
+            if let Some((srv, info)) = mcp_tools.iter().find(|(_, t)| t.qualified_name == tool_name) {
+                return match crate::mcp::invoke_server_tool(srv, &info.name, args).await {
+                    Ok(out) => out.chars().take(12_000).collect(),
+                    Err(e) => format!("MCP tool '{}' error: {}", tool_name, e),
+                };
+            }
+            return format!("Unknown MCP tool '{}'", tool_name);
+        }
+
+        if tool_name == "search_knowledge_base" {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+            let srcs = kb_sources.to_vec();
+            let hits = tokio::task::spawn_blocking(move || {
+                crate::kb::search_knowledge(&query, &srcs, top_k)
+            })
+            .await
+            .unwrap_or_default();
+            if hits.is_empty() {
+                return "No matching documents found in local knowledge base.".to_string();
+            }
+            let mut formatted = Vec::new();
+            for h in hits {
+                let badge = if h.section == h.doc_title {
+                    h.doc_title.clone()
+                } else {
+                    format!("{} § {}", h.doc_title, h.section)
+                };
+                if !kb_hits_out.contains(&badge) {
+                    kb_hits_out.push(badge);
+                }
+                formatted.push(format!(
+                    "[Doc: {} | Path: {} | Line {} | Score {:.2}]\n{}",
+                    h.doc_title, h.path, h.start_line, h.score, h.snippet
+                ));
+            }
+            return formatted.join("\n\n---\n\n");
+        }
+
+        if tool_name == "read_knowledge_doc" {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let max_lines = args.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(120) as usize;
+            let srcs = kb_sources.to_vec();
+            let path_label = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path)
+                .to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::kb::read_knowledge_document(&path, &srcs, start_line, max_lines)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("KB read task error: {}", e)));
+            return match res {
+                Ok(text) => {
+                    if !kb_hits_out.contains(&path_label) {
+                        kb_hits_out.push(path_label);
+                    }
+                    text
+                }
+                Err(e) => e,
+            };
+        }
+
+        let sess_owned = session_context.cloned();
+        let name_owned = tool_name.to_string();
+
+        tokio::task::spawn_blocking(move || match name_owned.as_str() {
+            "get_system_metrics" => {
+                if let Some(ref s) = sess_owned {
+                    if s.session_type == "ssh" {
+                        if let Ok(m) = crate::remote::get_or_create_session_metrics(s) {
+                            return serde_json::to_string(&m).unwrap_or_default();
+                        }
+                    }
+                }
+                let m = crate::remote::get_local_system_metrics();
+                serde_json::to_string(&m).unwrap_or_default()
+            }
+            "list_directory" => {
+                let target_path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(".");
+                if let Some(ref s) = sess_owned {
+                    if s.session_type == "ssh" {
+                        let cmd = format!(
+                            "ls -la {} 2>&1 | head -n 60",
+                            crate::sh_single_quote(target_path)
+                        );
+                        return crate::remote::run_ssh_quick_probe(s, &cmd, None)
+                            .unwrap_or_else(|e| format!("SSH list_directory error: {}", e));
+                    }
+                }
+                let mut entries = Vec::new();
+                match std::fs::read_dir(target_path) {
+                    Ok(rd) => {
+                        for entry in rd.flatten().take(60) {
+                            let fname = entry.file_name().to_string_lossy().to_string();
+                            let kind = if entry.path().is_dir() { "DIR" } else { "FILE" };
+                            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                            entries.push(format!("[{}] {} ({} bytes)", kind, fname, sz));
+                        }
+                        if entries.is_empty() {
+                            "Directory is empty".to_string()
+                        } else {
+                            entries.join("\n")
+                        }
+                    }
+                    Err(e) => format!("Failed to read directory '{}': {}", target_path, e),
+                }
+            }
+            "read_file_snippet" => {
+                let target_path = match args.get("path").and_then(|v| v.as_str()).map(str::trim) {
+                    Some(p) if !p.is_empty() => p,
+                    _ => return "Missing `path` parameter".to_string(),
+                };
+                if let Some(ref s) = sess_owned {
+                    if s.session_type == "ssh" {
+                        let cmd = format!(
+                            "head -c 6144 {} 2>&1",
+                            crate::sh_single_quote(target_path)
+                        );
+                        return crate::remote::run_ssh_quick_probe(s, &cmd, None)
+                            .unwrap_or_else(|e| format!("SSH read_file_snippet error: {}", e));
+                    }
+                }
+                match std::fs::File::open(target_path) {
+                    Ok(mut f) => {
+                        use std::io::Read;
+                        let mut buf = Vec::new();
+                        let _ = (&mut f).take(6144).read_to_end(&mut buf);
+                        String::from_utf8_lossy(&buf).to_string()
+                    }
+                    Err(e) => format!("Failed to read '{}': {}", target_path, e),
+                }
+            }
+            "probe_tcp_port" => {
+                let host = args.get("host").and_then(|v| v.as_str()).unwrap_or("127.0.0.1");
+                let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
+                let start = std::time::Instant::now();
+                match crate::remote::check_host_port_reachable(host, port, Some(2500), None, Some("en-US")) {
+                    Ok(true) => format!(
+                        "TCP {}:{} is OPEN (RTT: {} ms)",
+                        host,
+                        port,
+                        start.elapsed().as_millis()
+                    ),
+                    Ok(false) => format!("TCP {}:{} is UNREACHABLE", host, port),
+                    Err(e) => format!("TCP probe error for {}:{}: {}", host, port, e),
+                }
+            }
+            "list_serial_ports" => match crate::remote::get_available_serial_ports_detailed() {
+                Ok(ports) => serde_json::to_string(&ports).unwrap_or_default(),
+                Err(e) => format!("Serial port scan failed: {}", e),
+            },
+            _ => format!("Unknown tool '{}'", name_owned),
+        })
+        .await
+        .unwrap_or_else(|e| format!("Tool execution join error: {}", e))
+    }
+
+    /// Runs fast local BM25 auto-retrieval against the Knowledge Base to enrich prompt context
+    async fn build_auto_kb_context(
+        query: &str,
+        kb_enabled: bool,
+        kb_sources: &[String],
+    ) -> (String, Vec<String>) {
+        if !kb_enabled || query.trim().is_empty() {
+            return (String::new(), Vec::new());
+        }
+        let q = query.trim().to_string();
+        let srcs = kb_sources.to_vec();
+        let hits = tokio::task::spawn_blocking(move || crate::kb::search_knowledge(&q, &srcs, 3))
+            .await
+            .unwrap_or_default();
+
+        if hits.is_empty() {
+            return (String::new(), Vec::new());
+        }
+
+        let mut block = String::from("\n\n<local_knowledge_base_excerpts>\n");
+        let mut labels = Vec::new();
+        for h in hits {
+            if h.score < 0.8 {
+                continue;
+            }
+            let badge = if h.section == h.doc_title {
+                h.doc_title.clone()
+            } else {
+                format!("{} § {}", h.doc_title, h.section)
+            };
+            if !labels.contains(&badge) {
+                labels.push(badge);
+            }
+            block.push_str(&format!(
+                "[Document: {} | Path: {} | Line {}]\n{}\n\n",
+                h.doc_title, h.path, h.start_line, h.snippet
+            ));
+        }
+        block.push_str("</local_knowledge_base_excerpts>");
+        if labels.is_empty() {
+            (String::new(), Vec::new())
+        } else {
+            (block, labels)
+        }
+    }
+
+    /// Extracts shell commands from Markdown fenced code blocks in Copilot replies
+    fn extract_suggested_commands_from_markdown(reply: &str) -> Vec<String> {
+        let mut cmds = Vec::new();
+        let mut rest = reply;
+        while let Some(open_idx) = rest.find("```") {
+            let after_open = &rest[open_idx + 3..];
+            let Some(nl_idx) = after_open.find('\n') else {
+                break;
+            };
+            let lang = after_open[..nl_idx].trim().to_lowercase();
+            let body_and_tail = &after_open[nl_idx + 1..];
+            let Some(close_idx) = body_and_tail.find("```") else {
+                break;
+            };
+            let code = body_and_tail[..close_idx].trim();
+            rest = &body_and_tail[close_idx + 3..];
+
+            let is_cmd_lang = matches!(
+                lang.as_str(),
+                "bash" | "sh" | "shell" | "zsh" | "powershell" | "pwsh" | "cmd" | "cli" | ""
+            );
+            if is_cmd_lang && !code.is_empty() && code.lines().count() <= 8 {
+                let cleaned = code.to_string();
+                if !cmds.contains(&cleaned) {
+                    cmds.push(cleaned);
+                }
+            }
+        }
+        cmds.truncate(6);
+        cmds
+    }
+
     /// Dispatch interactive command to LLM for thought process and command generation
+    #[allow(clippy::too_many_arguments)]
     pub async fn generate_suggestion(
         prompt: &str,
         context: &str,
@@ -521,6 +1189,13 @@ impl AiEngine {
         custom_system_prompt: Option<String>,
         environment: Option<String>,
         language: Option<String>,
+        attachments: Option<Vec<AiAttachmentPayload>>,
+        tools_enabled: Option<bool>,
+        matched_skill: Option<String>,
+        session_context: Option<crate::remote::RemoteSessionConfig>,
+        kb_sources: Option<Vec<String>>,
+        kb_enabled: Option<bool>,
+        mcp_servers: Option<Vec<crate::mcp::McpServerConfig>>,
     ) -> Result<AiSuggestion, String> {
         let trimmed_prompt = prompt.trim();
         let lower_prompt = trimmed_prompt.to_lowercase();
@@ -546,22 +1221,42 @@ impl AiEngine {
                 } else {
                     "未检测到配置的 AI 模型 API Key。请在左下角【系统与大模型设置】中配置你的 API Key (支持 DeepSeek, 阿里云通义千问, OpenAI 等) 或启用本地离线 Ollama。"
                 };
-                // Return guidance when user has not configured API Key
                 return Ok(AiSuggestion {
                     prompt: clean_prompt.to_string(),
                     command: "".to_string(),
                     explanation: explanation.to_string(),
                     risk_level: RiskLevel::Safe,
                     risk_reason: None,
+                    used_tools: None,
+                    matched_skill,
+                    kb_hits: None,
                 });
             }
         };
 
-        // Call LLM for reasoning, semantic understanding, and command generation
-        Self::call_llm(clean_prompt, context, &effective_key, base_url, model, custom_system_prompt, environment, language).await
+        let mut sug = Self::call_llm(
+            clean_prompt,
+            context,
+            &effective_key,
+            base_url,
+            model,
+            custom_system_prompt,
+            environment,
+            language,
+            attachments,
+            tools_enabled.unwrap_or(false),
+            session_context,
+            kb_sources.unwrap_or_default(),
+            kb_enabled.unwrap_or(true),
+            mcp_servers.unwrap_or_default(),
+        )
+        .await?;
+        sug.matched_skill = matched_skill;
+        Ok(sug)
     }
 
-    /// Invoke LLM API
+    /// Invoke LLM API with multimodal attachments, Local Knowledge Base RAG, and Agent/MCP tool calling
+    #[allow(clippy::too_many_arguments)]
     async fn call_llm(
         prompt: &str,
         context: &str,
@@ -571,6 +1266,12 @@ impl AiEngine {
         custom_system_prompt: Option<String>,
         environment: Option<String>,
         language: Option<String>,
+        attachments: Option<Vec<AiAttachmentPayload>>,
+        tools_enabled: bool,
+        session_context: Option<crate::remote::RemoteSessionConfig>,
+        kb_sources: Vec<String>,
+        kb_enabled: bool,
+        mcp_servers: Vec<crate::mcp::McpServerConfig>,
     ) -> Result<AiSuggestion, String> {
         let model_name = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let candidate_urls = Self::get_candidate_chat_urls(base_url);
@@ -601,28 +1302,26 @@ impl AiEngine {
             } else {
                 "【ENVIRONMENT NOTE】: Current execution environment is Windows. Prefer clean, native PowerShell commands."
             }
+        } else if is_network_device {
+            "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面（H3C Comware / 华为 VRP / 思科 Cisco IOS 等）！你必须且只能生成标准网络设备 CLI 命令（例如：查看配置使用 display current-configuration，查看版本使用 display version，查看当前视图使用 display this，查看接口使用 display interface brief，查看路由表使用 display ip routing-table，进入系统视图使用 system-view，撤销配置使用 undo 等），绝对严禁生成任何 Linux Bash 命令（如 uname, cat, ls, ps 等）或 Windows PowerShell 命令！"
+        } else if is_target_linux {
+            "【极端重要环境限制】：当前执行环境为 Linux 系统！你必须且只能生成标准 Linux Bash 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
         } else {
-            if is_network_device {
-                "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面（H3C Comware / 华为 VRP / 思科 Cisco IOS 等）！你必须且只能生成标准网络设备 CLI 命令（例如：查看配置使用 display current-configuration，查看版本使用 display version，查看当前视图使用 display this，查看接口使用 display interface brief，查看路由表使用 display ip routing-table，进入系统视图使用 system-view，撤销配置使用 undo 等），绝对严禁生成任何 Linux Bash 命令（如 uname, cat, ls, ps 等）或 Windows PowerShell 命令！"
-            } else if is_target_linux {
-                "【极端重要环境限制】：当前执行环境为 Linux 系统！你必须且只能生成标准 Linux Bash 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
-            } else {
-                "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。"
-            }
+            "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。"
         };
 
         let system_prompt = match custom_system_prompt {
             Some(ref custom) if !custom.trim().is_empty() => {
                 if is_en {
                     format!(
-                        "{}\n\nCurrent host terminal environment: {}.\n{}\nImportant guidelines:\n1. Commands must be concise, direct, and efficient, avoiding bloated multi-line scripts.\n2. Ensure the command executes cleanly on a single line in the current Shell.\n3. [CRITICAL SAFETY RULE]: If modifying/updating existing files, always backup the original file first (e.g. cp -p <file> <file>.bak).\n\nStrictly return a JSON object without markdown code blocks:\n{{\n  \"command\": \"generated command\",\n  \"explanation\": \"brief explanation in English\"\n}}",
+                        "{}\n\nCurrent host terminal environment: {}.\n{}\nImportant guidelines:\n1. Commands must be concise, direct, and efficient, avoiding bloated multi-line scripts.\n2. Ensure the command executes cleanly on a single line in the current Shell.\n3. If local knowledge base excerpts or tools are available, consult them to align with internal hostnames, VLANs, paths, and SOPs.\n4. [CRITICAL SAFETY RULE]: If modifying/updating existing files, always backup the original file first (e.g. cp -p <file> <file>.bak).\n\nStrictly return a JSON object without markdown code blocks:\n{{\n  \"command\": \"generated command\",\n  \"explanation\": \"brief explanation in English\"\n}}",
                         custom.trim(),
                         shell_name,
                         env_rules
                     )
                 } else {
                     format!(
-                        "{}\n\n当前宿主终端环境为: {}。\n{}\n重要准则：\n1. 命令必须保持简明、直接、高效，尽量使用标准单一命令或简炼管道，杜绝冗长繁琐的多语句脚本拼接。\n2. 确保命令在当前 Shell 中单行无歧义执行并输出清晰结果。\n3. 【核心安全准则·修改文件先备份】：若需修改/覆盖现有配置文件或脚本，命令中必须先执行文件备份（如 cp -p <file> <file>.bak）。\n\n必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：\n{{\n  \"command\": \"生成的标准命令\",\n  \"explanation\": \"简要说明此命令的作用\"\n}}",
+                        "{}\n\n当前宿主终端环境为: {}。\n{}\n重要准则：\n1. 命令必须保持简明、直接、高效，尽量使用标准单一命令或简炼管道，杜绝冗长繁琐的多语句脚本拼接。\n2. 确保命令在当前 Shell 中单行无歧义执行并输出清晰结果。\n3. 如上下文包含本地运维知识库片段或启用了知识库工具，请优先结合内部拓扑、路径与运维规范生成命令。\n4. 【核心安全准则·修改文件先备份】：若需修改/覆盖现有配置文件或脚本，命令中必须先执行文件备份（如 cp -p <file> <file>.bak）。\n\n必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：\n{{\n  \"command\": \"生成的标准命令\",\n  \"explanation\": \"简要说明此命令的作用\"\n}}",
                         custom.trim(),
                         shell_name,
                         env_rules
@@ -636,7 +1335,7 @@ impl AiEngine {
 Current host operating system terminal environment: {}.
 {}
 The user entered an operational command or requirement.
-Based on the user's needs and terminal context, generate the single best executable command.
+Based on the user's needs, local knowledge base excerpts (if any), and terminal context, generate the single best executable command.
 
 Language rule: You MUST output explanation in English!
 Important guidelines:
@@ -659,7 +1358,7 @@ Important guidelines:
 当前宿主操作系统终端环境为: {}。
 {}
 用户在终端输入了一条交互指令或运维需求。
-请根据用户的需求和提供的终端上下文信息，生成一段可直接执行的最佳命令。
+请根据用户的需求、本地运维知识库参考片段（如有）和提供的终端上下文信息，生成一段可直接执行的最佳命令。
 
 重要准则：
 1. 命令必须保持简明、直接、高效，尽量使用操作系统最标准、原生、简洁的单一命令或精炼管道（例如 Linux 下使用 free -h、ps aux、find、grep 等，Windows 下使用简洁的 Get-CimInstance、systeminfo 等）。
@@ -679,100 +1378,199 @@ Important guidelines:
             }
         };
 
-        let user_content = if is_en {
+        // Hybrid Auto-RAG lookup from local knowledge base
+        let (kb_context_block, initial_kb_hits) =
+            Self::build_auto_kb_context(prompt, kb_enabled, &kb_sources).await;
+
+        // Assemble text & image attachments
+        let mut text_attachments_block = String::new();
+        let mut image_attachments: Vec<AiAttachmentPayload> = Vec::new();
+        if let Some(att_list) = attachments {
+            for att in att_list {
+                if att.kind == "image" && att.content.starts_with("data:image/") {
+                    image_attachments.push(att);
+                } else {
+                    let snippet: String = att.content.chars().take(24_000).collect();
+                    text_attachments_block.push_str(&format!(
+                        "\n\n<attachment name=\"{}\">\n{}\n</attachment>",
+                        att.name, snippet
+                    ));
+                }
+            }
+        }
+
+        let user_text = if is_en {
             format!(
-                "User Request: {}\n\nTerminal Execution Context & History:\n```\n{}\n```",
-                prompt, context
+                "User Request: {}{}{}\n\nTerminal Execution Context & History:\n```\n{}\n```",
+                prompt, kb_context_block, text_attachments_block, context
             )
         } else {
             format!(
-                "用户需求: {}\n\n终端当前执行上下文与近期历史记录:\n```\n{}\n```",
-                prompt, context
+                "用户需求: {}{}{}\n\n终端当前执行上下文与近期历史记录:\n```\n{}\n```",
+                prompt, kb_context_block, text_attachments_block, context
             )
         };
 
+        let user_msg_content = if !image_attachments.is_empty() {
+            let mut parts = vec![serde_json::json!({
+                "type": "text",
+                "text": user_text
+            })];
+            for img in &image_attachments {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": img.content }
+                }));
+            }
+            serde_json::Value::Array(parts)
+        } else {
+            serde_json::Value::String(user_text.clone())
+        };
+
+        let discovered_mcp = if tools_enabled {
+            Self::discover_enabled_mcp_tools(&mcp_servers).await
+        } else {
+            Vec::new()
+        };
+        let tools_schema = Self::build_agent_tools_schema(
+            is_network_device,
+            kb_enabled,
+            false,
+            false,
+            &discovered_mcp,
+        );
+        let has_tools_available = tools_schema
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(25))
+            .timeout(std::time::Duration::from_secs(35))
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
         let mut last_error = String::new();
 
         for url in &candidate_urls {
-            let mut body_map = serde_json::Map::new();
-            body_map.insert("model".to_string(), serde_json::Value::String(model_name.clone()));
-            body_map.insert(
-                "messages".to_string(),
-                serde_json::json!([
-                    { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": user_content }
-                ]),
-            );
-            body_map.insert("stream".to_string(), serde_json::Value::Bool(false));
+            let mut messages = vec![
+                serde_json::json!({ "role": "system", "content": system_prompt }),
+                serde_json::json!({ "role": "user", "content": user_msg_content }),
+            ];
+            let mut active_tools = tools_enabled && has_tools_available;
+            let mut used_tools_list: Vec<String> = Vec::new();
+            let mut kb_hits_list = initial_kb_hits.clone();
+            let mut dummy_edits: Vec<ProposedFileEdit> = Vec::new();
+            let mut endpoint_failed = false;
 
-            if model_name.to_lowercase().contains("deepseek") {
-                body_map.insert("think".to_string(), serde_json::Value::Bool(false));
-            }
+            for _round in 0..5 {
+                let mut body_map = serde_json::Map::new();
+                body_map.insert("model".to_string(), serde_json::Value::String(model_name.clone()));
+                body_map.insert("messages".to_string(), serde_json::Value::Array(messages.clone()));
+                body_map.insert("stream".to_string(), serde_json::Value::Bool(false));
 
-            let req_res = client
-                .post(url)
-                .header("Authorization", format!("Bearer {}", api_key.trim()))
-                .header("Content-Type", "application/json")
-                .json(&serde_json::Value::Object(body_map))
-                .send()
-                .await;
+                if active_tools {
+                    body_map.insert("tools".to_string(), tools_schema.clone());
+                }
 
-            let resp = match req_res {
-                Ok(r) => r,
-                Err(e) => {
-                    last_error = format!("Request to {} failed: {}", url, e);
+                if model_name.to_lowercase().contains("deepseek") {
+                    body_map.insert("think".to_string(), serde_json::Value::Bool(false));
+                }
+
+                let req_res = client
+                    .post(url)
+                    .header("Authorization", format!("Bearer {}", api_key.trim()))
+                    .header("Content-Type", "application/json")
+                    .json(&serde_json::Value::Object(body_map))
+                    .send()
+                    .await;
+
+                let resp = match req_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_error = format!("Request to {} failed: {}", url, e);
+                        endpoint_failed = true;
+                        break;
+                    }
+                };
+
+                let status = resp.status();
+                let text = match resp.text().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        last_error = format!("Failed to read response from {}: {}", url, e);
+                        endpoint_failed = true;
+                        break;
+                    }
+                };
+
+                let clean_text = text.trim_start_matches('\u{feff}').trim();
+                if clean_text.starts_with("<!doctype") || clean_text.starts_with("<html") {
+                    last_error = format!("Endpoint {} returned HTML page instead of JSON data", url);
+                    endpoint_failed = true;
+                    break;
+                }
+
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    last_error = format!("Endpoint {} returned 404 Not Found", url);
+                    endpoint_failed = true;
+                    break;
+                }
+
+                // Graceful fallback if gateway/model rejects `tools` or `image_url` payload
+                if (status == reqwest::StatusCode::BAD_REQUEST
+                    || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
+                    && (active_tools || !image_attachments.is_empty())
+                    && used_tools_list.is_empty()
+                {
+                    active_tools = false;
+                    let fallback_note = if !image_attachments.is_empty() {
+                        let names: Vec<String> = image_attachments.iter().map(|i| i.name.clone()).collect();
+                        format!("{}\n[Attached image(s): {}]", user_text, names.join(", "))
+                    } else {
+                        user_text.clone()
+                    };
+                    messages = vec![
+                        serde_json::json!({ "role": "system", "content": system_prompt }),
+                        serde_json::json!({ "role": "user", "content": fallback_note }),
+                    ];
+                    image_attachments.clear();
                     continue;
                 }
-            };
 
-            let status = resp.status();
-            let text = match resp.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    last_error = format!("Failed to read response from {}: {}", url, e);
-                    continue;
+                if !status.is_success() {
+                    return Err(format!(
+                        "LLM API returned error (HTTP {}, endpoint: {}): {}",
+                        status, url, clean_text
+                    ));
                 }
-            };
 
-            let clean_text = text.trim_start_matches('\u{feff}').trim();
-            if clean_text.starts_with("<!doctype") || clean_text.starts_with("<html") {
-                last_error = format!("Endpoint {} returned HTML page instead of JSON data", url);
-                continue;
-            }
+                if clean_text.is_empty() {
+                    last_error = format!("Endpoint {} returned empty response", url);
+                    endpoint_failed = true;
+                    break;
+                }
 
-            if status == reqwest::StatusCode::NOT_FOUND {
-                last_error = format!("Endpoint {} returned 404 Not Found", url);
-                continue;
-            }
-
-            if !status.is_success() {
-                return Err(format!("LLM API returned error (HTTP {}, endpoint: {}): {}", status, url, clean_text));
-            }
-
-            if clean_text.is_empty() {
-                last_error = format!("Endpoint {} returned empty response", url);
-                continue;
-            }
-
-            let resp_json: serde_json::Value = match serde_json::from_str(clean_text) {
-                Ok(j) => j,
-                Err(e) => {
-                    if let (Some(s), Some(e_idx)) = (clean_text.find('{'), clean_text.rfind('}')) {
-                        if e_idx > s {
-                            match serde_json::from_str(&clean_text[s..=e_idx]) {
-                                Ok(j) => j,
-                                Err(_) => {
-                                    return Err(format!(
-                                        "Failed to parse LLM JSON response ({}): {}",
-                                        e,
-                                        clean_text.chars().take(200).collect::<String>()
-                                    ));
+                let resp_json: serde_json::Value = match serde_json::from_str(clean_text) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        if let (Some(s), Some(e_idx)) = (clean_text.find('{'), clean_text.rfind('}')) {
+                            if e_idx > s {
+                                match serde_json::from_str(&clean_text[s..=e_idx]) {
+                                    Ok(j) => j,
+                                    Err(_) => {
+                                        return Err(format!(
+                                            "Failed to parse LLM JSON response ({}): {}",
+                                            e,
+                                            clean_text.chars().take(200).collect::<String>()
+                                        ));
+                                    }
                                 }
+                            } else {
+                                return Err(format!(
+                                    "Failed to parse LLM JSON response ({}): {}",
+                                    e,
+                                    clean_text.chars().take(200).collect::<String>()
+                                ));
                             }
                         } else {
                             return Err(format!(
@@ -781,41 +1579,985 @@ Important guidelines:
                                 clean_text.chars().take(200).collect::<String>()
                             ));
                         }
-                    } else {
-                        return Err(format!(
-                            "Failed to parse LLM JSON response ({}): {}",
-                            e,
-                            clean_text.chars().take(200).collect::<String>()
-                        ));
+                    }
+                };
+
+                let choice_msg = &resp_json["choices"][0]["message"];
+
+                // Handle OpenAI function/tool calls if returned by the model
+                if let Some(tool_calls) = choice_msg.get("tool_calls").and_then(|tc| tc.as_array()) {
+                    if !tool_calls.is_empty() && active_tools {
+                        messages.push(choice_msg.clone());
+                        for tc in tool_calls {
+                            let tc_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_1");
+                            let fn_obj = &tc["function"];
+                            let fn_name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let fn_args = fn_obj.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                            if !fn_name.is_empty() && !used_tools_list.contains(&fn_name.to_string()) {
+                                used_tools_list.push(fn_name.to_string());
+                            }
+                            let tool_output = Self::execute_agent_tool(
+                                fn_name,
+                                fn_args,
+                                session_context.as_ref(),
+                                &kb_sources,
+                                &discovered_mcp,
+                                &mut kb_hits_list,
+                                &mut dummy_edits,
+                            )
+                            .await;
+                            messages.push(serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "content": tool_output
+                            }));
+                        }
+                        continue;
                     }
                 }
-            };
 
-            let choice_msg = &resp_json["choices"][0]["message"];
-            let content_opt = choice_msg["content"].as_str().filter(|s| !s.trim().is_empty());
-            let reasoning_opt = choice_msg["reasoning_content"].as_str().filter(|s| !s.trim().is_empty());
+                let content_opt = choice_msg["content"].as_str().filter(|s| !s.trim().is_empty());
+                let reasoning_opt = choice_msg["reasoning_content"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty());
 
-            let raw_content = match content_opt.or(reasoning_opt) {
-                Some(c) => c,
-                None => {
-                    return Err("LLM returned empty content (no content or reasoning_content in choices[0].message)".to_string());
-                }
-            };
+                let raw_content = match content_opt.or(reasoning_opt) {
+                    Some(c) => c,
+                    None => {
+                        return Err(
+                            "LLM returned empty content (no content or reasoning_content in choices[0].message)"
+                                .to_string(),
+                        );
+                    }
+                };
 
-            let (command, explanation) = Self::extract_command_and_explanation(raw_content, prompt);
-            let (risk_level, risk_reason) = Self::assess_risk(&command);
+                let (command, explanation) = Self::extract_command_and_explanation(raw_content, prompt);
+                let (risk_level, risk_reason) = Self::assess_risk(&command);
 
-            return Ok(AiSuggestion {
-                prompt: prompt.to_string(),
-                command,
-                explanation,
-                risk_level,
-                risk_reason,
-            });
+                return Ok(AiSuggestion {
+                    prompt: prompt.to_string(),
+                    command,
+                    explanation,
+                    risk_level,
+                    risk_reason,
+                    used_tools: if used_tools_list.is_empty() {
+                        None
+                    } else {
+                        Some(used_tools_list)
+                    },
+                    matched_skill: None,
+                    kb_hits: if kb_hits_list.is_empty() {
+                        None
+                    } else {
+                        Some(kb_hits_list)
+                    },
+                });
+            }
+
+            if endpoint_failed {
+                continue;
+            }
         }
 
         Err(format!(
             "LLM call failed: all candidate endpoints failed [{}]. Last error: {}",
+            candidate_urls.join(", "),
+            last_error
+        ))
+    }
+
+    /// Executes an approved terminal command on the active session for AI Copilot.
+    /// Routes Serial and Telnet commands through the active `DeviceSessionManager` / `RawSerialManager`
+    /// actor so exclusive OS serial-port handles (`COMx`) and authenticated switch sessions are shared cleanly.
+    async fn execute_copilot_terminal_command(
+        app: Option<&tauri::AppHandle>,
+        session_context: Option<&crate::remote::RemoteSessionConfig>,
+        command: &str,
+    ) -> Result<crate::remote::CommandOutputResult, String> {
+        use tauri::Manager;
+        let exec_id = format!("copilot-cmd-{}", uuid::Uuid::new_v4());
+        let cmd_owned = command.to_string();
+
+        if let Some(sess) = session_context {
+            match sess.session_type.as_str() {
+                "ssh" => {
+                    let s_owned = sess.clone();
+                    return tokio::task::spawn_blocking(move || {
+                        crate::remote::run_ssh_command_streaming(
+                            &s_owned,
+                            &exec_id,
+                            &cmd_owned,
+                            None,
+                            None,
+                            |_| {},
+                            || false,
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("SSH command task join error: {}", e))?;
+                }
+                "telnet" => {
+                    let dm = crate::device::DeviceSessionManager::new();
+                    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
+                    let port = sess.port.unwrap_or(23);
+                    if let Some(active_sid) = dm.resolve_telnet_session_id(&sess.id, host, port) {
+                        let out = dm
+                            .execute_command(&active_sid, &exec_id, &cmd_owned, true, || false)
+                            .await?;
+                        return Ok(crate::remote::CommandOutputResult {
+                            stdout: out.stdout,
+                            stderr: out.stderr,
+                            exit_code: out.exit_code,
+                            duration_ms: out.duration_ms,
+                            cwd: out.cwd,
+                            hostname: out.hostname,
+                        });
+                    }
+                    if let Some(app_handle) = app {
+                        if dm.connect_telnet(app_handle.clone(), sess, None).await.is_ok()
+                            && dm.has_session(&sess.id)
+                        {
+                            let out = dm
+                                .execute_command(&sess.id, &exec_id, &cmd_owned, true, || false)
+                                .await?;
+                            return Ok(crate::remote::CommandOutputResult {
+                                stdout: out.stdout,
+                                stderr: out.stderr,
+                                exit_code: out.exit_code,
+                                duration_ms: out.duration_ms,
+                                cwd: out.cwd,
+                                hostname: out.hostname,
+                            });
+                        }
+                    }
+
+                    let s_owned = sess.clone();
+                    return tokio::task::spawn_blocking(move || {
+                        crate::remote::run_telnet_command_streaming(
+                            &s_owned,
+                            &exec_id,
+                            &cmd_owned,
+                            |_| {},
+                            || false,
+                            true,
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("Telnet command task join error: {}", e))?;
+                }
+                "serial" => {
+                    let port_name = sess
+                        .serial_port
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "COM1".to_string());
+                    let dm = crate::device::DeviceSessionManager::new();
+
+                    // 1. Reuse already-open DeviceSessionManager serial handle (Modern / Agent Stream View)
+                    if let Some(active_sid) = dm.resolve_serial_session_id(&sess.id, &port_name) {
+                        let out = dm
+                            .execute_command(&active_sid, &exec_id, &cmd_owned, true, || false)
+                            .await?;
+                        return Ok(crate::remote::CommandOutputResult {
+                            stdout: out.stdout,
+                            stderr: out.stderr,
+                            exit_code: out.exit_code,
+                            duration_ms: out.duration_ms,
+                            cwd: out.cwd,
+                            hostname: out.hostname,
+                        });
+                    }
+
+                    // 2. Reuse already-open RawSerialManager handle if tab is in Native PTY Serial mode
+                    if let Some(app_handle) = app {
+                        if let Some(raw_mgr) =
+                            app_handle.try_state::<crate::device::RawSerialManager>()
+                        {
+                            let native_id = format!("native-pty-{}", sess.id);
+                            if let Some(open_id) =
+                                raw_mgr.resolve_open_port_id(&native_id, &port_name)
+                            {
+                                let out = raw_mgr.execute_command_tap(&open_id, &cmd_owned).await?;
+                                return Ok(crate::remote::CommandOutputResult {
+                                    stdout: out.stdout,
+                                    stderr: out.stderr,
+                                    exit_code: out.exit_code,
+                                    duration_ms: out.duration_ms,
+                                    cwd: out.cwd,
+                                    hostname: out.hostname,
+                                });
+                            }
+                        }
+
+                        // 3. Auto-connect via DeviceSessionManager if port is not yet open
+                        if dm.connect_serial(app_handle.clone(), sess, None).await.is_ok()
+                            && dm.has_session(&sess.id)
+                        {
+                            let out = dm
+                                .execute_command(&sess.id, &exec_id, &cmd_owned, true, || false)
+                                .await?;
+                            return Ok(crate::remote::CommandOutputResult {
+                                stdout: out.stdout,
+                                stderr: out.stderr,
+                                exit_code: out.exit_code,
+                                duration_ms: out.duration_ms,
+                                cwd: out.cwd,
+                                hostname: out.hostname,
+                            });
+                        }
+                    }
+
+                    // 4. Headless fallback
+                    let baud = sess.baud_rate.unwrap_or(9600);
+                    let data_bits = sess.data_bits.unwrap_or(8);
+                    let stop_bits = sess.stop_bits.unwrap_or(1);
+                    let parity = sess.parity.clone().unwrap_or_else(|| "none".to_string());
+                    let flow_control = sess
+                        .flow_control
+                        .clone()
+                        .unwrap_or_else(|| "none".to_string());
+                    return tokio::task::spawn_blocking(move || {
+                        crate::remote::run_serial_command(
+                            &port_name,
+                            baud,
+                            data_bits,
+                            stop_bits,
+                            &parity,
+                            &flow_control,
+                            &cmd_owned,
+                            5000,
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("Serial command task join error: {}", e))?;
+                }
+                _ => {}
+            }
+        }
+
+        tokio::task::spawn_blocking(move || {
+            crate::remote::run_local_command_streaming(&exec_id, &cmd_owned, None, |_| {}, || false)
+        })
+        .await
+        .map_err(|e| format!("Local command task join error: {}", e))?
+    }
+
+    /// Classifies tool execution risk to enforce Unified Approval Rules (Manual / Safe / Full)
+    fn classify_tool_risk(tool_name: &str) -> RiskLevel {
+        if tool_name.starts_with("mcp__") {
+            let lower = tool_name.to_lowercase();
+            let mutating = [
+                "delete", "remove", "drop", "write", "update", "create", "exec", "run", "kill",
+                "restart", "stop", "patch", "modify", "reset", "reboot",
+            ];
+            if mutating.iter().any(|kw| lower.contains(kw)) {
+                return RiskLevel::Warning;
+            }
+        }
+        RiskLevel::Safe
+    }
+
+    /// Multi-turn conversational AI Copilot engine supporting active/multi-pane context,
+    /// multimodal screenshots/files, Local DevOps Knowledge Base, MCP tools, and Diff staging
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_copilot(
+        app: Option<tauri::AppHandle>,
+        request_id: Option<String>,
+        approval_mode: Option<String>,
+        history: Vec<AiChatMessage>,
+        terminal_context: &str,
+        api_key: Option<String>,
+        base_url: Option<String>,
+        model: Option<String>,
+        custom_system_prompt: Option<String>,
+        environment: Option<String>,
+        language: Option<String>,
+        tools_enabled: Option<bool>,
+        session_context: Option<crate::remote::RemoteSessionConfig>,
+        kb_sources: Option<Vec<String>>,
+        kb_enabled: Option<bool>,
+        mcp_servers: Option<Vec<crate::mcp::McpServerConfig>>,
+    ) -> Result<AiChatResponse, String> {
+        let req_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let active_approval_mode = match approval_mode.as_deref() {
+            Some("safe") => "safe".to_string(),
+            Some("full") => "full".to_string(),
+            _ => "manual".to_string(),
+        };
+        let endpoint = base_url.clone().unwrap_or_default();
+        let is_local_ollama =
+            endpoint.contains("localhost") || endpoint.contains("127.0.0.1") || endpoint.contains("11434");
+        let is_en = language
+            .as_deref()
+            .map(|l| l.to_lowercase().starts_with("en"))
+            .unwrap_or(false);
+
+        let effective_key = match api_key {
+            Some(ref k) if !k.trim().is_empty() => k.trim().to_string(),
+            _ if is_local_ollama => "ollama".to_string(),
+            _ => {
+                let msg = if is_en {
+                    "No AI API Key configured yet. Open **Settings → AI Engine** in the bottom-left corner to configure your API Key (DeepSeek, Qwen, OpenAI, etc.) or point Base URL to a local Ollama endpoint."
+                } else {
+                    "尚未检测到 AI 模型 API Key。请点击左下角 **【系统与大模型设置 → AI 引擎】** 配置 API Key（支持 DeepSeek、通义千问、OpenAI 等），或连接本地离线 Ollama 服务。"
+                };
+                return Ok(AiChatResponse {
+                    reply: msg.to_string(),
+                    used_tools: None,
+                    tool_steps: None,
+                    command_steps: None,
+                    kb_hits: None,
+                    suggested_commands: Vec::new(),
+                    proposed_file_edits: Vec::new(),
+                });
+            }
+        };
+
+        let model_name = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
+        let candidate_urls = Self::get_candidate_chat_urls(base_url);
+        let shell_name = environment
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "windows") {
+                    "Windows PowerShell".to_string()
+                } else {
+                    "Linux Bash".to_string()
+                }
+            });
+        let is_network_device = shell_name.to_lowercase().contains("network")
+            || shell_name.to_lowercase().contains("switch")
+            || shell_name.to_lowercase().contains("router")
+            || shell_name.to_lowercase().contains("telnet")
+            || shell_name.to_lowercase().contains("serial")
+            || shell_name.to_lowercase().contains("comware")
+            || shell_name.to_lowercase().contains("cisco");
+
+        let kb_on = kb_enabled.unwrap_or(true);
+        let kb_srcs = kb_sources.unwrap_or_default();
+        let tools_on = tools_enabled.unwrap_or(true);
+
+        let last_user_query = history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .unwrap_or("");
+        let (kb_context_block, initial_kb_hits) =
+            Self::build_auto_kb_context(last_user_query, kb_on, &kb_srcs).await;
+
+        let custom_block = custom_system_prompt
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("\n\nAdditional Skill / Operator Instructions:\n{}", s.trim()))
+            .unwrap_or_default();
+
+        let can_exec_commands = match session_context.as_ref() {
+            None => true,
+            Some(s) => matches!(
+                s.session_type.as_str(),
+                "local" | "ssh" | "telnet" | "serial" | ""
+            ),
+        };
+
+        let system_prompt = if is_en {
+            format!(
+                r#"You are AITerminal Copilot, an expert DevOps, Network Engineering, and Systems Architecture assistant embedded alongside live SSH, Local Shell, Serial, Telnet, VNC, RDP, SPICE, and X11 sessions.
+Active session environment: {}.{}
+
+Capabilities & Operating Rules:
+1. Respond clearly in English using structured GitHub-flavored Markdown.
+2. Whenever you need to inspect live host/switch state (such as Swap, `free -h`, `ps`, `df`, `ss`, `systemctl`, logs, or switch `display ...`) or run an operational command requested by the user on an active terminal session, proactively call `execute_terminal_command(command, explanation)`! The platform's 3-tier Command Approval Engine automatically executes safe commands (under Safe/Full Auto) or pauses for 1-click operator Command Approval (under Manual mode or for mutating commands) and returns real terminal output so your analysis is grounded in exact live data.
+3. Also place any follow-up or optional runnable commands inside dedicated fenced code blocks (e.g. ```bash, ```powershell, or ```cli).
+4. You have non-intrusive read-only helpers (`get_system_metrics`, `list_directory`, `read_file_snippet`, `probe_tcp_port`, `list_serial_ports`), Local Knowledge Base tools (`search_knowledge_base`, `read_knowledge_doc`), and any configured external MCP tools. Proactively call `search_knowledge_base` / `read_knowledge_doc` whenever the user asks about internal environments, hostnames, VLANs, SOPs, or runbooks.
+5. When the user asks to modify or create a configuration file or script on a Linux/Windows host, call `propose_file_edit` with the full target path and complete updated content so the operator can inspect a Side-by-Side Diff and apply it with an automatic `.bak` backup.
+
+Live Terminal / Session Context:
+```
+{}
+```{}"#,
+                shell_name,
+                custom_block,
+                terminal_context.chars().take(14_000).collect::<String>(),
+                kb_context_block
+            )
+        } else {
+            format!(
+                r#"你是 AITerminal 智能运维副驾驶（AI Copilot），与实时 SSH、本地终端、串口 Console、Telnet 交换机以及 VNC/RDP/SPICE/X11 远程桌面并排协作的高级系统与网络架构专家。
+当前活跃会话环境: {}。{}
+
+核心能力与安全规范：
+1. 请使用清晰的中文与结构化 Markdown 进行分析解答。
+2. 当处于实时终端会话且需要核实实时指标/Swap/进程/端口/日志/配置（如 `free -h`、`swapon --show`、`ps aux`、`df -h`、`ss -tulpn`、`journalctl` 或交换机 `display ...`）或执行用户请求的运维操作时，请主动调用 `execute_terminal_command(command, explanation)`！平台内置的【三级命令审批引擎】会根据当前审批策略自动执行安全命令（安全自动/全自动模式）或挂起等待运维人员一键批准（人工审批模式或变更类命令），并将真实终端回显返回给你进行精准分析，避免仅凭猜测留白。
+3. 如需额外提供可选的后续排查命令，请放入独立代码块（如 ```bash、```powershell 或 ```cli），方便运维人员审阅执行。
+4. 你可以使用只读辅助工具（`get_system_metrics`、`list_directory`、`read_file_snippet`、`probe_tcp_port`、`list_serial_ports`）、本地运维知识库工具（`search_knowledge_base`、`read_knowledge_doc`）以及外部 MCP 工具。当问题涉及内部环境架构、设备地址、VLAN 规划、排障手册或运维 SOP 时，请主动调用 `search_knowledge_base` / `read_knowledge_doc` 查阅本地文档。
+5. 当用户需要修改或新建服务器/本机配置文件或脚本时，请优先调用 `propose_file_edit` 提交完整文件路径与修改后的完整内容，前端将自动弹出双栏 Side-by-Side Diff 对比审批并在落盘前自动生成 `.bak` 时间戳备份。
+
+当前实时终端 / 多窗格上下文快照：
+```
+{}
+```{}"#,
+                shell_name,
+                custom_block,
+                terminal_context.chars().take(14_000).collect::<String>(),
+                kb_context_block
+            )
+        };
+
+        let discovered_mcp = if tools_on {
+            Self::discover_enabled_mcp_tools(&mcp_servers.unwrap_or_default()).await
+        } else {
+            Vec::new()
+        };
+        let tools_schema = Self::build_agent_tools_schema(
+            is_network_device,
+            kb_on,
+            true,
+            can_exec_commands,
+            &discovered_mcp,
+        );
+        let has_tools_available = tools_schema
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+
+        // Build OpenAI message history (preserving multimodal attachments on user turns)
+        let mut base_messages: Vec<serde_json::Value> = vec![serde_json::json!({
+            "role": "system",
+            "content": system_prompt
+        })];
+        let mut has_images = false;
+
+        for msg in history.iter().rev().take(16).collect::<Vec<_>>().into_iter().rev() {
+            let role = if msg.role == "assistant" { "assistant" } else { "user" };
+            let mut text_body = msg.content.clone();
+            let mut img_urls: Vec<String> = Vec::new();
+            if let Some(ref atts) = msg.attachments {
+                for att in atts {
+                    if att.kind == "image" && att.content.starts_with("data:image/") {
+                        has_images = true;
+                        img_urls.push(att.content.clone());
+                    } else {
+                        let snippet: String = att.content.chars().take(20_000).collect();
+                        text_body.push_str(&format!(
+                            "\n\n<attachment name=\"{}\">\n{}\n</attachment>",
+                            att.name, snippet
+                        ));
+                    }
+                }
+            }
+            if !img_urls.is_empty() && role == "user" {
+                let mut parts = vec![serde_json::json!({ "type": "text", "text": text_body })];
+                for u in img_urls {
+                    parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": { "url": u }
+                    }));
+                }
+                base_messages.push(serde_json::json!({ "role": role, "content": parts }));
+            } else {
+                base_messages.push(serde_json::json!({ "role": role, "content": text_body }));
+            }
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(45))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+
+        let mut last_error = String::new();
+
+        for url in &candidate_urls {
+            let mut messages = base_messages.clone();
+            let mut active_tools = tools_on && has_tools_available;
+            let mut used_tools_list: Vec<String> = Vec::new();
+            let mut tool_steps_list: Vec<CopilotToolStep> = Vec::new();
+            let mut command_steps_list: Vec<CopilotCommandStep> = Vec::new();
+            let mut kb_hits_list = initial_kb_hits.clone();
+            let mut proposed_edits: Vec<ProposedFileEdit> = Vec::new();
+            let mut stripped_multimodal = false;
+            let mut endpoint_failed = false;
+
+            for _round in 0..6 {
+                let mut body_map = serde_json::Map::new();
+                body_map.insert("model".to_string(), serde_json::Value::String(model_name.clone()));
+                body_map.insert("messages".to_string(), serde_json::Value::Array(messages.clone()));
+                body_map.insert("stream".to_string(), serde_json::Value::Bool(false));
+
+                if active_tools {
+                    body_map.insert("tools".to_string(), tools_schema.clone());
+                }
+                if model_name.to_lowercase().contains("deepseek") {
+                    body_map.insert("think".to_string(), serde_json::Value::Bool(false));
+                }
+
+                let req_res = client
+                    .post(url)
+                    .header("Authorization", format!("Bearer {}", effective_key))
+                    .header("Content-Type", "application/json")
+                    .json(&serde_json::Value::Object(body_map))
+                    .send()
+                    .await;
+
+                let resp = match req_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_error = format!("Request to {} failed: {}", url, e);
+                        endpoint_failed = true;
+                        break;
+                    }
+                };
+
+                let status = resp.status();
+                let text = match resp.text().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        last_error = format!("Failed reading response from {}: {}", url, e);
+                        endpoint_failed = true;
+                        break;
+                    }
+                };
+
+                let clean_text = text.trim_start_matches('\u{feff}').trim();
+                if clean_text.starts_with("<!doctype") || clean_text.starts_with("<html") {
+                    last_error = format!("Endpoint {} returned HTML instead of JSON", url);
+                    endpoint_failed = true;
+                    break;
+                }
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    last_error = format!("Endpoint {} returned 404 Not Found", url);
+                    endpoint_failed = true;
+                    break;
+                }
+
+                // Graceful fallback if non-vision or non-tool model rejects request schema
+                if (status == reqwest::StatusCode::BAD_REQUEST
+                    || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
+                    && (active_tools || (has_images && !stripped_multimodal))
+                    && used_tools_list.is_empty()
+                {
+                    active_tools = false;
+                    stripped_multimodal = true;
+                    messages = messages
+                        .into_iter()
+                        .map(|mut m| {
+                            if let Some(arr) = m.get("content").and_then(|c| c.as_array()).cloned() {
+                                let joined = arr
+                                    .iter()
+                                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                m["content"] = serde_json::Value::String(format!(
+                                    "{}\n[Image attachment omitted: active model does not support vision]",
+                                    joined
+                                ));
+                            }
+                            m
+                        })
+                        .collect();
+                    continue;
+                }
+
+                if !status.is_success() {
+                    return Err(format!(
+                        "Copilot API error (HTTP {}, endpoint: {}): {}",
+                        status, url, clean_text
+                    ));
+                }
+
+                let resp_json: serde_json::Value = serde_json::from_str(clean_text).map_err(|e| {
+                    format!(
+                        "Failed parsing Copilot JSON ({}): {}",
+                        e,
+                        clean_text.chars().take(200).collect::<String>()
+                    )
+                })?;
+
+                let choice_msg = &resp_json["choices"][0]["message"];
+                if let Some(tool_calls) = choice_msg.get("tool_calls").and_then(|tc| tc.as_array()) {
+                    if !tool_calls.is_empty() && active_tools {
+                        messages.push(choice_msg.clone());
+                        for (tc_idx, tc) in tool_calls.iter().enumerate() {
+                            let tc_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_1");
+                            let fn_obj = &tc["function"];
+                            let fn_name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let fn_args =
+                                fn_obj.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+
+                            let step_id = format!("{}-step-{}-{}", req_id, _round, tc_idx);
+
+                            // =========================================================================
+                            // Primary Gate: Terminal Command Approval & Execution (`execute_terminal_command`)
+                            // =========================================================================
+                            if fn_name == "execute_terminal_command" {
+                                let parsed_args: serde_json::Value =
+                                    serde_json::from_str(fn_args).unwrap_or_else(|_| serde_json::json!({}));
+                                let cmd_text = parsed_args
+                                    .get("command")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let cmd_explanation = parsed_args
+                                    .get("explanation")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(if is_en {
+                                        "Diagnostic / operational terminal command"
+                                    } else {
+                                        "终端诊断与运维执行命令"
+                                    })
+                                    .to_string();
+
+                                if cmd_text.is_empty() {
+                                    messages.push(serde_json::json!({
+                                        "role": "tool",
+                                        "tool_call_id": tc_id,
+                                        "content": "Error: `command` parameter cannot be empty."
+                                    }));
+                                    continue;
+                                }
+
+                                let (cmd_risk, cmd_risk_reason) = Self::assess_risk(&cmd_text);
+                                let needs_cmd_approval = active_approval_mode == "manual"
+                                    || (active_approval_mode == "safe" && cmd_risk != RiskLevel::Safe)
+                                    || cmd_risk == RiskLevel::Critical;
+
+                                let mut cmd_step = CopilotCommandStep {
+                                    request_id: req_id.clone(),
+                                    step_id: step_id.clone(),
+                                    command: cmd_text.clone(),
+                                    explanation: cmd_explanation.clone(),
+                                    risk_level: cmd_risk.clone(),
+                                    risk_reason: cmd_risk_reason,
+                                    approval_mode: active_approval_mode.clone(),
+                                    approval_state: if needs_cmd_approval {
+                                        "waiting_approval".to_string()
+                                    } else if active_approval_mode == "full" {
+                                        "auto_approved_full".to_string()
+                                    } else {
+                                        "auto_approved_safe".to_string()
+                                    },
+                                    exec_state: if needs_cmd_approval {
+                                        "pending".to_string()
+                                    } else {
+                                        "running".to_string()
+                                    },
+                                    exit_code: None,
+                                    duration_ms: None,
+                                    output: None,
+                                };
+
+                                if let Some(ref h) = app {
+                                    let _ = h.emit("copilot-cmd-step", &cmd_step);
+                                }
+
+                                if needs_cmd_approval {
+                                    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+                                    if let Ok(mut map) = approval_waiters().lock() {
+                                        map.insert(step_id.clone(), tx);
+                                    }
+                                    let approved = match tokio::time::timeout(
+                                        std::time::Duration::from_secs(300),
+                                        rx,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(val)) => val,
+                                        _ => {
+                                            if let Ok(mut map) = approval_waiters().lock() {
+                                                map.remove(&step_id);
+                                            }
+                                            false
+                                        }
+                                    };
+
+                                    if !approved {
+                                        cmd_step.approval_state = "rejected".to_string();
+                                        cmd_step.exec_state = "skipped".to_string();
+                                        if let Some(ref h) = app {
+                                            let _ = h.emit("copilot-cmd-step", &cmd_step);
+                                        }
+                                        command_steps_list.push(cmd_step);
+                                        messages.push(serde_json::json!({
+                                            "role": "tool",
+                                            "tool_call_id": tc_id,
+                                            "content": format!(
+                                                "Operator rejected executing command `{}`. Do not retry the same command; answer using existing context and provide optional Markdown command blocks if helpful.",
+                                                cmd_text
+                                            )
+                                        }));
+                                        continue;
+                                    }
+
+                                    cmd_step.approval_state = "manual_approved".to_string();
+                                    cmd_step.exec_state = "running".to_string();
+                                    if let Some(ref h) = app {
+                                        let _ = h.emit("copilot-cmd-step", &cmd_step);
+                                    }
+                                }
+
+                                let started = std::time::Instant::now();
+                                let exec_res = Self::execute_copilot_terminal_command(
+                                    app.as_ref(),
+                                    session_context.as_ref(),
+                                    &cmd_text,
+                                )
+                                .await;
+                                let elapsed_ms = started.elapsed().as_millis() as u64;
+
+                                let llm_tool_reply = match exec_res {
+                                    Ok(out) => {
+                                        let mut combined = out.stdout.trim_end().to_string();
+                                        if !out.stderr.trim().is_empty() {
+                                            if !combined.is_empty() {
+                                                combined.push('\n');
+                                            }
+                                            combined.push_str(out.stderr.trim_end());
+                                        }
+                                        let clean_out = crate::strip_ansi_and_control_chars(&combined);
+                                        let final_dur = if out.duration_ms > 0 {
+                                            out.duration_ms
+                                        } else {
+                                            elapsed_ms
+                                        };
+                                        cmd_step.exit_code = Some(out.exit_code);
+                                        cmd_step.duration_ms = Some(final_dur);
+                                        cmd_step.exec_state = if out.exit_code == 0 {
+                                            "completed".to_string()
+                                        } else {
+                                            "error".to_string()
+                                        };
+                                        cmd_step.output =
+                                            Some(clean_out.chars().take(120_000).collect::<String>());
+
+                                        if let Some(ref h) = app {
+                                            let _ = h.emit("copilot-cmd-step", &cmd_step);
+                                            let target_sid = session_context
+                                                .as_ref()
+                                                .map(|s| s.id.clone())
+                                                .unwrap_or_default();
+                                            let _ = h.emit(
+                                                "copilot-mirror-terminal-block",
+                                                CopilotMirrorBlockPayload {
+                                                    step_id: step_id.clone(),
+                                                    session_id: target_sid,
+                                                    command: cmd_text.clone(),
+                                                    explanation: cmd_explanation,
+                                                    risk_level: cmd_risk,
+                                                    approval_state: cmd_step.approval_state.clone(),
+                                                    exit_code: out.exit_code,
+                                                    duration_ms: final_dur,
+                                                    output: clean_out.clone(),
+                                                },
+                                            );
+                                        }
+
+                                        let llm_snippet: String = clean_out.chars().take(10_000).collect();
+                                        format!(
+                                            "[Command: `{}` | Exit Code: {} | Duration: {}ms]\n{}",
+                                            cmd_text,
+                                            out.exit_code,
+                                            final_dur,
+                                            if llm_snippet.trim().is_empty() {
+                                                "(no stdout/stderr output)".to_string()
+                                            } else {
+                                                llm_snippet
+                                            }
+                                        )
+                                    }
+                                    Err(err) => {
+                                        cmd_step.exit_code = Some(-1);
+                                        cmd_step.duration_ms = Some(elapsed_ms);
+                                        cmd_step.exec_state = "error".to_string();
+                                        cmd_step.output = Some(err.clone());
+                                        if let Some(ref h) = app {
+                                            let _ = h.emit("copilot-cmd-step", &cmd_step);
+                                        }
+                                        format!("Command execution failed: {}", err)
+                                    }
+                                };
+
+                                command_steps_list.push(cmd_step);
+                                messages.push(serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": tc_id,
+                                    "content": llm_tool_reply
+                                }));
+                                continue;
+                            }
+
+                            // =========================================================================
+                            // Secondary Gate: Passive Read-Only Context Helpers & External MCP Tools
+                            // Passive built-in context lookups never block Manual Command Approval;
+                            // external MCP tools still honor Manual/Safe/Full risk gating.
+                            // =========================================================================
+                            let risk_level = Self::classify_tool_risk(fn_name);
+                            let args_summary = if fn_args.trim() == "{}" || fn_args.trim().is_empty() {
+                                String::new()
+                            } else {
+                                fn_args.chars().take(120).collect::<String>()
+                            };
+
+                            let is_external_mcp = fn_name.starts_with("mcp__");
+                            let needs_manual_approval = (is_external_mcp && active_approval_mode == "manual")
+                                || (active_approval_mode == "safe" && risk_level != RiskLevel::Safe)
+                                || risk_level == RiskLevel::Critical;
+
+                            let mut step_record = CopilotToolStep {
+                                request_id: req_id.clone(),
+                                step_id: step_id.clone(),
+                                tool_name: fn_name.to_string(),
+                                args_summary,
+                                risk_level,
+                                approval_mode: active_approval_mode.clone(),
+                                approval_state: if needs_manual_approval {
+                                    "waiting_approval".to_string()
+                                } else if active_approval_mode == "full" {
+                                    "auto_approved_full".to_string()
+                                } else {
+                                    "auto_approved_safe".to_string()
+                                },
+                                exec_state: if needs_manual_approval {
+                                    "pending".to_string()
+                                } else {
+                                    "running".to_string()
+                                },
+                                duration_ms: None,
+                                output_preview: None,
+                            };
+
+                            if let Some(ref h) = app {
+                                let _ = h.emit("copilot-tool-step", &step_record);
+                            }
+
+                            if needs_manual_approval {
+                                let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+                                if let Ok(mut map) = approval_waiters().lock() {
+                                    map.insert(step_id.clone(), tx);
+                                }
+                                let approved = match tokio::time::timeout(
+                                    std::time::Duration::from_secs(180),
+                                    rx,
+                                )
+                                .await
+                                {
+                                    Ok(Ok(val)) => val,
+                                    _ => {
+                                        if let Ok(mut map) = approval_waiters().lock() {
+                                            map.remove(&step_id);
+                                        }
+                                        false
+                                    }
+                                };
+
+                                if !approved {
+                                    step_record.approval_state = "rejected".to_string();
+                                    step_record.exec_state = "skipped".to_string();
+                                    if let Some(ref h) = app {
+                                        let _ = h.emit("copilot-tool-step", &step_record);
+                                    }
+                                    tool_steps_list.push(step_record);
+                                    messages.push(serde_json::json!({
+                                        "role": "tool",
+                                        "tool_call_id": tc_id,
+                                        "content": "Operator rejected execution of this tool under current manual approval policy. Please answer based on available context or provide commands for the operator to inspect."
+                                    }));
+                                    continue;
+                                }
+
+                                step_record.approval_state = "manual_approved".to_string();
+                                step_record.exec_state = "running".to_string();
+                                if let Some(ref h) = app {
+                                    let _ = h.emit("copilot-tool-step", &step_record);
+                                }
+                            }
+
+                            if !fn_name.is_empty() && !used_tools_list.contains(&fn_name.to_string()) {
+                                used_tools_list.push(fn_name.to_string());
+                            }
+
+                            let started = std::time::Instant::now();
+                            let tool_output = Self::execute_agent_tool(
+                                fn_name,
+                                fn_args,
+                                session_context.as_ref(),
+                                &kb_srcs,
+                                &discovered_mcp,
+                                &mut kb_hits_list,
+                                &mut proposed_edits,
+                            )
+                            .await;
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+
+                            step_record.exec_state = "completed".to_string();
+                            step_record.duration_ms = Some(elapsed_ms);
+                            step_record.output_preview =
+                                Some(tool_output.chars().take(260).collect::<String>());
+                            if let Some(ref h) = app {
+                                let _ = h.emit("copilot-tool-step", &step_record);
+                            }
+                            tool_steps_list.push(step_record);
+
+                            messages.push(serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "content": tool_output
+                            }));
+                        }
+                        continue;
+                    }
+                }
+
+                let content_opt = choice_msg["content"].as_str().filter(|s| !s.trim().is_empty());
+                let reasoning_opt = choice_msg["reasoning_content"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty());
+                let reply = content_opt
+                    .or(reasoning_opt)
+                    .unwrap_or(if proposed_edits.is_empty() {
+                        ""
+                    } else if is_en {
+                        "I have staged the configuration file changes below for your Side-by-Side Diff review."
+                    } else {
+                        "已为您准备好配置文件修改方案，请点击下方卡片进行双栏 Diff 对比审阅并确认落盘。"
+                    })
+                    .to_string();
+
+                let suggested_commands = Self::extract_suggested_commands_from_markdown(&reply);
+                return Ok(AiChatResponse {
+                    reply,
+                    used_tools: if used_tools_list.is_empty() {
+                        None
+                    } else {
+                        Some(used_tools_list)
+                    },
+                    tool_steps: if tool_steps_list.is_empty() {
+                        None
+                    } else {
+                        Some(tool_steps_list)
+                    },
+                    command_steps: if command_steps_list.is_empty() {
+                        None
+                    } else {
+                        Some(command_steps_list)
+                    },
+                    kb_hits: if kb_hits_list.is_empty() {
+                        None
+                    } else {
+                        Some(kb_hits_list)
+                    },
+                    suggested_commands,
+                    proposed_file_edits: proposed_edits,
+                });
+            }
+
+            if endpoint_failed {
+                continue;
+            }
+        }
+
+        Err(format!(
+            "Copilot request failed across all candidate endpoints [{}]. Last error: {}",
             candidate_urls.join(", "),
             last_error
         ))

@@ -274,6 +274,7 @@ pub struct DeviceSession<T: Transport, C: CommandSource, E: EventSink> {
     internal_seq: u64,
     cmds_closed: bool,
     need_input_settle: Option<(ScreenState, u64)>,
+    sent_startup_wakeup: bool,
 }
 
 impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
@@ -309,6 +310,7 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
             internal_seq: 0,
             cmds_closed: false,
             need_input_settle: None,
+            sent_startup_wakeup: false,
         }
     }
 
@@ -602,6 +604,29 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
         if (self.dirty || self.want_eval) && now.saturating_sub(self.last_touch) >= self.cfg.quiet_ms {
             self.evaluate().await?;
         }
+        if self.phase == Phase::Starting
+            && self.tel.is_none()
+            && !self.run_q.is_empty()
+            && !self.sent_startup_wakeup
+            && !self.dirty
+            && !self.want_eval
+            && self.need_input_settle.is_none()
+            && now >= self.cfg.quiet_ms.saturating_mul(3)
+            && now.saturating_sub(self.last_touch) >= self.cfg.quiet_ms.saturating_mul(3)
+            && !matches!(
+                self.last_state,
+                Some(
+                    ScreenState::Login { .. }
+                        | ScreenState::Password { .. }
+                        | ScreenState::Confirm { .. }
+                        | ScreenState::Input { .. }
+                )
+            )
+        {
+            self.sent_startup_wakeup = true;
+            let enter = self.cfg.profile.enter.clone();
+            self.send(&enter).await?;
+        }
         if self.phase == Phase::Starting && now >= self.cfg.startup_timeout_ms {
             return self.fail(format!("startup timed out after {} ms waiting for first prompt", self.cfg.startup_timeout_ms)).await;
         }
@@ -632,7 +657,14 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
         let snap = self.eng.snapshot();
         let st = self.cls.observe(&snap, activity);
         let changed = self.last_state.as_ref() != Some(&st);
-        if changed {
+        let re_emitted_after_rx = activity
+            && matches!(
+                st,
+                ScreenState::Prompt { .. }
+                    | ScreenState::PromptWithInput { .. }
+                    | ScreenState::Pager
+            );
+        if changed || re_emitted_after_rx {
             self.last_state = Some(st.clone());
             self.emit(Event::State(st.clone()))?;
         }
@@ -648,9 +680,9 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                 self.phase = Phase::Ready;
                 self.emit(Event::Ready { prompt: prompt.clone() })?;
                 if self.cfg.auto_disable_paging {
-                    for cmd in self.cfg.profile.paging_disable.clone() {
+                    for cmd in self.cfg.profile.paging_disable.clone().into_iter().rev() {
                         self.internal_seq += 1;
-                        self.run_q.push_back((INTERNAL_ID_BASE + self.internal_seq, cmd, RunOpts::default(), true));
+                        self.run_q.push_front((INTERNAL_ID_BASE + self.internal_seq, cmd, RunOpts::default(), true));
                     }
                 }
             }

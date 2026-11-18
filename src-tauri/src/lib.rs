@@ -1,15 +1,24 @@
 pub mod ai;
 pub mod completion;
 pub mod device;
-pub mod pty;
 pub mod file_manager;
+pub mod graphical;
+pub mod kb;
+pub mod mcp;
+pub mod pty;
 pub mod remote;
+pub mod x11;
 
-use ai::{AiEngine, AiSuggestion, ExecutionReview, RiskLevel};
-use device::DeviceSessionManager;
+use ai::{
+    AiAttachmentPayload, AiChatMessage, AiChatResponse, AiEngine, AiSuggestion, ExecutionReview,
+    RiskLevel,
+};
+use device::{DeviceSessionManager, RawSerialManager, SerialOpenConfig};
+use graphical::GraphicalSessionManager;
 use pty::{PtyManager, SpawnPtyOptions};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
+use x11::X11ServerManager;
 
 #[tauri::command]
 fn spawn_pty(
@@ -22,10 +31,17 @@ fn spawn_pty(
 
 #[tauri::command]
 fn log_debug(msg: String) {
-    use std::io::Write;
-    let path = std::path::PathBuf::from("E:\\AITerminal\\aiterminal_debug.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{}", msg);
+    #[cfg(debug_assertions)]
+    {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("aiterminal_debug.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{}", msg);
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = msg;
     }
 }
 
@@ -33,9 +49,13 @@ fn log_debug(msg: String) {
 fn write_pty(
     pty_state: State<'_, PtyManager>,
     device_state: State<'_, DeviceSessionManager>,
+    serial_state: State<'_, RawSerialManager>,
     id: String,
     data: String,
 ) -> Result<(), String> {
+    if serial_state.has_session(&id) {
+        return serial_state.write(&id, data.as_bytes());
+    }
     if device_state.has_session(&id) {
         return device_state.send_raw(&id, data.as_bytes());
     }
@@ -46,13 +66,36 @@ fn write_pty(
 fn write_pty_raw(
     pty_state: State<'_, PtyManager>,
     device_state: State<'_, DeviceSessionManager>,
+    serial_state: State<'_, RawSerialManager>,
     id: String,
     data: Vec<u8>,
 ) -> Result<(), String> {
+    if serial_state.has_session(&id) {
+        return serial_state.write(&id, &data);
+    }
     if device_state.has_session(&id) {
         return device_state.send_raw(&id, &data);
     }
     pty_state.write_raw(&id, &data)
+}
+
+#[tauri::command]
+fn send_serial_break(
+    serial_state: State<'_, RawSerialManager>,
+    id: String,
+    duration_ms: Option<u64>,
+) -> Result<(), String> {
+    serial_state.send_break(&id, duration_ms.unwrap_or(250))
+}
+
+#[tauri::command]
+fn set_serial_dtr_rts(
+    serial_state: State<'_, RawSerialManager>,
+    id: String,
+    dtr: Option<bool>,
+    rts: Option<bool>,
+) -> Result<(), String> {
+    serial_state.set_control_lines(&id, dtr, rts)
 }
 
 #[tauri::command]
@@ -83,7 +126,14 @@ fn save_zmodem_file(
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("Failed to create download directory: {}", e))?;
 
-    let file_path = dest_dir.join(&filename);
+    // Sanitize ZMODEM filename to prevent directory traversal outside destination folder
+    let safe_basename = std::path::Path::new(&filename)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty() && s != "." && s != "..")
+        .unwrap_or_else(|| format!("zmodem_download_{}.bin", uuid::Uuid::new_v4()));
+
+    let file_path = dest_dir.join(&safe_basename);
     std::fs::write(&file_path, &data)
         .map_err(|e| format!("Failed to write downloaded file: {}", e))?;
 
@@ -180,14 +230,38 @@ pub fn build_ssh_pty_args_and_envs(
         args.push(k.to_string());
     }
 
+    let resolved_x11_display = if sess.x11_forwarding == Some(true) {
+        args.push("-Y".into());
+        args.push("-o".into());
+        args.push("ForwardX11=yes".into());
+        args.push("-o".into());
+        args.push("ForwardX11Trusted=yes".into());
+        Some(
+            sess.x11_display
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(x11::get_active_x11_display_env)
+                .unwrap_or_else(|| "127.0.0.1:0.0".to_string()),
+        )
+    } else {
+        None
+    };
+
     let mut cleanup: Option<std::path::PathBuf> = None;
     if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
         if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "pty") {
             envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
             envs.push(("SSH_ASKPASS_REQUIRE".into(), "prefer".into()));
-            envs.push(("DISPLAY".into(), "1".into()));
+            if resolved_x11_display.is_none() {
+                envs.push(("DISPLAY".into(), "1".into()));
+            }
             cleanup = Some(auth_dir);
         }
+    }
+    if let Some(disp) = resolved_x11_display {
+        envs.push(("DISPLAY".into(), disp));
     }
 
     args.push(target);
@@ -204,9 +278,13 @@ pub fn build_ssh_pty_args_and_envs(
 fn prewarm_interactive_session(
     app: AppHandle,
     state: State<'_, PtyManager>,
+    x11_state: State<'_, X11ServerManager>,
     session: remote::RemoteSessionConfig,
 ) {
     if session.session_type == "ssh" {
+        if session.x11_forwarding == Some(true) {
+            let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
+        }
         let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
             &session,
             "export PS1='' PS2='' PROMPT_COMMAND='' LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; stty -echo 2>/dev/null; if [ -x /bin/bash ]; then exec /bin/bash --norc --noprofile -s; elif command -v bash >/dev/null 2>&1; then exec bash --norc --noprofile -s; else exec sh -s; fi",
@@ -222,6 +300,8 @@ fn prewarm_interactive_session(
 fn spawn_interactive_command(
     app: AppHandle,
     state: State<'_, PtyManager>,
+    serial_state: State<'_, RawSerialManager>,
+    x11_state: State<'_, X11ServerManager>,
     id: String,
     session: Option<remote::RemoteSessionConfig>,
     command: String,
@@ -237,6 +317,29 @@ fn spawn_interactive_command(
         ("LC_ALL".to_string(), "C.UTF-8".to_string()),
         ("LANG".to_string(), "zh_CN.UTF-8".to_string()),
     ];
+
+    if let Some(sess) = session.as_ref().filter(|s| s.session_type == "serial") {
+        let cfg = SerialOpenConfig {
+            port_name: sess
+                .serial_port
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "COM1".to_string()),
+            baud_rate: sess.baud_rate.unwrap_or(9600),
+            data_bits: sess.data_bits.unwrap_or(8),
+            stop_bits: sess.stop_bits.unwrap_or(1),
+            parity: sess.parity.clone().unwrap_or_else(|| "none".to_string()),
+            flow_control: sess.flow_control.clone().unwrap_or_else(|| "none".to_string()),
+            dtr: true,
+            rts: true,
+        };
+        serial_state.spawn(app, id.clone(), cfg)?;
+        if !command.trim().is_empty() {
+            let payload = format!("{}\r\n", command.trim());
+            let _ = serial_state.write(&id, payload.as_bytes());
+        }
+        return Ok(());
+    }
 
     if let Some(sess) = session.as_ref().filter(|s| s.session_type == "telnet") {
         let host = sess.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
@@ -255,6 +358,9 @@ fn spawn_interactive_command(
     }
 
     if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
+        if sess.x11_forwarding == Some(true) {
+            let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
+        }
         let session_key = sess.id.clone();
 
         let trimmed_cmd = command.trim();
@@ -444,10 +550,14 @@ fn show_main_window(app: AppHandle) {
 fn resize_pty(
     pty_state: State<'_, PtyManager>,
     device_state: State<'_, DeviceSessionManager>,
+    serial_state: State<'_, RawSerialManager>,
     id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
+    if serial_state.has_session(&id) {
+        return Ok(());
+    }
     if device_state.has_session(&id) {
         return device_state.resize(&id, cols, rows);
     }
@@ -458,8 +568,12 @@ fn resize_pty(
 fn close_pty(
     pty_state: State<'_, PtyManager>,
     device_state: State<'_, DeviceSessionManager>,
+    serial_state: State<'_, RawSerialManager>,
     id: String,
 ) -> Result<(), String> {
+    if serial_state.has_session(&id) {
+        serial_state.close(&id);
+    }
     if device_state.has_session(&id) {
         device_state.close_session(&id);
     }
@@ -471,6 +585,7 @@ fn check_ai_intent(input: String) -> bool {
     AiEngine::is_ai_intent(&input)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn ask_ai(
     prompt: String,
@@ -481,8 +596,83 @@ async fn ask_ai(
     system_prompt: Option<String>,
     environment: Option<String>,
     language: Option<String>,
+    attachments: Option<Vec<AiAttachmentPayload>>,
+    tools_enabled: Option<bool>,
+    matched_skill: Option<String>,
+    session_context: Option<remote::RemoteSessionConfig>,
+    kb_sources: Option<Vec<String>>,
+    kb_enabled: Option<bool>,
+    mcp_servers: Option<Vec<mcp::McpServerConfig>>,
 ) -> Result<AiSuggestion, String> {
-    AiEngine::generate_suggestion(&prompt, &context, api_key, base_url, model, system_prompt, environment, language).await
+    AiEngine::generate_suggestion(
+        &prompt,
+        &context,
+        api_key,
+        base_url,
+        model,
+        system_prompt,
+        environment,
+        language,
+        attachments,
+        tools_enabled,
+        matched_skill,
+        session_context,
+        kb_sources,
+        kb_enabled,
+        mcp_servers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn ask_ai_chat(
+    app: AppHandle,
+    request_id: Option<String>,
+    approval_mode: Option<String>,
+    history: Vec<AiChatMessage>,
+    terminal_context: String,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    system_prompt: Option<String>,
+    environment: Option<String>,
+    language: Option<String>,
+    tools_enabled: Option<bool>,
+    session_context: Option<remote::RemoteSessionConfig>,
+    kb_sources: Option<Vec<String>>,
+    kb_enabled: Option<bool>,
+    mcp_servers: Option<Vec<mcp::McpServerConfig>>,
+) -> Result<AiChatResponse, String> {
+    AiEngine::chat_copilot(
+        Some(app),
+        request_id,
+        approval_mode,
+        history,
+        &terminal_context,
+        api_key,
+        base_url,
+        model,
+        system_prompt,
+        environment,
+        language,
+        tools_enabled,
+        session_context,
+        kb_sources,
+        kb_enabled,
+        mcp_servers,
+    )
+    .await
+}
+
+#[tauri::command]
+fn resolve_copilot_tool_approval(step_id: String, approved: bool) -> Result<bool, String> {
+    Ok(ai::resolve_tool_approval_waiter(&step_id, approved))
+}
+
+#[tauri::command]
+fn resolve_copilot_cmd_approval(step_id: String, approved: bool) -> Result<bool, String> {
+    Ok(ai::resolve_tool_approval_waiter(&step_id, approved))
 }
 
 #[tauri::command]
@@ -567,8 +757,11 @@ impl CommandManager {
             }
             #[cfg(not(target_os = "windows"))]
             {
+                let _ = std::process::Command::new("pkill")
+                    .args(["-KILL", "-P", &pid.to_string()])
+                    .output();
                 let _ = std::process::Command::new("kill")
-                    .args(&["-9", &pid.to_string()])
+                    .args(["-9", &pid.to_string()])
                     .output();
             }
             true
@@ -724,12 +917,31 @@ async fn get_tab_completions(
 #[allow(dead_code)]
 #[tauri::command]
 async fn probe_switch_help(
+    app: AppHandle,
+    state: State<'_, CommandManager>,
     device_state: State<'_, DeviceSessionManager>,
     session_id: String,
     current_input: String,
+    execution_id: Option<String>,
 ) -> Result<String, String> {
     if device_state.has_session(&session_id) {
-        return device_state.probe_help(&session_id, &current_input).await;
+        let state_inner = state.inner().clone();
+        let exec_id_for_cancel = execution_id.clone().unwrap_or_default();
+        let out = device_state
+            .probe_help(
+                Some(&app),
+                &session_id,
+                &current_input,
+                execution_id.as_deref(),
+                move || {
+                    !exec_id_for_cancel.is_empty() && state_inner.is_cancelled(&exec_id_for_cancel)
+                },
+            )
+            .await;
+        if let Some(ref eid) = execution_id {
+            state.clear_cancelled(eid);
+        }
+        return out;
     }
     tokio::task::spawn_blocking(move || {
         remote::probe_switch_help(&session_id, &current_input)
@@ -759,6 +971,7 @@ fn check_ssh_session_is_switch(session_id: String) -> bool {
 #[tauri::command]
 fn check_session_alive(
     device_state: State<'_, DeviceSessionManager>,
+    serial_state: State<'_, RawSerialManager>,
     session_id: String,
     session_type: String,
 ) -> bool {
@@ -767,6 +980,14 @@ fn check_session_alive(
             return device_state.is_alive(&session_id);
         }
         remote::check_telnet_session_alive(&session_id)
+    } else if session_type == "serial" {
+        if device_state.has_session(&session_id) {
+            return device_state.is_alive(&session_id);
+        }
+        if serial_state.has_session(&format!("native-pty-{}", session_id)) {
+            return true;
+        }
+        true
     } else if session_type == "ssh" {
         remote::check_ssh_session_alive(&session_id)
     } else {
@@ -780,10 +1001,28 @@ fn list_serial_ports() -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+fn list_serial_ports_detailed() -> Result<Vec<remote::SerialPortDetail>, String> {
+    remote::get_available_serial_ports_detailed()
+}
+
+#[tauri::command]
+async fn connect_serial_session(
+    app: AppHandle,
+    device_state: State<'_, DeviceSessionManager>,
+    session: remote::RemoteSessionConfig,
+    language: Option<String>,
+) -> Result<remote::TelnetConnectResult, String> {
+    device_state
+        .connect_serial(app, &session, language.as_deref())
+        .await
+}
+
+#[tauri::command]
 async fn execute_session_command(
     app: AppHandle,
     state: State<'_, CommandManager>,
     device_state: State<'_, DeviceSessionManager>,
+    x11_state: State<'_, X11ServerManager>,
     session: Option<remote::RemoteSessionConfig>,
     execution_id: Option<String>,
     command: String,
@@ -794,11 +1033,34 @@ async fn execute_session_command(
     if let Some(ref sess) = session {
         match sess.session_type.as_str() {
             "serial" => {
+                let exec_id = execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let is_ai = is_ai_triggered.unwrap_or(false);
+
+                if !device_state.has_session(&sess.id) {
+                    let _ = device_state.connect_serial(app.clone(), sess, None).await;
+                }
+                if device_state.has_session(&sess.id) {
+                    let state_inner = state.inner().clone();
+                    let exec_id_clone = exec_id.clone();
+                    let out = device_state
+                        .execute_command(
+                            &sess.id,
+                            &exec_id,
+                            &command,
+                            is_ai,
+                            move || state_inner.is_cancelled(&exec_id_clone),
+                        )
+                        .await;
+                    state.clear_cancelled(&exec_id);
+                    return out;
+                }
+
                 let port_name = sess.serial_port.clone().unwrap_or_else(|| "COM1".to_string());
                 let baud = sess.baud_rate.unwrap_or(9600);
                 let data_bits = sess.data_bits.unwrap_or(8);
                 let stop_bits = sess.stop_bits.unwrap_or(1);
                 let parity = sess.parity.clone().unwrap_or_else(|| "none".to_string());
+                let flow_control = sess.flow_control.clone().unwrap_or_else(|| "none".to_string());
                 let res = tokio::task::spawn_blocking(move || {
                     remote::run_serial_command(
                         &port_name,
@@ -806,6 +1068,7 @@ async fn execute_session_command(
                         data_bits,
                         stop_bits,
                         &parity,
+                        &flow_control,
                         &command,
                         5000,
                     )
@@ -813,6 +1076,7 @@ async fn execute_session_command(
                 .await
                 .map_err(|e| format!("Serial async task failed: {}", e))??;
 
+                state.clear_cancelled(&exec_id);
                 return Ok(CommandOutputResult {
                     stdout: res.stdout,
                     stderr: res.stderr,
@@ -830,7 +1094,7 @@ async fn execute_session_command(
                 if device_state.has_session(&sess.id) {
                     let state_inner = state.inner().clone();
                     let exec_id_clone = exec_id.clone();
-                    return device_state
+                    let out = device_state
                         .execute_command(
                             &sess.id,
                             &exec_id,
@@ -839,6 +1103,8 @@ async fn execute_session_command(
                             move || state_inner.is_cancelled(&exec_id_clone),
                         )
                         .await;
+                    state.clear_cancelled(&exec_id);
+                    return out;
                 }
 
                 // 2. Otherwise auto-connect and execute through DeviceSessionManager
@@ -846,7 +1112,7 @@ async fn execute_session_command(
                 if connect_res.is_ok() && device_state.has_session(&sess.id) {
                     let state_inner = state.inner().clone();
                     let exec_id_clone = exec_id.clone();
-                    return device_state
+                    let out = device_state
                         .execute_command(
                             &sess.id,
                             &exec_id,
@@ -855,6 +1121,8 @@ async fn execute_session_command(
                             move || state_inner.is_cancelled(&exec_id_clone),
                         )
                         .await;
+                    state.clear_cancelled(&exec_id);
+                    return out;
                 }
 
                 // 3. Fallback to legacy runner if connection could not be established via manager
@@ -898,6 +1166,9 @@ async fn execute_session_command(
                 });
             }
             "ssh" => {
+                if sess.x11_forwarding == Some(true) {
+                    let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
+                }
                 let sess_clone = sess.clone();
                 let exec_id = execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 let exec_id_for_cleanup = exec_id.clone();
@@ -966,8 +1237,20 @@ async fn get_session_system_metrics(
 }
 
 #[tauri::command]
-async fn stop_session_monitor(session_id: String) -> Result<(), String> {
+async fn stop_session_monitor(
+    pty_state: State<'_, PtyManager>,
+    device_state: State<'_, DeviceSessionManager>,
+    serial_state: State<'_, RawSerialManager>,
+    graphical_state: State<'_, GraphicalSessionManager>,
+    session_id: String,
+) -> Result<(), String> {
     remote::stop_session_monitor(&session_id);
+    pty_state.close_standby(&session_id);
+    let _ = pty_state.close(&format!("native-pty-{}", session_id));
+    serial_state.close(&format!("native-pty-{}", session_id));
+    device_state.close_session(&session_id);
+    remote::close_telnet_session(&session_id);
+    graphical_state.close_all_for_session(&session_id);
     close_session_log_internal(&session_id);
     Ok(())
 }
@@ -1093,8 +1376,10 @@ async fn send_telnet_input(
         if input == "STOP_AUTO_PAGE" {
             return Ok(());
         }
-        let is_stop = input == "\x03" || input == "PAGER_STOP" || input == "PAGER_QUIT";
-        if is_stop {
+        if input == "PAGER_STOP" || input == "PAGER_QUIT" {
+            return device_state.quit_pager(&session_id);
+        }
+        if input == "\x03" {
             return device_state.interrupt(&session_id);
         }
         let active_id = device_state.get_active_cmd_id(&session_id);
@@ -1351,13 +1636,10 @@ pub fn strip_ansi_and_control_chars(input: &str) -> String {
                 k += 1;
             }
             if k < out_len && (
-                out_bytes[k] == b'm'
-                || out_bytes[k] == b'K'
-                || out_bytes[k] == b'H'
-                || out_bytes[k] == b'J'
-                || out_bytes[k] == b'h'
-                || out_bytes[k] == b'l'
-                || out_bytes[k] == b'='
+                (out_bytes[k] == b'm' && (k > j + 1 || k + 1 == out_len || !out_bytes[k + 1].is_ascii_alphanumeric()))
+                || ((out_bytes[k] == b'K' || out_bytes[k] == b'H' || out_bytes[k] == b'J')
+                    && (k > j + 1 || k + 1 == out_len || !out_bytes[k + 1].is_ascii_alphanumeric()))
+                || ((out_bytes[k] == b'h' || out_bytes[k] == b'l' || out_bytes[k] == b'=') && k > j + 1)
             ) {
                 // If it ends with '=', also consume following characters if any (e.g. [?1h=)
                 if out_bytes[k] == b'=' {
@@ -1634,9 +1916,13 @@ pub fn run() {
     let pty_manager = PtyManager::new();
     let command_manager = CommandManager::new();
     let device_manager = DeviceSessionManager::new();
+    let serial_manager = RawSerialManager::new();
+    let graphical_manager = GraphicalSessionManager::new();
+    let x11_manager = X11ServerManager::new();
 
-    // Pre-warm local persistent PowerShell / Bash channel and Tab completion cache on startup
+    // Sweep stale temporary SSH askpass directories & pre-warm local persistent shell + Tab completion
     std::thread::spawn(|| {
+        pty::cleanup_stale_auth_dirs();
         let _ = completion::complete_input("", 0, None, None);
         remote::prewarm_persistent_local_shell(None);
     });
@@ -1695,23 +1981,41 @@ pub fn run() {
         .manage(pty_manager)
         .manage(command_manager)
         .manage(device_manager)
+        .manage(serial_manager)
+        .manage(graphical_manager)
+        .manage(x11_manager)
         .manage(file_manager::FileManagerState::new())
         .invoke_handler(tauri::generate_handler![
             log_debug,
             spawn_pty,
             write_pty,
             write_pty_raw,
+            send_serial_break,
+            set_serial_dtr_rts,
             resize_pty,
             close_pty,
             check_ai_intent,
             ask_ai,
+            ask_ai_chat,
+            resolve_copilot_tool_approval,
+            resolve_copilot_cmd_approval,
             review_command_execution,
             assess_command_risk,
             test_ai_connection,
+            kb::get_managed_kb_folder,
+            kb::list_kb_documents,
+            kb::search_kb,
+            kb::save_managed_kb_note,
+            kb::read_managed_kb_note,
+            kb::delete_managed_kb_note,
+            mcp::test_mcp_server,
+            mcp::call_mcp_tool,
             execute_system_command,
             cancel_system_command,
             get_tab_completions,
             list_serial_ports,
+            list_serial_ports_detailed,
+            connect_serial_session,
             execute_session_command,
             get_session_system_metrics,
             stop_session_monitor,
@@ -1741,10 +2045,38 @@ pub fn run() {
             check_ssh_alive,
             check_ssh_session_is_switch,
             check_session_alive,
+            graphical::detect_graphical_protocol_clients,
+            graphical::connect_vnc_session,
+            graphical::vnc_pointer_event,
+            graphical::vnc_key_event,
+            graphical::vnc_client_cut_text,
+            graphical::vnc_request_refresh,
+            graphical::disconnect_vnc_session,
+            graphical::launch_external_vnc_session,
+            graphical::probe_rdp_endpoint,
+            graphical::launch_rdp_session,
+            graphical::generate_rdp_file_text,
+            graphical::probe_spice_endpoint,
+            graphical::launch_spice_session,
+            graphical::parse_spice_vv_content,
+            graphical::generate_spice_vv_text,
+            graphical::check_graphical_process_alive,
+            graphical::disconnect_graphical_session,
+            graphical::start_ws_tcp_bridge,
+            graphical::stop_ws_tcp_bridge,
+            x11::get_x11_server_status,
+            x11::start_x11_server,
+            x11::stop_x11_server,
+            x11::x11_pointer_event,
+            x11::x11_key_event,
+            x11::x11_close_window,
+            x11::x11_request_refresh,
             file_manager::list_remote_directory,
             file_manager::list_local_directory,
             file_manager::read_remote_file,
             file_manager::write_remote_file,
+            file_manager::read_file_for_diff,
+            file_manager::apply_file_with_backup,
             file_manager::create_remote_directory,
             file_manager::create_remote_file,
             file_manager::delete_remote_item,

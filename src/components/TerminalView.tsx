@@ -2,8 +2,10 @@ import React, { useEffect, useState, useRef } from 'react';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
 import { NativeTerminal } from './NativeTerminal';
+import { RemoteDesktopView } from './RemoteDesktopView';
+import { X11ServerView } from './X11ServerView';
 import { FileManager } from './FileManager';
-import { Terminal as TerminalIcon, Bot, Layers } from 'lucide-react';
+import { Terminal as TerminalIcon, Bot, Layers, Monitor, AppWindow } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 
@@ -27,6 +29,7 @@ interface TerminalViewProps {
   isFileManagerFullscreen?: boolean;
   onToggleFileManagerFullscreen?: () => void;
   onCwdChange?: (cwd: string) => void;
+  onOpenCopilot?: () => void;
 }
 
 export type TerminalWorkbenchMode = 'native' | 'shell' | 'agent';
@@ -51,6 +54,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   isFileManagerFullscreen = false,
   onToggleFileManagerFullscreen,
   onCwdChange,
+  onOpenCopilot,
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
@@ -118,6 +122,12 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [session.id]);
 
+  const isGraphicalSession =
+    session.type === 'rdp' ||
+    session.type === 'vnc' ||
+    session.type === 'spice' ||
+    session.type === 'x11';
+
   return (
     <div
       className="relative w-full h-full flex flex-col overflow-hidden"
@@ -140,11 +150,23 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           <span className="font-semibold text-slate-200">
             {session.name}
           </span>
+          {session.type === 'ssh' && session.x11Forwarding && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-fuchsia-500/15 border border-fuchsia-500/35 text-fuchsia-300 text-[10px]">
+              <AppWindow className="w-2.5 h-2.5" />
+              <span>{t('x11_forwarding_badge')}</span>
+            </span>
+          )}
         </div>
 
         {/* Right Toolbar Controls */}
         <div className="flex items-center gap-2">
-          {/* Tri-mode workbench switcher */}
+          {isGraphicalSession ? (
+            <div className="px-2.5 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[11px] font-mono flex items-center gap-1.5">
+              <Monitor className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{session.type.toUpperCase()}</span>
+            </div>
+          ) : (
+          /* Tri-mode workbench switcher */
           <div className="bg-[#070b14] p-0.5 rounded-lg border border-slate-800 flex items-center gap-0.5 shadow-inner">
             {/* 1. Native Terminal Mode */}
             <button
@@ -191,11 +213,28 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               <span>{t('agent_mode')}</span>
             </button>
           </div>
+          )}
         </div>
       </div>
 
-      {/* Unified Terminal Viewport */}
+      {/* Unified Terminal / Graphical Remote Desktop / X11 Display Viewport */}
       <div className="flex-1 min-h-0 relative overflow-hidden flex flex-col">
+        {session.type === 'x11' ? (
+          <X11ServerView
+            session={session}
+            isActive={isActive}
+            onUpdateSessionStatus={onUpdateSessionStatus}
+            onOpenCopilot={onOpenCopilot}
+          />
+        ) : isGraphicalSession ? (
+          <RemoteDesktopView
+            session={session}
+            aiConfig={aiConfig}
+            isActive={isActive}
+            onUpdateSessionStatus={onUpdateSessionStatus}
+            onOpenCopilot={onOpenCopilot}
+          />
+        ) : (
         <div className={`w-full flex-1 min-h-0 relative flex flex-col ${isActive && isFileManagerOpen && showLocalFiles && isFileManagerFullscreen ? 'hidden' : ''}`}>
           {nativeActivated && (
             <div className={`w-full h-full flex-1 flex flex-col ${activeMode === 'native' ? '' : 'hidden'}`}>
@@ -243,6 +282,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* FTP/SFTP File Manager Panel in Dock Mode (When showLocalFiles is TRUE) */}
         {isActive && isFileManagerOpen && showLocalFiles && (

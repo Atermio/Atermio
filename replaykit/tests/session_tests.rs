@@ -589,3 +589,82 @@ fn test_live_fixtures_through_session() {
         assert!(rep.unconsumed.is_empty());
     }
 }
+
+#[test]
+fn cisco_serial_initial_setup_dialog_and_command_execution() {
+    let fx = fixture(
+        r#"
+ {"t":0,"dir":"rx","text":"\r\n         --- System Configuration Dialog ---\r\n\r\nEnable secret warning\r\n----------------------------------\r\nIn order to access the device manager, an enable secret is required\r\nWould you like to enter the initial configuration dialog? [yes/no]: "},
+ {"t":300,"dir":"tx","text":"no\r"},
+ {"t":350,"dir":"rx","text":"no\r\n\r\nPress RETURN to get started!"},
+ {"t":500,"dir":"tx","text":"\r"},
+ {"t":540,"dir":"rx","text":"\r\nSwitch>"},
+ {"t":590,"dir":"tx","text":"terminal length 0\r"},
+ {"t":630,"dir":"rx","text":"terminal length 0\r\nSwitch>"},
+ {"t":800,"dir":"tx","text":"show version\r"},
+ {"t":850,"dir":"rx","text":"show version\r\nCisco IOS Software, C2960 Software\r\nSwitch>"}"#,
+    );
+    let mut cfg = SessionConfig::new(VendorProfile::cisco());
+    cfg.auto_disable_paging = true;
+    cfg.quiet_ms = 40;
+    cfg.flush_ms = 20;
+    cfg.ask_settle_ms = 30;
+    cfg.startup_timeout_ms = 86_400_000;
+    let o = run(
+        &fx,
+        ChunkSpec::Recorded,
+        strict(),
+        cfg,
+        vec![(100, run_cmd(1, "show version"))],
+        vec![answer(0, "no"), answer(0, "")],
+    );
+    assert!(o.events.iter().any(|e| matches!(e, Event::NeedInput { id: 0, state: ScreenState::Confirm { .. } })));
+    assert!(o.events.iter().any(|e| matches!(e, Event::Ready { prompt } if prompt == "Switch>")));
+    assert_eq!(done(&o.events, 1).0, lines(&["Cisco IOS Software, C2960 Software"]));
+    assert!(o.replay.finish().is_clean());
+}
+
+#[test]
+fn raw_question_mark_help_preserves_multipage_pager_states_and_prompt_return() {
+    let fx = fixture(
+        r#"
+ {"t":0,"dir":"rx","text":"Switch>"},
+ {"t":100,"dir":"tx","text":"?"},
+ {"t":130,"dir":"rx","text":"?\r\nExec commands:\r\n  access-enable  Create a temporary Access-List entry\r\n  --More-- "},
+ {"t":250,"dir":"tx","text":" "},
+ {"t":280,"dir":"rx","text":"\r           \r  enable         Turn on privileged commands\r\n  --More-- "},
+ {"t":400,"dir":"tx","text":"q"},
+ {"t":430,"dir":"rx","text":"\r           \rSwitch>"}"#,
+    );
+    let mut cfg = SessionConfig::new(VendorProfile::cisco());
+    cfg.quiet_ms = 30;
+    cfg.flush_ms = 20;
+    let o = run(
+        &fx,
+        ChunkSpec::Recorded,
+        strict(),
+        cfg,
+        vec![
+            (100, Command::SendRaw(b"?".to_vec())),
+            (250, Command::SendRaw(b" ".to_vec())),
+            (400, Command::SendRaw(b"q".to_vec())),
+        ],
+        vec![],
+    );
+    let pager_states = o
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::State(ScreenState::Pager)))
+        .count();
+    assert_eq!(pager_states, 2, "both --More-- pages must emit State(Pager)");
+    assert!(
+        matches!(
+            o.events.iter().rev().find(|e| matches!(e, Event::State(_))),
+            Some(Event::State(ScreenState::Prompt { prompt, .. })) if prompt == "Switch>"
+        ),
+        "returning to Switch> after quitting pager must re-emit State(Prompt)"
+    );
+    assert!(o.replay.finish().is_clean());
+}
+
+

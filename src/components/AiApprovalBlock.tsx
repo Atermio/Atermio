@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AiSuggestion, ApprovalMode } from '../types';
-import { Bot, Check, Copy, Edit3, X, RotateCw, AlertTriangle, ShieldAlert } from 'lucide-react';
+import { Bot, Check, Copy, Edit3, X, RotateCw, AlertTriangle, ShieldAlert, Wrench, Sparkles, BookOpen } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 
@@ -191,6 +191,32 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
           <div className="text-slate-400 text-xs leading-relaxed pl-0.5 select-text">
             <span className="text-slate-500 font-medium">{t('explanation_label')}</span>
             {suggestion.explanation}
+          </div>
+        )}
+
+        {/* Active Skill, Knowledge Base & Invoked Read-Only Tools Badges */}
+        {(suggestion.matched_skill ||
+          (suggestion.kb_hits && suggestion.kb_hits.length > 0) ||
+          (suggestion.used_tools && suggestion.used_tools.length > 0)) && (
+          <div className="flex items-center flex-wrap gap-1.5 pt-0.5 select-none">
+            {suggestion.matched_skill && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-950/70 border border-indigo-600/40 text-indigo-300 text-[10px] font-mono">
+                <Sparkles className="w-3 h-3 text-indigo-400" />
+                <span>{t('ai_skill_matched_badge')}: {suggestion.matched_skill}</span>
+              </span>
+            )}
+            {suggestion.kb_hits && suggestion.kb_hits.length > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/40 text-emerald-300 text-[10px] font-mono">
+                <BookOpen className="w-3 h-3 text-emerald-400" />
+                <span>{t('kb_hits_badge')}: {suggestion.kb_hits.join(', ')}</span>
+              </span>
+            )}
+            {suggestion.used_tools && suggestion.used_tools.length > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700/40 text-cyan-300 text-[10px] font-mono">
+                <Wrench className="w-3 h-3 text-cyan-400" />
+                <span>{t('ai_tools_used_badge')}: {suggestion.used_tools.join(', ')}</span>
+              </span>
+            )}
           </div>
         )}
 

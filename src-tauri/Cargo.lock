@@ -21,7 +21,9 @@ dependencies = [
 name = "aiterminal"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "encoding_rs",
+ "flate2",
  "portable-pty",
  "replaykit",
  "reqwest 0.12.28",

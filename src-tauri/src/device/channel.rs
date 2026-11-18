@@ -1,9 +1,57 @@
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use replaykit::classify::ScreenState;
 use replaykit::session::{Command, CommandSource, Event, EventSink, Recv};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{broadcast, mpsc};
+
+/// Formats an interactive `ScreenState` prompt line and returns `(formatted_line, kind_tag)`.
+pub fn format_need_input_line(state: &ScreenState) -> Option<(String, &'static str)> {
+    match state {
+        ScreenState::Pager => Some(("---- More ----".to_string(), "pager")),
+        ScreenState::Confirm { question, default } => {
+            let q = question.trim_end();
+            let line = if q.ends_with(':') || q.ends_with('：') || q.ends_with('?') {
+                format!("{} ", q)
+            } else {
+                let def_str = default
+                    .map(|b| if b { " [Y/N](Y): " } else { " [Y/N](N): " })
+                    .unwrap_or(" [Y/N]: ");
+                format!("{}{}", q, def_str)
+            };
+            Some((line, "confirm"))
+        }
+        ScreenState::Input { label, default } => {
+            let l = label.trim_end();
+            let line = if l.ends_with(':') || l.ends_with('：') || l.ends_with('?') {
+                format!("{} ", l)
+            } else if !default.is_empty() {
+                format!("{}[{}]: ", l, default)
+            } else {
+                format!("{}: ", l)
+            };
+            Some((line, "input"))
+        }
+        ScreenState::Password { label } => {
+            let prompt = if label.is_empty() {
+                "Password: ".to_string()
+            } else {
+                format!("{} ", label.trim_end())
+            };
+            Some((prompt, "password"))
+        }
+        ScreenState::Login { label } => {
+            let prompt = if label.is_empty() {
+                "Username: ".to_string()
+            } else {
+                format!("{} ", label.trim_end())
+            };
+            Some((prompt, "login"))
+        }
+        ScreenState::AnyKey => Some(("Press RETURN to get started! ".to_string(), "anykey")),
+        _ => None,
+    }
+}
 
 /// Command source reading from a Tokio mpsc channel.
 pub struct TokioCommandSource {
@@ -34,6 +82,7 @@ pub struct TauriDeviceEventSink {
     is_logged_in: Arc<AtomicBool>,
     current_state: Arc<Mutex<ScreenState>>,
     active_stream_id: Arc<Mutex<Option<String>>>,
+    emit_unsolicited: Arc<AtomicBool>,
     broadcast_tx: broadcast::Sender<Event>,
 }
 
@@ -45,6 +94,7 @@ impl TauriDeviceEventSink {
         is_logged_in: Arc<AtomicBool>,
         current_state: Arc<Mutex<ScreenState>>,
         active_stream_id: Arc<Mutex<Option<String>>>,
+        emit_unsolicited: Arc<AtomicBool>,
         broadcast_tx: broadcast::Sender<Event>,
     ) -> Self {
         Self {
@@ -54,6 +104,7 @@ impl TauriDeviceEventSink {
             is_logged_in,
             current_state,
             active_stream_id,
+            emit_unsolicited,
             broadcast_tx,
         }
     }
@@ -87,6 +138,15 @@ impl EventSink for TauriDeviceEventSink {
                     let text = String::from_utf8_lossy(bytes).to_string();
                     let _ = app.emit(&event_name, text);
                 }
+                Event::Ready { prompt } => {
+                    let _ = app.emit(
+                        "device-ready",
+                        serde_json::json!({
+                            "session_id": self.session_id,
+                            "prompt": prompt,
+                        }),
+                    );
+                }
                 Event::Output(lines) => {
                     let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(exec_id) = active_id {
@@ -99,95 +159,54 @@ impl EventSink for TauriDeviceEventSink {
                                 }),
                             );
                         }
+                    } else if self.emit_unsolicited.load(Ordering::SeqCst) && !lines.is_empty() {
+                        let known_prompt = self
+                            .last_prompt
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let kp_trim = known_prompt.as_deref().map(str::trim).unwrap_or("");
+                        let filtered: Vec<String> = lines
+                            .iter()
+                            .filter(|l| {
+                                let t = l.trim();
+                                !t.is_empty() && (kp_trim.is_empty() || t != kp_trim)
+                            })
+                            .cloned()
+                            .collect();
+                        if !filtered.is_empty() {
+                            let _ = app.emit(
+                                "device-unsolicited-output",
+                                serde_json::json!({
+                                    "session_id": self.session_id,
+                                    "lines": filtered,
+                                }),
+                            );
+                        }
                     }
                 }
-                Event::NeedInput { state: ScreenState::Pager, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(exec_id) = active_id {
-                        let _ = app.emit(
-                            "command-output-chunk",
-                            serde_json::json!({
-                                "execution_id": exec_id,
-                                "line": "---- More ----",
-                            }),
-                        );
-                    }
-                }
-                Event::NeedInput { state: ScreenState::Confirm { question, default }, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(exec_id) = active_id {
-                        let q = question.trim_end();
-                        let line = if q.ends_with(':') || q.ends_with('：') || q.ends_with('?') {
-                            format!("{} ", q)
-                        } else {
-                            let def_str = default.map(|b| if b { " [Y/N](Y): " } else { " [Y/N](N): " }).unwrap_or(" [Y/N]: ");
-                            format!("{}{}", q, def_str)
-                        };
-                        let _ = app.emit(
-                            "command-output-chunk",
-                            serde_json::json!({
-                                "execution_id": exec_id,
-                                "line": line,
-                            }),
-                        );
-                    }
-                }
-                Event::NeedInput { state: ScreenState::Input { label, default }, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(exec_id) = active_id {
-                        let l = label.trim_end();
-                        let line = if l.ends_with(':') || l.ends_with('：') || l.ends_with('?') {
-                            format!("{} ", l)
-                        } else if !default.is_empty() {
-                            format!("{}[{}]: ", l, default)
-                        } else {
-                            format!("{}: ", l)
-                        };
-                        let _ = app.emit(
-                            "command-output-chunk",
-                            serde_json::json!({
-                                "execution_id": exec_id,
-                                "line": line,
-                            }),
-                        );
-                    }
-                }
-                Event::NeedInput { state: ScreenState::Password { label }, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(exec_id) = active_id {
-                        let prompt = if label.is_empty() { "Password: ".to_string() } else { format!("{} ", label.trim_end()) };
-                        let _ = app.emit(
-                            "command-output-chunk",
-                            serde_json::json!({
-                                "execution_id": exec_id,
-                                "line": prompt,
-                            }),
-                        );
-                    }
-                }
-                Event::NeedInput { state: ScreenState::Login { label }, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(exec_id) = active_id {
-                        let prompt = if label.is_empty() { "login: ".to_string() } else { format!("{} ", label.trim_end()) };
-                        let _ = app.emit(
-                            "command-output-chunk",
-                            serde_json::json!({
-                                "execution_id": exec_id,
-                                "line": prompt,
-                            }),
-                        );
-                    }
-                }
-                Event::NeedInput { state: ScreenState::AnyKey, .. } => {
-                    let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(exec_id) = active_id {
-                        let _ = app.emit(
-                            "command-output-chunk",
-                            serde_json::json!({
-                                "execution_id": exec_id,
-                                "line": "Press any key to continue...",
-                            }),
-                        );
+                Event::NeedInput { id, state } => {
+                    if let Some((line, kind)) = format_need_input_line(state) {
+                        let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(exec_id) = active_id {
+                            let _ = app.emit(
+                                "command-output-chunk",
+                                serde_json::json!({
+                                    "execution_id": exec_id,
+                                    "line": line,
+                                }),
+                            );
+                        } else if self.emit_unsolicited.load(Ordering::SeqCst) {
+                            let _ = app.emit(
+                                "device-need-input",
+                                serde_json::json!({
+                                    "session_id": self.session_id,
+                                    "id": id,
+                                    "prompt": line,
+                                    "kind": kind,
+                                }),
+                            );
+                        }
                     }
                 }
                 _ => {}

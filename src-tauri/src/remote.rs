@@ -5,14 +5,14 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct RemoteSessionConfig {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
-    pub session_type: String, // "local", "ssh", "telnet", "serial"
+    pub session_type: String, // "local", "ssh", "telnet", "serial", "rdp", "vnc", "spice"
     pub host: Option<String>,
     pub port: Option<u16>,
     pub user: Option<String>,
@@ -25,9 +25,15 @@ pub struct RemoteSessionConfig {
     pub stop_bits: Option<u8>,
     pub parity: Option<String>,
     #[serde(default)]
+    pub flow_control: Option<String>,
+    #[serde(default)]
     pub ssh_algorithms: Option<String>,
     #[serde(default)]
     pub device_type: Option<String>,
+    #[serde(default)]
+    pub x11_forwarding: Option<bool>,
+    #[serde(default)]
+    pub x11_display: Option<String>,
 }
 
 /// Helper to determine if a session targets a network switch/router appliance rather than standard Linux server.
@@ -58,16 +64,69 @@ pub struct CommandOutputResult {
     pub hostname: Option<String>,
 }
 
-/// Dynamically enumerates available physical and virtual serial ports
-pub fn get_available_serial_ports() -> Result<Vec<String>, String> {
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SerialPortDetail {
+    pub port_name: String,
+    pub port_type: String,
+    pub description: String,
+    pub vid: Option<u16>,
+    pub pid: Option<u16>,
+}
+
+/// Dynamically enumerates available physical and virtual serial ports with USB hardware metadata
+pub fn get_available_serial_ports_detailed() -> Result<Vec<SerialPortDetail>, String> {
     match serialport::available_ports() {
         Ok(ports) => {
-            let mut names: Vec<String> = ports.into_iter().map(|p| p.port_name).collect();
-            names.sort();
-            Ok(names)
+            let mut details: Vec<SerialPortDetail> = ports
+                .into_iter()
+                .map(|p| {
+                    let (port_type, description, vid, pid) = match p.port_type {
+                        serialport::SerialPortType::UsbPort(info) => {
+                            let mut parts = Vec::new();
+                            if let Some(prod) = info.product.filter(|s| !s.trim().is_empty()) {
+                                parts.push(prod.trim().to_string());
+                            }
+                            if let Some(mfg) = info.manufacturer.filter(|s| !s.trim().is_empty()) {
+                                if !parts.iter().any(|existing| existing.contains(&mfg)) {
+                                    parts.push(mfg.trim().to_string());
+                                }
+                            }
+                            let desc = if parts.is_empty() {
+                                format!("USB UART ({:04X}:{:04X})", info.vid, info.pid)
+                            } else {
+                                parts.join(" · ")
+                            };
+                            ("usb".to_string(), desc, Some(info.vid), Some(info.pid))
+                        }
+                        serialport::SerialPortType::BluetoothPort => {
+                            ("bluetooth".to_string(), "Bluetooth SPP".to_string(), None, None)
+                        }
+                        serialport::SerialPortType::PciPort => {
+                            ("pci".to_string(), "Hardware RS-232/PCI".to_string(), None, None)
+                        }
+                        serialport::SerialPortType::Unknown => {
+                            ("serial".to_string(), "Standard Serial Port".to_string(), None, None)
+                        }
+                    };
+                    SerialPortDetail {
+                        port_name: p.port_name,
+                        port_type,
+                        description,
+                        vid,
+                        pid,
+                    }
+                })
+                .collect();
+            details.sort_by(|a, b| a.port_name.cmp(&b.port_name));
+            Ok(details)
         }
         Err(e) => Err(format!("Failed to enumerate serial ports: {}", e)),
     }
+}
+
+/// Dynamically enumerates available physical and virtual serial ports
+pub fn get_available_serial_ports() -> Result<Vec<String>, String> {
+    get_available_serial_ports_detailed().map(|list| list.into_iter().map(|p| p.port_name).collect())
 }
 
 /// Executes serial command and collects response output
@@ -77,6 +136,7 @@ pub fn run_serial_command(
     data_bits: u8,
     stop_bits: u8,
     parity: &str,
+    flow_control: &str,
     command: &str,
     timeout_ms: u64,
 ) -> Result<CommandOutputResult, String> {
@@ -100,11 +160,17 @@ pub fn run_serial_command(
         _ => serialport::Parity::None,
     };
 
+    let f_ctrl = match flow_control.to_lowercase().as_str() {
+        "software" | "xonxoff" | "xon/xoff" => serialport::FlowControl::Software,
+        "hardware" | "rtscts" | "rts/cts" => serialport::FlowControl::Hardware,
+        _ => serialport::FlowControl::None,
+    };
+
     let mut port = serialport::new(port_name, baud_rate)
         .data_bits(d_bits)
         .stop_bits(s_bits)
         .parity(p_bits)
-        .flow_control(serialport::FlowControl::None)
+        .flow_control(f_ctrl)
         .timeout(Duration::from_millis(500))
         .open()
         .map_err(|e| format!("Failed to open serial port [{}] (baud rate: {}): {}", port_name, baud_rate, e))?;
@@ -291,6 +357,8 @@ pub struct TelnetConnectResult {
     pub prompt: Option<String>,
     pub needs_user: bool,
     pub needs_password: bool,
+    #[serde(default)]
+    pub interactive_prompt: Option<String>,
     pub error: Option<String>,
 }
 
@@ -300,6 +368,8 @@ pub struct TelnetAuthResult {
     pub is_logged_in: bool,
     pub prompt: Option<String>,
     pub needs_password: bool,
+    #[serde(default)]
+    pub interactive_prompt: Option<String>,
     pub error: Option<String>,
 }
 
@@ -1180,6 +1250,7 @@ pub fn connect_telnet_session(
         prompt: detected_prompt,
         needs_user,
         needs_password,
+        interactive_prompt: None,
         error: None,
     })
 }
@@ -1222,6 +1293,7 @@ pub fn send_telnet_login_credential(
                 is_logged_in: true,
                 prompt: Some(last_line),
                 needs_password: false,
+                interactive_prompt: None,
                 error: None,
             });
         }
@@ -1230,6 +1302,7 @@ pub fn send_telnet_login_credential(
             is_logged_in: false,
             prompt: None,
             needs_password: needs_pass,
+            interactive_prompt: None,
             error: None,
         });
     }
@@ -1244,6 +1317,7 @@ pub fn send_telnet_login_credential(
             is_logged_in: true,
             prompt: Some(last_line),
             needs_password: false,
+            interactive_prompt: None,
             error: None,
         })
     } else {
@@ -1257,6 +1331,7 @@ pub fn send_telnet_login_credential(
             is_logged_in: false,
             prompt: None,
             needs_password: false,
+            interactive_prompt: None,
             error: Some(err_msg),
         })
     }
@@ -2014,6 +2089,8 @@ fn spawn_ssh_child_process(
     key_path: Option<&str>,
     jump_host: Option<&str>,
     ssh_algorithms: Option<&str>,
+    x11_forwarding: bool,
+    x11_display: Option<&str>,
     use_pty: bool,
     remote_cmd: Option<&str>,
 ) -> Result<(std::process::Child, Option<std::path::PathBuf>), String> {
@@ -2095,14 +2172,42 @@ fn spawn_ssh_child_process(
         }
     }
 
+    if x11_forwarding {
+        cmd.args(&[
+            "-Y",
+            "-o",
+            "ForwardX11=yes",
+            "-o",
+            "ForwardX11Trusted=yes",
+        ]);
+    }
+
+    let resolved_x11_display = if x11_forwarding {
+        Some(
+            x11_display
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(crate::x11::get_active_x11_display_env)
+                .unwrap_or_else(|| "127.0.0.1:0.0".to_string()),
+        )
+    } else {
+        None
+    };
+
     let mut temp_askpass_file: Option<std::path::PathBuf> = None;
     if let Some(pass) = password.filter(|p| !p.is_empty()) {
         if let Some((script_path, auth_dir)) = create_ssh_askpass_dir(pass, "shell") {
             cmd.env("SSH_ASKPASS", &script_path);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
-            cmd.env("DISPLAY", "1");
+            if resolved_x11_display.is_none() {
+                cmd.env("DISPLAY", "1");
+            }
             temp_askpass_file = Some(auth_dir);
         }
+    }
+    if let Some(ref disp) = resolved_x11_display {
+        cmd.env("DISPLAY", disp);
     }
 
     cmd.arg(&target);
@@ -2145,6 +2250,8 @@ fn spawn_persistent_ssh_shell(
     jump_host: Option<&str>,
     initial_cwd: Option<&str>,
     ssh_algorithms: Option<&str>,
+    x11_forwarding: bool,
+    x11_display: Option<&str>,
     is_switch_hint: bool,
 ) -> Result<PersistentSshShell, String> {
     if !is_switch_hint {
@@ -2160,6 +2267,8 @@ fn spawn_persistent_ssh_shell(
             key_path,
             jump_host,
             ssh_algorithms,
+            x11_forwarding,
+            x11_display,
             false, // use -T: disables PTY echo completely for Linux AST execution
             Some(bootstrap_cmd),
         )?;
@@ -2339,6 +2448,8 @@ fn spawn_persistent_ssh_shell(
         key_path,
         jump_host,
         ssh_algorithms,
+        x11_forwarding,
+        x11_display,
         true, // use_pty = true (-tt)
         None, // interactive shell, no exec command
     )?;
@@ -2584,6 +2695,8 @@ pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
         sess.jump_host.as_deref(),
         None,
         sess.ssh_algorithms.as_deref(),
+        sess.x11_forwarding.unwrap_or(false),
+        sess.x11_display.as_deref(),
         is_switch_hint,
     ) {
         {
@@ -2611,6 +2724,8 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
         sess.jump_host.as_deref(),
         cwd,
         sess.ssh_algorithms.as_deref(),
+        sess.x11_forwarding.unwrap_or(false),
+        sess.x11_display.as_deref(),
         is_switch_hint,
     )?;
 
@@ -2714,6 +2829,8 @@ where
                     sess.jump_host.as_deref(),
                     cwd,
                     sess.ssh_algorithms.as_deref(),
+                    sess.x11_forwarding.unwrap_or(false),
+                    sess.x11_display.as_deref(),
                     is_switch_hint,
                 )?;
                 let arc = Arc::new(Mutex::new(new_shell));
@@ -2953,10 +3070,11 @@ where
             }
             _ => "cd ~ 2>/dev/null;\n".to_string(),
         };
-        // Sync visual column width for commands relying on COLUMNS env variable
+        // Sync visual column width for commands relying on COLUMNS env variable;
+        // when None (e.g. AI Copilot background commands), unset COLUMNS so ps/systemctl/journalctl never truncate horizontally
         let cd_prefix = match term_cols {
             Some(c) if c >= 20 => format!("export COLUMNS={} 2>/dev/null;\n{}", c, cd_prefix),
-            _ => cd_prefix,
+            _ => format!("unset COLUMNS 2>/dev/null;\n{}", cd_prefix),
         };
 
         let safe_exec_tag = execution_id.replace('-', "_");

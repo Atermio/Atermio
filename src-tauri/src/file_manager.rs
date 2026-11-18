@@ -2457,4 +2457,138 @@ pub fn read_local_file_bytes(path: String) -> Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|e| format!("Failed to read local file: {}", e))
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct DiffReadResult {
+    pub exists: bool,
+    pub content: String,
+    pub resolved_path: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct DiffApplyResult {
+    pub saved_path: String,
+    pub backup_path: Option<String>,
+}
+
+#[tauri::command]
+pub async fn read_file_for_diff(
+    session: Option<RemoteSessionConfig>,
+    path: String,
+) -> Result<DiffReadResult, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("File path cannot be empty".to_string());
+    }
+    if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
+        let p = trimmed.clone();
+        return tokio::task::spawn_blocking(move || match read_sftp_file(&sess, &p, Some(2 * 1024 * 1024)) {
+            Ok(res) => Ok(DiffReadResult {
+                exists: true,
+                content: res.content,
+                resolved_path: p,
+            }),
+            Err(_) => Ok(DiffReadResult {
+                exists: false,
+                content: String::new(),
+                resolved_path: p,
+            }),
+        })
+        .await
+        .map_err(|e| format!("Remote diff read task error: {}", e))?;
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let pb = PathBuf::from(&trimmed);
+        if pb.is_file() {
+            let bytes = std::fs::read(&pb)
+                .map_err(|e| format!("Failed to read local file '{}': {}", trimmed, e))?;
+            Ok(DiffReadResult {
+                exists: true,
+                content: String::from_utf8_lossy(&bytes).to_string(),
+                resolved_path: pb.to_string_lossy().replace('\\', "/"),
+            })
+        } else {
+            Ok(DiffReadResult {
+                exists: false,
+                content: String::new(),
+                resolved_path: pb.to_string_lossy().replace('\\', "/"),
+            })
+        }
+    })
+    .await
+    .map_err(|e| format!("Local diff read task error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn apply_file_with_backup(
+    session: Option<RemoteSessionConfig>,
+    path: String,
+    content: String,
+    create_backup: Option<bool>,
+) -> Result<DiffApplyResult, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Target file path cannot be empty".to_string());
+    }
+    let do_backup = create_backup.unwrap_or(true);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
+        let p = trimmed.clone();
+        return tokio::task::spawn_blocking(move || {
+            let mut backup_created = None;
+            if do_backup {
+                let bak = format!("{}.bak_{}", p, ts);
+                let q_orig = crate::sh_single_quote(&p);
+                let q_bak = crate::sh_single_quote(&bak);
+                let check_and_cp = format!(
+                    "if [ -f {} ]; then cp -p {} {} && echo BACKED_UP; fi",
+                    q_orig, q_orig, q_bak
+                );
+                if let Ok(out) = run_sftp_ssh_cmd(&sess, &check_and_cp, 12) {
+                    if out.contains("BACKED_UP") {
+                        backup_created = Some(bak);
+                    }
+                }
+            }
+            write_sftp_file(&sess, &p, &content)?;
+            Ok(DiffApplyResult {
+                saved_path: p,
+                backup_path: backup_created,
+            })
+        })
+        .await
+        .map_err(|e| format!("Remote diff apply task error: {}", e))?;
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let pb = PathBuf::from(&trimmed);
+        let mut backup_created = None;
+        if do_backup && pb.is_file() {
+            let bak_str = format!("{}.bak_{}", trimmed, ts);
+            let bak_pb = PathBuf::from(&bak_str);
+            std::fs::copy(&pb, &bak_pb)
+                .map_err(|e| format!("Failed creating backup '{}': {}", bak_str, e))?;
+            backup_created = Some(bak_pb.to_string_lossy().replace('\\', "/"));
+        }
+        if let Some(parent) = pb.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&pb, content.as_bytes())
+            .map_err(|e| format!("Failed writing local file '{}': {}", trimmed, e))?;
+        Ok(DiffApplyResult {
+            saved_path: pb.to_string_lossy().replace('\\', "/"),
+            backup_path: backup_created,
+        })
+    })
+    .await
+    .map_err(|e| format!("Local diff apply task error: {}", e))?
+}
+
+
 

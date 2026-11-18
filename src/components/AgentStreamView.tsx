@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, TabCompletionResult } from '../types';
+import { Session, AiConfig, AiSuggestion, AiAttachment, AiSkill, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult } from '../types';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
 import { TerminalContextMenu } from './TerminalContextMenu';
@@ -10,10 +10,12 @@ import { InteractiveTerminal } from './InteractiveTerminal';
 import { TerminalFlowBlock } from './TerminalFlowBlock';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play } from 'lucide-react';
+import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play, Paperclip, Wrench, Zap, X, Image as ImageIcon, FileText } from 'lucide-react';
 import { RemoteStatusBar } from './RemoteStatusBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
+import { getSavedAiSkills, isAiToolsEnabled, setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills';
+import { getKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 
@@ -164,6 +166,54 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const aiBusyRef = useRef<boolean>(false);
   const hasPendingApprovalRef = useRef<boolean>(false);
 
+  // Multimodal Attachments, Diagnostic Tools & Custom Skills state
+  const [pendingAttachments, setPendingAttachments] = useState<AiAttachment[]>([]);
+  const [agentToolsEnabled, setAgentToolsEnabledState] = useState<boolean>(() => isAiToolsEnabled());
+  const [savedSkills, setSavedSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
+  const [skillsPopoverOpen, setSkillsPopoverOpen] = useState<boolean>(false);
+  const attachFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const syncSkills = () => {
+      setSavedSkills(getSavedAiSkills());
+      setAgentToolsEnabledState(isAiToolsEnabled());
+    };
+    window.addEventListener('aiterminal_skills_updated', syncSkills);
+    window.addEventListener('aiterminal_backup_imported', syncSkills);
+    return () => {
+      window.removeEventListener('aiterminal_skills_updated', syncSkills);
+      window.removeEventListener('aiterminal_backup_imported', syncSkills);
+    };
+  }, []);
+
+  const addFileAsAttachment = useCallback((file: File) => {
+    if (file.size > 4 * 1024 * 1024) {
+      return;
+    }
+    const isImg = file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = String(reader.result || '');
+      if (!content) return;
+      setPendingAttachments((prev) => [
+        ...prev,
+        {
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name || (isImg ? 'clipboard_image.png' : 'attachment.txt'),
+          kind: isImg ? 'image' : 'text',
+          content,
+          sizeBytes: file.size,
+          mimeType: file.type || undefined,
+        },
+      ]);
+    };
+    if (isImg) {
+      reader.readAsDataURL(file);
+    } else {
+      reader.readAsText(file);
+    }
+  }, []);
+
   // Interactive full-screen terminal session state (top, htop, watch, vim, less, etc.)
   const [activeInteractiveSession, setActiveInteractiveSession] = useState<{
     id: string;
@@ -205,8 +255,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const userScrolledUpRef = useRef<boolean>(false);
 
-  // Remote terminal login stage ('idle': normal execution; 'need_user': waiting for username; 'need_password': waiting for password; 'authenticating': authenticating)
-  type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'authenticating';
+  // Remote terminal login / setup stage ('idle': normal execution; 'need_user': waiting for username; 'need_password': waiting for password; 'need_setup_input': device setup wizard / confirm dialog; 'authenticating': authenticating)
+  type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'need_setup_input' | 'authenticating';
 
   // Dynamic runtime credentials (supports connecting without credentials initially)
   const MAX_AUTH_RETRIES = 3;
@@ -217,6 +267,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [runtimeUser, setRuntimeUser] = useState<string>(() => (session.user || '').trim());
   const [runtimePassword, setRuntimePassword] = useState<string>(() => session.password || '');
   const [loginPromptStage, setLoginPromptStage] = useState<LoginPromptStage>('idle');
+  const [setupPromptLabel, setSetupPromptLabel] = useState<string>('');
 
   // Command cancellation and connection lock flags
   const isCancellingRef = useRef<boolean>(false);
@@ -331,6 +382,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setIsRemoteSwitch(false);
     setDisconnectReason(null);
     setIsReconnecting(false);
+    setSetupPromptLabel('');
     authRetryCountRef.current = 0;
     authAbortedRef.current = false;
     hasAppendedTimeoutNoticeRef.current = false;
@@ -438,6 +490,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (session.type === 'telnet') {
           invoke('close_telnet_session', { sessionId: session.id }).catch(() => {});
         }
+      };
+    }
+
+    if (session.type === 'serial') {
+      if (!hasConnectedOnceRef.current) {
+        hasConnectedOnceRef.current = true;
+        handleConnectSerialSession(initialUser || '', initialPass || '');
+      }
+      return () => {
+        invoke('close_telnet_session', { sessionId: session.id }).catch(() => {});
       };
     }
 
@@ -609,12 +671,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (isInteractivePasswordPrompt) {
       return (remoteHostname && remoteHostname.includes('密码')) ? '密码: ' : 'Password: ';
     }
+    if (loginPromptStage === 'need_setup_input') {
+      return setupPromptLabel ? `${setupPromptLabel.trim()} ` : '> ';
+    }
     if (loginPromptStage === 'need_user') {
-      return session.type === 'telnet' ? 'login: ' : 'login as: ';
+      if (session.type === 'telnet' || session.type === 'serial') {
+        return setupPromptLabel ? `${setupPromptLabel.trim()} ` : 'Username: ';
+      }
+      return 'login as: ';
     }
     if (loginPromptStage === 'need_password') {
-      if (session.type === 'telnet') {
-        return 'Password: ';
+      if (session.type === 'telnet' || session.type === 'serial') {
+        return setupPromptLabel ? `${setupPromptLabel.trim()} ` : 'Password: ';
       }
       const u = runtimeUser || session.user || 'root';
       const h = hostOverride || remoteHostname || session.host || '127.0.0.1';
@@ -623,7 +691,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (loginPromptStage === 'authenticating') {
       const u = runtimeUser || session.user || 'root';
       const h = hostOverride || remoteHostname || session.host || '127.0.0.1';
-      return session.type === 'telnet' ? 'Password: ' : `${u}@${h}'s password: `;
+      return session.type === 'telnet' || session.type === 'serial'
+        ? setupPromptLabel
+          ? `${setupPromptLabel.trim()} `
+          : '> '
+        : `${u}@${h}'s password: `;
     }
 
     if (session.type !== 'local' && session.connectionStatus !== 'connected') {
@@ -699,14 +771,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [autoReview, setAutoReview] = useState<boolean>(aiConfig.autoReviewResult ?? true);
   const [agentStep, setAgentStep] = useState<number>(1);
 
-  // Mutually exclusive approval modes ('manual' | 'safe' | 'full')
-  const [approvalMode, setApprovalMode] = useState<ApprovalMode>(() => {
-    const saved = localStorage.getItem('aiterminal_approval_mode') as ApprovalMode | null;
-    if (saved === 'safe' || saved === 'full' || saved === 'manual') {
-      return saved;
-    }
-    return localStorage.getItem('aiterminal_auto_approve') === 'true' ? 'full' : 'manual';
-  });
+  // Mutually exclusive approval modes ('manual' | 'safe' | 'full') synchronized with AI Copilot
+  const [approvalMode, setApprovalMode] = useState<ApprovalMode>(() => getApprovalMode());
+  const isActiveViewRef = useRef<boolean>(isActive);
+  isActiveViewRef.current = isActive;
+  const copilotBlockMapRef = useRef<Map<string, { executionReqId: string; command: string; goal: string }>>(new Map());
+  const activeCopilotExecReqRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const onGlobalModeChange = (e: Event) => {
+      const nextMode = (e as CustomEvent<{ mode?: ApprovalMode }>).detail?.mode;
+      if (nextMode === 'manual' || nextMode === 'safe' || nextMode === 'full') {
+        setApprovalMode(nextMode);
+      }
+    };
+    window.addEventListener('aiterminal_approval_mode_changed', onGlobalModeChange);
+    return () => window.removeEventListener('aiterminal_approval_mode_changed', onGlobalModeChange);
+  }, []);
 
   useEffect(() => {
     aiBusyRef.current = isAiThinking || isAiReviewing;
@@ -1387,12 +1468,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     // Hide running status bar immediately on Ctrl+C to prevent stale display
     setShowPendingBar(false);
 
-    if (session.type === 'telnet') {
+    if (session.type === 'telnet' || session.type === 'serial') {
       try {
         await invoke('cancel_system_command', { executionId: blockId });
         await invoke('send_telnet_input', { sessionId: session.id, input: '\x03\r\n' });
       } catch (err) {
-        console.error('Cancel telnet command error:', err);
+        console.error('Cancel device command error:', err);
       }
     } else {
       try {
@@ -1443,6 +1524,131 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }, 1800);
   };
 
+  // Establish persistent Serial Console connection via DeviceSessionManager
+  const handleConnectSerialSession = async (userToUse: string, passToUse: string) => {
+    setIsReconnecting(true);
+    onUpdateSessionStatus?.('connecting');
+    setDisconnectReason(null);
+
+    const remoteSession = {
+      id: session.id,
+      name: session.name,
+      session_type: session.type,
+      host: null,
+      port: null,
+      user: userToUse || null,
+      password: passToUse || null,
+      key_path: null,
+      jump_host: null,
+      serial_port: session.serialPort || 'COM1',
+      baud_rate: session.baudRate || 9600,
+      data_bits: session.dataBits || 8,
+      stop_bits: session.stopBits || 1,
+      parity: session.parity || 'none',
+      flow_control: session.flowControl || 'none',
+      ssh_algorithms: 'legacy',
+    };
+
+    try {
+      const res: any = await invoke('connect_serial_session', {
+        session: remoteSession,
+        language: lang,
+      });
+
+      setIsReconnecting(false);
+
+      if (res?.banner && res.banner.trim()) {
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `serial-banner-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: '',
+              output: res.banner,
+              status: 'info',
+            },
+          },
+        ]);
+      }
+
+      if (res?.is_logged_in) {
+        if (res.prompt) {
+          setRemoteHostname(res.prompt);
+        }
+        onUpdateSessionStatus?.('connected');
+        onUpdateSessionCredentials?.(userToUse, passToUse);
+        setLoginPromptStage('idle');
+        setSetupPromptLabel('');
+        setReconnectTrigger((prev) => prev + 1);
+
+        const targetStr = `${session.serialPort || 'COM1'} @ ${session.baudRate || 9600} bps (${session.dataBits || 8}-${(session.parity || 'none')[0].toUpperCase()}-${session.stopBits || 1})`;
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `serial-connected-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: '',
+              output: `[SERIAL SESSION ESTABLISHED] UART Ready | Target: ${targetStr}`,
+              bannerInfo: {
+                protocol: 'Serial',
+                target: targetStr,
+                hostname: (res.prompt || '').replace(/^[<\[\s]+|[>\]#$:\s]+$/g, '') || session.serialPort || 'COM1',
+                osInfo: 'UART / RS-232 Console',
+                isReconnect: false,
+              },
+              status: 'success',
+            },
+          },
+        ]);
+        scrollToBottom(true);
+      } else {
+        onUpdateSessionStatus?.('connecting');
+        if (res?.needs_password) {
+          setSetupPromptLabel(res.interactive_prompt || 'Password: ');
+          setLoginPromptStage('need_password');
+        } else if (res?.needs_user) {
+          setSetupPromptLabel(res.interactive_prompt || 'Username: ');
+          setLoginPromptStage('need_user');
+        } else {
+          setSetupPromptLabel(
+            res?.interactive_prompt ||
+              'Would you like to enter the initial configuration dialog? [yes/no]: '
+          );
+          setLoginPromptStage('need_setup_input');
+        }
+        scrollToBottom(true);
+        setTimeout(() => {
+          inputRef.current?.focus({ preventScroll: true });
+          setIsInputFocused(true);
+        }, 50);
+      }
+    } catch (err: any) {
+      setIsReconnecting(false);
+      const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+      setLoginPromptStage('idle');
+      setDisconnectReason(errMsg);
+      onUpdateSessionStatus?.('error');
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `serial-err-${Date.now()}`,
+          type: 'command_output',
+          timestamp: Date.now(),
+          data: {
+            command: '',
+            output: `serial: ${errMsg}`,
+            status: 'error',
+          },
+        },
+      ]);
+      scrollToBottom(true);
+    }
+  };
+
   // Establish persistent Telnet connection and read initial banner
   const handleConnectTelnetSession = async (userToUse: string, passToUse: string) => {
     setIsReconnecting(true);
@@ -1465,6 +1671,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
       ssh_algorithms: session.sshAlgorithms || 'legacy',
+      x11_forwarding: Boolean(session.x11Forwarding),
     };
 
     try {
@@ -1515,7 +1722,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               bannerInfo: {
                 protocol: 'Telnet',
                 target: targetStr,
-                hostname: res.prompt || session.host || 'Remote Host',
+                hostname: (res.prompt || '').replace(/^[<\[\s]+|[>\]#$:\s]+$/g, '') || session.host || 'Remote Host',
                 osInfo: 'Telnet Remote Appliance',
                 isReconnect: false,
               },
@@ -1529,10 +1736,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setIsInputFocused(true);
         }, 50);
       } else {
-        // Not logged in yet: maintain 'connecting' status and show interactive login prompt
+        // Not logged in yet: maintain 'connecting' status and show interactive login or setup prompt
         onUpdateSessionStatus?.('connecting');
         if (res?.needs_password) {
+          setSetupPromptLabel(res.interactive_prompt || 'Password: ');
           setLoginPromptStage('need_password');
+        } else if (res?.needs_user) {
+          setSetupPromptLabel(res.interactive_prompt || 'Username: ');
+          setLoginPromptStage('need_user');
+        } else if (res?.interactive_prompt) {
+          setSetupPromptLabel(res.interactive_prompt);
+          setLoginPromptStage('need_setup_input');
         } else {
           setLoginPromptStage('need_user');
         }
@@ -1587,6 +1801,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         stop_bits: session.stopBits || null,
         parity: session.parity || null,
         ssh_algorithms: session.sshAlgorithms || 'legacy',
+      x11_forwarding: Boolean(session.x11Forwarding),
       };
 
       if (session.type === 'ssh') {
@@ -1654,6 +1869,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setBlocks((prev) => [...prev, ...bannerBlocks]);
       } else if (session.type === 'telnet') {
         await handleConnectTelnetSession(userToUse, passToUse);
+        return;
+      } else if (session.type === 'serial') {
+        await handleConnectSerialSession(userToUse, passToUse);
         return;
       } else {
         const res: CommandOutputResult = await invoke('execute_session_command', {
@@ -1887,6 +2105,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         stop_bits: session.stopBits || null,
         parity: session.parity || null,
         ssh_algorithms: session.sshAlgorithms || 'legacy',
+      x11_forwarding: Boolean(session.x11Forwarding),
       };
 
       if (session.type === 'ssh') {
@@ -2114,6 +2333,218 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     return parts.join('\n\n');
   }, [remoteHostname, currentCwd, blocks]);
+
+  // Publish live terminal context snapshot for the AI Copilot Drawer & multi-pane diffing
+  useEffect(() => {
+    const recentText = buildTerminalContextForAi();
+    window.dispatchEvent(
+      new CustomEvent('aiterminal-pane-snapshot', {
+        detail: {
+          sessionId: session.id,
+          recentText,
+        },
+      })
+    );
+  }, [session.id, buildTerminalContextForAi]);
+
+  // Subscribe to real-time asynchronous Serial/Telnet console output, late setup prompts, and prompt discovery
+  useEffect(() => {
+    if (session.type !== 'serial' && session.type !== 'telnet') return;
+
+    let disposed = false;
+    let unlistenOut: (() => void) | null = null;
+    let unlistenNeed: (() => void) | null = null;
+    let unlistenReady: (() => void) | null = null;
+
+    listen<{ session_id: string; lines: string[] }>('device-unsolicited-output', (ev) => {
+      if (disposed) return;
+      const p = ev.payload;
+      if (!p || p.session_id !== session.id || !p.lines || p.lines.length === 0) return;
+      const filteredLines = p.lines.filter((line) => {
+        const t = line.trim();
+        if (!t) return false;
+        return true;
+      });
+      if (filteredLines.length === 0) return;
+      const text = filteredLines.join('\n');
+      setBlocks((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.type === 'command_output' && last.id.startsWith('dev-async-')) {
+          const prevOut = last.data.output || '';
+          const merged = prevOut ? `${prevOut}\n${text}` : text;
+          return [
+            ...prev.slice(0, -1),
+            {
+              ...last,
+              data: {
+                ...last.data,
+                output: merged,
+              },
+            },
+          ];
+        }
+        return [
+          ...prev,
+          {
+            id: `dev-async-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: '',
+              output: text,
+              status: 'info',
+            },
+          },
+        ];
+      });
+      scrollToBottom(true);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenOut = fn;
+        }
+      })
+      .catch(() => {});
+
+    listen<{ session_id: string; id: number; prompt: string; kind: string }>(
+      'device-need-input',
+      (ev) => {
+        if (disposed) return;
+        const p = ev.payload;
+        if (!p || p.session_id !== session.id) return;
+        if (p.kind === 'anykey') {
+          invoke('send_telnet_input', { sessionId: session.id, input: '\r' }).catch(() => {});
+          return;
+        }
+        setSetupPromptLabel(p.prompt);
+        if (p.kind === 'password') {
+          setLoginPromptStage('need_password');
+        } else if (p.kind === 'login') {
+          setLoginPromptStage('need_user');
+        } else {
+          setLoginPromptStage('need_setup_input');
+        }
+        scrollToBottom(true);
+        setTimeout(() => {
+          inputRef.current?.focus({ preventScroll: true });
+          setIsInputFocused(true);
+        }, 40);
+      }
+    )
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenNeed = fn;
+        }
+      })
+      .catch(() => {});
+
+    listen<{ session_id: string; prompt: string }>('device-ready', (ev) => {
+      if (disposed) return;
+      const p = ev.payload;
+      if (!p || p.session_id !== session.id) return;
+      if (p.prompt) {
+        setRemoteHostname(p.prompt);
+      }
+      setLoginPromptStage('idle');
+      setSetupPromptLabel('');
+      onUpdateSessionStatus?.('connected');
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenReady = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlistenOut?.();
+      unlistenNeed?.();
+      unlistenReady?.();
+    };
+  }, [session.id, session.type]);
+
+  const seenCopilotMirrorStepsRef = useRef<Set<string>>(new Set());
+
+  // Mirror commands auto-executed or manually-approved inside AI Copilot Drawer into the terminal stream
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<{
+      step_id?: string;
+      session_id: string;
+      command: string;
+      explanation: string;
+      risk_level: RiskLevel;
+      approval_state: string;
+      exit_code: number;
+      duration_ms: number;
+      output: string;
+    }>('copilot-mirror-terminal-block', (ev) => {
+      if (disposed) return;
+      const payload = ev.payload;
+      if (!payload) return;
+      const matchesSession = payload.session_id
+        ? payload.session_id === session.id
+        : session.type === 'local' && isActiveViewRef.current;
+      if (!matchesSession) return;
+
+      // Idempotency guard: ensure each Copilot execution step is mirrored at most once
+      if (payload.step_id) {
+        if (seenCopilotMirrorStepsRef.current.has(payload.step_id)) {
+          return;
+        }
+        seenCopilotMirrorStepsRef.current.add(payload.step_id);
+      }
+
+      const blockId = `copilot-mirror-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `${blockId}-prompt`,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: payload.command,
+            promptPrefix: `[${t('copilot_cmd_mirror_tag')}] $ `,
+            isAiIntent: false,
+          },
+        },
+        {
+          id: blockId,
+          type: 'command_output',
+          timestamp: Date.now(),
+          data: {
+            command: payload.command,
+            output: payload.output || '',
+            exitCode: payload.exit_code,
+            durationMs: payload.duration_ms,
+            status: payload.exit_code === 0 ? 'success' : 'error',
+          },
+        },
+      ]);
+      scrollToBottom(true);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [session.id, session.type, t]);
 
   // Unified trigger for AI execution review
   const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string) => {
@@ -2424,6 +2855,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
       ssh_algorithms: session.sshAlgorithms || 'legacy',
+      x11_forwarding: Boolean(session.x11Forwarding),
     } : null;
 
     try {
@@ -2506,6 +2938,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
       ssh_algorithms: session.sshAlgorithms || 'legacy',
+      x11_forwarding: Boolean(session.x11Forwarding),
     } : null;
 
     inputRef.current?.blur();
@@ -2576,6 +3009,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
       ssh_algorithms: session.sshAlgorithms || 'legacy',
+      x11_forwarding: Boolean(session.x11Forwarding),
     } : null;
 
     // Record command into internal history stack for Up arrow recall
@@ -2871,6 +3305,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
       }
 
+      if (activeCopilotExecReqRef.current) {
+        const reqId = activeCopilotExecReqRef.current;
+        activeCopilotExecReqRef.current = null;
+        window.dispatchEvent(
+          new CustomEvent('aiterminal-copilot-exec-state', {
+            detail: {
+              executionReqId: reqId,
+              phase: res.exit_code === 0 ? 'completed' : 'error',
+              exitCode: res.exit_code,
+              durationMs: res.duration_ms,
+              outputPreview: stripTerminalEscapes(cleanOutput, false).slice(0, 800),
+            },
+          })
+        );
+      }
+
       // AI review triggered for AI tasks or automated troubleshooting
       // Standard shell commands do not trigger AI review
       if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode)) {
@@ -2913,6 +3363,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         )
       );
       scrollToBottom(true);
+      if (activeCopilotExecReqRef.current) {
+        const reqId = activeCopilotExecReqRef.current;
+        activeCopilotExecReqRef.current = null;
+        window.dispatchEvent(
+          new CustomEvent('aiterminal-copilot-exec-state', {
+            detail: {
+              executionReqId: reqId,
+              phase: 'error',
+              exitCode: 1,
+              outputPreview: errStr.slice(0, 600),
+            },
+          })
+        );
+      }
     } finally {
       clearTimeout(pendingTimer);
       setShowPendingBar(false);
@@ -2960,14 +3424,127 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
+    // Interactive device setup wizard / confirm stage (e.g. Cisco "--- System Configuration Dialog --- [yes/no]:")
+    if (loginPromptStage === 'need_setup_input') {
+      const enteredSetup = (overrideText !== undefined ? overrideText : input).trim();
+      setInput('');
+      const promptPrefix = setupPromptLabel || getFormattedPrompt() || '> ';
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `device-setup-ans-${Date.now()}`,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: enteredSetup,
+            promptPrefix,
+            isAiIntent: false,
+          },
+        },
+      ]);
+      scrollToBottom(true);
+      setLoginPromptStage('authenticating');
+
+      try {
+        const authRes: any = await invoke('send_telnet_login_credential', {
+          sessionId: session.id,
+          inputText: enteredSetup,
+          stage: 'setup',
+          language: lang,
+        });
+
+        if (authRes?.output && authRes.output.trim()) {
+          setBlocks((prev) => [
+            ...prev,
+            {
+              id: `device-setup-out-${Date.now()}`,
+              type: 'command_output',
+              timestamp: Date.now(),
+              data: {
+                command: '',
+                output: authRes.output,
+                status: 'info',
+              },
+            },
+          ]);
+        }
+
+        if (authRes?.is_logged_in) {
+          if (authRes.prompt) {
+            setRemoteHostname(authRes.prompt);
+          }
+          onUpdateSessionStatus?.('connected');
+          setLoginPromptStage('idle');
+          setSetupPromptLabel('');
+          setReconnectTrigger((prev) => prev + 1);
+
+          const isSerial = session.type === 'serial';
+          const targetStr = isSerial
+            ? `${session.serialPort || 'COM1'} @ ${session.baudRate || 9600} bps (${session.dataBits || 8}-${(session.parity || 'none')[0].toUpperCase()}-${session.stopBits || 1})`
+            : `${session.host || '127.0.0.1'}:${session.port || 23}`;
+          setBlocks((prev) => [
+            ...prev,
+            {
+              id: `device-ready-${Date.now()}`,
+              type: 'command_output',
+              timestamp: Date.now(),
+              data: {
+                command: '',
+                output: `[${isSerial ? 'SERIAL' : 'TELNET'} SESSION ESTABLISHED] Ready | Target: ${targetStr}`,
+                bannerInfo: {
+                  protocol: isSerial ? 'Serial' : 'Telnet',
+                  target: targetStr,
+                  hostname: (authRes.prompt || '').replace(/^[<\[\s]+|[>\]#$:\s]+$/g, '') || (isSerial ? session.serialPort || 'COM1' : session.host || 'Switch'),
+                  osInfo: isSerial ? 'UART / RS-232 Console' : 'Telnet Remote Appliance',
+                  isReconnect: false,
+                },
+                status: 'success',
+              },
+            },
+          ]);
+          scrollToBottom(true);
+        } else if (authRes?.needs_password) {
+          setSetupPromptLabel(authRes.interactive_prompt || 'Password: ');
+          setLoginPromptStage('need_password');
+        } else if (authRes?.interactive_prompt) {
+          setSetupPromptLabel(authRes.interactive_prompt);
+          setLoginPromptStage('need_setup_input');
+        } else {
+          // Allow user to continue typing or press Enter to wake prompt
+          setLoginPromptStage('need_setup_input');
+        }
+        setTimeout(() => {
+          inputRef.current?.focus({ preventScroll: true });
+          setIsInputFocused(true);
+        }, 50);
+      } catch (err: any) {
+        const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `device-setup-err-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: '',
+              output: errMsg,
+              status: 'error',
+            },
+          },
+        ]);
+        setLoginPromptStage('need_setup_input');
+      }
+      return;
+    }
+
     // Interactive login: username input stage
     if (loginPromptStage === 'need_user') {
       const enteredUser = (overrideText !== undefined ? overrideText : input).trim();
-      if (!enteredUser && session.type !== 'telnet') return;
+      if (!enteredUser && session.type !== 'telnet' && session.type !== 'serial') return;
       setInput('');
       setRuntimeUser(enteredUser);
 
-      if (session.type === 'telnet') {
+      if (session.type === 'telnet' || session.type === 'serial') {
         const promptPrefix = getFormattedPrompt() || 'login: ';
         setBlocks((prev) => [
           ...prev,
@@ -3041,7 +3618,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             ]);
             scrollToBottom(true);
           } else if (authRes?.needs_password) {
+            setSetupPromptLabel(authRes.interactive_prompt || 'Password: ');
             setLoginPromptStage('need_password');
+            setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+          } else if (authRes?.interactive_prompt) {
+            setSetupPromptLabel(authRes.interactive_prompt);
+            setLoginPromptStage('need_setup_input');
             setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
           } else if (authRes?.error) {
             setBlocks((prev) => [
@@ -3116,7 +3698,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setInput('');
       authAbortedRef.current = false;
 
-      if (session.type === 'telnet') {
+      if (session.type === 'telnet' || session.type === 'serial') {
         const promptPrefix = getFormattedPrompt() || 'Password: ';
         setBlocks((prev) => [
           ...prev,
@@ -3168,10 +3750,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             authRetryCountRef.current = 0;
             authAbortedRef.current = false;
             setLoginPromptStage('idle');
+            setSetupPromptLabel('');
             setReconnectTrigger((prev) => prev + 1);
 
+            const isSerial = session.type === 'serial';
             const userStr = runtimeUser || session.user;
-            const targetStr = `${userStr ? `${userStr}@` : ''}${session.host || '127.0.0.1'}:${session.port || 23}`;
+            const targetStr = isSerial
+              ? `${session.serialPort || 'COM1'} @ ${session.baudRate || 9600} bps (${session.dataBits || 8}-${(session.parity || 'none')[0].toUpperCase()}-${session.stopBits || 1})`
+              : `${userStr ? `${userStr}@` : ''}${session.host || '127.0.0.1'}:${session.port || 23}`;
             setBlocks((prev) => [
               ...prev,
               {
@@ -3180,12 +3766,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 timestamp: Date.now(),
                 data: {
                   command: '',
-                  output: `[TELNET SESSION ESTABLISHED] Remote terminal session ready | Target: ${targetStr}`,
+                  output: `[${isSerial ? 'SERIAL' : 'TELNET'} SESSION ESTABLISHED] Remote terminal session ready | Target: ${targetStr}`,
                   bannerInfo: {
-                    protocol: 'Telnet',
+                    protocol: isSerial ? 'Serial' : 'Telnet',
                     target: targetStr,
-                    hostname: authRes.prompt || session.host || 'Remote Host',
-                    osInfo: 'Telnet Remote Appliance',
+                    hostname: (authRes.prompt || '').replace(/^[<\[\s]+|[>\]#$:\s]+$/g, '') || (isSerial ? session.serialPort || 'COM1' : session.host || 'Remote Host'),
+                    osInfo: isSerial ? 'UART / RS-232 Console' : 'Telnet Remote Appliance',
                     isReconnect: false,
                   },
                   status: 'success',
@@ -3193,6 +3779,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               },
             ]);
             scrollToBottom(true);
+          } else if (authRes?.interactive_prompt && !authRes?.needs_password) {
+            setSetupPromptLabel(authRes.interactive_prompt);
+            setLoginPromptStage('need_setup_input');
+            setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
           } else {
             authRetryCountRef.current += 1;
             if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
@@ -3414,7 +4004,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     // Reset user scroll lock when executing new command
     userScrolledUpRef.current = false;
 
-    // Advance prompt line on empty Enter key press
+    // Advance prompt line on empty Enter key press (and send wakeup CR on Serial / Telnet consoles)
     if (!raw) {
       setInput('');
       if (inputRef.current) {
@@ -3434,6 +4024,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           },
         },
       ]);
+      // Only transmit a raw wakeup CR over Serial when no device prompt has been discovered yet;
+      // once the device prompt is active, advancing locally avoids echoing a redundant white prompt line.
+      if (session.type === 'serial' && !remoteHostname) {
+        invoke('send_telnet_input', { sessionId: session.id, input: '\r' }).catch(() => {});
+      }
       scrollToBottom(true);
       return;
     }
@@ -3461,10 +4056,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     }
 
-    // Support @ai /ai and ? in all modes (Shell and Agent); in Agent mode, natural language is auto-detected
-    const isExplicitAi = /^[@\/]ai(?:\s|$)/i.test(raw) || /^\?\s+/i.test(raw);
+    // Resolve custom `/slash-skill` trigger if present
+    const { skill: matchedSkill, remainingPrompt: skillStrippedPrompt } = resolveSlashSkillFromInput(
+      raw,
+      savedSkills
+    );
+
+    // Support @ai /ai, ?, /slash-skills, and pending multimodal attachments
+    const isExplicitAi = /^[@\/]ai(?:\s|$)/i.test(raw) || /^\?\s+/i.test(raw) || Boolean(matchedSkill) || (isAgentActive && pendingAttachments.length > 0);
     const hasChinese = /[\u4e00-\u9fa5]/.test(raw);
-    const isNaturalQuestion = hasChinese || isAiIntent(raw, session.type, isSwitch);
+    const isNaturalQuestion = isAgentActive && (hasChinese || isAiIntent(raw, session.type, isSwitch));
     const isAi = forceAi || isExplicitAi || isNaturalQuestion;
 
     // Network Switch (Telnet / Serial / Switch SSH) inquiry command ending with '?' or '？'
@@ -3472,10 +4073,26 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (!isAi && isSwitch && (raw.endsWith('?') || raw.endsWith('？'))) {
       if (isProbingHelpRef.current) return;
       isProbingHelpRef.current = true;
+      const helpBlockId = `switch-help-out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      runningExecutionIdRef.current = helpBlockId;
+      isCancellingRef.current = false;
+      setIsExecuting(true);
+
       setBlocks((prev) => {
         const last = prev[prev.length - 1];
+        const outBlock: StreamBlock = {
+          id: helpBlockId,
+          type: 'command_output',
+          timestamp: Date.now(),
+          data: {
+            command: raw,
+            promptPrefix: promptSnapshot,
+            output: '',
+            status: 'running',
+          },
+        };
         if (last && last.type === 'user_prompt' && last.data.promptText === raw) {
-          return prev;
+          return [...prev, outBlock];
         }
         return [
           ...prev,
@@ -3489,6 +4106,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               isAiIntent: false,
             },
           },
+          outBlock,
         ];
       });
       scrollToBottom(true);
@@ -3497,28 +4115,46 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const helpOutput: string = await invoke('probe_switch_help', {
           sessionId: session.id,
           currentInput: raw,
+          executionId: helpBlockId,
         });
 
-        if (helpOutput && helpOutput.trim()) {
-          const isHelpError = isCommandNotFoundOutput(helpOutput) || helpOutput.includes('% Invalid input') || helpOutput.includes('% Ambiguous') || helpOutput.includes('% Unrecognized');
-          setBlocks((prev) => [
-            ...prev,
-            {
-              id: `switch-help-out-${Date.now()}`,
-              type: 'command_output',
-              timestamp: Date.now(),
-              data: {
-                command: raw,
-                promptPrefix: promptSnapshot,
-                output: helpOutput,
-                status: isHelpError ? 'error' : 'info',
-              },
-            },
-          ]);
-          scrollToBottom(true);
+        const cleanedFinal = (helpOutput || '')
+          .split('\n')
+          .map((l) => cleanPagerLine(l))
+          .filter((l) => {
+            const t = l.trim();
+            return t !== '^C' && !t.startsWith('^C') && !isPagerMarker(t);
+          })
+          .join('\n')
+          .trimEnd();
+
+        if (cleanedFinal.trim()) {
+          const isHelpError =
+            isCommandNotFoundOutput(cleanedFinal) ||
+            cleanedFinal.includes('% Invalid input') ||
+            cleanedFinal.includes('% Ambiguous') ||
+            cleanedFinal.includes('% Unrecognized');
+          setBlocks((prev) =>
+            prev.map((b) =>
+              b.id === helpBlockId
+                ? {
+                    ...b,
+                    data: {
+                      ...b.data,
+                      output: cleanedFinal,
+                      status: isHelpError ? 'error' : 'info',
+                    },
+                  }
+                : b
+            )
+          );
+        } else {
+          setBlocks((prev) => prev.filter((b) => b.id !== helpBlockId || Boolean(b.data.output?.trim())));
         }
+        scrollToBottom(true);
       } catch (err) {
         console.error('Probe switch help error on submit:', err);
+        setBlocks((prev) => prev.filter((b) => b.id !== helpBlockId));
         const errMsg = String(err);
         if (errMsg.includes('disconnected') || errMsg.includes('closed') || errMsg.includes('timed out')) {
           onUpdateSessionStatus?.('error');
@@ -3527,12 +4163,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       } finally {
         isProbingHelpRef.current = false;
+        runningExecutionIdRef.current = null;
+        isCancellingRef.current = false;
+        setHasPagerTriggered(false);
+        setIsExecuting(false);
       }
       return;
     }
 
-    // Strip @ai, /ai or ? prefix for actual AI reasoning
-    const cleanPrompt = raw.replace(/^[@\/]ai\s*/i, '').replace(/^\?\s*/i, '').trim();
+    // Strip @ai, /ai, ? or matched /skill prefix for actual AI reasoning
+    const baseCleanPrompt = matchedSkill
+      ? skillStrippedPrompt
+      : raw.replace(/^[@\/]ai\s*/i, '').replace(/^\?\s*/i, '').trim();
+    const cleanPrompt = baseCleanPrompt;
+    const attachmentsSnapshot = isAi ? [...pendingAttachments] : [];
+    if (isAi && pendingAttachments.length > 0) {
+      setPendingAttachments([]);
+    }
 
     // 1. Render prompt line snapshot in stream
     setBlocks((prev) => [
@@ -3542,7 +4189,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         type: 'user_prompt',
         timestamp: Date.now(),
         data: {
-          promptText: raw,
+          promptText:
+            attachmentsSnapshot.length > 0
+              ? `${raw} [${attachmentsSnapshot.map((a) => `📎 ${a.name}`).join(', ')}]`
+              : raw,
           promptPrefix: promptSnapshot,
           isAiIntent: isAi,
         },
@@ -3567,16 +4217,59 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const promptToSend = masker ? masker.mask(promptToProcess) : promptToProcess;
         const terminalContext = buildTerminalContextForAi();
         const contextToSend = masker ? masker.mask(terminalContext) : terminalContext;
+        const attachmentsToSend = attachmentsSnapshot.map((att) => ({
+          name: att.name,
+          kind: att.kind,
+          content: att.kind === 'text' && masker ? masker.mask(att.content) : att.content,
+          mime_type: att.mimeType || null,
+        }));
+        const effectiveSystemPrompt = [
+          aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : '',
+          matchedSkill ? `[ACTIVE OPERATIONAL SKILL: ${matchedSkill.name}]\n${matchedSkill.instructions}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
 
+        const sessionContextPayload =
+          session.type !== 'local'
+            ? {
+                id: session.id,
+                name: session.name,
+                session_type: session.type,
+                host: session.host || null,
+                port: session.port || null,
+                user: runtimeUser || session.user || null,
+                password: runtimePassword || session.password || null,
+                key_path: session.keyPath || null,
+                jump_host: session.jumpHost || null,
+                serial_port: session.serialPort || null,
+                baud_rate: session.baudRate || null,
+                data_bits: session.dataBits || null,
+                stop_bits: session.stopBits || null,
+                parity: session.parity || null,
+                flow_control: session.flowControl || null,
+                ssh_algorithms: session.sshAlgorithms || 'legacy',
+      x11_forwarding: Boolean(session.x11Forwarding),
+              }
+            : null;
+
+        const kbCfg = getKbConfig();
         const rawSug: AiSuggestion = await invoke('ask_ai', {
           prompt: promptToSend,
           context: contextToSend,
           apiKey: aiConfig.apiKey ? aiConfig.apiKey.trim() : null,
           baseUrl: aiConfig.baseUrl ? aiConfig.baseUrl.trim() : null,
           model: aiConfig.model ? aiConfig.model.trim() : null,
-          systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
+          systemPrompt: effectiveSystemPrompt || null,
           environment: getEnvironmentDescription(),
           language: lang,
+          attachments: attachmentsToSend.length > 0 ? attachmentsToSend : null,
+          toolsEnabled: agentToolsEnabled,
+          matchedSkill: matchedSkill ? matchedSkill.slashCommand : null,
+          sessionContext: sessionContextPayload,
+          kbSources: kbCfg.sources,
+          kbEnabled: kbCfg.enabled,
+          mcpServers: getSavedMcpServers(),
         });
 
         if (thinkingToken !== aiOperationTokenRef.current) return;
@@ -3687,11 +4380,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     };
   }, [session.id]);
 
-  // Switch approval mode ('manual' | 'safe' | 'full')
+  // Switch approval mode ('manual' | 'safe' | 'full') and broadcast globally
   const handleSetApprovalMode = (mode: ApprovalMode) => {
     setApprovalMode(mode);
-    localStorage.setItem('aiterminal_approval_mode', mode);
-    localStorage.setItem('aiterminal_auto_approve', mode === 'full' ? 'true' : 'false');
+    setGlobalApprovalMode(mode);
   };
 
   // Format completion candidates into neatly aligned multi-column text
@@ -3796,6 +4488,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         stop_bits: session.stopBits || null,
         parity: session.parity || null,
         ssh_algorithms: session.sshAlgorithms || 'legacy',
+      x11_forwarding: Boolean(session.x11Forwarding),
       } : null;
 
       const res: TabCompletionResult = await invoke('get_tab_completions', {
@@ -3992,14 +4685,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return bestIdx;
   };
 
-  // Probes network switch help text on '?' key press and renders output while preserving user input
+  // Probes network switch help text on '?' key press with real-time chunk streaming and full `--More--` pagination
   const handleSwitchHelpPress = async () => {
     if (isProbingHelpRef.current) return;
     isProbingHelpRef.current = true;
     const currentInput = input;
+    const helpCmd = `${currentInput}?`;
     const promptSnapshot = getFormattedPrompt();
+    const helpBlockId = `switch-help-out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    // Insert user prompt line showing `<switch> cmd?`
+    runningExecutionIdRef.current = helpBlockId;
+    isCancellingRef.current = false;
+    setIsExecuting(true);
+
+    // Immediately insert prompt line `<switch> cmd?` and streaming output block
     setBlocks((prev) => [
       ...prev,
       {
@@ -4007,9 +4706,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         type: 'user_prompt',
         timestamp: Date.now(),
         data: {
-          promptText: `${currentInput}?`,
+          promptText: helpCmd,
           promptPrefix: promptSnapshot,
           isAiIntent: false,
+        },
+      },
+      {
+        id: helpBlockId,
+        type: 'command_output',
+        timestamp: Date.now(),
+        data: {
+          command: helpCmd,
+          promptPrefix: promptSnapshot,
+          output: '',
+          status: 'running',
         },
       },
     ]);
@@ -4018,37 +4728,55 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     try {
       const helpOutput: string = await invoke('probe_switch_help', {
         sessionId: session.id,
-        currentInput: `${currentInput}?`,
+        currentInput: helpCmd,
+        executionId: helpBlockId,
       });
 
-      if (helpOutput && helpOutput.trim()) {
-        setBlocks((prev) => [
-          ...prev,
-          {
-            id: `switch-help-out-${Date.now()}`,
-            type: 'command_output',
-            timestamp: Date.now(),
-            data: {
-              command: `${currentInput}?`,
-              promptPrefix: promptSnapshot,
-              output: helpOutput,
-              status: 'info',
-            },
-          },
-        ]);
-        scrollToBottom(true);
+      const cleanedFinal = (helpOutput || '')
+        .split('\n')
+        .map((l) => cleanPagerLine(l))
+        .filter((l) => {
+          const t = l.trim();
+          return t !== '^C' && !t.startsWith('^C') && !isPagerMarker(t);
+        })
+        .join('\n')
+        .trimEnd();
+
+      if (cleanedFinal.trim()) {
+        setBlocks((prev) =>
+          prev.map((b) =>
+            b.id === helpBlockId
+              ? {
+                  ...b,
+                  data: {
+                    ...b.data,
+                    output: cleanedFinal,
+                    status: 'info',
+                  },
+                }
+              : b
+          )
+        );
+      } else {
+        setBlocks((prev) => prev.filter((b) => b.id !== helpBlockId || Boolean(b.data.output?.trim())));
       }
+      scrollToBottom(true);
     } catch (err) {
       console.error('Probe switch help error:', err);
+      setBlocks((prev) => prev.filter((b) => b.id !== helpBlockId));
     } finally {
       isProbingHelpRef.current = false;
+      runningExecutionIdRef.current = null;
+      isCancellingRef.current = false;
+      setHasPagerTriggered(false);
+      setIsExecuting(false);
       // Keep user's typed command in the input box so they can continue typing seamlessly
       setTimeout(() => {
         inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
+        setIsInputFocused(true);
         const pos = currentInput.length;
         inputRef.current?.setSelectionRange(pos, pos);
-      }, 30);
+      }, 20);
     }
   };
 
@@ -4376,6 +5104,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       )
     );
 
+    const copilotMeta = copilotBlockMapRef.current.get(blockId);
+    if (copilotMeta) {
+      activeCopilotExecReqRef.current = copilotMeta.executionReqId;
+      window.dispatchEvent(
+        new CustomEvent('aiterminal-copilot-exec-state', {
+          detail: {
+            executionReqId: copilotMeta.executionReqId,
+            blockId,
+            phase: 'executing',
+          },
+        })
+      );
+    }
+
     // AI-triggered execution with post-run review and diagnostics
     executeCommand(cmd, goal, true);
   };
@@ -4395,9 +5137,128 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           : b
       )
     );
+    const copilotMeta = copilotBlockMapRef.current.get(blockId);
+    if (copilotMeta) {
+      window.dispatchEvent(
+        new CustomEvent('aiterminal-copilot-exec-state', {
+          detail: {
+            executionReqId: copilotMeta.executionReqId,
+            blockId,
+            phase: 'rejected',
+          },
+        })
+      );
+    }
     inputRef.current?.focus({ preventScroll: true });
     setIsInputFocused(true);
   };
+
+  // Handle AI Copilot command submission & approval decision synchronization
+  const copilotSubmitHandlerRef = useRef<(detail: any) => void>(() => {});
+  copilotSubmitHandlerRef.current = (detail: {
+    executionReqId: string;
+    targetSessionId: string;
+    command: string;
+    explanation: string;
+    riskLevel: RiskLevel;
+    riskReason?: string;
+    handled?: boolean;
+  }) => {
+    if (!detail || detail.targetSessionId !== session.id || !isActiveViewRef.current) return;
+    if (isInputDisabled) return;
+
+    detail.handled = true;
+    const approvalBlockId = `copilot-approval-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const goalText = detail.explanation || detail.command;
+    copilotBlockMapRef.current.set(approvalBlockId, {
+      executionReqId: detail.executionReqId,
+      command: detail.command,
+      goal: goalText,
+    });
+
+    const sug: AiSuggestion = {
+      prompt: goalText,
+      command: detail.command,
+      explanation: detail.explanation,
+      risk_level: detail.riskLevel,
+      risk_reason: detail.riskReason,
+    };
+
+    const promptSnapshot = getFormattedPrompt();
+    setBlocks((prev) => [
+      ...prev,
+      {
+        id: `copilot-prompt-${Date.now()}`,
+        type: 'user_prompt',
+        timestamp: Date.now(),
+        data: {
+          promptText: `[AI Copilot] ${detail.command}`,
+          promptPrefix: promptSnapshot,
+          isAiIntent: true,
+        },
+      },
+      {
+        id: approvalBlockId,
+        type: 'ai_approval',
+        timestamp: Date.now(),
+        data: {
+          suggestion: sug,
+          goal: goalText,
+          status: 'pending',
+        },
+      },
+    ]);
+    scrollToBottom(true);
+
+    const initialPhase =
+      approvalMode === 'full' && detail.riskLevel !== 'critical'
+        ? 'auto_approved_full'
+        : approvalMode === 'safe' && detail.riskLevel === 'safe'
+        ? 'auto_approved_safe'
+        : 'waiting_approval';
+
+    window.dispatchEvent(
+      new CustomEvent('aiterminal-copilot-exec-state', {
+        detail: {
+          executionReqId: detail.executionReqId,
+          handledBy: 'stream',
+          blockId: approvalBlockId,
+          phase: initialPhase,
+          approvalMode,
+        },
+      })
+    );
+  };
+
+  const copilotDecisionHandlerRef = useRef<(detail: any) => void>(() => {});
+  copilotDecisionHandlerRef.current = (detail: {
+    blockId?: string;
+    decision?: 'approve' | 'reject';
+  }) => {
+    if (!detail?.blockId) return;
+    const meta = copilotBlockMapRef.current.get(detail.blockId);
+    if (!meta) return;
+    if (detail.decision === 'approve') {
+      handleApproveBlock(detail.blockId, meta.command, meta.goal);
+    } else if (detail.decision === 'reject') {
+      handleCancelBlock(detail.blockId);
+    }
+  };
+
+  useEffect(() => {
+    const onCopilotSubmit = (e: Event) => {
+      copilotSubmitHandlerRef.current((e as CustomEvent).detail);
+    };
+    const onCopilotDecision = (e: Event) => {
+      copilotDecisionHandlerRef.current((e as CustomEvent).detail);
+    };
+    window.addEventListener('aiterminal-copilot-submit-command', onCopilotSubmit);
+    window.addEventListener('aiterminal-copilot-decision', onCopilotDecision);
+    return () => {
+      window.removeEventListener('aiterminal-copilot-submit-command', onCopilotSubmit);
+      window.removeEventListener('aiterminal-copilot-decision', onCopilotDecision);
+    };
+  }, [session.id]);
 
   // Clear terminal stream history
   const handleClearHistory = () => {
@@ -4490,6 +5351,21 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               readOnly={isInputDisabled}
               onFocus={() => setIsInputFocused(true)}
               onBlur={() => setIsInputFocused(false)}
+              onPaste={(e) => {
+                if (!isAgentActive || isInputDisabled) return;
+                const items = e.clipboardData?.items;
+                if (!items) return;
+                for (let i = 0; i < items.length; i++) {
+                  if (items[i].type.startsWith('image/')) {
+                    const imgFile = items[i].getAsFile();
+                    if (imgFile) {
+                      e.preventDefault();
+                      addFileAsAttachment(imgFile);
+                      return;
+                    }
+                  }
+                }
+              }}
               onChange={(e) => {
                 if (isInputDisabled) return;
                 setInput(e.target.value);
@@ -4508,7 +5384,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
               }`}
               placeholder={
-                loginPromptStage === 'authenticating'
+                loginPromptStage === 'authenticating' || loginPromptStage === 'need_setup_input'
                   ? ''
                   : loginPromptStage === 'need_user'
                   ? t('input_placeholder_user')
@@ -4542,7 +5418,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               spellCheck={false}
             />
             {/* Dedicated hardware-accelerated blinking terminal cursor bar when input is empty and focused */}
-            {input === '' && !isInputDisabled && isInputFocused && !isSubshellPasswordPrompt && !interactivePromptInfo?.type && loginPromptStage === 'idle' && (
+            {input === '' && !isInputDisabled && isInputFocused && !isSubshellPasswordPrompt && !interactivePromptInfo?.type && (loginPromptStage === 'idle' || loginPromptStage === 'need_setup_input' || loginPromptStage === 'need_user') && (
               <span
                 className="absolute left-0 top-[2px] w-[2px] h-[15px] bg-cyan-400 terminal-cursor-blink pointer-events-none select-none z-10 shadow-[0_0_4px_rgba(6,182,212,0.8)]"
                 aria-hidden="true"
@@ -4898,6 +5774,42 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </div>
         )}
 
+        {/* Pending Multimodal Attachment Chips (Logs / Configs / Screenshots) */}
+        {pendingAttachments.length > 0 && (
+          <div className="flex items-center flex-wrap gap-1.5 py-1.5 px-2 my-1 rounded-lg bg-[#0d1424] border border-indigo-500/40 text-xs select-none">
+            {pendingAttachments.map((att) => (
+              <span
+                key={att.id}
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200 font-mono text-[11px]"
+              >
+                {att.kind === 'image' ? (
+                  <ImageIcon className="w-3 h-3 text-cyan-400" />
+                ) : (
+                  <FileText className="w-3 h-3 text-indigo-400" />
+                )}
+                <span className="truncate max-w-[160px]">{att.name}</span>
+                <span className="text-[10px] text-slate-500">
+                  ({Math.max(1, Math.round(att.sizeBytes / 1024))}KB)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))}
+                  className="text-slate-400 hover:text-rose-400 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+            <button
+              type="button"
+              onClick={() => setPendingAttachments([])}
+              className="text-[10px] text-slate-400 hover:text-rose-300 px-1.5 cursor-pointer"
+            >
+              {t('ai_clear_attachments')}
+            </button>
+          </div>
+        )}
+
         {/* Unified Native command line input */}
         {renderCommandLineInput()}
       </div>
@@ -4987,6 +5899,57 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           runtimeUser={runtimeUser}
           runtimePassword={runtimePassword}
         />
+      )}
+
+      {/* Floating Custom Skills Quick Picker Popover */}
+      {skillsPopoverOpen && isAgentActive && (
+        <div
+          className="absolute bottom-8 right-6 z-50 w-72 rounded-xl bg-[#0d1424]/98 border border-slate-700/90 shadow-2xl p-2 space-y-1 text-xs backdrop-blur-md select-none"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="px-2 py-1 flex items-center justify-between border-b border-slate-800">
+            <span className="font-semibold text-indigo-300 flex items-center gap-1.5">
+              <Zap className="w-3.5 h-3.5 text-amber-400" />
+              <span>{t('ai_skills_tab')}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setSkillsPopoverOpen(false)}
+              className="text-slate-400 hover:text-slate-200 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="max-h-52 overflow-y-auto space-y-1 py-0.5">
+            {savedSkills
+              .filter((s) => s.enabled)
+              .map((skill) => (
+                <button
+                  key={skill.id}
+                  type="button"
+                  onClick={() => {
+                    setInput((prev) =>
+                      prev.trim()
+                        ? `${skill.slashCommand} ${prev.replace(/^\/[a-zA-Z0-9_-]+\s*/, '')}`
+                        : `${skill.slashCommand} `
+                    );
+                    setSkillsPopoverOpen(false);
+                    setTimeout(() => {
+                      inputRef.current?.focus({ preventScroll: true });
+                      setIsInputFocused(true);
+                    }, 20);
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded-lg hover:bg-slate-800/90 text-left flex flex-col gap-0.5 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between">
+                    <code className="text-[11px] font-mono text-indigo-300 font-semibold">{skill.slashCommand}</code>
+                    <span className="text-[10px] text-slate-500 uppercase">{skill.scope}</span>
+                  </div>
+                  <span className="text-[11px] text-slate-300 truncate">{skill.name}</span>
+                </button>
+              ))}
+          </div>
+        </div>
       )}
 
       {/* Slim bottom status bar (28px) */}
@@ -5079,6 +6042,75 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 <span>{t('approval_full_short')}</span>
               </button>
             </div>
+          )}
+
+          {isAgentActive && (
+            <>
+              <input
+                ref={attachFileInputRef}
+                type="file"
+                multiple
+                accept=".log,.txt,.conf,.cfg,.yaml,.yml,.json,.toml,.ini,.sh,.ps1,.py,.md,.csv,.xml,image/*"
+                onChange={(e) => {
+                  const files = Array.from(e.target.files || []);
+                  files.forEach((f) => addFileAsAttachment(f));
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => attachFileInputRef.current?.click()}
+                className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                  pendingAttachments.length > 0
+                    ? 'bg-indigo-600 text-white border-indigo-500 font-semibold'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-indigo-500/50'
+                }`}
+                title={t('ai_attach_tip')}
+              >
+                <Paperclip className="w-2.5 h-2.5 text-indigo-400" />
+                <span>
+                  {t('ai_attach_btn')}
+                  {pendingAttachments.length > 0 ? ` (${pendingAttachments.length})` : ''}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !agentToolsEnabled;
+                  setAgentToolsEnabledState(next);
+                  setAiToolsEnabled(next);
+                }}
+                className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                  agentToolsEnabled
+                    ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
+                    : 'bg-slate-900 border-slate-800 text-slate-500'
+                }`}
+                title={t('ai_tools_tip')}
+              >
+                <Wrench className="w-2.5 h-2.5" />
+                <span>
+                  {t('ai_tools_label')}: {agentToolsEnabled ? t('status_on') : t('status_off')}
+                </span>
+              </button>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setSkillsPopoverOpen((prev) => !prev)}
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                    skillsPopoverOpen
+                      ? 'bg-indigo-600 text-white border-indigo-500'
+                      : 'bg-slate-900 border-slate-800 text-indigo-300 hover:border-indigo-500/50'
+                  }`}
+                  title={t('ai_skills_tip')}
+                >
+                  <Zap className="w-2.5 h-2.5 text-amber-400" />
+                  <span>{t('ai_skills_btn')}</span>
+                </button>
+              </div>
+            </>
           )}
 
           {isAgentActive && (

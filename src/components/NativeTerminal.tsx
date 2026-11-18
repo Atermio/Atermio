@@ -51,6 +51,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   const startPtySessionRef = useRef<((u?: string) => Promise<void>) | null>(null);
   const zmodemHandlerRef = useRef<ZmodemHandler | null>(null);
   const [zmodemState, setZmodemState] = useState<ZmodemTransferState | null>(null);
+  const [serialDtr, setSerialDtr] = useState<boolean>(true);
+  const [serialRts, setSerialRts] = useState<boolean>(true);
 
   // Sync theme changes
   useEffect(() => {
@@ -274,6 +276,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       const u2 = await listen<any>(`pty-exit-${ptyId}`, (event) => {
         if (disposed) return;
         setIsConnected(false);
+        onUpdateSessionStatusRef.current?.('disconnected');
         const code = typeof event.payload === 'number' ? event.payload : (event.payload?.exit_code ?? 0);
         term.write(`\r\n\x1b[33m[Process exited with code ${code}. Press Enter to reconnect]\x1b[0m\r\n`);
       });
@@ -300,7 +303,9 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         data_bits: sess.dataBits || null,
         stop_bits: sess.stopBits || null,
         parity: sess.parity || null,
+        flow_control: sess.flowControl || 'none',
         ssh_algorithms: sess.sshAlgorithms || 'legacy',
+        x11_forwarding: Boolean(sess.x11Forwarding),
       } : null;
 
       try {
@@ -425,6 +430,53 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
               )}
             </span>
           </div>
+        </div>
+      )}
+
+      {/* Hardware UART Control Pill (Break / DTR / RTS) for Serial Console */}
+      {session.type === 'serial' && isConnected && (
+        <div className="absolute top-2 right-4 z-30 px-2.5 py-1 bg-[#0b1120]/90 border border-slate-700/80 rounded-lg text-[11px] font-mono shadow-lg flex items-center gap-1.5 backdrop-blur-sm select-none">
+          <span className="text-rose-400 font-semibold">
+            {session.serialPort || 'COM1'}@{session.baudRate || 9600}
+          </span>
+          <button
+            type="button"
+            onClick={() => invoke('send_serial_break', { id: ptyIdRef.current, durationMs: 250 }).catch(() => {})}
+            className="px-1.5 py-0.5 rounded bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-300 cursor-pointer transition-colors"
+            title={t('serial_break_tip')}
+          >
+            {t('serial_break_btn')}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !serialDtr;
+              setSerialDtr(next);
+              invoke('set_serial_dtr_rts', { id: ptyIdRef.current, dtr: next, rts: null }).catch(() => {});
+            }}
+            className={`px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
+              serialDtr
+                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                : 'bg-slate-800 border-slate-700 text-slate-500'
+            }`}
+          >
+            {t('serial_dtr_label')}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !serialRts;
+              setSerialRts(next);
+              invoke('set_serial_dtr_rts', { id: ptyIdRef.current, dtr: null, rts: next }).catch(() => {});
+            }}
+            className={`px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
+              serialRts
+                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                : 'bg-slate-800 border-slate-700 text-slate-500'
+            }`}
+          >
+            {t('serial_rts_label')}
+          </button>
         </div>
       )}
 

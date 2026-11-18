@@ -200,8 +200,12 @@ fn classify_suffix(line: &str) -> Option<ScreenState> {
     }
     let l = t.to_lowercase();
 
-    // Password: the label ends with ':' and names a secret.
-    if ends_with_any(&l, &[":", "：", ": "]) && ["password", "passphrase", "密码", "口令", "pin"].iter().any(|k| l.contains(k)) {
+    // Password / Enable Secret: the label ends with ':' and names a secret.
+    if ends_with_any(&l, &[":", "：", ": "])
+        && ["password", "passphrase", "secret", "密码", "口令", "pin"]
+            .iter()
+            .any(|k| l.contains(k))
+    {
         return Some(ScreenState::Password { label: t.into() });
     }
     // Login
@@ -232,6 +236,19 @@ fn classify_suffix(line: &str) -> Option<ScreenState> {
                 return Some(ScreenState::Input { label: t.into(), default: default.into() });
             }
         }
+    }
+    // Interactive setup wizard questions without bracketed defaults (e.g. Cisco System Configuration Dialog)
+    if ends_with_any(&l, &[":", "：", "?"])
+        && (l.starts_with("enter ")
+            || l.starts_with("would you like ")
+            || l.starts_with("configure ")
+            || l.starts_with("select ")
+            || l.contains("initial configuration dialog"))
+    {
+        return Some(ScreenState::Input {
+            label: t.into(),
+            default: String::new(),
+        });
     }
     None
 }

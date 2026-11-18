@@ -113,6 +113,28 @@ export class PrivacyMasker {
       return `${prefix}${ph}`;
     });
 
+    // 6) Well-known API Keys & Cloud Tokens (OpenAI sk-*, GitHub ghp_*/github_pat_*, AWS AKIA*, Slack xox*, Google AIza*)
+    const apiKeyTokenRegex = /\b(sk-[A-Za-z0-9_\-]{20,}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{16,}|AIza[0-9A-Za-z_\-]{35})\b/g;
+    masked = masked.replace(apiKeyTokenRegex, (token) => {
+      if (token.startsWith('__REDACTED_')) return token;
+      return this.registerSecret(token, 'API_KEY');
+    });
+
+    // 7) Environment variable credential assignments (API_KEY=..., SECRET=..., TOKEN=..., PASSWORD=...)
+    const envSecretRegex = /\b([A-Za-z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|DB_PASS|PASSWORD)\s*=\s*)(["']?)([^\s;&|"']{4,})\2/gi;
+    masked = masked.replace(envSecretRegex, (fullMatch, lhs, quote, secretVal) => {
+      if (secretVal.startsWith('__REDACTED_')) return fullMatch;
+      const ph = this.registerSecret(secretVal, 'ENV_SECRET');
+      return `${lhs}${quote}${ph}${quote}`;
+    });
+
+    // 8) RFC1918 Private IPv4 addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
+    // Bidirectionally masked before external LLM dispatch and restored in AI responses
+    const privateIpRegex = /\b(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|172\.(?:1[6-9]|2\d|3[0-1])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))\b/g;
+    masked = masked.replace(privateIpRegex, (ip) => {
+      return this.registerSecret(ip, 'PRIVATE_IP');
+    });
+
     return masked;
   }
 

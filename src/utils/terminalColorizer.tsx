@@ -173,8 +173,8 @@ export function stripTerminalEscapes(str: string, preserveColors: boolean = fals
     // 1. OSC sequences: \x1b] ... (\x07 | \x1b\ | \n | $) or raw ^] ... ^G, or unescaped ]0;title
     .replace(/(?:\x1b\]|\x9d|\]0;)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|[\r\n]|$)/g, '')
     .replace(/\^\][^\^]*(?:\^G|[\r\n]|$)/g, '')
-    // 2. DEC private mode sequences: \x1b[?...[a-zA-Z] or [?...[a-zA-Z] (e.g. ?2004l, ?1004l, ?25h, ?9001l, etc.)
-    .replace(/(?:\x1b\[|\x9b|\[)\?[0-9;]*[a-zA-Z]/g, '')
+    // 2. DEC private mode sequences: \x1b[?...[a-zA-Z] or [?digits[a-zA-Z] (e.g. ?2004l, ?1004l, ?25h, ?9001l)
+    .replace(/(?:\x1b\[|\x9b)\?[0-9;]*[a-zA-Z]|\[\?[0-9;]+[a-zA-Z]/g, '')
     // 3. Terminal modes, character set selections, and keypad sequences
     .replace(/\x1b[=><]/g, '')
     .replace(/\x1b\([AB012]/g, '')
@@ -182,21 +182,21 @@ export function stripTerminalEscapes(str: string, preserveColors: boolean = fals
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g, '');
 
   if (preserveColors) {
-    // Normalize orphaned ANSI SGR codes without ESC (e.g. [34m, [1m, [38;5;34m, [m) into valid \x1b[...m
-    res = res.replace(/(?<!\x1b)\[((?:\d+(?:;\d+)*)?m)/g, '\x1b[$1');
+    // Normalize orphaned ANSI SGR codes without ESC (e.g. [34m, [1m, [38;5;34m, standalone [m) into valid \x1b[...m
+    res = res.replace(/(?<!\x1b)\[((?:\d+(?:;\d+)*)m|m(?![a-zA-Z0-9_\]/-]))/g, '\x1b[$1');
     // Strip non-SGR CSI codes (everything other than lowercase m)
     res = res.replace(/(?:\x1b\[|\x9b)[\d;?><=]*[\x20-\x2f]*[A-Za-ln-z]/g, '');
     // Strip any dangling ESC/C1 characters not part of \x1b[...m
     res = res.replace(/\x1b(?!\[[0-9;:]*m)/g, '');
     res = res.replace(/\x9b(?!\[?[0-9;:]*m)/g, '');
   } else {
-    // Strip all CSI codes including colors and orphaned unescaped SGR codes
+    // Strip all CSI codes including colors and orphaned unescaped SGR codes (never stripping words like [yes/no] or [mac])
     res = res.replace(/(?:\x1b\[|\x9b)[\d;?><=]*[\x20-\x2f]*[a-zA-Z]/g, '');
-    res = res.replace(/(?<!\x1b)\[(?:\d+(?:;\d+)*)?m/g, '');
-    // Strip corrupted CSI sequences where ESC became 0 or was lost
-    res = res.replace(/(?:\x00|0)?\[\??\d*(?:;\d+)*[a-zA-Z=]/g, '');
-    res = res.replace(/(?:\x00|0)?\[K/g, '');
-    res = res.replace(/(?:\x00|0)?\[H/g, '');
+    res = res.replace(/(?<!\x1b)\[(?:(?:\d+(?:;\d+)*)m|m(?![a-zA-Z0-9_\]/-]))/g, '');
+    // Strip corrupted CSI sequences where ESC became NUL (\x00) or 0 before numeric CSI parameters
+    res = res.replace(/(?:\x00\[\??\d*(?:;\d+)*[a-zA-Z=]|0\[\d+(?:;\d+)*[a-zA-Z=])/g, '');
+    res = res.replace(/(?:\x00|0)\[K|\[K(?![a-zA-Z0-9_\]/-])/g, '');
+    res = res.replace(/(?:\x00|0)\[H|\[H(?![a-zA-Z0-9_\]/-])/g, '');
     res = res.replace(/(?:\x00|0)?\[2J/g, '');
     // Strip all remaining ESC characters
     res = res.replace(/[\x1b\x9b\x9c\x9d]/g, '');

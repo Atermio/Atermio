@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { SessionType, SessionGroup, SavedSession } from '../types';
+import React, { useState, useEffect, useRef } from 'react';
+import { SessionType, SessionGroup, SavedSession, SerialPortDetail } from '../types';
 import { useI18n } from '../utils/i18n';
 import {
   X,
@@ -16,6 +16,9 @@ import {
   Save,
   Play,
   RefreshCw,
+  Upload,
+  Layers,
+  AppWindow,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { getGroupFullPath } from '../utils/sessionStorage';
@@ -57,6 +60,7 @@ const COMMON_PORT_PROTOCOLS: Record<number, string> = {
   3389: 'RDP',
   5432: 'PostgreSQL',
   5900: 'VNC',
+  5901: 'SPICE',
   6379: 'Redis',
   8080: 'HTTP',
   8443: 'HTTPS',
@@ -89,16 +93,40 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [showPassword, setShowPassword] = useState(false);
   const [savePassword, setSavePassword] = useState(true);
 
-  // Serial parameters
+  // Full Serial UART parameters
   const [serialPort, setSerialPort] = useState('COM1');
   const [baudRate, setBaudRate] = useState(9600);
-  const [availablePorts, setAvailablePorts] = useState<string[]>([]);
+  const [dataBits, setDataBits] = useState<number>(8);
+  const [stopBits, setStopBits] = useState<number>(1);
+  const [parity, setParity] = useState<'none' | 'even' | 'odd'>('none');
+  const [flowControl, setFlowControl] = useState<'none' | 'software' | 'hardware'>('none');
+  const [availablePorts, setAvailablePorts] = useState<SerialPortDetail[]>([]);
   const [isRefreshingPorts, setIsRefreshingPorts] = useState(false);
 
-  // Track whether session name was manually customized by user
+  // Cross-Platform RDP, VNC & SPICE parameters
+  const [rdpResolution, setRdpResolution] = useState<'smart' | '1920x1080' | '1600x900' | '1366x768' | 'fullscreen'>('smart');
+  const [rdpClipboard, setRdpClipboard] = useState<boolean>(true);
+  const [rdpAudio, setRdpAudio] = useState<0 | 1 | 2>(0);
+  const [rdpDrives, setRdpDrives] = useState<boolean>(false);
+
+  const [vncViewOnly, setVncViewOnly] = useState<boolean>(false);
+  const [vncScaling, setVncScaling] = useState<'fit' | 'actual'>('fit');
+
+  const [spiceTlsPort, setSpiceTlsPort] = useState<string>('');
+  const [spiceProxy, setSpiceProxy] = useState<string>('');
+  const [spiceHostSubject, setSpiceHostSubject] = useState<string>('');
+  const [spiceUsbRedirect, setSpiceUsbRedirect] = useState<boolean>(false);
+  const [spiceRawVv, setSpiceRawVv] = useState<string>('');
+  const [webGatewayUrl, setWebGatewayUrl] = useState<string>('');
+  const [x11Forwarding, setX11Forwarding] = useState<boolean>(false);
+  const [x11Mode, setX11Mode] = useState<'embedded' | 'external'>('embedded');
+  const vvInputRef = useRef<HTMLInputElement>(null);
+
   const [isCustomName, setIsCustomName] = useState(false);
 
-  // Protocol name prefix ('SSH: ', 'Telnet: ', etc.)
+  const isGraphicalType =
+    type === 'rdp' || type === 'vnc' || type === 'spice' || type === 'x11';
+
   const getPrefix = (proto: SessionType): string => {
     switch (proto) {
       case 'ssh':
@@ -109,22 +137,37 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         return 'Serial: ';
       case 'rdp':
         return 'RDP: ';
+      case 'vnc':
+        return 'VNC: ';
+      case 'spice':
+        return 'SPICE: ';
+      case 'x11':
+        return 'X11: ';
       case 'local':
         return t('local_terminal_label');
     }
   };
 
-  // Scan system serial ports
   const refreshPorts = async () => {
     setIsRefreshingPorts(true);
     try {
-      const ports = await invoke<string[]>('list_serial_ports');
-      setAvailablePorts(ports || []);
-      if (ports && ports.length > 0 && !ports.includes(serialPort)) {
-        setSerialPort(ports[0]);
+      const detailed = await invoke<SerialPortDetail[]>('list_serial_ports_detailed');
+      setAvailablePorts(detailed || []);
+      if (detailed && detailed.length > 0 && !detailed.some((d) => d.port_name === serialPort)) {
+        setSerialPort(detailed[0].port_name);
       }
-    } catch (err) {
-      console.error('Failed to list serial ports:', err);
+    } catch {
+      try {
+        const names = await invoke<string[]>('list_serial_ports');
+        const mapped = (names || []).map((n) => ({
+          port_name: n,
+          port_type: 'serial',
+          description: t('available_devices'),
+        }));
+        setAvailablePorts(mapped);
+      } catch (err) {
+        console.error('Failed to list serial ports:', err);
+      }
     } finally {
       setIsRefreshingPorts(false);
     }
@@ -142,7 +185,16 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setName(initialData.name);
       setGroupId(initialData.groupId || defaultGroupId || 'default');
       setHost(initialData.host || '127.0.0.1');
-      setPort(initialData.port || (initialData.type === 'telnet' ? 23 : initialData.type === 'rdp' ? 3389 : 22));
+      setPort(
+        initialData.port ||
+          (initialData.type === 'telnet'
+            ? 23
+            : initialData.type === 'rdp'
+            ? 3389
+            : initialData.type === 'vnc' || initialData.type === 'spice'
+            ? 5900
+            : 22)
+      );
       setUser(initialData.user || '');
       setPassword(initialData.password || '');
       setAuthType(initialData.authType || 'password');
@@ -152,6 +204,24 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setDefaultMode(initialData.defaultMode || 'agent');
       setSerialPort(initialData.serialPort || 'COM1');
       setBaudRate(initialData.baudRate || 9600);
+      setDataBits(initialData.dataBits || 8);
+      setStopBits(initialData.stopBits || 1);
+      setParity(initialData.parity || 'none');
+      setFlowControl(initialData.flowControl || 'none');
+      setRdpResolution(initialData.rdpResolution || 'smart');
+      setRdpClipboard(initialData.rdpClipboard ?? true);
+      setRdpAudio(initialData.rdpAudio ?? 0);
+      setRdpDrives(initialData.rdpDrives ?? false);
+      setVncViewOnly(initialData.vncViewOnly ?? false);
+      setVncScaling(initialData.vncScaling || 'fit');
+      setSpiceTlsPort(initialData.spiceTlsPort ? String(initialData.spiceTlsPort) : '');
+      setSpiceProxy(initialData.spiceProxy || '');
+      setSpiceHostSubject(initialData.spiceHostSubject || '');
+      setSpiceUsbRedirect(initialData.spiceUsbRedirect ?? false);
+      setSpiceRawVv(initialData.spiceRawVv || '');
+      setWebGatewayUrl(initialData.webGatewayUrl || '');
+      setX11Forwarding(initialData.x11Forwarding ?? false);
+      setX11Mode(initialData.x11Mode || 'embedded');
       setIsCustomName(true);
     } else {
       setType('ssh');
@@ -166,6 +236,24 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setDefaultMode('agent');
       setSerialPort('COM1');
       setBaudRate(9600);
+      setDataBits(8);
+      setStopBits(1);
+      setParity('none');
+      setFlowControl('none');
+      setRdpResolution('smart');
+      setRdpClipboard(true);
+      setRdpAudio(0);
+      setRdpDrives(false);
+      setVncViewOnly(false);
+      setVncScaling('fit');
+      setSpiceTlsPort('');
+      setSpiceProxy('');
+      setSpiceHostSubject('');
+      setSpiceUsbRedirect(false);
+      setSpiceRawVv('');
+      setWebGatewayUrl('');
+      setX11Forwarding(false);
+      setX11Mode('embedded');
       setName('SSH: 127.0.0.1');
       setIsCustomName(false);
       setGroupId(defaultGroupId || 'default');
@@ -183,6 +271,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     let defaultPort = 22;
     if (newType === 'telnet') defaultPort = 23;
     if (newType === 'rdp') defaultPort = 3389;
+    if (newType === 'vnc' || newType === 'spice') defaultPort = 5900;
     setPort(defaultPort);
 
     if (newType === 'telnet' || newType === 'serial') {
@@ -197,15 +286,18 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     if (match) {
       if (newType === 'local') {
         setName(t('local_terminal_label'));
+      } else if (newType === 'x11') {
+        setName(t('x11_tab_title'));
       } else if (newType === 'serial') {
         setName(`Serial: ${serialPort}`);
       } else {
-        const prefixStr = newType === 'ssh' ? 'SSH' : newType === 'telnet' ? 'Telnet' : newType === 'rdp' ? 'RDP' : newType;
-        setName(`${prefixStr}: ${match[2] || host}`);
+        setName(`${getPrefix(newType)}${match[2] || host}`);
       }
     } else if (!isCustomName) {
       if (newType === 'local') {
         setName(t('local_terminal_label'));
+      } else if (newType === 'x11') {
+        setName(t('x11_tab_title'));
       } else if (newType === 'serial') {
         setName(`Serial: ${serialPort}`);
       } else {
@@ -229,7 +321,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     const match = name.match(/^([^:]+):\s*(.*)$/);
     const newPrefix = getPortProtocolPrefix(newPort);
     if (match) {
-      if (newPrefix) {
+      if (newPrefix && type !== 'spice' && type !== 'vnc') {
         setName(`${newPrefix}: ${match[2]}`);
       }
     } else if (!isCustomName && type !== 'local' && type !== 'serial') {
@@ -239,7 +331,6 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     }
   };
 
-  // Sync name dynamically when host changes
   const handleHostChange = (newHost: string) => {
     setHost(newHost);
     if (!isCustomName && type !== 'local' && type !== 'serial') {
@@ -247,7 +338,6 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     }
   };
 
-  // Sync name dynamically when serial port changes
   const handleSerialPortChange = (newPort: string) => {
     setSerialPort(newPort);
     if (!isCustomName && type === 'serial') {
@@ -255,10 +345,43 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     }
   };
 
-  // Lock custom name state when user edits manually
   const handleNameChange = (val: string) => {
     setName(val);
     setIsCustomName(true);
+  };
+
+  const handleImportVv = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const raw = String(reader.result || '');
+      try {
+        const parsed = await invoke<{
+          host: string;
+          port?: number | null;
+          tls_port?: number | null;
+          password?: string | null;
+          proxy?: string | null;
+          host_subject?: string | null;
+          title?: string | null;
+        }>('parse_spice_vv_content', { content: raw });
+        setSpiceRawVv(raw);
+        setHost(parsed.host);
+        if (parsed.port) setPort(parsed.port);
+        if (parsed.tls_port) setSpiceTlsPort(String(parsed.tls_port));
+        if (parsed.password) setPassword(parsed.password);
+        if (parsed.proxy) setSpiceProxy(parsed.proxy);
+        if (parsed.host_subject) setSpiceHostSubject(parsed.host_subject);
+        if (!isCustomName) {
+          setName(parsed.title ? `SPICE: ${parsed.title}` : `SPICE: ${parsed.host}`);
+        }
+      } catch (err) {
+        console.warn('Failed to parse .vv file:', err);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const handleSubmit = (e: React.FormEvent, openImmediately: boolean = false) => {
@@ -268,20 +391,51 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         name: name.trim() || t('sessions'),
         type,
         groupId,
-        host: type !== 'local' && type !== 'serial' ? host : undefined,
-        port: type !== 'local' && type !== 'serial' ? Number(port) : undefined,
-        user: type !== 'local' && type !== 'serial' ? user : undefined,
-        password: savePassword && password ? password : undefined,
+        host: type !== 'local' && type !== 'serial' && type !== 'x11' ? host : undefined,
+        port: type !== 'local' && type !== 'serial' && type !== 'x11' ? Number(port) : undefined,
+        user:
+          type !== 'local' &&
+          type !== 'serial' &&
+          type !== 'vnc' &&
+          type !== 'spice' &&
+          type !== 'x11'
+            ? user
+            : undefined,
+        password: savePassword && password && type !== 'x11' ? password : undefined,
         authType: type === 'ssh' ? authType : undefined,
-        keyPath: type === 'ssh' && authType === 'key' ? keyPath : undefined,
-        jumpHost: type === 'ssh' && jumpHost ? jumpHost : undefined,
+        keyPath:
+          (type === 'ssh' && authType === 'key') || (isGraphicalType && type !== 'x11' && keyPath)
+            ? keyPath
+            : undefined,
+        jumpHost:
+          (type === 'ssh' || (isGraphicalType && type !== 'x11')) && jumpHost
+            ? jumpHost
+            : undefined,
         sshAlgorithms: type === 'ssh' ? sshAlgorithms : undefined,
-        defaultMode: type !== 'rdp' ? defaultMode : undefined,
+        defaultMode: !isGraphicalType ? defaultMode : undefined,
         serialPort: type === 'serial' ? serialPort : undefined,
         baudRate: type === 'serial' ? Number(baudRate) : undefined,
-        dataBits: type === 'serial' ? 8 : undefined,
-        stopBits: type === 'serial' ? 1 : undefined,
-        parity: type === 'serial' ? 'none' : undefined,
+        dataBits: type === 'serial' ? Number(dataBits) : undefined,
+        stopBits: type === 'serial' ? Number(stopBits) : undefined,
+        parity: type === 'serial' ? parity : undefined,
+        flowControl: type === 'serial' ? flowControl : undefined,
+        rdpResolution: type === 'rdp' ? rdpResolution : undefined,
+        rdpClipboard: type === 'rdp' ? rdpClipboard : undefined,
+        rdpAudio: type === 'rdp' ? rdpAudio : undefined,
+        rdpDrives: type === 'rdp' ? rdpDrives : undefined,
+        vncViewOnly: type === 'vnc' ? vncViewOnly : undefined,
+        vncScaling: type === 'vnc' ? vncScaling : undefined,
+        spiceTlsPort: type === 'spice' && spiceTlsPort ? Number(spiceTlsPort) : undefined,
+        spiceProxy: type === 'spice' && spiceProxy ? spiceProxy.trim() : undefined,
+        spiceHostSubject: type === 'spice' && spiceHostSubject ? spiceHostSubject.trim() : undefined,
+        spiceUsbRedirect: type === 'spice' ? spiceUsbRedirect : undefined,
+        spiceRawVv: type === 'spice' && spiceRawVv ? spiceRawVv : undefined,
+        webGatewayUrl:
+          (type === 'rdp' || type === 'spice') && webGatewayUrl.trim()
+            ? webGatewayUrl.trim()
+            : undefined,
+        x11Forwarding: type === 'ssh' ? x11Forwarding : undefined,
+        x11Mode: type === 'x11' ? x11Mode : undefined,
       },
       openImmediately
     );
@@ -289,8 +443,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm animate-in fade-in">
-      <div className="bg-[#0b101d] border border-slate-700/80 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden text-slate-100 flex flex-col max-h-[90vh]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md animate-in fade-in">
+      <div className="bg-[#0b101d] border border-slate-800/90 rounded-2xl shadow-2xl w-full max-w-xl overflow-hidden text-slate-100 flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800 bg-[#0d1322]">
           <div className="flex items-center gap-2.5">
@@ -313,16 +467,19 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         </div>
 
         <form onSubmit={(e) => handleSubmit(e, true)} className="p-5 space-y-4 overflow-y-auto flex-1">
-          {/* Protocol Type Selector */}
+          {/* Protocol Type Selector (8 Protocols including X11 Server) */}
           <div>
             <label className="text-xs font-medium text-slate-300 mb-1.5 block">{t('conn_protocol')}</label>
-            <div className="grid grid-cols-5 gap-1.5">
+            <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
               {[
                 { type: 'local' as SessionType, label: t('proto_local'), icon: TermIcon },
                 { type: 'ssh' as SessionType, label: t('proto_ssh'), icon: Server },
                 { type: 'telnet' as SessionType, label: t('proto_telnet'), icon: Network },
                 { type: 'serial' as SessionType, label: t('proto_serial'), icon: Cpu },
                 { type: 'rdp' as SessionType, label: t('proto_rdp'), icon: Monitor },
+                { type: 'vnc' as SessionType, label: t('proto_vnc'), icon: Monitor },
+                { type: 'spice' as SessionType, label: t('proto_spice'), icon: Layers },
+                { type: 'x11' as SessionType, label: t('proto_x11'), icon: AppWindow },
               ].map((item) => {
                 const Icon = item.icon;
                 const isSelected = type === item.type;
@@ -331,14 +488,14 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                     key={item.type}
                     type="button"
                     onClick={() => handleTypeSelect(item.type)}
-                    className={`flex flex-col items-center justify-center py-2 px-1 rounded-lg border text-[11px] font-medium transition-all ${
+                    className={`flex flex-col items-center justify-center py-2 px-1 rounded-lg border text-[11px] font-medium transition-all cursor-pointer ${
                       isSelected
                         ? 'bg-indigo-600/25 border-indigo-500 text-indigo-300 shadow-sm'
                         : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5 mb-1" />
-                    <span className="truncate">{item.label}</span>
+                    <span className="truncate max-w-full">{item.label}</span>
                   </button>
                 );
               })}
@@ -365,7 +522,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               <div className="flex items-center justify-between mb-1">
                 <label className="text-xs font-medium text-slate-300 block">{t('session_name')}</label>
                 {!isCustomName && (
-                  <span className="text-[10px] text-indigo-400 font-mono">{t('dynamic_sync')}: {getPrefix(type)}&lt;{t('address_placeholder')}&gt;</span>
+                  <span className="text-[10px] text-indigo-400 font-mono">
+                    {t('dynamic_sync')}: {getPrefix(type)}&lt;{t('address_placeholder')}&gt;
+                  </span>
                 )}
               </div>
               <input
@@ -379,9 +538,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </div>
           </div>
 
-          {/* Serial communication form */}
+          {/* Serial UART Communication Form */}
           {type === 'serial' && (
-            <div className="space-y-3 p-3 bg-slate-950/60 border border-slate-800/80 rounded-xl">
+            <div className="space-y-3 p-3.5 bg-slate-950/60 border border-slate-800/80 rounded-xl">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-rose-300 flex items-center gap-1.5">
                   <Cpu className="w-3.5 h-3.5" />
@@ -391,7 +550,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   type="button"
                   onClick={refreshPorts}
                   disabled={isRefreshingPorts}
-                  className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-300 transition-colors"
+                  className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer"
                   title={t('rescan_serial_ports')}
                 >
                   <RefreshCw className={`w-3 h-3 ${isRefreshingPorts ? 'animate-spin' : ''}`} />
@@ -411,8 +570,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                     >
                       {availablePorts.map((p) => (
-                        <option key={p} value={p}>
-                          {p} ({t('available_devices')})
+                        <option key={p.port_name} value={p.port_name}>
+                          {p.port_name} — {p.description}
                         </option>
                       ))}
                     </select>
@@ -437,55 +596,165 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   >
                     <option value={9600}>9600 ({t('baud_9600_desc')})</option>
                     <option value={115200}>115200 ({t('baud_115200_desc')})</option>
+                    <option value={1200}>1200</option>
+                    <option value={2400}>2400</option>
+                    <option value={4800}>4800</option>
                     <option value={19200}>19200</option>
                     <option value={38400}>38400</option>
                     <option value={57600}>57600</option>
-                    <option value={4800}>4800</option>
+                    <option value={230400}>230400</option>
+                    <option value={460800}>460800</option>
+                    <option value={921600}>921600</option>
                   </select>
                 </div>
               </div>
 
-              <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900/80 border border-slate-800 rounded-lg text-[11px] text-slate-400 font-mono">
-                <span>{t('serial_format')}</span>
-                <span className="text-amber-400/90 font-medium">{t('no_flow_control')}</span>
+              <div className="grid grid-cols-4 gap-2">
+                <div>
+                  <label className="text-[11px] text-slate-400 mb-1 block">{t('data_bits_label')}</label>
+                  <select
+                    value={dataBits}
+                    onChange={(e) => setDataBits(Number(e.target.value))}
+                    className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
+                  >
+                    <option value={8}>8</option>
+                    <option value={7}>7</option>
+                    <option value={6}>6</option>
+                    <option value={5}>5</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 mb-1 block">{t('stop_bits_label')}</label>
+                  <select
+                    value={stopBits}
+                    onChange={(e) => setStopBits(Number(e.target.value))}
+                    className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
+                  >
+                    <option value={1}>1</option>
+                    <option value={2}>2</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 mb-1 block">{t('parity_label')}</label>
+                  <select
+                    value={parity}
+                    onChange={(e) => setParity(e.target.value as any)}
+                    className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
+                  >
+                    <option value="none">{t('parity_none')}</option>
+                    <option value="even">{t('parity_even')}</option>
+                    <option value="odd">{t('parity_odd')}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 mb-1 block">{t('flow_control_label')}</label>
+                  <select
+                    value={flowControl}
+                    onChange={(e) => setFlowControl(e.target.value as any)}
+                    className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
+                  >
+                    <option value="none">{t('flow_none')}</option>
+                    <option value="software">{t('flow_software')}</option>
+                    <option value="hardware">{t('flow_hardware')}</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                  {t('default_mode_label')}
+                </label>
+                <select
+                  value={defaultMode}
+                  onChange={(e) => setDefaultMode(e.target.value as any)}
+                  className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
+                >
+                  <option value="native">{t('mode_native_desc')}</option>
+                  <option value="agent">{t('mode_agent_desc')}</option>
+                  <option value="shell">{t('mode_shell_desc')}</option>
+                </select>
               </div>
             </div>
           )}
 
-          {/* SSH / Telnet / RDP network host and credentials form */}
-          {type !== 'local' && type !== 'serial' && (
-            <div className="space-y-3 p-3 bg-slate-950/60 border border-slate-800/80 rounded-xl">
+          {/* X11 Display Server Configuration Form */}
+          {type === 'x11' && (
+            <div className="space-y-3 p-3.5 bg-slate-950/60 border border-slate-800/80 rounded-xl">
+              <div className="text-xs font-semibold text-fuchsia-300 flex items-center gap-1.5">
+                <AppWindow className="w-3.5 h-3.5" />
+                <span>{t('proto_x11')} (:0 · TCP 6000)</span>
+              </div>
+              <div>
+                <select
+                  value={x11Mode}
+                  onChange={(e) => setX11Mode(e.target.value as 'embedded' | 'external')}
+                  className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="embedded">{t('x11_mode_embedded')}</option>
+                  <option value="external">{t('x11_mode_external')}</option>
+                </select>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">{t('x11_forwarding_desc')}</p>
+            </div>
+          )}
+
+          {/* SSH / Telnet / RDP / VNC / SPICE Network Form */}
+          {type !== 'local' && type !== 'serial' && type !== 'x11' && (
+            <div className="space-y-3 p-3.5 bg-slate-950/60 border border-slate-800/80 rounded-xl">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5">
                   <Server className="w-3.5 h-3.5" />
                   {t('auth_method')}
                 </span>
-                {savedSessions.length > 0 && (
-                  <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                    <span className="text-slate-500">{t('reuse_credentials')}</span>
-                    <select
-                      onChange={(e) => {
-                        const target = savedSessions.find((s) => s.id === e.target.value);
-                        if (target) {
-                          if (target.user) setUser(target.user);
-                          if (target.password) setPassword(target.password);
-                          if (target.authType) setAuthType(target.authType);
-                          if (target.keyPath) setKeyPath(target.keyPath);
-                          if (target.jumpHost) setJumpHost(target.jumpHost);
-                        }
-                      }}
-                      defaultValue=""
-                      className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-[11px] text-indigo-300 focus:outline-none cursor-pointer"
-                    >
-                      <option value="" disabled>{t('select_credentials')}</option>
-                      {savedSessions.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name} ({s.user || t('account_not_set')})
+                <div className="flex items-center gap-2">
+                  {type === 'spice' && (
+                    <>
+                      <input
+                        ref={vvInputRef}
+                        type="file"
+                        accept=".vv,.ini,.txt"
+                        onChange={handleImportVv}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => vvInputRef.current?.click()}
+                        className="flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-[11px] text-indigo-300 cursor-pointer"
+                      >
+                        <Upload className="w-3 h-3" />
+                        <span>{t('spice_import_vv')}</span>
+                      </button>
+                    </>
+                  )}
+                  {savedSessions.length > 0 && (
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <span className="text-slate-500">{t('reuse_credentials')}</span>
+                      <select
+                        onChange={(e) => {
+                          const target = savedSessions.find((s) => s.id === e.target.value);
+                          if (target) {
+                            if (target.user) setUser(target.user);
+                            if (target.password) setPassword(target.password);
+                            if (target.authType) setAuthType(target.authType);
+                            if (target.keyPath) setKeyPath(target.keyPath);
+                            if (target.jumpHost) setJumpHost(target.jumpHost);
+                          }
+                        }}
+                        defaultValue=""
+                        className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-[11px] text-indigo-300 focus:outline-none cursor-pointer"
+                      >
+                        <option value="" disabled>
+                          {t('select_credentials')}
                         </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
+                        {savedSessions.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name} ({s.user || t('account_not_set')})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Host and Port */}
@@ -513,21 +782,23 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 </div>
               </div>
 
-              {/* Username */}
-              <div>
-                <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                  {t('username')}
-                  {(type === 'ssh' || type === 'telnet') && <span className="text-rose-400 ml-1">*</span>}
-                </label>
-                <input
-                  type="text"
-                  value={user}
-                  onChange={(e) => setUser(e.target.value)}
-                  required={type === 'ssh' || type === 'telnet'}
-                  placeholder={t('username_placeholder')}
-                  className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                />
-              </div>
+              {/* Username (SSH / Telnet / RDP) */}
+              {type !== 'vnc' && type !== 'spice' && (
+                <div>
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                    {t('username')}
+                    {(type === 'ssh' || type === 'telnet') && <span className="text-rose-400 ml-1">*</span>}
+                  </label>
+                  <input
+                    type="text"
+                    value={user}
+                    onChange={(e) => setUser(e.target.value)}
+                    required={type === 'ssh' || type === 'telnet'}
+                    placeholder={t('username_placeholder')}
+                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              )}
 
               {/* SSH Auth Type Toggle */}
               {type === 'ssh' && (
@@ -607,14 +878,122 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 </div>
               )}
 
-              {/* Jump Host (ProxyJump) */}
-              {type === 'ssh' && (
+              {/*RDP Specific Options */}
+              {type === 'rdp' && (
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">{t('rdp_resolution_label')}</label>
+                    <select
+                      value={rdpResolution}
+                      onChange={(e) => setRdpResolution(e.target.value as any)}
+                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
+                    >
+                      <option value="smart">{t('rdp_res_smart')}</option>
+                      <option value="1920x1080">1920 × 1080</option>
+                      <option value="1600x900">1600 × 900</option>
+                      <option value="1366x768">1366 × 768</option>
+                      <option value="fullscreen">{t('rdp_res_fullscreen')}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">{t('rdp_audio_label')}</label>
+                    <select
+                      value={rdpAudio}
+                      onChange={(e) => setRdpAudio(Number(e.target.value) as 0 | 1 | 2)}
+                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
+                    >
+                      <option value={0}>{t('rdp_audio_local')}</option>
+                      <option value={1}>{t('rdp_audio_remote')}</option>
+                      <option value={2}>{t('rdp_audio_mute')}</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {/* VNC Specific Options */}
+              {type === 'vnc' && (
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={vncViewOnly}
+                      onChange={(e) => setVncViewOnly(e.target.checked)}
+                      className="rounded text-indigo-600"
+                    />
+                    <span>{t('vnc_view_only')}</span>
+                  </label>
+                  <select
+                    value={vncScaling}
+                    onChange={(e) => setVncScaling(e.target.value as any)}
+                    className="px-2.5 py-1 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
+                  >
+                    <option value="fit">{t('vnc_scale_fit')}</option>
+                    <option value="actual">{t('vnc_scale_actual')}</option>
+                  </select>
+                </div>
+              )}
+
+              {/* SPICE Specific Options */}
+              {type === 'spice' && (
+                <div className="space-y-2.5 pt-1">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_tls_port_label')}</label>
+                      <input
+                        type="number"
+                        value={spiceTlsPort}
+                        onChange={(e) => setSpiceTlsPort(e.target.value)}
+                        placeholder="5901"
+                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_proxy_label')}</label>
+                      <input
+                        type="text"
+                        value={spiceProxy}
+                        onChange={(e) => setSpiceProxy(e.target.value)}
+                        placeholder={t('spice_proxy_placeholder')}
+                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
+                      />
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={spiceUsbRedirect}
+                      onChange={(e) => setSpiceUsbRedirect(e.target.checked)}
+                      className="rounded text-indigo-600"
+                    />
+                    <span>{t('spice_usb_redirect')}</span>
+                  </label>
+                </div>
+              )}
+
+              {/* Optional Hybrid In-Tab Web Console URL for RDP / SPICE */}
+              {(type === 'rdp' || type === 'spice') && (
+                <div>
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                    {t('web_gateway_url_label')}
+                  </label>
+                  <input
+                    type="text"
+                    value={webGatewayUrl}
+                    onChange={(e) => setWebGatewayUrl(e.target.value)}
+                    placeholder={t('web_gateway_url_placeholder')}
+                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              )}
+
+              {/* Jump Host (SSH ProxyJump or Local Port Tunnel for RDP/VNC/SPICE) */}
+              {(type === 'ssh' || isGraphicalType) && (
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-medium text-slate-400">
-                      {t('jump_host')}
-                    </label>
-                    <span className="text-[10px] text-indigo-400 font-mono">{t('jump_host_tip')}</span>
+                    <label className="text-[11px] font-medium text-slate-400">{t('jump_host')}</label>
+                    <span className="text-[10px] text-indigo-400 font-mono">
+                      {isGraphicalType ? t('graphical_Bastion_hint') : t('jump_host_tip')}
+                    </span>
                   </div>
                   <input
                     type="text"
@@ -626,34 +1005,50 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 </div>
               )}
 
-              {/* SSH Algorithm Compatibility */}
+              {/* SSH Algorithm Compatibility & X11 Forwarding */}
               {type === 'ssh' && (
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-medium text-slate-400">
+                <div className="space-y-2.5">
+                  <div>
+                    <label className="text-[11px] font-medium text-slate-400 mb-1 block">
                       {t('ssh_algorithms_label')}
                     </label>
+                    <select
+                      value={sshAlgorithms}
+                      onChange={(e) => setSshAlgorithms(e.target.value as any)}
+                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                    >
+                      <option value="legacy">{t('ssh_algo_legacy')}</option>
+                      <option value="standard">{t('ssh_algo_standard')}</option>
+                      <option value="all">{t('ssh_algo_all')}</option>
+                    </select>
                   </div>
-                  <select
-                    value={sshAlgorithms}
-                    onChange={(e) => setSshAlgorithms(e.target.value as any)}
-                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                  >
-                    <option value="legacy">{t('ssh_algo_legacy')}</option>
-                    <option value="standard">{t('ssh_algo_standard')}</option>
-                    <option value="all">{t('ssh_algo_all')}</option>
-                  </select>
+
+                  <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 hover:border-fuchsia-500/40 cursor-pointer transition-colors">
+                    <input
+                      type="checkbox"
+                      checked={x11Forwarding}
+                      onChange={(e) => setX11Forwarding(e.target.checked)}
+                      className="mt-0.5 rounded text-indigo-600 focus:ring-0"
+                    />
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
+                        <AppWindow className="w-3.5 h-3.5 text-fuchsia-400" />
+                        <span>{t('x11_forwarding_label')}</span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 leading-relaxed">
+                        {t('x11_forwarding_desc')}
+                      </p>
+                    </div>
+                  </label>
                 </div>
               )}
 
               {/* Default Terminal Mode */}
-              {type !== 'rdp' && (
+              {!isGraphicalType && (
                 <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-medium text-slate-400">
-                      {t('default_mode_label')}
-                    </label>
-                  </div>
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                    {t('default_mode_label')}
+                  </label>
                   <select
                     value={defaultMode}
                     onChange={(e) => setDefaultMode(e.target.value as any)}
@@ -673,7 +1068,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:bg-slate-800 transition-colors"
+              className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:bg-slate-800 transition-colors cursor-pointer"
             >
               {t('cancel')}
             </button>

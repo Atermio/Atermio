@@ -1,5 +1,13 @@
-import React, { useState } from 'react';
-import { AiConfig } from '../types';
+import React, { useState, useRef } from 'react';
+import {
+  AiConfig,
+  AiSkill,
+  KbConfig,
+  KbDocInfo,
+  KbSearchHit,
+  McpServerConfig,
+  McpToolInfo,
+} from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import {
   X,
@@ -24,9 +32,34 @@ import {
   ShieldCheck,
   ArrowUpCircle,
   RotateCcw,
+  Wrench,
+  Plus,
+  Upload,
+  Download,
+  Trash2,
+  Edit2,
+  BookOpen,
+  Server,
+  Search,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
+import {
+  getSavedAiSkills,
+  saveAiSkills,
+  isAiToolsEnabled,
+  setAiToolsEnabled,
+  parseSkillMarkdown,
+  serializeSkillToMarkdown,
+} from '../utils/aiSkills';
+import {
+  getKbConfig,
+  saveKbConfig,
+  getSavedMcpServers,
+  saveMcpServers,
+  parseKeyValueLines,
+  serializeKeyValueLines,
+} from '../utils/aiEcosystem';
 import {
   isPrivacyMaskingEnabled,
   setPrivacyMaskingEnabled,
@@ -46,6 +79,7 @@ import {
 interface SettingsModalProps {
   config: AiConfig;
   isOpen: boolean;
+  initialTab?: string;
   onClose: () => void;
   onSave: (config: AiConfig) => void;
   onOpenBackup?: () => void;
@@ -56,6 +90,7 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   config,
   isOpen,
+  initialTab,
   onClose,
   onSave,
   onOpenBackup,
@@ -79,18 +114,87 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [privacyMasking, setPrivacyMasking] = useState<boolean>(true);
 
   // Settings category tab state
-  type SettingsTab = 'provider' | 'ai_features' | 'terminal' | 'logs' | 'appearance' | 'backup' | 'updater';
+  type SettingsTab =
+    | 'provider'
+    | 'ai_features'
+    | 'skills_tools'
+    | 'kb'
+    | 'mcp'
+    | 'terminal'
+    | 'logs'
+    | 'appearance'
+    | 'backup'
+    | 'updater';
   const [activeTab, setActiveTab] = useState<SettingsTab>('provider');
+
+  // Custom Skills & Tools state
+  const [skills, setSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
+  const [toolsEnabled, setToolsEnabledState] = useState<boolean>(() => isAiToolsEnabled());
+  const [editingSkill, setEditingSkill] = useState<AiSkill | null>(null);
+  const skillFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Local DevOps Knowledge Base state
+  const [kbConfig, setKbConfigState] = useState<KbConfig>(() => getKbConfig());
+  const [managedKbDir, setManagedKbDir] = useState<string>('');
+  const [newKbSource, setNewKbSource] = useState<string>('');
+  const [kbDocs, setKbDocs] = useState<KbDocInfo[]>([]);
+  const [editingNoteName, setEditingNoteName] = useState<string>('');
+  const [editingNoteContent, setEditingNoteContent] = useState<string>('');
+  const [showNoteEditor, setShowNoteEditor] = useState<boolean>(false);
+  const [kbSearchQuery, setKbSearchQuery] = useState<string>('');
+  const [kbSearchHits, setKbSearchHits] = useState<KbSearchHit[] | null>(null);
+  const [kbStatusMsg, setKbStatusMsg] = useState<string>('');
+
+  // MCP External Tool Servers state
+  const [mcpServers, setMcpServersState] = useState<McpServerConfig[]>(() => getSavedMcpServers());
+  const [editingMcp, setEditingMcp] = useState<{
+    srv: McpServerConfig;
+    argsText: string;
+    envText: string;
+    headersText: string;
+  } | null>(null);
+  const [mcpTestingId, setMcpTestingId] = useState<string | null>(null);
+  const [mcpTestResult, setMcpTestResult] = useState<
+    Record<string, { ok: boolean; tools?: McpToolInfo[]; error?: string }>
+  >({});
+
+  const refreshKbDocs = async (sources: string[]) => {
+    try {
+      const list = await invoke<KbDocInfo[]>('list_kb_documents', { sources });
+      setKbDocs(list);
+    } catch {
+      setKbDocs([]);
+    }
+  };
 
   // Sync latest configuration whenever modal opens
   React.useEffect(() => {
     if (isOpen) {
+      if (initialTab) {
+        setActiveTab(initialTab as SettingsTab);
+      }
       setFormData({
         ...config,
         autoReviewResult: config.autoReviewResult ?? true,
         agentMode: config.agentMode ?? false,
         maxAgentSteps: config.maxAgentSteps || 5,
+        toolsEnabled: config.toolsEnabled ?? isAiToolsEnabled(),
       });
+      setSkills(getSavedAiSkills());
+      setToolsEnabledState(isAiToolsEnabled());
+      setEditingSkill(null);
+      const curKb = getKbConfig();
+      setKbConfigState(curKb);
+      setShowNoteEditor(false);
+      setKbSearchHits(null);
+      setKbStatusMsg('');
+      invoke<string>('get_managed_kb_folder')
+        .then((dir) => setManagedKbDir(dir))
+        .catch(() => {});
+      refreshKbDocs(curKb.sources);
+
+      setMcpServersState(getSavedMcpServers());
+      setEditingMcp(null);
       setTestStatus('idle');
       setTestResult('');
       const savedAction = (localStorage.getItem('aiterminal_right_click_action') as any) || 'smart';
@@ -102,45 +206,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setPrivacyMasking(isPrivacyMaskingEnabled());
       getDefaultLogDir().then((d) => setDefaultLogDirState(d));
     }
-  }, [isOpen, config]);
+  }, [isOpen, config, initialTab]);
 
   if (!isOpen) return null;
 
   const presets = [
     {
       id: 'deepseek',
-      name: lang === 'zh-CN' ? 'DeepSeek (官方)' : 'DeepSeek (Official)',
+      name: t('preset_deepseek_name'),
       baseUrl: 'https://api.deepseek.com/v1',
       model: 'deepseek-chat',
-      desc: lang === 'zh-CN' ? '官方 API' : 'Official API',
+      desc: t('preset_deepseek_desc'),
     },
     {
       id: 'qwen',
-      name: lang === 'zh-CN' ? '阿里云通义千问' : 'Alibaba Cloud Qwen',
+      name: t('preset_qwen_name'),
       baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
       model: 'qwen-plus',
-      desc: lang === 'zh-CN' ? '阿里兼容端点' : 'Compatible endpoint',
+      desc: t('preset_qwen_desc'),
     },
     {
       id: 'openai',
-      name: lang === 'zh-CN' ? 'OpenAI (官方)' : 'OpenAI (Official)',
+      name: t('preset_openai_name'),
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
-      desc: lang === 'zh-CN' ? '官方端点' : 'Official endpoint',
+      desc: t('preset_openai_desc'),
     },
     {
       id: 'ollama',
-      name: lang === 'zh-CN' ? '本地 Ollama' : 'Local Ollama',
+      name: t('preset_ollama_name'),
       baseUrl: 'http://localhost:11434/v1',
       model: 'qwen2.5-coder:7b',
-      desc: lang === 'zh-CN' ? '完全离线断网' : 'Fully offline',
+      desc: t('preset_ollama_desc'),
     },
     {
       id: 'custom',
-      name: lang === 'zh-CN' ? '自定义渠道' : 'Custom Provider',
+      name: t('preset_custom_name'),
       baseUrl: '',
       model: '',
-      desc: lang === 'zh-CN' ? 'OneAPI/第三方中转' : 'OneAPI / Third-party relay',
+      desc: t('preset_custom_desc'),
     },
   ];
 
@@ -156,7 +260,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleTestConnection = async () => {
     if (!formData.apiKey && !formData.baseUrl.includes('localhost') && !formData.baseUrl.includes('11434')) {
       setTestStatus('error');
-      setTestResult(lang === 'zh-CN' ? '测试失败: 请先填写 API Key (本地 Ollama 除外)' : 'Test failed: Please provide API Key first (except for local Ollama)');
+      setTestResult(t('api_test_need_key'));
       return;
     }
 
@@ -184,8 +288,119 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setAutoLogAiEnabled(autoLogAi);
     setCustomLogDir(logDir);
     setPrivacyMaskingEnabled(privacyMasking);
-    onSave(formData);
+    setAiToolsEnabled(toolsEnabled);
+    saveAiSkills(skills);
+    saveKbConfig(kbConfig);
+    saveMcpServers(mcpServers);
+    onSave({ ...formData, toolsEnabled });
     onClose();
+  };
+
+  const handleAddKbSource = (srcPath: string) => {
+    const clean = srcPath.trim();
+    if (!clean) return;
+    if (kbConfig.sources.includes(clean)) {
+      setNewKbSource('');
+      return;
+    }
+    const updated = { ...kbConfig, sources: [...kbConfig.sources, clean] };
+    setKbConfigState(updated);
+    saveKbConfig(updated);
+    setNewKbSource('');
+    refreshKbDocs(updated.sources);
+  };
+
+  const handleBrowseKbFolder = async () => {
+    const picked = await pickLogDirectory();
+    if (picked) {
+      handleAddKbSource(picked);
+    }
+  };
+
+  const handleRemoveKbSource = (srcPath: string) => {
+    const updated = {
+      ...kbConfig,
+      sources: kbConfig.sources.filter((s) => s !== srcPath),
+    };
+    setKbConfigState(updated);
+    saveKbConfig(updated);
+    refreshKbDocs(updated.sources);
+  };
+
+  const handleSaveKbNote = async () => {
+    if (!editingNoteContent.trim()) return;
+    try {
+      await invoke<string>('save_managed_kb_note', {
+        filename: editingNoteName.trim() || 'environment-runbook.md',
+        content: editingNoteContent,
+      });
+      setShowNoteEditor(false);
+      setEditingNoteName('');
+      setEditingNoteContent('');
+      setKbStatusMsg(t('kb_note_saved'));
+      refreshKbDocs(kbConfig.sources);
+    } catch (err: any) {
+      setKbStatusMsg(String(err));
+    }
+  };
+
+  const handleTestKbSearch = async () => {
+    if (!kbSearchQuery.trim()) return;
+    try {
+      const hits = await invoke<KbSearchHit[]>('search_kb', {
+        query: kbSearchQuery.trim(),
+        sources: kbConfig.sources,
+        topK: 4,
+      });
+      setKbSearchHits(hits);
+    } catch {
+      setKbSearchHits([]);
+    }
+  };
+
+  const handleTestMcpServer = async (srv: McpServerConfig) => {
+    setMcpTestingId(srv.id);
+    try {
+      const tools = await invoke<McpToolInfo[]>('test_mcp_server', { server: srv });
+      setMcpTestResult((prev) => ({ ...prev, [srv.id]: { ok: true, tools } }));
+    } catch (err: any) {
+      setMcpTestResult((prev) => ({
+        ...prev,
+        [srv.id]: { ok: false, error: String(err) },
+      }));
+    } finally {
+      setMcpTestingId(null);
+    }
+  };
+
+  const handleImportSkillMd = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const md = String(reader.result || '');
+      const parsed = parseSkillMarkdown(md, file.name);
+      const newSkill: AiSkill = {
+        ...parsed,
+        id: `skill-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      };
+      setSkills((prev) => [...prev, newSkill]);
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleExportSkillMd = (skill: AiSkill) => {
+    const md = serializeSkillToMarkdown(skill);
+    const blob = new Blob([md], { type: 'text/markdown' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${skill.slashCommand.replace(/^\//, '') || 'SKILL'}.SKILL.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   const handlePickDirectory = async () => {
@@ -215,7 +430,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div>
               <h3 className="font-semibold text-sm text-slate-100">{t('settings_title')}</h3>
               <p className="text-xs text-slate-400">
-                {lang === 'zh-CN' ? '大模型接入 · AI 智能特性 · 终端交互体验偏好' : 'AI Models · Agent Features · Terminal Preferences'}
+                {t('settings_subtitle')}
               </p>
             </div>
           </div>
@@ -255,6 +470,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             >
               <Bot className="w-4 h-4 flex-shrink-0" />
               <span className="truncate">{t('ai_agent_features')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('skills_tools')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'skills_tools'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <Wrench className="w-4 h-4 flex-shrink-0 text-cyan-400" />
+              <span className="truncate">{t('ai_skills_tab')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('kb')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'kb'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <BookOpen className="w-4 h-4 flex-shrink-0 text-emerald-400" />
+              <span className="truncate">{t('kb_tab')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('mcp')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                activeTab === 'mcp'
+                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <Server className="w-4 h-4 flex-shrink-0 text-sky-400" />
+              <span className="truncate">{t('mcp_tab')}</span>
             </button>
 
             <button
@@ -373,9 +627,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
-                  {lang === 'zh-CN'
-                    ? (lang === 'zh-CN' ? '智能兼容：支持直接填域名、带 /v1 或完整端点，后台具备自动候选端点探测与容错回退机制' : 'Smart compatibility: supports domain root, /v1, or full endpoint with candidate probing fallback')
-                    : 'Smart fallback: Automatically resolves endpoints, detects /v1 routes and protocol compatibility'}
+                  {t('api_url_smart_hint')}
                 </p>
               </div>
 
@@ -414,9 +666,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
-                  {lang === 'zh-CN'
-                    ? (lang === 'zh-CN' ? '留空将自动使用本地智能离线启发式规则（支持常见进程、磁盘、端口、目录导航）' : 'Leave empty to use built-in offline heuristic rules for common ops')
-                    : 'Leave blank to use local intelligent offline heuristics (processes, disk, ports, directories)'}
+                  {t('api_key_empty_hint')}
                 </p>
               </div>
 
@@ -435,7 +685,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {testStatus === 'success' && <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5 text-emerald-400" />}
                   {testStatus === 'error' && <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-400" />}
                   <span className="flex-1 break-all leading-relaxed">
-                    {testStatus === 'testing' ? (lang === 'zh-CN' ? '正在连接模型接口进行握手测试...' : 'Testing connection to model endpoint...') : testResult}
+                    {testStatus === 'testing' ? t('api_testing_hint') : testResult}
                   </span>
                 </div>
               )}
@@ -518,7 +768,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 {formData.agentMode && (
                   <div className="pt-2 border-t border-indigo-900/40 flex items-center justify-between text-xs text-slate-300">
-                    <span>{lang === 'zh-CN' ? '自动化最大循环步骤上限:' : 'Max Agent Autonomous Steps:'}</span>
+                    <span>{t('max_agent_steps_label')}</span>
                     <div className="flex items-center gap-2">
                       <input
                         type="number"
@@ -533,7 +783,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }
                         className="w-16 px-2 py-1 bg-slate-900 border border-indigo-700/50 rounded text-center text-xs font-mono text-indigo-200"
                       />
-                      <span className="text-slate-500 text-[11px]">{lang === 'zh-CN' ? '步' : 'steps'}</span>
+                      <span className="text-slate-500 text-[11px]">{t('steps_unit')}</span>
                     </div>
                   </div>
                 )}
@@ -550,7 +800,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {t('system_prompt_custom')}
                   </div>
                   <span className="text-[11px] text-indigo-400 hover:text-indigo-300">
-                    {showPromptDetails ? (lang === 'zh-CN' ? '收起配置' : 'Collapse') : (lang === 'zh-CN' ? '展开自定义' : 'Expand')}
+                    {showPromptDetails ? t('collapse_config') : t('expand_config')}
                   </span>
                 </div>
 
@@ -575,6 +825,831 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* ==================== Tab 2.5: Custom Skills & Diagnostic Tools ==================== */}
+          {activeTab === 'skills_tools' && (
+            <div className="space-y-4 animate-in fade-in-50 duration-150">
+              {/* Read-Only Agent Tools Toggle */}
+              <div className="p-3.5 rounded-xl border border-cyan-800/40 bg-cyan-950/20 flex items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <Wrench className="w-4 h-4 text-cyan-400" />
+                    <span className="text-xs font-semibold text-slate-100">{t('ai_tools_label')}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">{t('ai_tools_tip')}</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={toolsEnabled}
+                  onChange={(e) => setToolsEnabledState(e.target.checked)}
+                  className="w-4 h-4 rounded text-cyan-600 bg-slate-800 border-slate-700 cursor-pointer flex-shrink-0"
+                />
+              </div>
+
+              {/* Skills Toolbar */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <div className="text-xs font-semibold text-slate-200">{t('ai_skills_title')}</div>
+                  <div className="text-[11px] text-slate-400">{t('ai_skills_subtitle')}</div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={skillFileInputRef}
+                    type="file"
+                    accept=".md,.txt"
+                    onChange={handleImportSkillMd}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => skillFileInputRef.current?.click()}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>{t('ai_skill_import_md')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingSkill({
+                        id: `skill-${Date.now()}`,
+                        name: '',
+                        slashCommand: '/custom-ops',
+                        description: '',
+                        instructions: '',
+                        scope: 'all',
+                        enabled: true,
+                        builtIn: false,
+                      })
+                    }
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{t('ai_skill_new')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Inline Skill Editor */}
+              {editingSkill && (
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-indigo-500/50 space-y-2.5">
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">{t('ai_skill_name')}</label>
+                      <input
+                        type="text"
+                        value={editingSkill.name}
+                        onChange={(e) => setEditingSkill({ ...editingSkill, name: e.target.value })}
+                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-xs text-slate-200"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">{t('ai_skill_slash')}</label>
+                      <input
+                        type="text"
+                        value={editingSkill.slashCommand}
+                        onChange={(e) =>
+                          setEditingSkill({
+                            ...editingSkill,
+                            slashCommand: e.target.value.startsWith('/') ? e.target.value : `/${e.target.value}`,
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-xs font-mono text-indigo-300"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">{t('ai_skill_scope')}</label>
+                      <select
+                        value={editingSkill.scope}
+                        onChange={(e) => setEditingSkill({ ...editingSkill, scope: e.target.value as AiSkill['scope'] })}
+                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-xs text-slate-200"
+                      >
+                        <option value="all">{t('ai_skill_scope_all')}</option>
+                        <option value="linux">{t('ai_skill_scope_linux')}</option>
+                        <option value="windows">{t('ai_skill_scope_windows')}</option>
+                        <option value="network">{t('ai_skill_scope_network')}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">{t('ai_skill_desc')}</label>
+                    <input
+                      type="text"
+                      value={editingSkill.description}
+                      onChange={(e) => setEditingSkill({ ...editingSkill, description: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-xs text-slate-200"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">{t('ai_skill_instructions')}</label>
+                    <textarea
+                      rows={3}
+                      value={editingSkill.instructions}
+                      onChange={(e) => setEditingSkill({ ...editingSkill, instructions: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-xs font-mono text-slate-200 resize-none"
+                    />
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingSkill(null)}
+                      className="px-3 py-1 rounded bg-slate-800 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      {t('cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!editingSkill.name.trim()) return;
+                        setSkills((prev) => {
+                          const exists = prev.some((s) => s.id === editingSkill.id);
+                          return exists
+                            ? prev.map((s) => (s.id === editingSkill.id ? editingSkill : s))
+                            : [...prev, editingSkill];
+                        });
+                        setEditingSkill(null);
+                      }}
+                      className="px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-xs text-white font-medium cursor-pointer"
+                    >
+                      {t('confirm')}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Skills List */}
+              <div className="space-y-2">
+                {skills.map((skill) => (
+                  <div
+                    key={skill.id}
+                    className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <code className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 font-mono text-[11px]">
+                          {skill.slashCommand}
+                        </code>
+                        <span className="text-xs font-semibold text-slate-200">{skill.name}</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase">
+                          {skill.scope}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{skill.description}</p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleExportSkillMd(skill)}
+                        className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-cyan-300 cursor-pointer"
+                        title={t('ai_skill_export_md')}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingSkill(skill)}
+                        className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-indigo-300 cursor-pointer"
+                        title={t('edit')}
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                      {!skill.builtIn && (
+                        <button
+                          type="button"
+                          onClick={() => setSkills((prev) => prev.filter((s) => s.id !== skill.id))}
+                          className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-rose-400 cursor-pointer"
+                          title={t('delete')}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <input
+                        type="checkbox"
+                        checked={skill.enabled}
+                        onChange={(e) =>
+                          setSkills((prev) =>
+                            prev.map((s) => (s.id === skill.id ? { ...s, enabled: e.target.checked } : s))
+                          )
+                        }
+                        className="w-4 h-4 rounded text-indigo-600 bg-slate-800 border-slate-700 cursor-pointer ml-1"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* ==================== Tab 2.6: Local DevOps Knowledge Base ==================== */}
+          {activeTab === 'kb' && (
+            <div className="space-y-4 animate-in fade-in-50 duration-150">
+              <div>
+                <h4 className="text-xs font-semibold text-slate-100">{t('kb_title')}</h4>
+                <p className="text-[11px] text-slate-400 mt-0.5">{t('kb_subtitle')}</p>
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-emerald-800/40 bg-emerald-950/20 flex items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <BookOpen className="w-4 h-4 text-emerald-400" />
+                    <span className="text-xs font-semibold text-slate-100">{t('kb_enable_label')}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">{t('kb_enable_desc')}</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={kbConfig.enabled}
+                  onChange={(e) => {
+                    const updated = { ...kbConfig, enabled: e.target.checked };
+                    setKbConfigState(updated);
+                    saveKbConfig(updated);
+                  }}
+                  className="w-4 h-4 rounded text-emerald-600 bg-slate-800 border-slate-700 cursor-pointer flex-shrink-0"
+                />
+              </div>
+
+              {/* Managed KB Folder */}
+              <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] text-slate-400">{t('kb_managed_dir_label')}</div>
+                  <div className="text-xs font-mono text-slate-200 truncate mt-0.5">{managedKbDir || '...'}</div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => managedKbDir && invoke('open_path_in_os', { path: managedKbDir })}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                    <span>{t('kb_open_folder_btn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingNoteName('');
+                      setEditingNoteContent('');
+                      setShowNoteEditor(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{t('kb_new_note_btn')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* External Mounted Folders */}
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-slate-300 block">{t('kb_sources_label')}</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={newKbSource}
+                    onChange={(e) => setNewKbSource(e.target.value)}
+                    placeholder={t('kb_source_placeholder')}
+                    className="flex-1 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleAddKbSource(newKbSource)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 cursor-pointer"
+                  >
+                    {t('kb_add_source_btn')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleBrowseKbFolder}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-indigo-300 cursor-pointer"
+                  >
+                    {t('kb_browse_folder_btn')}
+                  </button>
+                </div>
+
+                {kbConfig.sources.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {kbConfig.sources.map((src) => (
+                      <span
+                        key={src}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[11px] font-mono text-slate-300"
+                      >
+                        <span className="truncate max-w-[340px]">{src}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveKbSource(src)}
+                          className="text-slate-400 hover:text-rose-400 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Inline Managed Note Editor */}
+              {showNoteEditor && (
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-indigo-500/50 space-y-2.5">
+                  <input
+                    type="text"
+                    value={editingNoteName}
+                    onChange={(e) => setEditingNoteName(e.target.value)}
+                    placeholder={t('kb_note_filename_placeholder')}
+                    className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200"
+                  />
+                  <textarea
+                    rows={5}
+                    value={editingNoteContent}
+                    onChange={(e) => setEditingNoteContent(e.target.value)}
+                    placeholder={t('kb_note_content_placeholder')}
+                    className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200 resize-none"
+                  />
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowNoteEditor(false)}
+                      className="px-3 py-1 rounded bg-slate-800 text-xs text-slate-300 cursor-pointer"
+                    >
+                      {t('cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveKbNote}
+                      className="px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-xs text-white font-medium cursor-pointer"
+                    >
+                      {t('kb_save_note_btn')}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {kbStatusMsg && (
+                <div className="px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs">
+                  {kbStatusMsg}
+                </div>
+              )}
+
+              {/* Live BM25 Retrieval Tester */}
+              <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-2">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={kbSearchQuery}
+                    onChange={(e) => setKbSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleTestKbSearch();
+                      }
+                    }}
+                    placeholder={t('kb_search_test_placeholder')}
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleTestKbSearch}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-600 text-white text-xs cursor-pointer"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>{t('kb_search_btn')}</span>
+                  </button>
+                </div>
+
+                {kbSearchHits !== null && (
+                  <div className="space-y-1.5 pt-1">
+                    {kbSearchHits.length === 0 ? (
+                      <div className="text-[11px] text-slate-500">{t('kb_search_no_hits')}</div>
+                    ) : (
+                      kbSearchHits.map((hit, idx) => (
+                        <div
+                          key={idx}
+                          className="p-2 rounded-lg bg-slate-900/90 border border-slate-800 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between text-emerald-300 font-medium">
+                            <span>
+                              {hit.doc_title} · {hit.section} (L{hit.start_line})
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-400">
+                              BM25: {hit.score.toFixed(2)}
+                            </span>
+                          </div>
+                          <p className="text-slate-300 mt-1 line-clamp-2 font-mono">{hit.snippet}</p>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Indexed Document List */}
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-slate-300 flex items-center justify-between">
+                  <span>{t('kb_docs_list_title')}</span>
+                  <span className="text-[11px] text-slate-500 font-mono">{kbDocs.length}</span>
+                </div>
+                {kbDocs.length === 0 ? (
+                  <div className="p-4 rounded-xl border border-dashed border-slate-800 text-center text-xs text-slate-500">
+                    {t('kb_docs_empty')}
+                  </div>
+                ) : (
+                  <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                    {kbDocs.map((doc) => (
+                      <div
+                        key={doc.path}
+                        className="px-3 py-2 rounded-lg bg-slate-950/60 border border-slate-800 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium text-slate-200 truncate">{doc.title}</span>
+                            <span
+                              className={`text-[10px] px-1.5 py-0.2 rounded ${
+                                doc.is_managed
+                                  ? 'bg-indigo-500/20 text-indigo-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {doc.is_managed ? t('kb_managed_tag') : t('kb_external_tag')}
+                            </span>
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-500 truncate">{doc.path}</div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {doc.is_managed && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    const txt = await invoke<string>('read_managed_kb_note', {
+                                      path: doc.path,
+                                      sources: kbConfig.sources,
+                                    });
+                                    const base = doc.path.split('/').pop() || 'note.md';
+                                    setEditingNoteName(base);
+                                    setEditingNoteContent(txt);
+                                    setShowNoteEditor(true);
+                                  } catch {}
+                                }}
+                                className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-indigo-300 cursor-pointer"
+                                title={t('edit')}
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await invoke('delete_managed_kb_note', { path: doc.path });
+                                    refreshKbDocs(kbConfig.sources);
+                                  } catch {}
+                                }}
+                                className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-rose-400 cursor-pointer"
+                                title={t('delete')}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ==================== Tab 2.7: MCP External Tool Servers ==================== */}
+          {activeTab === 'mcp' && (
+            <div className="space-y-4 animate-in fade-in-50 duration-150">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <h4 className="text-xs font-semibold text-slate-100">{t('mcp_title')}</h4>
+                  <p className="text-[11px] text-slate-400 mt-0.5">{t('mcp_subtitle')}</p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingMcp({
+                        srv: {
+                          id: `mcp-${Date.now()}`,
+                          name: 'Filesystem Docs',
+                          transport: 'stdio',
+                          command: 'npx',
+                          args: ['-y', '@modelcontextprotocol/server-filesystem', managedKbDir || '.'],
+                          env: {},
+                          url: '',
+                          headers: {},
+                          enabled: true,
+                        },
+                        argsText: `-y\n@modelcontextprotocol/server-filesystem\n${managedKbDir || '.'}`,
+                        envText: '',
+                        headersText: '',
+                      })
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-sky-300 cursor-pointer"
+                  >
+                    {t('mcp_preset_fs')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingMcp({
+                        srv: {
+                          id: `mcp-${Date.now()}`,
+                          name: '',
+                          transport: 'stdio',
+                          command: 'npx',
+                          args: [],
+                          env: {},
+                          url: '',
+                          headers: {},
+                          enabled: true,
+                        },
+                        argsText: '',
+                        envText: '',
+                        headersText: '',
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{t('mcp_new_server_btn')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {editingMcp && (
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-indigo-500/50 space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">{t('mcp_server_name')}</label>
+                      <input
+                        type="text"
+                        value={editingMcp.srv.name}
+                        onChange={(e) =>
+                          setEditingMcp({
+                            ...editingMcp,
+                            srv: { ...editingMcp.srv, name: e.target.value },
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs text-slate-200"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">{t('mcp_transport_label')}</label>
+                      <select
+                        value={editingMcp.srv.transport}
+                        onChange={(e) =>
+                          setEditingMcp({
+                            ...editingMcp,
+                            srv: {
+                              ...editingMcp.srv,
+                              transport: e.target.value as 'stdio' | 'http',
+                            },
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs text-slate-200"
+                      >
+                        <option value="stdio">{t('mcp_transport_stdio')}</option>
+                        <option value="http">{t('mcp_transport_http')}</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {editingMcp.srv.transport === 'stdio' ? (
+                    <>
+                      <div>
+                        <label className="text-[11px] text-slate-400 mb-1 block">{t('mcp_command_label')}</label>
+                        <input
+                          type="text"
+                          value={editingMcp.srv.command || ''}
+                          onChange={(e) =>
+                            setEditingMcp({
+                              ...editingMcp,
+                              srv: { ...editingMcp.srv, command: e.target.value },
+                            })
+                          }
+                          placeholder={t('mcp_command_placeholder')}
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-slate-400 mb-1 block">{t('mcp_args_label')}</label>
+                        <textarea
+                          rows={2}
+                          value={editingMcp.argsText}
+                          onChange={(e) => setEditingMcp({ ...editingMcp, argsText: e.target.value })}
+                          placeholder={t('mcp_args_placeholder')}
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200 resize-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-slate-400 mb-1 block">{t('mcp_env_label')}</label>
+                        <textarea
+                          rows={2}
+                          value={editingMcp.envText}
+                          onChange={(e) => setEditingMcp({ ...editingMcp, envText: e.target.value })}
+                          placeholder="API_TOKEN=xxx"
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200 resize-none"
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div>
+                        <label className="text-[11px] text-slate-400 mb-1 block">{t('mcp_url_label')}</label>
+                        <input
+                          type="text"
+                          value={editingMcp.srv.url || ''}
+                          onChange={(e) =>
+                            setEditingMcp({
+                              ...editingMcp,
+                              srv: { ...editingMcp.srv, url: e.target.value },
+                            })
+                          }
+                          placeholder={t('mcp_url_placeholder')}
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-slate-400 mb-1 block">{t('mcp_headers_label')}</label>
+                        <textarea
+                          rows={2}
+                          value={editingMcp.headersText}
+                          onChange={(e) =>
+                            setEditingMcp({ ...editingMcp, headersText: e.target.value })
+                          }
+                          placeholder="Authorization=Bearer xxx"
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200 resize-none"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingMcp(null)}
+                      className="px-3 py-1 rounded bg-slate-800 text-xs text-slate-300 cursor-pointer"
+                    >
+                      {t('cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!editingMcp.srv.name.trim()) return;
+                        const parsedArgs = editingMcp.argsText
+                          .split(/\r?\n|\s+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        const built: McpServerConfig = {
+                          ...editingMcp.srv,
+                          args: parsedArgs,
+                          env: parseKeyValueLines(editingMcp.envText),
+                          headers: parseKeyValueLines(editingMcp.headersText),
+                        };
+                        const nextList = mcpServers.some((m) => m.id === built.id)
+                          ? mcpServers.map((m) => (m.id === built.id ? built : m))
+                          : [...mcpServers, built];
+                        setMcpServersState(nextList);
+                        saveMcpServers(nextList);
+                        setEditingMcp(null);
+                      }}
+                      className="px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-xs text-white font-medium cursor-pointer"
+                    >
+                      {t('confirm')}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {mcpServers.length === 0 ? (
+                <div className="p-5 rounded-xl border border-dashed border-slate-800 text-center text-xs text-slate-500">
+                  {t('mcp_empty_hint')}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {mcpServers.map((srv) => {
+                    const testInfo = mcpTestResult[srv.id];
+                    return (
+                      <div
+                        key={srv.id}
+                        className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-semibold text-slate-200">{srv.name}</span>
+                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300 uppercase font-mono">
+                                {srv.transport}
+                              </span>
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                              {srv.transport === 'stdio'
+                                ? `${srv.command} ${(srv.args || []).join(' ')}`
+                                : srv.url}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleTestMcpServer(srv)}
+                              disabled={mcpTestingId === srv.id}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 cursor-pointer"
+                            >
+                              {mcpTestingId === srv.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <PlayCircle className="w-3 h-3" />
+                              )}
+                              <span>{t('mcp_test_btn')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingMcp({
+                                  srv,
+                                  argsText: (srv.args || []).join('\n'),
+                                  envText: serializeKeyValueLines(srv.env || {}),
+                                  headersText: serializeKeyValueLines(srv.headers || {}),
+                                })
+                              }
+                              className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-indigo-300 cursor-pointer"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextList = mcpServers.filter((m) => m.id !== srv.id);
+                                setMcpServersState(nextList);
+                                saveMcpServers(nextList);
+                              }}
+                              className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-rose-400 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                            <input
+                              type="checkbox"
+                              checked={srv.enabled}
+                              onChange={(e) => {
+                                const nextList = mcpServers.map((m) =>
+                                  m.id === srv.id ? { ...m, enabled: e.target.checked } : m
+                                );
+                                setMcpServersState(nextList);
+                                saveMcpServers(nextList);
+                              }}
+                              className="w-4 h-4 rounded text-indigo-600 bg-slate-800 border-slate-700 cursor-pointer ml-1"
+                            />
+                          </div>
+                        </div>
+
+                        {mcpTestingId === srv.id && (
+                          <div className="text-[11px] text-slate-400">{t('mcp_testing')}</div>
+                        )}
+                        {testInfo && (
+                          <div
+                            className={`p-2 rounded-lg text-[11px] border ${
+                              testInfo.ok
+                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                                : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                            }`}
+                          >
+                            {testInfo.ok ? (
+                              <div>
+                                <div className="font-semibold mb-1">
+                                  {t('mcp_discovered_count', {
+                                    count: testInfo.tools?.length || 0,
+                                  })}
+                                </div>
+                                <div className="flex flex-wrap gap-1">
+                                  {testInfo.tools?.map((tl) => (
+                                    <code
+                                      key={tl.qualified_name}
+                                      className="px-1.5 py-0.5 rounded bg-slate-950/80 text-sky-300 font-mono text-[10px]"
+                                      title={tl.description}
+                                    >
+                                      {tl.name}
+                                    </code>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : (
+                              <span>{testInfo.error}</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -655,7 +1730,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('auto_line_wrap_title')}</span>
                   </div>
                   <span className="text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-800/60 px-1.5 py-0.2 rounded font-medium">
-                    {lang === 'zh-CN' ? '已启用' : 'Enabled'}
+                    {t('status_enabled_badge')}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
@@ -671,7 +1746,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('sidebar_resize_title')}</span>
                   </div>
                   <span className="text-[10px] bg-cyan-950 text-cyan-300 border border-cyan-800/60 px-1.5 py-0.2 rounded font-medium">
-                    {lang === 'zh-CN' ? '实时拖拽' : 'Resizable'}
+                    {t('status_resizable_badge')}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
