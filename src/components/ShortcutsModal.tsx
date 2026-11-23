@@ -8,7 +8,7 @@ interface ShortcutsModalProps {
 }
 
 export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose }) => {
-  const { t, lang } = useI18n();
+  const { t } = useI18n();
   const [search, setSearch] = useState('');
   const [activeCat, setActiveCat] = useState<'all' | 'terminal' | 'fullscreen' | 'history' | 'panes'>('all');
 
@@ -65,6 +65,23 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
       keys: ['Tab'],
       desc: t('desc_tab'),
       highlight: true,
+    },
+    {
+      category: 'history',
+      keys: ['→'],
+      desc: t('desc_ghost_accept'),
+      highlight: true,
+    },
+    {
+      category: 'history',
+      keys: ['fix / fuck'],
+      desc: t('desc_fix_command'),
+      highlight: true,
+    },
+    {
+      category: 'terminal',
+      keys: ['Alt', 'Enter'],
+      desc: t('desc_alt_enter_route'),
     },
     {
       category: 'history',
@@ -203,7 +220,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
         {/* Footer */}
         <div className="flex items-center justify-between px-6 py-3.5 border-t border-slate-800 flex-shrink-0 bg-[#070b14]/50 select-none">
           <span className="text-xs text-slate-400 font-medium">
-            {lang === 'zh-CN' ? `共 ${filtered.length} 个快捷键` : `Total ${filtered.length} shortcuts`}
+            {t('shortcuts_total_count').replace('{count}', String(filtered.length))}
           </span>
           <button
             onClick={onClose}

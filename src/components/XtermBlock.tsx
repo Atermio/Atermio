@@ -98,6 +98,8 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
       fontFamily: 'Cascadia Code, Consolas, Fira Code, monospace',
       fontSize: 12,
       lineHeight: 1.25,
+      drawBoldTextInBrightColors: true,
+      minimumContrastRatio: 4.5,
       theme: {
         background: 'transparent',
         foreground: theme.terminal.foreground || '#e2e8f0',

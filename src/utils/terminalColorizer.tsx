@@ -1,4 +1,5 @@
 import React from 'react';
+import { getActiveTheme, ThemeConfig } from './theme';
 
 /**
  * Get terminal highlight styling based on filename extension or name
@@ -19,11 +20,13 @@ function getFileNameColor(fileName: string): string {
     lower.endsWith('.bat') ||
     lower.endsWith('.ps1') ||
     lower.endsWith('.sh') ||
+    lower.endsWith('.zsh') ||
     lower.endsWith('.vbs') ||
     lower.endsWith('.bin') ||
     lower.endsWith('.dll') ||
     lower.endsWith('.so') ||
-    lower.endsWith('.AppImage')
+    lower.endsWith('.dylib') ||
+    lower.endsWith('.appimage')
   ) {
     return 'text-emerald-400 font-semibold';
   }
@@ -34,18 +37,26 @@ function getFileNameColor(fileName: string): string {
     lower.endsWith('.tsx') ||
     lower.endsWith('.js') ||
     lower.endsWith('.jsx') ||
+    lower.endsWith('.mjs') ||
+    lower.endsWith('.cjs') ||
     lower.endsWith('.rs') ||
     lower.endsWith('.py') ||
     lower.endsWith('.go') ||
     lower.endsWith('.c') ||
     lower.endsWith('.cpp') ||
+    lower.endsWith('.cc') ||
     lower.endsWith('.h') ||
     lower.endsWith('.hpp') ||
     lower.endsWith('.java') ||
+    lower.endsWith('.kt') ||
+    lower.endsWith('.swift') ||
+    lower.endsWith('.rb') ||
+    lower.endsWith('.php') ||
     lower.endsWith('.html') ||
     lower.endsWith('.css') ||
     lower.endsWith('.scss') ||
     lower.endsWith('.vue') ||
+    lower.endsWith('.svelte') ||
     lower.endsWith('.sql')
   ) {
     return 'text-sky-300 font-medium';
@@ -64,8 +75,12 @@ function getFileNameColor(fileName: string): string {
     lower.endsWith('.conf') ||
     lower.endsWith('.cfg') ||
     lower.endsWith('.service') ||
+    lower.endsWith('.socket') ||
     lower.endsWith('.repo') ||
-    lower.endsWith('.properties')
+    lower.endsWith('.properties') ||
+    lower === 'dockerfile' ||
+    lower === 'makefile' ||
+    lower === 'vagrantfile'
   ) {
     return 'text-amber-300 font-medium';
   }
@@ -78,12 +93,13 @@ function getFileNameColor(fileName: string): string {
     lower.endsWith('.rst') ||
     lower.endsWith('.pdf') ||
     lower.endsWith('.doc') ||
-    lower.endsWith('.docx')
+    lower.endsWith('.docx') ||
+    lower.endsWith('.csv')
   ) {
     return 'text-indigo-300';
   }
 
-  // Lock files, archives, and disk images: rose / coral orange
+  // Lock files, archives, keys/certs, and disk images: rose / coral
   if (
     lower.endsWith('.lock') ||
     lower.endsWith('.zip') ||
@@ -91,14 +107,35 @@ function getFileNameColor(fileName: string): string {
     lower.endsWith('.gz') ||
     lower.endsWith('.xz') ||
     lower.endsWith('.bz2') ||
+    lower.endsWith('.zst') ||
     lower.endsWith('.7z') ||
     lower.endsWith('.rar') ||
     lower.endsWith('.tgz') ||
     lower.endsWith('.rpm') ||
     lower.endsWith('.deb') ||
-    lower.endsWith('.iso')
+    lower.endsWith('.iso') ||
+    lower.endsWith('.pem') ||
+    lower.endsWith('.key') ||
+    lower.endsWith('.crt')
   ) {
     return 'text-rose-400 font-medium';
+  }
+
+  // Media and images: fuchsia / purple
+  if (
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.gif') ||
+    lower.endsWith('.svg') ||
+    lower.endsWith('.webp') ||
+    lower.endsWith('.ico') ||
+    lower.endsWith('.mp4') ||
+    lower.endsWith('.mp3') ||
+    lower.endsWith('.ttf') ||
+    lower.endsWith('.woff2')
+  ) {
+    return 'text-purple-300';
   }
 
   // Hidden files and metadata configs (.gitignore, .bashrc, etc.): muted italic
@@ -109,57 +146,318 @@ function getFileNameColor(fileName: string): string {
   return 'text-slate-200';
 }
 
-/**
- * ANSI standard 16 colors and attributes mapping table
- */
-const ANSI_COLOR_MAP: Record<number, string> = {
-  30: 'text-slate-500',
-  31: 'text-rose-400 font-medium',
-  32: 'text-emerald-400 font-medium',
-  33: 'text-amber-400 font-medium',
-  34: 'text-cyan-400 font-semibold', // Linux ls default directory color 34 (enhanced to high-contrast cyan on dark background)
-  35: 'text-purple-400 font-medium',
-  36: 'text-cyan-300 font-medium',
-  37: 'text-slate-200',
-  90: 'text-slate-500',
-  91: 'text-rose-300 font-medium',
-  92: 'text-emerald-300 font-semibold',
-  93: 'text-amber-300 font-medium',
-  94: 'text-sky-300 font-bold',
-  95: 'text-purple-300 font-medium',
-  96: 'text-cyan-300 font-semibold',
-  97: 'text-white font-semibold',
-};
+// ============================================================================
+// Full-Fidelity, Stateful, Theme-Aware ANSI SGR Engine (16 / 256 / 24-bit RGB)
+// ============================================================================
+
+interface AnsiState {
+  fg: string | null;
+  fgBaseIndex: number | null; // 0..7 when set via SGR 30..37 (for bold-as-bright)
+  bg: string | null;
+  bold: boolean;
+  dim: boolean;
+  italic: boolean;
+  underline: boolean;
+  strikethrough: boolean;
+  inverse: boolean;
+}
+
+function createInitialAnsiState(): AnsiState {
+  return {
+    fg: null,
+    fgBaseIndex: null,
+    bg: null,
+    bold: false,
+    dim: false,
+    italic: false,
+    underline: false,
+    strikethrough: false,
+    inverse: false,
+  };
+}
+
+function resetAnsiState(state: AnsiState): void {
+  state.fg = null;
+  state.fgBaseIndex = null;
+  state.bg = null;
+  state.bold = false;
+  state.dim = false;
+  state.italic = false;
+  state.underline = false;
+  state.strikethrough = false;
+  state.inverse = false;
+}
+
+function hasActiveAnsiStyle(state: AnsiState): boolean {
+  return Boolean(
+    state.fg ||
+      state.bg ||
+      state.bold ||
+      state.dim ||
+      state.italic ||
+      state.underline ||
+      state.strikethrough ||
+      state.inverse
+  );
+}
+
+const XTERM_CUBE_STEPS = [0, 95, 135, 175, 215, 255];
+
+function parseColorRgb(color: string): [number, number, number] | null {
+  if (color.startsWith('#')) {
+    const hex = color.slice(1);
+    if (hex.length === 6) {
+      return [
+        parseInt(hex.slice(0, 2), 16),
+        parseInt(hex.slice(2, 4), 16),
+        parseInt(hex.slice(4, 6), 16),
+      ];
+    }
+    if (hex.length === 3) {
+      return [
+        parseInt(hex[0] + hex[0], 16),
+        parseInt(hex[1] + hex[1], 16),
+        parseInt(hex[2] + hex[2], 16),
+      ];
+    }
+  }
+  const m = color.match(/^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/i);
+  if (m) {
+    return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+  }
+  return null;
+}
 
 /**
- * 256-color common index mapping table
+ * Ensures explicit ANSI foreground colors stay legible against dark or light themes
+ * (e.g. lifts dark ANSI blue #000080 on dark terminal backgrounds while preserving hue).
  */
-function mapAnsi256Color(idx: number): string {
-  if (idx === 0) return 'text-slate-500';
-  if (idx === 1 || idx === 9 || idx === 160 || idx === 196) return 'text-rose-400 font-medium';
-  if (idx === 2 || idx === 10 || idx === 34 || idx === 40 || idx === 46 || idx === 82) return 'text-emerald-400 font-semibold';
-  if (idx === 3 || idx === 11 || idx === 178 || idx === 214 || idx === 220 || idx === 226) return 'text-amber-300 font-medium';
-  if (idx === 4 || idx === 12 || idx === 27 || idx === 33 || idx === 39 || idx === 45 || idx === 75) return 'text-cyan-300 font-bold';
-  if (idx === 5 || idx === 13 || idx === 135 || idx === 141 || idx === 201) return 'text-purple-300 font-medium';
-  if (idx === 6 || idx === 14 || idx === 44 || idx === 51 || idx === 87) return 'text-cyan-300 font-medium';
-  if (idx >= 232 && idx <= 255) {
-    if (idx < 240) return 'text-slate-500';
-    if (idx < 248) return 'text-slate-400';
-    return 'text-slate-200';
+function ensureLegibleForeground(color: string, isLight: boolean): string {
+  const rgb = parseColorRgb(color);
+  if (!rgb) return color;
+  let [r, g, b] = rgb;
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+  if (!isLight && luminance < 78) {
+    // Lift dark foreground colors on dark themes while keeping hue ratio
+    const lift = 95 - luminance;
+    r = Math.min(255, Math.round(r + lift * 0.85));
+    g = Math.min(255, Math.round(g + lift * 0.95));
+    b = Math.min(255, Math.round(b + lift * 1.15));
+    return `rgb(${r}, ${g}, ${b})`;
   }
-  if (idx >= 16 && idx <= 231) {
-    const val = idx - 16;
-    const r = Math.floor(val / 36);
-    const g = Math.floor((val % 36) / 6);
-    const b = val % 6;
-    if (r === g && g === b) return 'text-slate-300';
-    if (g > r && g >= b) return 'text-emerald-400 font-semibold';
-    if (b > r && b > g) return 'text-cyan-300 font-bold';
-    if (r > g && r > b) return 'text-rose-400 font-medium';
-    if (r >= 3 && g >= 3 && b <= 2) return 'text-amber-300 font-medium';
-    if (r >= 3 && b >= 3 && g <= 2) return 'text-purple-300 font-medium';
+  if (isLight && luminance > 205) {
+    // Darken overly pale foreground colors on light themes
+    const factor = 0.58;
+    r = Math.round(r * factor);
+    g = Math.round(g * factor);
+    b = Math.round(b * factor);
+    return `rgb(${r}, ${g}, ${b})`;
   }
-  return 'text-sky-300';
+  return color;
+}
+
+function getThemeAnsi16Color(index: number, theme: ThemeConfig): string {
+  const t = theme.terminal;
+  switch (index) {
+    case 0: return t.black;
+    case 1: return t.red;
+    case 2: return t.green;
+    case 3: return t.yellow;
+    case 4: return t.blue;
+    case 5: return t.magenta;
+    case 6: return t.cyan;
+    case 7: return t.white;
+    case 8: return t.brightBlack;
+    case 9: return t.brightRed;
+    case 10: return t.brightGreen;
+    case 11: return t.brightYellow;
+    case 12: return t.brightBlue;
+    case 13: return t.brightMagenta;
+    case 14: return t.brightCyan;
+    case 15: return t.brightWhite;
+    default: return t.foreground;
+  }
+}
+
+function resolveAnsi256Color(idx: number, theme: ThemeConfig): string {
+  const clamped = Math.max(0, Math.min(255, idx));
+  if (clamped < 16) {
+    return getThemeAnsi16Color(clamped, theme);
+  }
+  if (clamped >= 232) {
+    const gray = 8 + (clamped - 232) * 10;
+    return `rgb(${gray}, ${gray}, ${gray})`;
+  }
+  const v = clamped - 16;
+  const r = XTERM_CUBE_STEPS[Math.floor(v / 36)];
+  const g = XTERM_CUBE_STEPS[Math.floor((v % 36) / 6)];
+  const b = XTERM_CUBE_STEPS[v % 6];
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+function applySgrSequence(codeStr: string, state: AnsiState, theme: ThemeConfig): void {
+  if (!codeStr || codeStr === '0' || codeStr === '00') {
+    resetAnsiState(state);
+    return;
+  }
+
+  // Handle colon-separated extended color forms (e.g. 38:2::r:g:b or 38:5:n)
+  if (codeStr.includes(':')) {
+    const colonParts = codeStr.split(';');
+    for (const part of colonParts) {
+      if (part.includes(':')) {
+        const sub = part.split(':');
+        const head = parseInt(sub[0], 10);
+        const mode = parseInt(sub[1], 10);
+        if ((head === 38 || head === 48) && mode === 5 && sub[2] !== undefined) {
+          const idx = parseInt(sub[2], 10);
+          if (!Number.isNaN(idx)) {
+            const col = resolveAnsi256Color(idx, theme);
+            if (head === 38) {
+              state.fg = col;
+              state.fgBaseIndex = null;
+            } else {
+              state.bg = col;
+            }
+          }
+        } else if ((head === 38 || head === 48) && mode === 2) {
+          // 38:2:colorspace:r:g:b or 38:2:r:g:b
+          const offset = sub.length >= 6 ? 3 : 2;
+          const r = parseInt(sub[offset], 10);
+          const g = parseInt(sub[offset + 1], 10);
+          const b = parseInt(sub[offset + 2], 10);
+          if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+            const col = `rgb(${Math.max(0, Math.min(255, r))}, ${Math.max(0, Math.min(255, g))}, ${Math.max(0, Math.min(255, b))})`;
+            if (head === 38) {
+              state.fg = col;
+              state.fgBaseIndex = null;
+            } else {
+              state.bg = col;
+            }
+          }
+        }
+      } else {
+        applySgrSequence(part, state, theme);
+      }
+    }
+    return;
+  }
+
+  const codes = codeStr.split(';').map((c) => (c === '' ? 0 : parseInt(c, 10)));
+  let i = 0;
+  while (i < codes.length) {
+    const code = codes[i];
+    if (Number.isNaN(code) || code === 0) {
+      resetAnsiState(state);
+    } else if (code === 1) {
+      state.bold = true;
+    } else if (code === 2) {
+      state.dim = true;
+    } else if (code === 3) {
+      state.italic = true;
+    } else if (code === 4) {
+      state.underline = true;
+    } else if (code === 7) {
+      state.inverse = true;
+    } else if (code === 9) {
+      state.strikethrough = true;
+    } else if (code === 22) {
+      state.bold = false;
+      state.dim = false;
+    } else if (code === 23) {
+      state.italic = false;
+    } else if (code === 24) {
+      state.underline = false;
+    } else if (code === 27) {
+      state.inverse = false;
+    } else if (code === 29) {
+      state.strikethrough = false;
+    } else if (code === 39) {
+      state.fg = null;
+      state.fgBaseIndex = null;
+    } else if (code === 49) {
+      state.bg = null;
+    } else if (code >= 30 && code <= 37) {
+      const idx = code - 30;
+      state.fgBaseIndex = idx;
+      state.fg = getThemeAnsi16Color(idx, theme);
+    } else if (code >= 90 && code <= 97) {
+      const idx = code - 90 + 8;
+      state.fgBaseIndex = null;
+      state.fg = getThemeAnsi16Color(idx, theme);
+    } else if (code >= 40 && code <= 47) {
+      state.bg = getThemeAnsi16Color(code - 40, theme);
+    } else if (code >= 100 && code <= 107) {
+      state.bg = getThemeAnsi16Color(code - 100 + 8, theme);
+    } else if (code === 38 && codes[i + 1] === 5 && codes[i + 2] !== undefined) {
+      state.fg = resolveAnsi256Color(codes[i + 2], theme);
+      state.fgBaseIndex = null;
+      i += 2;
+    } else if (code === 38 && codes[i + 1] === 2 && codes[i + 4] !== undefined) {
+      const r = Math.max(0, Math.min(255, codes[i + 2] || 0));
+      const g = Math.max(0, Math.min(255, codes[i + 3] || 0));
+      const b = Math.max(0, Math.min(255, codes[i + 4] || 0));
+      state.fg = `rgb(${r}, ${g}, ${b})`;
+      state.fgBaseIndex = null;
+      i += 4;
+    } else if (code === 48 && codes[i + 1] === 5 && codes[i + 2] !== undefined) {
+      state.bg = resolveAnsi256Color(codes[i + 2], theme);
+      i += 2;
+    } else if (code === 48 && codes[i + 1] === 2 && codes[i + 4] !== undefined) {
+      const r = Math.max(0, Math.min(255, codes[i + 2] || 0));
+      const g = Math.max(0, Math.min(255, codes[i + 3] || 0));
+      const b = Math.max(0, Math.min(255, codes[i + 4] || 0));
+      state.bg = `rgb(${r}, ${g}, ${b})`;
+      i += 4;
+    }
+    i++;
+  }
+}
+
+function buildAnsiSpanProps(
+  state: AnsiState,
+  theme: ThemeConfig
+): { className: string; style: React.CSSProperties | undefined; hasExplicitColor: boolean } {
+  const isLight = Boolean(theme.isLight);
+  let fg = state.fg;
+  let bg = state.bg;
+
+  // Classic terminal behavior: bold + standard ANSI color (30-37) upgrades to bright variant
+  if (state.bold && state.fgBaseIndex !== null && state.fgBaseIndex >= 0 && state.fgBaseIndex <= 7) {
+    fg = getThemeAnsi16Color(state.fgBaseIndex + 8, theme);
+  }
+
+  if (state.inverse) {
+    const resolvedFg = fg || theme.terminal.foreground;
+    const resolvedBg = bg || theme.terminal.background;
+    fg = resolvedBg;
+    bg = resolvedFg;
+  } else if (fg && !bg) {
+    fg = ensureLegibleForeground(fg, isLight);
+  }
+
+  const classes: string[] = [];
+  if (!fg && !bg) {
+    classes.push('text-slate-200');
+  }
+  if (state.bold) classes.push('font-bold');
+  if (state.dim) classes.push('opacity-65');
+  if (state.italic) classes.push('italic');
+  if (state.underline) classes.push('underline underline-offset-2');
+  if (state.strikethrough) classes.push('line-through');
+  if (bg) classes.push('rounded-[2px] px-[1px]');
+
+  const style: React.CSSProperties = {};
+  if (fg) style.color = fg;
+  if (bg) style.backgroundColor = bg;
+
+  const hasStyle = Boolean(fg || bg);
+  return {
+    className: classes.join(' '),
+    style: hasStyle ? style : undefined,
+    hasExplicitColor: Boolean(fg || bg || state.inverse),
+  };
 }
 
 /**
@@ -183,7 +481,7 @@ export function stripTerminalEscapes(str: string, preserveColors: boolean = fals
 
   if (preserveColors) {
     // Normalize orphaned ANSI SGR codes without ESC (e.g. [34m, [1m, [38;5;34m, standalone [m) into valid \x1b[...m
-    res = res.replace(/(?<!\x1b)\[((?:\d+(?:;\d+)*)m|m(?![a-zA-Z0-9_\]/-]))/g, '\x1b[$1');
+    res = res.replace(/(?<!\x1b)\[((?:\d+(?:[;:]\d*)*)m|m(?![a-zA-Z0-9_\]/-]))/g, '\x1b[$1');
     // Strip non-SGR CSI codes (everything other than lowercase m)
     res = res.replace(/(?:\x1b\[|\x9b)[\d;?><=]*[\x20-\x2f]*[A-Za-ln-z]/g, '');
     // Strip any dangling ESC/C1 characters not part of \x1b[...m
@@ -192,7 +490,7 @@ export function stripTerminalEscapes(str: string, preserveColors: boolean = fals
   } else {
     // Strip all CSI codes including colors and orphaned unescaped SGR codes (never stripping words like [yes/no] or [mac])
     res = res.replace(/(?:\x1b\[|\x9b)[\d;?><=]*[\x20-\x2f]*[a-zA-Z]/g, '');
-    res = res.replace(/(?<!\x1b)\[(?:(?:\d+(?:;\d+)*)m|m(?![a-zA-Z0-9_\]/-]))/g, '');
+    res = res.replace(/(?<!\x1b)\[(?:(?:\d+(?:[;:]\d*)*)m|m(?![a-zA-Z0-9_\]/-]))/g, '');
     // Strip corrupted CSI sequences where ESC became NUL (\x00) or 0 before numeric CSI parameters
     res = res.replace(/(?:\x00\[\??\d*(?:;\d+)*[a-zA-Z=]|0\[\d+(?:;\d+)*[a-zA-Z=])/g, '');
     res = res.replace(/(?:\x00|0)\[K|\[K(?![a-zA-Z0-9_\]/-])/g, '');
@@ -206,231 +504,451 @@ export function stripTerminalEscapes(str: string, preserveColors: boolean = fals
 }
 
 /**
- * Parse lines with native ANSI escape color sequences (ls --color, grep, Cargo, Git, Docker, etc.)
+ * Colorizes individual Unix ls -l permission characters (eza/lsd style)
  */
-function parseAnsiLine(rawLine: string): React.ReactNode[] | null {
+function renderUnixPermissions(permPart: string): React.ReactNode {
+  const leadMatch = permPart.match(/^([ \t]*)(.*)$/);
+  const leading = leadMatch ? leadMatch[1] : '';
+  const perms = leadMatch ? leadMatch[2] : permPart;
+
+  return (
+    <>
+      {leading}
+      {Array.from(perms).map((ch, i) => {
+        if (i === 0) {
+          if (ch === 'd') return <span key={i} className="text-cyan-400 font-bold">{ch}</span>;
+          if (ch === 'l') return <span key={i} className="text-purple-400 font-bold">{ch}</span>;
+          if (ch === 'c' || ch === 'b' || ch === 's' || ch === 'p') {
+            return <span key={i} className="text-amber-400 font-bold">{ch}</span>;
+          }
+          return <span key={i} className="text-slate-500">{ch}</span>;
+        }
+        if (ch === 'r') return <span key={i} className="text-amber-300">{ch}</span>;
+        if (ch === 'w') return <span key={i} className="text-rose-400">{ch}</span>;
+        if (ch === 'x' || ch === 's' || ch === 'S' || ch === 't' || ch === 'T') {
+          return <span key={i} className="text-emerald-400 font-semibold">{ch}</span>;
+        }
+        if (ch === '@' || ch === '+' || ch === '.') {
+          return <span key={i} className="text-sky-400">{ch}</span>;
+        }
+        return <span key={i} className="text-slate-600">{ch}</span>;
+      })}
+    </>
+  );
+}
+
+/**
+ * Parse lines with native ANSI escape color sequences (16-color, 256-color, 24-bit TrueColor,
+ * background colors, inverse, bold, italic, underline, strikethrough) while preserving cross-line state
+ * and enriching uncolored prefix/suffix spans (e.g. `ls -l --color=always` permissions/sizes/dates).
+ */
+function parseAnsiLine(
+  rawLine: string,
+  state: AnsiState,
+  theme: ThemeConfig,
+  isSwitch: boolean
+): React.ReactNode[] | null {
   const line = stripTerminalEscapes(rawLine, true);
-  if (!line.includes('\x1b[')) return null;
+  const hasEscape = line.includes('\x1b[');
+  const inheritedStyle = hasActiveAnsiStyle(state);
 
-  // If there are no printable visible characters at all, return null
+  if (!hasEscape && !inheritedStyle) return null;
+
+  // If there are no printable visible characters at all, still advance state and return null
   const visible = stripTerminalEscapes(line, false).trim();
-  if (!visible) return null;
+  if (!visible) {
+    if (hasEscape) {
+      const scanRegex = /\x1b\[([0-9;:]*)m/g;
+      let m: RegExpExecArray | null;
+      while ((m = scanRegex.exec(line)) !== null) {
+        applySgrSequence(m[1], state, theme);
+      }
+    }
+    return null;
+  }
 
+  // Hybrid enhancement: Linux `ls -l --color=always` only wraps the filename in ANSI codes,
+  // leaving permissions, links, owner, size, and date completely uncolored.
+  // Colorize the structured left columns while preserving the native ANSI-styled filename!
+  if (!inheritedStyle) {
+    const lsAnsiPrefix = line.match(
+      /^([ \t]*[dlcbsp-][rwxstST-]{9}[.+@]?)([ \t]+\d+[ \t]+\S+[ \t]+\S+[ \t]+)([0-9.,]+[KMGTPB]?[ \t]+)(\S+[ \t]+\S+[ \t]+\S+[ \t]+)(.*)$/
+    );
+    if (lsAnsiPrefix && lsAnsiPrefix[5].includes('\x1b[')) {
+      const [, permPart, ownerPart, sizePart, datePart, ansiNamePart] = lsAnsiPrefix;
+      const nameNodes = parseAnsiSegments(ansiNamePart, state, theme, false, isSwitch);
+      return [
+        <React.Fragment key="ls-perm">{renderUnixPermissions(permPart)}</React.Fragment>,
+        <span key="ls-owner" className="text-slate-400">{ownerPart}</span>,
+        <span key="ls-size" className="text-amber-300 font-medium">{sizePart}</span>,
+        <span key="ls-date" className="text-slate-400">{datePart}</span>,
+        ...nameNodes,
+      ];
+    }
+  }
+
+  const elements = parseAnsiSegments(line, state, theme, true, isSwitch);
+  return elements.length > 0 ? elements : null;
+}
+
+function parseAnsiSegments(
+  line: string,
+  state: AnsiState,
+  theme: ThemeConfig,
+  enrichUnstyled: boolean,
+  isSwitch: boolean
+): React.ReactNode[] {
   const regex = /\x1b\[([0-9;:]*)m/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   const elements: React.ReactNode[] = [];
-  let currentColor: string | undefined;
-  let isBold = false;
-  let isDim = false;
-  let isItalic = false;
-  let isUnderline = false;
 
-  while ((match = regex.exec(line)) !== null) {
-    const textSegment = line.slice(lastIndex, match.index);
-    if (textSegment) {
-      const classes = [
-        currentColor || 'text-slate-200',
-        isBold ? 'font-bold' : '',
-        isDim ? 'opacity-75' : '',
-        isItalic ? 'italic' : '',
-        isUnderline ? 'underline' : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
-
+  const pushSegment = (segment: string) => {
+    if (!segment) return;
+    const { className, style, hasExplicitColor } = buildAnsiSpanProps(state, theme);
+    if (!hasExplicitColor && enrichUnstyled && !state.dim && !state.italic) {
       elements.push(
-        <span key={elements.length} className={classes}>
-          {textSegment}
+        <span key={elements.length} className={className || undefined}>
+          {colorizeTokensInline(segment, isSwitch)}
+        </span>
+      );
+    } else {
+      elements.push(
+        <span key={elements.length} className={className || undefined} style={style}>
+          {segment}
         </span>
       );
     }
+  };
 
-    const codeStr = match[1];
-    if (!codeStr || codeStr === '0' || codeStr === '00') {
-      currentColor = undefined;
-      isBold = false;
-      isDim = false;
-      isItalic = false;
-      isUnderline = false;
-    } else {
-      const codes = codeStr.split(/[;:]/).map((c) => parseInt(c, 10));
-      let i = 0;
-      while (i < codes.length) {
-        const code = codes[i];
-        if (code === 0) {
-          currentColor = undefined;
-          isBold = false;
-          isDim = false;
-          isItalic = false;
-          isUnderline = false;
-        } else if (code === 1) {
-          isBold = true;
-        } else if (code === 2) {
-          isDim = true;
-        } else if (code === 3) {
-          isItalic = true;
-        } else if (code === 4) {
-          isUnderline = true;
-        } else if (code === 22) {
-          isBold = false;
-          isDim = false;
-        } else if (code === 23) {
-          isItalic = false;
-        } else if (code === 24) {
-          isUnderline = false;
-        } else if (code === 39) {
-          currentColor = undefined;
-        } else if (code === 38 && codes[i + 1] === 5 && codes[i + 2] !== undefined) {
-          currentColor = mapAnsi256Color(codes[i + 2]);
-          i += 2;
-        } else if (code === 38 && codes[i + 1] === 2 && codes[i + 4] !== undefined) {
-          const r = codes[i + 2];
-          const g = codes[i + 3];
-          const b = codes[i + 4];
-          if (g > r && g >= b) currentColor = 'text-emerald-400 font-semibold';
-          else if (b > r && b > g) currentColor = 'text-cyan-300 font-bold';
-          else if (r > g && r > b) currentColor = 'text-rose-400 font-medium';
-          else if (r > 150 && g > 150 && b < 100) currentColor = 'text-amber-300 font-medium';
-          else if (r > 150 && b > 150 && g < 100) currentColor = 'text-purple-300 font-medium';
-          else currentColor = 'text-sky-300';
-          i += 4;
-        } else if (code === 48 && codes[i + 1] === 5) {
-          i += 2;
-        } else if (code === 48 && codes[i + 1] === 2) {
-          i += 4;
-        } else if (ANSI_COLOR_MAP[code]) {
-          currentColor = ANSI_COLOR_MAP[code];
-        }
-        i++;
-      }
-    }
-
+  while ((match = regex.exec(line)) !== null) {
+    pushSegment(line.slice(lastIndex, match.index));
+    applySgrSequence(match[1], state, theme);
     lastIndex = regex.lastIndex;
   }
 
-  const remaining = line.slice(lastIndex);
-  if (remaining) {
-    const classes = [
-      currentColor || 'text-slate-200',
-      isBold ? 'font-bold' : '',
-      isDim ? 'opacity-75' : '',
-      isItalic ? 'italic' : '',
-      isUnderline ? 'underline' : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
+  pushSegment(line.slice(lastIndex));
+  return elements;
+}
 
-    elements.push(
-      <span key={elements.length} className={classes}>
-        {remaining}
+// ============================================================================
+// Rich Inline Semantic Token Colorizer (100% alignment-preserving)
+// ============================================================================
+
+const INLINE_TOKEN_REGEX =
+  /(\b\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\b|(?:https?|ssh|ftp|wss?):\/\/[^\s"'<>()]+|\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b|\b(?:[0-9a-fA-F]{4}-){2}[0-9a-fA-F]{4}\b|\b(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}\b|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?\b|\b(?:(?:Ten-|Forty-|Hundred-)?GigabitEthernet|FastEthernet|Ethernet|Vlan-interface|Bridge-Aggregation|Route-Aggregation|Port-channel|LoopBack|Tunnel|Null|XGE|GE|Eth|Vlan|eth|ens|enp|eno|wlan|wlp|docker|br-|veth)[A-Za-z0-9./_-]*\d\b|\bHTTP\/[0-9.]+\s+[1-5]\d{2}\b|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b(?=\s+\/)|\b(?:LISTEN|LISTENING|ESTABLISHED|ESTAB|CONNECTED|RUNNING|ACTIVE|OK|PASS|PASSED|SUCCESS|SUCCEEDED|ONLINE|HEALTHY|READY|COMPLETED|ENABLED|PERMIT|LOWER_UP|UP)\b|\b(?:TIME_WAIT|CLOSE_WAIT|SYN_SENT|SYN_RECV|FIN_WAIT1|FIN_WAIT2|UNCONN|WARNING|WARN|PENDING|RESTARTING|TERMINATING|DEGRADED|TIMEOUT|RETRY|DEPRECATED|ADM)\b|\b(?:FATAL|CRITICAL|CRIT|PANIC|EMERG|ALERT|FAILED|FAIL|FAILURE|ERROR|ERR|EXCEPTION|DEAD|INACTIVE|REFUSED|UNREACHABLE|DISCONNECTED|CLOSED|DOWN|CRASHLOOPBACKOFF|IMAGEPULLBACKOFF|OOMKILLED|UNHEALTHY|NOTREADY|EVICTED|DENY|DENIED|DISABLED)\b|\b(?:INFO|NOTICE|DEBUG|TRACE|VERBOSE)\b|\b(?:tcp6?|udp6?|icmp6?|unix|raw|http|https|ssh|tls|ssl|dns|bgp|ospf|arp|vlan)\b|\b\d+(?:\.\d+)?%|\b\d+(?:\.\d+)?\s?(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|ms|us|µs|ns)\b|\b\d+(?:\.\d+)?[KMGTPE](?=\s|$|\/)|"(?:\\.|[^"\\]){1,120}"|(?:^|(?<=\s|\(|\[|=))(?:\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+|~\/[a-zA-Z0-9._/-]+|\.\.?\/[a-zA-Z0-9._/-]+|[A-Za-z]:\\[^\s"'<>|]+)|[✓✔✗✘⚠])/g;
+
+const POSITIVE_WORDS = new Set([
+  'LISTEN', 'LISTENING', 'ESTABLISHED', 'ESTAB', 'CONNECTED', 'RUNNING', 'ACTIVE',
+  'OK', 'PASS', 'PASSED', 'SUCCESS', 'SUCCEEDED', 'ONLINE', 'HEALTHY', 'READY',
+  'COMPLETED', 'ENABLED', 'PERMIT', 'LOWER_UP', 'UP',
+]);
+
+const WARNING_WORDS = new Set([
+  'TIME_WAIT', 'CLOSE_WAIT', 'SYN_SENT', 'SYN_RECV', 'FIN_WAIT1', 'FIN_WAIT2',
+  'UNCONN', 'WARNING', 'WARN', 'PENDING', 'RESTARTING', 'TERMINATING', 'DEGRADED',
+  'TIMEOUT', 'RETRY', 'DEPRECATED', 'ADM',
+]);
+
+const ERROR_WORDS = new Set([
+  'FATAL', 'CRITICAL', 'CRIT', 'PANIC', 'EMERG', 'ALERT', 'FAILED', 'FAIL',
+  'FAILURE', 'ERROR', 'ERR', 'EXCEPTION', 'DEAD', 'INACTIVE', 'REFUSED',
+  'UNREACHABLE', 'DISCONNECTED', 'CLOSED', 'DOWN', 'CRASHLOOPBACKOFF',
+  'IMAGEPULLBACKOFF', 'OOMKILLED', 'UNHEALTHY', 'NOTREADY', 'EVICTED', 'DENY',
+  'DENIED', 'DISABLED',
+]);
+
+const PROTOCOL_WORDS = new Set([
+  'tcp', 'tcp6', 'udp', 'udp6', 'icmp', 'icmp6', 'unix', 'raw', 'http', 'https',
+  'ssh', 'tls', 'ssl', 'dns', 'bgp', 'ospf', 'arp', 'vlan',
+]);
+
+/**
+ * Tokenize and colorize ops keywords, timestamps, network states, IPs, MACs, interfaces,
+ * HTTP status/methods, file paths, sizes, and percentages while 100% preserving spacing & alignment.
+ */
+function colorizeTokensInline(line: string, isSwitch: boolean = false): React.ReactNode {
+  if (!line) return ' ';
+
+  const nodes: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let tokenIdx = 0;
+
+  INLINE_TOKEN_REGEX.lastIndex = 0;
+  while ((match = INLINE_TOKEN_REGEX.exec(line)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(line.slice(lastIdx, match.index));
+    }
+
+    const part = match[0];
+    const key = tokenIdx++;
+    const upper = part.toUpperCase();
+
+    if (part === '✓' || part === '✔') {
+      nodes.push(<span key={key} className="text-emerald-400 font-bold">{part}</span>);
+    } else if (part === '✗' || part === '✘') {
+      nodes.push(<span key={key} className="text-rose-400 font-bold">{part}</span>);
+    } else if (part === '⚠') {
+      nodes.push(<span key={key} className="text-amber-400 font-bold">{part}</span>);
+    } else if (/^\d{4}[-/]\d{2}[-/]\d{2}[T ]/.test(part) || /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d/.test(part)) {
+      nodes.push(<span key={key} className="text-slate-400">{part}</span>);
+    } else if (/^(?:https?|ssh|ftp|wss?):\/\//i.test(part)) {
+      nodes.push(<span key={key} className="text-sky-400 underline underline-offset-2">{part}</span>);
+    } else if (/^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$|^(?:[0-9a-fA-F]{4}[-.]){2}[0-9a-fA-F]{4}$/.test(part)) {
+      nodes.push(<span key={key} className="text-purple-300 font-medium">{part}</span>);
+    } else if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?$/.test(part)) {
+      const sepIdx = part.search(/[:/]/);
+      if (sepIdx !== -1) {
+        nodes.push(
+          <React.Fragment key={key}>
+            <span className="text-sky-300 font-medium">{part.slice(0, sepIdx)}</span>
+            <span className="text-cyan-400 font-semibold">{part.slice(sepIdx)}</span>
+          </React.Fragment>
+        );
+      } else {
+        nodes.push(<span key={key} className="text-sky-300 font-medium">{part}</span>);
+      }
+    } else if (/^HTTP\/[0-9.]+\s+([1-5]\d{2})$/i.test(part)) {
+      const code = parseInt(part.slice(-3), 10);
+      const cls =
+        code >= 500
+          ? 'text-rose-400 font-bold'
+          : code >= 400
+          ? 'text-amber-400 font-semibold'
+          : code >= 300
+          ? 'text-cyan-300 font-medium'
+          : 'text-emerald-400 font-semibold';
+      nodes.push(<span key={key} className={cls}>{part}</span>);
+    } else if (upper === 'GET') {
+      nodes.push(<span key={key} className="text-sky-400 font-semibold">{part}</span>);
+    } else if (upper === 'POST') {
+      nodes.push(<span key={key} className="text-emerald-400 font-semibold">{part}</span>);
+    } else if (upper === 'PUT' || upper === 'PATCH') {
+      nodes.push(<span key={key} className="text-amber-400 font-semibold">{part}</span>);
+    } else if (upper === 'DELETE') {
+      nodes.push(<span key={key} className="text-rose-400 font-semibold">{part}</span>);
+    } else if (upper === 'HEAD' || upper === 'OPTIONS') {
+      nodes.push(<span key={key} className="text-purple-300 font-semibold">{part}</span>);
+    } else if (POSITIVE_WORDS.has(upper)) {
+      // Avoid coloring casual lowercase "up" in English sentences unless uppercase or switch mode
+      if (upper === 'UP' && part !== 'UP' && !isSwitch) {
+        nodes.push(part);
+      } else {
+        nodes.push(<span key={key} className="text-emerald-400 font-semibold">{part}</span>);
+      }
+    } else if (WARNING_WORDS.has(upper)) {
+      if (upper === 'ADM' && part !== 'ADM' && !isSwitch) {
+        nodes.push(part);
+      } else {
+        nodes.push(<span key={key} className="text-amber-400 font-semibold">{part}</span>);
+      }
+    } else if (ERROR_WORDS.has(upper)) {
+      if (upper === 'DOWN' && part !== 'DOWN' && !isSwitch) {
+        nodes.push(part);
+      } else if (upper === 'FATAL' || upper === 'PANIC' || upper === 'CRITICAL' || upper === 'CRIT') {
+        nodes.push(
+          <span key={key} className="text-rose-300 font-bold bg-rose-500/20 px-1 rounded-[2px]">
+            {part}
+          </span>
+        );
+      } else {
+        nodes.push(<span key={key} className="text-rose-400 font-semibold">{part}</span>);
+      }
+    } else if (upper === 'INFO' || upper === 'NOTICE') {
+      nodes.push(<span key={key} className="text-sky-400 font-semibold">{part}</span>);
+    } else if (upper === 'DEBUG' || upper === 'TRACE' || upper === 'VERBOSE') {
+      nodes.push(<span key={key} className="text-purple-400 font-medium">{part}</span>);
+    } else if (/^\d+(?:\.\d+)?%$/.test(part)) {
+      const val = parseFloat(part);
+      const pctColor =
+        val >= 85
+          ? 'text-rose-400 font-bold'
+          : val >= 70
+          ? 'text-amber-400 font-semibold'
+          : 'text-emerald-400 font-medium';
+      nodes.push(<span key={key} className={pctColor}>{part}</span>);
+    } else if (/^\d+(?:\.\d+)?\s?(?:ms|us|µs|ns)$/i.test(part)) {
+      nodes.push(<span key={key} className="text-teal-300 font-medium">{part}</span>);
+    } else if (/^\d+(?:\.\d+)?\s?(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|[KMGTPE])$/i.test(part)) {
+      nodes.push(<span key={key} className="text-amber-300 font-medium">{part}</span>);
+    } else if (part.startsWith('"') && part.endsWith('"')) {
+      nodes.push(<span key={key} className="text-emerald-300">{part}</span>);
+    } else if (/^(?:\/|~\/|\.\.?\/|[A-Za-z]:\\)/.test(part)) {
+      nodes.push(<span key={key} className="text-teal-300">{part}</span>);
+    } else if (PROTOCOL_WORDS.has(part.toLowerCase())) {
+      nodes.push(<span key={key} className="text-purple-300 font-medium">{part}</span>);
+    } else if (/^(?:(?:Ten-|Forty-|Hundred-)?GigabitEthernet|FastEthernet|Ethernet|Vlan-interface|Bridge-Aggregation|Route-Aggregation|Port-channel|LoopBack|Tunnel|Null|XGE|GE|Eth|Vlan|eth|ens|enp|eno|wlan|wlp|docker|br-|veth)/i.test(part)) {
+      nodes.push(<span key={key} className="text-cyan-300 font-semibold">{part}</span>);
+    } else {
+      nodes.push(part);
+    }
+
+    lastIdx = INLINE_TOKEN_REGEX.lastIndex;
+  }
+
+  if (lastIdx === 0) {
+    return line;
+  }
+  if (lastIdx < line.length) {
+    nodes.push(line.slice(lastIdx));
+  }
+  return nodes;
+}
+
+// ============================================================================
+// Structured Line Renderers (JSON, Diff, Switch CLI, Plain ls, Key-Value)
+// ============================================================================
+
+function colorizeJsonLine(line: string): React.ReactNode {
+  const tokenRegex =
+    /("(?:\\.|[^"\\])*"\s*:|"(?:\\.|[^"\\])*"|\b(?:true|false)\b|\bnull\b|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|[{}[\],:])/g;
+  const nodes: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+
+  while ((match = tokenRegex.exec(line)) !== null) {
+    if (match.index > lastIdx) nodes.push(line.slice(lastIdx, match.index));
+    const tok = match[0];
+    const k = idx++;
+
+    if (tok.startsWith('"') && tok.trimEnd().endsWith(':')) {
+      const colonPos = tok.lastIndexOf(':');
+      nodes.push(
+        <React.Fragment key={k}>
+          <span className="text-sky-300 font-medium">{tok.slice(0, colonPos)}</span>
+          <span className="text-slate-400">{tok.slice(colonPos)}</span>
+        </React.Fragment>
+      );
+    } else if (tok.startsWith('"')) {
+      nodes.push(<span key={k} className="text-emerald-300">{tok}</span>);
+    } else if (tok === 'true' || tok === 'false') {
+      nodes.push(<span key={k} className="text-purple-400 font-semibold">{tok}</span>);
+    } else if (tok === 'null') {
+      nodes.push(<span key={k} className="text-rose-400 italic">{tok}</span>);
+    } else if (/^-?\d/.test(tok)) {
+      nodes.push(<span key={k} className="text-amber-300">{tok}</span>);
+    } else {
+      nodes.push(<span key={k} className="text-slate-400">{tok}</span>);
+    }
+    lastIdx = tokenRegex.lastIndex;
+  }
+
+  if (lastIdx < line.length) nodes.push(line.slice(lastIdx));
+  return nodes;
+}
+
+function colorizeMultiColumnLsLine(line: string): React.ReactNode {
+  const parts = line.split(/([ \t]+)/);
+  return parts.map((part, idx) => {
+    if (!part || /^[ \t]+$/.test(part)) {
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    }
+    return (
+      <span key={idx} className={getFileNameColor(part)}>
+        {part}
       </span>
+    );
+  });
+}
+
+function colorizeSwitchConfigLine(line: string, index: number): React.ReactNode | null {
+  const trimmed = line.trim();
+
+  // Switch section separator `#` or `!` or comment
+  if (trimmed === '#' || trimmed === '!' || trimmed.startsWith('# ') || trimmed.startsWith('! ')) {
+    return (
+      <div key={index} className="text-slate-500 italic leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        {line}
+      </div>
     );
   }
 
-  return elements.length > 0 ? elements : null;
-}
-
-/**
- * Tokenize and colorize specific ops keywords/network states/IPs while 100% preserving spacing and column alignment
- */
-function colorizeTokensInline(line: string): React.ReactNode {
-  const tokenRegex =
-    /(\b(?:LISTEN|LISTENING|ESTABLISHED|ESTAB|CONNECTED|RUNNING|ACTIVE|OK|SUCCESS|ONLINE)\b|\b(?:TIME_WAIT|CLOSE_WAIT|SYN_SENT|SYN_RECV|FIN_WAIT1|FIN_WAIT2|UNCONN|WARNING|WARN)\b|\b(?:FAILED|ERROR|DEAD|INACTIVE|REFUSED|UNREACHABLE|DISCONNECTED|CLOSED)\b|\b(?:tcp6?|udp6?|icmp6?|unix|raw)\b|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?\b|\b\d+(?:\.\d+)?%\b)/gi;
-
-  const parts = line.split(tokenRegex);
-  if (parts.length <= 1) {
-    return line || ' ';
+  // `interface GigabitEthernet1/0/1` / `vlan 10` / `acl number 2000` / `sysname SW1`
+  const blockHead = line.match(
+    /^([ \t]*)(interface|vlan|acl|ospf|bgp|isis|rip|vrrp|stp|lldp|sysname|hostname|router|ip\s+route-static|ip\s+route|local-user|aaa|line\s+vty|user-interface)\b(.*)$/i
+  );
+  if (blockHead) {
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        <span>{blockHead[1]}</span>
+        <span className="text-purple-300 font-semibold">{blockHead[2]}</span>
+        <span className="text-cyan-300 font-medium">{colorizeTokensInline(blockHead[3], true)}</span>
+      </div>
+    );
   }
 
-  return parts.map((part, idx) => {
-    if (!part) return null;
-    const upper = part.toUpperCase();
-    if (
-      upper === 'LISTEN' ||
-      upper === 'LISTENING' ||
-      upper === 'ESTABLISHED' ||
-      upper === 'ESTAB' ||
-      upper === 'CONNECTED' ||
-      upper === 'RUNNING' ||
-      upper === 'ACTIVE' ||
-      upper === 'OK' ||
-      upper === 'SUCCESS' ||
-      upper === 'ONLINE'
-    ) {
-      return (
-        <span key={idx} className="text-emerald-400 font-semibold">
-          {part}
-        </span>
-      );
-    }
-    if (
-      upper === 'TIME_WAIT' ||
-      upper === 'CLOSE_WAIT' ||
-      upper === 'SYN_SENT' ||
-      upper === 'SYN_RECV' ||
-      upper === 'FIN_WAIT1' ||
-      upper === 'FIN_WAIT2' ||
-      upper === 'UNCONN' ||
-      upper === 'WARNING' ||
-      upper === 'WARN'
-    ) {
-      return (
-        <span key={idx} className="text-amber-400 font-medium">
-          {part}
-        </span>
-      );
-    }
-    if (
-      upper === 'FAILED' ||
-      upper === 'ERROR' ||
-      upper === 'DEAD' ||
-      upper === 'INACTIVE' ||
-      upper === 'REFUSED' ||
-      upper === 'UNREACHABLE' ||
-      upper === 'DISCONNECTED' ||
-      upper === 'CLOSED'
-    ) {
-      return (
-        <span key={idx} className="text-rose-400 font-semibold">
-          {part}
-        </span>
-      );
-    }
-    if (/^(tcp6?|udp6?|icmp6?|unix|raw)$/i.test(part)) {
-      return (
-        <span key={idx} className="text-purple-300 font-medium">
-          {part}
-        </span>
-      );
-    }
-    if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?$/.test(part)) {
-      return (
-        <span key={idx} className="text-sky-300 font-medium">
-          {part}
-        </span>
-      );
-    }
-    if (/^\d+(?:\.\d+)?%$/.test(part)) {
-      const val = parseFloat(part);
-      const pctColor =
-        val >= 85 ? 'text-rose-400 font-bold' : val >= 70 ? 'text-amber-400 font-semibold' : 'text-emerald-400 font-medium';
-      return (
-        <span key={idx} className={pctColor}>
-          {part}
-        </span>
-      );
-    }
-    return <span key={idx}>{part}</span>;
-  });
+  // `undo ...` / `no ...` / `shutdown`
+  const undoMatch = line.match(/^([ \t]*)(undo|no)\b(.*)$/i);
+  if (undoMatch) {
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        <span>{undoMatch[1]}</span>
+        <span className="text-amber-400 font-semibold">{undoMatch[2]}</span>
+        <span className="text-slate-300">{colorizeTokensInline(undoMatch[3], true)}</span>
+      </div>
+    );
+  }
+  if (/^\s*shutdown\s*$/i.test(line)) {
+    return (
+      <div key={index} className="text-rose-400 font-semibold leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        {line}
+      </div>
+    );
+  }
+
+  // `description ...`
+  const descMatch = line.match(/^([ \t]*)(description)(\s+.*)$/i);
+  if (descMatch) {
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        <span>{descMatch[1]}</span>
+        <span className="text-sky-400 font-medium">{descMatch[2]}</span>
+        <span className="text-indigo-300 italic">{descMatch[3]}</span>
+      </div>
+    );
+  }
+
+  // `ip address ...` / `port link-type ...` / `port access vlan ...` / `switchport ...`
+  const cfgMatch = line.match(
+    /^([ \t]*)(ip\s+address|port\s+link-type|port\s+access|port\s+trunk|port\s+default|switchport|rule|permit|deny|nat|dhcp|snmp-agent|ntp-service)\b(.*)$/i
+  );
+  if (cfgMatch) {
+    const kwLower = cfgMatch[2].toLowerCase();
+    const kwCls =
+      kwLower === 'permit'
+        ? 'text-emerald-400 font-semibold'
+        : kwLower === 'deny'
+        ? 'text-rose-400 font-semibold'
+        : 'text-sky-400 font-medium';
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        <span>{cfgMatch[1]}</span>
+        <span className={kwCls}>{cfgMatch[2]}</span>
+        <span className="text-slate-200">{colorizeTokensInline(cfgMatch[3], true)}</span>
+      </div>
+    );
+  }
+
+  return null;
+}
+
+interface ColorizeContext {
+  isSwitch: boolean;
+  isDiffOutput: boolean;
+  isPlainLsCommand: boolean;
+  isJsonOutput: boolean;
+  ansiState: AnsiState;
+  theme: ThemeConfig;
 }
 
 /**
  * Format single line general terminal output (100% preserves original spaces and alignment)
  */
-function colorizeLine(line: string, index: number): React.ReactNode {
+function colorizeLine(line: string, index: number, ctx: ColorizeContext): React.ReactNode {
   try {
-    return colorizeLineInner(line, index);
+    return colorizeLineInner(line, index, ctx);
   } catch (_e) {
     const clean = stripTerminalEscapes(line, false);
     if (!clean.trim() && line.trim()) return null;
@@ -442,12 +960,20 @@ function colorizeLine(line: string, index: number): React.ReactNode {
   }
 }
 
-function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
+function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext): React.ReactNode {
   // If line has no visible printable text, or is solely a stray reset token [m / [0m
   const cleanLine = stripTerminalEscapes(rawLine, false).trim();
   if (!cleanLine || cleanLine === '[m' || cleanLine === '[0m') {
     if (rawLine.trim() !== '') {
-      // It was an ANSI escape code or stray reset token on its own line, suppress it completely
+      // Advance ANSI state if escape codes were present, then suppress phantom line
+      const withEsc = stripTerminalEscapes(rawLine, true);
+      if (withEsc.includes('\x1b[')) {
+        const scanRegex = /\x1b\[([0-9;:]*)m/g;
+        let m: RegExpExecArray | null;
+        while ((m = scanRegex.exec(withEsc)) !== null) {
+          applySgrSequence(m[1], ctx.ansiState, ctx.theme);
+        }
+      }
       return null;
     }
   }
@@ -464,8 +990,8 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     );
   }
 
-  // 0.1 Native ANSI escape sequence parsing (supports ls --color, grep, Cargo, Vite, Docker, Git, etc.)
-  const ansiElements = parseAnsiLine(rawLine);
+  // 0.1 Native ANSI escape sequence parsing (supports 16/256/TrueColor, bg, bold, inverse, cross-line state)
+  const ansiElements = parseAnsiLine(rawLine, ctx.ansiState, ctx.theme, ctx.isSwitch);
   if (ansiElements) {
     return (
       <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
@@ -480,6 +1006,78 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     return null;
   }
 
+  // 0.2 Empty or pure whitespace lines should preserve standard terminal line height without inflating
+  if (!line || !line.trim()) {
+    return <div key={index} className="h-3.5 font-mono select-text" />;
+  }
+
+  // 0.3 AI Audit Log Prefixes ([AI PROMPT], [AI PLAN], [AI REVIEW])
+  const auditMatch = line.match(/^(\[[^\]]+\]\s*)?(\[(?:AI PROMPT|AI PLAN|AI REVIEW|COMMAND|OUTPUT)\])(.*)$/);
+  if (auditMatch) {
+    const [, tsPart, tag, rest] = auditMatch;
+    const tagCls =
+      tag === '[AI PROMPT]'
+        ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
+        : tag === '[AI PLAN]'
+        ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+        : tag === '[AI REVIEW]'
+        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+        : 'bg-slate-700/60 text-slate-300 border-slate-600/60';
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        {tsPart && <span className="text-slate-500">{tsPart}</span>}
+        <span className={`px-1 py-0.2 rounded border text-[11px] font-semibold mr-1 ${tagCls}`}>{tag}</span>
+        <span className="text-slate-200">{colorizeTokensInline(rest, ctx.isSwitch)}</span>
+      </div>
+    );
+  }
+
+  // 0.4 Unified Diff / Git Diff lines
+  if (ctx.isDiffOutput || line.startsWith('diff --git ') || /^@@\s+-\d+/.test(line)) {
+    if (line.startsWith('diff --git ') || line.startsWith('index ')) {
+      return (
+        <div key={index} className="text-cyan-300 font-semibold leading-snug whitespace-pre-wrap break-all font-mono select-text">
+          {line}
+        </div>
+      );
+    }
+    if (line.startsWith('+++')) {
+      return (
+        <div key={index} className="text-emerald-300 font-bold leading-snug whitespace-pre-wrap break-all font-mono select-text">
+          {line}
+        </div>
+      );
+    }
+    if (line.startsWith('---')) {
+      return (
+        <div key={index} className="text-rose-300 font-bold leading-snug whitespace-pre-wrap break-all font-mono select-text">
+          {line}
+        </div>
+      );
+    }
+    if (/^@@\s+-\d+/.test(line)) {
+      return (
+        <div key={index} className="text-purple-300 font-semibold bg-purple-500/10 rounded-[2px] leading-snug whitespace-pre-wrap break-all font-mono select-text">
+          {line}
+        </div>
+      );
+    }
+    if (ctx.isDiffOutput && line.startsWith('+')) {
+      return (
+        <div key={index} className="text-emerald-300 bg-emerald-500/10 rounded-[2px] leading-snug whitespace-pre-wrap break-all font-mono select-text">
+          {line}
+        </div>
+      );
+    }
+    if (ctx.isDiffOutput && line.startsWith('-')) {
+      return (
+        <div key={index} className="text-rose-300 bg-rose-500/10 rounded-[2px] leading-snug whitespace-pre-wrap break-all font-mono select-text">
+          {line}
+        </div>
+      );
+    }
+  }
+
   // 1. Linux ls -l / ll header line: "total 128"
   const totalMatch = line.match(/^(\s*(?:total|总用量)\s+)(\d+[KMGTPB]?\s*)$/i);
   if (totalMatch) {
@@ -491,7 +1089,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     );
   }
 
-  // 2. Linux ls -la / ll row match with permissions, links, and file size
+  // 2. Linux ls -la / ll row match with per-character permission highlights
   const linuxLsMatch = line.match(
     /^([ \t]*([dlcbsp-])[rwxstST-]{9}[.+@]?)([ \t]+\d+[ \t]+\S+[ \t]+\S+[ \t]+)([0-9.,]+[KMGTPB]?[ \t]+)(\S+[ \t]+\S+[ \t]+\S+[ \t]+)(.+)$/
   );
@@ -501,19 +1099,11 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     const isLink = fileType === 'l';
     const isExec = !isDir && !isLink && permPart.includes('x');
 
-    const permColor = isDir
-      ? 'text-cyan-400 font-medium'
-      : isLink
-      ? 'text-purple-400 font-medium'
-      : isExec
-      ? 'text-emerald-400'
-      : 'text-slate-400';
-
     return (
       <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
-        <span className={permColor}>{permPart}</span>
+        {renderUnixPermissions(permPart)}
         <span className="text-slate-400">{ownerPart}</span>
-        <span className="text-amber-300">{sizePart}</span>
+        <span className="text-amber-300 font-medium">{sizePart}</span>
         <span className="text-slate-400">{datePart}</span>
         {isDir ? (
           <span className="text-cyan-300 font-bold">{namePart}</span>
@@ -543,18 +1133,18 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     );
   }
 
-  // 3.5. Linux top system summary header
+  // 3.5. Linux top / login summary headers
   if (/^top\s*-\s*\d{2}:\d{2}:\d{2}/i.test(line)) {
     return (
       <div key={index} className="text-cyan-300 font-semibold leading-snug whitespace-pre-wrap break-all font-mono select-text">
-        {line}
+        {colorizeTokensInline(line, ctx.isSwitch)}
       </div>
     );
   }
   if (/^Last login:\s+/i.test(line)) {
     return (
       <div key={index} className="text-slate-400 font-mono leading-snug whitespace-pre-wrap break-all select-text">
-        {line}
+        {colorizeTokensInline(line, ctx.isSwitch)}
       </div>
     );
   }
@@ -568,19 +1158,40 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   if (/^(?:Tasks|任务|%Cpu\(s\)|[KMGTPEi]?[iB]?\s*Mem\s*[:：]|[KMGTPEi]?[iB]?\s*Swap\s*[:：])/i.test(line)) {
     return (
       <div key={index} className="text-slate-300 leading-snug whitespace-pre-wrap break-all font-mono select-text">
-        {colorizeTokensInline(line)}
+        {colorizeTokensInline(line, ctx.isSwitch)}
       </div>
     );
   }
 
-  // 4. System monitoring table headers (df -h, free -h, ps aux, netstat)
+  // 3.6. Systemd service status header (● nginx.service - A high performance web server)
+  const systemdHeader = line.match(/^([ \t]*)([●○×*])([ \t]+\S+\.(?:service|socket|timer|target|mount))(.*)$/);
+  if (systemdHeader) {
+    const [, lead, bullet, unit, rest] = systemdHeader;
+    const bulletColor = bullet === '●' ? 'text-emerald-400' : bullet === '×' ? 'text-rose-400' : 'text-slate-400';
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        <span>{lead}</span>
+        <span className={`${bulletColor} font-bold`}>{bullet}</span>
+        <span className="text-cyan-300 font-bold">{unit}</span>
+        <span className="text-slate-300">{rest}</span>
+      </div>
+    );
+  }
+
+  // 4. System / DevOps / Network monitoring table headers
   if (
     /^\s*Mode\s+LastWriteTime\s+Length\s+Name\s*$/i.test(line) ||
     /^\s*(?:Filesystem|文件系统)\s+(?:Size|容量|1K-blocks|1M-blocks)/i.test(line) ||
     /^\s*USER\s+PID\s+%CPU\s+%MEM/i.test(line) ||
     /^\s*PID\s+USER\s+PR\s+NI\s+VIRT/i.test(line) ||
     /^\s*total\s+used\s+free\s+shared/i.test(line) ||
-    /^\s*(?:Proto|Netid)\s+(?:Recv-Q|State)\s+/i.test(line)
+    /^\s*(?:Proto|Netid)\s+(?:Recv-Q|State|Local Address)/i.test(line) ||
+    /^\s*CONTAINER\s+ID\s+IMAGE\s+/i.test(line) ||
+    /^\s*REPOSITORY\s+TAG\s+IMAGE\s+ID/i.test(line) ||
+    /^\s*(?:NAMESPACE\s+)?NAME\s+(?:READY|TYPE|STATUS|CLASS|DATA|AGE)\s+/i.test(line) ||
+    /^\s*NAME\s+MAJ:MIN\s+RM\s+SIZE/i.test(line) ||
+    /^\s*Image\s+Name\s+PID\s+Session/i.test(line) ||
+    /^\s*(?:Interface|Port|VLAN|Destination\/Mask)\s+(?:Link|Status|Protocol|Type|Proto|PHY|IP)/i.test(line)
   ) {
     return (
       <div
@@ -593,7 +1204,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
   }
 
   // 5. Divider line: "----   -------------   ------ ----"
-  if (/^[-=\s]{10,}$/.test(line)) {
+  if (/^[-=─━\s]{8,}$/.test(line) && /[-=─━]{3,}/.test(line)) {
     return (
       <div key={index} className="text-slate-600 select-none leading-tight py-0.5 whitespace-pre-wrap break-all font-mono">
         {line}
@@ -601,22 +1212,24 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     );
   }
 
-  // 6. PowerShell directory row (Mode starts with "d")
-  const pwshDirMatch = line.match(/^([ \t]*d[a-zA-Z-]{4,6})([ \t]+\d{4}[-/]\d{2}[-/]\d{2}[ \t]+\d{1,2}:\d{2}[ \t]+)(.+)$/);
+  // 6. PowerShell directory row (Mode starts with "d", supports ISO/CN and US AM/PM dates)
+  const pwshDirMatch = line.match(
+    /^([ \t]*d[a-zA-Z-]{4,6})([ \t]+(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})[ \t]+\d{1,2}:\d{2}(?:\s?[AP]M)?[ \t]+)(.+)$/i
+  );
   if (pwshDirMatch) {
     const [, modePart, datePart, name] = pwshDirMatch;
     return (
       <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
-        <span className="text-cyan-500 font-medium">{modePart}</span>
+        <span className="text-cyan-400 font-semibold">{modePart}</span>
         <span className="text-slate-400">{datePart}</span>
         <span className="text-cyan-300 font-bold">{name}</span>
       </div>
     );
   }
 
-  // 7. PowerShell file row (Mode starts with "-")
+  // 7. PowerShell file row (Mode starts with "-", supports ISO/CN and US AM/PM dates)
   const pwshFileMatch = line.match(
-    /^([ \t]*-[a-zA-Z-]{4,6}[ \t]+\d{4}[-/]\d{2}[-/]\d{2}[ \t]+\d{1,2}:\d{2}[ \t]+)(\d+)([ \t]+)(.+)$/
+    /^([ \t]*-[a-zA-Z-]{4,6}[ \t]+(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})[ \t]+\d{1,2}:\d{2}(?:\s?[AP]M)?[ \t]+)([\d,]+)([ \t]+)(.+)$/i
   );
   if (pwshFileMatch) {
     const [, prefixPart, length, spacePart, fileName] = pwshFileMatch;
@@ -624,7 +1237,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     return (
       <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
         <span className="text-slate-400">{prefixPart}</span>
-        <span className="text-amber-400">{length}</span>
+        <span className="text-amber-300 font-medium">{length}</span>
         <span>{spacePart}</span>
         <span className={nameColor}>{fileName}</span>
       </div>
@@ -648,32 +1261,16 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
         {pingParts.map((p, pIdx) => {
           if (!p) return null;
           if (/^(time=[0-9.<]+\s*ms|时间[=<][0-9.]+\s*ms)$/i.test(p)) {
-            return (
-              <span key={pIdx} className="text-emerald-400 font-bold">
-                {p}
-              </span>
-            );
+            return <span key={pIdx} className="text-emerald-400 font-bold">{p}</span>;
           }
           if (/^icmp_seq=\d+$/i.test(p)) {
-            return (
-              <span key={pIdx} className="text-cyan-300 font-medium">
-                {p}
-              </span>
-            );
+            return <span key={pIdx} className="text-cyan-300 font-medium">{p}</span>;
           }
           if (/^ttl=\d+$/i.test(p)) {
-            return (
-              <span key={pIdx} className="text-purple-300 font-medium">
-                {p}
-              </span>
-            );
+            return <span key={pIdx} className="text-purple-300 font-medium">{p}</span>;
           }
           if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(p)) {
-            return (
-              <span key={pIdx} className="text-amber-300 font-semibold">
-                {p}
-              </span>
-            );
+            return <span key={pIdx} className="text-amber-300 font-semibold">{p}</span>;
           }
           if (/packet loss/i.test(p)) {
             const isZeroLoss = p.startsWith('0%');
@@ -683,11 +1280,7 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
               </span>
             );
           }
-          return (
-            <span key={pIdx} className="text-slate-200">
-              {p}
-            </span>
-          );
+          return <span key={pIdx} className="text-slate-200">{p}</span>;
         })}
       </div>
     );
@@ -703,13 +1296,9 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
         <span className="text-cyan-400 font-bold">{label}</span>
         {valParts.map((vp, i) =>
           /^\d+(?:\.\d+)?[BKMGTPEi]+$/.test(vp) ? (
-            <span key={i} className="text-emerald-300 font-medium">
-              {vp}
-            </span>
+            <span key={i} className="text-emerald-300 font-medium">{vp}</span>
           ) : (
-            <span key={i} className="text-slate-300">
-              {vp}
-            </span>
+            <span key={i} className="text-slate-300">{vp}</span>
           )
         )}
       </div>
@@ -718,37 +1307,79 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
 
   // 10. Git status / branch / log semantic coloring
   if (line.startsWith('On branch ') || line.startsWith('位于分支 ')) {
-    const branchName = line.replace(/^(On branch|位于分支)\s*/, '');
+    const m = line.match(/^(On branch |位于分支\s*)(.+)$/);
     return (
       <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
-        <span className="text-slate-400">On branch </span>
-        <span className="text-cyan-400 font-bold">{branchName}</span>
+        <span className="text-slate-400">{m ? m[1] : 'On branch '}</span>
+        <span className="text-cyan-400 font-bold">{m ? m[2] : line}</span>
       </div>
     );
   }
-  if (line.includes('modified:') || line.includes('修改：')) {
+  if (/^\*\s+\S+/.test(line) && !line.includes(':')) {
+    return (
+      <div key={index} className="text-emerald-400 font-bold leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        {line}
+      </div>
+    );
+  }
+  if (line.includes('modified:') || line.includes('修改：') || line.includes('deleted:') || line.includes('删除：')) {
     return (
       <div key={index} className="text-rose-400 font-mono leading-snug whitespace-pre-wrap break-all select-text">
         {line}
       </div>
     );
   }
-  if (line.includes('new file:') || line.includes('新文件：') || line.includes('Changes to be committed:')) {
+  if (line.includes('renamed:') || line.includes('重命名：')) {
+    return (
+      <div key={index} className="text-amber-300 font-mono leading-snug whitespace-pre-wrap break-all select-text">
+        {line}
+      </div>
+    );
+  }
+  if (
+    line.includes('new file:') ||
+    line.includes('新文件：') ||
+    line.includes('Changes to be committed:') ||
+    line.includes('要提交的变更：')
+  ) {
     return (
       <div key={index} className="text-emerald-400 font-mono leading-snug whitespace-pre-wrap break-all select-text">
         {line}
       </div>
     );
   }
-  if (line.startsWith('commit ') && /^[0-9a-f]{7,40}$/i.test(line.split(' ')[1] || '')) {
+  if (
+    line.includes('Changes not staged for commit:') ||
+    line.includes('Untracked files:') ||
+    line.includes('尚未暂存以备提交的变更：') ||
+    line.includes('未跟踪的文件：')
+  ) {
+    return (
+      <div key={index} className="text-amber-300 font-medium font-mono leading-snug whitespace-pre-wrap break-all select-text">
+        {line}
+      </div>
+    );
+  }
+  const gitCommitMatch = line.match(/^(commit\s+[0-9a-f]{7,40})(.*)$/i);
+  if (gitCommitMatch) {
     return (
       <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
-        <span className="text-amber-400 font-bold">{line}</span>
+        <span className="text-amber-400 font-bold">{gitCommitMatch[1]}</span>
+        {gitCommitMatch[2] && <span className="text-cyan-300 font-semibold">{gitCommitMatch[2]}</span>}
+      </div>
+    );
+  }
+  const gitMetaMatch = line.match(/^(Author:|Date:|Merge:)(\s+.*)$/);
+  if (gitMetaMatch) {
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        <span className="text-sky-400 font-semibold">{gitMetaMatch[1]}</span>
+        <span className="text-slate-300">{gitMetaMatch[2]}</span>
       </div>
     );
   }
 
-  // 11. Error and exception message highlight
+  // 11. Error, Exception, and Warning full-line highlight
   if (
     line.includes('Error:') ||
     line.includes('Exception:') ||
@@ -763,7 +1394,8 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
     line.includes('Unrecognized command') ||
     line.includes('Ambiguous command') ||
     line.includes('Incomplete command') ||
-    line.includes('Invalid input')
+    line.includes('Invalid input') ||
+    /^\s*(?:error(?:\[E\d+\])?:|FATAL:|PANIC:|Traceback\s*\()/i.test(line)
   ) {
     return (
       <div key={index} className="text-rose-400 leading-snug font-mono whitespace-pre-wrap break-all select-text">
@@ -771,24 +1403,89 @@ function colorizeLineInner(rawLine: string, index: number): React.ReactNode {
       </div>
     );
   }
-
-  // 12. Empty or pure whitespace lines should preserve standard terminal line height without inflating
-  if (!line || !line.trim()) {
-    return <div key={index} className="h-3.5 font-mono select-text" />;
+  if (/^\s*(?:warning(?:\[[^\]]+\])?:|WARN(?:ING)?:)/i.test(line)) {
+    return (
+      <div key={index} className="text-amber-300 leading-snug font-mono whitespace-pre-wrap break-all select-text">
+        {line}
+      </div>
+    );
   }
 
-  // 13. Inline token coloring (IPs, ports, status flags)
+  // 12. JSON structured lines (cat *.json, curl JSON, docker inspect, etc.)
+  if (
+    ctx.isJsonOutput ||
+    /^\s*"[^"\n]{1,80}"\s*:\s*/.test(line) ||
+    /^\s*[{}[\]],?\s*$/.test(line)
+  ) {
+    if (/^\s*(?:"[^"\n]{1,80}"\s*:|[{}[\]],?\s*$)/.test(line)) {
+      return (
+        <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+          {colorizeJsonLine(line)}
+        </div>
+      );
+    }
+  }
+
+  // 13. Network Switch / Router CLI syntax
+  if (ctx.isSwitch) {
+    const swNode = colorizeSwitchConfigLine(line, index);
+    if (swNode) return swNode;
+  }
+
+  // 14. Key=Value pairs (/etc/os-release, env, printenv, .env, sysctl)
+  const kvEqMatch = line.match(/^([ \t]*)([a-zA-Z_][a-zA-Z0-9_.-]{1,48})(=)(.+)$/);
+  if (kvEqMatch && !line.includes('://') && !/^\s*(?:if|for|while|return)\b/.test(line)) {
+    const [, lead, k, eq, v] = kvEqMatch;
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        <span>{lead}</span>
+        <span className="text-cyan-300 font-medium">{k}</span>
+        <span className="text-slate-500">{eq}</span>
+        <span className="text-amber-200">{colorizeTokensInline(v, ctx.isSwitch)}</span>
+      </div>
+    );
+  }
+
+  // 15. Windows ipconfig / systeminfo / lscpu / hostnamectl "Label . . . : Value" or "Label: Value"
+  const dottedKvMatch = line.match(/^([ \t]*)([A-Za-z0-9\u4e00-\u9fa5][A-Za-z0-9\u4e00-\u9fa5 /()._-]{1,36}?)([ \t]*(?:\.[ \t]*){2,}:|:)([ \t]+.+)$/);
+  if (dottedKvMatch && !/^(?:https?|ftp|ssh|ws):/i.test(dottedKvMatch[2])) {
+    const [, lead, label, sep, val] = dottedKvMatch;
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        <span>{lead}</span>
+        <span className="text-sky-300 font-medium">{label}</span>
+        <span className="text-slate-500">{sep}</span>
+        <span className="text-slate-200">{colorizeTokensInline(val, ctx.isSwitch)}</span>
+      </div>
+    );
+  }
+
+  // 16. Comment lines (# ...) in scripts / configs
+  if (/^\s*#\s+/.test(line) || /^\s*#{2,}/.test(line)) {
+    return (
+      <div key={index} className="text-slate-500 italic leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        {line}
+      </div>
+    );
+  }
+
+  // 17. Plain `ls` multi-column file listings (when command is `ls` without `-l`)
+  if (ctx.isPlainLsCommand) {
+    return (
+      <div key={index} className="leading-snug whitespace-pre-wrap break-all font-mono select-text">
+        {colorizeMultiColumnLsLine(line)}
+      </div>
+    );
+  }
+
+  // 18. General inline token coloring (timestamps, URLs, IPs, MACs, interfaces, statuses, sizes, paths, %)
   return (
     <div key={index} className="text-slate-200 leading-snug font-mono whitespace-pre-wrap break-all select-text">
-      {colorizeTokensInline(line)}
+      {colorizeTokensInline(line, ctx.isSwitch)}
     </div>
   );
 }
 
-/**
- * Terminal semantic syntax colorizer
- * Renders formatted terminal output while preserving spacing and alignment
- */
 /**
  * Eliminates VT100 backspaces (\b / \x08 / \x7f) and associated erased spaces
  */
@@ -910,11 +1607,16 @@ export function cleanPagerLine(line: string): string {
   return res;
 }
 
+/**
+ * Terminal semantic & full-ANSI syntax colorizer.
+ * Renders formatted terminal output while preserving spacing, alignment, and cross-line ANSI SGR state.
+ */
 export function renderTerminalColorizedOutput(
   output: string,
-  _isSwitch?: boolean,
+  isSwitch?: boolean,
   promptPrefix?: string,
-  _command?: string
+  command?: string,
+  activeTheme?: ThemeConfig
 ): React.ReactNode {
   if (!output) return null;
   try {
@@ -936,7 +1638,6 @@ export function renderTerminalColorizedOutput(
     while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === '') {
       rawLines.pop();
     }
-    // Preserve authentic line spacing from command output
     const lines = rawLines;
 
     if (lines.length === 0) return null;
@@ -949,7 +1650,6 @@ export function renderTerminalColorizedOutput(
       const t = stripTerminalEscapes(l, false).trim();
       const isPager = isPagerMarker(t);
       if (isPager) {
-        // Check if there are any non-empty content lines after this pager marker
         let hasContentAfter = false;
         for (let j = i + 1; j < lines.length; j++) {
           const nextTrimmed = stripTerminalEscapes(lines[j], false).trim();
@@ -959,10 +1659,8 @@ export function renderTerminalColorizedOutput(
           }
         }
         if (hasContentAfter) {
-          // Scrolled past: do not render this earlier pager marker
           continue;
         }
-        // Deduplicate consecutive pager marker lines (e.g. "---- More" followed by "----")
         if (filteredLines.length > 0 && isPagerMarker(filteredLines[filteredLines.length - 1])) {
           continue;
         }
@@ -972,11 +1670,6 @@ export function renderTerminalColorizedOutput(
 
     if (filteredLines.length === 0) return null;
 
-    // Check if the current context has a bracketed switch prompt (<Sysname> or [Sysname], e.g. H3C / Huawei).
-    // On physical H3C / Huawei switch consoles, commands are typed immediately after '>' or ']' without a space (<Sysname>cmd).
-    // In our UI, a space is inserted after the prompt for clean readability (<Sysname> cmd).
-    // Therefore, any switch error caret (^) pointing to the command offset must be shifted right by 1 space to align perfectly.
-    // Unbracketed switch prompts (like Ruijie 'JXXF_Jifang_sw9>' or Cisco 'Switch#') already include a space natively on the device.
     const cleanPrefix = (promptPrefix || '').trim();
     const isBracketed = Boolean(
       (cleanPrefix.startsWith('<') && cleanPrefix.endsWith('>')) ||
@@ -992,9 +1685,39 @@ export function renderTerminalColorizedOutput(
       return line;
     });
 
+    // Detect command/output context once for the entire block
+    const cmdTrim = (command || '').trim();
+    const isDiffCommand = /^(?:git\s+(?:diff|show)|diff\b)/.test(cmdTrim);
+    const hasDiffHeaders =
+      isDiffCommand ||
+      linesToRender.some((l) => {
+        const s = stripTerminalEscapes(l, false);
+        return s.startsWith('diff --git ') || /^@@\s+-\d+/.test(s);
+      });
+
+    const isPlainLsCommand =
+      /^(?:ls|la)(?:\s+-[a-km-zA-Z0-9]+)*(?:\s+[^\s-|>&;]+)?$/.test(cmdTrim) &&
+      !/\s-[a-zA-Z]*l/.test(cmdTrim);
+
+    const firstNonEmpty = stripTerminalEscapes(linesToRender[0] || '', false).trim();
+    const isJsonOutput =
+      firstNonEmpty === '{' ||
+      firstNonEmpty === '[' ||
+      /\.(?:json|jsonc)\b/i.test(cmdTrim) ||
+      /\b(?:jq|-o\s+json|docker\s+inspect)\b/i.test(cmdTrim);
+
+    const ctx: ColorizeContext = {
+      isSwitch: Boolean(isSwitch),
+      isDiffOutput: hasDiffHeaders,
+      isPlainLsCommand,
+      isJsonOutput,
+      ansiState: createInitialAnsiState(),
+      theme: activeTheme || getActiveTheme(),
+    };
+
     return (
       <div className="font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">
-        {linesToRender.map((line, idx) => colorizeLine(line, idx))}
+        {linesToRender.map((line, idx) => colorizeLine(line, idx, ctx))}
       </div>
     );
   } catch (_err) {
@@ -1035,7 +1758,7 @@ export function colorizeBannerToAnsi(bannerInfo: {
 }
 
 /**
- * Single line ANSI conversion
+ * Single line ANSI conversion (used when handing off block history to InteractiveTerminal xterm.js)
  */
 export function colorizeLineToAnsi(line: string): string {
   if (!line || !line.trim()) return line;
@@ -1068,6 +1791,14 @@ export function colorizeLineToAnsi(line: string): string {
     return `${prefix}\x1b[90m${text}\x1b[0m`;
   }
 
+  // 0.3 Unified diff lines
+  if (text.startsWith('diff --git ') || text.startsWith('index ')) {
+    return `${prefix}\x1b[1;36m${text}\x1b[0m`;
+  }
+  if (text.startsWith('+++')) return `${prefix}\x1b[1;32m${text}\x1b[0m`;
+  if (text.startsWith('---')) return `${prefix}\x1b[1;31m${text}\x1b[0m`;
+  if (/^@@\s+-\d+/.test(text)) return `${prefix}\x1b[1;35m${text}\x1b[0m`;
+
   // 1. Linux ls -l / ll total line
   const totalMatch = text.match(/^(\s*(?:total|总用量)\s+)(\d+[KMGTPB]?\s*)$/i);
   if (totalMatch) {
@@ -1088,27 +1819,43 @@ export function colorizeLineToAnsi(line: string): string {
     return `${prefix}${permColor}${permPart}\x1b[0m\x1b[90m${ownerPart}\x1b[0m\x1b[33m${sizePart}\x1b[0m\x1b[90m${datePart}\x1b[0m${nameColor}${namePart}\x1b[0m`;
   }
 
-  // 3. System headers (df -h, ps aux, top, free -h, netstat)
+  // 2.5 PowerShell directory / file rows
+  const pwshDir = text.match(
+    /^([ \t]*d[a-zA-Z-]{4,6})([ \t]+(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})[ \t]+\d{1,2}:\d{2}(?:\s?[AP]M)?[ \t]+)(.+)$/i
+  );
+  if (pwshDir) {
+    return `${prefix}\x1b[36m${pwshDir[1]}\x1b[0m\x1b[90m${pwshDir[2]}\x1b[0m\x1b[1;36m${pwshDir[3]}\x1b[0m`;
+  }
+  const pwshFile = text.match(
+    /^([ \t]*-[a-zA-Z-]{4,6}[ \t]+(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})[ \t]+\d{1,2}:\d{2}(?:\s?[AP]M)?[ \t]+)([\d,]+)([ \t]+)(.+)$/i
+  );
+  if (pwshFile) {
+    return `${prefix}\x1b[90m${pwshFile[1]}\x1b[0m\x1b[33m${pwshFile[2]}\x1b[0m${pwshFile[3]}\x1b[37m${pwshFile[4]}\x1b[0m`;
+  }
+
+  // 3. System / DevOps headers
   if (
     /^\s*(?:Filesystem|文件系统)\s+(?:Size|容量|1K-blocks|1M-blocks)/i.test(text) ||
     /^\s*USER\s+PID\s+%CPU\s+%MEM/i.test(text) ||
     /^\s*PID\s+USER\s+PR\s+NI\s+VIRT/i.test(text) ||
     /^\s*total\s+used\s+free\s+shared/i.test(text) ||
-    /^\s*(?:Proto|Netid)\s+(?:Recv-Q|State)\s+/i.test(text) ||
-    /^\s*Mode\s+LastWriteTime\s+Length\s+Name\s*$/i.test(text)
+    /^\s*(?:Proto|Netid)\s+(?:Recv-Q|State|Local Address)/i.test(text) ||
+    /^\s*Mode\s+LastWriteTime\s+Length\s+Name\s*$/i.test(text) ||
+    /^\s*CONTAINER\s+ID\s+IMAGE\s+/i.test(text) ||
+    /^\s*(?:NAMESPACE\s+)?NAME\s+(?:READY|TYPE|STATUS|AGE)\s+/i.test(text)
   ) {
     return `${prefix}\x1b[1;36m${text}\x1b[0m`;
   }
 
   // 4. Separator line
-  if (/^[-=\s]{10,}$/.test(text)) {
+  if (/^[-=─━\s]{8,}$/.test(text) && /[-=─━]{3,}/.test(text)) {
     return `${prefix}\x1b[90m${text}\x1b[0m`;
   }
 
   // 5. Key-value pairs (os-release, configs)
-  const kvMatch = text.match(/^([a-zA-Z_][a-zA-Z0-9_]*=)(.+)$/);
+  const kvMatch = text.match(/^([ \t]*)([a-zA-Z_][a-zA-Z0-9_.-]*=)(.+)$/);
   if (kvMatch) {
-    return `${prefix}\x1b[36m${kvMatch[1]}\x1b[33m${kvMatch[2]}\x1b[0m`;
+    return `${prefix}${kvMatch[1]}\x1b[36m${kvMatch[2]}\x1b[33m${kvMatch[3]}\x1b[0m`;
   }
 
   // 6. Free -h memory summary
@@ -1119,11 +1866,12 @@ export function colorizeLineToAnsi(line: string): string {
     return `${prefix}\x1b[1;36m${label}\x1b[0m${coloredRest}`;
   }
 
-  // 7. Git status
+  // 7. Git status & log
   if (text.startsWith('On branch ') || text.startsWith('位于分支 ')) {
-    return `${prefix}\x1b[90m${text.slice(0, 10)}\x1b[0m\x1b[1;36m${text.slice(10)}\x1b[0m`;
+    const m = text.match(/^(On branch |位于分支\s*)(.+)$/);
+    return m ? `${prefix}\x1b[90m${m[1]}\x1b[0m\x1b[1;36m${m[2]}\x1b[0m` : line;
   }
-  if (text.includes('modified:') || text.includes('修改：')) {
+  if (text.includes('modified:') || text.includes('修改：') || text.includes('deleted:')) {
     return `${prefix}\x1b[31m${text}\x1b[0m`;
   }
   if (text.includes('new file:') || text.includes('新文件：') || text.includes('Changes to be committed:')) {
@@ -1140,21 +1888,29 @@ export function colorizeLineToAnsi(line: string): string {
     text.includes('command not found') ||
     text.includes('No such file or directory') ||
     text.includes('Permission denied') ||
-    text.includes('拒绝访问')
+    text.includes('拒绝访问') ||
+    /^\s*(?:error(?:\[E\d+\])?:|FATAL:|PANIC:)/i.test(text)
   ) {
     return `${prefix}\x1b[1;31m${text}\x1b[0m`;
   }
 
-  // 9. General token colorizer: IPs, sizes, percentages, keywords
+  // 9. General token colorizer: timestamps, MACs, IPs, sizes, percentages, keywords
   const coloredText = text.replace(
-    /(\b(?:LISTEN|LISTENING|ESTABLISHED|ESTAB|CONNECTED|RUNNING|ACTIVE|OK|SUCCESS|ONLINE|UP|LOWER_UP)\b|\b(?:TIME_WAIT|CLOSE_WAIT|SYN_SENT|SYN_RECV|WARNING|WARN)\b|\b(?:FAILED|ERROR|DEAD|INACTIVE|REFUSED|UNREACHABLE)\b|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?\b|\d+(?:\.\d+)?%|\b\d+(?:\.\d+)?[BKMGTPEi]+\b)/gi,
+    /(\b\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b|\b(?:LISTEN|LISTENING|ESTABLISHED|ESTAB|CONNECTED|RUNNING|ACTIVE|OK|PASS|PASSED|SUCCESS|ONLINE|HEALTHY|READY|COMPLETED|UP|LOWER_UP)\b|\b(?:TIME_WAIT|CLOSE_WAIT|SYN_SENT|SYN_RECV|WARNING|WARN|PENDING|TIMEOUT)\b|\b(?:FATAL|CRITICAL|FAILED|FAIL|ERROR|DEAD|INACTIVE|REFUSED|UNREACHABLE|DOWN|CRASHLOOPBACKOFF|OOMKILLED)\b|\b(?:INFO|NOTICE)\b|\b(?:DEBUG|TRACE)\b|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?\b|\d+(?:\.\d+)?%|\b\d+(?:\.\d+)?(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|ms)\b)/gi,
     (m) => {
       const u = m.toUpperCase();
-      if (/LISTEN|ESTABLISHED|ESTAB|CONNECTED|RUNNING|ACTIVE|OK|SUCCESS|ONLINE|UP|LOWER_UP/.test(u)) return `\x1b[1;32m${m}\x1b[0m`;
-      if (/WAIT|WARN/.test(u)) return `\x1b[33m${m}\x1b[0m`;
-      if (/FAIL|ERROR|DEAD|INACTIVE|REFUSED|UNREACHABLE/.test(u)) return `\x1b[1;31m${m}\x1b[0m`;
-      if (/%$/.test(m)) return `\x1b[33m${m}\x1b[0m`;
-      if (/\d[BKMGTPEi]+$/i.test(m)) return `\x1b[32m${m}\x1b[0m`;
+      if (/^\d{4}[-/]\d{2}[-/]\d{2}/.test(m)) return `\x1b[90m${m}\x1b[0m`;
+      if (/^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(m)) return `\x1b[35m${m}\x1b[0m`;
+      if (POSITIVE_WORDS.has(u)) return `\x1b[1;32m${m}\x1b[0m`;
+      if (WARNING_WORDS.has(u)) return `\x1b[33m${m}\x1b[0m`;
+      if (ERROR_WORDS.has(u)) return `\x1b[1;31m${m}\x1b[0m`;
+      if (u === 'INFO' || u === 'NOTICE') return `\x1b[1;36m${m}\x1b[0m`;
+      if (u === 'DEBUG' || u === 'TRACE') return `\x1b[35m${m}\x1b[0m`;
+      if (/%$/.test(m)) {
+        const v = parseFloat(m);
+        return v >= 85 ? `\x1b[1;31m${m}\x1b[0m` : v >= 70 ? `\x1b[33m${m}\x1b[0m` : `\x1b[32m${m}\x1b[0m`;
+      }
+      if (/(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|ms)$/i.test(m)) return `\x1b[33m${m}\x1b[0m`;
       if (/\d+\.\d+\.\d+\.\d+/.test(m)) return `\x1b[36m${m}\x1b[0m`;
       return m;
     }
@@ -1162,9 +1918,6 @@ export function colorizeLineToAnsi(line: string): string {
   return `${prefix}${coloredText}`;
 }
 
-/**
- * Converts multiline text stream into ANSI formatted text
- */
 /**
  * Real-time terminal stream colorizer
  * Applies semantic coloring only when output lacks native ANSI formatting
@@ -1212,4 +1965,3 @@ export function colorizeOutputToAnsi(output: string, _isSwitch?: boolean, prompt
     })
     .join('\r\n');
 }
-

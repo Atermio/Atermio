@@ -1,0 +1,700 @@
+import { invoke } from '@tauri-apps/api/core';
+import {
+  AiSkill,
+  CloudBackendType,
+  CloudRemoteMetadata,
+  CloudSyncConfig,
+  CloudSyncHistoryEntry,
+  CloudSyncScope,
+  CloudSyncTestResult,
+  KbConfig,
+  McpServerConfig,
+  SavedSession,
+  SessionGroup,
+  Snippet,
+} from '../types';
+import {
+  decryptSecret,
+  encryptSecret,
+  getSavedGroups,
+  getSavedSessions,
+  saveAllSessions,
+  saveGroups,
+} from './sessionStorage';
+import { getSavedAiSkills, saveAiSkills } from './aiSkills';
+import { getKbConfig, getSavedMcpServers, saveKbConfig, saveMcpServers } from './aiEcosystem';
+import {
+  BackupData,
+  applyBackupData,
+  createBackupFile,
+  parseBackupFile,
+} from './backup';
+
+const STORAGE_KEY_CLOUD_SYNC = 'aiterminal_cloud_sync_config';
+const STORAGE_KEY_CLOUD_HISTORY = 'aiterminal_cloud_sync_history';
+const STORAGE_KEY_DEVICE_ID = 'aiterminal_sync_device_id';
+
+export interface CloudSnapshotData extends BackupData {
+  preferences?: {
+    themeId?: string;
+    language?: string;
+  };
+}
+
+export interface CloudSyncConflictPreview {
+  localRevision: string;
+  remoteMetadata: CloudRemoteMetadata;
+  localCounts: {
+    sessions: number;
+    groups: number;
+    snippets: number;
+    skills: number;
+    mcpServers: number;
+  };
+  remoteData: CloudSnapshotData;
+}
+
+export type CloudSyncActionResult =
+  | {
+      status: 'synced';
+      direction: 'push' | 'pull' | 'merge' | 'noop';
+      revision: string;
+      etag?: string;
+      uploadedAt?: string;
+      message: string;
+    }
+  | {
+      status: 'conflict';
+      conflict: CloudSyncConflictPreview;
+    };
+
+export function getOrCreateDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(STORAGE_KEY_DEVICE_ID);
+    if (existing && existing.trim()) return existing;
+    const generated = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem(STORAGE_KEY_DEVICE_ID, generated);
+    return generated;
+  } catch {
+    return `dev-${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+export function getDefaultCloudSyncConfig(): CloudSyncConfig {
+  return {
+    enabled: false,
+    backendType: 'webdav',
+    endpoint: '',
+    namespace: 'default',
+    authType: 'basic',
+    username: '',
+    password: '',
+    token: '',
+    s3Bucket: '',
+    s3Region: 'us-east-1',
+    s3AccessKeyId: '',
+    s3SecretAccessKey: '',
+    s3SessionToken: '',
+    gitRepository: '',
+    gitBranch: 'main',
+    gistId: '',
+    customHeadersText: '',
+    syncPassword: '',
+    encryptSnapshot: true,
+    autoSyncIntervalMinutes: 0,
+    scope: {
+      sessions: true,
+      snippets: true,
+      skills: true,
+      kbConfig: true,
+      mcpServers: true,
+      preferences: true,
+    },
+    deviceId: getOrCreateDeviceId(),
+  };
+}
+
+export function getCloudSyncConfig(): CloudSyncConfig {
+  const defaults = getDefaultCloudSyncConfig();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_CLOUD_SYNC);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    return {
+      ...defaults,
+      ...parsed,
+      scope: { ...defaults.scope, ...(parsed.scope || {}) },
+      password: parsed.password ? decryptSecret(parsed.password) : '',
+      token: parsed.token ? decryptSecret(parsed.token) : '',
+      s3SecretAccessKey: parsed.s3SecretAccessKey
+        ? decryptSecret(parsed.s3SecretAccessKey)
+        : '',
+      s3SessionToken: parsed.s3SessionToken ? decryptSecret(parsed.s3SessionToken) : '',
+      syncPassword: parsed.syncPassword ? decryptSecret(parsed.syncPassword) : '',
+      deviceId: parsed.deviceId || defaults.deviceId,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveCloudSyncConfig(config: CloudSyncConfig): void {
+  try {
+    const secured = {
+      ...config,
+      password: config.password ? encryptSecret(config.password) : '',
+      token: config.token ? encryptSecret(config.token) : '',
+      s3SecretAccessKey: config.s3SecretAccessKey
+        ? encryptSecret(config.s3SecretAccessKey)
+        : '',
+      s3SessionToken: config.s3SessionToken ? encryptSecret(config.s3SessionToken) : '',
+      syncPassword: config.syncPassword ? encryptSecret(config.syncPassword) : '',
+    };
+    localStorage.setItem(STORAGE_KEY_CLOUD_SYNC, JSON.stringify(secured));
+  } catch (err) {
+    console.error('Failed to save cloud sync config:', err);
+  }
+}
+
+export function getCloudSyncHistory(): CloudSyncHistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_CLOUD_HISTORY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function appendCloudSyncHistory(entry: Omit<CloudSyncHistoryEntry, 'id' | 'timestamp'>): void {
+  try {
+    const list = getCloudSyncHistory();
+    const next: CloudSyncHistoryEntry = {
+      ...entry,
+      id: `sync-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: Date.now(),
+    };
+    const trimmed = [next, ...list].slice(0, 30);
+    localStorage.setItem(STORAGE_KEY_CLOUD_HISTORY, JSON.stringify(trimmed));
+  } catch (err) {
+    console.error('Failed to record cloud sync history:', err);
+  }
+}
+
+function parseCustomHeaders(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of (text || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const idx = trimmed.indexOf(':');
+    if (idx <= 0) continue;
+    const k = trimmed.slice(0, idx).trim();
+    const v = trimmed.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+export function toBackendPayloadConfig(config: CloudSyncConfig) {
+  return {
+    backendType: config.backendType,
+    endpoint: config.endpoint.trim(),
+    namespace: config.namespace.trim() || 'default',
+    authType: config.authType,
+    username: config.username.trim(),
+    password: config.password,
+    token: config.token.trim(),
+    s3Bucket: config.s3Bucket.trim(),
+    s3Region: config.s3Region.trim() || 'us-east-1',
+    s3AccessKeyId: config.s3AccessKeyId.trim(),
+    s3SecretAccessKey: config.s3SecretAccessKey.trim(),
+    s3SessionToken: config.s3SessionToken.trim(),
+    gitRepository: config.gitRepository.trim(),
+    gitBranch: config.gitBranch.trim() || 'main',
+    gistId: config.gistId.trim(),
+    customHeaders: parseCustomHeaders(config.customHeadersText),
+  };
+}
+
+export function collectScopedSnapshotData(scope: CloudSyncScope): CloudSnapshotData {
+  const sessions: SavedSession[] = scope.sessions ? getSavedSessions() : [];
+  const groups: SessionGroup[] = scope.sessions ? getSavedGroups() : [];
+  let snippets: Snippet[] = [];
+  if (scope.snippets) {
+    try {
+      const raw = localStorage.getItem('aiterminal_snippets');
+      if (raw) snippets = JSON.parse(raw);
+    } catch {
+      snippets = [];
+    }
+  }
+  const skills: AiSkill[] | undefined = scope.skills ? getSavedAiSkills() : undefined;
+  const kbConfig: KbConfig | undefined = scope.kbConfig ? getKbConfig() : undefined;
+  const mcpServers: McpServerConfig[] | undefined = scope.mcpServers
+    ? getSavedMcpServers()
+    : undefined;
+  const preferences = scope.preferences
+    ? {
+        themeId: localStorage.getItem('aiterminal_theme') || undefined,
+        language: localStorage.getItem('aiterminal_language') || undefined,
+      }
+    : undefined;
+
+  return {
+    sessions,
+    groups,
+    snippets,
+    skills,
+    kbConfig,
+    mcpServers,
+    preferences,
+  };
+}
+
+export async function computeSnapshotRevision(data: CloudSnapshotData): Promise<string> {
+  const json = JSON.stringify(data);
+  const bytes = new TextEncoder().encode(json);
+  const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+  const arr = Array.from(new Uint8Array(digest));
+  return arr
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, 24);
+}
+
+function summarizeSnapshot(data: CloudSnapshotData) {
+  return {
+    sessionsCount: data.sessions?.length || 0,
+    groupsCount: data.groups?.length || 0,
+    snippetsCount: data.snippets?.length || 0,
+    skillsCount: data.skills?.length || 0,
+    mcpCount: data.mcpServers?.length || 0,
+  };
+}
+
+export function applyScopedSnapshotData(
+  snapshot: CloudSnapshotData,
+  scope: CloudSyncScope,
+  mode: 'merge' | 'overwrite'
+): void {
+  const filtered: BackupData = {
+    sessions: scope.sessions ? snapshot.sessions || [] : getSavedSessions(),
+    groups: scope.sessions ? snapshot.groups || [] : getSavedGroups(),
+    snippets: scope.snippets
+      ? snapshot.snippets || []
+      : (() => {
+          try {
+            return JSON.parse(localStorage.getItem('aiterminal_snippets') || '[]');
+          } catch {
+            return [];
+          }
+        })(),
+    skills: scope.skills ? snapshot.skills : undefined,
+    kbConfig: scope.kbConfig ? snapshot.kbConfig : undefined,
+    mcpServers: scope.mcpServers ? snapshot.mcpServers : undefined,
+  };
+
+  applyBackupData(filtered, mode);
+
+  if (scope.preferences && snapshot.preferences) {
+    if (snapshot.preferences.themeId) {
+      localStorage.setItem('aiterminal_theme', snapshot.preferences.themeId);
+    }
+    if (snapshot.preferences.language) {
+      localStorage.setItem('aiterminal_language', snapshot.preferences.language);
+    }
+  }
+}
+
+export function mergeCloudSnapshots(
+  local: CloudSnapshotData,
+  remote: CloudSnapshotData
+): CloudSnapshotData {
+  const sessionMap = new Map<string, SavedSession>();
+  for (const s of remote.sessions || []) sessionMap.set(s.id, s);
+  for (const s of local.sessions || []) {
+    const existing = sessionMap.get(s.id);
+    if (!existing || (s.savedAt || 0) >= (existing.savedAt || 0)) {
+      sessionMap.set(s.id, s);
+    }
+  }
+
+  const groupMap = new Map<string, SessionGroup>();
+  for (const g of remote.groups || []) groupMap.set(g.id, g);
+  for (const g of local.groups || []) groupMap.set(g.id, g);
+
+  const snippetMap = new Map<string, Snippet>();
+  for (const sn of remote.snippets || []) snippetMap.set(sn.id, sn);
+  for (const sn of local.snippets || []) snippetMap.set(sn.id, sn);
+
+  const skillMap = new Map<string, AiSkill>();
+  for (const sk of remote.skills || []) skillMap.set(sk.id, sk);
+  for (const sk of local.skills || []) skillMap.set(sk.id, sk);
+
+  const mcpMap = new Map<string, McpServerConfig>();
+  for (const m of remote.mcpServers || []) mcpMap.set(m.id, m);
+  for (const m of local.mcpServers || []) mcpMap.set(m.id, m);
+
+  const mergedKb: KbConfig | undefined =
+    local.kbConfig || remote.kbConfig
+      ? {
+          enabled: local.kbConfig?.enabled ?? remote.kbConfig?.enabled ?? false,
+          sources: Array.from(
+            new Set([...(remote.kbConfig?.sources || []), ...(local.kbConfig?.sources || [])])
+          ),
+        }
+      : undefined;
+
+  return {
+    sessions: Array.from(sessionMap.values()),
+    groups: Array.from(groupMap.values()),
+    snippets: Array.from(snippetMap.values()),
+    skills: skillMap.size > 0 ? Array.from(skillMap.values()) : undefined,
+    kbConfig: mergedKb,
+    mcpServers: mcpMap.size > 0 ? Array.from(mcpMap.values()) : undefined,
+    preferences: {
+      ...(remote.preferences || {}),
+      ...(local.preferences || {}),
+    },
+  };
+}
+
+export async function testCloudSyncConnection(
+  config: CloudSyncConfig
+): Promise<CloudSyncTestResult> {
+  const res = await invoke<CloudSyncTestResult>('cloud_sync_test_connection', {
+    config: toBackendPayloadConfig(config),
+  });
+  appendCloudSyncHistory({
+    backendType: config.backendType,
+    action: 'test',
+    status: res.ok ? 'success' : 'error',
+    message: res.message,
+    revision: res.metadata?.revision || undefined,
+  });
+  return res;
+}
+
+export async function createCloudSyncGist(token: string, namespace: string): Promise<string> {
+  return await invoke<string>('cloud_sync_create_gist', {
+    token: token.trim(),
+    namespace: namespace.trim() || 'default',
+  });
+}
+
+async function encodeSnapshotEnvelope(
+  data: CloudSnapshotData,
+  config: CloudSyncConfig
+): Promise<string> {
+  if (config.encryptSnapshot) {
+    if (!config.syncPassword || config.syncPassword.trim().length < 6) {
+      throw new Error('SYNC_PASSWORD_TOO_SHORT');
+    }
+    return await createBackupFile(data, config.syncPassword);
+  }
+  return await createBackupFile(data);
+}
+
+async function decodeSnapshotEnvelope(
+  content: string,
+  config: CloudSyncConfig
+): Promise<CloudSnapshotData> {
+  return (await parseBackupFile(content, config.syncPassword || undefined)) as CloudSnapshotData;
+}
+
+export async function pushSnapshotToCloud(
+  config: CloudSyncConfig,
+  options: { force?: boolean; customData?: CloudSnapshotData } = {}
+): Promise<CloudSyncActionResult> {
+  const data = options.customData || collectScopedSnapshotData(config.scope);
+  const revision = await computeSnapshotRevision(data);
+  const content = await encodeSnapshotEnvelope(data, config);
+
+  const writeRes = await invoke<{ revision: string; etag?: string | null; uploadedAt: string }>(
+    'cloud_sync_upload_snapshot',
+    {
+      config: toBackendPayloadConfig(config),
+      payload: {
+        content,
+        revision,
+        deviceId: config.deviceId,
+        encrypted: config.encryptSnapshot,
+        previousEtag: options.force ? null : config.lastRemoteEtag || null,
+        force: Boolean(options.force),
+        summary: summarizeSnapshot(data),
+      },
+    }
+  );
+
+  const updated: CloudSyncConfig = {
+    ...config,
+    lastSyncedAt: Date.now(),
+    lastRemoteEtag: writeRes.etag || config.lastRemoteEtag,
+    lastSyncedRevision: revision,
+    lastSyncDirection: options.customData ? 'merge' : 'push',
+  };
+  saveCloudSyncConfig(updated);
+
+  appendCloudSyncHistory({
+    backendType: config.backendType,
+    action: options.customData ? 'merge' : 'push',
+    status: 'success',
+    message: `Uploaded snapshot (${data.sessions.length} sessions)`,
+    revision,
+  });
+
+  return {
+    status: 'synced',
+    direction: options.customData ? 'merge' : 'push',
+    revision,
+    etag: writeRes.etag || undefined,
+    uploadedAt: writeRes.uploadedAt,
+    message: 'Uploaded snapshot to cloud',
+  };
+}
+
+export async function pullSnapshotFromCloud(
+  config: CloudSyncConfig,
+  mode: 'merge' | 'overwrite' = 'merge'
+): Promise<CloudSyncActionResult> {
+  const downloaded = await invoke<{ content: string; metadata: CloudRemoteMetadata }>(
+    'cloud_sync_download_snapshot',
+    {
+      config: toBackendPayloadConfig(config),
+    }
+  );
+  const remoteData = await decodeSnapshotEnvelope(downloaded.content, config);
+  applyScopedSnapshotData(remoteData, config.scope, mode);
+
+  const newLocalData = collectScopedSnapshotData(config.scope);
+  const newRevision = await computeSnapshotRevision(newLocalData);
+
+  const updated: CloudSyncConfig = {
+    ...config,
+    lastSyncedAt: Date.now(),
+    lastRemoteEtag: downloaded.metadata.etag || config.lastRemoteEtag,
+    lastSyncedRevision: downloaded.metadata.revision || newRevision,
+    lastSyncDirection: 'pull',
+  };
+  saveCloudSyncConfig(updated);
+
+  appendCloudSyncHistory({
+    backendType: config.backendType,
+    action: 'pull',
+    status: 'success',
+    message: `Pulled snapshot (${remoteData.sessions?.length || 0} sessions, mode: ${mode})`,
+    revision: downloaded.metadata.revision || newRevision,
+  });
+
+  return {
+    status: 'synced',
+    direction: 'pull',
+    revision: downloaded.metadata.revision || newRevision,
+    etag: downloaded.metadata.etag || undefined,
+    uploadedAt: downloaded.metadata.uploadedAt || undefined,
+    message: 'Downloaded and applied cloud snapshot',
+  };
+}
+
+/**
+ * Smart bidirectional sync:
+ * - Remote missing -> push local
+ * - Same revision -> noop
+ * - Only local changed -> push local
+ * - Only remote changed -> pull remote (overwrite scoped data)
+ * - Both changed -> download remote & return conflict preview for user choice
+ */
+export async function performSmartCloudSync(
+  config: CloudSyncConfig
+): Promise<CloudSyncActionResult> {
+  const localData = collectScopedSnapshotData(config.scope);
+  const localRev = await computeSnapshotRevision(localData);
+  const remoteMeta = await invoke<CloudRemoteMetadata>('cloud_sync_fetch_metadata', {
+    config: toBackendPayloadConfig(config),
+  });
+
+  if (!remoteMeta.exists) {
+    return await pushSnapshotToCloud(config, { force: true, customData: localData });
+  }
+
+  const remoteRev = remoteMeta.revision || '';
+  if (remoteRev && remoteRev === localRev) {
+    const updated: CloudSyncConfig = {
+      ...config,
+      lastSyncedAt: Date.now(),
+      lastRemoteEtag: remoteMeta.etag || config.lastRemoteEtag,
+      lastSyncedRevision: localRev,
+      lastSyncDirection: 'noop',
+    };
+    saveCloudSyncConfig(updated);
+    appendCloudSyncHistory({
+      backendType: config.backendType,
+      action: 'sync',
+      status: 'success',
+      message: 'Already up to date',
+      revision: localRev,
+    });
+    return {
+      status: 'synced',
+      direction: 'noop',
+      revision: localRev,
+      etag: remoteMeta.etag || undefined,
+      uploadedAt: remoteMeta.uploadedAt || undefined,
+      message: 'Already up to date',
+    };
+  }
+
+  const baseRev = config.lastSyncedRevision;
+  const localChanged = !baseRev || localRev !== baseRev;
+  const remoteChanged = !baseRev || (Boolean(remoteRev) && remoteRev !== baseRev);
+
+  if (localChanged && !remoteChanged) {
+    return await pushSnapshotToCloud(config, { force: false, customData: localData });
+  }
+
+  if (!localChanged && remoteChanged) {
+    return await pullSnapshotFromCloud(config, 'overwrite');
+  }
+
+  // Both changed (or first sync with existing remote snapshot): download remote for conflict resolution preview
+  const downloaded = await invoke<{ content: string; metadata: CloudRemoteMetadata }>(
+    'cloud_sync_download_snapshot',
+    {
+      config: toBackendPayloadConfig(config),
+    }
+  );
+  const remoteData = await decodeSnapshotEnvelope(downloaded.content, config);
+
+  appendCloudSyncHistory({
+    backendType: config.backendType,
+    action: 'sync',
+    status: 'conflict',
+    message: 'Both local and remote changed; waiting for conflict resolution',
+    revision: remoteRev || undefined,
+  });
+
+  return {
+    status: 'conflict',
+    conflict: {
+      localRevision: localRev,
+      remoteMetadata: downloaded.metadata,
+      localCounts: {
+        sessions: localData.sessions.length,
+        groups: localData.groups.length,
+        snippets: localData.snippets.length,
+        skills: localData.skills?.length || 0,
+        mcpServers: localData.mcpServers?.length || 0,
+      },
+      remoteData,
+    },
+  };
+}
+
+export async function resolveCloudSyncConflict(
+  config: CloudSyncConfig,
+  conflict: CloudSyncConflictPreview,
+  resolution: 'merge' | 'keep_local' | 'use_remote'
+): Promise<CloudSyncActionResult> {
+  if (resolution === 'keep_local') {
+    return await pushSnapshotToCloud(config, { force: true });
+  }
+  if (resolution === 'use_remote') {
+    applyScopedSnapshotData(conflict.remoteData, config.scope, 'overwrite');
+    const rev = conflict.remoteMetadata.revision || conflict.localRevision;
+    saveCloudSyncConfig({
+      ...config,
+      lastSyncedAt: Date.now(),
+      lastRemoteEtag: conflict.remoteMetadata.etag || config.lastRemoteEtag,
+      lastSyncedRevision: rev,
+      lastSyncDirection: 'pull',
+    });
+    appendCloudSyncHistory({
+      backendType: config.backendType,
+      action: 'pull',
+      status: 'success',
+      message: 'Conflict resolved by applying remote snapshot',
+      revision: rev,
+    });
+    return {
+      status: 'synced',
+      direction: 'pull',
+      revision: rev,
+      etag: conflict.remoteMetadata.etag || undefined,
+      message: 'Applied remote snapshot',
+    };
+  }
+
+  // Smart merge both sides, apply locally, and push merged snapshot
+  const localData = collectScopedSnapshotData(config.scope);
+  const merged = mergeCloudSnapshots(localData, conflict.remoteData);
+  if (config.scope.sessions) {
+    saveAllSessions(merged.sessions);
+    saveGroups(merged.groups);
+  }
+  if (config.scope.snippets) {
+    localStorage.setItem('aiterminal_snippets', JSON.stringify(merged.snippets));
+  }
+  if (config.scope.skills && merged.skills) {
+    saveAiSkills(merged.skills);
+  }
+  if (config.scope.kbConfig && merged.kbConfig) {
+    saveKbConfig(merged.kbConfig);
+  }
+  if (config.scope.mcpServers && merged.mcpServers) {
+    saveMcpServers(merged.mcpServers);
+  }
+  window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
+
+  return await pushSnapshotToCloud(config, { force: true, customData: merged });
+}
+
+export const CLOUD_BACKEND_META: Record<
+  CloudBackendType,
+  {
+    nameKey: string;
+    descKey: string;
+    badge: string;
+  }
+> = {
+  webdav: {
+    nameKey: 'cloud_backend_webdav',
+    descKey: 'cloud_backend_webdav_desc',
+    badge: 'DAV',
+  },
+  s3: {
+    nameKey: 'cloud_backend_s3',
+    descKey: 'cloud_backend_s3_desc',
+    badge: 'S3 / OSS',
+  },
+  git: {
+    nameKey: 'cloud_backend_git',
+    descKey: 'cloud_backend_git_desc',
+    badge: 'GIT',
+  },
+  github_gist: {
+    nameKey: 'cloud_backend_gist',
+    descKey: 'cloud_backend_gist_desc',
+    badge: 'GIST',
+  },
+  dropbox: {
+    nameKey: 'cloud_backend_dropbox',
+    descKey: 'cloud_backend_dropbox_desc',
+    badge: 'DBX',
+  },
+  onedrive: {
+    nameKey: 'cloud_backend_onedrive',
+    descKey: 'cloud_backend_onedrive_desc',
+    badge: 'MS',
+  },
+  google_drive: {
+    nameKey: 'cloud_backend_gdrive',
+    descKey: 'cloud_backend_gdrive_desc',
+    badge: 'GDR',
+  },
+  http_json: {
+    nameKey: 'cloud_backend_http',
+    descKey: 'cloud_backend_http_desc',
+    badge: 'HTTP',
+  },
+};

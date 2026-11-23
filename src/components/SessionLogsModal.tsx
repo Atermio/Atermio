@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   X,
   FileText,
@@ -12,6 +12,8 @@ import {
 } from 'lucide-react';
 import { SavedSession, Session } from '../types';
 import { useI18n } from '../utils/i18n';
+import { useTheme } from '../utils/theme';
+import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
 import {
   LogFileInfo,
   listSessionLogs,
@@ -36,6 +38,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
   onClose,
 }) => {
   const { t, lang } = useI18n();
+  const { theme } = useTheme();
   const [logs, setLogs] = useState<LogFileInfo[]>([]);
   const [selectedLog, setSelectedLog] = useState<LogFileInfo | null>(null);
   const [logContent, setLogContent] = useState<string>('');
@@ -44,6 +47,15 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
   const [isCopied, setIsCopied] = useState(false);
   const [activeLogDir, setActiveLogDir] = useState<string>('');
   const [filterMode, setFilterMode] = useState<'current' | 'all'>('current');
+
+  const renderedLogContent = useMemo(() => {
+    if (!logContent) return null;
+    // Cap rich colorization at 2500 lines to keep massive audit logs snappy
+    if (logContent.length > 250_000) {
+      return logContent;
+    }
+    return renderTerminalColorizedOutput(logContent, false, undefined, undefined, theme);
+  }, [logContent, theme]);
 
   const autoLogging = isAutoLogEnabled();
 
@@ -332,7 +344,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 font-mono text-xs text-slate-200 whitespace-pre-wrap break-all custom-scrollbar leading-relaxed selection:bg-indigo-500 selection:text-white">
-                  {logContent || <span className="text-slate-600">{t('log_empty_content')}</span>}
+                  {renderedLogContent || <span className="text-slate-600">{t('log_empty_content')}</span>}
                 </div>
               </>
             ) : (

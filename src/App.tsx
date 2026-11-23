@@ -1,6 +1,7 @@
 import { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Session, SessionGroup, SavedSession, AiConfig } from './types';
+import { listen } from '@tauri-apps/api/event';
+import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, SshConfigUpdatedEvent } from './types';
 import { Sidebar } from './components/Sidebar';
 import { TerminalView } from './components/TerminalView';
 import { UnifiedCommandBar } from './components/UnifiedCommandBar';
@@ -10,8 +11,11 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { AboutModal } from './components/AboutModal';
 import { UpdateModal } from './components/UpdateModal';
 import { BackupModal } from './components/BackupModal';
+import { ImportModal } from './components/ImportModal';
+import { CloudSyncModal } from './components/CloudSyncModal';
 import { SessionLogsModal } from './components/SessionLogsModal';
 import { SnippetsModal } from './components/SnippetsModal';
+import { ToolboxModal } from './components/ToolboxModal';
 import { AiCopilotDrawer, PaneContextSnapshot } from './components/AiCopilotDrawer';
 import { FileDiffApprovalModal } from './components/FileDiffApprovalModal';
 import {
@@ -43,6 +47,9 @@ import {
   Edit2,
   Copy,
   AppWindow,
+  Download,
+  Cloud,
+  Wrench,
 } from 'lucide-react';
 import {
   getSavedGroups,
@@ -58,6 +65,14 @@ import {
 } from './utils/sessionStorage';
 import { useI18n } from './utils/i18n';
 import { useTheme } from './utils/theme';
+import { getInboundMcpConfig, getApprovalMode, getKbConfig } from './utils/aiEcosystem';
+import { isPrivacyMaskingEnabled } from './utils/privacyMasker';
+import {
+  applySshConfigHostsSync,
+  getSshConfigSyncSettings,
+  SSH_CONFIG_DEFAULT_GROUP_ID,
+} from './utils/sshConfigSync';
+import { getCloudSyncConfig, performSmartCloudSync } from './utils/cloudSync';
 import './App.css';
 
 export function App() {
@@ -93,6 +108,7 @@ export function App() {
   // Right-side AI Copilot Drawer & Side-by-Side Config File Diff Approval state
   const [isCopilotOpen, setIsCopilotOpen] = useState<boolean>(false);
   const [paneTextMap, setPaneTextMap] = useState<Record<string, string>>({});
+  const [mcpInboundApprovals, setMcpInboundApprovals] = useState<McpInboundApprovalRequest[]>([]);
   const [diffModalState, setDiffModalState] = useState<{
     isOpen: boolean;
     path?: string;
@@ -105,6 +121,11 @@ export function App() {
   const [isAboutOpen, setIsAboutOpen] = useState(false);
   const [isUpdateOpen, setIsUpdateOpen] = useState(false);
   const [isBackupOpen, setIsBackupOpen] = useState(false);
+  const [isImportOpen, setIsImportOpen] = useState(false);
+  const [isCloudSyncOpen, setIsCloudSyncOpen] = useState(false);
+  const [cloudAutoSyncMinutes, setCloudAutoSyncMinutes] = useState<number>(
+    () => getCloudSyncConfig().autoSyncIntervalMinutes || 0
+  );
   const [sessionLogsState, setSessionLogsState] = useState<{
     isOpen: boolean;
     session: SavedSession | Session | null;
@@ -114,8 +135,10 @@ export function App() {
   const [openMenu, setOpenMenu] = useState<'session' | 'view' | 'settings' | 'help' | null>(null);
   const menuContainerRef = useRef<HTMLDivElement>(null);
 
-  // Snippets modal state
+  // Snippets & Built-in Ops Toolbox modal state
   const [isSnippetsOpen, setIsSnippetsOpen] = useState(false);
+  const [isToolboxOpen, setIsToolboxOpen] = useState(false);
+  const [toolboxActiveCount, setToolboxActiveCount] = useState(0);
 
   // File Manager state (Requirement 1 & 2: left sidebar default, bottom dock when showLocalFiles is true)
   const [isFileManagerOpen, setIsFileManagerOpen] = useState(false);
@@ -215,6 +238,14 @@ export function App() {
     setIsFileManagerFullscreen(false);
   }, []);
 
+  // Non-SSH sessions (Local, RDP, VNC, SPICE, Telnet, Serial, X11) must never default to showing SFTP/FTP
+  const currentActiveSessionType = activeSessions.find((s) => s.id === activeSessionId)?.type;
+  useEffect(() => {
+    if (currentActiveSessionType && currentActiveSessionType !== 'ssh' && isFileManagerOpenRef.current) {
+      fallbackFileManagerToSessionTree();
+    }
+  }, [activeSessionId, currentActiveSessionType, fallbackFileManagerToSessionTree]);
+
   const [isUnifiedCommandOpen, setIsUnifiedCommandOpen] = useState<boolean>(false);
   const [isSplitDropdownOpen, setIsSplitDropdownOpen] = useState<boolean>(false);
   const splitDropdownRef = useRef<HTMLDivElement>(null);
@@ -247,6 +278,53 @@ export function App() {
     return () => window.removeEventListener('aiterminal_backup_imported', handleBackupImported);
   }, []);
 
+  // Live ~/.ssh/config background watcher and automatic sync handler
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    const initSshWatcher = async () => {
+      const settings = getSshConfigSyncSettings();
+      if (settings.enabled) {
+        try {
+          await invoke('set_ssh_config_watch', {
+            enabled: true,
+            customPath: settings.customPath.trim() ? settings.customPath.trim() : null,
+          });
+        } catch (err) {
+          console.warn('Failed to initialize ~/.ssh/config watcher:', err);
+        }
+      }
+      unlisten = await listen<SshConfigUpdatedEvent>('ssh-config-updated', (event) => {
+        const cur = getSshConfigSyncSettings();
+        if (!cur.enabled) return;
+        applySshConfigHostsSync(event.payload.hosts, {
+          targetGroupId:
+            cur.targetGroupId === SSH_CONFIG_DEFAULT_GROUP_ID ? undefined : cur.targetGroupId,
+          importNew: cur.autoImportNew,
+          sourceConfigPath: event.payload.configPath,
+        });
+      });
+    };
+    initSshWatcher().catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Periodic background cloud sync scheduler
+  useEffect(() => {
+    if (!cloudAutoSyncMinutes || cloudAutoSyncMinutes <= 0) return;
+    const intervalMs = Math.max(1, cloudAutoSyncMinutes) * 60 * 1000;
+    const timer = window.setInterval(() => {
+      const cfg = getCloudSyncConfig();
+      if (!cfg.autoSyncIntervalMinutes || cfg.autoSyncIntervalMinutes <= 0) return;
+      if (cfg.encryptSnapshot && (!cfg.syncPassword || cfg.syncPassword.trim().length < 6)) return;
+      performSmartCloudSync(cfg).catch((err) => {
+        console.warn('Scheduled cloud sync skipped:', err);
+      });
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [cloudAutoSyncMinutes]);
+
   // Track per-pane terminal snapshots & Ctrl+Shift+A shortcut for AI Copilot Drawer
   useEffect(() => {
     const onSnapshot = (e: Event) => {
@@ -276,6 +354,86 @@ export function App() {
       window.removeEventListener('keydown', onGlobalCopilotHotkey);
     };
   }, []);
+
+  // Auto-start Built-In AITerminal Inbound MCP Server if enabled & listen for operator approval requests
+  useEffect(() => {
+    const cfg = getInboundMcpConfig();
+    if (cfg.enabled) {
+      invoke('configure_inbound_mcp_server', { config: cfg }).catch(() => {});
+    }
+
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<McpInboundApprovalRequest>('mcp-inbound-approval-req', (ev) => {
+      if (disposed || !ev.payload) return;
+      setMcpInboundApprovals((prev) =>
+        prev.some((item) => item.request_id === ev.payload.request_id)
+          ? prev
+          : [...prev, ev.payload]
+      );
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Sync live workspace session inventory & masked context snapshots into Rust Inbound MCP Server
+  useEffect(() => {
+    const syncWorkspace = () => {
+      const kbCfg = getKbConfig();
+      const mappedSessions = activeSessions.map((s) => ({
+        id: s.id,
+        name: s.name || s.host || s.id,
+        session_type: s.type,
+        host: s.host || null,
+        port: s.port || null,
+        user: s.user || null,
+        password: s.password || null,
+        key_path: s.keyPath || null,
+        passphrase: (s as any).passphrase || null,
+        jump_host: s.jumpHost || null,
+        serial_port: s.serialPort || null,
+        baud_rate: s.baudRate || null,
+        data_bits: s.dataBits || null,
+        stop_bits: s.stopBits || null,
+        parity: s.parity || null,
+        flow_control: s.flowControl || 'none',
+        ssh_algorithms: s.sshAlgorithms || 'legacy',
+        x11_forwarding: Boolean(s.x11Forwarding),
+        device_type: (s as any).deviceType || null,
+      }));
+      invoke('sync_mcp_workspace_state', {
+        payload: {
+          sessions: mappedSessions,
+          active_session_id: activeSessionId || null,
+          pane_snapshots: paneTextMap,
+          approval_mode: getApprovalMode(),
+          privacy_masking: isPrivacyMaskingEnabled(),
+          kb_sources: kbCfg.sources,
+          kb_enabled: kbCfg.enabled,
+        },
+      }).catch(() => {});
+    };
+
+    const timer = setTimeout(syncWorkspace, 200);
+    window.addEventListener('aiterminal_approval_mode_changed', syncWorkspace);
+    window.addEventListener('aiterminal_kb_updated', syncWorkspace);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('aiterminal_approval_mode_changed', syncWorkspace);
+      window.removeEventListener('aiterminal_kb_updated', syncWorkspace);
+    };
+  }, [activeSessions, activeSessionId, paneTextMap]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -906,10 +1064,11 @@ export function App() {
 
   // Close active tab
   const handleCloseActiveSession = (id: string) => {
-    // Terminate background monitor child process for this session
+    // Terminate background monitor child process and any embedded native RDP HWND for this session
     invoke('stop_session_monitor', { sessionId: id }).catch((err) => {
       console.warn('Failed to stop monitor child process:', err);
     });
+    invoke('disconnect_embedded_rdp', { sessionId: id }).catch(() => {});
 
     // Requirement: when the active session ends while FTP/SFTP is open, automatically fall back to Session Management
     if (isFileManagerOpen && (activeSessionId === id || activeSessions.length <= 1)) {
@@ -1456,6 +1615,7 @@ export function App() {
     >
       {/* Dedicated Classic Menu Bar */}
       <div
+        data-rdp-obscure={openMenu || isSplitDropdownOpen ? 'true' : undefined}
         onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
         className={`relative h-8 border-b flex items-center justify-between px-3 select-none flex-shrink-0 ${
           openMenu || isSplitDropdownOpen ? 'z-50' : 'z-40'
@@ -1529,6 +1689,28 @@ export function App() {
                   <span className="text-[10px] text-slate-500 font-mono">Ctrl+N</span>
                 </button>
                 <div className="h-px bg-slate-800/80 my-1" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsImportOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{t('menu_import_sessions')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCloudSyncOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>{t('menu_cloud_sync')}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -1655,6 +1837,24 @@ export function App() {
                     <span>{t('menu_unified_bar')}</span>
                   </div>
                   {isUnifiedCommandOpen && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsToolboxOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <Wrench className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>{t('toolbox_title')}</span>
+                  </div>
+                  {toolboxActiveCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 font-mono text-[10px]">
+                      {toolboxActiveCount}
+                    </span>
+                  )}
                 </button>
                 <div className="h-px bg-slate-800/80 my-1.5" />
                 <div className="px-3 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
@@ -1969,6 +2169,26 @@ export function App() {
 
           <button
             type="button"
+            onClick={() => setIsToolboxOpen(true)}
+            className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] border transition-all cursor-pointer ${
+              isToolboxOpen || toolboxActiveCount > 0
+                ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/50 font-medium shadow-xs'
+                : 'bg-[#0b0f19] text-cyan-300 border-cyan-500/35 hover:bg-cyan-500/15'
+            }`}
+            title={t('toolbox_btn_tip')}
+          >
+            <Wrench className="w-3 h-3" />
+            <span>{t('toolbox_btn')}</span>
+            {toolboxActiveCount > 0 && (
+              <span className="inline-flex items-center gap-1 px-1 rounded-full bg-emerald-500/25 text-emerald-300 font-mono text-[10px]">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                {toolboxActiveCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setIsUnifiedCommandOpen((prev) => !prev)}
             className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] border transition-all cursor-pointer ${
               isUnifiedCommandOpen
@@ -2028,6 +2248,8 @@ export function App() {
           onDeleteGroup={handleDeleteGroup}
           onToggleGroupCollapse={handleToggleGroupCollapse}
           onOpenSettings={() => setIsSettingsOpen(true)}
+          onOpenImport={() => setIsImportOpen(true)}
+          onOpenCloudSync={() => setIsCloudSyncOpen(true)}
           onViewSessionLogs={(sess) => setSessionLogsState({ isOpen: true, session: sess })}
           isAiEnabled={aiConfig.enabled}
           isFileManagerOpen={isFileManagerOpen}
@@ -2704,6 +2926,14 @@ export function App() {
         config={aiConfig}
         onSave={handleSaveAiConfig}
         onOpenBackup={() => setIsBackupOpen(true)}
+        onOpenImport={() => {
+          setIsSettingsOpen(false);
+          setIsImportOpen(true);
+        }}
+        onOpenCloudSync={() => {
+          setIsSettingsOpen(false);
+          setIsCloudSyncOpen(true);
+        }}
         onOpenUpdater={() => setIsUpdateOpen(true)}
         onOpenLogs={() => {
           const currentSess = activeSessions.find((s) => s.id === activeSessionId) || activeSessions[0] || null;
@@ -2747,6 +2977,31 @@ export function App() {
       <BackupModal
         isOpen={isBackupOpen}
         onClose={() => setIsBackupOpen(false)}
+      />
+
+      {/* Modal: Session & SSH Config Importer */}
+      <ImportModal
+        isOpen={isImportOpen}
+        onClose={() => setIsImportOpen(false)}
+        groups={groups}
+        savedSessions={savedSessions}
+        onImportComplete={() => {
+          setGroups(getSavedGroups());
+          setSavedSessions(getSavedSessions());
+        }}
+      />
+
+      {/* Modal: Cloud Storage & Multi-Device Sync */}
+      <CloudSyncModal
+        isOpen={isCloudSyncOpen}
+        onClose={() => setIsCloudSyncOpen(false)}
+        onSyncComplete={() => {
+          setGroups(getSavedGroups());
+          setSavedSessions(getSavedSessions());
+        }}
+        onConfigSaved={(cfg) => {
+          setCloudAutoSyncMinutes(cfg.autoSyncIntervalMinutes || 0);
+        }}
       />
 
       {/* Modal: Session Logs */}
@@ -2968,6 +3223,101 @@ export function App() {
           </div>
         </div>
       )}
+      {/* Global Floating Inbound MCP Agent Approval Gate */}
+      {mcpInboundApprovals.length > 0 && (
+        <div className="fixed bottom-4 right-4 z-[95] flex flex-col gap-2.5 w-[420px] max-w-[92vw]">
+          {mcpInboundApprovals.map((req) => (
+            <div
+              key={req.request_id}
+              className="rounded-xl bg-[#0c1220]/95 border border-amber-500/60 shadow-2xl backdrop-blur-md p-3.5 space-y-2.5 animate-in fade-in slide-in-from-bottom-2"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span className="text-xs font-semibold text-amber-200 truncate">
+                    {t('mcp_inbound_approval_title')}
+                  </span>
+                </div>
+                <span
+                  className={`text-[10px] px-1.5 py-0.5 rounded font-mono uppercase shrink-0 border ${
+                    req.risk_level === 'critical'
+                      ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                      : req.risk_level === 'warning'
+                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  }`}
+                >
+                  {req.risk_level}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span>
+                  {t('mcp_inbound_approval_target')}:{' '}
+                  <span className="text-cyan-300 font-mono">{req.session_name}</span>
+                </span>
+                <span className="truncate max-w-[160px]" title={req.client_hint}>
+                  {t('mcp_inbound_approval_source')}: {req.client_hint}
+                </span>
+              </div>
+
+              {req.explanation && (
+                <p className="text-[11px] text-slate-300 leading-relaxed">{req.explanation}</p>
+              )}
+
+              {req.risk_reason && (
+                <p className="text-[11px] text-rose-300 bg-rose-950/40 border border-rose-500/30 rounded px-2 py-1">
+                  {req.risk_reason}
+                </p>
+              )}
+
+              <pre className="text-[11px] font-mono text-emerald-300 bg-[#070b14] border border-slate-800 rounded-lg px-2.5 py-2 overflow-x-auto whitespace-pre-wrap max-h-36">
+                {req.command}
+              </pre>
+
+              <div className="flex items-center justify-end gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    invoke('resolve_mcp_inbound_approval', {
+                      requestId: req.request_id,
+                      approved: false,
+                    }).catch(() => {});
+                    setMcpInboundApprovals((prev) =>
+                      prev.filter((item) => item.request_id !== req.request_id)
+                    );
+                  }}
+                  className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-rose-950/60 border border-slate-700 hover:border-rose-500/50 text-xs text-slate-300 hover:text-rose-200 cursor-pointer transition-colors"
+                >
+                  {t('mcp_inbound_reject_btn')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    invoke('resolve_mcp_inbound_approval', {
+                      requestId: req.request_id,
+                      approved: true,
+                    }).catch(() => {});
+                    setMcpInboundApprovals((prev) =>
+                      prev.filter((item) => item.request_id !== req.request_id)
+                    );
+                  }}
+                  className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs text-white font-medium cursor-pointer transition-colors shadow-sm"
+                >
+                  {t('mcp_inbound_approve_btn')}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {/* Built-in NetOps & DevOps Toolbox Modal */}
+      <ToolboxModal
+        isOpen={isToolboxOpen}
+        onClose={() => setIsToolboxOpen(false)}
+        savedSessions={savedSessions}
+        onSummaryChange={(summary) => setToolboxActiveCount(summary.total_active)}
+      />
     </div>
   );
 }

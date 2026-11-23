@@ -151,17 +151,69 @@ pub struct AiEngine;
 
 
 impl AiEngine {
-    /// Terminal intent engine: differentiates standard Shell commands from conversational AI intent
+    /// Replaces characters inside single, double, or backtick quotes with spaces so quoted
+    /// CJK commit messages, log grep patterns, or JSON payloads never trigger false AI intent.
+    fn strip_quoted_literals(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        for ch in input.chars() {
+            if escaped {
+                escaped = false;
+                out.push(if quote.is_some() { ' ' } else { ch });
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                out.push(if quote.is_some() { ' ' } else { ch });
+                continue;
+            }
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None;
+                    out.push(ch);
+                } else {
+                    out.push(' ');
+                }
+            } else if ch == '"' || ch == '\'' || ch == '`' {
+                quote = Some(ch);
+                out.push(ch);
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Recognizes standard PowerShell `Verb-Noun` cmdlets (e.g., `Get-Service`, `Restart-Computer`).
+    fn is_powershell_cmdlet(word: &str) -> bool {
+        let Some((verb, noun)) = word.split_once('-') else {
+            return false;
+        };
+        if noun.is_empty() || !noun.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return false;
+        }
+        matches!(
+            verb,
+            "get" | "set" | "new" | "remove" | "start" | "stop" | "restart" | "test" | "invoke"
+                | "select" | "where" | "foreach" | "clear" | "copy" | "move" | "rename" | "out"
+                | "write" | "read" | "enable" | "disable" | "add" | "update" | "install"
+                | "uninstall" | "export" | "import" | "convertto" | "convertfrom" | "measure"
+                | "sort" | "group" | "format" | "enter" | "exit"
+        )
+    }
+
+    /// Terminal intent engine: differentiates standard Shell/Switch/REPL commands from conversational AI intent
     /// 1. Explicit prefixes (@ai, /ai) always treated as AI intent
-    /// 2. Natural language features detected as conversational intent
-    /// 3. Standard CLI commands (ls, dir, git, ping, cd) executed directly
+    /// 2. Quoted literals are neutralized before NLP/script checks so `git commit -m "修复登录"` stays CLI
+    /// 3. Standard CLI commands, PowerShell Verb-Noun cmdlets, and switch configs execute directly
     pub fn is_ai_intent(input: &str) -> bool {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return false;
         }
 
-        // 1. Explicit AI prefixes (@ai, /ai, or leading ?)
+        // 1. Explicit AI prefixes (@ai, /ai, or leading "? ")
         let lower_prefix = trimmed.to_lowercase();
         if lower_prefix == "@ai"
             || lower_prefix.starts_with("@ai ")
@@ -172,16 +224,25 @@ impl AiEngine {
             return true;
         }
 
-        // Comment prefixes are terminal/code input even when followed by natural language.
+        // Comment prefixes and shell variable assignments are terminal/code input
         if trimmed.starts_with('#') || trimmed.starts_with("//") {
             return false;
         }
+        if let Some(eq_idx) = trimmed.find('=') {
+            let lhs = &trimmed[..eq_idx];
+            if !lhs.is_empty()
+                && lhs.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
+                && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return false;
+            }
+        }
 
-        let lower = trimmed.to_lowercase();
+        let unquoted = Self::strip_quoted_literals(trimmed);
+        let unquoted_trimmed = unquoted.trim();
+        let lower = unquoted_trimmed.to_lowercase();
 
-        // 2. Conversational prefix check (English and universal openers)
-        // Checked prior to known commands so that "where is ...", "find all ..." trigger AI,
-        // while "where git", "find . -name ..." remain native shell commands.
+        // 2. Conversational prefix check on unquoted text (so `echo "what is this"` stays CLI!)
         const CONVERSATIONAL_PREFIXES: &[&str] = &[
             "where is ", "where are ", "where can i ", "where does ", "where to ", "where do ", "where the ", "where should ",
             "how about ", "how to ", "how do i ", "how do ", "how can i ", "how can ", "how should i ",
@@ -189,8 +250,8 @@ impl AiEngine {
             "what does ", "what command ", "what can ", "why is ", "why did ", "why does ", "why are ",
             "who is ", "who are ", "which file ", "which process ", "which port ", "which service ",
             "can you ", "could you ", "would you ", "should i ", "please ", "show me ", "tell me ",
-            "help me ", "explain ", "look for ", "search for ", "search the ", "find the ", "find my ",
-            "find where ", "find all ", "find any ", "find files ", "locate ", "locate the ", "locate all ",
+            "help me ", "look for ", "search for ", "search the ", "find the ", "find my ",
+            "find where ", "find all ", "find any ", "find files ", "locate the ", "locate all ",
             "check the ", "check if ", "check my ", "is there ", "are there ", "list the ", "give me ",
             "analyze ", "inspect ", "monitor ", "diagnose ", "suggest "
         ];
@@ -200,72 +261,88 @@ impl AiEngine {
                 return true;
             }
         }
+        // `explain ...` is conversational unless it is SQL `EXPLAIN SELECT/UPDATE/DELETE/INSERT/ANALYZE ...`
+        if lower.starts_with("explain ") {
+            let second = lower.split_whitespace().nth(1).unwrap_or("");
+            if !matches!(second, "select" | "update" | "delete" | "insert" | "analyze" | "format" | "extended") {
+                return true;
+            }
+        }
 
-        // 3. Known CLI command and path check
-        let first_word = trimmed
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_lowercase();
+        // 3. Known CLI command, PowerShell cmdlet, and path check
+        let raw_first = trimmed.split_whitespace().next().unwrap_or("");
+        let first_word = raw_first.trim_end_matches(';').to_lowercase();
 
         let is_path_or_exec = first_word.starts_with("./")
             || first_word.starts_with("../")
             || first_word.starts_with('/')
             || first_word.starts_with('~')
+            || first_word.starts_with(".\\")
+            || first_word.starts_with("..\\")
             || (first_word.len() >= 3 && first_word.chars().nth(1) == Some(':'));
 
-                const KNOWN_COMMANDS: &[&str] = &[
+        const KNOWN_COMMANDS: &[&str] = &[
+            // Network switch / router CLI
             "dis", "display", "undo", "sys", "system-view", "interface", "int", "vlan",
             "route", "router", "bgp", "ospf", "stp", "lldp", "quit", "return", "save", "reset", "reboot",
-            "conf", "config", "enable", "en", "write", "wr", "terminal", "screen-length", "debugging",
-            "tracert", "version", "ver",
-            "curl", "wget", "git", "docker", "docker-compose", "podman", "kubectl", "helm",
-            "systemctl", "journalctl", "service", "ssh", "scp", "rsync", "sftp", "ping",
-            "traceroute", "telnet", "nc", "netcat", "netstat", "ss", "ip", "ifconfig", "route",
-            "iptables", "firewall-cmd", "ufw", "ls", "ll", "la", "dir", "cd", "pwd", "cat",
-            "more", "less", "head", "tail", "grep", "egrep", "fgrep", "awk", "sed", "find",
-            "which", "where", "whereis", "type", "echo", "printf", "touch", "mkdir", "rm",
-            "rmdir", "cp", "mv", "ln", "chmod", "chown", "tar", "gzip", "gunzip", "zip",
-            "unzip", "ps", "top", "htop", "kill", "killall", "pkill", "df", "du", "free",
-            "uname", "uptime", "whoami", "id", "useradd", "usermod", "userdel", "passwd",
-            "su", "sudo", "yum", "apt", "apt-get", "dnf", "pacman", "zypper", "rpm", "dpkg",
-            "brew", "pip", "pip3", "npm", "pnpm", "yarn", "npx", "cargo", "rustc", "go",
-            "python", "python3", "node", "java", "javac", "dotnet", "bash", "sh", "zsh",
-            "powershell", "pwsh", "cmd", "vim", "vi", "nano", "export", "set", "env",
+            "conf", "config", "configure", "enable", "en", "write", "wr", "terminal", "screen-length", "debugging",
+            "tracert", "version", "ver", "description", "port", "trunk", "access", "shutdown", "end", "exit",
+            // Modern DevOps, Container, Virtualization, System & Network CLI
+            "curl", "wget", "git", "gh", "glab", "svn", "docker", "docker-compose", "podman", "nerdctl", "crictl",
+            "kubectl", "helm", "k9s", "minikube", "kind", "istioctl", "argocd", "flux",
+            "terraform", "tofu", "ansible", "ansible-playbook", "vagrant", "packer",
+            "pm2", "supervisorctl", "systemctl", "journalctl", "service", "timedatectl", "hostnamectl", "loginctl",
+            "nmcli", "virsh", "qm", "pct", "zfs", "zpool", "lvdisplay", "vgdisplay", "pvdisplay", "lsblk", "blkid",
+            "fdisk", "parted", "mount", "umount", "Ollama", "ollama",
+            "ssh", "scp", "rsync", "sftp", "ping", "traceroute", "mtr", "telnet", "nc", "netcat", "socat",
+            "netstat", "ss", "ip", "ifconfig", "iptables", "nft", "firewall-cmd", "ufw", "ethtool", "arp", "bridge",
+            "ls", "ll", "la", "dir", "cd", "pwd", "cat", "tac", "more", "less", "head", "tail", "grep", "egrep",
+            "fgrep", "rg", "awk", "sed", "cut", "sort", "uniq", "wc", "tr", "xargs", "tee", "find", "fd",
+            "which", "where", "whereis", "type", "stat", "file", "echo", "printf", "touch", "mkdir", "rm",
+            "rmdir", "cp", "mv", "ln", "chmod", "chown", "chgrp", "tar", "gzip", "gunzip", "zip", "unzip", "7z",
+            "ps", "top", "htop", "btop", "vmstat", "iostat", "sar", "mpstat", "pidstat", "dmesg",
+            "kill", "killall", "pkill", "df", "du", "free", "uname", "uptime", "whoami", "w", "last", "id",
+            "useradd", "usermod", "userdel", "groupadd", "passwd", "su", "sudo", "visudo", "crontab",
+            "yum", "apt", "apt-get", "apt-cache", "dnf", "pacman", "zypper", "apk", "rpm", "dpkg", "snap", "flatpak",
+            "brew", "pip", "pip3", "uv", "poetry", "conda", "npm", "pnpm", "yarn", "bun", "npx",
+            "cargo", "rustc", "rustup", "go", "python", "python3", "node", "deno", "java", "javac", "mvn", "gradle",
+            "dotnet", "gcc", "g++", "clang", "make", "cmake",
+            "bash", "sh", "zsh", "fish", "tmux", "screen", "powershell", "pwsh", "cmd",
+            "vim", "nvim", "vi", "nano", "export", "unset", "set", "env", "printenv",
             "alias", "unalias", "source", "history", "clear", "cls", "nslookup", "dig", "host",
-            "tree", "openssl", "tcpdump", "nmap", "strace", "lsof", "jq", "mysql", "psql", "redis-cli"
+            "tree", "openssl", "tcpdump", "nmap", "strace", "lsof", "jq", "yq",
+            // Windows & Database CLI / SQL statements
+            "sc", "net", "netsh", "ipconfig", "tasklist", "taskkill", "systeminfo", "reg", "sfc", "winget", "choco",
+            "mysql", "mysqldump", "psql", "pg_dump", "redis-cli", "mongosh", "mongo", "sqlite3", "sqlcmd",
+            "select", "insert", "update", "delete", "create", "alter", "drop", "truncate",
+            "describe", "desc", "explain", "use", "grant", "revoke", "begin", "commit", "rollback", "pragma"
         ];
 
-        // 3. Switch / router network CLI commands with '?' (e.g. "?", "dis ?", "display ?", "interface ?")
-        // are standard native CLI help requests, NEVER natural language AI intent!
-        let is_network_switch_cmd = first_word == "dis"
-            || first_word == "display"
-            || first_word == "undo"
-            || first_word == "sys"
-            || first_word == "system-view"
-            || first_word == "interface"
-            || first_word == "int"
-            || first_word == "show"
-            || first_word == "sh"
-            || first_word == "vlan"
-            || first_word == "port"
-            || first_word == "route"
-            || first_word == "router"
-            || first_word == "ip"
-            || first_word == "bgp"
-            || first_word == "ospf"
-            || first_word == "stp"
-            || first_word == "version"
-            || first_word == "ver";
+        // Switch / router network CLI commands with '?' (e.g. "?", "dis ?", "display ?", "interface ?")
+        let is_network_switch_cmd = matches!(
+            first_word.as_str(),
+            "dis" | "display" | "undo" | "sys" | "system-view" | "interface" | "int" | "show" | "sh"
+                | "vlan" | "port" | "route" | "router" | "ip" | "bgp" | "ospf" | "stp" | "version"
+                | "ver" | "conf" | "configure" | "enable" | "description"
+        );
 
-        if trimmed == "?" || trimmed == "？" || ((trimmed.ends_with('?') || trimmed.ends_with('？') || trimmed.contains('?') || trimmed.contains('？')) && (is_network_switch_cmd || trimmed.starts_with('?') || trimmed.starts_with('？'))) {
-            let is_nlp_question = trimmed.contains("怎么")
-                || trimmed.contains("如何")
-                || trimmed.contains("怎样")
-                || trimmed.contains("为什么")
-                || trimmed.contains("啥意思")
-                || trimmed.contains("什么意思")
-                || trimmed.contains("用法")
+        if unquoted_trimmed == "?"
+            || unquoted_trimmed == "？"
+            || ((unquoted_trimmed.ends_with('?')
+                || unquoted_trimmed.ends_with('？')
+                || unquoted_trimmed.contains('?')
+                || unquoted_trimmed.contains('？'))
+                && (is_network_switch_cmd
+                    || unquoted_trimmed.starts_with('?')
+                    || unquoted_trimmed.starts_with('？')))
+        {
+            let is_nlp_question = unquoted_trimmed.contains("怎么")
+                || unquoted_trimmed.contains("如何")
+                || unquoted_trimmed.contains("怎样")
+                || unquoted_trimmed.contains("为什么")
+                || unquoted_trimmed.contains("啥意思")
+                || unquoted_trimmed.contains("什么意思")
+                || unquoted_trimmed.contains("用法")
                 || lower.contains("how to")
                 || lower.contains("how do")
                 || lower.contains("usage")
@@ -276,43 +353,66 @@ impl AiEngine {
             }
         }
 
-        let is_known = KNOWN_COMMANDS.iter().any(|&cmd| cmd == first_word);
-        let has_cli_flags = trimmed.contains(" --") || trimmed.contains(" -");
+        let is_known = KNOWN_COMMANDS.iter().any(|&cmd| cmd.eq_ignore_ascii_case(&first_word))
+            || Self::is_powershell_cmdlet(&first_word);
+        let has_cli_flags = unquoted_trimmed.contains(" --") || unquoted_trimmed.contains(" -");
+        let has_shell_operators = unquoted_trimmed.contains('|')
+            || unquoted_trimmed.contains("&&")
+            || unquoted_trimmed.contains("||")
+            || unquoted_trimmed.contains('>');
 
-        if is_known || is_path_or_exec || has_cli_flags {
-            let is_question = trimmed.contains("怎么")
-                || trimmed.contains("如何")
-                || trimmed.contains("怎样")
-                || trimmed.contains("为什么")
-                || trimmed.contains("啥意思")
-                || trimmed.contains("什么意思")
-                || trimmed.contains("用法")
+        if is_known || is_path_or_exec || has_cli_flags || has_shell_operators {
+            // Check if user wrote a natural-language question about the command (outside quotes)
+            let is_question = unquoted_trimmed.contains("怎么")
+                || unquoted_trimmed.contains("如何")
+                || unquoted_trimmed.contains("怎样")
+                || unquoted_trimmed.contains("为什么")
+                || unquoted_trimmed.contains("报错")
+                || unquoted_trimmed.contains("失败")
+                || unquoted_trimmed.contains("无法")
+                || unquoted_trimmed.contains("啥意思")
+                || unquoted_trimmed.contains("什么意思")
+                || unquoted_trimmed.contains("用法")
                 || lower.contains("how to")
                 || lower.contains("how do")
                 || lower.contains("usage")
                 || lower.contains("what is")
-                || lower.contains("explain")
-                || trimmed.ends_with('?')
-                || trimmed.ends_with('？');
-            if !is_question {
-                return false;
+                || unquoted_trimmed.ends_with('?')
+                || unquoted_trimmed.ends_with('？');
+            if is_question {
+                return true;
             }
+
+            // Detect English troubleshooting complaints starting with a binary name, e.g.:
+            // "docker container keeps restarting", "nginx returns 502 bad gateway", "ssh connection timed out"
+            if !has_cli_flags && !has_shell_operators {
+                let unquoted_words: Vec<&str> = lower.split_whitespace().collect();
+                if unquoted_words.len() >= 3 {
+                    const TROUBLE_WORDS: &[&str] = &[
+                        "keeps", "cannot", "cant", "can't", "wont", "won't", "doesnt", "doesn't",
+                        "failed", "failing", "crashed", "crashing", "stuck", "refused", "rejected",
+                        "timed", "broken", "returns", "returning", "hangs", "hanging", "slow",
+                    ];
+                    if unquoted_words[1..].iter().any(|w| TROUBLE_WORDS.contains(w)) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        // 4. Question mark at end or start (? / ？ / ¿) outside quotes
+        if unquoted_trimmed.ends_with('?')
+            || unquoted_trimmed.ends_with('？')
+            || unquoted_trimmed.starts_with('¿')
+        {
             return true;
         }
 
-        // 5. Question mark at end or start (? / ？ / ¿)
-        if trimmed.ends_with('?') || trimmed.ends_with('？') || trimmed.starts_with('¿') {
-            return true;
-        }
-
-        // 5. Non-ASCII natural language script detection (covers international languages worldwide):
-        // CJK (\u{4E00}-\u{9FFF}, \u{3400}-\u{4DBF}, \u{3040}-\u{30FF}),
-        // Hangul Korean (\u{AC00}-\u{D7AF}),
-        // Cyrillic Russian/Slavic (\u{0400}-\u{04FF}),
-        // Arabic (\u{0600}-\u{06FF}),
-        // Greek (\u{0370}-\u{03FF}),
-        // Latin with diacritics / accents (\u{00C0}-\u{024F}, e.g. French 'mémoire', Spanish 'información', German 'auslastung')
-        let has_international_script = trimmed.chars().any(|c| {
+        // 5. Non-ASCII natural language script detection on UNQUOTED text:
+        // CJK, Hangul, Cyrillic, Arabic, Greek, Latin with diacritics
+        let has_international_script = unquoted_trimmed.chars().any(|c| {
             matches!(c,
                 '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{3040}'..='\u{30FF}' |
                 '\u{AC00}'..='\u{D7AF}' | '\u{0400}'..='\u{04FF}' | '\u{0600}'..='\u{06FF}' |
@@ -324,19 +424,28 @@ impl AiEngine {
             return true;
         }
 
-        // 6. Natural language DevOps multi-word heuristic:
-        let words: Vec<&str> = lower.split_whitespace().collect();
-        if words.len() >= 2 && !trimmed.contains('|') && !trimmed.contains('>') && !trimmed.contains('<') {
+        // 6. Natural language DevOps & Pinyin multi-word heuristic on unquoted words:
+        let words: Vec<&str> = lower
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'))
+            .split_whitespace()
+            .collect();
+        if words.len() >= 2 && !unquoted_trimmed.contains('|') && !unquoted_trimmed.contains('>') && !unquoted_trimmed.contains('<') {
+            // Typo guard: avoid misrouting obvious 1-edit CLI typos like `gti status` or `dockre ps` to LLM
+            if Self::is_likely_command_typo(words[0]) {
+                return false;
+            }
+
             const SYSTEM_TOPICS: &[&str] = &[
-                "memory", "mem", "ram", "cpu", "processor", "disk", "disks", "storage", "drive", "gpu",
-                "swap", "filesystem", "fs", "partition", "partitions", "network", "net", "bandwidth",
-                "port", "ports", "ip", "dns", "socket", "sockets", "process", "processes", "proc",
-                "thread", "threads", "service", "services", "daemon", "daemons", "system", "os", "kernel",
-                "uptime", "load", "usage", "utilization", "use", "status", "health", "info", "information",
-                "spec", "specs", "log", "logs", "error", "errors", "warning", "firewall", "docker",
-                "container", "containers", "k8s", "kubernetes", "pod", "pods", "cert", "certificate",
-                "ssl", "ssh", "user", "users", "permission", "permissions", "cron", "crontab", "temperature",
-                "temp", "hardware", "version", "connection", "connections", "speed", "traffic"
+                "memory", "mem", "ram", "cpu", "processor", "disk", "disks", "storage", "drive", "gpu", "vram",
+                "swap", "filesystem", "fs", "partition", "partitions", "inode", "inodes", "network", "net", "bandwidth",
+                "port", "ports", "ip", "ips", "dns", "socket", "sockets", "process", "processes", "proc",
+                "thread", "threads", "service", "services", "daemon", "daemons", "system", "os", "kernel", "server", "host",
+                "uptime", "load", "usage", "utilization", "use", "status", "health", "info", "information", "space",
+                "spec", "specs", "log", "logs", "error", "errors", "warning", "warnings", "firewall", "docker",
+                "container", "containers", "image", "images", "k8s", "kubernetes", "pod", "pods", "cert", "certificate",
+                "ssl", "tls", "ssh", "user", "users", "permission", "permissions", "cron", "crontab", "temperature",
+                "temp", "hardware", "version", "connection", "connections", "speed", "traffic", "latency",
+                "nginx", "apache", "mysql", "mariadb", "postgres", "redis", "mongo", "systemd", "vlan", "vlans"
             ];
 
             if words.iter().any(|w| SYSTEM_TOPICS.contains(w)) {
@@ -345,26 +454,127 @@ impl AiEngine {
 
             const ACTION_VERBS: &[&str] = &[
                 "show", "check", "find", "list", "get", "view", "display", "see", "look",
-                "search", "locate", "monitor", "inspect", "analyze", "clean", "clear", "kill",
-                "restart", "stop", "start", "test", "help", "tell", "explain", "give", "fix",
-                "diagnose", "suggest", "count"
+                "search", "locate", "monitor", "inspect", "analyze", "analyse", "clean", "cleanup",
+                "clear", "remove", "delete", "create", "make", "add", "install", "uninstall", "setup",
+                "configure", "config", "enable", "disable", "kill", "restart", "reload", "stop", "start",
+                "update", "upgrade", "backup", "restore", "compare", "compress", "extract", "download",
+                "upload", "scan", "verify", "optimize", "write", "generate", "convert", "test", "help",
+                "tell", "explain", "describe", "summarize", "translate", "give", "fix", "solve", "repair",
+                "diagnose", "troubleshoot", "debug", "suggest", "recommend", "count", "need", "want"
             ];
             if ACTION_VERBS.contains(&words[0]) {
                 return true;
             }
 
+            // Chinese Pinyin natural-language queries (e.g. "zhe shi shenme", "cha kan nei cun", "chongqi nginx")
+            const COMMON_PINYIN: &[&str] = &[
+                "zhe", "na", "shi", "bu", "de", "le", "ma", "ne", "ba", "shenme", "zenme", "zenmeyang",
+                "weishenme", "weisha", "ruhe", "nali", "nar", "duoshao", "ji", "shei", "shui", "wo", "ni",
+                "ta", "women", "qing", "bang", "bangwo", "kan", "kankan", "kanxia", "cha", "chakan",
+                "chazhao", "zhao", "sousuo", "neicun", "cipan", "yingpan", "wangluo", "wangka", "duankou",
+                "jincheng", "fuwu", "rizhi", "wenjian", "mulu", "lujing", "quanxian", "yonghu", "mima",
+                "peizhi", "xitong", "banben", "zhuangtai", "fuzai", "liuliang", "daikuan", "yanchi",
+                "fanghuoqiang", "rongqi", "jingxiang", "shujuku", "baocuo", "cuowu", "wenti", "yuanyin",
+                "jiejue", "xiufu", "chongqi", "qidong", "tingzhi", "guanbi", "dakai", "anzhuang",
+                "xiezai", "shanchu", "qingli", "beifen", "huifu", "jiancha", "fenxi", "jiankong", "ceshi",
+                "lianjie", "duankai", "xiazai", "shangchuan", "yasuo", "jieya", "keyi", "neng", "buneng",
+                "meiyou", "you", "zen", "me", "shen", "wei", "nei", "cun", "ci", "pan", "duan", "kou",
+                "jin", "cheng", "ri", "zhi", "wen", "jian", "bao", "cuo", "chong", "qi", "shan", "chu",
+                "an", "zhuang", "pei", "kai", "guan", "duo", "shao", "gao", "man", "kuai", "hao", "huai",
+                "diao", "xian", "zhan", "yong", "zhanyong", "kongjian"
+            ];
+            const STRONG_PINYIN_STARTERS: &[&str] = &[
+                "shenme", "zenme", "zenmeyang", "weishenme", "weisha", "ruhe", "bangwo", "chakan",
+                "chazhao", "chongqi", "qidong", "tingzhi", "guanbi", "dakai", "anzhuang", "xiezai",
+                "shanchu", "qingli", "beifen", "huifu", "jiancha", "fenxi", "jiankong", "xiufu", "jiejue",
+                "kankan", "kanxia", "neicun", "cipan", "duankou", "jincheng", "wangluo", "fanghuoqiang",
+                "shujuku", "baocuo", "cuowu"
+            ];
+            let pinyin_count = words.iter().filter(|w| COMMON_PINYIN.contains(w)).count();
+            if pinyin_count >= 2 || STRONG_PINYIN_STARTERS.contains(&words[0]) {
+                return true;
+            }
+
             const STOPWORDS: &[&str] = &[
-                "is", "are", "the", "of", "in", "to", "for", "with", "from", "about",
-                "that", "which", "please", "file", "files", "me", "my", "your",
-                "than", "all", "any", "more", "less", "on", "at", "by"
+                "is", "are", "was", "were", "be", "the", "a", "an", "of", "in", "to", "for", "with",
+                "from", "about", "that", "which", "who", "please", "file", "files", "me", "my", "your",
+                "our", "this", "these", "those", "than", "all", "any", "more", "less", "on", "at", "by",
+                "why", "how", "what", "where", "when", "not", "no", "can", "could", "would", "should",
+                "do", "does", "did", "has", "have", "out", "too"
             ];
             let stopword_count = words.iter().filter(|w| STOPWORDS.contains(w)).count();
-            if stopword_count >= 1 && words.len() >= 3 {
+            if stopword_count >= 1 && (words.len() >= 3 || STOPWORDS.contains(&words[0])) {
                 return true;
             }
         }
 
         false
+    }
+
+    fn is_edit_distance_one(a: &str, b: &str) -> bool {
+        if a == b {
+            return false;
+        }
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let la = ab.len();
+        let lb = bb.len();
+        if la.abs_diff(lb) > 1 {
+            return false;
+        }
+        if la == lb {
+            let mut diffs = [0usize; 2];
+            let mut count = 0usize;
+            for i in 0..la {
+                if ab[i] != bb[i] {
+                    if count == 2 {
+                        return false;
+                    }
+                    diffs[count] = i;
+                    count += 1;
+                }
+            }
+            if count == 1 {
+                return true;
+            }
+            return count == 2 && diffs[1] == diffs[0] + 1 && ab[diffs[0]] == bb[diffs[1]] && ab[diffs[1]] == bb[diffs[0]];
+        }
+        let (shorter, longer) = if la < lb { (ab, bb) } else { (bb, ab) };
+        let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
+        while i < shorter.len() && j < longer.len() {
+            if shorter[i] == longer[j] {
+                i += 1;
+                j += 1;
+            } else {
+                if skipped {
+                    return false;
+                }
+                skipped = true;
+                j += 1;
+            }
+        }
+        true
+    }
+
+    fn is_likely_command_typo(word: &str) -> bool {
+        if word.len() < 3 || word.len() > 14 {
+            return false;
+        }
+        const SAFE_NL_WORDS: &[&str] = &[
+            "mem", "use", "get", "see", "all", "any", "how", "who", "why", "can", "did", "has", "was",
+            "are", "not", "out", "too", "top", "big", "old", "new", "fix", "add", "run", "try", "log",
+            "ram", "cpu", "net", "dir", "shi", "zhe", "kan", "cha", "mei", "you", "gao", "man",
+        ];
+        if SAFE_NL_WORDS.contains(&word) {
+            return false;
+        }
+        const TYPO_GUARD: &[&str] = &[
+            "git", "docker", "kubectl", "systemctl", "journalctl", "python", "python3", "node", "npm",
+            "pnpm", "yarn", "cargo", "curl", "wget", "grep", "find", "tail", "head", "mkdir", "chmod",
+            "chown", "rsync", "ping", "ssh", "scp", "tar", "unzip", "apt", "dnf", "yum", "brew", "vim",
+            "nvim", "nano", "tmux", "mysql", "psql", "nginx", "redis", "helm", "terraform", "ansible",
+        ];
+        TYPO_GUARD.iter().any(|&bin| Self::is_edit_distance_one(word, bin))
     }
 
     /// Evaluates command risk level (Safe, Warning, Critical)
@@ -1283,29 +1493,56 @@ impl AiEngine {
                 if is_win { "Windows PowerShell" } else { "Linux Bash" }.to_string()
             }
         };
-        let is_network_device = shell_name.to_lowercase().contains("network")
-            || shell_name.to_lowercase().contains("switch")
-            || shell_name.to_lowercase().contains("router")
-            || shell_name.to_lowercase().contains("telnet")
-            || shell_name.to_lowercase().contains("serial")
-            || shell_name.to_lowercase().contains("comware")
-            || shell_name.to_lowercase().contains("cisco");
-        let is_target_linux = !is_network_device && (shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash"));
+        let shell_lower = shell_name.to_lowercase();
+        let is_network_device = shell_lower.contains("network")
+            || shell_lower.contains("switch")
+            || shell_lower.contains("router")
+            || shell_lower.contains("telnet")
+            || shell_lower.contains("serial")
+            || shell_lower.contains("comware")
+            || shell_lower.contains("cisco");
+        let is_sql_repl = shell_lower.contains("mysql")
+            || shell_lower.contains("postgresql")
+            || shell_lower.contains("psql")
+            || shell_lower.contains("sqlite")
+            || shell_lower.contains("sql interactive");
+        let is_redis_repl = shell_lower.contains("redis");
+        let is_mongo_repl = shell_lower.contains("mongodb") || shell_lower.contains("mongosh");
+        let is_target_linux = !is_network_device
+            && !is_sql_repl
+            && !is_redis_repl
+            && !is_mongo_repl
+            && (shell_lower.contains("linux")
+                || shell_lower.contains("bash")
+                || shell_lower.contains("container")
+                || shell_lower.contains("pod"));
 
         let is_en = language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
 
         let env_rules = if is_en {
-            if is_network_device {
+            if is_sql_repl {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside an interactive SQL Database CLI (`mysql>` / `psql` / `sqlite3`)! You MUST generate a valid SQL statement or database CLI meta-command (such as `SHOW FULL PROCESSLIST;`, `SELECT ...;`, `\\dt`), NOT Linux Bash or PowerShell commands!"
+            } else if is_redis_repl {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `redis-cli`! You MUST generate a valid Redis command (such as `INFO memory`, `CLIENT LIST`, `SLOWLOG GET 10`, `DBSIZE`), NOT Linux Bash or PowerShell commands!"
+            } else if is_mongo_repl {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `mongosh` / MongoDB Shell! Generate a valid MongoDB shell expression (such as `db.stats()`, `show dbs`, `db.currentOp()`), NOT OS shell commands!"
+            } else if is_network_device {
                 "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI (H3C Comware / Huawei VRP / Cisco IOS)! You MUST generate standard Network Device CLI commands (such as `display current-configuration`, `display version`, `display this`, `display interface brief`, `display ip routing-table`, `system-view`, `undo ...`). Strictly DO NOT generate Linux Bash commands (such as uname, cat, ls, ps) or Windows PowerShell commands!"
             } else if is_target_linux {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux! You MUST generate standard Linux Bash commands (e.g., `free -h`, `ps aux`, `df -h`). Strictly DO NOT generate any Windows PowerShell commands (such as Get-CimInstance, Get-Process, etc.)!"
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux (or Linux Container Shell)! You MUST generate standard Linux Bash/POSIX sh commands (e.g., `free -h`, `ps aux`, `df -h`). Strictly DO NOT generate any Windows PowerShell commands (such as Get-CimInstance, Get-Process, etc.)!"
             } else {
                 "【ENVIRONMENT NOTE】: Current execution environment is Windows. Prefer clean, native PowerShell commands."
             }
+        } else if is_sql_repl {
+            "【极端重要子终端环境限制】：用户当前正处于交互式 SQL 数据库命令行内部（如 `mysql>` / `psql` / `sqlite3`）！你必须且只能生成可直接在该数据库提示符下执行的标准 SQL 语句或数据库元命令（如 `SHOW FULL PROCESSLIST;`、`SELECT ...;`、`\\dt` 等），绝对严禁生成 Linux Bash 或 PowerShell 宿主系统命令！"
+        } else if is_redis_repl {
+            "【极端重要子终端环境限制】：用户当前正处于 `redis-cli` 交互终端内部！你必须且只能生成原生 Redis 指令（如 `INFO memory`、`CLIENT LIST`、`SLOWLOG GET 10`、`SCAN 0 MATCH * COUNT 20`），严禁生成操作系统 Shell 命令！"
+        } else if is_mongo_repl {
+            "【极端重要子终端环境限制】：用户当前正处于 `mongosh` / MongoDB 交互 Shell 内部！请仅生成合法的 MongoDB Shell 表达式（如 `db.stats()`、`show dbs`、`db.currentOp()`），严禁生成操作系统 Shell 命令！"
         } else if is_network_device {
             "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面（H3C Comware / 华为 VRP / 思科 Cisco IOS 等）！你必须且只能生成标准网络设备 CLI 命令（例如：查看配置使用 display current-configuration，查看版本使用 display version，查看当前视图使用 display this，查看接口使用 display interface brief，查看路由表使用 display ip routing-table，进入系统视图使用 system-view，撤销配置使用 undo 等），绝对严禁生成任何 Linux Bash 命令（如 uname, cat, ls, ps 等）或 Windows PowerShell 命令！"
         } else if is_target_linux {
-            "【极端重要环境限制】：当前执行环境为 Linux 系统！你必须且只能生成标准 Linux Bash 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
+            "【极端重要环境限制】：当前执行环境为 Linux 系统（或容器内部 Shell）！你必须且只能生成标准 Linux Bash / sh 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
         } else {
             "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。"
         };
@@ -1666,10 +1903,12 @@ Important guidelines:
         ))
     }
 
-    /// Executes an approved terminal command on the active session for AI Copilot.
-    /// Routes Serial and Telnet commands through the active `DeviceSessionManager` / `RawSerialManager`
-    /// actor so exclusive OS serial-port handles (`COMx`) and authenticated switch sessions are shared cleanly.
-    async fn execute_copilot_terminal_command(
+    /// Executes an approved terminal command on the active session for AI Copilot or Inbound MCP Server.
+    /// - If the target session currently has an active foreground sub-CLI/subshell PTY (`docker exec -it`,
+    ///   `mysql>`, `psql`, `redis-cli`, `su`, nested `ssh`), taps directly into that live PTY!
+    /// - Routes Serial and Telnet commands through the active `DeviceSessionManager` / `RawSerialManager`
+    ///   actor so exclusive OS serial-port handles (`COMx`) and authenticated switch sessions are shared cleanly.
+    pub async fn execute_copilot_terminal_command(
         app: Option<&tauri::AppHandle>,
         session_context: Option<&crate::remote::RemoteSessionConfig>,
         command: &str,
@@ -1679,6 +1918,17 @@ Important guidelines:
         let cmd_owned = command.to_string();
 
         if let Some(sess) = session_context {
+            // Check if the operator is currently inside a foreground sub-CLI / subshell PTY
+            if matches!(sess.session_type.as_str(), "ssh" | "local" | "") {
+                if let Some(app_handle) = app {
+                    if let Some(pty_mgr) = app_handle.try_state::<crate::pty::PtyManager>() {
+                        if let Some(fg_pty_id) = pty_mgr.resolve_foreground_pty_id(&sess.id) {
+                            return pty_mgr.execute_command_tap(&fg_pty_id, &cmd_owned).await;
+                        }
+                    }
+                }
+            }
+
             match sess.session_type.as_str() {
                 "ssh" => {
                     let s_owned = sess.clone();
@@ -3385,10 +3635,31 @@ mod tests {
         assert!(!AiEngine::is_ai_intent("where node"));
         assert!(!AiEngine::is_ai_intent("netstat -ano"));
         assert!(!AiEngine::is_ai_intent("git commit -m \"add feature\""));
-        // Commands with payloads or UTF-8 args must not trigger AI intent
+        // Commands with payloads, Chinese quotes, PowerShell cmdlets, SQL, and modern DevOps CLIs must NOT trigger AI intent
         assert!(!AiEngine::is_ai_intent("curl --request POST --data '{\"content\": \"写一篇文章\"}'"));
         assert!(!AiEngine::is_ai_intent("grep \"错误\" /var/log/messages"));
         assert!(!AiEngine::is_ai_intent("cat \"测试说明.txt\""));
+        assert!(!AiEngine::is_ai_intent("git commit -m \"修复登录接口超时\""));
+        assert!(!AiEngine::is_ai_intent("echo \"how to use git?\""));
+        assert!(!AiEngine::is_ai_intent("mkdir 备份目录"));
+        assert!(!AiEngine::is_ai_intent("description 核心上联口"));
+        assert!(!AiEngine::is_ai_intent("pm2 restart api-gateway"));
+        assert!(!AiEngine::is_ai_intent("Get-Service sshd"));
+        assert!(!AiEngine::is_ai_intent("EXPLAIN SELECT * FROM users WHERE id = 1;"));
+        // English troubleshooting complaints starting with binary names MUST trigger AI intent
+        assert!(AiEngine::is_ai_intent("docker container keeps restarting"));
+        assert!(AiEngine::is_ai_intent("ssh connection timed out"));
+        // Short English & Pinyin queries from real user sessions MUST trigger AI intent
+        assert!(AiEngine::is_ai_intent("mem use"));
+        assert!(AiEngine::is_ai_intent("memory use"));
+        assert!(AiEngine::is_ai_intent("zhe shi shenme"));
+        assert!(AiEngine::is_ai_intent("cha kan nei cun"));
+        assert!(AiEngine::is_ai_intent("chongqi nginx"));
+        assert!(AiEngine::is_ai_intent("is nginx running"));
+        assert!(AiEngine::is_ai_intent("server slow"));
+        // Obvious 1-edit CLI typos must remain CLI (not trigger LLM)
+        assert!(!AiEngine::is_ai_intent("gti status"));
+        assert!(!AiEngine::is_ai_intent("dockre ps"));
     }
 
     #[test]

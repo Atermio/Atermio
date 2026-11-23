@@ -87,7 +87,41 @@ html, body, #root {
   color: #64748b !important;
 }
 .theme-light-mode .text-slate-500 {
-  color: #94a3b8 !important;
+  color: #64748b !important;
+}
+/* High-contrast terminal & syntax highlighting color adaptation in light themes */
+.theme-light-mode .text-cyan-300,
+.theme-light-mode .text-cyan-400 {
+  color: #0e7490 !important;
+}
+.theme-light-mode .text-sky-200,
+.theme-light-mode .text-sky-300,
+.theme-light-mode .text-sky-400 {
+  color: #0369a1 !important;
+}
+.theme-light-mode .text-emerald-300,
+.theme-light-mode .text-emerald-400 {
+  color: #047857 !important;
+}
+.theme-light-mode .text-teal-300 {
+  color: #0f766e !important;
+}
+.theme-light-mode .text-amber-200,
+.theme-light-mode .text-amber-300,
+.theme-light-mode .text-amber-400 {
+  color: #b45309 !important;
+}
+.theme-light-mode .text-rose-300,
+.theme-light-mode .text-rose-400 {
+  color: #be123c !important;
+}
+.theme-light-mode .text-purple-300,
+.theme-light-mode .text-purple-400 {
+  color: #7e22ce !important;
+}
+.theme-light-mode .text-indigo-200,
+.theme-light-mode .text-indigo-300 {
+  color: #4338ca !important;
 }
 .theme-light-mode .border-slate-800,
 .theme-light-mode .border-slate-800\/80,

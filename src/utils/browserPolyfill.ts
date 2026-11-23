@@ -43,6 +43,18 @@ if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
         case 'check_ssh_session_is_switch':
           return args?.sessionId?.includes('switch') || args?.sessionId?.includes('telnet') || false;
 
+        case 'open_path_in_os':
+          return {};
+
+        case 'pick_local_save_path':
+          return 'C:/AITerminal/backups/' + (args?.defaultName || 'backup.aiterm');
+
+        case 'save_local_text_file':
+          return args?.path || 'C:/AITerminal/backups/backup.aiterm';
+
+        case 'read_local_text_file':
+          return '{}';
+
         case 'get_default_log_dir':
           return 'C:\\AITerminal\\logs';
 

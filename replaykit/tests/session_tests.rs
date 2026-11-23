@@ -667,4 +667,38 @@ fn raw_question_mark_help_preserves_multipage_pager_states_and_prompt_return() {
     assert!(o.replay.finish().is_clean());
 }
 
+#[test]
+fn cisco_serial_enable_exit_wakes_press_return_to_user_prompt() {
+    let fx = fixture(
+        r#"
+ {"t":0,"dir":"rx","text":"Switch#"},
+ {"t":100,"dir":"tx","text":"exit\r"},
+ {"t":130,"dir":"rx","text":"exit\r\n\r\nSwitch con0 is now available\r\n\r\nPress RETURN to get started."},
+ {"t":300,"dir":"tx","text":"\r"},
+ {"t":340,"dir":"rx","text":"\r\nSwitch>"}"#,
+    );
+    let mut cfg = SessionConfig::new(VendorProfile::cisco());
+    cfg.quiet_ms = 30;
+    cfg.flush_ms = 20;
+    cfg.ask_settle_ms = 20;
+    let o = run(
+        &fx,
+        ChunkSpec::Recorded,
+        strict(),
+        cfg,
+        vec![(100, run_cmd(1, "exit"))],
+        vec![answer(1, "")],
+    );
+    assert!(o.events.iter().any(|e| matches!(e, Event::NeedInput { id: 1, state: ScreenState::AnyKey })));
+    assert_eq!(done(&o.events, 1).1.as_deref(), Some("Switch>"));
+    assert!(
+        o.events.iter().any(|e| matches!(
+            e,
+            Event::Done { id: 1, end_prompt: Some(p), outcome: replaykit::session::Outcome::Completed, .. } if p == "Switch>"
+        )),
+        "after answering AnyKey with RETURN, Cisco enable exit must land cleanly on Switch>"
+    );
+    assert!(o.replay.finish().is_clean());
+}
+
 

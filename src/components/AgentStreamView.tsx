@@ -3,8 +3,15 @@ import { Session, AiConfig, AiSuggestion, AiAttachment, AiSkill, ExecutionReview
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
 import { TerminalContextMenu } from './TerminalContextMenu';
-import { isAiIntent } from '../utils/aiIntent';
+import { isAiIntent, detectSubCliKind, detectSubCliEnvironmentLabel } from '../utils/aiIntent';
+import {
+  suggestCommandFix,
+  computeGhostSuggestion,
+  computeInlineTypoHint,
+  CommandFixSuggestion,
+} from '../utils/commandCorrector';
 import { colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine, stripTerminalEscapes, isPagerMarker } from '../utils/terminalColorizer';
+import { highlightShellCommand } from '../utils/codeHighlighter';
 import { isSubshellCommand, isFullscreenTuiCommand, isInteractiveCommand, isRequiresTtyOutput, rememberInteractiveCommand } from '../utils/interactiveCommands';
 import { InteractiveTerminal } from './InteractiveTerminal';
 import { TerminalFlowBlock } from './TerminalFlowBlock';
@@ -19,8 +26,11 @@ import { getKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode
 import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 
-// Prompt and password detection regexes for native subshell integration
-const PROMPT_REGEX = /(?:(?:\([a-zA-Z0-9_.-]+\)\s*)?(?:\[[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[^\]]*\][#$]|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$\r\n]*[#$]|<[a-zA-Z0-9_.-]+>|\[[a-zA-Z0-9_.-]+\][#$>](?:\s|$)|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[#$]|\bbash-[0-9.]+#[ ]?|\bsh-[0-9.]+#[ ]?))/;
+// Anchored trailing-line prompt detection regex for native subshell integration:
+// Supports CentOS/RHEL `[user@host dir]#`, Debian/Ubuntu/Docker `user@host:dir$`, Zsh/Starship `➜` / `❯` / `%`,
+// Network switches `<SW>` / `[SW]` (strictly whole-line anchored so XML tags like `<error>` never false-match!),
+// and DB REPL prompts (`mysql>`, `postgres=#`, `127.0.0.1:6379>`).
+const TRAILING_PROMPT_REGEX = /^(?:(?:\([a-zA-Z0-9_.-]+\)\s*)?(?:\[[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[^\]]*\][#$%]|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$\r\n]*[#$%]|<[a-zA-Z0-9_.-]+>|\[[a-zA-Z0-9_.-]+\][#$>]?|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[#$%]|bash-[0-9.]+[#$]|sh-[0-9.]+[#$]|(?:➜|❯)\s*[^\r\n]{0,40}|(?:mysql|mariadb|postgres|sqlite|redis|mongo|mongosh)[^>\r\n]*[>#]|[a-zA-Z0-9_.-]+:[0-9]+>))\s*$/i;
 const PASSWORD_PROMPT_REGEX = /(?:password|密码|passcode|passphrase|\[sudo\] password for [^:]+)[：:]\s*$/i;
 const CONFIRM_PROMPT_REGEX = /(?:\(yes\/no(?:\/\[fingerprint\])?\)\?|\[y\/n\]\??)\s*$/i;
 
@@ -288,6 +298,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const isTabFetchingRef = useRef<boolean>(false);
   const pendingDoubleTabRef = useRef<boolean>(false);
   const [isInputFocused, setIsInputFocused] = useState<boolean>(true);
+  // Deterministic one-click / Alt+Enter intent route override ('auto' | 'force_cli' | 'force_ai')
+  const [intentRouteOverride, setIntentRouteOverride] = useState<'auto' | 'force_cli' | 'force_ai'>('auto');
+  const [interactivePromptLabel, setInteractivePromptLabel] = useState<string>('');
 
   // Deduplicate SIGINT ^C indicator in terminal output
   const appendCtrlC = (currentText: string | undefined): string => {
@@ -862,6 +875,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return { type: 'username' as const, prompt: lastLine };
     }
 
+    // Any-key / Press RETURN wakeup prompts (e.g. Cisco console "Press RETURN to get started.")
+    if (
+      !lastLine.startsWith('%') &&
+      (lower.includes('press return') || lower.includes('press enter') || lower.includes('press any key'))
+    ) {
+      return { type: 'text' as const, prompt: lastLine };
+    }
+
     // Explicit interactive query prompts ending with ':', '：', or containing bracketed defaults like [flash:/startup.cfg]
     if (
       lastLine.endsWith(':') ||
@@ -1032,9 +1053,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     if (session.id && isSwitch) {
       try {
-        if (blockId) {
-          invoke('cancel_system_command', { executionId: blockId }).catch(() => {});
-        }
         await invoke('send_telnet_input', { sessionId: session.id, input: 'PAGER_STOP' });
       } catch (err) {
         console.warn('Stop pager error:', err);
@@ -1136,6 +1154,94 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [activeTabCandidates, setActiveTabCandidates] = useState<string[]>([]);
   const [selectedCandidateIndex, setSelectedCandidateIndex] = useState<number>(-1);
 
+  // Shared live intent route + conflict-free Ghost-Text autocomplete + pre-execution typo hint
+  const liveWillUseAi = useMemo(() => {
+    const trimmedLive = input.trim();
+    if (!isAgentActive || !trimmedLive) return false;
+    const activeSubCliLive = detectSubCliKind(
+      activeSubshellRef.current?.command || '',
+      activeSubshellRef.current?.prompt || ''
+    );
+    const { skill: liveSkill } = resolveSlashSkillFromInput(trimmedLive, savedSkills);
+    const explicitAiLive =
+      /^[@\/]ai(?:\s|$)/i.test(trimmedLive) ||
+      /^\?\s+/i.test(trimmedLive) ||
+      Boolean(liveSkill) ||
+      pendingAttachments.length > 0;
+    if (explicitAiLive) return true;
+    if (intentRouteOverride === 'force_ai') return true;
+    if (intentRouteOverride === 'force_cli') return false;
+    return isAiIntent(trimmedLive, session.type, isSwitch, activeSubCliLive);
+  }, [input, isAgentActive, savedSkills, pendingAttachments.length, intentRouteOverride, session.type, isSwitch]);
+
+  const ghostSuggestion = useMemo(() => {
+    if (
+      liveWillUseAi ||
+      isInputDisabled ||
+      activeTabCandidates.length > 0 ||
+      loginPromptStage !== 'idle' ||
+      isSubshellPasswordPrompt ||
+      Boolean(subshellConfirmPrompt) ||
+      isInteractivePromptWaiting ||
+      isPagerActive
+    ) {
+      return null;
+    }
+    return computeGhostSuggestion(input, historyRef.current, isSwitch);
+  }, [
+    input,
+    liveWillUseAi,
+    isInputDisabled,
+    activeTabCandidates.length,
+    loginPromptStage,
+    isSubshellPasswordPrompt,
+    subshellConfirmPrompt,
+    isInteractivePromptWaiting,
+    isPagerActive,
+    isSwitch,
+    blocks.length,
+  ]);
+
+  const inlineTypoHint = useMemo(() => {
+    if (
+      liveWillUseAi ||
+      ghostSuggestion ||
+      isInputDisabled ||
+      loginPromptStage !== 'idle' ||
+      isSubshellPasswordPrompt ||
+      Boolean(subshellConfirmPrompt) ||
+      isInteractivePromptWaiting ||
+      isPagerActive
+    ) {
+      return null;
+    }
+    return computeInlineTypoHint(input, isSwitch);
+  }, [
+    input,
+    liveWillUseAi,
+    ghostSuggestion,
+    isInputDisabled,
+    loginPromptStage,
+    isSubshellPasswordPrompt,
+    subshellConfirmPrompt,
+    isInteractivePromptWaiting,
+    isPagerActive,
+    isSwitch,
+  ]);
+
+  const formatFixReason = useCallback(
+    (fix: CommandFixSuggestion): string => {
+      let text = t(fix.reasonKey as any);
+      if (fix.reasonParams) {
+        for (const [k, v] of Object.entries(fix.reasonParams)) {
+          text = text.replace(`{${k}}`, v);
+        }
+      }
+      return text;
+    },
+    [t]
+  );
+
   // Context Menu state
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
 
@@ -1162,24 +1268,46 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // Identify current terminal target environment and pass to LLM to prevent misidentification
+  // Identify current terminal target environment (including active nested subshell / container / DB REPL)
   const getEnvironmentDescription = (): string => {
-    if (session.type === 'ssh') {
-      const u = runtimeUser || session.user || 'root';
-      return `Linux / Unix Server (Bash/sh, Remote SSH Host: ${session.host || '127.0.0.1'}:${session.port || 22}, User: ${u})`;
+    const baseEnv = (() => {
+      if (session.type === 'ssh') {
+        const u = runtimeUser || session.user || 'root';
+        return `Linux / Unix Server (Bash/sh, Remote SSH Host: ${session.host || '127.0.0.1'}:${session.port || 22}, User: ${u})`;
+      }
+      if (session.type === 'telnet') {
+        const p = (remoteHostname || session.host || '127.0.0.1').trim();
+        return `Network Appliance / Switch Console (Telnet, CLI: H3C Comware / Huawei VRP / Cisco IOS, Remote Host: ${session.host || '127.0.0.1'}:${session.port || 23}, Device Prompt: ${p})`;
+      }
+      if (session.type === 'serial') {
+        return `Hardware Device Console (Serial COM Port: ${session.serialPort || 'COM1'}, Baud: ${session.baudRate || 9600})`;
+      }
+      const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent);
+      if (isWindows) {
+        return 'Windows 11 (PowerShell UTF-8)';
+      }
+      return 'Linux / macOS (Bash/Zsh)';
+    })();
+
+    if (activeInteractiveSession) {
+      const kind = detectSubCliKind(activeInteractiveSession.command, interactivePromptLabel);
+      const subLabel = detectSubCliEnvironmentLabel(
+        kind,
+        activeInteractiveSession.command,
+        interactivePromptLabel
+      );
+      if (subLabel) return `${subLabel} (Host: ${baseEnv})`;
     }
-    if (session.type === 'telnet') {
-      const p = (remoteHostname || session.host || '127.0.0.1').trim();
-      return `Network Appliance / Switch Console (Telnet, CLI: H3C Comware / Huawei VRP / Cisco IOS, Remote Host: ${session.host || '127.0.0.1'}:${session.port || 23}, Device Prompt: ${p})`;
+    if (activeSubshellRef.current) {
+      const kind = detectSubCliKind(activeSubshellRef.current.command, activeSubshellRef.current.prompt);
+      const subLabel = detectSubCliEnvironmentLabel(
+        kind,
+        activeSubshellRef.current.command,
+        activeSubshellRef.current.prompt
+      );
+      if (subLabel) return `${subLabel} (Host: ${baseEnv})`;
     }
-    if (session.type === 'serial') {
-      return `Hardware Device Console (Serial COM Port: ${session.serialPort || 'COM1'}, Baud: ${session.baudRate || 9600})`;
-    }
-    const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent);
-    if (isWindows) {
-      return 'Windows 11 (PowerShell UTF-8)';
-    }
-    return 'Linux / macOS (Bash/Zsh)';
+    return baseEnv;
   };
 
   useEffect(() => {
@@ -2203,11 +2331,32 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // Calculate character columns from viewport width and set COLUMNS env for aligned output
+  // Measure real rendered monospace glyph width via Canvas to align COLUMNS accurately with xterm
+  const measuredCharWidthRef = useRef<number | null>(null);
   const calculateTermCols = (): number => {
     if (scrollContainerRef.current) {
-      const widthPx = scrollContainerRef.current.clientWidth - 32;
-      const cols = Math.floor(widthPx / 7.8);
+      const style = window.getComputedStyle(scrollContainerRef.current);
+      const padLeft = parseFloat(style.paddingLeft || '16') || 16;
+      const padRight = parseFloat(style.paddingRight || '16') || 16;
+      const widthPx = scrollContainerRef.current.clientWidth - padLeft - padRight;
+      let charW = measuredCharWidthRef.current;
+      if (!charW && typeof document !== 'undefined') {
+        try {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            const fontSize = style.fontSize || '12px';
+            const fontFamily = style.fontFamily || 'monospace';
+            ctx.font = `${fontSize} ${fontFamily}`;
+            const w = ctx.measureText('MMMMMMMMMM').width / 10;
+            if (w >= 5 && w <= 16) {
+              charW = w;
+              measuredCharWidthRef.current = w;
+            }
+          }
+        } catch {}
+      }
+      const cols = Math.floor(widthPx / (charW || 7.2));
       if (cols >= 40 && cols <= 500) {
         return cols;
       }
@@ -2215,10 +2364,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return 120;
   };
 
-  // Handle exit of full-screen interactive programs (top, watch, vim, htop, etc.)
-  const handleInteractiveExit = (exitCode: number, transcript: string) => {
+  // Handle exit of interactive PTY sessions:
+  // - Full-screen alternate-screen TUIs (vim, top, htop, less): discard redraw frames (keep errors only)
+  // - Line-oriented REPLs & container shells (mysql, psql, redis-cli, python, docker exec -it):
+  //   preserve cleaned normal-buffer transcript as a stream output block so results remain visible & searchable!
+  const handleInteractiveExit = (exitCode: number, transcript: string, usedAltScreen: boolean = true) => {
     const sess = activeInteractiveSession;
     setActiveInteractiveSession(null);
+    setInteractivePromptLabel('');
+    bufferReaderRef.current = null;
     setIsInteractivePasswordPrompt(false);
     setIsSubshellPasswordPrompt(false);
     runningExecutionIdRef.current = null;
@@ -2244,11 +2398,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
     }
 
-    // Only append an output block if there was an actual launch error
-    // Never dump raw TUI redraw frames, ANSI cursor positioning codes, or cursor shape sequences into stream blocks
     const isLaunchError =
       cleanTranscript.startsWith('[Error launching interactive session:') ||
       (exitCode !== 0 && cleanTranscript.length > 0 && cleanTranscript.length < 300 && !cleanTranscript.includes('\x1b') && !cleanTranscript.includes('[>'));
+
     if (isLaunchError) {
       setBlocks((prev) => [
         ...prev,
@@ -2266,6 +2419,30 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           },
         },
       ]);
+    } else if (!usedAltScreen && cleanTranscript.length > 0 && sess?.command) {
+      // Preserve line-oriented REPL / container session output (mysql, psql, redis-cli, docker exec -it)
+      // Remove leading initialHistory echo if duplicated
+      const finalLines = cleanTranscript.split('\n');
+      const trimmedTail = finalLines.slice(-250).join('\n').trim();
+      if (trimmedTail) {
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `repl-out-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: sess.command,
+              promptPrefix: sess.promptPrefix || getFormattedPrompt(),
+              output: trimmedTail,
+              status: exitCode === 0 ? 'success' : 'error',
+              exitCode,
+              duration: 0,
+              isWelcome: false,
+            },
+          },
+        ]);
+      }
     }
 
     scrollToBottom(true);
@@ -2681,8 +2858,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // 3. Prompt match detection
-    const promptMatch = cleanChunk.match(PROMPT_REGEX);
+    // 3. Prompt match detection: ONLY inspect the final trailing line (when chunk does NOT end with newline)
+    // so XML/HTML tags like `<error>` or `<configuration>` mid-output NEVER falsely terminate a subshell command!
+    const trailingLine = !cleanChunk.endsWith('\n')
+      ? cleanChunk.split(/\r?\n/).pop()?.trim() || ''
+      : '';
+    const promptMatch = trailingLine ? trailingLine.match(TRAILING_PROMPT_REGEX) : null;
     if (promptMatch) {
       const newPrompt = promptMatch[0].trim();
       setSubshellConfirmPrompt(null);
@@ -2774,7 +2955,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     subshellUnlistenersRef.current.forEach((u) => u());
     subshellUnlistenersRef.current = [];
 
-    const ptyId = `pty-sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const ptyId = `pty-sub-${session.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const outputBlockId = `output-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     startupBlockIdRef.current = outputBlockId;
     isSubshellStartingRef.current = true;
@@ -2885,7 +3066,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
    */
   const launchInteractivePty = (actualCmd: string) => {
     rememberInteractiveCommand(actualCmd);
-    const ptyId = `pty-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const ptyId = `pty-fg-${session.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     runningExecutionIdRef.current = ptyId;
     setIsExecuting(true);
     setShowPendingBar(false);
@@ -3087,14 +3268,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     // 2. Check if subshell command (su, sudo -i, ssh host): launch persistent background PTY in stream view
-    if (isSubshellCommand(actualCmd, session.type)) {
+    // Never hijack network switch CLI commands (e.g. `more startup.cfg`, `telnet`, `ftp`) into a local Linux PTY
+    if (!isSwitch && isSubshellCommand(actualCmd, session.type)) {
       startSubshell(actualCmd, getFormattedPrompt());
       return;
     }
 
     // 3. Check if full-screen interactive TUI program (top, htop, watch, vim, nano, claude, python, etc.): launch native full-screen PTY
     const isZmodem = /^(rz|sz|rc|zc)\b/i.test(actualCmd.trim());
-    if (isZmodem || isFullscreenTuiCommand(actualCmd, session.type) || isInteractiveCommand(actualCmd, session.type)) {
+    if (!isSwitch && (isZmodem || isFullscreenTuiCommand(actualCmd, session.type) || isInteractiveCommand(actualCmd, session.type))) {
       launchInteractivePty(actualCmd);
       return;
     }
@@ -3160,6 +3342,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (!res.hostname.includes('@') && (res.hostname.includes('>') || res.hostname.includes(']') || res.hostname.endsWith('#'))) {
           setIsRemoteSwitch(true);
         }
+      }
+
+      // Clean device-initiated logout/quit at top-level view (e.g. `<SW> quit` or `Switch> exit`):
+      // Close the session gracefully instead of displaying a connection-dropped error banner.
+      if (res.stderr === '__AITERMINAL_SESSION_EXITED__') {
+        isCancellingRef.current = false;
+        setShowPendingBar(false);
+        setBlocks((prev) => prev.filter((b) => b.id !== outputBlockId));
+        if (onCloseSession) {
+          onCloseSession();
+        }
+        return;
       }
 
       // If cancelled by user, preserve all streamed output (including ping summary on SIGINT) with ^C mark
@@ -3279,6 +3473,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
 
+      // Compute zero-latency Layer 1 `thefuck`-style command fix suggestion on errors
+      const quickFix = suggestCommandFix(command, cleanOutput, res.exit_code, {
+        isSwitch,
+        sessionType: session.type,
+        history: historyRef.current,
+      });
+
       // Update command output result
       setBlocks((prev) =>
         prev.map((b) => {
@@ -3292,6 +3493,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               status: res.exit_code === 0 ? 'success' : 'error',
               exitCode: res.exit_code,
               durationMs: res.duration_ms,
+              quickFix,
             },
           };
         })
@@ -3975,8 +4177,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     }
 
-    // Standard terminal exit or logout command
-    if (/^(exit|logout)\b/i.test(raw)) {
+    // Standard terminal exit or logout command (for non-switch shells only;
+    // network switches must always forward exit/logout/quit to step back CLI views hierarchically)
+    if (!isSwitch && /^(exit|logout)\b/i.test(raw)) {
       setInput('');
       setActiveTabCandidates([]);
       if (historyRef.current[historyRef.current.length - 1] !== raw) {
@@ -3998,6 +4201,156 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       historyIndexRef.current = historyRef.current.length;
       handleClearHistory();
+      return;
+    }
+
+    // `thefuck`-style instant command correction (`fuck` / `fix` bare command)
+    if (/^(?:fuck|fix)$/i.test(raw) && !activeSubshellRef.current) {
+      setInput('');
+      setActiveTabCandidates([]);
+      const fixPromptId = `fix-prompt-${Date.now()}`;
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: fixPromptId,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: raw,
+            promptPrefix: promptSnapshot,
+            isAiIntent: false,
+          },
+        },
+      ]);
+
+      const lastFailed = [...blocks]
+        .reverse()
+        .find(
+          (b) =>
+            b.type === 'command_output' &&
+            Boolean(b.data.command?.trim()) &&
+            !/^(?:fuck|fix)$/i.test(String(b.data.command || '').trim()) &&
+            (b.data.status === 'error' || Boolean(b.data.quickFix))
+        );
+
+      if (!lastFailed) {
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `fix-info-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: raw,
+              output: t('fix_cmd_no_failed'),
+              status: 'info',
+            },
+          },
+        ]);
+        scrollToBottom(true);
+        return;
+      }
+
+      const failedCmd = String(lastFailed.data.command || '').trim();
+      const failedOut = String(lastFailed.data.output || '');
+      const failedEc = typeof lastFailed.data.exitCode === 'number' ? lastFailed.data.exitCode : 1;
+      const fix: CommandFixSuggestion | null =
+        lastFailed.data.quickFix ||
+        suggestCommandFix(failedCmd, failedOut, failedEc, {
+          isSwitch,
+          sessionType: session.type,
+          history: historyRef.current,
+        });
+
+      if (fix) {
+        const canAutoRun = fix.riskLevel === 'safe' && approvalMode !== 'manual';
+        if (canAutoRun) {
+          setBlocks((prev) =>
+            prev.map((b) =>
+              b.id === lastFailed.id ? { ...b, data: { ...b.data, quickFixApplied: true } } : b
+            )
+          );
+          setBlocks((prev) => [
+            ...prev,
+            {
+              id: `fix-applied-${Date.now()}`,
+              type: 'command_output',
+              timestamp: Date.now(),
+              data: {
+                command: raw,
+                output: t('fix_cmd_auto_applied')
+                  .replace('{from}', failedCmd)
+                  .replace('{to}', fix.correctedCommand),
+                status: 'info',
+              },
+            },
+          ]);
+          scrollToBottom(true);
+          if (isSwitch && fix.correctedCommand.endsWith('?')) {
+            handleSubmit(fix.correctedCommand, false);
+          } else {
+            setBlocks((prev) => [
+              ...prev,
+              {
+                id: `fix-exec-prompt-${Date.now()}`,
+                type: 'user_prompt',
+                timestamp: Date.now(),
+                data: {
+                  promptText: fix.correctedCommand,
+                  promptPrefix: promptSnapshot,
+                  isAiIntent: false,
+                },
+              },
+            ]);
+            executeCommand(fix.correctedCommand, '', false);
+          }
+        } else {
+          // Caution or manual approval mode: fill into input box for explicit operator confirmation
+          setInput(fix.correctedCommand);
+          const reviewMsg =
+            fix.riskLevel !== 'safe'
+              ? t('fix_cmd_risky_fill').replace('{cmd}', fix.correctedCommand)
+              : t('fix_cmd_manual_mode_fill').replace('{cmd}', fix.correctedCommand);
+          setBlocks((prev) => [
+            ...prev,
+            {
+              id: `fix-review-${Date.now()}`,
+              type: 'command_output',
+              timestamp: Date.now(),
+              data: {
+                command: raw,
+                output: reviewMsg,
+                status: 'info',
+              },
+            },
+          ]);
+          setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 20);
+          scrollToBottom(true);
+        }
+        return;
+      }
+
+      // Layer 2 fallback: escalate unrule-matched failure to AI diagnosis when AI is enabled
+      if (aiConfig.enabled) {
+        const diagQuery = t('ask_ai_diagnose_command_error').replace('{cmd}', failedCmd);
+        handleSubmit(diagQuery, true);
+        return;
+      }
+
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `fix-none-${Date.now()}`,
+          type: 'command_output',
+          timestamp: Date.now(),
+          data: {
+            command: raw,
+            output: t('fix_cmd_no_rule'),
+            status: 'info',
+          },
+        },
+      ]);
+      scrollToBottom(true);
       return;
     }
 
@@ -4024,9 +4377,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           },
         },
       ]);
-      // Only transmit a raw wakeup CR over Serial when no device prompt has been discovered yet;
-      // once the device prompt is active, advancing locally avoids echoing a redundant white prompt line.
-      if (session.type === 'serial' && !remoteHostname) {
+      // Transmit raw wakeup CR over Serial when no prompt has been discovered yet OR when
+      // the device console is sitting at a "Press RETURN to get started." / "con0 is now available" banner.
+      const lastBlockOut = (blocks[blocks.length - 1]?.data?.output || '').toLowerCase();
+      const needsSerialWakeup =
+        !remoteHostname ||
+        lastBlockOut.includes('press return') ||
+        lastBlockOut.includes('press any key') ||
+        lastBlockOut.includes('con0 is now available');
+      if (session.type === 'serial' && needsSerialWakeup) {
         invoke('send_telnet_input', { sessionId: session.id, input: '\r' }).catch(() => {});
       }
       scrollToBottom(true);
@@ -4062,11 +4421,26 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       savedSkills
     );
 
-    // Support @ai /ai, ?, /slash-skills, and pending multimodal attachments
+    // Support @ai /ai, ?, /slash-skills, pending multimodal attachments, and deterministic route override
+    const activeSubCliKind = detectSubCliKind(
+      activeSubshellRef.current?.command || '',
+      activeSubshellRef.current?.prompt || ''
+    );
     const isExplicitAi = /^[@\/]ai(?:\s|$)/i.test(raw) || /^\?\s+/i.test(raw) || Boolean(matchedSkill) || (isAgentActive && pendingAttachments.length > 0);
-    const hasChinese = /[\u4e00-\u9fa5]/.test(raw);
-    const isNaturalQuestion = isAgentActive && (hasChinese || isAiIntent(raw, session.type, isSwitch));
-    const isAi = forceAi || isExplicitAi || isNaturalQuestion;
+    const isNaturalQuestion = isAgentActive && isAiIntent(raw, session.type, isSwitch, activeSubCliKind);
+    const isAi =
+      forceAi ||
+      isExplicitAi ||
+      (intentRouteOverride === 'force_ai'
+        ? true
+        : intentRouteOverride === 'force_cli'
+        ? false
+        : isNaturalQuestion);
+    // Reset one-shot override after dispatching if user explicitly switched for this command? Keep sticky only until toggled;
+    // actually keeping `auto` intuitive: if user used Alt+Enter or clicked the pill, reset back to auto after submit so next normal command isn't trapped!
+    if (intentRouteOverride !== 'auto') {
+      setIntentRouteOverride('auto');
+    }
 
     // Network Switch (Telnet / Serial / Switch SSH) inquiry command ending with '?' or '？'
     // ONLY executed when it is NOT AI intent
@@ -4867,8 +5241,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       !e.altKey &&
       loginPromptStage === 'idle'
     ) {
-      const hasChinese = /[\u4e00-\u9fa5]/.test(input);
-      const isAi = hasChinese || isAiIntent(input, session.type, isSwitch);
+      const isAi =
+        intentRouteOverride === 'force_ai' ||
+        (intentRouteOverride !== 'force_cli' && isAiIntent(input, session.type, isSwitch));
       if (!isAi) {
         e.preventDefault();
         handleSwitchHelpPress();
@@ -4909,6 +5284,35 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     }
 
+    // Accept Fish/Zsh-style Ghost-Text inline autocomplete when pressing ArrowRight at end of input
+    if (
+      e.key === 'ArrowRight' &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      activeTabCandidates.length <= 1 &&
+      ghostSuggestion
+    ) {
+      const target = e.currentTarget as HTMLTextAreaElement;
+      const selStart = target.selectionStart ?? input.length;
+      const selEnd = target.selectionEnd ?? input.length;
+      if (selStart === input.length && selEnd === input.length) {
+        e.preventDefault();
+        setInput(ghostSuggestion.fullText);
+        setTimeout(() => {
+          if (inputRef.current) {
+            const len = ghostSuggestion.fullText.length;
+            inputRef.current.selectionStart = len;
+            inputRef.current.selectionEnd = len;
+            inputRef.current.style.height = 'auto';
+            inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 192)}px`;
+          }
+        }, 0);
+        return;
+      }
+    }
+
     if (e.key === 'Tab') {
       handleTabPress(e);
       return;
@@ -4924,6 +5328,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     if (e.key === 'Enter') {
+      if (e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && isAgentActive) {
+        // Alt+Enter: Cycle deterministic route override (Auto -> Force CLI -> Force AI -> Auto)
+        e.preventDefault();
+        setIntentRouteOverride((prev) =>
+          prev === 'auto' ? 'force_cli' : prev === 'force_cli' ? 'force_ai' : 'auto'
+        );
+        return;
+      }
       if (e.shiftKey) {
         // Shift+Enter: Insert newline for multiline natural language queries or scripts
         e.preventDefault();
@@ -5343,6 +5755,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           />
         ) : (
           <>
+            {/* Mirrored inline Ghost-Text autocomplete layer (strictly CLI-only, hidden in AI mode) */}
+            {ghostSuggestion && (
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 pointer-events-none select-none font-mono text-xs leading-relaxed whitespace-pre-wrap break-all overflow-hidden"
+              >
+                <span className="invisible">{input}</span>
+                <span className="text-slate-500/75">{ghostSuggestion.suffix}</span>
+                <span className="ml-1.5 inline-flex items-center px-1 py-0 rounded bg-slate-800/70 border border-slate-700/60 text-[9px] text-slate-400 font-sans align-middle">
+                  →
+                </span>
+              </div>
+            )}
             <textarea
               ref={inputRef as React.RefObject<HTMLTextAreaElement>}
               rows={1}
@@ -5378,7 +5803,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 setSelectedCandidateIndex(-1);
               }}
               onKeyDown={handleKeyDown}
-              className={`w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 ${
+              className={`relative z-[1] w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 ${
                 input === '' ? 'caret-transparent' : 'caret-cyan-400'
               } selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all ${
                 isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
@@ -5427,6 +5852,76 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </>
         )}
       </div>
+
+      {/* Pre-execution Inline Typo Correction Pill (e.g. `gti → git`, clickable 1-tap fix) */}
+      {inlineTypoHint && (
+        <button
+          type="button"
+          onMouseDown={(ev) => ev.preventDefault()}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            setInput(inlineTypoHint.correctedInput);
+            setTimeout(() => {
+              if (inputRef.current) {
+                const len = inlineTypoHint.correctedInput.length;
+                inputRef.current.selectionStart = len;
+                inputRef.current.selectionEnd = len;
+                inputRef.current.focus({ preventScroll: true });
+              }
+            }, 0);
+          }}
+          title={`${t('typo_hint_tip')} ${inlineTypoHint.suggestedToken}`}
+          className="flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-950/50 text-amber-300 hover:bg-amber-900/60 text-[10px] font-mono transition-all cursor-pointer select-none"
+        >
+          <Zap className="w-2.5 h-2.5 text-amber-400" />
+          <span>
+            {inlineTypoHint.typoToken} → {inlineTypoHint.suggestedToken}
+          </span>
+        </button>
+      )}
+
+      {/* Live Intent Route Preview Pill ([>_ CLI] / [✨ AI]) with 1-click & Alt+Enter override */}
+      {isAgentActive &&
+        input.trim().length > 0 &&
+        loginPromptStage === 'idle' &&
+        !isSubshellPasswordPrompt &&
+        !subshellConfirmPrompt &&
+        !isInteractivePromptWaiting &&
+        !isPagerActive && (() => {
+          const willUseAi = liveWillUseAi;
+          const label =
+            intentRouteOverride === 'force_ai'
+              ? t('intent_pill_override_ai')
+              : intentRouteOverride === 'force_cli'
+              ? t('intent_pill_override_cli')
+              : willUseAi
+              ? t('intent_pill_ai')
+              : t('intent_pill_cli');
+          return (
+            <button
+              type="button"
+              onMouseDown={(ev) => ev.preventDefault()}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                setIntentRouteOverride((prev) => {
+                  if (prev === 'auto') return willUseAi ? 'force_cli' : 'force_ai';
+                  if (prev === 'force_cli') return 'force_ai';
+                  return 'auto';
+                });
+                inputRef.current?.focus({ preventScroll: true });
+              }}
+              title={t('intent_pill_override_tip')}
+              className={`flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-sans font-medium transition-all cursor-pointer select-none ${
+                willUseAi
+                  ? 'bg-indigo-500/20 border-indigo-400/50 text-cyan-300 hover:bg-indigo-500/30'
+                  : 'bg-slate-800/80 border-slate-700/80 text-emerald-300 hover:bg-slate-700/80'
+              }`}
+            >
+              {willUseAi ? <Sparkles className="w-2.5 h-2.5" /> : <Terminal className="w-2.5 h-2.5" />}
+              <span>{label}</span>
+            </button>
+          );
+        })()}
     </div>
   );
 
@@ -5475,7 +5970,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               return (
                 <div key={block.id} className="pt-0.5 pb-0.5 font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">
                   <span className="text-emerald-400 font-semibold">{displayPrefix}</span>
-                  <span className="text-slate-100 font-medium">{block.data.promptText}</span>
+                  <span className="text-slate-100 font-medium">
+                    {block.data.isAiIntent
+                      ? block.data.promptText
+                      : highlightShellCommand(block.data.promptText || '')}
+                  </span>
                 </div>
               );
             }
@@ -5593,7 +6092,126 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                           </button>
                         </div>
                       )}
-                      {aiConfig.enabled && block.data.status === 'error' && Boolean(block.data.command?.trim()) && isCommandNotFoundOutput(block.data.output) && !isRequiresTtyOutput(block.data.output) && (
+                      {block.data.quickFix && !isRequiresTtyOutput(block.data.output) && (() => {
+                        const fix: CommandFixSuggestion = block.data.quickFix;
+                        const isRisky = fix.riskLevel === 'warning' || fix.riskLevel === 'critical';
+                        const applied = Boolean(block.data.quickFixApplied);
+                        return (
+                          <div
+                            className={`mt-1.5 mb-1 inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border text-xs ${
+                              fix.riskLevel === 'critical'
+                                ? 'bg-rose-950/40 border-rose-500/40'
+                                : fix.riskLevel === 'warning'
+                                ? 'bg-amber-950/40 border-amber-500/35'
+                                : 'bg-emerald-950/35 border-emerald-500/30'
+                            }`}
+                          >
+                            {isRisky ? (
+                              <ShieldAlert
+                                className={`w-3.5 h-3.5 flex-shrink-0 ${
+                                  fix.riskLevel === 'critical' ? 'text-rose-400' : 'text-amber-400'
+                                }`}
+                              />
+                            ) : (
+                              <Zap className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                            )}
+                            <span className="text-slate-300 font-sans">
+                              <span
+                                className={`font-medium mr-1.5 ${
+                                  fix.riskLevel === 'critical'
+                                    ? 'text-rose-300'
+                                    : fix.riskLevel === 'warning'
+                                    ? 'text-amber-300'
+                                    : 'text-emerald-300'
+                                }`}
+                              >
+                                {t('fix_bar_title')}:
+                              </span>
+                              {formatFixReason(fix)}
+                            </span>
+                            {isRisky && (
+                              <span
+                                className={`px-1.5 py-0.2 rounded text-[10px] font-sans font-medium border ${
+                                  fix.riskLevel === 'critical'
+                                    ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
+                                    : 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                                }`}
+                              >
+                                {t('fix_high_risk_badge')}
+                              </span>
+                            )}
+                            <code className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-700/70 font-mono text-[11px] text-cyan-300">
+                              {fix.correctedCommand}
+                            </code>
+                            <button
+                              type="button"
+                              disabled={applied || isExecuting}
+                              onClick={() => {
+                                setBlocks((prev) =>
+                                  prev.map((b) =>
+                                    b.id === block.id ? { ...b, data: { ...b.data, quickFixApplied: true } } : b
+                                  )
+                                );
+                                if (isSwitch && fix.correctedCommand.endsWith('?')) {
+                                  handleSubmit(fix.correctedCommand, false);
+                                } else {
+                                  setBlocks((prev) => [
+                                    ...prev,
+                                    {
+                                      id: `fix-run-prompt-${Date.now()}`,
+                                      type: 'user_prompt',
+                                      timestamp: Date.now(),
+                                      data: {
+                                        promptText: fix.correctedCommand,
+                                        promptPrefix: getFormattedPrompt(),
+                                        isAiIntent: false,
+                                      },
+                                    },
+                                  ]);
+                                  executeCommand(fix.correctedCommand, '', false);
+                                }
+                              }}
+                              className={`px-2 py-0.5 rounded font-sans font-medium text-[11px] transition-colors flex items-center gap-1 cursor-pointer shadow-xs disabled:opacity-50 disabled:cursor-not-allowed ${
+                                fix.riskLevel === 'critical'
+                                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                                  : fix.riskLevel === 'warning'
+                                  ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                              }`}
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>{applied ? t('fix_applied') : t('fix_run_now')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInput(fix.correctedCommand);
+                                setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 10);
+                              }}
+                              className="px-2 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/80 font-sans text-[11px] transition-colors cursor-pointer"
+                            >
+                              {t('fix_fill_input')}
+                            </button>
+                            {aiConfig.enabled && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const diagQuery = t('ask_ai_diagnose_command_error').replace('{cmd}', block.data.command);
+                                  handleSubmit(diagQuery, true);
+                                }}
+                                className="px-2 py-0.5 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white font-sans text-[11px] transition-colors flex items-center gap-1 cursor-pointer"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                                <span>{t('fix_ask_ai_fallback')}</span>
+                              </button>
+                            )}
+                            <span className="text-[10px] text-slate-400/90 font-sans ml-0.5 select-none">
+                              {t('fix_shortcut_tip')}
+                            </span>
+                          </div>
+                        );
+                      })()}
+                      {aiConfig.enabled && !block.data.quickFix && block.data.status === 'error' && Boolean(block.data.command?.trim()) && isCommandNotFoundOutput(block.data.output) && !isRequiresTtyOutput(block.data.output) && (
                         <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-950/40 border border-indigo-500/30 text-xs">
                           <Bot className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0 animate-pulse" />
                           <span className="text-slate-300">
@@ -5828,7 +6446,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             command={activeInteractiveSession.command}
             cwd={activeInteractiveSession.cwd}
             isActive={isActive}
+            isAgentActive={isAgentActive}
+            aiConfig={aiConfig}
+            parentSessionId={session.id}
+            parentSessionName={session.name || session.host || session.id}
+            environmentLabel={getEnvironmentDescription()}
             initialHistory={activeInteractiveSession.initialHistory}
+            onPromptChange={(prompt) => setInteractivePromptLabel(prompt)}
+            onRegisterBufferReader={(fn) => {
+              bufferReaderRef.current = fn;
+            }}
             onExit={handleInteractiveExit}
           />
         </div>
@@ -5962,17 +6589,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }}
       >
         <div className="flex items-center gap-3 whitespace-nowrap flex-shrink-0">
-          <span className="text-[11px] text-slate-500 whitespace-nowrap flex-shrink-0">
-            {lang === 'zh-CN' ? (
-              <>
-                {t('status_press_key')} <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> {t('status_tab_tip')} · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Shift+Enter</kbd> {t('status_shift_enter_tip')} · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> {t('status_enter_tip')} · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑/↓</kbd> {t('status_history_tip')}
-              </>
-            ) : (
-              <>
-                <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Tab</kbd> Complete · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Shift+Enter</kbd> Newline · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">Enter</kbd> Run · <kbd className="px-1 bg-slate-800 text-slate-300 rounded text-[10px]">↑/↓</kbd> History
-              </>
-            )}
-          </span>
           <button
             type="button"
             onClick={handleClearHistory}

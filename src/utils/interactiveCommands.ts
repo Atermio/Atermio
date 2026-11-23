@@ -77,6 +77,17 @@ const INTERACTIVE_SUBCOMMAND_REGEX = /^(run|chat|repl|shell|console|attach|inter
 // 1. Dynamic Self-Learning Store
 // ---------------------------------------------------------------------------
 
+/**
+ * Multi-subcommand CLI families that have both interactive subcommands (e.g. `ollama run`, `docker exec -it`)
+ * and non-interactive batch subcommands (e.g. `ollama list`, `ollama ps`, `virsh list`).
+ * Never cache bare binary names from this set; cache exact `prog subcmd` pairs instead.
+ */
+const MULTI_SUBCOMMAND_CLI_FAMILIES = new Set([
+  'ollama', 'gh', 'virsh', 'nmcli', 'systemctl', 'conda', 'uv', 'poetry',
+  'aws', 'gcloud', 'az', 'docker', 'podman', 'kubectl', 'helm', 'crictl',
+  'nerdctl', 'pm2', 'supervisorctl', 'qm', 'pct', 'zfs', 'zpool', 'ip',
+]);
+
 export function getLearnedInteractiveCommands(): Set<string> {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_INTERACTIVE_COMMANDS);
@@ -85,7 +96,12 @@ export function getLearnedInteractiveCommands(): Set<string> {
     if (Array.isArray(arr)) {
       const filtered = arr
         .map((s) => String(s).toLowerCase().trim())
-        .filter((s) => Boolean(s) && !STANDARD_NON_INTERACTIVE_UTILITIES.has(s));
+        .filter(
+          (s) =>
+            Boolean(s) &&
+            !STANDARD_NON_INTERACTIVE_UTILITIES.has(s) &&
+            !MULTI_SUBCOMMAND_CLI_FAMILIES.has(s)
+        );
       if (filtered.length !== arr.length) {
         localStorage.setItem(STORAGE_KEY_INTERACTIVE_COMMANDS, JSON.stringify(filtered));
       }
@@ -99,11 +115,19 @@ export function getLearnedInteractiveCommands(): Set<string> {
 
 export function rememberInteractiveCommand(progOrCmd: string): void {
   try {
-    const { prog } = unwrapCommand(progOrCmd);
+    const { prog, rest } = unwrapCommand(progOrCmd);
     if (!prog) return;
     const lower = prog.toLowerCase().trim();
     if (!lower || STANDARD_NON_INTERACTIVE_UTILITIES.has(lower)) return;
     const set = getLearnedInteractiveCommands();
+    if (MULTI_SUBCOMMAND_CLI_FAMILIES.has(lower)) {
+      const sub = tokenizeArgs(rest)[0]?.toLowerCase();
+      if (sub && !sub.startsWith('-')) {
+        set.add(`${lower} ${sub}`);
+        localStorage.setItem(STORAGE_KEY_INTERACTIVE_COMMANDS, JSON.stringify(Array.from(set)));
+      }
+      return;
+    }
     set.add(lower);
     localStorage.setItem(STORAGE_KEY_INTERACTIVE_COMMANDS, JSON.stringify(Array.from(set)));
   } catch (_e) {
@@ -347,9 +371,10 @@ export function isFullscreenTuiCommand(command: string, sessionType: string): bo
   if (PAGER_PROGRAMS.has(lower)) return true;
   if (BASELINE_FULLSCREEN_PROGRAMS.has(lower)) return true;
 
-  // 3. Dynamically learned interactive programs from user sessions
+  // 3. Dynamically learned interactive programs from user sessions (supports both `prog` and `prog subcmd`)
   const learned = getLearnedInteractiveCommands();
-  if (learned.has(lower)) {
+  const firstSubToken = tokenizeArgs(trimmedRest)[0]?.toLowerCase() || '';
+  if (learned.has(lower) || (firstSubToken && learned.has(`${lower} ${firstSubToken}`))) {
     return true;
   }
 

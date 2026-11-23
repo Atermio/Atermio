@@ -160,13 +160,20 @@ export async function createBackupFile(
   }
 }
 
+export interface ExportFileResult {
+  success: boolean;
+  filePath?: string;
+  cancelled?: boolean;
+  error?: string;
+}
+
 /**
- * Trigger browser download for backup file
+ * Trigger browser download for backup file (web/fallback)
  */
-export function downloadBackupFile(content: string, isEncrypted: boolean) {
+export function downloadBackupFile(content: string, isEncrypted: boolean, customFilename?: string) {
   const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const ext = isEncrypted ? 'aiterm' : 'json';
-  const filename = `aiterminal_backup_${dateStr}.${ext}`;
+  const filename = customFilename || `aiterminal_backup_${dateStr}.${ext}`;
 
   const blob = new Blob([content], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -177,6 +184,51 @@ export function downloadBackupFile(content: string, isEncrypted: boolean) {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+/**
+ * Export backup file using native OS SaveFileDialog, falling back to browser download if unavailable
+ */
+export async function exportBackupFile(
+  content: string,
+  isEncrypted: boolean,
+  dialogTitle?: string
+): Promise<ExportFileResult> {
+  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const ext = isEncrypted ? 'aiterm' : 'json';
+  const defaultFilename = `aiterminal_backup_${dateStr}.${ext}`;
+  const filter = isEncrypted
+    ? 'AITerminal Backup (*.aiterm)|*.aiterm|JSON Backup (*.json)|*.json|All Files (*.*)|*.*'
+    : 'JSON Backup (*.json)|*.json|AITerminal Backup (*.aiterm)|*.aiterm|All Files (*.*)|*.*';
+
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const chosenPath = await invoke<string | null>('pick_local_save_path', {
+      defaultName: defaultFilename,
+      title: dialogTitle || 'Save Backup File',
+      filter,
+      isDir: false,
+    });
+
+    if (!chosenPath) {
+      return { success: false, cancelled: true };
+    }
+
+    const savedPath = await invoke<string>('save_local_text_file', {
+      path: chosenPath,
+      content,
+    });
+
+    return { success: true, filePath: savedPath };
+  } catch (err: any) {
+    console.warn('Native save dialog failed or unavailable, falling back to browser download:', err);
+    try {
+      downloadBackupFile(content, isEncrypted, defaultFilename);
+      return { success: true };
+    } catch (fallbackErr: any) {
+      return { success: false, error: String(fallbackErr?.message || fallbackErr) };
+    }
+  }
 }
 
 /**

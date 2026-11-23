@@ -5,10 +5,12 @@ import '@xterm/xterm/css/xterm.css';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { getActiveTheme, useTheme } from '../utils/theme';
-import { isAiIntent } from '../utils/aiIntent';
+import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
 import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
 import { useI18n } from '../utils/i18n';
-import { Upload, Download, X } from 'lucide-react';
+import { Upload, Download, X, Sparkles, Send, Play, CornerDownLeft, Loader2 } from 'lucide-react';
+import { AiConfig, AiSuggestion } from '../types';
+import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 
 interface InteractiveTerminalProps {
   /** PTY session ID */
@@ -20,8 +22,8 @@ interface InteractiveTerminalProps {
   isActive?: boolean;
   /** Prior history commands and output */
   initialHistory?: string;
-  /** Program exit callback */
-  onExit: (exitCode: number, transcript: string) => void;
+  /** Program exit callback (`usedAltScreen` indicates full-screen TUI like vim/top vs line REPL like mysql/docker exec) */
+  onExit: (exitCode: number, transcript: string, usedAltScreen: boolean) => void;
   /** Callback when remote prompt changes (e.g. [root@ksai ~]#, root@ksai:/home/ks#, or [root@T100-DEV ~]#) */
   onPromptChange?: (prompt: string) => void;
   /** Callback when remote session prompts for password (e.g. 密码： or password: ) */
@@ -36,6 +38,14 @@ interface InteractiveTerminalProps {
   onRegisterBufferReader?: (fn: () => string) => void;
   /** Whether intelligent agent mode is currently active */
   isAgentActive?: boolean;
+  /** AI configuration for inline sub-CLI assistant overlay */
+  aiConfig?: AiConfig;
+  /** Parent session ID for live Copilot/MCP snapshot emission */
+  parentSessionId?: string;
+  /** Parent session name for live Copilot/MCP snapshot emission */
+  parentSessionName?: string;
+  /** Active environment description (e.g. MySQL / Redis / Docker container) */
+  environmentLabel?: string;
 }
 
 /**
@@ -57,6 +67,10 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   onAiQuery,
   onRegisterBufferReader,
   isAgentActive = false,
+  aiConfig,
+  parentSessionId,
+  parentSessionName: _parentSessionName,
+  environmentLabel,
 }) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -65,9 +79,20 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   const pendingPtyChunksRef = useRef<string[]>([]);
   const performScrollRef = useRef<(deltaY: number, lineCount?: number) => void>(() => {});
   const currentLineRef = useRef<string>('');
-  const { t } = useI18n();
+  const usedAltScreenRef = useRef<boolean>(false);
+  const detectedPromptRef = useRef<string>('');
+  const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { t, lang } = useI18n();
   const zmodemHandlerRef = useRef<ZmodemHandler | null>(null);
   const [zmodemState, setZmodemState] = useState<ZmodemTransferState | null>(null);
+
+  // Floating sub-CLI AI Assistant overlay state (for docker exec / mysql / psql / redis-cli / python)
+  const [aiBarOpen, setAiBarOpen] = useState(false);
+  const [aiQueryText, setAiQueryText] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiResult, setAiResult] = useState<AiSuggestion | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const aiInputRef = useRef<HTMLInputElement>(null);
 
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
@@ -86,13 +111,13 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
 
   const { theme } = useTheme();
 
-  // Helper to extract buffer context for AI reasoning
-  const getBufferContext = (): string => {
+  // Helper to extract buffer context for AI reasoning & live snapshots
+  const getBufferContext = (maxLines = 60): string => {
     if (!termRef.current) return '';
     const buf = termRef.current.buffer.active;
     const lines: string[] = [];
-    const start = Math.max(0, buf.baseY + buf.cursorY - 40);
     const end = buf.baseY + buf.cursorY;
+    const start = Math.max(0, end - maxLines);
     for (let i = start; i <= end; i++) {
       const l = buf.getLine(i);
       if (l) {
@@ -102,9 +127,75 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     return lines.filter(Boolean).join('\n');
   };
 
+  const publishInteractiveSnapshot = () => {
+    if (!parentSessionId || !termRef.current) return;
+    const text = getBufferContext(100);
+    if (!text.trim()) return;
+    window.dispatchEvent(
+      new CustomEvent('aiterminal-pane-snapshot', {
+        detail: {
+          sessionId: parentSessionId,
+          recentText: text.slice(-12000),
+        },
+      })
+    );
+  };
+
+  const submitSubCliAiQuery = async (rawPrompt: string) => {
+    const query = rawPrompt.trim();
+    if (!query || aiLoading) return;
+    setAiBarOpen(true);
+    setAiQueryText(query);
+    setAiLoading(true);
+    setAiError(null);
+    setAiResult(null);
+    try {
+      const kbCfg = getKbConfig();
+      const mcpServers = getSavedMcpServers().filter((s) => s.enabled);
+      const bufferCtx = getBufferContext(80);
+      const envDesc =
+        environmentLabel ||
+        `Interactive Sub-CLI (${command}${detectedPromptRef.current ? ` · prompt: ${detectedPromptRef.current}` : ''})`;
+      const suggestion = await invoke<AiSuggestion>('ask_ai', {
+        prompt: query,
+        context: bufferCtx,
+        apiKey: aiConfig?.apiKey || null,
+        baseUrl: aiConfig?.baseUrl || null,
+        model: aiConfig?.model || null,
+        systemPrompt: aiConfig?.systemPrompt || null,
+        environment: envDesc,
+        language: lang,
+        attachments: null,
+        toolsEnabled: aiConfig?.toolsEnabled !== false,
+        matchedSkill: null,
+        sessionContext: remoteSession || null,
+        kbSources: kbCfg.sources,
+        kbEnabled: kbCfg.enabled,
+        mcpServers,
+      });
+      setAiResult(suggestion);
+    } catch (err: any) {
+      setAiError(typeof err === 'string' ? err : err?.message || String(err));
+    } finally {
+      setAiLoading(false);
+    }
+  };
+  const submitSubCliAiQueryRef = useRef(submitSubCliAiQuery);
+  submitSubCliAiQueryRef.current = submitSubCliAiQuery;
+
+  const injectCommandIntoPty = (cmd: string, execute: boolean) => {
+    const clean = cmd.replace(/\r?\n/g, ' ').trim();
+    if (!clean) return;
+    invoke('write_pty', { id, data: execute ? `${clean}\r` : clean }).catch(() => {});
+    setAiResult(null);
+    setAiQueryText('');
+    setAiBarOpen(false);
+    termRef.current?.focus();
+  };
+
   useEffect(() => {
     if (onRegisterBufferReader) {
-      onRegisterBufferReader(getBufferContext);
+      onRegisterBufferReader(() => getBufferContext(60));
     }
   }, [onRegisterBufferReader]);
 
@@ -138,6 +229,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       fastScrollSensitivity: 5,
       convertEol: false,
       macOptionIsMeta: true,
+      drawBoldTextInBrightColors: true,
+      minimumContrastRatio: 4.5,
       theme: {
         ...activeTerminalTheme,
         background: activeTerminalTheme.background || '#0c1220',
@@ -177,8 +270,29 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     const finish = (code: number) => {
       if (exited) return;
       exited = true;
-      const fullTranscript = transcriptChunks.join('');
-      onExitRef.current(code, fullTranscript);
+      // Extract clean readable normal-buffer lines if this was a line-oriented REPL / container shell
+      // (mysql, psql, redis-cli, python, docker exec -it) rather than an alternate-screen TUI (vim/top/less).
+      let cleanTranscript = '';
+      if (!usedAltScreenRef.current && termRef.current) {
+        const normalBuf = termRef.current.buffer.normal;
+        const total = normalBuf.length;
+        const startIdx = Math.max(0, total - 400);
+        const extracted: string[] = [];
+        for (let i = startIdx; i < total; i++) {
+          const line = normalBuf.getLine(i);
+          if (line) {
+            extracted.push(line.translateToString(true));
+          }
+        }
+        // Trim trailing blank lines
+        while (extracted.length > 0 && !extracted[extracted.length - 1].trim()) {
+          extracted.pop();
+        }
+        cleanTranscript = extracted.join('\n').trim();
+      } else {
+        cleanTranscript = transcriptChunks.join('');
+      }
+      onExitRef.current(code, cleanTranscript, usedAltScreenRef.current);
     };
 
     // Unified smooth scroll wheel / page-up logic
@@ -252,19 +366,28 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       if (exited) return;
 
       // Intercept @ai query or natural language in Agent mode typed directly onto xterm canvas
+      // Respect active sub-CLI (mysql/psql/redis/mongo/python) so SQL/REPL statements are never misrouted!
       if (data === '\r' || data === '\n') {
         const line = currentLineRef.current.trim();
         const sessionType = remoteSession?.session_type || 'ssh';
+        const activeSubCli = detectSubCliKind(command, detectedPromptRef.current);
         const isExplicitAi = /^(@ai|\/ai|\?)\s+/i.test(line);
-        const isNaturalLanguage = isAgentActiveRef.current && isAiIntent(line, sessionType);
+        const isNaturalLanguage =
+          !usedAltScreenRef.current &&
+          isAgentActiveRef.current &&
+          isAiIntent(line, sessionType, false, activeSubCli);
 
         if (isExplicitAi || isNaturalLanguage) {
           // Erase the typed line cleanly with Ctrl+U (line-discard) without triggering ^C in shell
           invoke('write_pty', { id, data: '\x15' }).catch(() => {});
           currentLineRef.current = '';
           const query = line.replace(/^(@ai|\/ai|\?)\s+/i, '').trim();
-          if (query && onAiQueryRef.current) {
-            onAiQueryRef.current(query);
+          if (query) {
+            if (onAiQueryRef.current) {
+              onAiQueryRef.current(query);
+            } else {
+              submitSubCliAiQueryRef.current(query);
+            }
           }
           return;
         }
@@ -319,6 +442,11 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
           let raw = event.payload;
           if (!raw) return;
 
+          // Detect Alternate Screen Buffer transitions (vim, nano, top, htop, less, man, mc, k9s)
+          if (/\x1b\[\?(?:1049|1047|47)h/.test(raw) || term.buffer.active.type === 'alternate') {
+            usedAltScreenRef.current = true;
+          }
+
           // Suppress any echoed internal shell startup commands (e.g. export LINES=... stty sane ...)
           if (raw.includes('export LINES=') || raw.includes('stty sane')) {
             const newlineIdx = raw.indexOf('\n');
@@ -341,15 +469,27 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
           }
           if (!raw) return;
 
-          // Detect prompt changes from remote output
-          // 1. CentOS / RHEL / Fedora format: [root@ksai ~]# or [ks@ksai ~]$ or [root@T100-DEV ~]#
-          // 2. Debian / Ubuntu / Kali / Docker format: root@ksai:/home/ks# or ks@ksai:~$ or root@container:/#
-          // 3. Network switch / router format: <BL3F-JG10-10.0.0.27> or [BL3F-JG10-10.0.0.27]
-          // 4. Database REPL format: mysql> or postgres=# or sqlite>
-          const promptMatch = raw.match(/(?:\[[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[^\]]*\][#$]|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$\r\n]*[#$]|<[a-zA-Z0-9_.-]+>|\[[a-zA-Z0-9_.-]+\][#$>](?:\s|$)|(?:mysql|mariadb|postgres|sqlite|redis)[^>\r\n]*>)/);
-          if (promptMatch && onPromptChangeRef.current) {
-            onPromptChangeRef.current(promptMatch[0].trim());
+          // Detect prompt changes ONLY on the trailing line to avoid false matches on XML/HTML tags mid-output
+          const cleanRaw = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+          const tailLine = cleanRaw.split(/\r?\n/).pop()?.trim() || '';
+          if (tailLine && !cleanRaw.endsWith('\n')) {
+            const promptMatch = tailLine.match(
+              /(?:\[[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[^\]]*\][#$]|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$\r\n]*[#$]|^<[a-zA-Z0-9_.-]+>$|^\[[a-zA-Z0-9_.-]+\][#$>]?$|(?:mysql|mariadb|postgres|sqlite|redis|mongo|mongosh|test)[^>\r\n]*[>#]|^>>>\s*$|^\.\.\.\s*$|^[a-zA-Z0-9_.-]+:[0-9]+>\s*$)/i
+            );
+            if (promptMatch) {
+              const p = promptMatch[0].trim();
+              detectedPromptRef.current = p;
+              if (onPromptChangeRef.current) {
+                onPromptChangeRef.current(p);
+              }
+            }
           }
+
+          // Debounced live snapshot broadcast for AI Copilot & Inbound MCP Server
+          if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
+          snapshotTimerRef.current = setTimeout(() => {
+            publishInteractiveSnapshot();
+          }, 450);
 
           // Detect password prompt (e.g. 密码： or password: )
           const isPasswordPrompt = /(?:password|密码|passcode)[：:]\s*$/i.test(raw.trimEnd());
@@ -488,6 +628,112 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       }}
     >
       <div ref={hostRef} className="w-full h-full" />
+
+      {/* Non-intrusive Sub-CLI AI Assistant Button & Overlay (docker exec / mysql / psql / redis-cli / python) */}
+      <div
+        className="absolute top-2 right-3 z-40 flex flex-col items-end gap-2 font-sans"
+        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        {!aiBarOpen ? (
+          <button
+            type="button"
+            onClick={() => {
+              setAiBarOpen(true);
+              setTimeout(() => aiInputRef.current?.focus(), 30);
+            }}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0c1220]/90 hover:bg-indigo-600/25 border border-indigo-500/40 text-indigo-300 hover:text-white text-[11px] font-medium shadow-lg backdrop-blur-md transition-all cursor-pointer"
+            title={t('subcli_ai_placeholder')}
+          >
+            <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+            <span>{t('subcli_ai_btn')}</span>
+          </button>
+        ) : (
+          <div className="w-[420px] max-w-[88vw] rounded-xl bg-[#0c1220]/95 border border-indigo-500/45 shadow-2xl backdrop-blur-md p-2.5 flex flex-col gap-2">
+            <div className="flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <input
+                ref={aiInputRef}
+                type="text"
+                value={aiQueryText}
+                onChange={(e) => setAiQueryText(e.target.value)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Enter' && aiQueryText.trim()) {
+                    e.preventDefault();
+                    submitSubCliAiQuery(aiQueryText);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setAiBarOpen(false);
+                    termRef.current?.focus();
+                  }
+                }}
+                placeholder={t('subcli_ai_placeholder')}
+                className="flex-1 bg-slate-900/90 border border-slate-700/80 focus:border-indigo-500/70 rounded-lg px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 outline-none"
+              />
+              <button
+                type="button"
+                disabled={aiLoading || !aiQueryText.trim()}
+                onClick={() => submitSubCliAiQuery(aiQueryText)}
+                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3 h-3" />}
+                <span>{t('subcli_ai_send')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAiBarOpen(false);
+                  termRef.current?.focus();
+                }}
+                className="p-1 text-slate-400 hover:text-white rounded hover:bg-slate-800 cursor-pointer"
+                title={t('close')}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {aiError && (
+              <div className="text-[11px] text-rose-400 bg-rose-950/40 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                {aiError}
+              </div>
+            )}
+
+            {aiResult && (
+              <div className="rounded-lg bg-slate-900/85 border border-slate-700/80 p-2.5 flex flex-col gap-2">
+                {aiResult.explanation && (
+                  <p className="text-[11px] text-slate-300 leading-relaxed">{aiResult.explanation}</p>
+                )}
+                {aiResult.command && (
+                  <>
+                    <pre className="text-[11px] font-mono text-cyan-300 bg-[#070b14] border border-slate-800 rounded-md px-2.5 py-1.5 overflow-x-auto whitespace-pre-wrap">
+                      {aiResult.command}
+                    </pre>
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => injectCommandIntoPty(aiResult.command, false)}
+                        className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] flex items-center gap-1 cursor-pointer"
+                      >
+                        <CornerDownLeft className="w-3 h-3" />
+                        <span>{t('subcli_insert_only')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => injectCommandIntoPty(aiResult.command, true)}
+                        className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Play className="w-3 h-3" />
+                        <span>{t('subcli_inject_run')}</span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Floating ZMODEM Transfer Status Card */}
       {zmodemState && (

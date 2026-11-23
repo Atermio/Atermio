@@ -264,6 +264,370 @@ pub fn run_sftp_ssh_cmd(sess: &RemoteSessionConfig, command: &str, timeout_secs:
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// Validates that a token is a genuine POSIX `ls -la` permission mode string (e.g. `-rw-r--r--`, `drwxr-xr-x+`).
+fn is_valid_posix_mode(mode: &str) -> bool {
+    let bytes = mode.as_bytes();
+    if bytes.len() < 10 {
+        return false;
+    }
+    if !matches!(bytes[0], b'-' | b'd' | b'l' | b'c' | b'b' | b'p' | b's') {
+        return false;
+    }
+    if !bytes[1..10]
+        .iter()
+        .all(|b| matches!(b, b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'))
+    {
+        return false;
+    }
+    // Optional trailing ACL/SELinux indicators (`+`, `@`, `.`)
+    bytes[10..].iter().all(|b| matches!(b, b'+' | b'@' | b'.'))
+}
+
+/// Validates that a token is a network switch `dir` permission/attribute field (e.g. `-rw-`, `drw-`, `-rwx`, `drwx`).
+fn is_valid_switch_mode(mode: &str) -> bool {
+    let bytes = mode.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 10 {
+        return false;
+    }
+    if !matches!(bytes[0], b'-' | b'd') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| matches!(b.to_ascii_lowercase(), b'r' | b'w' | b'x' | b'-' | b's' | b't' | b'h' | b'a' | b'l'))
+}
+
+fn is_month_abbrev(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "jan" | "feb" | "mar" | "apr" | "may" | "jun" | "jul" | "aug" | "sep" | "oct" | "nov" | "dec"
+    )
+}
+
+fn normalize_switch_base_dir(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(|c| c == '\r' || c == '\n');
+    if trimmed.is_empty() {
+        return "flash:/".to_string();
+    }
+    if trimmed.ends_with(':') {
+        format!("{}/", trimmed)
+    } else if trimmed.ends_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("{}/", trimmed)
+    }
+}
+
+/// Parses network switch `dir` output (H3C Comware, Huawei VRP, Cisco IOS/IOS-XE, Ruijie) into RemoteFileInfo.
+pub fn parse_switch_dir_output(stdout: &str, fallback_dir: &str) -> (String, Vec<RemoteFileInfo>) {
+    let mut base_dir = normalize_switch_base_dir(fallback_dir);
+    let mut files = Vec::new();
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Detect header line: `Directory of flash:` or `Directory of flash:/diagfile/`
+        if let Some(rest) = trimmed
+            .strip_prefix("Directory of ")
+            .or_else(|| trimmed.strip_prefix("directory of "))
+        {
+            let dir_token = rest.trim().trim_end_matches(|c| c == '\r' || c == '\n');
+            if !dir_token.is_empty() {
+                base_dir = normalize_switch_base_dir(dir_token);
+            }
+            continue;
+        }
+
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+
+        // Column 0: numeric index (0, 1, 2, ...), Column 1: switch attr (-rw-, drw-, -rwx, drwx)
+        if !parts[0].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if !is_valid_switch_mode(parts[1]) {
+            continue;
+        }
+
+        let permissions = parts[1].to_string();
+        let is_dir = permissions.starts_with('d');
+
+        // Column 2: byte size (or '-' for directories, or comma-formatted numbers like 1,234,567)
+        let size_clean = parts[2].replace(',', "");
+        let size = if size_clean == "-" {
+            0
+        } else {
+            match size_clean.parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => continue,
+            }
+        };
+
+        // Parse date/time and extract filename index:
+        // Format A (ISO): 2024-06-09 00:02:37 [+00:00] <filename>
+        // Format B (Mon DD YYYY HH:MM:SS): Jan 01 2013 00:00:00 [+00:00] <filename>
+        let (modified_str, mut name_start_idx) = if parts[3].contains('-') && parts[3].len() >= 8 && parts.len() >= 6 {
+            (Some(format!("{} {}", parts[3], parts[4])), 5usize)
+        } else if is_month_abbrev(parts[3]) && parts.len() >= 8 {
+            (Some(format!("{} {} {} {}", parts[3], parts[4], parts[5], parts[6])), 7usize)
+        } else {
+            continue;
+        };
+
+        // Optional timezone token (e.g. Cisco IOS `+00:00` or `-05:00`)
+        if name_start_idx < parts.len() {
+            let maybe_tz = parts[name_start_idx];
+            if (maybe_tz.starts_with('+') || maybe_tz.starts_with('-')) && maybe_tz.contains(':') {
+                name_start_idx += 1;
+            }
+        }
+
+        if name_start_idx >= parts.len() {
+            continue;
+        }
+
+        let name = parts[name_start_idx..].join(" ").trim().to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+
+        let full_path = format!("{}{}", base_dir, name);
+        files.push(RemoteFileInfo {
+            name,
+            path: full_path,
+            is_dir,
+            is_symlink: false,
+            size: if is_dir { 0 } else { size },
+            modified: 0,
+            modified_str,
+            permissions,
+            owner: "switch".to_string(),
+            group: "flash".to_string(),
+            target: None,
+        });
+    }
+
+    files.sort_by(|a, b| {
+        if a.is_dir && !b.is_dir {
+            std::cmp::Ordering::Less
+        } else if !a.is_dir && b.is_dir {
+            std::cmp::Ordering::Greater
+        } else {
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+        }
+    });
+
+    (base_dir, files)
+}
+
+fn is_switch_session(sess: &RemoteSessionConfig) -> bool {
+    remote::is_ssh_session_switch(&sess.id) || remote::is_network_device_session(sess)
+}
+
+fn looks_like_switch_banner(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("new h3c")
+        || lower.contains("h3c technologies")
+        || lower.contains("huawei")
+        || lower.contains("cisco")
+        || lower.contains("ruijie")
+        || lower.contains("comware")
+        || lower.contains("unrecognized command")
+        || lower.contains("% invalid input")
+        || lower.contains("directory of flash")
+        || (lower.contains("copyright") && lower.contains("all rights reserved"))
+}
+
+fn sanitize_switch_cli_path(path: &str) -> Result<String, String> {
+    let mut trimmed = path.trim();
+    // Strip accidental leading slash before switch storage prefix like `/flash:/diagfile`
+    if let Some(stripped) = trimmed.strip_prefix('/') {
+        if stripped.contains(':') {
+            trimmed = stripped;
+        }
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains(';') || trimmed.contains('|') || trimmed.contains('&') {
+        return Err("Invalid characters in switch file path".to_string());
+    }
+    Ok(trimmed.replace("://", ":/"))
+}
+
+fn is_switch_binary_extension(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    [
+        ".bin", ".zip", ".tar", ".gz", ".tgz", ".mdb", ".dat", ".img", ".pkg", ".ipe", ".cc", ".elf", ".so", ".exe",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn is_switch_text_extension(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    [
+        ".cfg", ".txt", ".log", ".conf", ".ini", ".xml", ".json", ".csv", ".pem", ".crt", ".key", ".pub", ".sh", ".py",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn resolve_sftp_binary() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let system_sftp = r"C:\Windows\System32\OpenSSH\sftp.exe";
+        if Path::new(system_sftp).exists() {
+            return system_sftp.to_string();
+        }
+    }
+    "sftp".to_string()
+}
+
+/// Runs a batch command via the native OpenSSH `sftp` client (supports switches with `sftp server enable`).
+fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeout_secs: u64) -> Result<String, String> {
+    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
+    let port = sess.port.unwrap_or(22);
+    let username = sess.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let target = match username {
+        Some(u) => format!("{}@{}", u, host),
+        None => host.to_string(),
+    };
+
+    let batch_file = std::env::temp_dir().join(format!("aiterm_sftp_batch_{}.txt", uuid::Uuid::new_v4()));
+    std::fs::write(&batch_file, batch_commands.as_bytes())
+        .map_err(|e| format!("Failed to write temporary SFTP batch file: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    let null_host = "NUL";
+    #[cfg(not(target_os = "windows"))]
+    let null_host = "/dev/null";
+    let known_hosts_arg = format!("UserKnownHostsFile={}", null_host);
+
+    let mut cmd = std::process::Command::new(resolve_sftp_binary());
+    cmd.args([
+        "-P",
+        &port.to_string(),
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        &known_hosts_arg,
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "NumberOfPasswordPrompts=1",
+        "-o",
+        "BatchMode=no",
+        "-b",
+        &batch_file.to_string_lossy(),
+    ]);
+
+    for a in remote::get_ssh_algorithm_args(sess.ssh_algorithms.as_deref()) {
+        cmd.arg(a);
+    }
+    if let Some(jump) = sess.jump_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-J", jump]);
+    }
+    if let Some(key) = sess.key_path.as_deref().filter(|s| !s.is_empty()) {
+        cmd.args(["-i", key]);
+    }
+
+    let mut temp_askpass: Option<PathBuf> = None;
+    if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
+        if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "sftp_native") {
+            cmd.env("SSH_ASKPASS", &script_path);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            cmd.env("DISPLAY", "1");
+            temp_askpass = Some(auth_dir);
+        }
+    }
+
+    cmd.arg(&target);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let child = cmd.spawn().map_err(|e| {
+        let _ = std::fs::remove_file(&batch_file);
+        if let Some(ref p) = temp_askpass {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        format!("Failed to spawn native sftp process: {}", e)
+    })?;
+
+    let child_pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+
+    let timeout = Duration::from_secs(timeout_secs.max(10));
+    let output_res = match rx.recv_timeout(timeout) {
+        Ok(r) => r.map_err(|e| format!("Failed reading native sftp output: {}", e)),
+        Err(_) => {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                    .creation_flags(0x08000000)
+                    .output();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &child_pid.to_string()])
+                    .output();
+            }
+            Err(format!("Native SFTP operation timed out (exceeded {}s)", timeout.as_secs()))
+        }
+    };
+
+    let _ = std::fs::remove_file(&batch_file);
+    if let Some(ref p) = temp_askpass {
+        let _ = std::fs::remove_dir_all(p);
+    }
+
+    let output = output_res?;
+    if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err_msg.is_empty() {
+            format!("Native SFTP exited with status {:?}", output.status.code())
+        } else {
+            err_msg
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn list_switch_directory(sess: &RemoteSessionConfig, path: &str) -> Result<RemoteDirectoryResult, String> {
+    let trimmed = sanitize_switch_cli_path(path)?;
+    let is_root = trimmed.is_empty() || trimmed == "~" || trimmed == "/" || trimmed == ".";
+    let dir_cmd = if is_root {
+        "dir".to_string()
+    } else {
+        format!("dir {}", trimmed)
+    };
+    let stdout = remote::run_ssh_switch_utility_command(sess, &dir_cmd, 15, false)?;
+    let fallback = if is_root { "flash:/" } else { trimmed.as_str() };
+    let (resolved_dir, items) = parse_switch_dir_output(&stdout, fallback);
+    Ok(RemoteDirectoryResult {
+        current_path: resolved_dir,
+        items,
+    })
+}
+
 /// Parses POSIX ls -la or ls -la --full-time output into RemoteFileInfo
 pub fn parse_ls_output(stdout: &str, dir_path: &str) -> Vec<RemoteFileInfo> {
     let mut files = Vec::new();
@@ -283,6 +647,14 @@ pub fn parse_ls_output(stdout: &str, dir_path: &str) -> Vec<RemoteFileInfo> {
         // [0: mode, 1: links, 2: owner, 3: group, 4: size, ...]
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if parts.len() < 8 {
+            continue;
+        }
+
+        // Strictly validate POSIX mode string and numeric link count to prevent misparsing banners/errors
+        if !is_valid_posix_mode(parts[0]) {
+            continue;
+        }
+        if !parts[1].chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
 
@@ -398,6 +770,17 @@ pub fn list_sftp_directory(sess: &RemoteSessionConfig, path: &str, force: bool) 
         }
     }
 
+    // Network switch sessions (H3C Comware, Huawei VRP, Cisco IOS, Ruijie): query via switch CLI `dir`
+    if is_switch_session(sess) {
+        let dir_res = list_switch_directory(sess, clean_path)?;
+        {
+            let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(std::collections::HashMap::new);
+            map.insert(cache_key, (dir_res.clone(), Instant::now()));
+        }
+        return Ok(dir_res);
+    }
+
     let escaped = clean_path.replace('\'', "'\\''");
 
     // Clean probe command using base64-encoded Python script with reliable POSIX sh fallback
@@ -406,7 +789,20 @@ pub fn list_sftp_directory(sess: &RemoteSessionConfig, path: &str, force: bool) 
         PYTHON_DIR_LIST_B64, escaped, escaped
     );
 
-    let output = run_sftp_ssh_cmd(sess, &probe_cmd, 15)?;
+    let output = match run_sftp_ssh_cmd(sess, &probe_cmd, 15) {
+        Ok(out) => out,
+        Err(e) => {
+            if is_switch_session(sess) {
+                let dir_res = list_switch_directory(sess, clean_path)?;
+                let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get_or_insert_with(std::collections::HashMap::new)
+                    .insert(cache_key, (dir_res.clone(), Instant::now()));
+                return Ok(dir_res);
+            }
+            return Err(e);
+        }
+    };
 
     if let Some(start) = output.find("__JSON_START__") {
         if let Some(end) = output.find("__JSON_END__") {
@@ -444,6 +840,18 @@ pub fn list_sftp_directory(sess: &RemoteSessionConfig, path: &str, force: bool) 
     }
 
     let items = parse_ls_output(ls_slice, &resolved_path);
+    // Fallback detection: if POSIX listing yielded zero valid entries and response resembles a switch banner,
+    // route cleanly to switch CLI `dir` instead of rendering empty/garbage entries.
+    if items.is_empty() && (is_switch_session(sess) || looks_like_switch_banner(&output)) {
+        if let Ok(dir_res) = list_switch_directory(sess, clean_path) {
+            let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get_or_insert_with(std::collections::HashMap::new)
+                .insert(cache_key, (dir_res.clone(), Instant::now()));
+            return Ok(dir_res);
+        }
+    }
+
     let final_res = RemoteDirectoryResult {
         current_path: resolved_path,
         items,
@@ -497,6 +905,29 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 
 pub fn read_sftp_file(sess: &RemoteSessionConfig, path: &str, max_bytes: Option<u64>) -> Result<FileContentResult, String> {
     let limit = max_bytes.unwrap_or(2 * 1024 * 1024); // 2MB default limit
+    if is_switch_session(sess) {
+        let sw_path = sanitize_switch_cli_path(path)?;
+        if is_switch_binary_extension(&sw_path) {
+            return Err("Binary switch firmware/archive files cannot be opened in the text viewer; use Download instead.".to_string());
+        }
+        let content = remote::run_ssh_switch_utility_command(sess, &format!("more {}", sw_path), 25, false)?;
+        let size = content.len() as u64;
+        let truncated = size > limit;
+        let final_content = if truncated {
+            let mut end = limit as usize;
+            while end > 0 && !content.is_char_boundary(end) {
+                end -= 1;
+            }
+            content[..end].to_string()
+        } else {
+            content
+        };
+        return Ok(FileContentResult {
+            content: final_content,
+            size,
+            truncated,
+        });
+    }
     let escaped = path.replace('\'', "'\\''");
 
     // Check size first
@@ -543,6 +974,9 @@ pub fn read_sftp_file_bytes(sess: &RemoteSessionConfig, path: &str, max_bytes: O
 }
 
 pub fn write_sftp_file(sess: &RemoteSessionConfig, path: &str, content: &str) -> Result<(), String> {
+    if is_switch_session(sess) {
+        return Err("Direct inline saving is not supported on network switches; upload the edited file via SFTP (requires 'sftp server enable') or FTP.".to_string());
+    }
     let escaped = path.replace('\'', "'\\''");
     let cmd = format!(
         r#"python3 -c "import sys,os; p=os.path.expanduser(sys.argv[1]); f=open(p, 'wb'); f.write(sys.stdin.buffer.read()); f.close()" "{}" 2>/dev/null || (p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && cat > "$p")"#,
@@ -572,6 +1006,12 @@ pub fn write_sftp_file(sess: &RemoteSessionConfig, path: &str, content: &str) ->
 }
 
 pub fn create_sftp_directory(sess: &RemoteSessionConfig, path: &str) -> Result<(), String> {
+    if is_switch_session(sess) {
+        let sw_path = sanitize_switch_cli_path(path)?;
+        remote::run_ssh_switch_utility_command(sess, &format!("mkdir {}", sw_path), 15, false)?;
+        invalidate_remote_dir_cache(&sess.id);
+        return Ok(());
+    }
     let escaped = path.replace('\'', "'\\''");
     let cmd = format!(r#"sh -c 'mkdir -p '\''{}'\'''"#, escaped);
     run_sftp_ssh_cmd(sess, &cmd, 10)?;
@@ -580,6 +1020,9 @@ pub fn create_sftp_directory(sess: &RemoteSessionConfig, path: &str) -> Result<(
 }
 
 pub fn create_sftp_file(sess: &RemoteSessionConfig, path: &str) -> Result<(), String> {
+    if is_switch_session(sess) {
+        return Err("Creating blank files directly on network switch flash is not supported via CLI; upload a file via SFTP or FTP.".to_string());
+    }
     let escaped = path.replace('\'', "'\\''");
     let cmd = format!(r#"sh -c 'touch '\''{}'\'''"#, escaped);
     run_sftp_ssh_cmd(sess, &cmd, 10)?;
@@ -587,7 +1030,18 @@ pub fn create_sftp_file(sess: &RemoteSessionConfig, path: &str) -> Result<(), St
     Ok(())
 }
 
-pub fn delete_sftp_item(sess: &RemoteSessionConfig, path: &str, _is_dir: bool) -> Result<(), String> {
+pub fn delete_sftp_item(sess: &RemoteSessionConfig, path: &str, is_dir: bool) -> Result<(), String> {
+    if is_switch_session(sess) {
+        let sw_path = sanitize_switch_cli_path(path)?;
+        let cmd = if is_dir {
+            format!("rmdir {}", sw_path)
+        } else {
+            format!("delete /unreserved {}", sw_path)
+        };
+        remote::run_ssh_switch_utility_command(sess, &cmd, 15, true)?;
+        invalidate_remote_dir_cache(&sess.id);
+        return Ok(());
+    }
     let escaped = path.replace('\'', "'\\''");
     let cmd = format!(r#"sh -c 'rm -rf -- '\''{}'\'''"#, escaped);
     run_sftp_ssh_cmd(sess, &cmd, 15)?;
@@ -596,6 +1050,13 @@ pub fn delete_sftp_item(sess: &RemoteSessionConfig, path: &str, _is_dir: bool) -
 }
 
 pub fn rename_sftp_item(sess: &RemoteSessionConfig, old_path: &str, new_path: &str) -> Result<(), String> {
+    if is_switch_session(sess) {
+        let sw_old = sanitize_switch_cli_path(old_path)?;
+        let sw_new = sanitize_switch_cli_path(new_path)?;
+        remote::run_ssh_switch_utility_command(sess, &format!("rename {} {}", sw_old, sw_new), 15, false)?;
+        invalidate_remote_dir_cache(&sess.id);
+        return Ok(());
+    }
     let old_escaped = old_path.replace('\'', "'\\''");
     let new_escaped = new_path.replace('\'', "'\\''");
     let cmd = format!(r#"sh -c 'mv -f -- '\''{}'\'' '\''{}'\'''"#, old_escaped, new_escaped);
@@ -773,9 +1234,20 @@ impl SimpleFtpClient {
         let mut data_stream = self.open_pasv_data_stream()?;
         let target_path = if path.trim().is_empty() { "." } else { path.trim() };
 
-        let (code, resp) = self.send_cmd(&format!("LIST -la {}", target_path))?;
+        let (code, _) = self.send_cmd(&format!("LIST -la {}", target_path))?;
         if code != 150 && code != 125 {
-            return Err(format!("LIST command rejected (code {}): {}", code, resp));
+            // Network switch FTP servers (H3C/Huawei/Cisco) often reject POSIX flags like `-la`
+            drop(data_stream);
+            data_stream = self.open_pasv_data_stream()?;
+            let fallback_cmd = if target_path == "." || target_path == "~" || target_path == "/" {
+                "LIST".to_string()
+            } else {
+                format!("LIST {}", target_path)
+            };
+            let (c2, r2) = self.send_cmd(&fallback_cmd)?;
+            if c2 != 150 && c2 != 125 {
+                return Err(format!("LIST command rejected (code {}): {}", c2, r2));
+            }
         }
 
         let mut data = Vec::new();
@@ -796,10 +1268,18 @@ impl SimpleFtpClient {
         }
 
         let raw_list = String::from_utf8_lossy(&data).to_string();
-        let items = parse_ls_output(&raw_list, target_path);
         let pwd = self.pwd().unwrap_or_else(|_| target_path.to_string());
+        let mut items = parse_ls_output(&raw_list, &pwd);
+        let mut current_path = pwd.clone();
+        if items.is_empty() {
+            let (sw_dir, sw_items) = parse_switch_dir_output(&raw_list, &pwd);
+            if !sw_items.is_empty() {
+                current_path = sw_dir;
+                items = sw_items;
+            }
+        }
         Ok(RemoteDirectoryResult {
-            current_path: pwd,
+            current_path,
             items,
         })
     }
@@ -851,6 +1331,88 @@ pub fn download_sftp_file(
     local_path: String,
     resume: bool,
 ) -> Result<(), String> {
+    if is_switch_session(&session) {
+        let session_id = session.id.clone();
+        let sw_remote = sanitize_switch_cli_path(&remote_path)?;
+        // 1. Try native OpenSSH `sftp` subsystem first (supports binary firmware, archives, and configs when enabled)
+        let sftp_remote = sw_remote.replace('"', "\\\"");
+        let sftp_local = local_path.replace('\\', "/").replace('"', "\\\"");
+        let batch = format!("get \"{}\" \"{}\"\n", sftp_remote, sftp_local);
+        match run_native_sftp_batch(&session, &batch, 120) {
+            Ok(_) => {
+                let sz = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id,
+                        session_id,
+                        remote_path,
+                        local_path,
+                        direction: "download".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes: sz,
+                        total_bytes: sz,
+                        speed_bps: 0,
+                        percentage: 100.0,
+                        status: "completed".into(),
+                        error: None,
+                    },
+                );
+                return Ok(());
+            }
+            Err(sftp_err) => {
+                // 2. Fallback for switch text/config files: fetch via CLI `more <path>` when SFTP server is disabled
+                if !is_switch_binary_extension(&sw_remote) && is_switch_text_extension(&sw_remote) {
+                    if let Ok(content) = remote::run_ssh_switch_utility_command(&session, &format!("more {}", sw_remote), 30, false) {
+                        std::fs::write(&local_path, content.as_bytes())
+                            .map_err(|e| format!("Failed to write local switch config file: {}", e))?;
+                        let sz = content.len() as u64;
+                        let _ = app.emit(
+                            "file-transfer-progress",
+                            TransferProgressEvent {
+                                task_id,
+                                session_id,
+                                remote_path,
+                                local_path,
+                                direction: "download".into(),
+                                protocol: "sftp".into(),
+                                transferred_bytes: sz,
+                                total_bytes: sz,
+                                speed_bps: 0,
+                                percentage: 100.0,
+                                status: "completed".into(),
+                                error: None,
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
+                let err_msg = format!(
+                    "Switch SFTP download failed ({}). Enable SFTP server on the switch (e.g. 'sftp server enable') or switch to FTP.",
+                    sftp_err
+                );
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id,
+                        session_id,
+                        remote_path,
+                        local_path,
+                        direction: "download".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes: 0,
+                        total_bytes: 0,
+                        speed_bps: 0,
+                        percentage: 0.0,
+                        status: "error".into(),
+                        error: Some(err_msg.clone()),
+                    },
+                );
+                return Err(err_msg);
+            }
+        }
+    }
+
     let (cancel_flag, pause_flag) = state.register_task(&task_id);
     let session_id = session.id.clone();
     let part_path = format!("{}.ait_part", local_path);
@@ -1137,6 +1699,62 @@ pub fn upload_sftp_file(
     remote_path: String,
     resume: bool,
 ) -> Result<(), String> {
+    if is_switch_session(&session) {
+        let session_id = session.id.clone();
+        let total_bytes = std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+        let sw_remote = sanitize_switch_cli_path(&remote_path)?;
+        let sftp_remote = sw_remote.replace('"', "\\\"");
+        let sftp_local = local_path.replace('\\', "/").replace('"', "\\\"");
+        let batch = format!("put \"{}\" \"{}\"\n", sftp_local, sftp_remote);
+        match run_native_sftp_batch(&session, &batch, 180) {
+            Ok(_) => {
+                invalidate_remote_dir_cache(&session_id);
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id,
+                        session_id,
+                        remote_path,
+                        local_path,
+                        direction: "upload".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes: total_bytes,
+                        total_bytes,
+                        speed_bps: 0,
+                        percentage: 100.0,
+                        status: "completed".into(),
+                        error: None,
+                    },
+                );
+                return Ok(());
+            }
+            Err(sftp_err) => {
+                let err_msg = format!(
+                    "Switch SFTP upload failed ({}). Enable SFTP server on the switch (e.g. 'sftp server enable') or switch to FTP.",
+                    sftp_err
+                );
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id,
+                        session_id,
+                        remote_path,
+                        local_path,
+                        direction: "upload".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes: 0,
+                        total_bytes,
+                        speed_bps: 0,
+                        percentage: 0.0,
+                        status: "error".into(),
+                        error: Some(err_msg.clone()),
+                    },
+                );
+                return Err(err_msg);
+            }
+        }
+    }
+
     let (cancel_flag, pause_flag) = state.register_task(&task_id);
     let session_id = session.id.clone();
     let total_bytes = match std::fs::metadata(&local_path).map(|m| m.len()) {
@@ -2193,54 +2811,176 @@ if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {
 }
 
 #[tauri::command]
-pub fn pick_local_save_path(default_name: Option<String>, is_dir: Option<bool>) -> Result<Option<String>, String> {
+pub fn pick_local_save_path(
+    default_name: Option<String>,
+    is_dir: Option<bool>,
+    title: Option<String>,
+    filter: Option<String>,
+) -> Result<Option<String>, String> {
+    let is_directory = is_dir.unwrap_or(false);
+
     #[cfg(target_os = "windows")]
     {
-        let is_directory = is_dir.unwrap_or(false);
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let safe_title = title
+            .unwrap_or_else(|| {
+                if is_directory {
+                    "Select Destination Folder".to_string()
+                } else {
+                    "Save File As".to_string()
+                }
+            })
+            .replace('"', "'");
+
         let ps_cmd = if is_directory {
-            r#"
+            format!(
+                r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object System.Windows.Forms.FolderBrowserDialog
-$f.Description = "Select Destination Folder"
+$f.Description = "{}"
 $f.ShowNewFolderButton = $true
 $app = New-Object System.Windows.Forms.Form
 $app.TopMost = $true
-if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {
+if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {{
     Write-Output $f.SelectedPath
-}
-"#.to_string()
+}}
+"#,
+                safe_title
+            )
         } else {
-            let default_file = default_name.unwrap_or_else(|| "downloaded_file".into());
+            let default_file = default_name
+                .unwrap_or_else(|| "downloaded_file".into())
+                .replace('"', "'");
+            let safe_filter = filter
+                .unwrap_or_else(|| "All Files (*.*)|*.*".into())
+                .replace('"', "'");
             format!(
                 r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object System.Windows.Forms.SaveFileDialog
-$f.Title = "Save File As"
+$f.Title = "{}"
 $f.FileName = "{}"
-$f.Filter = "All Files (*.*)|*.*"
+$f.Filter = "{}"
+$f.OverwritePrompt = $true
+$f.RestoreDirectory = $true
 $app = New-Object System.Windows.Forms.Form
 $app.TopMost = $true
 if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {{
     Write-Output $f.FileName
 }}
 "#,
-                default_file
+                safe_title, default_file, safe_filter
             )
         };
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps_cmd])
+
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-STA", "-Command", &ps_cmd]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let output = cmd
             .output()
             .map_err(|e| format!("Failed to open save file dialog: {}", e))?;
         let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !res.is_empty() {
-            return Ok(Some(res));
+            return Ok(Some(res.replace('\\', "/")));
         }
         return Ok(None);
     }
-    #[cfg(not(target_os = "windows"))]
+
+    #[cfg(target_os = "macos")]
     {
+        let dialog_title = title.unwrap_or_else(|| {
+            if is_directory {
+                "Select Destination Folder".to_string()
+            } else {
+                "Save File As".to_string()
+            }
+        });
+        let script = if is_directory {
+            format!(
+                r#"POSIX path of (choose folder with prompt "{}")"#,
+                dialog_title.replace('"', "'")
+            )
+        } else {
+            let default_file = default_name.unwrap_or_else(|| "downloaded_file".into());
+            format!(
+                r#"POSIX path of (choose file name with prompt "{}" default name "{}")"#,
+                dialog_title.replace('"', "'"),
+                default_file.replace('"', "'")
+            )
+        };
+        let output = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("Failed to open macOS save dialog: {}", e))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !stdout.is_empty() {
+            return Ok(Some(stdout));
+        }
+        return Ok(None);
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let dialog_title = title.unwrap_or_else(|| {
+            if is_directory {
+                "Select Destination Folder".to_string()
+            } else {
+                "Save File As".to_string()
+            }
+        });
+        let mut args = vec!["--file-selection", "--title", &dialog_title];
+        if is_directory {
+            args.push("--directory");
+        } else {
+            args.push("--save");
+            args.push("--confirm-overwrite");
+            if let Some(ref def_name) = default_name {
+                args.push("--filename");
+                args.push(def_name);
+            }
+        }
+        let output = std::process::Command::new("zenity").args(&args).output();
+        if let Ok(out) = output {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !stdout.is_empty() {
+                    return Ok(Some(stdout));
+                }
+            }
+        }
         Ok(None)
     }
+}
+
+#[tauri::command]
+pub fn save_local_text_file(path: String, content: String) -> Result<String, String> {
+    let p = Path::new(&path);
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
+        }
+    }
+    std::fs::write(p, content.as_bytes())
+        .map_err(|e| format!("Failed to write file {}: {}", path, e))?;
+    Ok(path.replace('\\', "/"))
+}
+
+#[tauri::command]
+pub fn read_local_text_file(path: String) -> Result<String, String> {
+    let p = Path::new(&path);
+    if !p.exists() {
+        return Err(format!("File does not exist: {}", path));
+    }
+    std::fs::read_to_string(p)
+        .map_err(|e| format!("Failed to read file {}: {}", path, e))
 }
 
 #[tauri::command]
@@ -2426,26 +3166,39 @@ pub fn get_desktop_dir() -> Result<String, String> {
 
 #[tauri::command]
 pub fn open_path_in_os(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer")
-            .arg(&path)
-            .spawn()
+        let mut cmd = std::process::Command::new("explorer");
+        if p.is_file() {
+            cmd.arg(format!("/select,{}", path.replace('/', "\\")));
+        } else {
+            cmd.arg(path.replace('/', "\\"));
+        }
+        cmd.spawn()
             .map_err(|e| format!("Failed to open file in OS: {}", e))?;
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg(&path)
-            .spawn()
+        let mut cmd = std::process::Command::new("open");
+        if p.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(&path);
+        cmd.spawn()
             .map_err(|e| format!("Failed to open file in OS: {}", e))?;
         Ok(())
     }
     #[cfg(target_os = "linux")]
     {
+        let target = if p.is_file() {
+            p.parent().unwrap_or(p).to_string_lossy().to_string()
+        } else {
+            path
+        };
         std::process::Command::new("xdg-open")
-            .arg(&path)
+            .arg(&target)
             .spawn()
             .map_err(|e| format!("Failed to open file in OS: {}", e))?;
         Ok(())
@@ -2588,6 +3341,81 @@ pub async fn apply_file_with_backup(
     })
     .await
     .map_err(|e| format!("Local diff apply task error: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ls_output_rejects_switch_banner_and_shell_echo() {
+        let garbage = r#"
+******************************************************************************
+* Copyright (c) 2004-2020 New H3C Technologies Co., Ltd. All rights reserved.*
+* Without the owner's prior written consent,                                 *
+* no decompiling or reverse-engineering shall be allowed.                    *
+******************************************************************************
+python3 -c "import base64" && (LC_ALL=C ls -la --full-time 2>/dev/null || LC_ALL=C ls -la)
+% Unrecognized command found at '^' position.
+"#;
+        let items = parse_ls_output(garbage, "/");
+        assert!(items.is_empty(), "Expected no fake files from switch banner, got: {:?}", items);
+    }
+
+    #[test]
+    fn parse_switch_dir_output_parses_h3c_comware_listing() {
+        let h3c_dir = r#"
+Directory of flash:
+   0 -rw-      220684 Jan 01 2013 00:00:00   defaultfile.zip
+   1 drw-           - Jan 01 2013 00:00:14   diagfile
+   2 -rw-         735 Jan 01 2013 04:38:11   hostkey
+   3 -rw-       10285 Jun 09 2024 00:02:37   iccrunning.cfg
+   4 -rw-      174491 Jun 09 2024 00:02:37   iccrunning.mdb
+   5 -rw-        1525 Sep 20 2014 16:39:20   ifindex.dat
+   6 drw-           - Jan 02 2013 00:00:14   logfile
+   7 drw-           - Jan 01 2013 00:00:43   pki
+   8 -rw-     5799936 Jan 01 2013 00:00:00   s5130s_ei-cmw710-boot-r6126p20.bin
+   9 -rw-    43059200 Jan 01 2013 00:00:00   s5130s_ei-cmw710-system-r6126p20.bin
+  10 drw-           - Jan 01 2013 00:00:14   seclog
+  11 -rw-         591 Jan 01 2013 04:38:11   serverkey
+  12 -rw-        5675 Sep 20 2014 16:39:21   startup.cfg
+  13 -rw-      113413 Sep 20 2014 16:39:22   startup.mdb
+  14 drw-           - Jan 01 2013 00:00:45   versionInfo
+251904 KB total (190304 KB free)
+"#;
+        let (base_dir, items) = parse_switch_dir_output(h3c_dir, "flash:/");
+        assert_eq!(base_dir, "flash:/");
+        assert_eq!(items.len(), 15);
+        // Folders come first (5 dirs: diagfile, logfile, pki, seclog, versionInfo)
+        assert!(items[0].is_dir);
+        assert_eq!(items[0].name, "diagfile");
+        assert_eq!(items[0].path, "flash:/diagfile");
+
+        let startup = items.iter().find(|f| f.name == "startup.cfg").expect("startup.cfg missing");
+        assert!(!startup.is_dir);
+        assert_eq!(startup.size, 5675);
+        assert_eq!(startup.path, "flash:/startup.cfg");
+        assert_eq!(startup.modified_str.as_deref(), Some("Sep 20 2014 16:39:21"));
+    }
+
+    #[test]
+    fn parse_switch_dir_output_parses_huawei_and_cisco() {
+        let mixed = r#"
+Directory of flash:/
+    0  -rw-      1,234,567  Jan 01 2024 00:00:00   vrpcfg.zip
+    1  drw-              -  2024-06-09 12:34:56    logfile
+    2  -rwx           5675  Jun 09 2024 00:02:37 +00:00 config.text
+"#;
+        let (base_dir, items) = parse_switch_dir_output(mixed, "flash:/");
+        assert_eq!(base_dir, "flash:/");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].name, "logfile");
+        assert!(items[0].is_dir);
+        let cfg = items.iter().find(|f| f.name == "config.text").expect("config.text missing");
+        assert_eq!(cfg.size, 5675);
+        let vrp = items.iter().find(|f| f.name == "vrpcfg.zip").expect("vrpcfg.zip missing");
+        assert_eq!(vrp.size, 1_234_567);
+    }
 }
 
 

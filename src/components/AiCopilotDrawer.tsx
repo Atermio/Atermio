@@ -62,6 +62,8 @@ import {
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { highlightCode, highlightShellCommand } from '../utils/codeHighlighter';
+import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
 
 export interface PaneContextSnapshot {
   sessionId: string;
@@ -298,7 +300,7 @@ const CopilotCodeBlockCard: React.FC<CopilotCodeCardProps> = ({
 
       {/* Code Body */}
       <pre className="p-3 text-xs font-mono text-slate-200 overflow-x-auto whitespace-pre leading-relaxed">
-        {codeBody}
+        {highlightCode(codeBody, langTag || 'shell')}
       </pre>
 
       {/* Risk Warning Note */}
@@ -427,9 +429,9 @@ const CopilotCodeBlockCard: React.FC<CopilotCodeCardProps> = ({
           </div>
 
           {tracker.expandedOutput && tracker.outputPreview && (
-            <pre className="p-2 rounded bg-[#060911] border border-slate-800/80 text-[11px] font-mono text-slate-300 max-h-40 overflow-auto whitespace-pre-wrap break-all">
-              {tracker.outputPreview}
-            </pre>
+            <div className="p-2 rounded bg-[#060911] border border-slate-800/80 text-[11px] font-mono max-h-40 overflow-auto">
+              {renderTerminalColorizedOutput(tracker.outputPreview, false, undefined, codeBody)}
+            </div>
           )}
         </div>
       )}
@@ -1371,7 +1373,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
               {/* Command Line Box */}
               <div className="rounded-md bg-slate-950 border border-slate-800/90 px-2.5 py-1.5 font-mono text-xs text-cyan-200 overflow-x-auto whitespace-pre-wrap break-all">
                 <span className="text-emerald-400 select-none mr-1.5">$</span>
-                {step.command}
+                {highlightShellCommand(step.command)}
               </div>
 
               {/* Explanation & Risk Warning */}
@@ -1450,9 +1452,11 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
 
               {/* Command Execution Output */}
               {isExpanded && (step.exec_state === 'completed' || step.exec_state === 'error') && (
-                <pre className="mt-1 p-2 rounded-md bg-[#04070e] border border-slate-800/80 text-[11px] font-mono text-slate-300 max-h-44 overflow-auto whitespace-pre-wrap break-all">
-                  {step.output && step.output.trim() ? step.output : t('copilot_cmd_no_output')}
-                </pre>
+                <div className="mt-1 p-2 rounded-md bg-[#04070e] border border-slate-800/80 text-[11px] font-mono max-h-44 overflow-auto">
+                  {step.output && step.output.trim()
+                    ? renderTerminalColorizedOutput(step.output, false, undefined, step.command)
+                    : <span className="text-slate-500">{t('copilot_cmd_no_output')}</span>}
+                </div>
               )}
             </div>
           );

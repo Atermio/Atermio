@@ -29,6 +29,13 @@ export interface Session {
   authType?: 'password' | 'key';
   keyPath?: string;
   jumpHost?: string; // Bastion / Jump host (ProxyJump or SSH Local Tunnel)
+  proxyCommand?: string; // OpenSSH ProxyCommand
+  remoteCommand?: string; // OpenSSH RemoteCommand executed on interactive connect
+  tags?: string[];
+  sshConfigAlias?: string; // Source ~/.ssh/config alias when managed by SSH config sync
+  sshConfigManaged?: boolean;
+  sshConfigSourcePath?: string;
+  sshConfigRemoteCommandManaged?: boolean;
   sshAlgorithms?: 'legacy' | 'standard' | 'all';
   defaultMode?: 'native' | 'shell' | 'agent';
   // Serial Console parameters
@@ -39,6 +46,7 @@ export interface Session {
   parity?: 'none' | 'even' | 'odd';
   flowControl?: 'none' | 'software' | 'hardware';
   // Cross-Platform RDP parameters
+  rdpDisplayMode?: 'embedded' | 'external' | 'web';
   rdpResolution?: 'smart' | '1920x1080' | '1600x900' | '1366x768' | 'fullscreen';
   rdpClipboard?: boolean;
   rdpAudio?: 0 | 1 | 2; // 0 = play locally, 1 = leave on remote, 2 = mute
@@ -300,4 +308,227 @@ export interface TabCompletionResult {
   replace_start: number;
   replace_end: number;
   candidates: string[];
+}
+
+export interface InboundMcpConfig {
+  enabled: boolean;
+  port: number;
+  bearer_token: string;
+  require_auth: boolean;
+}
+
+export interface InboundMcpStatus {
+  running: boolean;
+  endpoint_url: string;
+  port: number;
+  require_auth: boolean;
+  total_requests: number;
+  last_error?: string | null;
+}
+
+export interface McpInboundApprovalRequest {
+  request_id: string;
+  session_id: string;
+  session_name: string;
+  command: string;
+  explanation: string;
+  risk_level: RiskLevel;
+  risk_reason?: string | null;
+  client_hint: string;
+}
+
+// ==================== SSH Config Import & Live Sync ====================
+
+export interface SshConfigProxyHop {
+  alias: string;
+  host: string;
+  user?: string | null;
+  port?: number | null;
+  identityFile?: string | null;
+}
+
+export interface SshConfigHost {
+  alias: string;
+  hostname: string;
+  user?: string | null;
+  port: number;
+  identityFile?: string | null;
+  forwardX11: boolean;
+  forwardAgent: boolean;
+  connectTimeout?: number | null;
+  proxyChain: SshConfigProxyHop[];
+  jumpHost?: string | null;
+  proxyCommand?: string | null;
+  remoteCommand?: string | null;
+  remoteCommandDefined: boolean;
+  matchedByMatchBlock: boolean;
+  sourceFile: string;
+}
+
+export interface SshConfigParseResult {
+  configPath: string;
+  exists: boolean;
+  includedFiles: string[];
+  hosts: SshConfigHost[];
+  warnings: string[];
+}
+
+export interface SshConfigWatchStatus {
+  enabled: boolean;
+  configPath: string;
+  watchingFiles: number;
+}
+
+export interface SshConfigUpdatedEvent {
+  configPath: string;
+  hosts: SshConfigHost[];
+  includedFiles: string[];
+  updatedAt: number;
+}
+
+export interface SshConfigSyncSettings {
+  enabled: boolean;
+  autoImportNew: boolean;
+  customPath: string;
+  targetGroupId: string;
+  lastSyncedAt?: number;
+  lastImportedCount?: number;
+  lastUpdatedCount?: number;
+}
+
+// ==================== Third-Party Client Import ====================
+
+export type ThirdPartyImportSource =
+  | 'securecrt'
+  | 'xshell'
+  | 'termius'
+  | 'mobaxterm'
+  | 'windterm'
+  | 'electerm'
+  | 'finalshell'
+  | 'xterminal';
+
+export type ImportedAuthType = 'password' | 'key' | 'certificate' | 'agent';
+
+export interface ImportedConnectionDraft {
+  id: string;
+  source: ThirdPartyImportSource;
+  sourcePath: string;
+  name: string;
+  group?: string | null;
+  host: string;
+  port: number;
+  username: string;
+  authType: ImportedAuthType;
+  keyPath?: string | null;
+  certPath?: string | null;
+  tags: string[];
+  warnings: string[];
+  unsupportedFields: string[];
+  duplicate: boolean;
+  importable: boolean;
+}
+
+export interface ImportErrorInfo {
+  sourcePath: string;
+  message: string;
+}
+
+export interface ConnectionImportPreview {
+  source: ThirdPartyImportSource;
+  total: number;
+  importable: number;
+  duplicates: number;
+  warnings: number;
+  errors: ImportErrorInfo[];
+  drafts: ImportedConnectionDraft[];
+}
+
+export interface ResolvedImportSession {
+  draft: ImportedConnectionDraft;
+  password?: string | null;
+}
+
+// ==================== Cloud Sync ====================
+
+export type CloudBackendType =
+  | 'webdav'
+  | 's3'
+  | 'git'
+  | 'github_gist'
+  | 'dropbox'
+  | 'onedrive'
+  | 'google_drive'
+  | 'http_json';
+
+export interface CloudSyncScope {
+  sessions: boolean;
+  snippets: boolean;
+  skills: boolean;
+  kbConfig: boolean;
+  mcpServers: boolean;
+  preferences: boolean;
+}
+
+export interface CloudSyncConfig {
+  enabled: boolean;
+  backendType: CloudBackendType;
+  endpoint: string;
+  namespace: string;
+  authType: 'none' | 'basic' | 'bearer';
+  username: string;
+  password: string;
+  token: string;
+  s3Bucket: string;
+  s3Region: string;
+  s3AccessKeyId: string;
+  s3SecretAccessKey: string;
+  s3SessionToken: string;
+  gitRepository: string;
+  gitBranch: string;
+  gistId: string;
+  customHeadersText: string;
+  syncPassword: string;
+  encryptSnapshot: boolean;
+  autoSyncIntervalMinutes: number;
+  scope: CloudSyncScope;
+  deviceId: string;
+  lastSyncedAt?: number;
+  lastRemoteEtag?: string;
+  lastSyncedRevision?: string;
+  lastSyncDirection?: 'push' | 'pull' | 'merge' | 'noop';
+}
+
+export interface CloudRemoteMetadata {
+  exists: boolean;
+  revision?: string | null;
+  etag?: string | null;
+  uploadedAt?: string | null;
+  deviceId?: string | null;
+  encrypted: boolean;
+  sizeBytes?: number | null;
+  blobPath?: string | null;
+  summary?: {
+    sessionsCount?: number;
+    groupsCount?: number;
+    snippetsCount?: number;
+    skillsCount?: number;
+    mcpCount?: number;
+  } | null;
+}
+
+export interface CloudSyncTestResult {
+  ok: boolean;
+  message: string;
+  metadata: CloudRemoteMetadata;
+}
+
+export interface CloudSyncHistoryEntry {
+  id: string;
+  timestamp: number;
+  backendType: CloudBackendType;
+  action: 'sync' | 'push' | 'pull' | 'merge' | 'test';
+  status: 'success' | 'conflict' | 'error';
+  message: string;
+  revision?: string;
 }

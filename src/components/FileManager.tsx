@@ -45,6 +45,7 @@ import {
   MonitorDown,
   Files,
   FolderUp,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { openPath } from '@tauri-apps/plugin-opener';
 import { startDrag } from '@crabnebula/tauri-plugin-drag';
@@ -197,7 +198,73 @@ export const FileManager: React.FC<FileManagerProps> = ({
     user: session?.user || '',
     password: session?.password || '',
   });
+  const [ftpPortInput, setFtpPortInput] = useState<string>('21');
   const [isFtpModalOpen, setIsFtpModalOpen] = useState(false);
+
+  // Editable SFTP connection override (allows re-editing SFTP params or using SFTP on non-SSH sessions)
+  const [sftpConfig, setSftpConfig] = useState<{
+    host: string;
+    port: number;
+    user: string;
+    password: string;
+    keyPath: string;
+  } | null>(null);
+  const [isSftpModalOpen, setIsSftpModalOpen] = useState(false);
+  const [sftpDraft, setSftpDraft] = useState<{
+    host: string;
+    port: string;
+    user: string;
+    password: string;
+    keyPath: string;
+  }>({
+    host: session?.host || '',
+    port: String(session?.type === 'ssh' ? (session?.port || 22) : 22),
+    user: session?.user || '',
+    password: session?.password || '',
+    keyPath: session?.keyPath || '',
+  });
+
+  // Sync default FTP/SFTP fields when active session changes
+  useEffect(() => {
+    setSftpConfig(null);
+    setFtpConfig({
+      host: session?.host || '',
+      port: 21,
+      user: session?.user || '',
+      password: session?.password || '',
+    });
+    setFtpPortInput('21');
+    setSftpDraft({
+      host: session?.host || '',
+      port: String(session?.type === 'ssh' ? (session?.port || 22) : 22),
+      user: session?.user || '',
+      password: session?.password || '',
+      keyPath: session?.keyPath || '',
+    });
+  }, [session?.id]);
+
+  const openFtpModal = useCallback(() => {
+    setFtpPortInput(String(ftpConfig.port || 21));
+    setIsFtpModalOpen(true);
+  }, [ftpConfig.port]);
+
+  const openSftpModal = useCallback(() => {
+    const base = sftpConfig || {
+      host: session?.host || '',
+      port: session?.type === 'ssh' ? (session?.port || 22) : 22,
+      user: session?.user || '',
+      password: session?.password || '',
+      keyPath: session?.keyPath || '',
+    };
+    setSftpDraft({
+      host: base.host,
+      port: String(base.port || 22),
+      user: base.user,
+      password: base.password,
+      keyPath: base.keyPath,
+    });
+    setIsSftpModalOpen(true);
+  }, [sftpConfig, session]);
 
   // Column reordering & resizing state (persisted in localStorage)
   const [columnOrder, setColumnOrder] = useState<ColumnKey[]>(() => {
@@ -644,38 +711,87 @@ export const FileManager: React.FC<FileManagerProps> = ({
     });
   };
 
-  const getBackendSession = useCallback(() => {
-    if (!session || session.type !== 'ssh') return null;
-    return {
-      id: session.id,
-      name: session.name || session.id,
-      session_type: session.type,
-      host: session.host || null,
-      port: session.port || 22,
-      user: session.user || null,
-      password: session.password || null,
-      key_path: session.keyPath || null,
-      jump_host: session.jumpHost || null,
-      ssh_algorithms: session.sshAlgorithms || 'legacy',
-    };
-  }, [session]);
+  const buildBackendSession = useCallback(
+    (overrideSftp?: {
+      host: string;
+      port: number;
+      user: string;
+      password: string;
+      keyPath: string;
+    } | null) => {
+      const effectiveOverride = overrideSftp !== undefined ? overrideSftp : sftpConfig;
+      if (effectiveOverride && effectiveOverride.host.trim()) {
+        return {
+          id: session ? `${session.id}-sftp-custom` : 'custom-sftp',
+          name: session?.name || effectiveOverride.host.trim(),
+          session_type: 'ssh',
+          host: effectiveOverride.host.trim(),
+          port: effectiveOverride.port || 22,
+          user: effectiveOverride.user.trim() || null,
+          password: effectiveOverride.password || null,
+          key_path: effectiveOverride.keyPath.trim() || null,
+          jump_host: session?.jumpHost || null,
+          ssh_algorithms: session?.sshAlgorithms || 'legacy',
+        };
+      }
+      if (!session || session.type !== 'ssh') return null;
+      return {
+        id: session.id,
+        name: session.name || session.id,
+        session_type: session.type,
+        host: session.host || null,
+        port: session.port || 22,
+        user: session.user || null,
+        password: session.password || null,
+        key_path: session.keyPath || null,
+        jump_host: session.jumpHost || null,
+        ssh_algorithms: session.sshAlgorithms || 'legacy',
+      };
+    },
+    [session, sftpConfig]
+  );
+
+  const getBackendSession = useCallback(() => buildBackendSession(), [buildBackendSession]);
 
   // Load Remote Directory (with in-memory cache to prevent reloading flicker on toggle)
   const loadRemoteDirectory = useCallback(
-    async (dirPath: string, force = false) => {
-      if ((!session || session.type !== 'ssh') && protocol === 'sftp') {
+    async (
+      dirPath: string,
+      force = false,
+      override?: {
+        protocol?: 'sftp' | 'ftp';
+        ftpConfig?: FtpConfig;
+        sftpConfig?: {
+          host: string;
+          port: number;
+          user: string;
+          password: string;
+          keyPath: string;
+        } | null;
+      }
+    ) => {
+      const activeProtocol = override?.protocol ?? protocol;
+      const activeFtp = override?.ftpConfig ?? ftpConfig;
+      const activeSftp = override && 'sftpConfig' in override ? override.sftpConfig : sftpConfig;
+      const sess = buildBackendSession(activeSftp);
+
+      if (!sess && activeProtocol === 'sftp') {
         setErrorMessage(t('sftp_requires_ssh_session'));
         setFiles([]);
         return;
       }
-      if (!session && protocol !== 'ftp') return;
+      if (!session && activeProtocol !== 'ftp' && !sess) return;
 
       if (activeRemoteLoadingRef.current === dirPath && !force) {
         return;
       }
       activeRemoteLoadingRef.current = dirPath;
 
-      const cacheKey = `${protocol}:${session?.id || 'host'}:${dirPath}`;
+      const cacheTarget =
+        activeProtocol === 'ftp'
+          ? `${activeFtp.host}:${activeFtp.port}:${activeFtp.user || ''}`
+          : `${sess?.host || session?.id || 'host'}:${sess?.port || 22}:${sess?.user || ''}`;
+      const cacheKey = `${activeProtocol}:${cacheTarget}:${dirPath}`;
       if (force) {
         remoteDirCache.delete(cacheKey);
       }
@@ -694,12 +810,11 @@ export const FileManager: React.FC<FileManagerProps> = ({
       setLoading(!cached);
       setErrorMessage(null);
       try {
-        const sess = getBackendSession();
         const res = await invoke<RemoteDirectoryResult>('list_remote_directory', {
           session: sess,
-          ftpConfig: protocol === 'ftp' ? ftpConfig : null,
+          ftpConfig: activeProtocol === 'ftp' ? activeFtp : null,
           path: dirPath,
-          protocol,
+          protocol: activeProtocol,
           force,
         });
         remoteDirCache.set(cacheKey, { items: res.items, timestamp: Date.now() });
@@ -714,7 +829,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
           msg.toLowerCase().includes('cannot find the path');
         if (dirPath !== '~' && isPermissionOrNotFound) {
           // Auto fallback to home directory "~"
-          loadRemoteDirectory('~', true);
+          loadRemoteDirectory('~', true, override);
           return;
         }
         setErrorMessage(msg);
@@ -723,7 +838,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         setLoading(false);
       }
     },
-    [session, getBackendSession, protocol, ftpConfig, t]
+    [session, buildBackendSession, protocol, ftpConfig, sftpConfig, t]
   );
 
   // Load Local Directory (with in-memory cache)
@@ -805,9 +920,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
     }
   }, [isOpen, protocol, isDualPane]);
 
-  // Follow terminal directory if enabled
+  // Follow terminal directory if enabled (skip overwriting switch storage paths like flash:/)
   useEffect(() => {
     if (!isOpen || !followTerminalDir || !terminalCwd || terminalCwd === '~') return;
+    if (/^[a-zA-Z0-9#_-]+:/.test(currentPathRef.current || '')) return;
     if (terminalCwd !== lastFollowedCwdRef.current) {
       lastFollowedCwdRef.current = terminalCwd;
       loadRemoteDirectory(terminalCwd);
@@ -929,10 +1045,25 @@ export const FileManager: React.FC<FileManagerProps> = ({
     return `${formatBytes(bps)}/s`;
   };
 
-  // Remote Breadcrumbs: root '/' is always accessible
+  // Remote Breadcrumbs: supports POSIX '/' roots and network switch storage roots (e.g. 'flash:/', 'slot1#flash:/')
   const breadcrumbSegments = useMemo(() => {
     if (!currentPath || currentPath === '~') {
       return [{ name: '~', path: '~' }];
+    }
+    const swMatch = currentPath.match(/^([a-zA-Z0-9#_-]+:)\/?(.*)$/);
+    if (swMatch) {
+      const rootPrefix = `${swMatch[1]}/`;
+      const rest = (swMatch[2] || '').replace(/^\/+|\/+$/g, '');
+      const result = [{ name: rootPrefix, path: rootPrefix }];
+      if (rest) {
+        const parts = rest.split('/').filter(Boolean);
+        let accum = swMatch[1];
+        for (const part of parts) {
+          accum += '/' + part;
+          result.push({ name: part, path: accum });
+        }
+      }
+      return result;
     }
     const clean = currentPath.startsWith('/') ? currentPath : '/' + currentPath;
     const parts = clean.split('/').filter(Boolean);
@@ -972,8 +1103,21 @@ export const FileManager: React.FC<FileManagerProps> = ({
     }
   }, [localCurrentPath]);
 
-  // Requirement 3: 返回按钮要求一直可以返回到根目录
+  // Navigate up one remote directory level (supports both POSIX '/' and switch storage roots like 'flash:/')
   const handleRemoteGoUp = () => {
+    const swMatch = currentPath.match(/^([a-zA-Z0-9#_-]+:)\/?(.*)$/);
+    if (swMatch) {
+      const rootPrefix = `${swMatch[1]}/`;
+      const rest = (swMatch[2] || '').replace(/^\/+|\/+$/g, '');
+      if (!rest) return;
+      const lastSlash = rest.lastIndexOf('/');
+      if (lastSlash < 0) {
+        loadRemoteDirectory(rootPrefix);
+      } else {
+        loadRemoteDirectory(`${swMatch[1]}/${rest.substring(0, lastSlash)}`);
+      }
+      return;
+    }
     const clean = currentPath.replace(/\/+$/, '');
     if (clean === '' || clean === '/') return;
     const lastSlash = clean.lastIndexOf('/');
@@ -2260,7 +2404,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
   return (
     <div
       className={`w-full flex flex-col overflow-hidden select-none transition-all duration-200 z-30 ${
-        effectiveFullscreen ? 'h-full fixed inset-0 z-50 bg-[#0c1220]' : layoutMode === 'dock' ? 'h-80 border-t min-h-[180px]' : 'h-full border-r'
+        effectiveFullscreen ? 'h-full fixed inset-0 z-50 bg-[#0c1220]' : layoutMode === 'dock' ? 'h-80 border-t min-h-[180px]' : 'h-full'
       }`}
       style={{
         backgroundColor: theme.terminal.background || '#0c1220',
@@ -2301,7 +2445,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             {session ? session.name : t('file_manager')}
           </span>
 
-          {/* Requirement 1: Interactive Protocol Switcher (SFTP / FTP) - fixed positioning so never clipped */}
+          {/* Interactive Protocol Switcher (SFTP / FTP) - rendered via Portal so backdrop-blur never traps fixed positioning */}
           <div className="relative flex-shrink-0">
             <button
               ref={protocolBtnRef}
@@ -2310,7 +2454,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
                 e.stopPropagation();
                 const rect = protocolBtnRef.current?.getBoundingClientRect();
                 if (rect) {
-                  setProtocolMenuPos({ top: rect.bottom + 4, left: Math.max(8, rect.left) });
+                  const menuW = 196;
+                  const menuH = 120;
+                  const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - menuW - 8));
+                  const top =
+                    rect.bottom + 4 + menuH > window.innerHeight
+                      ? Math.max(8, rect.top - menuH - 4)
+                      : rect.bottom + 4;
+                  setProtocolMenuPos({ top, left });
                 }
                 setIsProtocolMenuOpen((prev) => !prev);
               }}
@@ -2321,42 +2472,102 @@ export const FileManager: React.FC<FileManagerProps> = ({
               <ChevronDown className="w-2.5 h-2.5 opacity-70" />
             </button>
 
-            {isProtocolMenuOpen && (
-              <div
-                className="fixed py-1 w-36 rounded-lg bg-slate-900/98 border border-slate-700 shadow-2xl z-[9999] text-xs font-sans backdrop-blur-md animate-fade-in"
-                style={{ top: protocolMenuPos.top, left: protocolMenuPos.left }}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProtocol('sftp');
-                    setIsProtocolMenuOpen(false);
-                    loadRemoteDirectory('~');
-                  }}
-                  className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between hover:bg-slate-800 cursor-pointer ${
-                    protocol === 'sftp' ? 'text-indigo-400 font-semibold' : 'text-slate-300'
+            {isProtocolMenuOpen &&
+              createPortal(
+                <div
+                  className={`fixed py-1 w-48 rounded-xl border shadow-2xl z-[99999] text-xs font-sans animate-fade-in ${
+                    theme.isLight
+                      ? 'bg-white border-slate-200 text-slate-800'
+                      : 'bg-[#0f172a] border-slate-700/90 text-slate-200'
                   }`}
+                  style={{ top: protocolMenuPos.top, left: protocolMenuPos.left }}
+                  onClick={(e) => e.stopPropagation()}
                 >
-                  <span>SFTP (SSH)</span>
-                  {protocol === 'sftp' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProtocol('ftp');
-                    setIsProtocolMenuOpen(false);
-                    setIsFtpModalOpen(true);
-                  }}
-                  className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between hover:bg-slate-800 cursor-pointer ${
-                    protocol === 'ftp' ? 'text-indigo-400 font-semibold' : 'text-slate-300'
-                  }`}
-                >
-                  <span>FTP</span>
-                  {protocol === 'ftp' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
-                </button>
-              </div>
-            )}
+                  {/* SFTP option + direct parameter edit button */}
+                  <div className="flex items-center px-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProtocol('sftp');
+                        setIsProtocolMenuOpen(false);
+                        if ((!session || session.type !== 'ssh') && !sftpConfig?.host) {
+                          openSftpModal();
+                        } else {
+                          loadRemoteDirectory('~', true, { protocol: 'sftp' });
+                        }
+                      }}
+                      className={`flex-1 px-2 py-1.5 rounded-lg text-left flex items-center justify-between hover:bg-slate-800/80 cursor-pointer ${
+                        protocol === 'sftp' ? 'text-indigo-400 font-semibold' : 'text-slate-300'
+                      }`}
+                    >
+                      <span className="truncate">SFTP (SSH)</span>
+                      {protocol === 'sftp' && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsProtocolMenuOpen(false);
+                        openSftpModal();
+                      }}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-300 hover:bg-slate-800/80 cursor-pointer"
+                      title={t('sftp_settings')}
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                    </button>
+                  </div>
+
+                  {/* FTP option + direct parameter edit button */}
+                  <div className="flex items-center px-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProtocol('ftp');
+                        setIsProtocolMenuOpen(false);
+                        openFtpModal();
+                      }}
+                      className={`flex-1 px-2 py-1.5 rounded-lg text-left flex items-center justify-between hover:bg-slate-800/80 cursor-pointer ${
+                        protocol === 'ftp' ? 'text-indigo-400 font-semibold' : 'text-slate-300'
+                      }`}
+                    >
+                      <span className="truncate">FTP</span>
+                      {protocol === 'ftp' && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsProtocolMenuOpen(false);
+                        openFtpModal();
+                      }}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-300 hover:bg-slate-800/80 cursor-pointer"
+                      title={t('ftp_settings')}
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                    </button>
+                  </div>
+
+                  <div className="my-1 border-t border-slate-800/80" />
+
+                  {/* Re-edit active protocol parameters */}
+                  <div className="px-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsProtocolMenuOpen(false);
+                        if (protocol === 'ftp') {
+                          openFtpModal();
+                        } else {
+                          openSftpModal();
+                        }
+                      }}
+                      className="w-full px-2 py-1.5 rounded-lg text-left flex items-center gap-2 text-slate-300 hover:text-white hover:bg-slate-800/80 cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3 h-3 text-cyan-400" />
+                      <span className="truncate">{t('edit_connection_params')}</span>
+                    </button>
+                  </div>
+                </div>,
+                document.body
+              )}
           </div>
         </div>
 
@@ -3231,18 +3442,34 @@ export const FileManager: React.FC<FileManagerProps> = ({
                   <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-400" />
                   <span className="whitespace-pre-wrap">{errorMessage}</span>
                 </div>
-                {(!session || session.type !== 'ssh') && protocol === 'sftp' && (
+                <div className="flex items-center flex-wrap gap-2">
                   <button
                     type="button"
                     onClick={() => {
-                      setProtocol('ftp');
-                      setIsFtpModalOpen(true);
+                      if (protocol === 'ftp') {
+                        openFtpModal();
+                      } else {
+                        openSftpModal();
+                      }
                     }}
-                    className="self-start px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium transition-colors cursor-pointer"
                   >
-                    {t('switch_to_ftp')}
+                    <SlidersHorizontal className="w-3 h-3 text-cyan-400" />
+                    <span>{t('edit_connection_params')}</span>
                   </button>
-                )}
+                  {(!session || session.type !== 'ssh') && protocol === 'sftp' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProtocol('ftp');
+                        openFtpModal();
+                      }}
+                      className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer"
+                    >
+                      {t('switch_to_ftp')}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -4390,8 +4617,24 @@ export const FileManager: React.FC<FileManagerProps> = ({
                   <label className="block text-slate-400 mb-1">{t('ftp_port')}</label>
                   <input
                     type="number"
-                    value={ftpConfig.port || 21}
-                    onChange={(e) => setFtpConfig({ ...ftpConfig, port: Number(e.target.value) })}
+                    min={1}
+                    max={65535}
+                    value={ftpPortInput}
+                    placeholder="21"
+                    onChange={(e) => {
+                      const cleaned = e.target.value.replace(/[^\d]/g, '');
+                      setFtpPortInput(cleaned);
+                      const parsed = parseInt(cleaned, 10);
+                      if (!Number.isNaN(parsed) && parsed > 0 && parsed <= 65535) {
+                        setFtpConfig((prev) => ({ ...prev, port: parsed }));
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = parseInt(ftpPortInput, 10);
+                      const resolved = !Number.isNaN(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 21;
+                      setFtpPortInput(String(resolved));
+                      setFtpConfig((prev) => ({ ...prev, port: resolved }));
+                    }}
                     className="w-full px-3 py-1.5 rounded-lg bg-[#070b14] border border-slate-700 text-slate-200 font-mono text-xs focus:outline-none focus:border-indigo-500"
                   />
                 </div>
@@ -4429,13 +4672,155 @@ export const FileManager: React.FC<FileManagerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    const parsed = parseInt(ftpPortInput, 10);
+                    const resolvedPort = !Number.isNaN(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 21;
+                    const nextFtp = { ...ftpConfig, port: resolvedPort };
+                    setFtpConfig(nextFtp);
+                    setFtpPortInput(String(resolvedPort));
+                    setProtocol('ftp');
                     setIsFtpModalOpen(false);
-                    loadRemoteDirectory('/');
+                    loadRemoteDirectory('/', true, { protocol: 'ftp', ftpConfig: nextFtp });
                   }}
-                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-md shadow-indigo-600/30"
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-md shadow-indigo-600/30 cursor-pointer"
                 >
                   {t('connect_ftp')}
                 </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* SFTP Connection Settings Modal (Re-editable SFTP parameters) */}
+      {isSftpModalOpen &&
+        createPortal(
+          <div className="fixed inset-0 z-[99999] bg-black/70 backdrop-blur-md flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800/90 shadow-2xl p-5 flex flex-col gap-4 animate-scale-up">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                <div className="flex items-center gap-2 font-semibold text-slate-100 text-sm">
+                  <Server className="w-4 h-4 text-indigo-400" />
+                  <span>{t('sftp_settings')}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsSftpModalOpen(false)}
+                  className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className="col-span-2">
+                    <label className="block text-slate-400 mb-1">{t('sftp_host')}</label>
+                    <input
+                      type="text"
+                      value={sftpDraft.host}
+                      onChange={(e) => setSftpDraft((prev) => ({ ...prev, host: e.target.value }))}
+                      placeholder="192.168.1.100"
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#070b14] border border-slate-700 text-slate-200 font-mono text-xs focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">{t('sftp_port')}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={sftpDraft.port}
+                      placeholder="22"
+                      onChange={(e) =>
+                        setSftpDraft((prev) => ({
+                          ...prev,
+                          port: e.target.value.replace(/[^\d]/g, ''),
+                        }))
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#070b14] border border-slate-700 text-slate-200 font-mono text-xs focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">{t('ftp_user')}</label>
+                  <input
+                    type="text"
+                    value={sftpDraft.user}
+                    onChange={(e) => setSftpDraft((prev) => ({ ...prev, user: e.target.value }))}
+                    placeholder="root"
+                    className="w-full px-3 py-1.5 rounded-lg bg-[#070b14] border border-slate-700 text-slate-200 font-mono text-xs focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">{t('ftp_password')}</label>
+                  <input
+                    type="password"
+                    value={sftpDraft.password}
+                    onChange={(e) => setSftpDraft((prev) => ({ ...prev, password: e.target.value }))}
+                    className="w-full px-3 py-1.5 rounded-lg bg-[#070b14] border border-slate-700 text-slate-200 font-mono text-xs focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">{t('sftp_key_path')}</label>
+                  <input
+                    type="text"
+                    value={sftpDraft.keyPath}
+                    onChange={(e) => setSftpDraft((prev) => ({ ...prev, keyPath: e.target.value }))}
+                    placeholder={t('sftp_key_path_placeholder')}
+                    className="w-full px-3 py-1.5 rounded-lg bg-[#070b14] border border-slate-700 text-slate-200 font-mono text-xs focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                <div>
+                  {session?.type === 'ssh' && sftpConfig && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSftpConfig(null);
+                        setProtocol('sftp');
+                        setIsSftpModalOpen(false);
+                        loadRemoteDirectory('~', true, { protocol: 'sftp', sftpConfig: null });
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-cyan-300 text-xs cursor-pointer"
+                    >
+                      {t('reset_to_session_defaults')}
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsSftpModalOpen(false)}
+                    className="px-3 py-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-xs cursor-pointer"
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const parsed = parseInt(sftpDraft.port, 10);
+                      const resolvedPort = !Number.isNaN(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 22;
+                      const nextSftp = {
+                        host: sftpDraft.host.trim(),
+                        port: resolvedPort,
+                        user: sftpDraft.user.trim(),
+                        password: sftpDraft.password,
+                        keyPath: sftpDraft.keyPath.trim(),
+                      };
+                      setSftpConfig(nextSftp);
+                      setProtocol('sftp');
+                      setIsSftpModalOpen(false);
+                      loadRemoteDirectory('~', true, { protocol: 'sftp', sftpConfig: nextSftp });
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-md shadow-indigo-600/30 cursor-pointer"
+                  >
+                    {t('connect_sftp')}
+                  </button>
+                </div>
               </div>
             </div>
           </div>,

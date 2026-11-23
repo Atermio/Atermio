@@ -1,5 +1,6 @@
 import React from 'react';
 import { CheckSquare, Square, ExternalLink, Info, AlertTriangle, Lightbulb, ShieldAlert } from 'lucide-react';
+import { highlightCode } from '../utils/codeHighlighter';
 
 export interface MarkdownRendererProps {
   content: string;
@@ -200,8 +201,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                 {lang}
               </div>
             )}
-            <pre className="p-3 text-xs font-mono text-slate-200 overflow-x-auto whitespace-pre">
-              {codeBody}
+            <pre className="p-3 text-xs font-mono text-slate-200 overflow-x-auto whitespace-pre leading-relaxed">
+              {highlightCode(codeBody, lang)}
             </pre>
           </div>
         );

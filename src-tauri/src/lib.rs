@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod cloud_sync;
 pub mod completion;
 pub mod device;
 pub mod file_manager;
@@ -6,7 +7,11 @@ pub mod graphical;
 pub mod kb;
 pub mod mcp;
 pub mod pty;
+pub mod rdp_embed;
 pub mod remote;
+pub mod session_import;
+pub mod ssh_config;
+pub mod toolbox;
 pub mod x11;
 
 use ai::{
@@ -177,6 +182,7 @@ pub fn build_ssh_pty_args_and_envs(
     let mut envs: Vec<(String, String)> = vec![
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
+        ("CLICOLOR".to_string(), "1".to_string()),
     ];
 
     let mut args: Vec<String> = vec![
@@ -224,6 +230,14 @@ pub fn build_ssh_pty_args_and_envs(
     if let Some(j) = sess.jump_host.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
         args.push("-J".into());
         args.push(j.to_string());
+    } else if let Some(pc) = sess
+        .proxy_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
+    {
+        args.push("-o".into());
+        args.push(format!("ProxyCommand={}", pc));
     }
     if let Some(k) = sess.key_path.as_deref().filter(|k| !k.is_empty()) {
         args.push("-i".into());
@@ -312,6 +326,7 @@ fn spawn_interactive_command(
     let envs: Vec<(String, String)> = vec![
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
+        ("CLICOLOR".to_string(), "1".to_string()),
         ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
         ("PYTHONLEGACYWINDOWSSTDIO".to_string(), "0".to_string()),
         ("LC_ALL".to_string(), "C.UTF-8".to_string()),
@@ -484,7 +499,12 @@ fn spawn_interactive_command(
                 cols.max(20)
             );
             if command.trim().is_empty() {
-                String::new()
+                sess.remote_command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|rc| !rc.is_empty() && !rc.eq_ignore_ascii_case("none"))
+                    .map(str::to_string)
+                    .unwrap_or_default()
             } else {
                 let run_part = format!("exec {}", command);
                 format!("{}{}{}{}", cd_part, hist_part, env_part, run_part)
@@ -1918,6 +1938,7 @@ pub fn run() {
     let device_manager = DeviceSessionManager::new();
     let serial_manager = RawSerialManager::new();
     let graphical_manager = GraphicalSessionManager::new();
+    let rdp_embed_manager = rdp_embed::EmbeddedRdpManager::new();
     let x11_manager = X11ServerManager::new();
 
     // Sweep stale temporary SSH askpass directories & pre-warm local persistent shell + Tab completion
@@ -1930,6 +1951,28 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_drag::init())
+        .on_window_event(|window, event| {
+            use tauri::Manager;
+            match event {
+                tauri::WindowEvent::Moved(_)
+                | tauri::WindowEvent::Resized(_)
+                | tauri::WindowEvent::ScaleFactorChanged { .. }
+                | tauri::WindowEvent::Focused(true) => {
+                    if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
+                        rdp_mgr.sync_owner_window_geometry(window);
+                    }
+                }
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
+                        rdp_mgr.close_all_on_window(window);
+                    }
+                    if let Some(tb_mgr) = window.try_state::<toolbox::ToolboxManager>() {
+                        tb_mgr.stop_all();
+                    }
+                }
+                _ => {}
+            }
+        })
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
                 let window = webview.window();
@@ -1983,8 +2026,12 @@ pub fn run() {
         .manage(device_manager)
         .manage(serial_manager)
         .manage(graphical_manager)
+        .manage(rdp_embed_manager)
         .manage(x11_manager)
+        .manage(mcp::InboundMcpServerManager::new())
         .manage(file_manager::FileManagerState::new())
+        .manage(ssh_config::SshConfigWatcherState::new())
+        .manage(toolbox::ToolboxManager::new())
         .invoke_handler(tauri::generate_handler![
             log_debug,
             spawn_pty,
@@ -2010,6 +2057,10 @@ pub fn run() {
             kb::delete_managed_kb_note,
             mcp::test_mcp_server,
             mcp::call_mcp_tool,
+            mcp::get_inbound_mcp_status,
+            mcp::configure_inbound_mcp_server,
+            mcp::sync_mcp_workspace_state,
+            mcp::resolve_mcp_inbound_approval,
             execute_system_command,
             cancel_system_command,
             get_tab_completions,
@@ -2056,6 +2107,10 @@ pub fn run() {
             graphical::probe_rdp_endpoint,
             graphical::launch_rdp_session,
             graphical::generate_rdp_file_text,
+            rdp_embed::connect_embedded_rdp,
+            rdp_embed::update_embedded_rdp_bounds,
+            rdp_embed::disconnect_embedded_rdp,
+            rdp_embed::check_embedded_rdp_status,
             graphical::probe_spice_endpoint,
             graphical::launch_spice_session,
             graphical::parse_spice_vv_content,
@@ -2090,12 +2145,51 @@ pub fn run() {
             file_manager::pick_local_file_to_upload,
             file_manager::pick_local_folder_to_upload,
             file_manager::pick_local_save_path,
+            file_manager::save_local_text_file,
+            file_manager::read_local_text_file,
             file_manager::prepare_remote_file_for_drag,
             file_manager::download_remote_file_to_temp,
             file_manager::get_desktop_dir,
             file_manager::open_path_in_os,
             file_manager::read_local_file_bytes,
-            save_zmodem_file
+            save_zmodem_file,
+            ssh_config::get_default_ssh_config_path,
+            ssh_config::parse_ssh_config_hosts,
+            ssh_config::set_ssh_config_watch,
+            ssh_config::get_ssh_config_watch_status,
+            session_import::preview_third_party_import,
+            session_import::resolve_third_party_import_apply,
+            session_import::pick_import_paths,
+            cloud_sync::cloud_sync_test_connection,
+            cloud_sync::cloud_sync_fetch_metadata,
+            cloud_sync::cloud_sync_upload_snapshot,
+            cloud_sync::cloud_sync_download_snapshot,
+            cloud_sync::cloud_sync_create_gist,
+            toolbox::toolbox_get_local_ips,
+            toolbox::toolbox_get_default_dir,
+            toolbox::toolbox_pick_directory,
+            toolbox::toolbox_list_dir_files,
+            toolbox::toolbox_get_summary,
+            toolbox::toolbox_tftp_start,
+            toolbox::toolbox_tftp_stop,
+            toolbox::toolbox_tftp_status,
+            toolbox::toolbox_http_start,
+            toolbox::toolbox_http_stop,
+            toolbox::toolbox_http_status,
+            toolbox::toolbox_ftp_start,
+            toolbox::toolbox_ftp_stop,
+            toolbox::toolbox_ftp_status,
+            toolbox::toolbox_syslog_start,
+            toolbox::toolbox_syslog_stop,
+            toolbox::toolbox_syslog_status,
+            toolbox::toolbox_syslog_clear,
+            toolbox::toolbox_tunnel_start,
+            toolbox::toolbox_tunnel_stop,
+            toolbox::toolbox_tunnel_list,
+            toolbox::toolbox_probe_ports,
+            toolbox::toolbox_scan_subnet,
+            toolbox::toolbox_dns_lookup,
+            toolbox::toolbox_http_check
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

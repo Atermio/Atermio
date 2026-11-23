@@ -1,7 +1,8 @@
-import { ApprovalMode, KbConfig, McpServerConfig, RiskLevel } from '../types';
+import { ApprovalMode, InboundMcpConfig, KbConfig, McpServerConfig, RiskLevel } from '../types';
 
 const STORAGE_KEY_KB_CONFIG = 'aiterminal_kb_config';
 const STORAGE_KEY_MCP_SERVERS = 'aiterminal_mcp_servers';
+const STORAGE_KEY_INBOUND_MCP = 'aiterminal_inbound_mcp_config';
 const STORAGE_KEY_APPROVAL_MODE = 'aiterminal_approval_mode';
 const STORAGE_KEY_AUTO_APPROVE = 'aiterminal_auto_approve';
 
@@ -147,4 +148,59 @@ export function serializeKeyValueLines(map: Record<string, string>): string {
   return Object.entries(map || {})
     .map(([k, v]) => `${k}=${v}`)
     .join('\n');
+}
+
+export function generateInboundMcpToken(): string {
+  const bytes = new Uint8Array(24);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return 'ait_mcp_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function getInboundMcpConfig(): InboundMcpConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_INBOUND_MCP);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        const token =
+          typeof parsed.bearer_token === 'string' && parsed.bearer_token.trim()
+            ? parsed.bearer_token.trim()
+            : generateInboundMcpToken();
+        return {
+          enabled: Boolean(parsed.enabled),
+          port:
+            typeof parsed.port === 'number' && parsed.port >= 1024 && parsed.port <= 65535
+              ? Math.floor(parsed.port)
+              : 17380,
+          bearer_token: token,
+          require_auth: typeof parsed.require_auth === 'boolean' ? parsed.require_auth : true,
+        };
+      }
+    }
+  } catch {
+    // Fallback to default config
+  }
+  const initial: InboundMcpConfig = {
+    enabled: false,
+    port: 17380,
+    bearer_token: generateInboundMcpToken(),
+    require_auth: true,
+  };
+  saveInboundMcpConfig(initial);
+  return initial;
+}
+
+export function saveInboundMcpConfig(config: InboundMcpConfig): void {
+  try {
+    localStorage.setItem(STORAGE_KEY_INBOUND_MCP, JSON.stringify(config));
+    window.dispatchEvent(new CustomEvent('aiterminal_inbound_mcp_updated', { detail: config }));
+  } catch {
+    // Ignore storage quota errors
+  }
 }

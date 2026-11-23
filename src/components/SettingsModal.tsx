@@ -2,6 +2,8 @@ import React, { useState, useRef } from 'react';
 import {
   AiConfig,
   AiSkill,
+  InboundMcpConfig,
+  InboundMcpStatus,
   KbConfig,
   KbDocInfo,
   KbSearchHit,
@@ -41,6 +43,7 @@ import {
   BookOpen,
   Server,
   Search,
+  Cloud,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
@@ -57,6 +60,9 @@ import {
   saveKbConfig,
   getSavedMcpServers,
   saveMcpServers,
+  getInboundMcpConfig,
+  saveInboundMcpConfig,
+  generateInboundMcpToken,
   parseKeyValueLines,
   serializeKeyValueLines,
 } from '../utils/aiEcosystem';
@@ -83,6 +89,8 @@ interface SettingsModalProps {
   onClose: () => void;
   onSave: (config: AiConfig) => void;
   onOpenBackup?: () => void;
+  onOpenImport?: () => void;
+  onOpenCloudSync?: () => void;
   onOpenUpdater?: () => void;
   onOpenLogs?: () => void;
 }
@@ -94,6 +102,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSave,
   onOpenBackup,
+  onOpenImport,
+  onOpenCloudSync,
   onOpenUpdater,
   onOpenLogs,
 }) => {
@@ -158,6 +168,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     Record<string, { ok: boolean; tools?: McpToolInfo[]; error?: string }>
   >({});
 
+  // Built-in AITerminal Inbound MCP Server state
+  const [inboundMcpConfig, setInboundMcpConfigState] = useState<InboundMcpConfig>(() =>
+    getInboundMcpConfig()
+  );
+  const [inboundMcpPortInput, setInboundMcpPortInput] = useState<string>(() =>
+    String(getInboundMcpConfig().port || 17380)
+  );
+  const [maxAgentStepsInput, setMaxAgentStepsInput] = useState<string>(() =>
+    String(config.maxAgentSteps || 5)
+  );
+  const [inboundMcpStatus, setInboundMcpStatus] = useState<InboundMcpStatus | null>(null);
+  const [inboundMcpBusy, setInboundMcpBusy] = useState<boolean>(false);
+  const [inboundMcpError, setInboundMcpError] = useState<string>('');
+  const [inboundMcpCopied, setInboundMcpCopied] = useState<boolean>(false);
+
+  const applyInboundMcpConfig = async (nextCfg: InboundMcpConfig) => {
+    setInboundMcpConfigState(nextCfg);
+    saveInboundMcpConfig(nextCfg);
+    setInboundMcpBusy(true);
+    setInboundMcpError('');
+    try {
+      const st = await invoke<InboundMcpStatus>('configure_inbound_mcp_server', {
+        config: nextCfg,
+      });
+      setInboundMcpStatus(st);
+    } catch (err: any) {
+      setInboundMcpError(typeof err === 'string' ? err : err?.message || String(err));
+    } finally {
+      setInboundMcpBusy(false);
+    }
+  };
+
   const refreshKbDocs = async (sources: string[]) => {
     try {
       const list = await invoke<KbDocInfo[]>('list_kb_documents', { sources });
@@ -180,6 +222,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         maxAgentSteps: config.maxAgentSteps || 5,
         toolsEnabled: config.toolsEnabled ?? isAiToolsEnabled(),
       });
+      setMaxAgentStepsInput(String(config.maxAgentSteps || 5));
       setSkills(getSavedAiSkills());
       setToolsEnabledState(isAiToolsEnabled());
       setEditingSkill(null);
@@ -195,6 +238,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
       setMcpServersState(getSavedMcpServers());
       setEditingMcp(null);
+      const curInboundMcp = getInboundMcpConfig();
+      setInboundMcpConfigState(curInboundMcp);
+      setInboundMcpPortInput(String(curInboundMcp.port || 17380));
+      setInboundMcpError('');
+      setInboundMcpCopied(false);
+      invoke<InboundMcpStatus>('get_inbound_mcp_status')
+        .then((st) => setInboundMcpStatus(st))
+        .catch(() => {});
       setTestStatus('idle');
       setTestResult('');
       const savedAction = (localStorage.getItem('aiterminal_right_click_action') as any) || 'smart';
@@ -774,13 +825,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         type="number"
                         min={1}
                         max={15}
-                        value={formData.maxAgentSteps || 5}
-                        onChange={(e) =>
+                        value={maxAgentStepsInput}
+                        placeholder="5"
+                        onChange={(e) => {
+                          const cleaned = e.target.value.replace(/[^\d]/g, '');
+                          setMaxAgentStepsInput(cleaned);
+                          const parsed = parseInt(cleaned, 10);
+                          if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 15) {
+                            setFormData({
+                              ...formData,
+                              maxAgentSteps: parsed,
+                            });
+                          }
+                        }}
+                        onBlur={() => {
+                          const parsed = parseInt(maxAgentStepsInput, 10);
+                          const clamped = Math.max(1, Math.min(15, Number.isNaN(parsed) ? 5 : parsed));
+                          setMaxAgentStepsInput(String(clamped));
                           setFormData({
                             ...formData,
-                            maxAgentSteps: Math.max(1, Math.min(15, parseInt(e.target.value) || 5)),
-                          })
-                        }
+                            maxAgentSteps: clamped,
+                          });
+                        }}
                         className="w-16 px-2 py-1 bg-slate-900 border border-indigo-700/50 rounded text-center text-xs font-mono text-indigo-200"
                       />
                       <span className="text-slate-500 text-[11px]">{t('steps_unit')}</span>
@@ -1322,10 +1388,188 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* ==================== Tab 2.7: MCP External Tool Servers ==================== */}
+          {/* ==================== Tab 2.7: MCP Server & External Tool Servers ==================== */}
           {activeTab === 'mcp' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
+              {/* Built-In AITerminal Inbound MCP Server (for Claude Code / Cursor / Claude Desktop) */}
+              <div className="p-3.5 rounded-xl bg-slate-950/75 border border-indigo-500/35 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Server className="w-4 h-4 text-cyan-400 shrink-0" />
+                      <h4 className="text-xs font-semibold text-slate-100">
+                        {t('mcp_inbound_title')}
+                      </h4>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded font-mono border ${
+                          inboundMcpStatus?.running
+                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                            : 'bg-slate-800 border-slate-700 text-slate-400'
+                        }`}
+                      >
+                        {inboundMcpStatus?.running
+                          ? `${t('mcp_inbound_running')} · 127.0.0.1:${inboundMcpStatus.port}`
+                          : t('mcp_inbound_stopped')}
+                      </span>
+                      {inboundMcpStatus?.running && (
+                        <span className="text-[10px] text-slate-400 font-mono">
+                          {t('mcp_inbound_requests')}: {inboundMcpStatus.total_requests}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                      {t('mcp_inbound_desc')}
+                    </p>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 cursor-pointer shrink-0 pt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={inboundMcpConfig.enabled}
+                      disabled={inboundMcpBusy}
+                      onChange={(e) => {
+                        applyInboundMcpConfig({
+                          ...inboundMcpConfig,
+                          enabled: e.target.checked,
+                        });
+                      }}
+                      className="w-4 h-4 rounded text-indigo-600 bg-slate-800 border-slate-700 cursor-pointer"
+                    />
+                    <span className="text-xs font-medium text-slate-200">
+                      {t('mcp_inbound_enable')}
+                    </span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">
+                      {t('mcp_inbound_port')}
+                    </label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={inboundMcpPortInput}
+                      placeholder="17380"
+                      onChange={(e) => {
+                        const cleaned = e.target.value.replace(/[^\d]/g, '');
+                        setInboundMcpPortInput(cleaned);
+                        const parsed = parseInt(cleaned, 10);
+                        if (!Number.isNaN(parsed) && parsed >= 1024 && parsed <= 65535) {
+                          setInboundMcpConfigState((prev) => ({ ...prev, port: parsed }));
+                        }
+                      }}
+                      onBlur={() => {
+                        const parsed = parseInt(inboundMcpPortInput, 10);
+                        const clamped = Math.max(
+                          1024,
+                          Math.min(65535, Number.isNaN(parsed) ? 17380 : parsed)
+                        );
+                        setInboundMcpPortInput(String(clamped));
+                        applyInboundMcpConfig({ ...inboundMcpConfig, port: clamped });
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="text-[11px] text-slate-400 mb-1 block">
+                      {t('mcp_inbound_token')}
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={inboundMcpConfig.bearer_token}
+                        onChange={(e) =>
+                          setInboundMcpConfigState((prev) => ({
+                            ...prev,
+                            bearer_token: e.target.value,
+                          }))
+                        }
+                        onBlur={() => applyInboundMcpConfig(inboundMcpConfig)}
+                        className="flex-1 px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-cyan-300"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyInboundMcpConfig({
+                            ...inboundMcpConfig,
+                            bearer_token: generateInboundMcpToken(),
+                          })
+                        }
+                        className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200 cursor-pointer shrink-0"
+                      >
+                        {t('mcp_inbound_regen_token')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between flex-wrap gap-2 pt-0.5">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={inboundMcpConfig.require_auth}
+                      onChange={(e) =>
+                        applyInboundMcpConfig({
+                          ...inboundMcpConfig,
+                          require_auth: e.target.checked,
+                        })
+                      }
+                      className="w-3.5 h-3.5 rounded text-indigo-600 bg-slate-800 border-slate-700 cursor-pointer"
+                    />
+                    <span>{t('mcp_inbound_require_auth')}</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const snippet = JSON.stringify(
+                        {
+                          mcpServers: {
+                            aiterminal: {
+                              type: 'http',
+                              url: `http://127.0.0.1:${inboundMcpConfig.port}/mcp`,
+                              headers: inboundMcpConfig.require_auth
+                                ? {
+                                    Authorization: `Bearer ${inboundMcpConfig.bearer_token}`,
+                                  }
+                                : {},
+                            },
+                          },
+                        },
+                        null,
+                        2
+                      );
+                      navigator.clipboard?.writeText(snippet).catch(() => {});
+                      setInboundMcpCopied(true);
+                      setTimeout(() => setInboundMcpCopied(false), 2200);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 text-white text-[11px] font-medium cursor-pointer transition-colors"
+                  >
+                    {inboundMcpCopied ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-300" />
+                    ) : (
+                      <FileText className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {inboundMcpCopied ? t('mcp_inbound_copied') : t('mcp_inbound_copy_config')}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="text-[10px] text-sky-300/90 bg-sky-500/10 border border-sky-500/20 rounded-lg px-2.5 py-1.5 font-mono">
+                  {t('mcp_inbound_tools_badge')}
+                </div>
+
+                {inboundMcpError && (
+                  <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                    {inboundMcpError}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
                 <div>
                   <h4 className="text-xs font-semibold text-slate-100">{t('mcp_title')}</h4>
                   <p className="text-[11px] text-slate-400 mt-0.5">{t('mcp_subtitle')}</p>
@@ -2029,16 +2273,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </p>
                 </div>
 
-                <div className="pt-2 flex items-center gap-3">
+                <div className="pt-2 flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
                     onClick={onOpenBackup}
                     className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
                   >
                     <ShieldCheck className="w-4 h-4" />
-                    <span>{lang === 'zh-CN' ? '打开会话与凭据备份中心' : 'Open Credential Backup Center'}</span>
+                    <span>{t('backup_title')}</span>
                   </button>
+                  {onOpenImport && (
+                    <button
+                      type="button"
+                      onClick={onOpenImport}
+                      className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>{t('settings_open_import_center')}</span>
+                    </button>
+                  )}
+                  {onOpenCloudSync && (
+                    <button
+                      type="button"
+                      onClick={onOpenCloudSync}
+                      className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
+                    >
+                      <Cloud className="w-4 h-4" />
+                      <span>{t('settings_open_cloud_sync')}</span>
+                    </button>
+                  )}
                 </div>
+                <p className="text-[11px] text-slate-400">
+                  {t('settings_cloud_import_desc')}
+                </p>
               </div>
 
               <div className="p-3.5 rounded-lg border border-slate-800 bg-slate-950/40 text-[11px] text-slate-400 space-y-2">

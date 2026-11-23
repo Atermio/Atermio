@@ -53,6 +53,42 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   const [zmodemState, setZmodemState] = useState<ZmodemTransferState | null>(null);
   const [serialDtr, setSerialDtr] = useState<boolean>(true);
   const [serialRts, setSerialRts] = useState<boolean>(true);
+  const isActiveRef = useRef<boolean>(isActive);
+  isActiveRef.current = isActive;
+  const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Extract clean text snapshot from xterm active buffer and publish to AI Copilot & Inbound MCP Server
+  const publishNativeSnapshot = useCallback(() => {
+    if (!isActiveRef.current || !termRef.current) return;
+    const buf = termRef.current.buffer.active;
+    const endLine = buf.baseY + buf.cursorY;
+    const startLine = Math.max(0, endLine - 120);
+    const lines: string[] = [];
+    for (let i = startLine; i <= endLine; i++) {
+      const l = buf.getLine(i);
+      if (l) {
+        lines.push(l.translateToString(true));
+      }
+    }
+    const text = lines.join('\n').trim();
+    if (!text) return;
+    const sess = sessionRef.current;
+    window.dispatchEvent(
+      new CustomEvent('aiterminal-pane-snapshot', {
+        detail: {
+          sessionId: sess.id,
+          recentText: text.slice(-12000),
+        },
+      })
+    );
+  }, []);
+
+  const scheduleNativeSnapshot = useCallback(() => {
+    if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
+    snapshotTimerRef.current = setTimeout(() => {
+      publishNativeSnapshot();
+    }, 450);
+  }, [publishNativeSnapshot]);
 
   // Sync theme changes
   useEffect(() => {
@@ -94,15 +130,16 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
     };
   }, [isActive, safeFit]);
 
-  // Focus terminal when active
+  // Focus terminal & refresh Copilot snapshot when active
   useEffect(() => {
     if (isActive && termRef.current) {
       setTimeout(() => {
         safeFit();
         termRef.current?.focus();
+        publishNativeSnapshot();
       }, 50);
     }
-  }, [isActive, safeFit]);
+  }, [isActive, safeFit, publishNativeSnapshot]);
 
   // Initialize xterm and PTY session
   useEffect(() => {
@@ -126,6 +163,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       fastScrollSensitivity: 5,
       convertEol: false,
       macOptionIsMeta: true,
+      drawBoldTextInBrightColors: true,
+      minimumContrastRatio: 4.5,
       theme: {
         ...activeTerminalTheme,
         background: activeTerminalTheme.background || '#0c1220',
@@ -269,6 +308,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
           } else {
             term.write(raw);
           }
+          scheduleNativeSnapshot();
         }
       });
 
@@ -298,6 +338,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         key_path: sess.keyPath || null,
         passphrase: (sess as any).passphrase || null,
         jump_host: sess.jumpHost || null,
+        proxy_command: sess.proxyCommand || null,
+        remote_command: sess.remoteCommand || null,
         serial_port: sess.serialPort || null,
         baud_rate: sess.baudRate || null,
         data_bits: sess.dataBits || null,
@@ -329,10 +371,17 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
     };
 
     startPtySessionRef.current = startPtySession;
-    startPtySession();
+    // For serial sessions, only acquire the exclusive COM port when Native mode is actually active
+    if (sessionRef.current.type !== 'serial' || isActiveRef.current) {
+      startPtySession();
+    }
 
     return () => {
       disposed = true;
+      if (snapshotTimerRef.current) {
+        clearTimeout(snapshotTimerRef.current);
+        snapshotTimerRef.current = null;
+      }
       if (zmodemHandlerRef.current) {
         zmodemHandlerRef.current.abort();
         zmodemHandlerRef.current = null;

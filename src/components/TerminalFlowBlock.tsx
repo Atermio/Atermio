@@ -1,7 +1,8 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useMemo } from 'react';
 import { Copy, Check, ChevronDown, ChevronRight } from 'lucide-react';
-import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
+import { renderTerminalColorizedOutput, stripTerminalEscapes } from '../utils/terminalColorizer';
 import { useI18n } from '../utils/i18n';
+import { useTheme } from '../utils/theme';
 
 interface TerminalFlowBlockProps {
   command?: string;
@@ -23,6 +24,7 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = ({
   promptPrefix,
 }) => {
   const { t } = useI18n();
+  const { theme } = useTheme();
   const [copied, setCopied] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);
 
@@ -30,10 +32,15 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = ({
   const lineCount = rawLines.length;
   const isLongOutput = lineCount > 35;
 
+  const renderedOutput = useMemo(
+    () => renderTerminalColorizedOutput(output, isSwitch, promptPrefix, command, theme),
+    [output, isSwitch, promptPrefix, command, theme]
+  );
+
   const handleCopy = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      await navigator.clipboard.writeText(output);
+      await navigator.clipboard.writeText(stripTerminalEscapes(output, false));
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {}
@@ -75,7 +82,7 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = ({
       {/* Terminal View Container - Seamless with terminal flow, 100% selectable across blocks */}
       {!isCollapsed ? (
         <div className="w-full select-text">
-          {renderTerminalColorizedOutput(output, isSwitch, promptPrefix, command)}
+          {renderedOutput}
         </div>
       ) : (
         <div

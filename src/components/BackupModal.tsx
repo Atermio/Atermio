@@ -9,12 +9,15 @@ import {
   AlertTriangle,
   CheckCircle2,
   FileCheck,
+  FolderOpen,
+  Loader2,
 } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '../utils/i18n';
 import {
   collectCurrentBackupData,
   createBackupFile,
-  downloadBackupFile,
+  exportBackupFile,
   parseBackupFile,
   applyBackupData,
   BackupData,
@@ -40,6 +43,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [exportError, setExportError] = useState('');
   const [exportSuccess, setExportSuccess] = useState(false);
+  const [exportedFilePath, setExportedFilePath] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
 
   // Import state
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -60,6 +65,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   const handleExport = async () => {
     setExportError('');
     setExportSuccess(false);
+    setExportedFilePath(null);
 
     if (isEncryptedExport) {
       if (!exportPassword || exportPassword.length < 6) {
@@ -72,46 +78,89 @@ export const BackupModal: React.FC<BackupModalProps> = ({
       }
     }
 
+    setIsExporting(true);
     try {
       const content = await createBackupFile(
         currentData,
         isEncryptedExport ? exportPassword : undefined
       );
-      downloadBackupFile(content, isEncryptedExport);
+      const res = await exportBackupFile(
+        content,
+        isEncryptedExport,
+        t('export_dialog_title')
+      );
+      if (res.cancelled) {
+        setIsExporting(false);
+        return;
+      }
+      if (!res.success) {
+        throw new Error(res.error || t('backup_import_err'));
+      }
+      if (res.filePath) {
+        setExportedFilePath(res.filePath);
+      }
       setExportSuccess(true);
-    } catch (e) {
-      setExportError(String(e));
+    } catch (e: any) {
+      setExportError(String(e?.message || e));
+    } finally {
+      setIsExporting(false);
     }
   };
 
-  // Handle file selection
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    setImportFileName(file.name);
+  // Process text content for import
+  const processImportText = async (text: string, fileName: string) => {
+    setImportFileName(fileName);
     setImportError('');
     setImportSuccess(false);
     setParsedBackup(null);
     setNeedsPassword(false);
     setDecryptPassword('');
+    setImportFileContent(text);
+
+    try {
+      const data = await parseBackupFile(text);
+      setParsedBackup(data);
+    } catch (err: any) {
+      if (err.message === 'NEEDS_PASSWORD') {
+        setNeedsPassword(true);
+      } else {
+        setImportError(err.message || t('backup_parse_err'));
+      }
+    }
+  };
+
+  // Open native picker or fallback to HTML input
+  const handleSelectImportFile = async () => {
+    try {
+      const paths = await invoke<string[]>('pick_import_paths', {
+        mode: 'file',
+        title: t('import_backup_dialog_title'),
+        filter: 'AITerminal Backup (*.aiterm;*.json)|*.aiterm;*.json|All Files (*.*)|*.*',
+      });
+      if (paths && paths.length > 0 && paths[0]) {
+        const filePath = paths[0];
+        const filename = filePath.split(/[/\\]/).pop() || filePath;
+        const text = await invoke<string>('read_local_text_file', { path: filePath });
+        await processImportText(text, filename);
+        return;
+      }
+    } catch {
+      fileInputRef.current?.click();
+    }
+  };
+
+  // Handle HTML file input selection
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
 
     const reader = new FileReader();
     reader.onload = async (event) => {
       const text = event.target?.result as string;
-      setImportFileContent(text);
-      try {
-        const data = await parseBackupFile(text);
-        setParsedBackup(data);
-      } catch (err: any) {
-        if (err.message === 'NEEDS_PASSWORD') {
-          setNeedsPassword(true);
-        } else {
-          setImportError(err.message || t('backup_parse_err'));
-        }
-      }
+      await processImportText(text, file.name);
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
   // Decrypt and parse
@@ -305,9 +354,32 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               )}
 
               {exportSuccess && (
-                <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
-                  <span>{t('export_download_started')}</span>
+                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs space-y-2">
+                  <div className="flex items-center gap-2 font-medium">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                    <span>{exportedFilePath ? t('export_save_success') : t('export_download_started')}</span>
+                  </div>
+                  {exportedFilePath && (
+                    <div className="flex items-center justify-between gap-2 bg-[#060a14]/70 p-2 rounded-lg border border-emerald-500/20">
+                      <span className="font-mono text-[11px] text-slate-300 break-all select-all flex-1">
+                        {exportedFilePath}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await invoke('open_path_in_os', { path: exportedFilePath });
+                          } catch (err) {
+                            console.error('Failed to open path in OS:', err);
+                          }
+                        }}
+                        className="flex-shrink-0 flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-200 border border-emerald-500/30 text-[11px] transition-colors"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>{t('open_in_folder')}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -323,7 +395,24 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               />
 
               <div
-                onClick={() => fileInputRef.current?.click()}
+                onClick={handleSelectImportFile}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) {
+                    const reader = new FileReader();
+                    reader.onload = async (event) => {
+                      const text = event.target?.result as string;
+                      await processImportText(text, file.name);
+                    };
+                    reader.readAsText(file);
+                  }
+                }}
                 className="p-6 rounded-xl border-2 border-dashed border-slate-700 hover:border-indigo-500/60 bg-[#090f1d] cursor-pointer text-center space-y-2 transition-colors"
               >
                 <div className="w-10 h-10 rounded-full bg-indigo-500/10 border border-indigo-500/30 text-indigo-400 flex items-center justify-center mx-auto">
@@ -450,10 +539,20 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           {activeTab === 'export' ? (
             <button
               onClick={handleExport}
-              className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors flex items-center gap-1.5 shadow-sm"
+              disabled={isExporting}
+              className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors flex items-center gap-1.5 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>{t('export_credentials_btn')}</span>
+              {isExporting ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>{t('exporting_backup')}</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{t('export_credentials_btn')}</span>
+                </>
+              )}
             </button>
           ) : (
             <button

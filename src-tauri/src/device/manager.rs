@@ -1414,7 +1414,10 @@ impl DeviceSessionManager {
         }
     }
 
-    /// Executes a command on the active device session with streaming chunks and cancellation.
+    /// Executes single-line or multi-line commands sequentially on the active device session
+    /// with streaming chunks, automatic `--More--` handling (when `is_ai` is true), and early-stop
+    /// error detection so failed view transitions (`system-view` / `configure terminal` / `interface`)
+    /// never execute subsequent lines in the wrong switch CLI view.
     pub async fn execute_command<C>(
         &self,
         session_id: &str,
@@ -1434,104 +1437,177 @@ impl DeviceSessionManager {
             })?
         };
 
+        let raw_steps: Vec<String> = command
+            .lines()
+            .map(|l| l.trim_end_matches('\r').trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let step_lines = if raw_steps.is_empty() {
+            vec![String::new()]
+        } else {
+            raw_steps
+        };
+
         // Attach active stream execution_id for command-output-chunk emission
         *sess.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(execution_id.to_string());
 
-        let cmd_id = NEXT_CMD_ID.fetch_add(1, Ordering::SeqCst);
-        sess.active_cmd_id.store(cmd_id, Ordering::SeqCst);
-        let mut rx = sess.broadcast_tx.subscribe();
-        // Discard any residual broadcast events before new command dispatches
-        while rx.try_recv().is_ok() {}
+        let mut aggregated_lines: Vec<String> = Vec::new();
+        let mut final_exit_code: i32 = 0;
+        let mut final_stderr = String::new();
+        let mut latest_hostname: Option<String> = None;
+        let mut fatal_err: Option<String> = None;
 
-        // Send Command::Run to the actor
-        if let Err(e) = sess
-            .cmd_tx
-            .send(Command::Run {
-                id: cmd_id,
-                line: command.to_string(),
-                opts: RunOpts { auto_page: is_ai },
-            })
-            .await
-        {
-            sess.active_cmd_id.store(0, Ordering::SeqCst);
-            *sess.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            return Err(format!("Failed to dispatch command to session actor: {}", e));
-        }
-
-        let mut output_lines: Vec<String> = Vec::new();
-        let cmd_tx_clone = sess.cmd_tx.clone();
-
-        let res = loop {
+        'step_loop: for step_cmd in &step_lines {
             if is_cancelled() {
-                let _ = cmd_tx_clone.send(Command::Interrupt).await;
+                final_exit_code = 130;
+                final_stderr = "^C".to_string();
+                break;
             }
 
-            match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
-                Ok(Ok(ev)) => match ev {
-                    Event::Output(lines) => {
-                        output_lines.extend(lines);
-                    }
-                    Event::Done {
-                        id,
-                        outcome,
-                        lines,
-                        end_prompt,
-                        ..
-                    } if id == cmd_id => {
-                        let final_lines = if lines.is_empty() {
-                            output_lines
-                        } else {
-                            lines
-                        };
+            let cmd_id = NEXT_CMD_ID.fetch_add(1, Ordering::SeqCst);
+            sess.active_cmd_id.store(cmd_id, Ordering::SeqCst);
+            let mut rx = sess.broadcast_tx.subscribe();
+            while rx.try_recv().is_ok() {}
 
-                        let (mut exit_code, stderr) = match outcome {
-                            Outcome::Completed => (0, String::new()),
-                            Outcome::Interrupted => (130, "^C".to_string()),
-                            Outcome::TimedOut => (124, "Command execution timed out".to_string()),
-                            Outcome::ClearFailed => (1, "Failed to clear pending input buffer".to_string()),
-                            Outcome::Rejected => (2, "Command line was rejected".to_string()),
-                            Outcome::PageLimit => (0, String::new()),
-                            Outcome::Closed => (1, "Connection closed by remote device".to_string()),
-                        };
+            if let Err(e) = sess
+                .cmd_tx
+                .send(Command::Run {
+                    id: cmd_id,
+                    line: step_cmd.clone(),
+                    opts: RunOpts { auto_page: is_ai },
+                })
+                .await
+            {
+                fatal_err = Some(format!("Failed to dispatch command to session actor: {}", e));
+                break;
+            }
 
-                        // Inspect switch output for command syntax or permission errors:
-                        // Network appliances (H3C, Huawei, Cisco, Ruijie) print error banners (% Invalid input, etc.)
-                        // rather than process exit codes. Map such errors to exit_code: 1 without modifying stderr
-                        // since final_lines already contains the exact raw switch error output in stdout.
-                        if exit_code == 0 && detect_switch_error(&final_lines).is_some() {
-                            exit_code = 1;
+            let mut output_lines: Vec<String> = Vec::new();
+            let cmd_tx_clone = sess.cmd_tx.clone();
+
+            loop {
+                if is_cancelled() {
+                    let _ = cmd_tx_clone.send(Command::Interrupt).await;
+                }
+
+                match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                    Ok(Ok(ev)) => match ev {
+                        Event::Output(lines) => {
+                            output_lines.extend(lines);
                         }
+                        Event::NeedInput { id, state: ScreenState::AnyKey } if id == cmd_id => {
+                            // e.g. Cisco IOS Serial `Switch# exit` logs out con0 and displays
+                            // "Switch con0 is now available / Press RETURN to get started."
+                            // Automatically send RETURN so the console wakes cleanly into `Switch>`
+                            // (or proceeds to a `Password:` prompt if console login is enabled).
+                            let _ = cmd_tx_clone
+                                .send(Command::Answer {
+                                    id,
+                                    text: String::new(),
+                                    secret: false,
+                                    submit: true,
+                                })
+                                .await;
+                        }
+                        Event::Done {
+                            id,
+                            outcome,
+                            lines,
+                            end_prompt,
+                            ..
+                        } if id == cmd_id => {
+                            let step_out = if lines.is_empty() {
+                                output_lines
+                            } else {
+                                lines
+                            };
 
-                        let stdout = final_lines.join("\n");
-                        let hostname = end_prompt.or_else(|| sess.last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                            let (mut exit_code, stderr) = match outcome {
+                                Outcome::Completed => (0, String::new()),
+                                Outcome::Interrupted => (130, "^C".to_string()),
+                                Outcome::TimedOut => (124, "Command execution timed out".to_string()),
+                                Outcome::ClearFailed => (1, "Failed to clear pending input buffer".to_string()),
+                                Outcome::Rejected => (2, "Command line was rejected".to_string()),
+                                Outcome::PageLimit => (0, String::new()),
+                                Outcome::Closed => {
+                                    if crate::remote::is_switch_exit_command(step_cmd) {
+                                        (0, "__AITERMINAL_SESSION_EXITED__".to_string())
+                                    } else {
+                                        (1, "Connection closed by remote device".to_string())
+                                    }
+                                }
+                            };
 
-                        break Ok(CommandOutputResult {
-                            stdout,
-                            stderr,
-                            exit_code,
-                            duration_ms: start.elapsed().as_millis() as u64,
-                            cwd: None,
-                            hostname,
-                        });
-                    }
-                    Event::Closed(reason) => {
-                        break Err(format!("Device session disconnected during execution: {:?}", reason));
-                    }
-                    _ => {}
-                },
-                Ok(Err(_)) => {
-                    // Buffer lagged or closed
-                }
-                Err(_) => {
-                    // Receive timeout, check cancellation on next iteration
+                            if exit_code == 0 && stderr.is_empty() && detect_switch_error(&step_out).is_some() {
+                                exit_code = 1;
+                            }
+
+                            if step_lines.len() > 1 && !step_cmd.is_empty() {
+                                let prompt_label = latest_hostname
+                                    .clone()
+                                    .or_else(|| sess.last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                                    .unwrap_or_default();
+                                if prompt_label.is_empty() {
+                                    aggregated_lines.push(format!("> {}", step_cmd));
+                                } else {
+                                    aggregated_lines.push(format!("{} {}", prompt_label, step_cmd));
+                                }
+                            }
+                            aggregated_lines.extend(step_out);
+
+                            if end_prompt.is_some() {
+                                latest_hostname = end_prompt;
+                            }
+
+                            if stderr == "__AITERMINAL_SESSION_EXITED__" {
+                                final_exit_code = 0;
+                                final_stderr = stderr;
+                                break 'step_loop;
+                            }
+
+                            if exit_code != 0 {
+                                final_exit_code = exit_code;
+                                final_stderr = stderr;
+                                break 'step_loop;
+                            }
+                            break;
+                        }
+                        Event::Closed(reason) => {
+                            if crate::remote::is_switch_exit_command(step_cmd) {
+                                final_exit_code = 0;
+                                final_stderr = "__AITERMINAL_SESSION_EXITED__".to_string();
+                            } else {
+                                fatal_err = Some(format!("Device session disconnected during execution: {:?}", reason));
+                            }
+                            break 'step_loop;
+                        }
+                        _ => {}
+                    },
+                    Ok(Err(_)) => {}
+                    Err(_) => {}
                 }
             }
-        };
+        }
 
         // Detach execution stream ID and clear active cmd id
         sess.active_cmd_id.store(0, Ordering::SeqCst);
         *sess.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        res
+
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
+
+        let hostname = latest_hostname
+            .or_else(|| sess.last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone());
+
+        Ok(CommandOutputResult {
+            stdout: aggregated_lines.join("\n"),
+            stderr: final_stderr,
+            exit_code: final_exit_code,
+            duration_ms: start.elapsed().as_millis() as u64,
+            cwd: None,
+            hostname,
+        })
     }
 }
 

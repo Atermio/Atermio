@@ -34,6 +34,10 @@ pub struct RemoteSessionConfig {
     pub x11_forwarding: Option<bool>,
     #[serde(default)]
     pub x11_display: Option<String>,
+    #[serde(default)]
+    pub remote_command: Option<String>,
+    #[serde(default)]
+    pub proxy_command: Option<String>,
 }
 
 /// Helper to determine if a session targets a network switch/router appliance rather than standard Linux server.
@@ -1042,6 +1046,15 @@ pub fn send_telnet_input(session_id: &str, input: &str) -> Result<(), String> {
         return Ok(());
     }
 
+    // Never transmit internal control tokens directly onto a raw device wire when no active command listener exists
+    let is_internal_control = matches!(
+        input,
+        "AUTO_PAGE_ALL" | "STOP_AUTO_PAGE" | "PAGER_STOP" | "PAGER_QUIT"
+    );
+    if is_internal_control {
+        return Ok(());
+    }
+
     // 3. Direct write fallback for Telnet stream
     let sess_arc = {
         let mut guard = PERSISTENT_TELNET_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1564,7 +1577,8 @@ where
         loop {
             // 1. Check if user cancelled execution / pressed Ctrl+C
             if is_cancelled() {
-                let _ = sess_guard.stream.write_all(b"q\x03\r\n");
+                // Send clean Ctrl+C (\x03) only; never append 'q' or '\r\n' which can trigger 'quit' on H3C/Huawei switches
+                let _ = sess_guard.stream.write_all(b"\x03");
                 let _ = sess_guard.stream.flush();
                 std::thread::sleep(Duration::from_millis(80));
                 let _ = sess_guard.stream.set_nonblocking(true);
@@ -1606,7 +1620,8 @@ where
                     || user_input == "PAGER_QUIT";
 
                 if is_stop {
-                    let _ = sess_guard.stream.write_all(b"q\x03\r\n");
+                    // Send single 'q' to exit switch pager cleanly without appending \r\n (which would execute 'quit')
+                    let _ = sess_guard.stream.write_all(b"q");
                     let _ = sess_guard.stream.flush();
                     std::thread::sleep(Duration::from_millis(80));
                     let _ = sess_guard.stream.set_nonblocking(true);
@@ -1928,7 +1943,7 @@ pub fn spawn_ssh_child(
         command.to_string()
     } else {
         format!(
-            "shopt -s expand_aliases 2>/dev/null; [ -f /etc/profile ] && . /etc/profile 2>/dev/null; [ -f /etc/bashrc ] && . /etc/bashrc 2>/dev/null; [ -f ~/.bash_profile ] && . ~/.bash_profile 2>/dev/null; [ -f ~/.bashrc ] && . ~/.bashrc 2>/dev/null; unalias ll la 2>/dev/null; ll() {{ ls -l --color=always \"$@\"; }}; la() {{ ls -A --color=always \"$@\"; }};\n{}",
+            "shopt -s expand_aliases 2>/dev/null; [ -f /etc/profile ] && . /etc/profile 2>/dev/null; [ -f /etc/bashrc ] && . /etc/bashrc 2>/dev/null; [ -f ~/.bash_profile ] && . ~/.bash_profile 2>/dev/null; [ -f ~/.bashrc ] && . ~/.bashrc 2>/dev/null; export TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1; [ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"; unalias ll la 2>/dev/null; ll() {{ ls -l --color=always \"$@\"; }}; la() {{ ls -A --color=always \"$@\"; }};\n{}",
             command
         )
     };
@@ -2053,13 +2068,52 @@ struct PersistentSshShell {
     last_prompt: String,
 }
 
-/// Returns whether the persistent SSH session is connected to a network switch CLI
+/// Returns whether a switch command is a view-exit / session-exit command (`quit`, `exit`, `logout`, etc.).
+pub fn is_switch_exit_command(cmd: &str) -> bool {
+    let lower = cmd.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "quit" | "qui" | "q" | "exit" | "exi" | "ex" | "logout" | "bye")
+}
+
+static SSH_SWITCH_SESSION_IDS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+static RECONNECTING_SSH_SESSIONS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn mark_ssh_switch_session(session_id: &str, is_switch: bool) {
+    let mut guard = SSH_SWITCH_SESSION_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if is_switch {
+        set.insert(session_id.to_string());
+    } else {
+        set.remove(session_id);
+    }
+}
+
+fn mark_ssh_reconnecting(session_id: &str, active: bool) {
+    let mut guard = RECONNECTING_SSH_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if active {
+        set.insert(session_id.to_string());
+    } else {
+        set.remove(session_id);
+    }
+}
+
+fn is_ssh_reconnecting(session_id: &str) -> bool {
+    let guard = RECONNECTING_SSH_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|s| s.contains(session_id)).unwrap_or(false)
+}
+
+/// Returns whether the persistent SSH session is connected to a network switch CLI (non-blocking)
 pub fn is_ssh_session_switch(session_id: &str) -> bool {
-    let guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref()
-        .and_then(|map| map.get(session_id))
-        .map(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()).is_switch)
-        .unwrap_or(false)
+    {
+        let guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(arc) = guard.as_ref().and_then(|map| map.get(session_id)) {
+            if let Ok(shell) = arc.try_lock() {
+                return shell.is_switch;
+            }
+        }
+    }
+    let guard = SSH_SWITCH_SESSION_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|s| s.contains(session_id)).unwrap_or(false)
 }
 
 static PERSISTENT_SSH_SHELLS: Mutex<Option<HashMap<String, Arc<Mutex<PersistentSshShell>>>>> = Mutex::new(None);
@@ -2222,6 +2276,13 @@ fn spawn_ssh_child_process(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("CLICOLOR", "1");
+    cmd.env("CLICOLOR_FORCE", "1");
+    cmd.env("FORCE_COLOR", "1");
+    cmd.env("CARGO_TERM_COLOR", "always");
+    cmd.env("PY_COLORS", "1");
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -2258,7 +2319,7 @@ fn spawn_persistent_ssh_shell(
         // =========================================================================
         // Phase 1: Standard Linux / Unix Server connection (uses -T and bootstrap exec bash)
         // =========================================================================
-        let bootstrap_cmd = "export TERM=xterm-256color; export PYTHONUNBUFFERED=1; (exec bash --norc --noprofile -s 2>&1 || exec sh -s 2>&1)";
+        let bootstrap_cmd = "export TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1 ANSIBLE_FORCE_COLOR=1; export PYTHONUNBUFFERED=1; (exec bash --norc --noprofile -s 2>&1 || exec sh -s 2>&1)";
         let (mut child, temp_askpass_file) = spawn_ssh_child_process(
             host,
             port,
@@ -2335,7 +2396,7 @@ fn spawn_persistent_ssh_shell(
             _ => String::new(),
         };
         let init_script = format!(
-            "shopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
+            "shopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1 ANSIBLE_FORCE_COLOR=1\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
             cd_init
         );
         let _ = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush());
@@ -2643,12 +2704,22 @@ fn spawn_persistent_ssh_shell(
 
 /// Fast liveliness check for an established persistent SSH shell
 pub fn check_ssh_session_alive(session_id: &str) -> bool {
+    if is_ssh_reconnecting(session_id) {
+        return true;
+    }
     let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_mut() else { return false; };
     let Some(shell_arc) = map.get(session_id).cloned() else { return false; };
-    let Ok(mut shell) = shell_arc.lock() else { return false; };
+    // Non-blocking lock: if a command is currently holding the shell mutex (e.g. ping / long command),
+    // the persistent SSH session is actively in use and alive.
+    let mut shell = match shell_arc.try_lock() {
+        Ok(s) => s,
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+    };
     if !shell.alive {
         map.remove(session_id);
+        mark_ssh_switch_session(session_id, false);
         return false;
     }
     let is_dead = match shell.child.try_wait() {
@@ -2661,6 +2732,7 @@ pub fn check_ssh_session_alive(session_id: &str) -> bool {
         kill_pid_tree(shell.child_pid);
         let _ = shell.child.kill();
         map.remove(session_id);
+        mark_ssh_switch_session(session_id, false);
         false
     } else {
         true
@@ -2674,10 +2746,12 @@ pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
         let guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = guard.as_ref() {
             if let Some(shell_arc) = map.get(&session_id) {
-                if let Ok(shell) = shell_arc.lock() {
+                if let Ok(shell) = shell_arc.try_lock() {
                     if shell.alive {
                         return;
                     }
+                } else {
+                    return;
                 }
             }
         }
@@ -2699,11 +2773,13 @@ pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
         sess.x11_display.as_deref(),
         is_switch_hint,
     ) {
+        let is_sw = shell.is_switch;
         {
             let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
             let map = guard.get_or_insert_with(HashMap::new);
-            map.insert(session_id, Arc::new(Mutex::new(shell)));
+            map.insert(session_id.clone(), Arc::new(Mutex::new(shell)));
         }
+        mark_ssh_switch_session(&session_id, is_sw);
         crate::completion::prewarm_remote_host_commands(sess);
     }
 }
@@ -2733,12 +2809,14 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
     let detected_os = new_shell.os_name.clone().unwrap_or_else(|| "Linux".to_string());
     let detected_kernel = new_shell.os_kernel.clone();
     let welcome_banner = new_shell.welcome_banner.clone();
+    let is_sw = new_shell.is_switch;
 
     {
         let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
         map.insert(sess.id.clone(), Arc::new(Mutex::new(new_shell)));
     }
+    mark_ssh_switch_session(&sess.id, is_sw);
 
     // Asynchronously start status bar monitoring and tab completion cache warmup
     let sess_bg = sess.clone();
@@ -2833,9 +2911,11 @@ where
                     sess.x11_display.as_deref(),
                     is_switch_hint,
                 )?;
+                let is_sw = new_shell.is_switch;
                 let arc = Arc::new(Mutex::new(new_shell));
                 let mut guard2 = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
                 guard2.get_or_insert_with(HashMap::new).insert(session_id.clone(), Arc::clone(&arc));
+                mark_ssh_switch_session(session_id, is_sw);
                 arc
             }
         };
@@ -2938,10 +3018,26 @@ where
             let mut has_seen_command_echo = false;
             let mut has_seen_any_output = false;
             let mut auto_page = false;
+            let mut disconnected_eof = false;
 
             loop {
                 if is_cancelled() {
-                    let _ = shell.stdin.write_all(b"\x03\r\n").and_then(|_| shell.stdin.flush());
+                    // Send pure Ctrl+C (\x03) without trailing \r\n to avoid accidental blank-line/command execution
+                    let _ = shell.stdin.write_all(b"\x03").and_then(|_| shell.stdin.flush());
+                    let drain_cancel = Instant::now();
+                    while drain_cancel.elapsed() < Duration::from_millis(200) {
+                        match shell.line_rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(line) => {
+                                let clean_l = apply_backspaces(&line);
+                                let tr = clean_l.trim();
+                                if is_telnet_prompt(tr) {
+                                    shell.last_prompt = tr.to_string();
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     return Ok(CommandOutputResult {
                         stdout: clean_switch_final_output(&full_output, trimmed_cmd),
                         stderr: "^C".to_string(),
@@ -2953,6 +3049,7 @@ where
                 }
 
                 // Process interactive input (Space, Enter, Q, [Y/N], AUTO_PAGE_ALL, etc.)
+                let mut pager_stopped = false;
                 while let Ok(user_input) = input_rx.try_recv() {
                     last_activity = Instant::now();
                     let is_stop = user_input == "\x03"
@@ -2964,7 +3061,23 @@ where
                         || user_input == "PAGER_QUIT";
 
                     if is_stop {
-                        let _ = shell.stdin.write_all(b"q\x03\r\n").and_then(|_| shell.stdin.flush());
+                        // Send single 'q' ONLY to exit switch pager cleanly; never append \x03\r\n (which on H3C/Huawei runs 'quit')
+                        let _ = shell.stdin.write_all(b"q").and_then(|_| shell.stdin.flush());
+                        let drain_stop = Instant::now();
+                        while drain_stop.elapsed() < Duration::from_millis(250) {
+                            match shell.line_rx.recv_timeout(Duration::from_millis(25)) {
+                                Ok(line) => {
+                                    let clean_l = apply_backspaces(&line);
+                                    let tr = clean_l.trim();
+                                    if is_telnet_prompt(tr) {
+                                        shell.last_prompt = tr.to_string();
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        pager_stopped = true;
                         break;
                     } else if user_input == "AUTO_PAGE_ALL" {
                         auto_page = true;
@@ -2975,6 +3088,9 @@ where
                         let to_write = user_input;
                         let _ = shell.stdin.write_all(to_write.as_bytes()).and_then(|_| shell.stdin.flush());
                     }
+                }
+                if pager_stopped {
+                    break;
                 }
 
                 match shell.line_rx.recv_timeout(Duration::from_millis(40)) {
@@ -3008,14 +3124,18 @@ where
 
                         // Check if command is finished by matching prompt
                         if is_telnet_prompt(trimmed) {
-                            // If command is not empty and we haven't seen command echo yet,
-                            // this prompt is residual from before this command was executed — ignore it!
-                            if !trimmed_cmd.is_empty() && !has_seen_command_echo {
-                                continue;
-                            }
-                            // If no command output has been seen yet, an identical prompt within 600ms is the prompt from before/during command submission!
-                            if !has_seen_any_output && trimmed == shell.last_prompt && start_time.elapsed() < Duration::from_millis(600) {
-                                continue;
+                            let prompt_changed = !shell.last_prompt.is_empty() && trimmed != shell.last_prompt;
+                            // If prompt changed (e.g. [SW-Gi1/0/6] -> [SW] or [SW] -> <SW> on quit/exit/sys), accept immediately!
+                            if !prompt_changed {
+                                // If command is not empty and we haven't seen command echo yet,
+                                // this prompt is residual from before this command was executed — ignore it!
+                                if !trimmed_cmd.is_empty() && !has_seen_command_echo {
+                                    continue;
+                                }
+                                // If no command output has been seen yet, an identical prompt within 600ms is the prompt from before/during command submission!
+                                if !has_seen_any_output && trimmed == shell.last_prompt && start_time.elapsed() < Duration::from_millis(600) {
+                                    continue;
+                                }
                             }
                             shell.last_prompt = trimmed.to_string();
                             break;
@@ -3043,9 +3163,48 @@ where
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                         shell.alive = false;
+                        disconnected_eof = true;
                         break;
                     }
                 }
+            }
+
+            if disconnected_eof {
+                let last_hn = if shell.last_prompt != "<cr>" && !shell.last_prompt.is_empty() {
+                    Some(shell.last_prompt.clone())
+                } else {
+                    None
+                };
+                kill_pid_tree(shell.child_pid);
+                if let Some(p) = shell.askpass_file.take() {
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+                drop(shell);
+                {
+                    let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(map) = guard.as_mut() {
+                        map.remove(session_id);
+                    }
+                }
+                mark_ssh_switch_session(session_id, false);
+
+                // If user executed quit/exit/logout at top-level view and switch gracefully closed SSH,
+                // report clean session exit so frontend closes tab without showing a disconnect error banner.
+                if is_switch_exit_command(trimmed_cmd) {
+                    return Ok(CommandOutputResult {
+                        stdout: clean_switch_final_output(&full_output, trimmed_cmd),
+                        stderr: "__AITERMINAL_SESSION_EXITED__".to_string(),
+                        exit_code: 0,
+                        duration_ms: start_time.elapsed().as_millis() as u64,
+                        cwd: None,
+                        hostname: last_hn,
+                    });
+                }
+                return Err("SSH switch session disconnected".to_string());
             }
 
             let safe_hn = if shell.last_prompt != "<cr>" && !shell.last_prompt.is_empty() {
@@ -3096,12 +3255,14 @@ where
         // Key architectural design:
         // 1. Wrap in compound block { ... } so bash -s parses the entire script into AST before execution,
         //    preventing read inside while loop from consuming remaining script commands.
-        // 2. Enable set -m so subshell has independent process group without setting SIGINT to SIG_IGN,
-        //    allowing programs like ping to catch SIGINT and print summary statistics.
-        // 3. Upon receiving __AITERM_SIGINT__, immediately output printf "^C" (without newline), matching
-        //    the first newline emitted by ping upon receiving SIGINT.
+        // 2. Redirect background subshell stdin from /dev/null so child commands cannot steal __AITERM_SIGINT__
+        //    from the parent control loop.
+        // 3. Enable set -m so subshell has independent process group without setting SIGINT to SIG_IGN,
+        //    allowing programs like ping to catch SIGINT and print summary statistics cleanly.
+        // 4. Keep the control loop alive after SIGINT so a stubborn SIGINT-trapping process can still be
+        //    terminated cleanly via __AITERM_SIGKILL__ without tearing down the persistent SSH connection.
         let payload = format!(
-            "{{\n{}{}export PYTHONUNBUFFERED=1 2>/dev/null\nset -m 2>/dev/null\n(\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {{\n    {}\n  }}\n  __aiterm_sub_ec=$?\n  printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$(pwd 2>/dev/null)\"\n  exit $__aiterm_sub_ec\n) &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  if LC_NUMERIC=C read -r -t 0.02 __aiterm_ctrl 2>/dev/null; then\n    if [ \"$__aiterm_ctrl\" = \"__AITERM_SIGINT__\" ]; then\n      __aiterm_cancelled=1\n      printf \"^C\"\n      kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n      break\n    fi\n  fi\ndone\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\nif [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
+            "{{\n{}{}export PYTHONUNBUFFERED=1 2>/dev/null\nset -m 2>/dev/null\n(\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {{\n    {}\n  }}\n  __aiterm_sub_ec=$?\n  printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$(pwd 2>/dev/null)\"\n  exit $__aiterm_sub_ec\n) </dev/null &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  if LC_NUMERIC=C read -r -t 0.05 __aiterm_ctrl 2>/dev/null; then\n    case \"$__aiterm_ctrl\" in\n      *__AITERM_SIGINT__*)\n        __aiterm_cancelled=1\n        printf \"^C\"\n        kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n        ;;\n      *__AITERM_SIGKILL__*)\n        __aiterm_cancelled=1\n        kill -KILL -$__aiterm_subpid 2>/dev/null || pkill -KILL -P $__aiterm_subpid 2>/dev/null || kill -KILL $__aiterm_subpid 2>/dev/null\n        break\n        ;;\n    esac\n  fi\ndone\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\nif [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
             cd_prefix, history_record_stmt, command, subdone_prefix, meta_prefix
         );
 
@@ -3126,21 +3287,29 @@ where
         let mut exit_code: i32 = 0;
         let mut disconnected_unexpectedly = false;
         let mut cancel_sent = false;
+        let mut sigkill_sent = false;
         let mut cancel_time: Option<Instant> = None;
         let subdone_marker = format!("{}\t", subdone_prefix);
         let meta_marker = format!("{}\t", meta_prefix);
 
         loop {
-            // On Ctrl+C: signal remote process with __AITERM_SIGINT__ to cancel command cleanly
+            // On Ctrl+C: send clean __AITERM_SIGINT__\n (never prepend \x18/\x08 control bytes under -T raw pipes!)
             if is_cancelled() && !cancel_sent {
                 cancel_sent = true;
                 cancel_time = Some(Instant::now());
-                let _ = shell.stdin.write_all(b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08__AITERM_SIGINT__\n").and_then(|_| shell.stdin.flush());
+                let _ = shell.stdin.write_all(b"__AITERM_SIGINT__\n").and_then(|_| shell.stdin.flush());
             }
 
             if let Some(t) = cancel_time {
-                if t.elapsed() > Duration::from_millis(1500) {
-                    // Reset channel if stubborn process ignores SIGINT
+                // Stage 2 (1.5s): escalate to SIGKILL inside the remote subshell while keeping the SSH channel alive
+                if !sigkill_sent && t.elapsed() > Duration::from_millis(1500) {
+                    sigkill_sent = true;
+                    let _ = shell.stdin.write_all(b"__AITERM_SIGKILL__\n").and_then(|_| shell.stdin.flush());
+                }
+
+                // Stage 3 (3.5s): last-resort channel reset only if the remote transport itself is completely unresponsive
+                if t.elapsed() > Duration::from_millis(3500) {
+                    mark_ssh_reconnecting(session_id, true);
                     shell.alive = false;
                     kill_pid_tree(shell.child_pid);
                     if let Some(p) = shell.askpass_file.take() {
@@ -3158,8 +3327,10 @@ where
                         }
                     }
                     let sess_bg = sess.clone();
+                    let sid_bg = session_id.to_string();
                     std::thread::spawn(move || {
                         prewarm_persistent_ssh_shell(&sess_bg);
+                        mark_ssh_reconnecting(&sid_bg, false);
                     });
 
                     return Ok(CommandOutputResult {
@@ -3286,6 +3457,150 @@ where
     }
 
     Err("Failed to establish persistent SSH command channel".to_string())
+}
+
+/// Executes a silent utility command (e.g., `dir`, `more`, `mkdir`, `rename`, `delete`)
+/// over an established SSH switch CLI session with automatic paging enabled.
+pub fn run_ssh_switch_utility_command(
+    sess: &RemoteSessionConfig,
+    command: &str,
+    timeout_secs: u64,
+    auto_confirm: bool,
+) -> Result<String, String> {
+    let session_id = &sess.id;
+    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
+    let port = sess.port.unwrap_or(22);
+
+    let shell_arc = {
+        let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        if let Some(existing) = map.get(session_id) {
+            Arc::clone(existing)
+        } else {
+            drop(guard);
+            let new_shell = spawn_persistent_ssh_shell(
+                host,
+                port,
+                sess.user.as_deref(),
+                sess.password.as_deref(),
+                sess.key_path.as_deref(),
+                sess.jump_host.as_deref(),
+                None,
+                sess.ssh_algorithms.as_deref(),
+                sess.x11_forwarding.unwrap_or(false),
+                sess.x11_display.as_deref(),
+                true,
+            )?;
+            let is_sw = new_shell.is_switch;
+            let arc = Arc::new(Mutex::new(new_shell));
+            let mut guard2 = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+            guard2.get_or_insert_with(HashMap::new).insert(session_id.clone(), Arc::clone(&arc));
+            mark_ssh_switch_session(session_id, is_sw);
+            arc
+        }
+    };
+
+    let mut shell = shell_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if !shell.alive {
+        return Err("SSH switch session is not connected".to_string());
+    }
+    if !shell.is_switch {
+        return Err("SSH session is not a network switch".to_string());
+    }
+
+    // Drain any residual data
+    while shell.line_rx.try_recv().is_ok() {}
+
+    // On Cisco IOS config views (`Switch(config)#`), prefix `do ` for exec-level file commands
+    let trimmed_cmd = command.trim();
+    let effective_cmd = if shell.last_prompt.contains("(config") && !trimmed_cmd.to_ascii_lowercase().starts_with("do ") {
+        format!("do {}", trimmed_cmd)
+    } else {
+        trimmed_cmd.to_string()
+    };
+
+    let payload = format!("{}\r", effective_cmd);
+    shell
+        .stdin
+        .write_all(payload.as_bytes())
+        .and_then(|_| shell.stdin.flush())
+        .map_err(|e| format!("Failed to send switch utility command: {}", e))?;
+
+    let start_time = Instant::now();
+    let mut last_activity = Instant::now();
+    let max_wait = Duration::from_secs(timeout_secs.max(5));
+    let mut full_output = String::new();
+    let mut has_seen_echo = false;
+    let mut has_seen_output = false;
+    let mut confirmed = false;
+
+    loop {
+        if start_time.elapsed() > max_wait || last_activity.elapsed() > Duration::from_secs(8) {
+            break;
+        }
+        match shell.line_rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(line) => {
+                last_activity = Instant::now();
+                let clean_line = apply_backspaces(&line);
+                let trimmed = clean_line.trim();
+
+                if trimmed == "---- More ----"
+                    || trimmed == "--More--"
+                    || (trimmed.starts_with("---- More") && trimmed.ends_with("----"))
+                {
+                    let _ = shell.stdin.write_all(b" ").and_then(|_| shell.stdin.flush());
+                    continue;
+                }
+
+                if auto_confirm && !confirmed && is_interactive_prompt_text(trimmed) {
+                    confirmed = true;
+                    let _ = shell.stdin.write_all(b"Y\r").and_then(|_| shell.stdin.flush());
+                    continue;
+                }
+
+                let is_echo = !effective_cmd.is_empty()
+                    && !has_seen_output
+                    && (trimmed == effective_cmd
+                        || trimmed.ends_with(&effective_cmd)
+                        || (trimmed.starts_with('<') && trimmed.ends_with(&effective_cmd))
+                        || (trimmed.starts_with('[') && trimmed.ends_with(&effective_cmd)));
+                if is_echo {
+                    has_seen_echo = true;
+                    continue;
+                }
+
+                if is_telnet_prompt(trimmed) {
+                    let prompt_changed = !shell.last_prompt.is_empty() && trimmed != shell.last_prompt;
+                    if !prompt_changed && !has_seen_echo && !has_seen_output && start_time.elapsed() < Duration::from_millis(600) {
+                        continue;
+                    }
+                    shell.last_prompt = trimmed.to_string();
+                    break;
+                }
+
+                has_seen_output = true;
+                let line_final = clean_telnet_pager_markers(&clean_line);
+                full_output.push_str(&line_final);
+                full_output.push('\n');
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if last_activity.elapsed() > Duration::from_millis(800) && has_seen_output {
+                    if let Some(last_l) = full_output.trim_end().lines().last() {
+                        if is_telnet_prompt(last_l.trim()) {
+                            shell.last_prompt = last_l.trim().to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                shell.alive = false;
+                return Err("SSH switch session disconnected".to_string());
+            }
+        }
+    }
+
+    Ok(clean_switch_final_output(&full_output, &effective_cmd))
 }
 
 /// Executes lightweight probe over persistent SSH channel
@@ -3500,6 +3815,13 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("CLICOLOR", "1");
+    cmd.env("CLICOLOR_FORCE", "1");
+    cmd.env("FORCE_COLOR", "1");
+    cmd.env("CARGO_TERM_COLOR", "always");
+    cmd.env("PY_COLORS", "1");
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -3561,9 +3883,9 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     });
 
     let init_script = if cfg!(target_os = "windows") {
-        "chcp 65001 >$null\n[Console]::InputEncoding = [System.Text.Encoding]::UTF8\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$OutputEncoding = [System.Text.Encoding]::UTF8\nfunction prompt { \"\" }\nfunction ll { Get-ChildItem -Force @args }\nfunction la { Get-ChildItem -Force @args }\n[Console]::Out.WriteLine(\"__AITERMINAL_LOCAL_READY__\")\n[Console]::Out.Flush()\n"
+        "chcp 65001 >$null\n[Console]::InputEncoding = [System.Text.Encoding]::UTF8\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$OutputEncoding = [System.Text.Encoding]::UTF8\nif (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering = 'Ansi' }\nfunction prompt { \"\" }\nfunction ll { Get-ChildItem -Force @args }\nfunction la { Get-ChildItem -Force @args }\n[Console]::Out.WriteLine(\"__AITERMINAL_LOCAL_READY__\")\n[Console]::Out.Flush()\n"
     } else {
-        "shopt -s expand_aliases 2>/dev/null\nunalias ll la 2>/dev/null\nll() { ls -l --color=always \"$@\"; }\nla() { ls -A --color=always \"$@\"; }\necho \"__AITERMINAL_LOCAL_READY__\"\n"
+        "shopt -s expand_aliases 2>/dev/null\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nunalias ll la 2>/dev/null\nll() { ls -l --color=always \"$@\"; }\nla() { ls -A --color=always \"$@\"; }\necho \"__AITERMINAL_LOCAL_READY__\"\n"
     };
 
     if let Err(e) = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush()) {

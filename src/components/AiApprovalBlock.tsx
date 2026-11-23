@@ -3,6 +3,7 @@ import { AiSuggestion, ApprovalMode } from '../types';
 import { Bot, Check, Copy, Edit3, X, RotateCw, AlertTriangle, ShieldAlert, Wrench, Sparkles, BookOpen } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
+import { highlightShellCommand } from '../utils/codeHighlighter';
 
 export interface AiApprovalBlockProps {
   id: string;
@@ -149,7 +150,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
           }`}
         >
           <div className="flex-1 font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all min-w-0">
-            <code>{suggestion.command}</code>
+            <code>{highlightShellCommand(suggestion.command)}</code>
           </div>
 
           <div className="flex items-center gap-1.5 flex-shrink-0">

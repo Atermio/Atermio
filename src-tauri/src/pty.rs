@@ -44,6 +44,8 @@ pub struct PtySession {
     pub child: Box<dyn Child + Send>,
     /// Temporary files to clean up on session exit
     pub cleanup_file: Option<std::path::PathBuf>,
+    /// Live output tap channel for AI Copilot / Inbound MCP foreground sub-CLI execution
+    pub broadcast_tx: tokio::sync::broadcast::Sender<String>,
 }
 
 struct StandbyPty {
@@ -53,6 +55,7 @@ struct StandbyPty {
     cleanup_file: Option<std::path::PathBuf>,
     active_target_id: Arc<Mutex<Option<String>>>,
     is_ready: Arc<std::sync::atomic::AtomicBool>,
+    broadcast_tx: tokio::sync::broadcast::Sender<String>,
 }
 
 #[derive(Clone, Default)]
@@ -103,7 +106,10 @@ impl PtyManager {
             "/bin/bash".to_string()
         };
 
-        let cmd = CommandBuilder::new(shell);
+        let mut cmd = CommandBuilder::new(shell);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("CLICOLOR", "1");
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -121,6 +127,8 @@ impl PtyManager {
 
         let session_id = opts.id.clone();
         let event_name = format!("pty-data-{}", session_id);
+        let (broadcast_tx, _) = tokio::sync::broadcast::channel::<String>(256);
+        let broadcast_tx_reader = broadcast_tx.clone();
 
         // Spawn background reader thread
         std::thread::spawn(move || {
@@ -130,6 +138,7 @@ impl PtyManager {
                     Ok(0) => break, // EOF
                     Ok(n) => {
                         let data = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let _ = broadcast_tx_reader.send(data.clone());
                         let _ = app.emit(&event_name, data);
                     }
                     Err(_) => break,
@@ -144,6 +153,7 @@ impl PtyManager {
                 writer,
                 child,
                 cleanup_file: None,
+                broadcast_tx,
             },
         );
 
@@ -217,6 +227,8 @@ impl PtyManager {
         let sessions_arc_reader = Arc::clone(&self.sessions);
         let id_reader = id.clone();
         let exit_event_reader = exit_event.clone();
+        let (broadcast_tx, _) = tokio::sync::broadcast::channel::<String>(256);
+        let broadcast_tx_reader = broadcast_tx.clone();
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -239,6 +251,7 @@ impl PtyManager {
                         if valid_up_to > 0 {
                             let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
                             let text = String::from_utf8_lossy(&chunk).to_string();
+                            let _ = broadcast_tx_reader.send(text.clone());
                             let _ = app_reader.emit(&data_event, text);
                         }
                     }
@@ -246,7 +259,9 @@ impl PtyManager {
                 }
             }
             if !carry.is_empty() {
-                let _ = app_reader.emit(&data_event, String::from_utf8_lossy(&carry).to_string());
+                let tail = String::from_utf8_lossy(&carry).to_string();
+                let _ = broadcast_tx_reader.send(tail.clone());
+                let _ = app_reader.emit(&data_event, tail);
             }
 
             // Output pipe has reached EOF (remote host or shell exited).
@@ -272,6 +287,7 @@ impl PtyManager {
                 writer,
                 child,
                 cleanup_file,
+                broadcast_tx,
             },
         );
 
@@ -396,6 +412,8 @@ impl PtyManager {
             let active_id_clone = Arc::clone(&active_target_id);
             let is_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let is_ready_clone = Arc::clone(&is_ready);
+            let (broadcast_tx, _) = tokio::sync::broadcast::channel::<String>(256);
+            let broadcast_tx_reader = broadcast_tx.clone();
 
             let app_clone = app.clone();
             std::thread::spawn(move || {
@@ -424,6 +442,7 @@ impl PtyManager {
                                     let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
                                     let text = String::from_utf8_lossy(&chunk).to_string();
                                     if !text.is_empty() {
+                                        let _ = broadcast_tx_reader.send(text.clone());
                                         let _ = app_clone.emit(&format!("pty-data-{}", target_id), text);
                                     }
                                 }
@@ -438,7 +457,9 @@ impl PtyManager {
                 if !carry.is_empty() {
                     let opt_id = active_id_clone.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(target_id) = opt_id {
-                        let _ = app_clone.emit(&format!("pty-data-{}", target_id), String::from_utf8_lossy(&carry).to_string());
+                        let tail = String::from_utf8_lossy(&carry).to_string();
+                        let _ = broadcast_tx_reader.send(tail.clone());
+                        let _ = app_clone.emit(&format!("pty-data-{}", target_id), tail);
                     }
                 }
             });
@@ -450,6 +471,7 @@ impl PtyManager {
                 cleanup_file,
                 active_target_id,
                 is_ready,
+                broadcast_tx,
             };
 
             let mut guard = standby_ptys.lock().unwrap_or_else(|e| e.into_inner());
@@ -553,6 +575,7 @@ impl PtyManager {
                 writer: standby.writer,
                 child: standby.child,
                 cleanup_file: standby.cleanup_file,
+                broadcast_tx: standby.broadcast_tx,
             },
         );
 
@@ -666,5 +689,102 @@ impl PtyManager {
             }
         }
         Ok(())
+    }
+
+    /// Resolves any active foreground subshell (`pty-sub-{session_id}-*`) or interactive REPL/container
+    /// (`pty-fg-{session_id}-*`) owned by `session_id`, allowing AI Copilot and Inbound MCP to execute
+    /// commands directly inside an active `docker exec -it`, `mysql>`, `psql`, `redis-cli`, or `ssh` subshell.
+    pub fn resolve_foreground_pty_id(&self, session_id: &str) -> Option<String> {
+        let sub_prefix = format!("pty-sub-{}-", session_id);
+        let fg_prefix = format!("pty-fg-{}-", session_id);
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut matched: Option<String> = None;
+        for (k, sess) in guard.iter_mut() {
+            if (k.starts_with(&fg_prefix) || k.starts_with(&sub_prefix))
+                && sess.child.try_wait().ok().flatten().is_none()
+            {
+                matched = Some(k.clone());
+                break;
+            }
+        }
+        matched
+    }
+
+    /// Executes a command inside an active PTY session (`docker exec -it`, DB REPL, or nested subshell)
+    /// while tapping its live output stream without interrupting the interactive terminal.
+    pub async fn execute_command_tap(
+        &self,
+        id: &str,
+        command: &str,
+    ) -> Result<crate::remote::CommandOutputResult, String> {
+        let start = std::time::Instant::now();
+        let mut rx = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let sess = guard
+                .get(id)
+                .ok_or_else(|| format!("Foreground PTY session '{}' not found", id))?;
+            sess.broadcast_tx.subscribe()
+        };
+        while rx.try_recv().is_ok() {}
+
+        let trimmed_cmd = command.trim_end_matches(['\r', '\n']);
+        self.write(id, &format!("{}\r", trimmed_cmd))?;
+
+        let mut collected = String::new();
+        let mut got_output = false;
+        let mut last_chunk_at = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_millis(8000);
+
+        while std::time::Instant::now() < deadline {
+            if got_output && last_chunk_at.elapsed() >= std::time::Duration::from_millis(220) {
+                break;
+            }
+            match tokio::time::timeout(std::time::Duration::from_millis(45), rx.recv()).await {
+                Ok(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        got_output = true;
+                        last_chunk_at = std::time::Instant::now();
+                        collected.push_str(&chunk);
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                _ => {}
+            }
+        }
+
+        let clean = crate::strip_ansi_and_control_chars(&collected);
+        let mut lines: Vec<&str> = clean.lines().collect();
+        // Strip leading echoed command line if echoed by the PTY
+        if let Some(first) = lines.first().map(|l| l.trim()) {
+            let first_cmd_line = trimmed_cmd.lines().next().unwrap_or("").trim();
+            if !first_cmd_line.is_empty()
+                && (first == first_cmd_line || first.ends_with(first_cmd_line))
+            {
+                lines.remove(0);
+            }
+        }
+        // Strip trailing bare prompt line if the PTY ended without a trailing newline
+        if !clean.ends_with('\n') {
+            if let Some(last) = lines.last().map(|l| l.trim()) {
+                let looks_like_prompt = last.ends_with('$')
+                    || last.ends_with('#')
+                    || last.ends_with('>')
+                    || last.ends_with('%')
+                    || last.ends_with("❯")
+                    || last.ends_with("➜");
+                if looks_like_prompt && last.len() <= 80 {
+                    lines.pop();
+                }
+            }
+        }
+
+        Ok(crate::remote::CommandOutputResult {
+            stdout: lines.join("\n").trim().to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+            duration_ms: start.elapsed().as_millis() as u64,
+            cwd: None,
+            hostname: None,
+        })
     }
 }

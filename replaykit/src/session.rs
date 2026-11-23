@@ -755,6 +755,23 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                 self.send(&quit).await?;
                 self.want_eval = true;
             }
+            ScreenState::AnyKey => {
+                let (idx, step_at) = {
+                    let a = self.active.as_ref().expect("active");
+                    (a.clear_idx, a.step_at)
+                };
+                if idx > 0 && !activity && now.saturating_sub(step_at) < self.cfg.clear_step_wait_ms {
+                    self.want_eval = true;
+                    return Ok(());
+                }
+                let enter = self.cfg.profile.enter.clone();
+                self.send(&enter).await?;
+                if let Some(a) = self.active.as_mut() {
+                    a.clear_idx += 1;
+                    a.step_at = now;
+                }
+                self.want_eval = true;
+            }
             _ => {} // output still arriving, or something else: wait for the next quiet point
         }
         Ok(())

@@ -3,6 +3,7 @@ import { ExecutionReview, ApprovalMode } from '../types';
 import { Bot, Check, Copy, RotateCw, Play, Edit3, Lightbulb, Pause } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
+import { highlightShellCommand } from '../utils/codeHighlighter';
 
 /**
  * Determine whether recommended command is safe read-only (non-destructive)
@@ -331,7 +332,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
               }`}
             >
               <code className="font-mono text-xs select-text leading-relaxed whitespace-pre-wrap break-all flex-1 min-w-0">
-                {review.next_command}
+                {highlightShellCommand(review.next_command)}
               </code>
 
               <button

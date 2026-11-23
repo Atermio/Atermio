@@ -22,6 +22,8 @@ import {
   Search,
   FolderTree,
   AppWindow,
+  Download,
+  Cloud,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
@@ -51,6 +53,8 @@ interface SidebarProps {
   onToggleGroupCollapse: (id: string) => void;
 
   onOpenSettings?: () => void;
+  onOpenImport?: () => void;
+  onOpenCloudSync?: () => void;
   onViewSessionLogs?: (session: SavedSession) => void;
   isAiEnabled: boolean;
 
@@ -85,6 +89,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onDeleteGroup,
   onToggleGroupCollapse,
   onOpenSettings: _onOpenSettings,
+  onOpenImport,
+  onOpenCloudSync,
   onViewSessionLogs,
   isAiEnabled: _isAiEnabled,
   isFileManagerOpen = false,
@@ -676,9 +682,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <div className="flex items-center gap-2 truncate flex-1 min-w-0 mr-1">
                     {getIcon(session.type, isCurrentActive ? 'w-3.5 h-3.5' : 'w-3 h-3')}
                     <div className="truncate min-w-0 flex flex-col text-left">
-                      <span className={`truncate text-xs ${isCurrentActive ? 'font-semibold text-white' : 'font-medium'}`} title={session.name}>
-                        {getSessionDisplayName(session.name, session.type)}
-                      </span>
+                      <div className="flex items-center gap-1 min-w-0">
+                        <span className={`truncate text-xs ${isCurrentActive ? 'font-semibold text-white' : 'font-medium'}`} title={session.name}>
+                          {getSessionDisplayName(session.name, session.type)}
+                        </span>
+                        {session.sshConfigManaged && (
+                          <span
+                            className="text-[9px] px-1 py-0.2 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300 font-mono shrink-0"
+                            title={t('import_ssh_badge_managed')}
+                          >
+                            SSH
+                          </span>
+                        )}
+                      </div>
                       <span className={`truncate text-[10px] font-mono ${isCurrentActive ? 'text-indigo-300/80' : 'text-slate-500'}`}>
                         {session.type === 'serial'
                           ? `${session.serialPort || 'COM1'}:${session.baudRate || 9600}`
@@ -792,14 +808,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
-    <div
-      style={{
-        width: `${sidebarWidth}px`,
-        backgroundColor: theme.ui.sidebarBg,
-        borderColor: theme.ui.borderColor,
-      }}
-      className="h-full border-r flex flex-col justify-between select-none relative flex-shrink-0"
-    >
+    <div className="h-full flex flex-shrink-0 select-none">
+      <div
+        style={{
+          width: `${sidebarWidth}px`,
+          backgroundColor: theme.ui.sidebarBg,
+          borderColor: theme.ui.borderColor,
+        }}
+        className="h-full border-r flex flex-col justify-between relative overflow-hidden"
+      >
       {/* Sidebar Content: File Manager OR Session Tree (Preserved in DOM to prevent reloads) */}
       <div className={`flex-1 min-h-0 flex flex-col overflow-hidden ${isFileManagerOpen && !showLocalFiles ? '' : 'hidden'}`}>
         <FileManager
@@ -824,6 +841,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="font-semibold text-xs tracking-wide">{t('sessions')}</span>
           </div>
           <div className="flex items-center gap-1">
+            {onOpenImport && (
+              <button
+                onClick={onOpenImport}
+                className="p-1 rounded-md text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                title={t('menu_import_sessions')}
+              >
+                <Download className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {onOpenCloudSync && (
+              <button
+                onClick={onOpenCloudSync}
+                className="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                title={t('menu_cloud_sync')}
+              >
+                <Cloud className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               onClick={handleOpenNewRootGroup}
               className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors cursor-pointer"
@@ -912,7 +947,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Middle main scrollable area */}
-      <div className="flex-1 overflow-y-auto px-2 py-2 space-y-3 mr-1.5 custom-scrollbar">
+      <div className="flex-1 overflow-y-auto px-2 py-2 space-y-3 custom-scrollbar">
         {isSearching ? (
           <div>
             <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider px-1.5 py-0.5 flex items-center justify-between">
@@ -1336,7 +1371,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
-      {/* Sidebar resize drag handle (Global Pointer Events - 100% smooth) */}
+      </div>
+
+      {/* Dedicated non-overlapping splitter bar between Sidebar/FileManager and Terminal */}
       <div
         onPointerDown={(e) => {
           e.preventDefault();
@@ -1376,7 +1413,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onDoubleClick={() => {
           setSidebarWidth(256);
         }}
-        className={`absolute top-0 -right-1.5 w-3.5 h-full cursor-col-resize z-40 flex items-center justify-center transition-colors group select-none ${
+        style={{
+          backgroundColor: isDragging ? undefined : theme.ui.topbarBg,
+        }}
+        className={`w-1.5 h-full flex-shrink-0 cursor-col-resize z-30 flex items-center justify-center transition-colors group select-none ${
           isDragging ? 'bg-indigo-500/80 shadow-[0_0_8px_rgba(99,102,241,0.6)]' : 'hover:bg-indigo-500/35'
         }`}
         title={t('sidebar_drag_tip')}

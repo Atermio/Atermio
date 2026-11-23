@@ -21,8 +21,6 @@ import {
   Keyboard,
   Eye,
   Usb,
-  Volume2,
-  HardDrive,
   Network,
   Bot,
   Globe,
@@ -167,6 +165,7 @@ function domKeyToX11Keysym(e: React.KeyboardEvent): number | null {
 export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   session,
   aiConfig,
+  isActive = true,
   onUpdateSessionStatus,
   onOpenCopilot,
 }) => {
@@ -187,7 +186,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
 
   // Hybrid Render Mode & Local RFC 6455 WS-to-TCP Bridge state (RDP & SPICE)
   const [hybridMode, setHybridMode] = useState<'native' | 'web'>(
-    session.webGatewayUrl ? 'web' : 'native'
+    session.rdpDisplayMode === 'web' || session.webGatewayUrl ? 'web' : 'native'
   );
   const [webGatewayInput, setWebGatewayInput] = useState<string>(session.webGatewayUrl || '');
   const [activeWebUrl, setActiveWebUrl] = useState<string>(session.webGatewayUrl || '');
@@ -207,15 +206,36 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [isLaunching, setIsLaunching] = useState<boolean>(false);
 
-  // Editable runtime RDP options
-  const [rdpResolution, setRdpResolution] = useState<string>(session.rdpResolution || 'smart');
-  const [rdpClipboard, setRdpClipboard] = useState<boolean>(session.rdpClipboard ?? true);
-  const [rdpAudio, setRdpAudio] = useState<number>(session.rdpAudio ?? 0);
-  const [rdpDrives, setRdpDrives] = useState<boolean>(session.rdpDrives ?? false);
+  // Editable runtime RDP options (configured in Session Editor; kept in sync with session prop)
+  const initialRdpMode: 'embedded' | 'external' | 'web' =
+    session.rdpDisplayMode || (session.webGatewayUrl ? 'web' : 'embedded');
+  const [rdpRuntimeMode, setRdpRuntimeMode] = useState<'embedded' | 'external' | 'web'>(initialRdpMode);
+  const rdpResolution = session.rdpResolution || 'smart';
+  const rdpClipboard = session.rdpClipboard ?? true;
+  const rdpAudio = session.rdpAudio ?? 0;
+  const rdpDrives = session.rdpDrives ?? false;
+
+  useEffect(() => {
+    if (session.type !== 'rdp') return;
+    const nextMode: 'embedded' | 'external' | 'web' =
+      session.rdpDisplayMode || (session.webGatewayUrl ? 'web' : 'embedded');
+    setRdpRuntimeMode(nextMode);
+    if (nextMode === 'web') {
+      setHybridMode('web');
+    }
+  }, [session.id, session.type, session.rdpDisplayMode, session.webGatewayUrl]);
+
+  // Native Embedded RDP (Windows MsTscAx child HWND hosted inside tab viewport)
+  const rdpViewportRef = useRef<HTMLDivElement>(null);
+  const rdpConnectStartedAtRef = useRef<number>(0);
+  const [rdpEmbeddedState, setRdpEmbeddedState] = useState<'idle' | 'connecting' | 'connected' | 'disconnected'>('idle');
+  const [rdpEmbeddedEngine, setRdpEmbeddedEngine] = useState<string | null>(null);
+  const [rdpEmbeddedError, setRdpEmbeddedError] = useState<string | null>(null);
+  const [isModalObscured, setIsModalObscured] = useState<boolean>(false);
 
   // Editable runtime SPICE options
   const [spiceHost, setSpiceHost] = useState<string>(session.host || '127.0.0.1');
-  const [spicePort, setSpicePort] = useState<number>(session.port || 5900);
+  const [spicePort, setSpicePort] = useState<string>(String(session.port || 5900));
   const [spiceTlsPort, setSpiceTlsPort] = useState<string>(
     session.spiceTlsPort ? String(session.spiceTlsPort) : ''
   );
@@ -391,10 +411,224 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   }, [session.type, session.host, session.port, session.jumpHost, session.password, session.keyPath, spiceHost, spicePort, spiceTlsPort, spiceProxy, spicePassword, activeExternalClient]);
 
   useEffect(() => {
-    if (session.type === 'rdp' || session.type === 'spice') {
+    if (session.type === 'spice') {
       runEndpointProbe();
     }
   }, [session.id, session.type, session.connectNonce]);
+
+  // Helper to measure exact physical client coordinates of the in-tab RDP viewport for Win32 SetWindowPos
+  const measureRdpBounds = useCallback(() => {
+    const el = rdpViewportRef.current;
+    const dpr = window.devicePixelRatio || 1;
+    if (!el) {
+      return { x: 0, y: 0, width: 0, height: 0 };
+    }
+    const rect = el.getBoundingClientRect();
+    return {
+      x: Math.round(rect.left * dpr),
+      y: Math.round(rect.top * dpr),
+      width: Math.max(0, Math.round(rect.width * dpr)),
+      height: Math.max(0, Math.round(rect.height * dpr)),
+    };
+  }, []);
+
+  const connectEmbeddedRdp = useCallback(async () => {
+    if (session.type !== 'rdp') return;
+    setRdpEmbeddedState('connecting');
+    setRdpEmbeddedError(null);
+    setLaunchError(null);
+    rdpConnectStartedAtRef.current = Date.now();
+    onStatusRef.current?.('connecting');
+
+    // Wait one animation frame so layout & viewport bounds are fully measured
+    await new Promise((r) => requestAnimationFrame(() => r(null)));
+    const bounds = measureRdpBounds();
+    const safeBounds = {
+      x: bounds.x,
+      y: bounds.y,
+      width: Math.max(640, bounds.width),
+      height: Math.max(480, bounds.height),
+    };
+
+    try {
+      const res = await invoke<{
+        embedded: boolean;
+        engine: string;
+        via_tunnel: boolean;
+        local_endpoint: string;
+      }>('connect_embedded_rdp', {
+        options: {
+          session_id: session.id,
+          name: session.name,
+          host: session.host || '127.0.0.1',
+          port: session.port || 3389,
+          user: session.user || null,
+          password: session.password || null,
+          resolution: rdpResolution,
+          clipboard: rdpClipboard,
+          audio_mode: rdpAudio,
+          redirect_drives: rdpDrives,
+          jump_host: session.jumpHost || null,
+          ssh_key_path: session.keyPath || null,
+        },
+        bounds: safeBounds,
+      });
+      setRdpEmbeddedEngine(res.engine);
+      // Connect() is asynchronous; keep 'connecting' until MsTscAx.Connected reports 1
+      setRdpEmbeddedState('connecting');
+      onStatusRef.current?.('connecting');
+    } catch (err: any) {
+      const msg = typeof err === 'string' ? err : err?.message || String(err);
+      if (msg.includes('EMBEDDED_RDP_UNSUPPORTED')) {
+        // Cross-platform graceful fallback on macOS/Linux -> launch native external client
+        setRdpRuntimeMode('external');
+        setRdpEmbeddedState('disconnected');
+        return;
+      }
+      setRdpEmbeddedError(msg);
+      setRdpEmbeddedState('disconnected');
+      onStatusRef.current?.('error');
+    }
+  }, [
+    session.id,
+    session.name,
+    session.type,
+    session.host,
+    session.port,
+    session.user,
+    session.password,
+    session.jumpHost,
+    session.keyPath,
+    rdpResolution,
+    rdpClipboard,
+    rdpAudio,
+    rdpDrives,
+    measureRdpBounds,
+  ]);
+
+  const handleDisconnectEmbeddedRdp = useCallback(async () => {
+    await invoke('disconnect_embedded_rdp', { sessionId: session.id }).catch(() => {});
+    setRdpEmbeddedState('disconnected');
+    setRdpEmbeddedEngine(null);
+    onStatusRef.current?.('disconnected');
+  }, [session.id]);
+
+  // Detect any React modal backdrop or floating menu so the native Win32 RDP HWND never covers dialogs
+  useEffect(() => {
+    if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded') return;
+    const checkModalPresence = () => {
+      const hasBackdrop = Boolean(
+        document.querySelector('.fixed.inset-0, [data-rdp-obscure="true"]')
+      );
+      setIsModalObscured(hasBackdrop);
+    };
+    checkModalPresence();
+    const observer = new MutationObserver(checkModalPresence);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'data-rdp-obscure'],
+    });
+    return () => observer.disconnect();
+  }, [session.type, rdpRuntimeMode]);
+
+  // Auto-connect RDP immediately when opened (guarded against React StrictMode double-mount)
+  useEffect(() => {
+    if (session.type !== 'rdp') return;
+    let cancelled = false;
+    if (rdpRuntimeMode === 'embedded') {
+      const rafId = requestAnimationFrame(() => {
+        if (!cancelled) {
+          connectEmbeddedRdp();
+        }
+      });
+      return () => {
+        cancelled = true;
+        cancelAnimationFrame(rafId);
+        invoke('disconnect_embedded_rdp', { sessionId: session.id }).catch(() => {});
+      };
+    }
+    if (rdpRuntimeMode === 'external') {
+      const rafId = requestAnimationFrame(() => {
+        if (!cancelled) {
+          handleLaunchRdp();
+        }
+      });
+      return () => {
+        cancelled = true;
+        cancelAnimationFrame(rafId);
+      };
+    }
+  }, [session.id, session.type, session.connectNonce, rdpRuntimeMode]);
+
+  // Keep native Win32 RDP child HWND synchronized with viewport rect, tab focus, sidebar/copilot resize, and modals
+  useEffect(() => {
+    if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded') return;
+    const syncBounds = () => {
+      const bounds = measureRdpBounds();
+      const visible =
+        isActive &&
+        !isModalObscured &&
+        (rdpEmbeddedState === 'connected' || rdpEmbeddedState === 'connecting') &&
+        bounds.width >= 40 &&
+        bounds.height >= 40;
+      invoke('update_embedded_rdp_bounds', {
+        sessionId: session.id,
+        bounds,
+        visible,
+      }).catch(() => {});
+    };
+
+    syncBounds();
+    const ro = new ResizeObserver(syncBounds);
+    if (rdpViewportRef.current) {
+      ro.observe(rdpViewportRef.current);
+    }
+    window.addEventListener('resize', syncBounds);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', syncBounds);
+    };
+  }, [session.id, session.type, rdpRuntimeMode, isActive, isModalObscured, rdpEmbeddedState, measureRdpBounds]);
+
+  // Poll embedded RDP connection state so remote logoff/disconnect updates tab status cleanly
+  useEffect(() => {
+    if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded') return;
+    if (rdpEmbeddedState === 'disconnected' || rdpEmbeddedState === 'idle') return;
+    const timer = setInterval(async () => {
+      try {
+        const st = await invoke<{
+          active: boolean;
+          state: string;
+          disconnect_reason?: number | null;
+          error_message?: string | null;
+        }>('check_embedded_rdp_status', { sessionId: session.id });
+        if (st.state === 'connected') {
+          setRdpEmbeddedState('connected');
+          setRdpEmbeddedError(null);
+          onStatusRef.current?.('connected');
+        } else if (st.state === 'connecting') {
+          setRdpEmbeddedState('connecting');
+          onStatusRef.current?.('connecting');
+        } else if (Date.now() - rdpConnectStartedAtRef.current > 2500) {
+          if (st.error_message) {
+            setRdpEmbeddedError(st.error_message);
+          }
+          setRdpEmbeddedState('disconnected');
+          onStatusRef.current?.('disconnected');
+          invoke('update_embedded_rdp_bounds', {
+            sessionId: session.id,
+            bounds: { x: 0, y: 0, width: 0, height: 0 },
+            visible: false,
+          }).catch(() => {});
+        }
+      } catch {
+        // Ignore poll error
+      }
+    }, 800);
+    return () => clearInterval(timer);
+  }, [session.id, session.type, rdpRuntimeMode, rdpEmbeddedState]);
 
   // Poll external RDP / SPICE process lifecycle
   useEffect(() => {
@@ -692,7 +926,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         }>('parse_spice_vv_content', { content: raw });
         setSpiceRawVv(raw);
         setSpiceHost(parsed.host);
-        if (parsed.port) setSpicePort(parsed.port);
+        if (parsed.port) setSpicePort(String(parsed.port));
         if (parsed.tls_port) setSpiceTlsPort(String(parsed.tls_port));
         if (parsed.password) setSpicePassword(parsed.password);
         if (parsed.proxy) setSpiceProxy(parsed.proxy);
@@ -1012,14 +1246,276 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   }
 
   // ==========================================================================
-  // Render 2: Cross-Platform RDP & SPICE Console Workbench (Hybrid Native + In-Tab Web Gateway / WS Bridge)
+  // ==========================================================================
+  // Render 2: Minimalist In-Tab RDP Desktop View
+  // (All RDP parameters are configured in the Session Editor; double-click connects directly in-tab)
   // ==========================================================================
   const isRdp = session.type === 'rdp';
   const hostDisplay = isRdp ? session.host || '127.0.0.1' : spiceHost;
-  const portDisplay = isRdp ? session.port || 3389 : spicePort;
+  const portDisplay = isRdp ? session.port || 3389 : Number(spicePort) || Number(spiceTlsPort) || 5900;
   const engineList = isRdp ? detectedClients?.rdp_clients || [] : detectedClients?.spice_clients || [];
 
-  if (hybridMode === 'web' && activeWebUrl.trim()) {
+  if (isRdp && rdpRuntimeMode !== 'web') {
+    const isConnectedNow =
+      rdpRuntimeMode === 'embedded'
+        ? rdpEmbeddedState === 'connected'
+        : Boolean(activeExternalClient);
+    const isConnectingNow =
+      rdpRuntimeMode === 'embedded' ? rdpEmbeddedState === 'connecting' : isLaunching;
+
+    return (
+      <div
+        className="w-full h-full flex flex-col overflow-hidden"
+        style={{ backgroundColor: theme.terminal.background || '#090d16' }}
+      >
+        {/* Slim MobaXterm-style RDP Action Bar */}
+        <div className="h-9 px-3 border-b border-slate-800/90 bg-[#0a0f1c] flex items-center justify-between gap-2 text-xs shrink-0 select-none">
+          <div className="flex items-center gap-2 min-w-0">
+            <Monitor className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+            <span className="font-mono text-slate-200 truncate">
+              {session.user ? `${session.user}@` : ''}
+              {hostDisplay}:{portDisplay}
+            </span>
+            {session.jumpHost && (
+              <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-[10px] text-indigo-300 font-mono truncate max-w-[140px]">
+                via {session.jumpHost}
+              </span>
+            )}
+            <span
+              title={rdpEmbeddedEngine || undefined}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium border ${
+                isConnectedNow
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                  : isConnectingNow
+                  ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                  : 'bg-slate-800/80 border-slate-700 text-slate-400'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isConnectedNow
+                    ? 'bg-emerald-400'
+                    : isConnectingNow
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-slate-500'
+                }`}
+              />
+              <span>
+                {isConnectedNow
+                  ? rdpRuntimeMode === 'embedded'
+                    ? t('rdp_embedded_connected')
+                    : activeExternalClient
+                  : isConnectingNow
+                  ? t('rdp_embedded_connecting')
+                  : t('rdp_embedded_disconnected')}
+              </span>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (rdpRuntimeMode === 'embedded') {
+                  connectEmbeddedRdp();
+                } else {
+                  handleLaunchRdp();
+                }
+              }}
+              disabled={isConnectingNow}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${isConnectingNow ? 'animate-spin text-indigo-400' : ''}`} />
+              <span>{t('rdp_reconnect')}</span>
+            </button>
+
+            {rdpRuntimeMode === 'embedded' ? (
+              <button
+                type="button"
+                onClick={async () => {
+                  await handleDisconnectEmbeddedRdp();
+                  setRdpRuntimeMode('external');
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 text-[11px] transition-colors cursor-pointer"
+                title={t('rdp_mode_external')}
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>{t('rdp_popout_external')}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={async () => {
+                  await handleDisconnectExternal();
+                  setRdpRuntimeMode('embedded');
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] transition-colors cursor-pointer"
+              >
+                <Monitor className="w-3 h-3" />
+                <span>{t('rdp_mode_embedded')}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleExportRdpFile}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] transition-colors cursor-pointer"
+              title={t('rdp_export_profile')}
+            >
+              <Download className="w-3 h-3" />
+            </button>
+
+            {isConnectedNow && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (rdpRuntimeMode === 'embedded') {
+                    handleDisconnectEmbeddedRdp();
+                  } else {
+                    handleDisconnectExternal();
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-[11px] transition-colors cursor-pointer"
+              >
+                <PowerOff className="w-3 h-3" />
+                <span>{t('rdp_disconnect')}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Full-bleed Native Embedded RDP Viewport */}
+        <div
+          ref={rdpViewportRef}
+          className="flex-1 min-h-0 relative w-full h-full bg-[#090d16] flex items-center justify-center overflow-hidden"
+        >
+          {rdpRuntimeMode === 'embedded' && isConnectingNow && (
+            <div className="flex flex-col items-center gap-3 text-slate-300 select-none">
+              <Loader2 className="w-8 h-8 text-indigo-400 animate-spin" />
+              <div className="text-xs font-medium">{t('rdp_embedded_connecting')}</div>
+              <div className="text-[11px] font-mono text-slate-500">
+                {session.user ? `${session.user}@` : ''}
+                {hostDisplay}:{portDisplay}
+              </div>
+            </div>
+          )}
+
+          {rdpRuntimeMode === 'embedded' && isConnectedNow && isModalObscured && (
+            <div className="px-4 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-slate-400 select-none">
+              {t('rdp_embedded_modal_paused')}
+            </div>
+          )}
+
+          {rdpRuntimeMode === 'embedded' && rdpEmbeddedState === 'disconnected' && (
+            <div className="max-w-md w-full mx-4 p-6 rounded-2xl bg-[#0d1424] border border-slate-800 shadow-2xl text-center space-y-4">
+              <div className="w-11 h-11 mx-auto rounded-xl bg-indigo-500/15 border border-indigo-500/35 flex items-center justify-center text-indigo-300">
+                <Monitor className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">{t('rdp_embedded_disconnected')}</h3>
+                <p className="text-xs font-mono text-slate-400 mt-1">
+                  {session.user ? `${session.user}@` : ''}
+                  {hostDisplay}:{portDisplay}
+                </p>
+              </div>
+              {rdpEmbeddedError && (
+                <div className="p-2.5 rounded-lg bg-rose-950/35 border border-rose-500/35 text-xs font-mono text-rose-300 break-all text-left">
+                  {rdpEmbeddedError}
+                </div>
+              )}
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={connectEmbeddedRdp}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{t('rdp_reconnect')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRdpRuntimeMode('external')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>{t('rdp_popout_external')}</span>
+                </button>
+                {aiConfig.enabled && (
+                  <button
+                    type="button"
+                    onClick={handleAiDiagnose}
+                    disabled={aiDiagnosing}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-indigo-300 text-xs cursor-pointer"
+                  >
+                    {aiDiagnosing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                    <span>{t('graphical_ai_diagnose_btn')}</span>
+                  </button>
+                )}
+              </div>
+              {aiAdvice && (
+                <div className="p-3 rounded-xl bg-slate-950/80 border border-indigo-500/30 text-left text-xs text-slate-300 space-y-1">
+                  <div className="font-semibold text-indigo-300">{aiAdvice.explanation}</div>
+                  {aiAdvice.command && (
+                    <code className="block p-1.5 rounded bg-black/50 text-cyan-300 font-mono text-[11px]">
+                      {aiAdvice.command}
+                    </code>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {rdpRuntimeMode === 'external' && (
+            <div className="max-w-md w-full mx-4 p-6 rounded-2xl bg-[#0d1424] border border-slate-800 shadow-2xl text-center space-y-4">
+              <div className="w-11 h-11 mx-auto rounded-xl bg-sky-500/15 border border-sky-500/35 flex items-center justify-center text-sky-300">
+                <ExternalLink className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  {activeExternalClient ? t('rdp_active_window') : t('rdp_mode_external')}
+                </h3>
+                <p className="text-xs font-mono text-slate-400 mt-1">
+                  {activeExternalClient || `${hostDisplay}:${portDisplay}`}
+                </p>
+              </div>
+              {launchError && (
+                <div className="p-2.5 rounded-lg bg-rose-950/35 border border-rose-500/35 text-xs font-mono text-rose-300 break-all text-left">
+                  {launchError}
+                </div>
+              )}
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleLaunchRdp}
+                  disabled={isLaunching}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {isLaunching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+                  <span>{t('rdp_reconnect')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await handleDisconnectExternal();
+                    setRdpRuntimeMode('embedded');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs cursor-pointer"
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span>{t('rdp_mode_embedded')}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ==========================================================================
+  // Render 3: SPICE & Web Gateway Workbench
+  // ==========================================================================
+  if ((hybridMode === 'web' || rdpRuntimeMode === 'web') && activeWebUrl.trim()) {
     return (
       <div
         className="w-full h-full flex flex-col overflow-hidden"
@@ -1056,7 +1552,10 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setHybridMode('native')}
+              onClick={() => {
+                setHybridMode('native');
+                if (isRdp) setRdpRuntimeMode('embedded');
+              }}
               className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-indigo-300 text-[11px] cursor-pointer"
             >
               {t('hybrid_mode_native')}
@@ -1101,7 +1600,10 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             <div className="flex items-center rounded-lg bg-slate-950 p-0.5 border border-slate-800 text-xs">
               <button
                 type="button"
-                onClick={() => setHybridMode('native')}
+                onClick={() => {
+                  setHybridMode('native');
+                  if (isRdp) setRdpRuntimeMode('embedded');
+                }}
                 className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
                   hybridMode === 'native'
                     ? 'bg-indigo-600 text-white font-medium'
@@ -1265,69 +1767,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             )}
           </div>
 
-          {/* Protocol Specific Runtime Parameters */}
-          {isRdp ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="text-xs font-medium text-slate-300 mb-1.5 block">
-                  {t('rdp_resolution_label')}
-                </label>
-                <select
-                  value={rdpResolution}
-                  onChange={(e) => setRdpResolution(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="smart">{t('rdp_res_smart')}</option>
-                  <option value="1920x1080">1920 × 1080 (Full HD)</option>
-                  <option value="1600x900">1600 × 900 (HD+)</option>
-                  <option value="1366x768">1366 × 768 (WXGA)</option>
-                  <option value="fullscreen">{t('rdp_res_fullscreen')}</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="text-xs font-medium text-slate-300 mb-1.5 flex items-center gap-1.5">
-                  <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
-                  {t('rdp_audio_label')}
-                </label>
-                <select
-                  value={rdpAudio}
-                  onChange={(e) => setRdpAudio(Number(e.target.value))}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value={0}>{t('rdp_audio_local')}</option>
-                  <option value={1}>{t('rdp_audio_remote')}</option>
-                  <option value={2}>{t('rdp_audio_mute')}</option>
-                </select>
-              </div>
-
-              <label className="flex items-center justify-between p-3 rounded-xl bg-slate-950/60 border border-slate-800 cursor-pointer">
-                <span className="text-xs text-slate-200 flex items-center gap-2">
-                  <Clipboard className="w-4 h-4 text-cyan-400" />
-                  {t('rdp_clipboard_label')}
-                </span>
-                <input
-                  type="checkbox"
-                  checked={rdpClipboard}
-                  onChange={(e) => setRdpClipboard(e.target.checked)}
-                  className="w-4 h-4 rounded text-indigo-600"
-                />
-              </label>
-
-              <label className="flex items-center justify-between p-3 rounded-xl bg-slate-950/60 border border-slate-800 cursor-pointer">
-                <span className="text-xs text-slate-200 flex items-center gap-2">
-                  <HardDrive className="w-4 h-4 text-emerald-400" />
-                  {t('rdp_drives_label')}
-                </span>
-                <input
-                  type="checkbox"
-                  checked={rdpDrives}
-                  onChange={(e) => setRdpDrives(e.target.checked)}
-                  className="w-4 h-4 rounded text-indigo-600"
-                />
-              </label>
-            </div>
-          ) : (
+          {/* Protocol Specific Runtime Parameters (SPICE) */}
+          {!isRdp && (
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <input
@@ -1368,8 +1809,11 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                   <label className="text-xs text-slate-400 mb-1 block">{t('port')}</label>
                   <input
                     type="number"
+                    min={1}
+                    max={65535}
                     value={spicePort}
-                    onChange={(e) => setSpicePort(Number(e.target.value))}
+                    onChange={(e) => setSpicePort(e.target.value.replace(/[^\d]/g, ''))}
+                    placeholder="5900"
                     className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
                   />
                 </div>

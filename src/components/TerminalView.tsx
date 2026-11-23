@@ -1,11 +1,12 @@
 import React, { useEffect, useState, useRef } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
 import { NativeTerminal } from './NativeTerminal';
 import { RemoteDesktopView } from './RemoteDesktopView';
 import { X11ServerView } from './X11ServerView';
 import { FileManager } from './FileManager';
-import { Terminal as TerminalIcon, Bot, Layers, Monitor, AppWindow } from 'lucide-react';
+import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 
@@ -72,14 +73,15 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   // Lazy activation: mount on first visit; once activated, remain permanently in DOM under CSS hidden
   const [nativeActivated, setNativeActivated] = useState<boolean>(() => activeMode === 'native');
   const [streamActivated, setStreamActivated] = useState<boolean>(() => activeMode !== 'native');
+  const [serialHandoffNonce, setSerialHandoffNonce] = useState<number>(0);
 
   // Terminal cwd & File Manager state
   const [terminalCwd, setTerminalCwd] = useState<string>('~');
   const hasAutoOpenedRef = useRef<number | null>(null);
 
-  // Requirement: ssh连接上服务器后自动打开文件管理 (Auto-open on SSH connect -> defaults to sidebar)
+  // Auto-open SFTP file manager ONLY for active SSH sessions (never on non-SSH sessions)
   useEffect(() => {
-    if (session.type === 'ssh' && session.connectionStatus === 'connected') {
+    if (isActive && session.type === 'ssh' && session.connectionStatus === 'connected') {
       const nonce = session.connectNonce || 1;
       if (hasAutoOpenedRef.current !== nonce) {
         hasAutoOpenedRef.current = nonce;
@@ -93,9 +95,27 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         }
       }
     }
-  }, [session.type, session.connectionStatus, session.connectNonce, onAutoOpenFileManager]);
+  }, [isActive, session.type, session.connectionStatus, session.connectNonce, onAutoOpenFileManager]);
 
-  const handleModeChange = (mode: TerminalWorkbenchMode) => {
+  const handleModeChange = async (mode: TerminalWorkbenchMode) => {
+    const prevMode = activeMode;
+    if (mode === prevMode) return;
+
+    // Exclusive OS Serial Port (COMx / /dev/ttyUSBx) handoff:
+    // Release the inactive view's physical serial handle before the newly active view acquires it,
+    // preventing "Access is denied" port lock conflicts when switching Native <-> Modern/Agent.
+    if (session.type === 'serial') {
+      const switchingToNative = mode === 'native' && prevMode !== 'native';
+      const switchingFromNative = mode !== 'native' && prevMode === 'native';
+      if (switchingToNative) {
+        await invoke('close_telnet_session', { sessionId: session.id }).catch(() => {});
+        setSerialHandoffNonce((n) => n + 1);
+      } else if (switchingFromNative) {
+        await invoke('close_pty', { id: `native-pty-${session.id}` }).catch(() => {});
+        setSerialHandoffNonce((n) => n + 1);
+      }
+    }
+
     setActiveMode(mode);
     if (mode === 'native') setNativeActivated(true);
     if (mode !== 'native') setStreamActivated(true);
@@ -172,45 +192,48 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             <button
               type="button"
               onClick={() => handleModeChange('native')}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-all cursor-pointer ${
+              className={`flex items-center gap-1.5 ${isSplitMode ? 'px-2' : 'px-2.5'} py-1 rounded text-xs transition-all cursor-pointer ${
                 activeMode === 'native'
                   ? 'bg-emerald-600/90 text-white font-medium shadow-sm shadow-emerald-900/40 ring-1 ring-emerald-400/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
-              title={t('native_mode_tip')}
+              title={`${t('native_terminal')} · ${t('native_mode_tip')}`}
+              aria-label={t('native_terminal')}
             >
               <TerminalIcon className="w-3.5 h-3.5 text-emerald-300" />
-              <span>{t('native_terminal')}</span>
+              {!isSplitMode && <span>{t('native_terminal')}</span>}
             </button>
 
             {/* 2. Modern Block Terminal Mode */}
             <button
               type="button"
               onClick={() => handleModeChange('shell')}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-all cursor-pointer ${
+              className={`flex items-center gap-1.5 ${isSplitMode ? 'px-2' : 'px-2.5'} py-1 rounded text-xs transition-all cursor-pointer ${
                 activeMode === 'shell'
-                  ? 'bg-indigo-650 text-white font-medium shadow-sm shadow-indigo-900/40 ring-1 ring-indigo-400/30'
+                  ? 'bg-indigo-600 text-white font-medium shadow-sm shadow-indigo-900/40 ring-1 ring-indigo-400/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
-              title={t('terminal_mode_tip')}
+              title={`${t('terminal')} · ${t('terminal_mode_tip')}`}
+              aria-label={t('terminal')}
             >
-              <Layers className="w-3.5 h-3.5 text-indigo-300" />
-              <span>{t('terminal')}</span>
+              <Blocks className="w-3.5 h-3.5 text-indigo-300" />
+              {!isSplitMode && <span>{t('terminal')}</span>}
             </button>
 
             {/* 3. Intelligent Agent Mode */}
             <button
               type="button"
               onClick={() => handleModeChange('agent')}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-all cursor-pointer ${
+              className={`flex items-center gap-1.5 ${isSplitMode ? 'px-2' : 'px-2.5'} py-1 rounded text-xs transition-all cursor-pointer ${
                 activeMode === 'agent'
                   ? 'bg-blue-600 text-white font-medium shadow-md shadow-blue-600/30 ring-1 ring-blue-400/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
-              title={t('agent_mode_tip')}
+              title={`${t('agent_mode')} · ${t('agent_mode_tip')}`}
+              aria-label={t('agent_mode')}
             >
-              <Bot className="w-3.5 h-3.5 text-cyan-300" />
-              <span>{t('agent_mode')}</span>
+              <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
+              {!isSplitMode && <span>{t('agent_mode')}</span>}
             </button>
           </div>
           )}
@@ -239,7 +262,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           {nativeActivated && (
             <div className={`w-full h-full flex-1 flex flex-col ${activeMode === 'native' ? '' : 'hidden'}`}>
               <NativeTerminal
-                session={session}
+                session={session.type === 'serial' ? { ...session, connectNonce: (session.connectNonce || 0) + serialHandoffNonce } : session}
                 isActive={isActive && activeMode === 'native'}
                 onUpdateSessionStatus={(status) => {
                   if (activeMode === 'native') {
@@ -257,7 +280,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           {streamActivated && (
             <div className={`w-full h-full flex-1 flex flex-col ${activeMode !== 'native' ? '' : 'hidden'}`}>
               <AgentStreamView
-                session={session}
+                session={session.type === 'serial' ? { ...session, connectNonce: (session.connectNonce || 0) + serialHandoffNonce } : session}
                 aiConfig={aiConfig}
                 isActive={isActive && activeMode !== 'native'}
                 isAgentActive={activeMode === 'agent'}
