@@ -166,24 +166,30 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           color: theme.ui.textColor,
         }}
       >
-        <div className="flex items-center gap-2 text-slate-300 font-mono text-xs">
-          <span className="font-semibold text-slate-200">
+        <div className="flex items-center gap-2 text-slate-300 font-mono text-xs min-w-0 flex-1 overflow-hidden mr-2">
+          <span className="font-semibold text-slate-200 truncate" title={session.name}>
             {session.name}
           </span>
           {session.type === 'ssh' && session.x11Forwarding && (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-fuchsia-500/15 border border-fuchsia-500/35 text-fuchsia-300 text-[10px]">
+            <span
+              className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-fuchsia-500/15 border border-fuchsia-500/35 text-fuchsia-300 text-[10px] shrink-0"
+              title={t('x11_forwarding_badge')}
+            >
               <AppWindow className="w-2.5 h-2.5" />
-              <span>{t('x11_forwarding_badge')}</span>
+              {!isSplitMode && <span>{t('x11_forwarding_badge')}</span>}
             </span>
           )}
         </div>
 
         {/* Right Toolbar Controls */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {isGraphicalSession ? (
-            <div className="px-2.5 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[11px] font-mono flex items-center gap-1.5">
+            <div
+              className={`${isSplitMode ? 'px-1.5' : 'px-2.5'} py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[11px] font-mono flex items-center gap-1.5`}
+              title={session.type.toUpperCase()}
+            >
               <Monitor className="w-3.5 h-3.5 text-cyan-400" />
-              <span>{session.type.toUpperCase()}</span>
+              {!isSplitMode && <span>{session.type.toUpperCase()}</span>}
             </div>
           ) : (
           /* Tri-mode workbench switcher */
@@ -246,6 +252,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           <X11ServerView
             session={session}
             isActive={isActive}
+            isSplitMode={isSplitMode}
             onUpdateSessionStatus={onUpdateSessionStatus}
             onOpenCopilot={onOpenCopilot}
           />
@@ -254,6 +261,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             session={session}
             aiConfig={aiConfig}
             isActive={isActive}
+            isSplitMode={isSplitMode}
             onUpdateSessionStatus={onUpdateSessionStatus}
             onOpenCopilot={onOpenCopilot}
           />

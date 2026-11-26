@@ -107,6 +107,14 @@ export interface AiSkill {
   builtIn?: boolean;
 }
 
+export interface AgentToolStepSummary {
+  tool_name: string;
+  action?: string;
+  status: 'ok' | 'error' | 'running';
+  summary: string;
+  duration_ms: number;
+}
+
 export interface AiSuggestion {
   prompt: string;
   command: string;
@@ -114,6 +122,7 @@ export interface AiSuggestion {
   risk_level: RiskLevel;
   risk_reason?: string;
   used_tools?: string[];
+  tool_steps?: AgentToolStepSummary[];
   matched_skill?: string;
   kb_hits?: string[];
 }

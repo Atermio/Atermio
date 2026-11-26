@@ -2065,7 +2065,23 @@ struct PersistentSshShell {
     welcome_banner: Option<String>,
     alive: bool,
     is_switch: bool,
+    x11_forwarding: bool,
+    x11_display: Option<String>,
     last_prompt: String,
+}
+
+fn resolve_effective_x11_display(x11_forwarding: bool, x11_display: Option<&str>) -> Option<String> {
+    if !x11_forwarding {
+        return None;
+    }
+    Some(
+        x11_display
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(crate::x11::get_active_x11_display_env)
+            .unwrap_or_else(|| "127.0.0.1:0.0".to_string()),
+    )
 }
 
 /// Returns whether a switch command is a view-exit / session-exit command (`quit`, `exit`, `logout`, etc.).
@@ -2229,10 +2245,13 @@ fn spawn_ssh_child_process(
     if x11_forwarding {
         cmd.args(&[
             "-Y",
+            "-C",
             "-o",
             "ForwardX11=yes",
             "-o",
             "ForwardX11Trusted=yes",
+            "-o",
+            "Compression=yes",
         ]);
     }
 
@@ -2345,18 +2364,67 @@ fn spawn_persistent_ssh_shell(
             let mut reader = std::io::BufReader::new(stdout);
             let mut buf = Vec::new();
             let mut byte = [0u8; 1];
+            let mut pending_cr = false;
             while let Ok(1) = reader.read(&mut byte) {
                 let b = byte[0];
-                if b == b'\n' || b == b'\r' {
+                if b == b'\n' {
+                    if pending_cr && buf.is_empty() {
+                        pending_cr = false;
+                        // Commit preceding CR line as a finalized CRLF line
+                        if line_tx_out.send("\n".to_string()).is_err() {
+                            break;
+                        }
+                    } else {
+                        pending_cr = false;
+                        if !buf.is_empty() {
+                            let l = String::from_utf8_lossy(&buf).to_string();
+                            buf.clear();
+                            if line_tx_out.send(l).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                } else if b == b'\r' {
                     if !buf.is_empty() {
                         let l = String::from_utf8_lossy(&buf).to_string();
                         buf.clear();
-                        if line_tx_out.send(l).is_err() {
+                        pending_cr = true;
+                        // Prefix standalone carriage-return updates with "\r" so UI overwrites in-place
+                        if line_tx_out.send(format!("\r{}", l)).is_err() {
                             break;
                         }
+                    } else {
+                        pending_cr = true;
                     }
                 } else {
+                    if pending_cr {
+                        pending_cr = false;
+                    }
                     buf.push(b);
+                    // Flush interactive confirmation / password prompts immediately even before '\n' arrives
+                    // so commands like `dnf install xclock` (`Is this ok [y/N]: `) prompt inline without stalling.
+                    if (b == b':' || b == b'?' || b == b' ') && buf.len() >= 5 {
+                        let lower = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                        let trimmed_l = lower.trim_end();
+                        let is_prompt = trimmed_l.ends_with("[y/n]:")
+                            || trimmed_l.ends_with("[y/n]?")
+                            || trimmed_l.ends_with("[y/d/n]:")
+                            || trimmed_l.ends_with("(y/n):")
+                            || trimmed_l.ends_with("(y/n)?")
+                            || trimmed_l.ends_with("[yes/no]:")
+                            || trimmed_l.ends_with("(yes/no)?")
+                            || trimmed_l.ends_with("password:")
+                            || trimmed_l.ends_with("passphrase:")
+                            || trimmed_l.ends_with("continue?")
+                            || (b == b' ' && (lower.ends_with("[y/n] ") || lower.ends_with("[y/d/n] ")));
+                        if is_prompt {
+                            let l = String::from_utf8_lossy(&buf).to_string();
+                            buf.clear();
+                            if line_tx_out.send(l).is_err() {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if !buf.is_empty() {
@@ -2395,9 +2463,68 @@ fn spawn_persistent_ssh_shell(
             }
             _ => String::new(),
         };
+        let bg_job_helpers = concat!(
+            "__aiterm_bg_seq=0\n",
+            "__aiterm_bg_jobs=\"\"\n",
+            "__aiterm_reap_jobs() {\n",
+            "  [ -z \"$__aiterm_bg_jobs\" ] && return 0\n",
+            "  __aiterm_keep=\"\"\n",
+            "  __aiterm_noglob=0; case \"$-\" in *f*) __aiterm_noglob=1 ;; esac; set -f\n",
+            "  __aiterm_old_ifs=\"$IFS\"\n",
+            "  IFS='\n'\n",
+            "  for __aiterm_entry in $__aiterm_bg_jobs; do\n",
+            "    [ -z \"$__aiterm_entry\" ] && continue\n",
+            "    __aiterm_jid=\"${__aiterm_entry%%|*}\"; __aiterm_rest=\"${__aiterm_entry#*|}\"\n",
+            "    __aiterm_jpid=\"${__aiterm_rest%%|*}\"; __aiterm_rest=\"${__aiterm_rest#*|}\"\n",
+            "    __aiterm_jrcf=\"${__aiterm_rest%%|*}\"; __aiterm_rest=\"${__aiterm_rest#*|}\"\n",
+            "    __aiterm_jerrf=\"${__aiterm_rest%%|*}\"; __aiterm_jcmd=\"${__aiterm_rest#*|}\"\n",
+            "    if [ -f \"$__aiterm_jrcf\" ]; then\n",
+            "      __aiterm_jrc=\"$(cat \"$__aiterm_jrcf\" 2>/dev/null)\"\n",
+            "      [ -z \"$__aiterm_jrc\" ] && __aiterm_jrc=0\n",
+            "      if [ \"$__aiterm_jrc\" = \"0\" ]; then\n",
+            "        printf \"[%s]+  Done                    %s\\n\" \"$__aiterm_jid\" \"$__aiterm_jcmd\"\n",
+            "      else\n",
+            "        printf \"[%s]+  Exit %-18s %s\\n\" \"$__aiterm_jid\" \"$__aiterm_jrc\" \"$__aiterm_jcmd\"\n",
+            "        if [ -s \"$__aiterm_jerrf\" ]; then head -n 5 \"$__aiterm_jerrf\" 2>/dev/null; fi\n",
+            "      fi\n",
+            "      rm -f \"$__aiterm_jrcf\" \"$__aiterm_jerrf\" 2>/dev/null\n",
+            "    elif ! kill -0 \"$__aiterm_jpid\" 2>/dev/null; then\n",
+            "      printf \"[%s]+  Done                    %s\\n\" \"$__aiterm_jid\" \"$__aiterm_jcmd\"\n",
+            "      rm -f \"$__aiterm_jrcf\" \"$__aiterm_jerrf\" 2>/dev/null\n",
+            "    else\n",
+            "      if [ -z \"$__aiterm_keep\" ]; then __aiterm_keep=\"$__aiterm_entry\"; else __aiterm_keep=\"${__aiterm_keep}\n${__aiterm_entry}\"; fi\n",
+            "    fi\n",
+            "  done\n",
+            "  IFS=\"$__aiterm_old_ifs\"\n",
+            "  [ \"$__aiterm_noglob\" = \"0\" ] && set +f\n",
+            "  __aiterm_bg_jobs=\"$__aiterm_keep\"\n",
+            "  [ -z \"$__aiterm_bg_jobs\" ] && __aiterm_bg_seq=0\n",
+            "}\n",
+            "__aiterm_list_jobs() {\n",
+            "  __aiterm_reap_jobs\n",
+            "  [ -z \"$__aiterm_bg_jobs\" ] && return 0\n",
+            "  __aiterm_noglob=0; case \"$-\" in *f*) __aiterm_noglob=1 ;; esac; set -f\n",
+            "  __aiterm_old_ifs=\"$IFS\"\n",
+            "  IFS='\n'\n",
+            "  for __aiterm_entry in $__aiterm_bg_jobs; do\n",
+            "    [ -z \"$__aiterm_entry\" ] && continue\n",
+            "    __aiterm_jid=\"${__aiterm_entry%%|*}\"; __aiterm_rest=\"${__aiterm_entry#*|}\"\n",
+            "    __aiterm_jpid=\"${__aiterm_rest%%|*}\"; __aiterm_rest=\"${__aiterm_rest#*|}\"\n",
+            "    __aiterm_jrcf=\"${__aiterm_rest%%|*}\"; __aiterm_rest=\"${__aiterm_rest#*|}\"\n",
+            "    __aiterm_jerrf=\"${__aiterm_rest%%|*}\"; __aiterm_jcmd=\"${__aiterm_rest#*|}\"\n",
+            "    if [ \"$1\" = \"-l\" ]; then\n",
+            "      printf \"[%s]+ %s Running                 %s &\\n\" \"$__aiterm_jid\" \"$__aiterm_jpid\" \"$__aiterm_jcmd\"\n",
+            "    else\n",
+            "      printf \"[%s]+  Running                 %s &\\n\" \"$__aiterm_jid\" \"$__aiterm_jcmd\"\n",
+            "    fi\n",
+            "  done\n",
+            "  IFS=\"$__aiterm_old_ifs\"\n",
+            "  [ \"$__aiterm_noglob\" = \"0\" ] && set +f\n",
+            "}\n",
+        );
         let init_script = format!(
-            "shopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1 ANSIBLE_FORCE_COLOR=1\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
-            cd_init
+            "shopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1 ANSIBLE_FORCE_COLOR=1\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
+            bg_job_helpers, cd_init
         );
         let _ = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush());
 
@@ -2472,6 +2599,8 @@ fn spawn_persistent_ssh_shell(
                 welcome_banner,
                 alive: true,
                 is_switch: false,
+                x11_forwarding,
+                x11_display: resolve_effective_x11_display(x11_forwarding, x11_display),
                 last_prompt: String::new(),
             });
         }
@@ -2679,6 +2808,8 @@ fn spawn_persistent_ssh_shell(
             welcome_banner,
             alive: true,
             is_switch: is_real_switch,
+            x11_forwarding,
+            x11_display: resolve_effective_x11_display(x11_forwarding, x11_display),
             last_prompt: sw_last_prompt,
         });
     }
@@ -2700,6 +2831,197 @@ fn spawn_persistent_ssh_shell(
         return Err(format!("SSH connection failed: {}", sw_errors.join("; ")));
     }
     Err("SSH handshake timed out, please verify network and credentials.".to_string())
+}
+
+/// Detects foreground package-manager, image-pull, or file-transfer commands whose native animated
+/// progress bars require a real TTY (`isatty(1) == 1`). Wrapping them with `script -qefc` inside
+/// the existing inline SSH channel keeps them smoothly in-place with zero full-screen jump.
+fn is_inline_progress_command(cmd: &str) -> bool {
+    let raw = cmd.trim();
+    if raw.is_empty() || raw.contains('\n') {
+        return false;
+    }
+    // Never wrap backgrounded, redirected, or piped commands
+    if raw.ends_with('&') || raw.contains('|') || raw.contains('>') || raw.contains('<') {
+        return false;
+    }
+    for seg in raw.split("&&").flat_map(|s| s.split(';')) {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let mut parts = s.split_whitespace();
+        let mut prog = match parts.next() {
+            Some(p) => p,
+            None => continue,
+        };
+        // Skip sudo / env / time wrappers
+        while matches!(prog, "sudo" | "env" | "time" | "nice" | "ionice" | "nohup") || prog.contains('=') {
+            prog = match parts.next() {
+                Some(p) => p,
+                None => break,
+            };
+        }
+        let rest_tokens: Vec<&str> = parts.collect();
+        if rest_tokens.iter().any(|&t| matches!(t, "-q" | "--quiet" | "-s" | "--silent" | "-h" | "--help" | "-V" | "--version")) {
+            continue;
+        }
+        let pos: Vec<&str> = rest_tokens.iter().copied().filter(|t| !t.starts_with('-')).collect();
+        let sub = pos.first().copied().unwrap_or("").to_ascii_lowercase();
+        let sub2 = pos.get(1).copied().unwrap_or("").to_ascii_lowercase();
+        let lower = prog.rsplit('/').next().unwrap_or(prog).to_ascii_lowercase();
+
+        let matched = match lower.as_str() {
+            "dnf" | "yum" | "apt" | "apt-get" | "zypper" | "apk" | "brew" => matches!(
+                sub.as_str(),
+                "install"
+                    | "reinstall"
+                    | "update"
+                    | "upgrade"
+                    | "dist-upgrade"
+                    | "full-upgrade"
+                    | "remove"
+                    | "erase"
+                    | "autoremove"
+                    | "makecache"
+                    | "download"
+                    | "groupinstall"
+                    | "add"
+                    | "sync"
+                    | "fetch"
+            ),
+            "pacman" => rest_tokens.iter().any(|t| t.starts_with('-') && (t.contains('S') || t.contains('U'))),
+            "pip" | "pip3" | "uv" => matches!(sub.as_str(), "install" | "download" | "sync" | "pip"),
+            "conda" | "mamba" => matches!(sub.as_str(), "install" | "create" | "update" | "upgrade"),
+            "npm" | "pnpm" | "yarn" | "bun" => matches!(sub.as_str(), "i" | "install" | "add" | "up" | "update" | "upgrade" | "ci"),
+            "cargo" => matches!(sub.as_str(), "build" | "install" | "update" | "fetch" | "check" | "test" | "run"),
+            "docker" | "podman" | "nerdctl" | "crictl" | "ctr" => {
+                matches!(sub.as_str(), "pull" | "push" | "build" | "buildx")
+                    || (sub == "compose" && matches!(sub2.as_str(), "up" | "pull" | "build"))
+                    || (sub == "image" && matches!(sub2.as_str(), "pull" | "push" | "build"))
+            }
+            "ollama" => matches!(sub.as_str(), "pull" | "push"),
+            "wget" | "scp" | "rsync" | "pv" | "aria2c" | "axel" => !rest_tokens.is_empty(),
+            "curl" => rest_tokens.iter().any(|&t| matches!(t, "-#" | "--progress-bar" | "-o" | "-O" | "--output")),
+            "git" => matches!(sub.as_str(), "clone" | "fetch" | "pull" | "push"),
+            "dd" => rest_tokens.iter().any(|t| t.eq_ignore_ascii_case("status=progress")),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects commands that may prompt for interactive inline confirmation (`[y/N]`, `[Y/n]`, password)
+/// and therefore need a live stdin FIFO instead of `</dev/null` so they never abort with EOF.
+fn needs_inline_stdin_fifo(cmd: &str) -> bool {
+    if is_inline_progress_command(cmd) {
+        return true;
+    }
+    let raw = cmd.trim();
+    if raw.is_empty() || raw.contains('\n') || raw.ends_with('&') || raw.contains('|') {
+        return false;
+    }
+    let mut parts = raw.split_whitespace();
+    let mut prog = match parts.next() {
+        Some(p) => p,
+        None => return false,
+    };
+    while matches!(prog, "sudo" | "env" | "time") || prog.contains('=') {
+        prog = match parts.next() {
+            Some(p) => p,
+            None => return false,
+        };
+    }
+    let lower = prog.rsplit('/').next().unwrap_or(prog).to_ascii_lowercase();
+    let rest: Vec<&str> = parts.collect();
+    match lower.as_str() {
+        "rm" | "cp" | "mv" => rest.iter().any(|t| t.starts_with('-') && t.contains('i')),
+        "ssh-keygen" | "certbot" | "keytool" | "gpg" | "gpg2" | "adduser" => true,
+        _ => false,
+    }
+}
+
+/// Extracts the inner command when a single-line shell command ends with a standalone background `&`
+/// (e.g. `firefox &` -> `Some("firefox")`), ignoring `&&`, `>&`, `<&`, `|&`, and `\&`.
+fn extract_trailing_background_command(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || !trimmed.ends_with('&') {
+        return None;
+    }
+    let before = &trimmed[..trimmed.len() - 1];
+    if before.ends_with('&')
+        || before.ends_with('>')
+        || before.ends_with('<')
+        || before.ends_with('|')
+        || before.ends_with('\\')
+    {
+        return None;
+    }
+    let inner = before.trim_end();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner)
+    }
+}
+
+/// Non-blocking reap of finished background jobs on a persistent Linux SSH shell.
+/// Returns `(reaped_output, has_remaining_jobs)`.
+pub fn reap_ssh_background_jobs(session_id: &str) -> (String, bool) {
+    let shell_arc = {
+        let guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref().and_then(|map| map.get(session_id)) {
+            Some(arc) => Arc::clone(arc),
+            None => return (String::new(), false),
+        }
+    };
+
+    // Never block an actively executing command
+    let mut shell = match shell_arc.try_lock() {
+        Ok(s) => s,
+        Err(_) => return (String::new(), true),
+    };
+    if !shell.alive || shell.is_switch {
+        return (String::new(), false);
+    }
+
+    while shell.line_rx.try_recv().is_ok() {}
+    let marker = "__AITERM_REAP_DONE__";
+    let payload = format!(
+        "{{\n__aiterm_reap_jobs 2>/dev/null\nprintf \"{}\\t%s\\n\" \"${{__aiterm_bg_jobs:+1}}\"\n}}\n",
+        marker
+    );
+    if shell
+        .stdin
+        .write_all(payload.as_bytes())
+        .and_then(|_| shell.stdin.flush())
+        .is_err()
+    {
+        return (String::new(), false);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mut lines: Vec<String> = Vec::new();
+    let mut has_remaining = false;
+    let marker_prefix = format!("{}\t", marker);
+    while Instant::now() < deadline {
+        match shell.line_rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(line) => {
+                if let Some(rest) = line.strip_prefix(&marker_prefix) {
+                    has_remaining = rest.trim() == "1";
+                    break;
+                } else if !line.starts_with("__AITERMINAL_SSH_ERR__\t") {
+                    lines.push(line);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    (lines.join("\n").trim_end().to_string(), has_remaining)
 }
 
 /// Fast liveliness check for an established persistent SSH shell
@@ -2742,12 +3064,17 @@ pub fn check_ssh_session_alive(session_id: &str) -> bool {
 /// Pre-warms persistent SSH command channel in background
 pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
     let session_id = sess.id.clone();
+    let desired_x11 = sess.x11_forwarding.unwrap_or(false);
+    let desired_x11_display = resolve_effective_x11_display(desired_x11, sess.x11_display.as_deref());
     {
         let guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = guard.as_ref() {
             if let Some(shell_arc) = map.get(&session_id) {
                 if let Ok(shell) = shell_arc.try_lock() {
-                    if shell.alive {
+                    if shell.alive
+                        && shell.x11_forwarding == desired_x11
+                        && shell.x11_display == desired_x11_display
+                    {
                         return;
                     }
                 } else {
@@ -2920,8 +3247,13 @@ where
             }
         };
 
+        let desired_x11 = sess.x11_forwarding.unwrap_or(false);
+        let desired_x11_display = resolve_effective_x11_display(desired_x11, sess.x11_display.as_deref());
         let mut shell = shell_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if !shell.alive {
+        if !shell.alive
+            || shell.x11_forwarding != desired_x11
+            || shell.x11_display != desired_x11_display
+        {
             drop(shell);
             let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(map) = guard.as_mut() {
@@ -3239,8 +3571,10 @@ where
         let safe_exec_tag = execution_id.replace('-', "_");
         let meta_prefix = format!("__AITERMINAL_META_{}__", safe_exec_tag);
         let subdone_prefix = format!("__AITERMINAL_SUBDONE_{}__", safe_exec_tag);
-        let history_record_stmt = if execution_id.starts_with("output-") {
-            let escaped_hist = command.trim().replace('\'', "'\\''");
+        let is_user_cmd = execution_id.starts_with("output-");
+        let trimmed_cmd = command.trim();
+        let history_record_stmt = if is_user_cmd {
+            let escaped_hist = trimmed_cmd.replace('\'', "'\\''");
             if !escaped_hist.is_empty() && !escaped_hist.contains('\n') {
                 format!(
                     "history -s '{}' 2>/dev/null; printf '%s\\n' '{}' >> \"${{HISTFILE:-$HOME/.bash_history}}\" 2>/dev/null;\n",
@@ -3252,19 +3586,104 @@ where
         } else {
             String::new()
         };
-        // Key architectural design:
-        // 1. Wrap in compound block { ... } so bash -s parses the entire script into AST before execution,
-        //    preventing read inside while loop from consuming remaining script commands.
-        // 2. Redirect background subshell stdin from /dev/null so child commands cannot steal __AITERM_SIGINT__
-        //    from the parent control loop.
-        // 3. Enable set -m so subshell has independent process group without setting SIGINT to SIG_IGN,
-        //    allowing programs like ping to catch SIGINT and print summary statistics cleanly.
-        // 4. Keep the control loop alive after SIGINT so a stubborn SIGINT-trapping process can still be
-        //    terminated cleanly via __AITERM_SIGKILL__ without tearing down the persistent SSH connection.
-        let payload = format!(
-            "{{\n{}{}export PYTHONUNBUFFERED=1 2>/dev/null\nset -m 2>/dev/null\n(\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {{\n    {}\n  }}\n  __aiterm_sub_ec=$?\n  printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$(pwd 2>/dev/null)\"\n  exit $__aiterm_sub_ec\n) </dev/null &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  if LC_NUMERIC=C read -r -t 0.05 __aiterm_ctrl 2>/dev/null; then\n    case \"$__aiterm_ctrl\" in\n      *__AITERM_SIGINT__*)\n        __aiterm_cancelled=1\n        printf \"^C\"\n        kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n        ;;\n      *__AITERM_SIGKILL__*)\n        __aiterm_cancelled=1\n        kill -KILL -$__aiterm_subpid 2>/dev/null || pkill -KILL -P $__aiterm_subpid 2>/dev/null || kill -KILL $__aiterm_subpid 2>/dev/null\n        break\n        ;;\n    esac\n  fi\ndone\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\nif [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
-            cd_prefix, history_record_stmt, command, subdone_prefix, meta_prefix
-        );
+
+        let use_inline_fifo = is_user_cmd
+            && trimmed_cmd != "jobs"
+            && trimmed_cmd != "jobs -l"
+            && extract_trailing_background_command(trimmed_cmd).is_none()
+            && needs_inline_stdin_fifo(trimmed_cmd);
+
+        let payload = if is_user_cmd && (trimmed_cmd == "jobs" || trimmed_cmd == "jobs -l") {
+            let list_arg = if trimmed_cmd == "jobs -l" { " -l" } else { "" };
+            format!(
+                "{{\n{}{}{}__aiterm_list_jobs{} 2>/dev/null\nprintf \"{}\\t0\\t%s\\t%s\\t%s\\n\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
+                cd_prefix, history_record_stmt, "", list_arg, meta_prefix
+            )
+        } else if let Some(bg_inner) = if is_user_cmd {
+            extract_trailing_background_command(trimmed_cmd)
+        } else {
+            None
+        } {
+            let safe_label = bg_inner.replace('|', "/").replace('\'', "'\\''");
+            format!(
+                "{{\n{}{}__aiterm_reap_jobs 2>/dev/null\n__aiterm_bg_seq=$(( ${{__aiterm_bg_seq:-0}} + 1 ))\n__aiterm_jid=$__aiterm_bg_seq\n__aiterm_rcf=\"/tmp/.aiterm_bg_${{$}}_${{__aiterm_jid}}.rc\"\n__aiterm_errf=\"/tmp/.aiterm_bg_${{$}}_${{__aiterm_jid}}.err\"\nrm -f \"$__aiterm_rcf\" \"$__aiterm_errf\" 2>/dev/null\n(\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {{\n    {}\n  }}\n  __aiterm_bg_rc=$?\n  printf \"%d\" \"$__aiterm_bg_rc\" > \"$__aiterm_rcf\"\n) </dev/null >/dev/null 2>\"$__aiterm_errf\" &\n__aiterm_jpid=$!\nprintf \"[%d] %d\\n\" \"$__aiterm_jid\" \"$__aiterm_jpid\"\nsleep 0.2 2>/dev/null\nif [ -f \"$__aiterm_rcf\" ]; then\n  __aiterm_jrc=\"$(cat \"$__aiterm_rcf\" 2>/dev/null)\"\n  [ -z \"$__aiterm_jrc\" ] && __aiterm_jrc=0\n  if [ \"$__aiterm_jrc\" = \"0\" ]; then\n    printf \"[%d]+  Done                    %s\\n\" \"$__aiterm_jid\" '{}'\n  else\n    printf \"[%d]+  Exit %-18s %s\\n\" \"$__aiterm_jid\" \"$__aiterm_jrc\" '{}'\n    if [ -s \"$__aiterm_errf\" ]; then head -n 5 \"$__aiterm_errf\" 2>/dev/null; fi\n  fi\n  rm -f \"$__aiterm_rcf\" \"$__aiterm_errf\" 2>/dev/null\n  [ -z \"$__aiterm_bg_jobs\" ] && __aiterm_bg_seq=0\nelse\n  __aiterm_entry=\"${{__aiterm_jid}}|${{__aiterm_jpid}}|${{__aiterm_rcf}}|${{__aiterm_errf}}|\"\n  __aiterm_entry=\"${{__aiterm_entry}}\"'{}'\n  if [ -z \"$__aiterm_bg_jobs\" ]; then __aiterm_bg_jobs=\"$__aiterm_entry\"; else __aiterm_bg_jobs=\"${{__aiterm_bg_jobs}}\n${{__aiterm_entry}}\"; fi\nfi\nprintf \"{}\\t0\\t%s\\t%s\\t%s\\n\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
+                cd_prefix, history_record_stmt, bg_inner, safe_label, safe_label, safe_label, meta_prefix
+            )
+        } else {
+            let reap_stmt = if is_user_cmd {
+                "__aiterm_reap_jobs 2>/dev/null\n"
+            } else {
+                ""
+            };
+            let exec_body = if is_user_cmd && is_inline_progress_command(trimmed_cmd) {
+                let escaped_script_cmd = trimmed_cmd.replace('\'', "'\\''");
+                format!(
+                    "if command -v script >/dev/null 2>&1 && script --version 2>&1 | grep -qi util-linux; then\n    script -qefc 'stty -echo cols '\"${{COLUMNS:-100}}\"' 2>/dev/null; {}' /dev/null\n  else\n    {{\n      {}\n    }}\n  fi",
+                    escaped_script_cmd, command
+                )
+            } else {
+                format!("{{\n    {}\n  }}", command)
+            };
+            let (fifo_open, subshell_stdin, fifo_stdin_case, fifo_cleanup) = if use_inline_fifo {
+                (
+                    format!(
+                        "__aiterm_fifo=\"/tmp/.aiterm_in_${{$}}_{}\"\nrm -f \"$__aiterm_fifo\" 2>/dev/null\nmkfifo \"$__aiterm_fifo\" 2>/dev/null\nexec 3<>\"$__aiterm_fifo\"\n",
+                        safe_exec_tag
+                    ),
+                    "<&3 3>&-",
+                    "      *__AITERM_STDIN__:*)\n        printf '%s\\n' \"${__aiterm_ctrl#*__AITERM_STDIN__:}\" >&3 2>/dev/null\n        ;;\n",
+                    "exec 3>&- 2>/dev/null\nrm -f \"$__aiterm_fifo\" 2>/dev/null\n",
+                )
+            } else {
+                (String::new(), "</dev/null", "", "")
+            };
+            // Key architectural design:
+            // 1. Wrap in compound block { ... } so bash -s parses the entire script into AST before execution,
+            //    preventing read inside while loop from consuming remaining script commands.
+            // 2. Isolate subshell stdin (either /dev/null or dedicated FIFO fd 3 for interactive [y/N] commands)
+            //    so child commands cannot steal __AITERM_SIGINT__ from the parent control loop.
+            // 3. Enable set -m so subshell has independent process group without setting SIGINT to SIG_IGN,
+            //    allowing programs like ping to catch SIGINT and print summary statistics cleanly.
+            // 4. Keep the control loop alive after SIGINT so a stubborn SIGINT-trapping process can still be
+            //    terminated cleanly via __AITERM_SIGKILL__ without tearing down the persistent SSH connection.
+            format!(
+                "{{\n{}{}{}{}export PYTHONUNBUFFERED=1 2>/dev/null\nset -m 2>/dev/null\n(\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {}\n  __aiterm_sub_ec=$?\n  printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$(pwd 2>/dev/null)\"\n  exit $__aiterm_sub_ec\n) {} &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  if LC_NUMERIC=C read -r -t 0.05 __aiterm_ctrl 2>/dev/null; then\n    case \"$__aiterm_ctrl\" in\n      *__AITERM_SIGINT__*)\n        __aiterm_cancelled=1\n        printf \"^C\"\n        kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n        ;;\n      *__AITERM_SIGKILL__*)\n        __aiterm_cancelled=1\n        kill -KILL -$__aiterm_subpid 2>/dev/null || pkill -KILL -P $__aiterm_subpid 2>/dev/null || kill -KILL $__aiterm_subpid 2>/dev/null\n        break\n        ;;\n{}    esac\n  fi\ndone\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\n{}if [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
+                cd_prefix,
+                history_record_stmt,
+                reap_stmt,
+                fifo_open,
+                exec_body,
+                subdone_prefix,
+                subshell_stdin,
+                fifo_stdin_case,
+                fifo_cleanup,
+                meta_prefix
+            )
+        };
+
+        // Register interactive stdin channel for inline [y/N] confirmation / password forwarding
+        struct LinuxSshInputCleanup<'a>(&'a str, bool);
+        impl<'a> Drop for LinuxSshInputCleanup<'a> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let mut senders_guard = SSH_SWITCH_INPUT_SENDERS.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(map) = senders_guard.as_mut() {
+                        map.remove(self.0);
+                    }
+                }
+            }
+        }
+        let linux_input_rx = if use_inline_fifo {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let mut senders_guard = SSH_SWITCH_INPUT_SENDERS.lock().unwrap_or_else(|e| e.into_inner());
+            senders_guard
+                .get_or_insert_with(HashMap::new)
+                .insert(session_id.to_string(), tx);
+            Some(rx)
+        } else {
+            None
+        };
+        let _linux_input_cleanup = LinuxSshInputCleanup(session_id, use_inline_fifo);
 
         if shell.stdin.write_all(payload.as_bytes()).and_then(|_| shell.stdin.flush()).is_err() {
             shell.alive = false;
@@ -3281,6 +3700,7 @@ where
         }
 
         let mut clean_lines: Vec<String> = Vec::new();
+        let mut last_clean_was_cr = false;
         let mut detected_cwd: Option<String> = None;
         let mut subshell_pwd: Option<String> = None;
         let mut detected_hostname: Option<String> = None;
@@ -3293,6 +3713,15 @@ where
         let meta_marker = format!("{}\t", meta_prefix);
 
         loop {
+            // Forward inline user confirmation / password responses (e.g. `y` for `dnf install`) into the remote FIFO
+            if let Some(ref rx) = linux_input_rx {
+                while let Ok(user_in) = rx.try_recv() {
+                    let clean_in = user_in.trim_end_matches(&['\r', '\n'][..]);
+                    let msg = format!("__AITERM_STDIN__:{}\n", clean_in);
+                    let _ = shell.stdin.write_all(msg.as_bytes()).and_then(|_| shell.stdin.flush());
+                }
+            }
+
             // On Ctrl+C: send clean __AITERM_SIGINT__\n (never prepend \x18/\x08 control bytes under -T raw pipes!)
             if is_cancelled() && !cancel_sent {
                 cancel_sent = true;
@@ -3392,7 +3821,14 @@ where
                         clean_lines.push(err_msg.to_string());
                         on_chunk(err_msg);
                     } else {
-                        let trimmed = line.trim();
+                        if line == "\n" {
+                            last_clean_was_cr = false;
+                            on_chunk("\n");
+                            continue;
+                        }
+                        let is_cr = line.starts_with('\r');
+                        let body = if is_cr { &line[1..] } else { line.as_str() };
+                        let trimmed = body.trim();
                         // Defense-in-depth: if remote shell had PTY echo enabled, filter out leaked bash compound AST script
                         if is_leaked_bash_wrapper_line(trimmed) {
                             continue;
@@ -3400,7 +3836,16 @@ where
                         if clean_lines.is_empty() && trimmed.is_empty() {
                             continue;
                         }
-                        clean_lines.push(line.clone());
+                        if last_clean_was_cr {
+                            if let Some(last) = clean_lines.last_mut() {
+                                *last = body.to_string();
+                            } else {
+                                clean_lines.push(body.to_string());
+                            }
+                        } else {
+                            clean_lines.push(body.to_string());
+                        }
+                        last_clean_was_cr = is_cr;
                         on_chunk(&line);
                     }
                 }

@@ -701,4 +701,65 @@ fn cisco_serial_enable_exit_wakes_press_return_to_user_prompt() {
     assert!(o.replay.finish().is_clean());
 }
 
+#[test]
+fn cisco_serial_unsolicited_syslog_before_command_wakes_prompt_without_ctrl_c() {
+    // Reproduces Cisco console without `logging synchronous`:
+    // 1. Switch sits at `Switch(config)#`
+    // 2. Unsolicited `%LINEPROTO-5-UPDOWN` arrives ending with `\r\n`, leaving cursor on blank line
+    // 3. User runs `do show ip interface brief` -> must wake prompt with `\r` (NOT hang or send Ctrl-C!)
+    let fx = fixture(
+        r#"
+ {"t":0,"dir":"rx","text":"Switch(config)#"},
+ {"t":100,"dir":"rx","text":"\r\n*Mar  4 18:21:55.426: %LINEPROTO-5-UPDOWN: Line protocol on Interface FastEthernet0/29, changed state to up\r\n"},
+ {"t":300,"dir":"tx","text":"\r"},
+ {"t":330,"dir":"rx","text":"\r\nSwitch(config)#"},
+ {"t":370,"dir":"tx","text":"do show ip interface brief\r"},
+ {"t":400,"dir":"rx","text":"do show ip interface brief\r\nInterface              IP-Address      OK? Method Status                Protocol\r\nVlan1                  10.0.101.50     YES manual up                    up\r\nSwitch(config)#"}"#,
+    );
+    let mut cfg = SessionConfig::new(VendorProfile::cisco());
+    cfg.quiet_ms = 30;
+    cfg.flush_ms = 20;
+    let o = run(
+        &fx,
+        ChunkSpec::Recorded,
+        strict(),
+        cfg,
+        vec![(300, run_cmd(1, "do show ip interface brief"))],
+        vec![],
+    );
+    let (out, end_prompt, outcome) = done(&o.events, 1);
+    assert_eq!(outcome, replaykit::session::Outcome::Completed);
+    assert_eq!(end_prompt.as_deref(), Some("Switch(config)#"));
+    assert!(out.iter().any(|l| l.contains("10.0.101.50")));
+    assert!(o.replay.finish().is_clean());
+}
+
+#[test]
+fn cisco_serial_unsolicited_syslog_right_after_command_recovers_prompt() {
+    // Unsolicited syslog arrives right after command prompt before quiet settle, pushing cursor to blank line
+    let fx = fixture(
+        r#"
+ {"t":0,"dir":"rx","text":"Switch(config)#"},
+ {"t":100,"dir":"tx","text":"interface Vlan1\r"},
+ {"t":120,"dir":"rx","text":"interface Vlan1\r\nSwitch(config-if)#\r\n*Mar  4 18:22:22.446: %LINEPROTO-5-UPDOWN: Line protocol on Interface Vlan1, changed state to up\r\n"},
+ {"t":400,"dir":"tx","text":"\r"},
+ {"t":430,"dir":"rx","text":"\r\nSwitch(config-if)#"}"#,
+    );
+    let mut cfg = SessionConfig::new(VendorProfile::cisco());
+    cfg.quiet_ms = 30;
+    cfg.flush_ms = 20;
+    let o = run(
+        &fx,
+        ChunkSpec::Recorded,
+        strict(),
+        cfg,
+        vec![(100, run_cmd(1, "interface Vlan1"))],
+        vec![],
+    );
+    let (_out, end_prompt, outcome) = done(&o.events, 1);
+    assert_eq!(outcome, replaykit::session::Outcome::Completed);
+    assert_eq!(end_prompt.as_deref(), Some("Switch(config-if)#"));
+    assert!(o.replay.finish().is_clean());
+}
+
 

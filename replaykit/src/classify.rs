@@ -226,23 +226,32 @@ fn classify_suffix(line: &str) -> Option<ScreenState> {
     if l.contains("press any key") || l.contains("press enter") || l.contains("press return") || l.contains("按任意键") {
         return Some(ScreenState::AnyKey);
     }
-    // Input with default in brackets: text[default] , ...(*.cfg)[flash:/startup.cfg]: , name [x]?
+    // Input with default in brackets: text[default] , ...(*.cfg)[flash:/startup.cfg]: ,
+    // Cisco IOS: "Address or name of remote host [192.168.1.1]?", "Address or name of remote host []?"
+    let has_prompt_punct = ends_with_any(&l, &[":", "：", "?"]);
     let core = t.trim_end_matches([':', '?', '：']);
     if core.ends_with(']') {
         if let Some(open) = core.rfind('[') {
             let default = &core[open + 1..core.len() - 1];
             let label = core[..open].trim_end();
-            if open > 0 && !label.is_empty() && !default.is_empty() && !default.contains(' ') && label.chars().any(|c| c.is_alphabetic()) {
+            let valid_default = (!default.is_empty() && !default.contains(' '))
+                || (default.is_empty() && has_prompt_punct);
+            if open > 0 && !label.is_empty() && valid_default && label.chars().any(|c| c.is_alphabetic()) {
                 return Some(ScreenState::Input { label: t.into(), default: default.into() });
             }
         }
     }
-    // Interactive setup wizard questions without bracketed defaults (e.g. Cisco System Configuration Dialog)
-    if ends_with_any(&l, &[":", "：", "?"])
+    // Interactive setup wizard / copy / transfer questions without bracketed defaults
+    if has_prompt_punct
         && (l.starts_with("enter ")
             || l.starts_with("would you like ")
             || l.starts_with("configure ")
             || l.starts_with("select ")
+            || l.starts_with("address or name of")
+            || l.starts_with("destination filename")
+            || l.starts_with("source filename")
+            || l.starts_with("delete filename")
+            || l.starts_with("please input")
             || l.contains("initial configuration dialog"))
     {
         return Some(ScreenState::Input {

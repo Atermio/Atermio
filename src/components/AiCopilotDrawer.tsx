@@ -19,7 +19,6 @@ import {
   Loader2,
   Layers,
   Terminal,
-  Image as ImageIcon,
   FileText,
   Zap,
   ShieldCheck,
@@ -63,6 +62,7 @@ import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { highlightCode, highlightShellCommand } from '../utils/codeHighlighter';
+import { AttachmentChip, ImageLightboxModal } from './AttachmentChip';
 import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
 
 export interface PaneContextSnapshot {
@@ -465,6 +465,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const [skills, setSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
   const [showSkillsMenu, setShowSkillsMenu] = useState(false);
   const [toastText, setToastText] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string; sizeBytes?: number } | null>(null);
   const [cmdTrackers, setCmdTrackers] = useState<Record<string, CmdExecTracker>>({});
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
     try {
@@ -1852,7 +1853,15 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
                         key={att.id}
                         src={att.content}
                         alt={att.name}
-                        className="max-h-32 rounded-lg border border-slate-700/80 object-contain"
+                        title={`${att.name} · ${t('attachment_click_zoom')}`}
+                        onClick={() =>
+                          setLightboxImage({
+                            src: att.content,
+                            name: att.name,
+                            sizeBytes: att.sizeBytes,
+                          })
+                        }
+                        className="max-h-32 rounded-lg border border-slate-700/80 hover:border-indigo-400/70 object-contain cursor-zoom-in transition-colors"
                       />
                     ) : (
                       <span
@@ -1970,27 +1979,23 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 mb-2">
             {attachments.map((att) => (
-              <span
+              <AttachmentChip
                 key={att.id}
-                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700/80 text-[11px] text-slate-200"
-              >
-                {att.kind === 'image' ? (
-                  <ImageIcon className="w-3 h-3 text-amber-400" />
-                ) : (
-                  <FileText className="w-3 h-3 text-sky-400" />
-                )}
-                <span className="max-w-[140px] truncate">{att.name}</span>
-                <button
-                  onClick={() =>
-                    setAttachments((prev) => prev.filter((item) => item.id !== att.id))
-                  }
-                  className="text-slate-400 hover:text-rose-400 cursor-pointer"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
+                attachment={att}
+                onRemove={() =>
+                  setAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                }
+              />
             ))}
           </div>
+        )}
+        {lightboxImage && (
+          <ImageLightboxModal
+            src={lightboxImage.src}
+            name={lightboxImage.name}
+            sizeBytes={lightboxImage.sizeBytes}
+            onClose={() => setLightboxImage(null)}
+          />
         )}
 
         <textarea

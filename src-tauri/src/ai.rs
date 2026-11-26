@@ -38,6 +38,16 @@ pub struct AiAttachmentPayload {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AgentToolStepSummary {
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    pub status: String,
+    pub summary: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AiSuggestion {
     pub prompt: String,
     pub command: String,
@@ -46,6 +56,8 @@ pub struct AiSuggestion {
     pub risk_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_steps: Option<Vec<AgentToolStepSummary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_skill: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -662,9 +674,51 @@ impl AiEngine {
         (RiskLevel::Safe, None)
     }
 
+    /// Returns true if the endpoint points to a local keyless inference server
+    /// (Ollama, LM Studio, vLLM, LocalAI, etc.).
+    pub fn is_local_keyless_endpoint(endpoint: &str) -> bool {
+        let lower = endpoint.trim().to_lowercase();
+        lower.contains("localhost")
+            || lower.contains("127.0.0.1")
+            || lower.contains("[::1]")
+            || lower.contains(":11434")
+            || lower.contains(":1234")
+            || lower.contains(":8000")
+    }
+
+    /// Returns true if the URL targets Anthropic's official Messages API (`/v1/messages`).
+    pub fn is_anthropic_endpoint(url: &str) -> bool {
+        let lower = url.trim().trim_end_matches('/').to_lowercase();
+        if lower.contains("/chat/completions") {
+            return false;
+        }
+        lower.contains("api.anthropic.com") || lower.ends_with("/messages")
+    }
+
+    fn url_has_api_subpath(trimmed_url: &str) -> bool {
+        if let Some(scheme_pos) = trimmed_url.find("://") {
+            let after_scheme = &trimmed_url[scheme_pos + 3..];
+            if let Some(slash_pos) = after_scheme.find('/') {
+                let path = after_scheme[slash_pos..].trim_matches('/');
+                return !path.is_empty();
+            }
+        }
+        false
+    }
+
+    fn is_openai_reasoning_model(model_name: &str) -> bool {
+        let ml = model_name.trim().to_lowercase();
+        let base = ml.rsplit('/').next().unwrap_or(&ml);
+        base.starts_with("o1")
+            || base.starts_with("o3")
+            || base.starts_with("o4")
+            || base.starts_with("gpt-5")
+    }
+
     /// Intelligent multi-candidate endpoint resolution:
     /// Resolves base URLs into prioritized candidate paths for robust connectivity
-    /// and handles fallbacks automatically across various API gateways.
+    /// across OpenAI, Anthropic, Zhipu GLM (/v4), Volcano Ark (/v3), Qianfan (/v2),
+    /// Gemini (/v1beta/openai), DashScope (/compatible-mode/v1), and custom gateways.
     pub fn get_candidate_chat_urls(base_url: Option<String>) -> Vec<String> {
         let default_base = "https://api.openai.com/v1".to_string();
         let raw = base_url.unwrap_or(default_base);
@@ -675,6 +729,19 @@ impl AiEngine {
         }
 
         let mut candidates = Vec::new();
+
+        if Self::is_anthropic_endpoint(trimmed) {
+            if trimmed.ends_with("/messages") {
+                candidates.push(trimmed.to_string());
+            } else if trimmed.ends_with("/v1") || Self::url_has_api_subpath(trimmed) {
+                candidates.push(format!("{}/messages", trimmed));
+            } else {
+                candidates.push(format!("{}/v1/messages", trimmed));
+                candidates.push(format!("{}/messages", trimmed));
+            }
+            candidates.dedup();
+            return candidates;
+        }
 
         if trimmed.ends_with("/chat/completions") {
             candidates.push(trimmed.to_string());
@@ -687,8 +754,14 @@ impl AiEngine {
             candidates.push(format!("{}/chat/completions", trimmed));
             let without_v1 = trimmed.trim_end_matches("/v1");
             candidates.push(format!("{}/chat/completions", without_v1));
+        } else if Self::url_has_api_subpath(trimmed) {
+            // URL already contains a versioned or gateway subpath (e.g., Zhipu /api/paas/v4,
+            // Volcano Ark /api/v3, Qianfan /v2, Gemini /v1beta/openai, DashScope /compatible-mode):
+            // try direct /chat/completions FIRST so we never hit a bogus /v4/v1/chat/completions!
+            candidates.push(format!("{}/chat/completions", trimmed));
+            candidates.push(format!("{}/v1/chat/completions", trimmed));
         } else {
-            // User entered root domain (e.g. https://api.openai.com)
+            // Bare root domain (e.g. https://api.openai.com or https://api.deepseek.com)
             // Candidate 1: /v1/chat/completions (Standard OpenAI / OneAPI / DeepSeek)
             candidates.push(format!("{}/v1/chat/completions", trimmed));
             // Candidate 2: /chat/completions (Direct gateway mount without /v1)
@@ -697,6 +770,391 @@ impl AiEngine {
 
         candidates.dedup();
         candidates
+    }
+
+    /// Translates an OpenAI-formatted chat request into Anthropic Messages API JSON,
+    /// sends it with `x-api-key` + `anthropic-version`, and normalizes the response back
+    /// into OpenAI `{ choices: [{ message: { role, content, tool_calls } }] }` format.
+    async fn send_compat_chat_request(
+        client: &reqwest::Client,
+        url: &str,
+        api_key: &str,
+        body_map: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        if !Self::is_anthropic_endpoint(url) {
+            let resp = client
+                .post(url)
+                .header("Authorization", format!("Bearer {}", api_key.trim()))
+                .header("Content-Type", "application/json")
+                .json(&serde_json::Value::Object(body_map))
+                .send()
+                .await
+                .map_err(|e| format!("Request to {} failed: {}", url, e))?;
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed to read response from {}: {}", url, e))?;
+            return Ok((status, text));
+        }
+
+        // Build Anthropic Messages API payload from OpenAI-style body_map
+        let model = body_map
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("claude-sonnet-4-5")
+            .to_string();
+        let max_tokens = body_map
+            .get("max_tokens")
+            .or_else(|| body_map.get("max_completion_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(4096)
+            .max(16);
+
+        let mut system_parts: Vec<String> = Vec::new();
+        let mut anth_messages: Vec<serde_json::Value> = Vec::new();
+
+        let push_anth_msg = |list: &mut Vec<serde_json::Value>, role: &str, mut blocks: Vec<serde_json::Value>| {
+            if blocks.is_empty() {
+                return;
+            }
+            if let Some(last) = list.last_mut() {
+                if last.get("role").and_then(|r| r.as_str()) == Some(role) {
+                    if let Some(arr) = last.get_mut("content").and_then(|c| c.as_array_mut()) {
+                        arr.append(&mut blocks);
+                        return;
+                    }
+                }
+            }
+            list.push(serde_json::json!({
+                "role": role,
+                "content": blocks,
+            }));
+        };
+
+        if let Some(msgs) = body_map.get("messages").and_then(|v| v.as_array()) {
+            for m in msgs {
+                let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                if role == "system" {
+                    if let Some(s) = m.get("content").and_then(|c| c.as_str()) {
+                        if !s.trim().is_empty() {
+                            system_parts.push(s.to_string());
+                        }
+                    }
+                    continue;
+                }
+                if role == "tool" {
+                    let tool_use_id = m
+                        .get("tool_call_id")
+                        .and_then(|id| id.as_str())
+                        .unwrap_or("tool_call");
+                    let content_str = m
+                        .get("content")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    push_anth_msg(
+                        &mut anth_messages,
+                        "user",
+                        vec![serde_json::json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": content_str,
+                        })],
+                    );
+                    continue;
+                }
+
+                let mut blocks: Vec<serde_json::Value> = Vec::new();
+                if let Some(content_val) = m.get("content") {
+                    if let Some(s) = content_val.as_str() {
+                        if !s.is_empty() {
+                            blocks.push(serde_json::json!({ "type": "text", "text": s }));
+                        }
+                    } else if let Some(parts) = content_val.as_array() {
+                        for p in parts {
+                            match p.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                                "text" => {
+                                    if let Some(txt) = p.get("text").and_then(|t| t.as_str()) {
+                                        blocks.push(serde_json::json!({ "type": "text", "text": txt }));
+                                    }
+                                }
+                                "image_url" => {
+                                    if let Some(img_url) = p
+                                        .get("image_url")
+                                        .and_then(|u| u.get("url"))
+                                        .and_then(|u| u.as_str())
+                                    {
+                                        if let Some(rest) = img_url.strip_prefix("data:") {
+                                            if let Some((meta, b64_data)) = rest.split_once(',') {
+                                                let media_type = meta.split(';').next().unwrap_or("image/png");
+                                                blocks.push(serde_json::json!({
+                                                    "type": "image",
+                                                    "source": {
+                                                        "type": "base64",
+                                                        "media_type": media_type,
+                                                        "data": b64_data,
+                                                    }
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                if role == "assistant" {
+                    if let Some(tcs) = m.get("tool_calls").and_then(|t| t.as_array()) {
+                        for tc in tcs {
+                            let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("toolu_0");
+                            let name = tc
+                                .get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(|n| n.as_str())
+                                .unwrap_or("");
+                            let args_raw = tc
+                                .get("function")
+                                .and_then(|f| f.get("arguments"))
+                                .and_then(|a| a.as_str())
+                                .unwrap_or("{}");
+                            let input_val: serde_json::Value =
+                                serde_json::from_str(args_raw).unwrap_or_else(|_| serde_json::json!({}));
+                            if !name.is_empty() {
+                                blocks.push(serde_json::json!({
+                                    "type": "tool_use",
+                                    "id": id,
+                                    "name": name,
+                                    "input": input_val,
+                                }));
+                            }
+                        }
+                    }
+                }
+
+                let mapped_role = if role == "assistant" { "assistant" } else { "user" };
+                push_anth_msg(&mut anth_messages, mapped_role, blocks);
+            }
+        }
+
+        let mut anth_body = serde_json::Map::new();
+        anth_body.insert("model".to_string(), serde_json::Value::String(model));
+        anth_body.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
+        anth_body.insert("messages".to_string(), serde_json::Value::Array(anth_messages));
+        if !system_parts.is_empty() {
+            anth_body.insert(
+                "system".to_string(),
+                serde_json::Value::String(system_parts.join("\n\n")),
+            );
+        }
+
+        if let Some(tools) = body_map.get("tools").and_then(|t| t.as_array()) {
+            let mut anth_tools: Vec<serde_json::Value> = Vec::new();
+            for t in tools {
+                if let Some(func) = t.get("function") {
+                    let name = func.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                    let desc = func.get("description").and_then(|d| d.as_str()).unwrap_or("");
+                    let schema = func
+                        .get("parameters")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
+                    if !name.is_empty() {
+                        anth_tools.push(serde_json::json!({
+                            "name": name,
+                            "description": desc,
+                            "input_schema": schema,
+                        }));
+                    }
+                }
+            }
+            if !anth_tools.is_empty() {
+                anth_body.insert("tools".to_string(), serde_json::Value::Array(anth_tools));
+            }
+        }
+
+        let resp = client
+            .post(url)
+            .header("x-api-key", api_key.trim())
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&serde_json::Value::Object(anth_body))
+            .send()
+            .await
+            .map_err(|e| format!("Request to {} failed: {}", url, e))?;
+
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read response from {}: {}", url, e))?;
+
+        if !status.is_success() {
+            return Ok((status, text));
+        }
+
+        // Convert Anthropic response into OpenAI Chat Completions JSON shape
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
+            let mut text_chunks: Vec<String> = Vec::new();
+            let mut tool_calls: Vec<serde_json::Value> = Vec::new();
+            if let Some(blocks) = parsed.get("content").and_then(|c| c.as_array()) {
+                for b in blocks {
+                    match b.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                        "text" => {
+                            if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                                text_chunks.push(t.to_string());
+                            }
+                        }
+                        "tool_use" => {
+                            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("call_0");
+                            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let input_str = b
+                                .get("input")
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "{}".to_string());
+                            tool_calls.push(serde_json::json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": input_str,
+                                }
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut msg_obj = serde_json::Map::new();
+            msg_obj.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
+            msg_obj.insert(
+                "content".to_string(),
+                serde_json::Value::String(text_chunks.join("\n")),
+            );
+            if !tool_calls.is_empty() {
+                msg_obj.insert("tool_calls".to_string(), serde_json::Value::Array(tool_calls));
+            }
+            let normalized = serde_json::json!({
+                "choices": [{ "message": serde_json::Value::Object(msg_obj) }]
+            });
+            return Ok((status, normalized.to_string()));
+        }
+
+        Ok((status, text))
+    }
+
+    /// Fetches available model IDs from an OpenAI-compatible, Anthropic, or Ollama endpoint.
+    pub async fn fetch_models(
+        api_key: &str,
+        base_url: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        let raw = base_url.unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err("Base URL is required".to_string());
+        }
+
+        let is_anth = Self::is_anthropic_endpoint(trimmed);
+        let clean_base = trimmed
+            .trim_end_matches("/chat/completions")
+            .trim_end_matches("/messages")
+            .trim_end_matches('/');
+
+        let mut candidate_urls: Vec<String> = Vec::new();
+        if clean_base.ends_with("/models") {
+            candidate_urls.push(clean_base.to_string());
+        } else if clean_base.ends_with("/v1") || Self::url_has_api_subpath(clean_base) {
+            candidate_urls.push(format!("{}/models", clean_base));
+            if clean_base.ends_with("/v1") {
+                let root = clean_base.trim_end_matches("/v1");
+                candidate_urls.push(format!("{}/api/tags", root));
+            }
+        } else {
+            candidate_urls.push(format!("{}/v1/models", clean_base));
+            candidate_urls.push(format!("{}/models", clean_base));
+            candidate_urls.push(format!("{}/api/tags", clean_base));
+        }
+        candidate_urls.dedup();
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+
+        let mut last_err = String::new();
+        for url in &candidate_urls {
+            let mut req = client.get(url).header("Accept", "application/json");
+            let trimmed_key = api_key.trim();
+            if is_anth {
+                if !trimmed_key.is_empty() {
+                    req = req.header("x-api-key", trimmed_key);
+                }
+                req = req.header("anthropic-version", "2023-06-01");
+            } else if !trimmed_key.is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", trimmed_key));
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("{} failed: {}", url, e);
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = format!("Failed reading {}: {}", url, e);
+                    continue;
+                }
+            };
+            if !status.is_success() {
+                last_err = format!("HTTP {} from {}", status, url);
+                continue;
+            }
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                let mut models: Vec<String> = Vec::new();
+                if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
+                    for item in arr {
+                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                            let clean = id.strip_prefix("models/").unwrap_or(id).trim();
+                            if !clean.is_empty() {
+                                models.push(clean.to_string());
+                            }
+                        }
+                    }
+                } else if let Some(arr) = json.get("models").and_then(|m| m.as_array()) {
+                    for item in arr {
+                        if let Some(name) = item
+                            .get("name")
+                            .or_else(|| item.get("id"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let clean = name.strip_prefix("models/").unwrap_or(name).trim();
+                            if !clean.is_empty() {
+                                models.push(clean.to_string());
+                            }
+                        }
+                    }
+                }
+                models.sort();
+                models.dedup();
+                if !models.is_empty() {
+                    return Ok(models);
+                }
+                last_err = format!("No models returned from {}", url);
+            } else {
+                last_err = format!("Invalid JSON response from {}", url);
+            }
+        }
+
+        Err(if last_err.is_empty() {
+            "Failed to fetch model list from provider".to_string()
+        } else {
+            last_err
+        })
     }
 
     /// Extracts executable command and explanation from LLM response text
@@ -815,35 +1273,17 @@ impl AiEngine {
                     { "role": "user", "content": "ping" }
                 ]),
             );
-            body_map.insert("max_tokens".to_string(), serde_json::json!(10));
-
-            // Disable thinking mode for DeepSeek channels
-            if model_name.to_lowercase().contains("deepseek") {
-                body_map.insert("think".to_string(), serde_json::Value::Bool(false));
+            if Self::is_openai_reasoning_model(&model_name) {
+                body_map.insert("max_completion_tokens".to_string(), serde_json::json!(16));
+            } else {
+                body_map.insert("max_tokens".to_string(), serde_json::json!(16));
             }
 
             let start = std::time::Instant::now();
-            let req_res = client
-                .post(url)
-                .header("Authorization", format!("Bearer {}", api_key.trim()))
-                .header("Content-Type", "application/json")
-                .json(&serde_json::Value::Object(body_map))
-                .send()
-                .await;
-
-            let resp = match req_res {
-                Ok(r) => r,
+            let (status, text) = match Self::send_compat_chat_request(&client, url, api_key, body_map).await {
+                Ok(pair) => pair,
                 Err(e) => {
-                    last_error = format!("Failed to connect to {}: {}", url, e);
-                    continue;
-                }
-            };
-
-            let status = resp.status();
-            let text = match resp.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    last_error = format!("Failed to read response from {}: {}", url, e);
+                    last_error = e;
                     continue;
                 }
             };
@@ -855,8 +1295,10 @@ impl AiEngine {
                 continue;
             }
 
-            if status == reqwest::StatusCode::NOT_FOUND {
-                last_error = format!("Endpoint {} returned 404 Not Found", url);
+            if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                last_error = format!("Endpoint {} returned HTTP {}", url, status);
                 continue;
             }
 
@@ -999,6 +1441,104 @@ impl AiEngine {
                 }
             }
         }));
+        arr.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_local_network_ips",
+                "description": "List the local workstation's active LAN IPv4 addresses (excluding 127.0.0.1 loopback) so remote switches, routers, or servers can reach AITerminal's built-in TFTP/FTP/HTTP servers.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }
+        }));
+        arr.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "manage_tftp_server",
+                "description": "Control AITerminal's built-in TFTP server (live-synced with Toolbox UI) for exporting/backing up switch/router configurations or serving firmware images. Supports status, start, stop, and list_files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "start", "stop", "list_files"],
+                            "description": "Action to perform on the built-in TFTP server."
+                        },
+                        "bind_ip": {
+                            "type": "string",
+                            "description": "Local bind IP address (default '0.0.0.0' to listen on all LAN interfaces)."
+                        },
+                        "port": {
+                            "type": "integer",
+                            "description": "UDP port to listen on (default 69)."
+                        },
+                        "root_dir": {
+                            "type": "string",
+                            "description": "Directory for receiving/serving TFTP files (defaults to Toolbox root directory)."
+                        },
+                        "allow_write": {
+                            "type": "boolean",
+                            "description": "Allow remote devices to upload/export files via TFTP WRQ (default true)."
+                        },
+                        "allow_overwrite": {
+                            "type": "boolean",
+                            "description": "Allow overwriting existing files with the same name (default true)."
+                        }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+        arr.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "manage_ftp_server",
+                "description": "Control AITerminal's built-in FTP server (live-synced with Toolbox UI) for backing up or transferring switch/router configs and OS images. Supports status, start, stop, and list_files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "start", "stop", "list_files"],
+                            "description": "Action to perform on the built-in FTP server."
+                        },
+                        "bind_ip": { "type": "string", "description": "Bind IP (default '0.0.0.0')." },
+                        "advertise_ip": { "type": "string", "description": "LAN IP advertised in PASV replies (defaults to primary LAN IP)." },
+                        "port": { "type": "integer", "description": "TCP port (default 2121; use 21 if required by switch)." },
+                        "root_dir": { "type": "string", "description": "Root transfer directory (defaults to Toolbox root directory)." },
+                        "allow_write": { "type": "boolean", "description": "Allow uploads (default true)." },
+                        "allow_anonymous": { "type": "boolean", "description": "Allow anonymous login (default true)." },
+                        "username": { "type": "string", "description": "Optional FTP username (default 'admin')." },
+                        "password": { "type": "string", "description": "Optional FTP password (default 'admin')." }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+        arr.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "manage_http_server",
+                "description": "Control AITerminal's built-in HTTP file server (live-synced with Toolbox UI) for serving/receiving configs, scripts, or firmware via curl/wget/fetch. Supports status, start, stop, and list_files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "start", "stop", "list_files"],
+                            "description": "Action to perform on the built-in HTTP server."
+                        },
+                        "bind_ip": { "type": "string", "description": "Bind IP (default '0.0.0.0')." },
+                        "port": { "type": "integer", "description": "TCP port (default 8080)." },
+                        "root_dir": { "type": "string", "description": "Root directory (defaults to Toolbox root directory)." },
+                        "allow_upload": { "type": "boolean", "description": "Allow HTTP PUT/POST uploads (default true)." }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
 
         if kb_enabled {
             arr.push(serde_json::json!({
@@ -1091,9 +1631,138 @@ impl AiEngine {
         serde_json::Value::Array(arr)
     }
 
-    /// Executes a diagnostic, Knowledge Base, or external MCP tool requested by the LLM
+    /// Formats a concise, localized human-readable outcome summary for an executed AI agent tool
+    fn summarize_agent_tool_outcome(
+        tool_name: &str,
+        args: &serde_json::Value,
+        raw_output: &str,
+        is_en: bool,
+    ) -> (String, String) {
+        let parsed: Option<serde_json::Value> = serde_json::from_str(raw_output).ok();
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("status");
+
+        match tool_name {
+            "get_local_network_ips" => {
+                if let Some(ref j) = parsed {
+                    let ips: Vec<String> = j["interfaces"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|i| i["ip"].as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !ips.is_empty() {
+                        let list_str = ips.join(", ");
+                        return (
+                            "ok".to_string(),
+                            if is_en {
+                                format!("LAN IPv4: {}", list_str)
+                            } else {
+                                format!("本机局域网 IP: {}", list_str)
+                            },
+                        );
+                    }
+                }
+                (
+                    "ok".to_string(),
+                    if is_en {
+                        "Checked workstation network interfaces".to_string()
+                    } else {
+                        "已查询本机网卡地址".to_string()
+                    },
+                )
+            }
+            "manage_tftp_server" | "manage_ftp_server" | "manage_http_server" => {
+                let proto = match tool_name {
+                    "manage_tftp_server" => "TFTP (UDP)",
+                    "manage_ftp_server" => "FTP (TCP)",
+                    _ => "HTTP (TCP)",
+                };
+                if let Some(ref j) = parsed {
+                    if j.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                        let err = j
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("failed");
+                        return ("error".to_string(), err.chars().take(120).collect());
+                    }
+                    let st_obj = j.get("status").unwrap_or(j);
+                    let running = st_obj
+                        .get("running")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(action == "start");
+                    let bind_ip = st_obj
+                        .get("bind_ip")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0.0.0.0");
+                    let port = st_obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let root_dir = st_obj
+                        .get("root_dir")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if action == "list_files" {
+                        let count = j["files"].as_array().map(|a| a.len()).unwrap_or(0);
+                        return (
+                            "ok".to_string(),
+                            if is_en {
+                                format!("{} files in {}", count, root_dir)
+                            } else {
+                                format!("目录共 {} 个文件 ({})", count, root_dir)
+                            },
+                        );
+                    }
+                    if action == "stop" || !running {
+                        return (
+                            "ok".to_string(),
+                            if is_en {
+                                format!("{} server stopped", proto)
+                            } else {
+                                format!("{} 服务已停止", proto)
+                            },
+                        );
+                    }
+                    return (
+                        "ok".to_string(),
+                        if is_en {
+                            format!("{} listening on {}:{} ({})", proto, bind_ip, port, root_dir)
+                        } else {
+                            format!("已就绪 {} {}:{} · 目录 {}", proto, bind_ip, port, root_dir)
+                        },
+                    );
+                }
+                ("ok".to_string(), raw_output.chars().take(100).collect())
+            }
+            "probe_tcp_port" => {
+                let is_err = raw_output.contains("UNREACHABLE") || raw_output.contains("error");
+                (
+                    if is_err { "error" } else { "ok" }.to_string(),
+                    raw_output.lines().next().unwrap_or("").chars().take(100).collect(),
+                )
+            }
+            _ => {
+                let lower = raw_output.to_lowercase();
+                let is_err = lower.starts_with("error") || lower.starts_with("failed to");
+                let first_line = raw_output
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .chars()
+                    .take(96)
+                    .collect::<String>();
+                (if is_err { "error" } else { "ok" }.to_string(), first_line)
+            }
+        }
+    }
+
+    /// Executes a diagnostic, Toolbox, Knowledge Base, or external MCP tool requested by the LLM
     #[allow(clippy::too_many_arguments)]
     async fn execute_agent_tool(
+        app: Option<&tauri::AppHandle>,
+        toolbox: Option<&crate::toolbox::ToolboxManager>,
         tool_name: &str,
         args_json: &str,
         session_context: Option<&crate::remote::RemoteSessionConfig>,
@@ -1104,6 +1773,330 @@ impl AiEngine {
     ) -> String {
         let args: serde_json::Value =
             serde_json::from_str(args_json).unwrap_or_else(|_| serde_json::json!({}));
+
+        if tool_name == "get_local_network_ips" {
+            let ifaces = tokio::task::spawn_blocking(crate::toolbox::list_local_interfaces)
+                .await
+                .unwrap_or_default();
+            let lan_ips: Vec<_> = ifaces
+                .into_iter()
+                .filter(|i| i.ip != "0.0.0.0" && !i.ip.starts_with("127."))
+                .collect();
+            return serde_json::json!({
+                "note": "Use one of these workstation LAN IPv4 addresses (NEVER 127.0.0.1) as the target TFTP/FTP/HTTP server IP on remote switches/routers.",
+                "interfaces": lan_ips,
+                "default_toolbox_dir": crate::toolbox::default_toolbox_dir().to_string_lossy()
+            })
+            .to_string();
+        }
+
+        if tool_name == "manage_tftp_server" {
+            let Some(tb) = toolbox else {
+                return "Built-in ToolboxManager is unavailable in this runtime context.".to_string();
+            };
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            let lan_ips: Vec<String> = crate::toolbox::list_local_interfaces()
+                .into_iter()
+                .filter(|i| i.ip != "0.0.0.0" && !i.ip.starts_with("127."))
+                .map(|i| i.ip)
+                .collect();
+            return match action {
+                "start" => {
+                    let Some(app_handle) = app else {
+                        return "Cannot start TFTP server: missing Tauri AppHandle.".to_string();
+                    };
+                    let cur = tb.tftp_status();
+                    let cfg = crate::toolbox::TftpConfig {
+                        bind_ip: args
+                            .get("bind_ip")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("0.0.0.0")
+                            .to_string(),
+                        port: args
+                            .get("port")
+                            .and_then(|v| v.as_u64())
+                            .map(|p| p.clamp(1, 65535) as u16)
+                            .unwrap_or(if cur.port > 0 { cur.port } else { 69 }),
+                        root_dir: args
+                            .get("root_dir")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if cur.root_dir.is_empty() {
+                                    crate::toolbox::default_toolbox_dir().to_string_lossy().to_string()
+                                } else {
+                                    cur.root_dir
+                                }
+                            }),
+                        allow_write: args.get("allow_write").and_then(|v| v.as_bool()).unwrap_or(true),
+                        allow_overwrite: args.get("allow_overwrite").and_then(|v| v.as_bool()).unwrap_or(true),
+                    };
+                    match tb.start_tftp(app_handle.clone(), cfg).await {
+                        Ok(st) => serde_json::json!({
+                            "ok": true,
+                            "status": st,
+                            "reachable_lan_ips": lan_ips
+                        })
+                        .to_string(),
+                        Err(e) => serde_json::json!({
+                            "ok": false,
+                            "error": e,
+                            "hint": "If UDP port 69 is occupied or requires permission, check if another TFTP server is running or retry with an alternate port.",
+                            "reachable_lan_ips": lan_ips
+                        })
+                        .to_string(),
+                    }
+                }
+                "stop" => {
+                    let st = tb.stop_tftp();
+                    serde_json::json!({ "ok": true, "status": st }).to_string()
+                }
+                "list_files" => {
+                    let st = tb.tftp_status();
+                    let dir = args
+                        .get("root_dir")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&st.root_dir)
+                        .to_string();
+                    let files = crate::toolbox::list_directory_files(&dir).unwrap_or_default();
+                    serde_json::json!({
+                        "running": st.running,
+                        "root_dir": dir,
+                        "files_received": st.files_received,
+                        "files_sent": st.files_sent,
+                        "files": files
+                    })
+                    .to_string()
+                }
+                _ => {
+                    let st = tb.tftp_status();
+                    serde_json::json!({
+                        "status": st,
+                        "reachable_lan_ips": lan_ips
+                    })
+                    .to_string()
+                }
+            };
+        }
+
+        if tool_name == "manage_ftp_server" {
+            let Some(tb) = toolbox else {
+                return "Built-in ToolboxManager is unavailable in this runtime context.".to_string();
+            };
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            let lan_ips: Vec<String> = crate::toolbox::list_local_interfaces()
+                .into_iter()
+                .filter(|i| i.ip != "0.0.0.0" && !i.ip.starts_with("127."))
+                .map(|i| i.ip)
+                .collect();
+            return match action {
+                "start" => {
+                    let Some(app_handle) = app else {
+                        return "Cannot start FTP server: missing Tauri AppHandle.".to_string();
+                    };
+                    let cur = tb.ftp_status();
+                    let cfg = crate::toolbox::FtpServerConfig {
+                        bind_ip: args
+                            .get("bind_ip")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("0.0.0.0")
+                            .to_string(),
+                        advertise_ip: args
+                            .get("advertise_ip")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| lan_ips.first().cloned()),
+                        port: args
+                            .get("port")
+                            .and_then(|v| v.as_u64())
+                            .map(|p| p.clamp(1, 65535) as u16)
+                            .unwrap_or(if cur.port > 0 { cur.port } else { 2121 }),
+                        root_dir: args
+                            .get("root_dir")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if cur.root_dir.is_empty() {
+                                    crate::toolbox::default_toolbox_dir().to_string_lossy().to_string()
+                                } else {
+                                    cur.root_dir
+                                }
+                            }),
+                        allow_write: args.get("allow_write").and_then(|v| v.as_bool()).unwrap_or(true),
+                        allow_anonymous: args.get("allow_anonymous").and_then(|v| v.as_bool()).unwrap_or(true),
+                        username: args
+                            .get("username")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| Some("admin".to_string())),
+                        password: args
+                            .get("password")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| Some("admin".to_string())),
+                    };
+                    match tb.start_ftp(app_handle.clone(), cfg).await {
+                        Ok(st) => serde_json::json!({
+                            "ok": true,
+                            "status": st,
+                            "reachable_lan_ips": lan_ips
+                        })
+                        .to_string(),
+                        Err(e) => serde_json::json!({
+                            "ok": false,
+                            "error": e,
+                            "reachable_lan_ips": lan_ips
+                        })
+                        .to_string(),
+                    }
+                }
+                "stop" => {
+                    let st = tb.stop_ftp();
+                    serde_json::json!({ "ok": true, "status": st }).to_string()
+                }
+                "list_files" => {
+                    let st = tb.ftp_status();
+                    let dir = args
+                        .get("root_dir")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&st.root_dir)
+                        .to_string();
+                    let files = crate::toolbox::list_directory_files(&dir).unwrap_or_default();
+                    serde_json::json!({
+                        "running": st.running,
+                        "root_dir": dir,
+                        "files_received": st.files_received,
+                        "files_sent": st.files_sent,
+                        "files": files
+                    })
+                    .to_string()
+                }
+                _ => {
+                    let st = tb.ftp_status();
+                    serde_json::json!({
+                        "status": st,
+                        "reachable_lan_ips": lan_ips
+                    })
+                    .to_string()
+                }
+            };
+        }
+
+        if tool_name == "manage_http_server" {
+            let Some(tb) = toolbox else {
+                return "Built-in ToolboxManager is unavailable in this runtime context.".to_string();
+            };
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            let lan_ips: Vec<String> = crate::toolbox::list_local_interfaces()
+                .into_iter()
+                .filter(|i| i.ip != "0.0.0.0" && !i.ip.starts_with("127."))
+                .map(|i| i.ip)
+                .collect();
+            return match action {
+                "start" => {
+                    let Some(app_handle) = app else {
+                        return "Cannot start HTTP server: missing Tauri AppHandle.".to_string();
+                    };
+                    let cur = tb.http_status();
+                    let cfg = crate::toolbox::HttpServerConfig {
+                        bind_ip: args
+                            .get("bind_ip")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("0.0.0.0")
+                            .to_string(),
+                        port: args
+                            .get("port")
+                            .and_then(|v| v.as_u64())
+                            .map(|p| p.clamp(1, 65535) as u16)
+                            .unwrap_or(if cur.port > 0 { cur.port } else { 8080 }),
+                        root_dir: args
+                            .get("root_dir")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if cur.root_dir.is_empty() {
+                                    crate::toolbox::default_toolbox_dir().to_string_lossy().to_string()
+                                } else {
+                                    cur.root_dir
+                                }
+                            }),
+                        allow_upload: args.get("allow_upload").and_then(|v| v.as_bool()).unwrap_or(true),
+                        username: None,
+                        password: None,
+                    };
+                    match tb.start_http(app_handle.clone(), cfg).await {
+                        Ok(st) => serde_json::json!({
+                            "ok": true,
+                            "status": st,
+                            "reachable_lan_ips": lan_ips
+                        })
+                        .to_string(),
+                        Err(e) => serde_json::json!({
+                            "ok": false,
+                            "error": e,
+                            "reachable_lan_ips": lan_ips
+                        })
+                        .to_string(),
+                    }
+                }
+                "stop" => {
+                    let st = tb.stop_http();
+                    serde_json::json!({ "ok": true, "status": st }).to_string()
+                }
+                "list_files" => {
+                    let st = tb.http_status();
+                    let dir = args
+                        .get("root_dir")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&st.root_dir)
+                        .to_string();
+                    let files = crate::toolbox::list_directory_files(&dir).unwrap_or_default();
+                    serde_json::json!({
+                        "running": st.running,
+                        "root_dir": dir,
+                        "files": files
+                    })
+                    .to_string()
+                }
+                _ => {
+                    let st = tb.http_status();
+                    serde_json::json!({
+                        "status": st,
+                        "reachable_lan_ips": lan_ips
+                    })
+                    .to_string()
+                }
+            };
+        }
 
         if tool_name == "propose_file_edit" {
             let path = args
@@ -1391,6 +2384,8 @@ impl AiEngine {
     /// Dispatch interactive command to LLM for thought process and command generation
     #[allow(clippy::too_many_arguments)]
     pub async fn generate_suggestion(
+        app: Option<tauri::AppHandle>,
+        toolbox: Option<crate::toolbox::ToolboxManager>,
         prompt: &str,
         context: &str,
         api_key: Option<String>,
@@ -1418,7 +2413,7 @@ impl AiEngine {
         };
 
         let endpoint = base_url.clone().unwrap_or_default();
-        let is_local_ollama = endpoint.contains("localhost") || endpoint.contains("127.0.0.1") || endpoint.contains("11434");
+        let is_local_ollama = Self::is_local_keyless_endpoint(&endpoint);
         let is_en = language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
 
         // Check if API Key is configured or using local keyless Ollama
@@ -1438,6 +2433,7 @@ impl AiEngine {
                     risk_level: RiskLevel::Safe,
                     risk_reason: None,
                     used_tools: None,
+                    tool_steps: None,
                     matched_skill,
                     kb_hits: None,
                 });
@@ -1445,6 +2441,8 @@ impl AiEngine {
         };
 
         let mut sug = Self::call_llm(
+            app,
+            toolbox,
             clean_prompt,
             context,
             &effective_key,
@@ -1468,6 +2466,8 @@ impl AiEngine {
     /// Invoke LLM API with multimodal attachments, Local Knowledge Base RAG, and Agent/MCP tool calling
     #[allow(clippy::too_many_arguments)]
     async fn call_llm(
+        app: Option<tauri::AppHandle>,
+        toolbox: Option<crate::toolbox::ToolboxManager>,
         prompt: &str,
         context: &str,
         api_key: &str,
@@ -1527,7 +2527,7 @@ impl AiEngine {
             } else if is_mongo_repl {
                 "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `mongosh` / MongoDB Shell! Generate a valid MongoDB shell expression (such as `db.stats()`, `show dbs`, `db.currentOp()`), NOT OS shell commands!"
             } else if is_network_device {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI (H3C Comware / Huawei VRP / Cisco IOS)! You MUST generate standard Network Device CLI commands (such as `display current-configuration`, `display version`, `display this`, `display interface brief`, `display ip routing-table`, `system-view`, `undo ...`). Strictly DO NOT generate Linux Bash commands (such as uname, cat, ls, ps) or Windows PowerShell commands!"
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Inspect the active Device Prompt in the environment/context to match the exact vendor syntax:\n  - Cisco IOS / Ruijie RGOS (`Switch#`, `Switch>`, `Router(config)#` — ends with `#` or `>` without `<...>`): Use Cisco syntax ONLY (`show running-config`, `show ip interface brief`, `configure terminal`, `copy running-config tftp://<LAN_IP>/running-config.cfg`, `write memory`). NEVER generate H3C/Huawei commands like `display ...`, `system-view`, or `tftp <ip> put`!\n  - H3C Comware / Huawei VRP (`<Switch>`, `[Switch]` — wrapped in `<...>` or `[...]`): Use Comware/VRP syntax (`display current-configuration`, `display interface brief`, `system-view`, `tftp <LAN_IP> put startup.cfg startup.cfg`, `save`).\n  - Built-in TFTP/FTP/HTTP Toolbox Rule: Whenever exporting/backing up switch configs, ALWAYS call `get_local_network_ips` AND `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` BEFORE returning the switch export command (and NEVER use `127.0.0.1`!). Strictly DO NOT generate Linux Bash or Windows PowerShell commands!"
             } else if is_target_linux {
                 "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux (or Linux Container Shell)! You MUST generate standard Linux Bash/POSIX sh commands (e.g., `free -h`, `ps aux`, `df -h`). Strictly DO NOT generate any Windows PowerShell commands (such as Get-CimInstance, Get-Process, etc.)!"
             } else {
@@ -1540,7 +2540,7 @@ impl AiEngine {
         } else if is_mongo_repl {
             "【极端重要子终端环境限制】：用户当前正处于 `mongosh` / MongoDB 交互 Shell 内部！请仅生成合法的 MongoDB Shell 表达式（如 `db.stats()`、`show dbs`、`db.currentOp()`），严禁生成操作系统 Shell 命令！"
         } else if is_network_device {
-            "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面（H3C Comware / 华为 VRP / 思科 Cisco IOS 等）！你必须且只能生成标准网络设备 CLI 命令（例如：查看配置使用 display current-configuration，查看版本使用 display version，查看当前视图使用 display this，查看接口使用 display interface brief，查看路由表使用 display ip routing-table，进入系统视图使用 system-view，撤销配置使用 undo 等），绝对严禁生成任何 Linux Bash 命令（如 uname, cat, ls, ps 等）或 Windows PowerShell 命令！"
+            "【极端重要网络设备厂商语法限制】：当前执行环境为交换机/路由器命令行界面！你必须严格根据环境描述与终端上下文中的【设备提示符样式】精准区分厂商语法，严禁混用：\n  - 思科 Cisco IOS / 锐捷 RGOS（提示符如 `Switch#`、`Switch>`、`Switch(config)#`，以 `#` 或 `>` 结尾且无尖括号）：必须且只能使用思科系命令（查看配置 `show running-config`、查看接口 `show ip interface brief`、进入配置模式 `configure terminal`、导出配置 `copy running-config tftp://<本机局域网IP>/running-config.cfg`、保存配置 `write memory`），绝对严禁生成华三/华为的 `display ...`、`system-view` 或 `tftp <ip> put ...`！\n  - 华三 H3C Comware / 华为 VRP（提示符如 `<H3C>`、`[H3C]`、`<Huawei>`，带尖括号或方括号）：使用华三/华为命令（`display current-configuration`、`system-view`、`tftp <本机局域网IP> put startup.cfg startup.cfg`、`save`）。\n  - 【内置工具箱自动联动】：若用户要求用 TFTP/FTP/HTTP 导出配置或传文件，在返回交换机命令前，你必须先调用 `get_local_network_ips` 获取本机真实局域网 IP（绝不可用 `127.0.0.1`），并立即调用 `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` 先将本机内置 TFTP 服务启动起来！绝对严禁生成任何 Linux Bash 或 Windows PowerShell 命令！"
         } else if is_target_linux {
             "【极端重要环境限制】：当前执行环境为 Linux 系统（或容器内部 Shell）！你必须且只能生成标准 Linux Bash / sh 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
         } else {
@@ -1695,9 +2695,14 @@ Important guidelines:
             ];
             let mut active_tools = tools_enabled && has_tools_available;
             let mut used_tools_list: Vec<String> = Vec::new();
+            let mut tool_steps_list: Vec<AgentToolStepSummary> = Vec::new();
             let mut kb_hits_list = initial_kb_hits.clone();
             let mut dummy_edits: Vec<ProposedFileEdit> = Vec::new();
             let mut endpoint_failed = false;
+            let sess_id_for_ev = session_context
+                .as_ref()
+                .map(|s| s.id.clone())
+                .unwrap_or_default();
 
             for _round in 0..5 {
                 let mut body_map = serde_json::Map::new();
@@ -1709,32 +2714,10 @@ Important guidelines:
                     body_map.insert("tools".to_string(), tools_schema.clone());
                 }
 
-                if model_name.to_lowercase().contains("deepseek") {
-                    body_map.insert("think".to_string(), serde_json::Value::Bool(false));
-                }
-
-                let req_res = client
-                    .post(url)
-                    .header("Authorization", format!("Bearer {}", api_key.trim()))
-                    .header("Content-Type", "application/json")
-                    .json(&serde_json::Value::Object(body_map))
-                    .send()
-                    .await;
-
-                let resp = match req_res {
-                    Ok(r) => r,
+                let (status, text) = match Self::send_compat_chat_request(&client, url, api_key, body_map).await {
+                    Ok(pair) => pair,
                     Err(e) => {
-                        last_error = format!("Request to {} failed: {}", url, e);
-                        endpoint_failed = true;
-                        break;
-                    }
-                };
-
-                let status = resp.status();
-                let text = match resp.text().await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        last_error = format!("Failed to read response from {}: {}", url, e);
+                        last_error = e;
                         endpoint_failed = true;
                         break;
                     }
@@ -1833,7 +2816,30 @@ Important guidelines:
                             if !fn_name.is_empty() && !used_tools_list.contains(&fn_name.to_string()) {
                                 used_tools_list.push(fn_name.to_string());
                             }
+                            let parsed_args: serde_json::Value =
+                                serde_json::from_str(fn_args).unwrap_or_else(|_| serde_json::json!({}));
+                            let action_opt = parsed_args
+                                .get("action")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            if let Some(ref h) = app {
+                                let _ = h.emit(
+                                    "agent-tool-step",
+                                    serde_json::json!({
+                                        "session_id": sess_id_for_ev,
+                                        "step_id": tc_id,
+                                        "tool_name": fn_name,
+                                        "action": action_opt,
+                                        "status": "running",
+                                        "summary": "",
+                                        "duration_ms": 0
+                                    }),
+                                );
+                            }
+                            let started_at = std::time::Instant::now();
                             let tool_output = Self::execute_agent_tool(
+                                app.as_ref(),
+                                toolbox.as_ref(),
                                 fn_name,
                                 fn_args,
                                 session_context.as_ref(),
@@ -1843,6 +2849,32 @@ Important guidelines:
                                 &mut dummy_edits,
                             )
                             .await;
+                            let duration_ms = started_at.elapsed().as_millis() as u64;
+                            let (step_status, step_summary) =
+                                Self::summarize_agent_tool_outcome(fn_name, &parsed_args, &tool_output, is_en);
+                            if let Some(ref h) = app {
+                                let _ = h.emit(
+                                    "agent-tool-step",
+                                    serde_json::json!({
+                                        "session_id": sess_id_for_ev,
+                                        "step_id": tc_id,
+                                        "tool_name": fn_name,
+                                        "action": action_opt,
+                                        "status": step_status,
+                                        "summary": step_summary,
+                                        "duration_ms": duration_ms
+                                    }),
+                                );
+                            }
+                            if !fn_name.is_empty() {
+                                tool_steps_list.push(AgentToolStepSummary {
+                                    tool_name: fn_name.to_string(),
+                                    action: action_opt,
+                                    status: step_status,
+                                    summary: step_summary,
+                                    duration_ms,
+                                });
+                            }
                             messages.push(serde_json::json!({
                                 "role": "tool",
                                 "tool_call_id": tc_id,
@@ -1881,6 +2913,11 @@ Important guidelines:
                         None
                     } else {
                         Some(used_tools_list)
+                    },
+                    tool_steps: if tool_steps_list.is_empty() {
+                        None
+                    } else {
+                        Some(tool_steps_list)
                     },
                     matched_skill: None,
                     kb_hits: if kb_hits_list.is_empty() {
@@ -2112,6 +3149,7 @@ Important guidelines:
     #[allow(clippy::too_many_arguments)]
     pub async fn chat_copilot(
         app: Option<tauri::AppHandle>,
+        toolbox: Option<crate::toolbox::ToolboxManager>,
         request_id: Option<String>,
         approval_mode: Option<String>,
         history: Vec<AiChatMessage>,
@@ -2135,8 +3173,7 @@ Important guidelines:
             _ => "manual".to_string(),
         };
         let endpoint = base_url.clone().unwrap_or_default();
-        let is_local_ollama =
-            endpoint.contains("localhost") || endpoint.contains("127.0.0.1") || endpoint.contains("11434");
+        let is_local_ollama = Self::is_local_keyless_endpoint(&endpoint);
         let is_en = language
             .as_deref()
             .map(|l| l.to_lowercase().starts_with("en"))
@@ -2217,8 +3254,9 @@ Capabilities & Operating Rules:
 1. Respond clearly in English using structured GitHub-flavored Markdown.
 2. Whenever you need to inspect live host/switch state (such as Swap, `free -h`, `ps`, `df`, `ss`, `systemctl`, logs, or switch `display ...`) or run an operational command requested by the user on an active terminal session, proactively call `execute_terminal_command(command, explanation)`! The platform's 3-tier Command Approval Engine automatically executes safe commands (under Safe/Full Auto) or pauses for 1-click operator Command Approval (under Manual mode or for mutating commands) and returns real terminal output so your analysis is grounded in exact live data.
 3. Also place any follow-up or optional runnable commands inside dedicated fenced code blocks (e.g. ```bash, ```powershell, or ```cli).
-4. You have non-intrusive read-only helpers (`get_system_metrics`, `list_directory`, `read_file_snippet`, `probe_tcp_port`, `list_serial_ports`), Local Knowledge Base tools (`search_knowledge_base`, `read_knowledge_doc`), and any configured external MCP tools. Proactively call `search_knowledge_base` / `read_knowledge_doc` whenever the user asks about internal environments, hostnames, VLANs, SOPs, or runbooks.
-5. When the user asks to modify or create a configuration file or script on a Linux/Windows host, call `propose_file_edit` with the full target path and complete updated content so the operator can inspect a Side-by-Side Diff and apply it with an automatic `.bak` backup.
+4. You have non-intrusive diagnostic helpers (`get_system_metrics`, `list_directory`, `read_file_snippet`, `probe_tcp_port`, `list_serial_ports`), built-in Network Toolbox server tools (`get_local_network_ips`, `manage_tftp_server`, `manage_ftp_server`, `manage_http_server`), Local Knowledge Base tools (`search_knowledge_base`, `read_knowledge_doc`), and any configured external MCP tools. Proactively call `search_knowledge_base` / `read_knowledge_doc` whenever the user asks about internal environments, hostnames, VLANs, SOPs, or runbooks.
+5. When asked to export/backup a switch or router configuration (or transfer files with a network device), autonomously orchestrate the built-in Toolbox: (a) call `get_local_network_ips` to find the workstation's real LAN IPv4 address (NEVER use `127.0.0.1` on a remote switch!), (b) call `manage_tftp_server(action="start", allow_write=true, allow_overwrite=true)` (or FTP/HTTP as appropriate), (c) run the vendor's export command via `execute_terminal_command` (e.g. Cisco `copy running-config tftp://<LAN_IP>/<name>.cfg`, H3C/Huawei `tftp <LAN_IP> put startup.cfg <name>.cfg`), and (d) call `manage_tftp_server(action="list_files")` to verify the exported file landed on disk and report its path & size.
+6. When the user asks to modify or create a configuration file or script on a Linux/Windows host, call `propose_file_edit` with the full target path and complete updated content so the operator can inspect a Side-by-Side Diff and apply it with an automatic `.bak` backup.
 
 Live Terminal / Session Context:
 ```
@@ -2238,8 +3276,9 @@ Live Terminal / Session Context:
 1. 请使用清晰的中文与结构化 Markdown 进行分析解答。
 2. 当处于实时终端会话且需要核实实时指标/Swap/进程/端口/日志/配置（如 `free -h`、`swapon --show`、`ps aux`、`df -h`、`ss -tulpn`、`journalctl` 或交换机 `display ...`）或执行用户请求的运维操作时，请主动调用 `execute_terminal_command(command, explanation)`！平台内置的【三级命令审批引擎】会根据当前审批策略自动执行安全命令（安全自动/全自动模式）或挂起等待运维人员一键批准（人工审批模式或变更类命令），并将真实终端回显返回给你进行精准分析，避免仅凭猜测留白。
 3. 如需额外提供可选的后续排查命令，请放入独立代码块（如 ```bash、```powershell 或 ```cli），方便运维人员审阅执行。
-4. 你可以使用只读辅助工具（`get_system_metrics`、`list_directory`、`read_file_snippet`、`probe_tcp_port`、`list_serial_ports`）、本地运维知识库工具（`search_knowledge_base`、`read_knowledge_doc`）以及外部 MCP 工具。当问题涉及内部环境架构、设备地址、VLAN 规划、排障手册或运维 SOP 时，请主动调用 `search_knowledge_base` / `read_knowledge_doc` 查阅本地文档。
-5. 当用户需要修改或新建服务器/本机配置文件或脚本时，请优先调用 `propose_file_edit` 提交完整文件路径与修改后的完整内容，前端将自动弹出双栏 Side-by-Side Diff 对比审批并在落盘前自动生成 `.bak` 时间戳备份。
+4. 你可以使用辅助诊断工具（`get_system_metrics`、`list_directory`、`read_file_snippet`、`probe_tcp_port`、`list_serial_ports`）、内置网工工具箱服务工具（`get_local_network_ips`、`manage_tftp_server`、`manage_ftp_server`、`manage_http_server`）、本地运维知识库工具（`search_knowledge_base`、`read_knowledge_doc`）以及外部 MCP 工具。当问题涉及内部环境架构、设备地址、VLAN 规划、排障手册或运维 SOP 时，请主动调用 `search_knowledge_base` / `read_knowledge_doc` 查阅本地文档。
+5. 当用户要求导出/备份交换机或路由器配置（或与网络设备收发文件）时，请主动编排调用内置工具箱完成闭环：(a) 先调用 `get_local_network_ips` 获取本机真实的局域网 IPv4 地址（绝对不要在远程交换机上填 `127.0.0.1`！）；(b) 调用 `manage_tftp_server(action="start", allow_write=true, allow_overwrite=true)`（或按需启动 FTP/HTTP 服务）；(c) 通过 `execute_terminal_command` 在设备上执行对应厂商的导出命令（例如思科 `copy running-config tftp://<本机局域网IP>/<文件名>.cfg`，华三/华为 `tftp <本机局域网IP> put startup.cfg <文件名>.cfg`）；(d) 调用 `manage_tftp_server(action="list_files")` 核验导出文件是否已落盘，并向用户汇报完整路径与文件大小。
+6. 当用户需要修改或新建服务器/本机配置文件或脚本时，请优先调用 `propose_file_edit` 提交完整文件路径与修改后的完整内容，前端将自动弹出双栏 Side-by-Side Diff 对比审批并在落盘前自动生成 `.bak` 时间戳备份。
 
 当前实时终端 / 多窗格上下文快照：
 ```
@@ -2335,36 +3374,16 @@ Live Terminal / Session Context:
                 if active_tools {
                     body_map.insert("tools".to_string(), tools_schema.clone());
                 }
-                if model_name.to_lowercase().contains("deepseek") {
-                    body_map.insert("think".to_string(), serde_json::Value::Bool(false));
-                }
 
-                let req_res = client
-                    .post(url)
-                    .header("Authorization", format!("Bearer {}", effective_key))
-                    .header("Content-Type", "application/json")
-                    .json(&serde_json::Value::Object(body_map))
-                    .send()
-                    .await;
-
-                let resp = match req_res {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_error = format!("Request to {} failed: {}", url, e);
-                        endpoint_failed = true;
-                        break;
-                    }
-                };
-
-                let status = resp.status();
-                let text = match resp.text().await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        last_error = format!("Failed reading response from {}: {}", url, e);
-                        endpoint_failed = true;
-                        break;
-                    }
-                };
+                let (status, text) =
+                    match Self::send_compat_chat_request(&client, url, &effective_key, body_map).await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            last_error = e;
+                            endpoint_failed = true;
+                            break;
+                        }
+                    };
 
                 let clean_text = text.trim_start_matches('\u{feff}').trim();
                 if clean_text.starts_with("<!doctype") || clean_text.starts_with("<html") {
@@ -2728,6 +3747,8 @@ Live Terminal / Session Context:
 
                             let started = std::time::Instant::now();
                             let tool_output = Self::execute_agent_tool(
+                                app.as_ref(),
+                                toolbox.as_ref(),
                                 fn_name,
                                 fn_args,
                                 session_context.as_ref(),
@@ -2827,7 +3848,7 @@ Live Terminal / Session Context:
         language: Option<String>,
     ) -> Result<ExecutionReview, String> {
         let endpoint = base_url.clone().unwrap_or_default();
-        let is_local_ollama = endpoint.contains("localhost") || endpoint.contains("127.0.0.1") || endpoint.contains("11434");
+        let is_local_ollama = Self::is_local_keyless_endpoint(&endpoint);
 
         let effective_key = match api_key {
             Some(ref k) if !k.trim().is_empty() => k.trim().to_string(),
@@ -2887,7 +3908,7 @@ Live Terminal / Session Context:
         let is_target_linux = !is_network_device && (shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash"));
         let env_rules = if is_en {
             if is_network_device {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! next_command MUST be a valid network CLI command (e.g., display interface brief, display ip routing-table, display this). Strictly DO NOT generate Linux or Windows commands!"
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Match the exact vendor dialect shown by the Device Prompt (`Switch#`/`Switch>` = Cisco IOS/RGOS using `show ...` & `copy running-config tftp://<ip>/<file>`; `<Switch>`/`[Switch]` = H3C/Huawei using `display ...` & `tftp <ip> put ...`). Strictly DO NOT generate Linux or Windows commands!"
             } else if is_target_linux {
                 "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux! next_command MUST be a standard Linux Bash command (e.g. ps aux, free -h). Strictly DO NOT generate any Windows PowerShell commands!"
             } else {
@@ -2895,7 +3916,7 @@ Live Terminal / Session Context:
             }
         } else {
             if is_network_device {
-                "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面！next_command 必须且只能是标准网络设备 CLI 命令（如 display interface brief, display ip routing-table, display this 等），绝对严禁生成任何 Linux 或 Windows 命令！"
+                "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面！next_command 必须严格匹配设备提示符所属厂商语法（`Switch#`/`Switch>` 为思科 Cisco IOS / 锐捷，使用 `show ...` 与 `copy running-config tftp://<本机IP>/<文件名>`；`<Switch>`/`[Switch]` 为华三/华为，使用 `display ...` 与 `tftp <本机IP> put ...`），绝对严禁混用厂商命令或生成 Linux/Windows 命令！"
             } else if is_target_linux {
                 "【极端重要环境限制】：当前执行环境为 Linux 系统！next_command 必须且只能是标准 Linux Bash 命令（如 ps aux, free -h 等），绝对严禁生成任何 Windows PowerShell 命令！"
             } else {
@@ -3057,11 +4078,12 @@ Example when goal is NOT met (Genuine error requiring next step):
         };
 
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(25))
+            .timeout(std::time::Duration::from_secs(45))
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
         let mut last_error = String::new();
+        let mut primary_api_error: Option<String> = None;
 
         for url in &candidate_urls {
             let mut body_map = serde_json::Map::new();
@@ -3075,48 +4097,42 @@ Example when goal is NOT met (Genuine error requiring next step):
             );
             body_map.insert("stream".to_string(), serde_json::Value::Bool(false));
 
-            if model_name.to_lowercase().contains("deepseek") {
-                body_map.insert("think".to_string(), serde_json::Value::Bool(false));
-            }
-
-            let req_res = client
-                .post(url)
-                .header("Authorization", format!("Bearer {}", api_key.trim()))
-                .header("Content-Type", "application/json")
-                .json(&serde_json::Value::Object(body_map))
-                .send()
-                .await;
-
-            let resp = match req_res {
-                Ok(r) => r,
+            let (status, text) = match Self::send_compat_chat_request(&client, url, api_key, body_map).await {
+                Ok(pair) => pair,
                 Err(e) => {
-                    last_error = format!("Request to {} failed: {}", url, e);
-                    continue;
-                }
-            };
-
-            let status = resp.status();
-            let text = match resp.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    last_error = format!("Failed to read response from {}: {}", url, e);
+                    if primary_api_error.is_none() {
+                        primary_api_error = Some(e.clone());
+                    }
+                    last_error = e;
                     continue;
                 }
             };
 
             let clean_text = text.trim_start_matches('\u{feff}').trim();
-            if clean_text.starts_with("<!doctype") || clean_text.starts_with("<html") {
-                last_error = format!("Endpoint {} returned HTML page instead of JSON data", url);
+            if clean_text.starts_with("<!doctype")
+                || clean_text.starts_with("<!DOCTYPE")
+                || clean_text.starts_with("<html")
+                || clean_text.starts_with("<HTML")
+            {
+                if primary_api_error.is_none() {
+                    last_error = format!("Endpoint {} returned HTML page instead of JSON data", url);
+                }
                 continue;
             }
 
             if status == reqwest::StatusCode::NOT_FOUND {
-                last_error = format!("Endpoint {} returned 404 Not Found", url);
+                if primary_api_error.is_none() {
+                    last_error = format!("Endpoint {} returned 404 Not Found", url);
+                }
                 continue;
             }
 
             if !status.is_success() {
-                last_error = format!("HTTP {} response: {}", status, clean_text);
+                let err_msg = format!("HTTP {} from {}: {}", status, url, clean_text.chars().take(180).collect::<String>());
+                if primary_api_error.is_none() {
+                    primary_api_error = Some(err_msg.clone());
+                }
+                last_error = err_msg;
                 continue;
             }
 
@@ -3287,11 +4303,24 @@ Example when goal is NOT met (Genuine error requiring next step):
 
     /// Local heuristic diagnostic review engine (zero-dependency offline fallback)
     pub fn heuristic_review(goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> ExecutionReview {
-        let is_linux = match environment {
-            Some(env) => env.to_lowercase().contains("linux") || env.to_lowercase().contains("bash"),
-            None => !cfg!(target_os = "windows"),
+        let env_lower = environment.unwrap_or("").to_lowercase();
+        let is_network_device = env_lower.contains("network")
+            || env_lower.contains("switch")
+            || env_lower.contains("router")
+            || env_lower.contains("telnet")
+            || env_lower.contains("cisco")
+            || env_lower.contains("comware")
+            || env_lower.contains("huawei")
+            || env_lower.contains("serial com port");
+        let is_linux = if is_network_device {
+            false
+        } else {
+            match environment {
+                Some(_) => env_lower.contains("linux") || env_lower.contains("bash"),
+                None => !cfg!(target_os = "windows"),
+            }
         };
-        let is_win = !is_linux;
+        let is_win = !is_linux && !is_network_device;
         let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
         let trimmed_output = output.trim();
         let lower_cmd = command.to_lowercase();
@@ -3308,7 +4337,19 @@ Example when goal is NOT met (Genuine error requiring next step):
             .replace("-erroraction", "")
             .replace("erroraction", "");
 
-        let has_error = out_without_erroraction.contains("error ")
+        let has_switch_cli_error = out_without_erroraction.contains("% invalid")
+            || out_without_erroraction.contains("% unrecognized")
+            || out_without_erroraction.contains("% unknown")
+            || out_without_erroraction.contains("% incomplete")
+            || out_without_erroraction.contains("% ambiguous")
+            || out_without_erroraction.contains("% wrong")
+            || out_without_erroraction.contains("% bad")
+            || out_without_erroraction.contains("%error")
+            || out_without_erroraction.contains("?bad address")
+            || out_without_erroraction.contains("command execution timed out");
+
+        let has_error = has_switch_cli_error
+            || out_without_erroraction.contains("error ")
             || out_without_erroraction.contains("error:")
             || out_without_erroraction.contains(": error")
             || out_without_erroraction.contains("failed")
@@ -3320,6 +4361,70 @@ Example when goal is NOT met (Genuine error requiring next step):
             || out_without_erroraction.contains("not recognized as an internal or external")
             || out_without_erroraction.contains("categoryinfo")
             || out_without_erroraction.contains("fullyqualifiederrorid");
+
+        if has_error && (is_network_device || has_switch_cli_error) {
+            let trimmed_cmd = command.trim();
+            let parts: Vec<&str> = trimmed_cmd.split_whitespace().collect();
+            let next_cmd = if parts.len() >= 4
+                && parts[0].eq_ignore_ascii_case("tftp")
+                && parts[2].eq_ignore_ascii_case("put")
+            {
+                let ip = parts[1];
+                let dst = parts
+                    .get(4)
+                    .copied()
+                    .or_else(|| parts.get(3).and_then(|s| s.rsplit(['/', ':']).next()))
+                    .unwrap_or("running-config.cfg");
+                let cisco_src = if parts[3].to_lowercase().contains("startup") {
+                    "startup-config"
+                } else {
+                    "running-config"
+                };
+                Some(format!("copy {} tftp://{}/{}", cisco_src, ip, dst))
+            } else if lower_cmd.starts_with("display current-configuration") {
+                Some("show running-config".to_string())
+            } else if lower_cmd.starts_with("show running-config") {
+                Some("display current-configuration".to_string())
+            } else if lower_cmd == "system-view" {
+                Some("configure terminal".to_string())
+            } else {
+                None
+            };
+
+            let summary = if is_en {
+                "Network device CLI rejected the command due to syntax or vendor dialect mismatch.".to_string()
+            } else {
+                "交换机/路由器 CLI 拒绝了该命令（语法不匹配或厂商命令方言不一致）。".to_string()
+            };
+            let analysis = if is_en {
+                vec![
+                    format!("Device returned error output: {}", trimmed_output.lines().last().unwrap_or(trimmed_output)),
+                    "Cisco IOS / Ruijie RGOS uses `copy running-config tftp://<IP>/<file>` & `show ...`, whereas H3C / Huawei uses `tftp <IP> put ...` & `display ...`.".to_string(),
+                ]
+            } else {
+                vec![
+                    format!("设备返回报错回显：{}", trimmed_output.lines().last().unwrap_or(trimmed_output)),
+                    "思科 Cisco IOS / 锐捷使用 `copy running-config tftp://<本机IP>/<文件名>` 与 `show ...`；华三/华为使用 `tftp <本机IP> put ...` 与 `display ...`。".to_string(),
+                ]
+            };
+            let recommendation = if is_en {
+                Some("Ensure AITerminal's built-in TFTP server is running (UDP 69 allowed in firewall) and execute the vendor-matched command.".to_string())
+            } else {
+                Some("请确认内置工具箱 TFTP 服务已启动（且防火墙放行 UDP 69），并使用与当前交换机厂商匹配的导出指令执行。".to_string())
+            };
+
+            return ExecutionReview {
+                goal: goal.to_string(),
+                executed_command: command.to_string(),
+                summary,
+                table_headers: None,
+                table_rows: None,
+                analysis,
+                recommendation,
+                next_command: next_cmd,
+                is_goal_met: false,
+            };
+        }
 
         if is_empty {
             let next_cmd = if lower_goal.contains("mysql") || lower_cmd.contains("mysql") {
@@ -3567,6 +4672,20 @@ mod tests {
         let candidates4 = AiEngine::get_candidate_chat_urls(Some("https://api.example.com/chat/completions".to_string()));
         assert_eq!(candidates4[0], "https://api.example.com/chat/completions");
         assert_eq!(candidates4[1], "https://api.example.com/v1/chat/completions");
+
+        // 5. Versioned non-/v1 provider endpoints (Zhipu GLM /v4, Volcano Ark /v3, Qianfan /v2, Gemini /v1beta/openai)
+        let zhipu = AiEngine::get_candidate_chat_urls(Some("https://open.bigmodel.cn/api/paas/v4".to_string()));
+        assert_eq!(zhipu[0], "https://open.bigmodel.cn/api/paas/v4/chat/completions");
+        let ark = AiEngine::get_candidate_chat_urls(Some("https://ark.cn-beijing.volces.com/api/v3".to_string()));
+        assert_eq!(ark[0], "https://ark.cn-beijing.volces.com/api/v3/chat/completions");
+        let gemini = AiEngine::get_candidate_chat_urls(Some("https://generativelanguage.googleapis.com/v1beta/openai".to_string()));
+        assert_eq!(gemini[0], "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+
+        // 6. Native Anthropic Claude Messages API
+        let claude = AiEngine::get_candidate_chat_urls(Some("https://api.anthropic.com/v1".to_string()));
+        assert_eq!(claude[0], "https://api.anthropic.com/v1/messages");
+        let claude_root = AiEngine::get_candidate_chat_urls(Some("https://api.anthropic.com".to_string()));
+        assert_eq!(claude_root[0], "https://api.anthropic.com/v1/messages");
     }
 
     #[test]

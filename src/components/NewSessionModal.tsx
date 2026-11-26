@@ -19,6 +19,8 @@ import {
   Upload,
   Layers,
   AppWindow,
+  ArrowLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { getGroupFullPath } from '../utils/sessionStorage';
@@ -78,6 +80,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   savedSessions = [],
 }) => {
   const { t } = useI18n();
+  const [step, setStep] = useState<'select' | 'configure'>(initialData ? 'configure' : 'select');
   const [type, setType] = useState<SessionType>('local');
   const [name, setName] = useState(t('local_terminal_label'));
   const [groupId, setGroupId] = useState(defaultGroupId || 'default');
@@ -191,6 +194,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
   useEffect(() => {
     if (initialData) {
+      setStep('configure');
       setType(initialData.type);
       setName(initialData.name);
       setGroupId(initialData.groupId || defaultGroupId || 'default');
@@ -228,6 +232,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setX11Mode(initialData.x11Mode || 'embedded');
       setIsCustomName(true);
     } else {
+      setStep('select');
       setType('ssh');
       setHost('127.0.0.1');
       setPort('22');
@@ -276,10 +281,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const handleTypeSelect = (newType: SessionType) => {
     setType(newType);
     setPort(String(getDefaultPort(newType)));
-
-    if (newType === 'telnet' || newType === 'serial') {
-      setDefaultMode('native');
-    }
+    setDefaultMode('agent');
 
     if (newType === 'serial') {
       refreshPorts();
@@ -323,7 +325,6 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         setType('ssh');
       } else if (newPort === 23 && type !== 'telnet') {
         setType('telnet');
-        setDefaultMode('native');
       } else if (newPort === 3389) {
         setType('rdp');
       }
@@ -468,64 +469,216 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     onClose();
   };
 
+  const protocolCards: {
+    group: 'terminal' | 'graphical';
+    type: SessionType;
+    label: string;
+    desc: string;
+    badge: string;
+    icon: React.ComponentType<{ className?: string }>;
+    accent: string;
+  }[] = [
+    {
+      group: 'terminal',
+      type: 'ssh',
+      label: t('proto_ssh'),
+      desc: t('proto_desc_ssh'),
+      badge: 'TCP 22',
+      icon: Server,
+      accent: 'bg-indigo-500/15 border-indigo-500/35 text-indigo-300',
+    },
+    {
+      group: 'terminal',
+      type: 'local',
+      label: t('proto_local'),
+      desc: t('proto_desc_local'),
+      badge: 'Shell',
+      icon: TermIcon,
+      accent: 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300',
+    },
+    {
+      group: 'terminal',
+      type: 'telnet',
+      label: t('proto_telnet'),
+      desc: t('proto_desc_telnet'),
+      badge: 'TCP 23',
+      icon: Network,
+      accent: 'bg-amber-500/15 border-amber-500/35 text-amber-300',
+    },
+    {
+      group: 'terminal',
+      type: 'serial',
+      label: t('proto_serial'),
+      desc: t('proto_desc_serial'),
+      badge: 'COM / TTY',
+      icon: Cpu,
+      accent: 'bg-violet-500/15 border-violet-500/35 text-violet-300',
+    },
+    {
+      group: 'graphical',
+      type: 'rdp',
+      label: t('proto_rdp'),
+      desc: t('proto_desc_rdp'),
+      badge: 'TCP 3389',
+      icon: Monitor,
+      accent: 'bg-sky-500/15 border-sky-500/35 text-sky-300',
+    },
+    {
+      group: 'graphical',
+      type: 'vnc',
+      label: t('proto_vnc'),
+      desc: t('proto_desc_vnc'),
+      badge: 'TCP 5900',
+      icon: Monitor,
+      accent: 'bg-cyan-500/15 border-cyan-500/35 text-cyan-300',
+    },
+    {
+      group: 'graphical',
+      type: 'spice',
+      label: t('proto_spice'),
+      desc: t('proto_desc_spice'),
+      badge: 'TCP 5900',
+      icon: Layers,
+      accent: 'bg-fuchsia-500/15 border-fuchsia-500/35 text-fuchsia-300',
+    },
+    {
+      group: 'graphical',
+      type: 'x11',
+      label: t('proto_x11'),
+      desc: t('proto_desc_x11'),
+      badge: 'TCP 6000',
+      icon: AppWindow,
+      accent: 'bg-rose-500/15 border-rose-500/35 text-rose-300',
+    },
+  ];
+
+  const activeProtocolMeta =
+    protocolCards.find((p) => p.type === type) || protocolCards[0];
+  const ActiveProtocolIcon = activeProtocolMeta.icon;
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md animate-in fade-in">
-      <div className="bg-[#0b101d] border border-slate-800/90 rounded-2xl shadow-2xl w-full max-w-xl overflow-hidden text-slate-100 flex flex-col max-h-[90vh]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4 animate-in fade-in">
+      <div className="bg-[#0b101d] border border-slate-800/90 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden text-slate-100 flex flex-col max-h-[90vh]">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800 bg-[#0d1322]">
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800 bg-[#0d1322] shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30">
               {initialData ? <Save className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
             </div>
             <div>
               <h3 className="font-semibold text-sm text-slate-100">
-                {initialData ? t('edit_session_title') : t('new_session_title')}
+                {initialData
+                  ? t('edit_session_title')
+                  : step === 'select'
+                  ? t('new_session_select_proto_title')
+                  : t('new_session_title')}
               </h3>
-              <p className="text-[11px] text-slate-400">{t('new_session_subtitle')}</p>
+              <p className="text-[11px] text-slate-400">
+                {step === 'select' ? t('new_session_select_proto_subtitle') : t('new_session_subtitle')}
+              </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="text-slate-400 hover:text-slate-200 p-1.5 rounded-lg hover:bg-slate-800 transition-colors"
+            className="text-slate-400 hover:text-slate-200 p-1.5 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <form onSubmit={(e) => handleSubmit(e, true)} className="p-5 space-y-4 overflow-y-auto flex-1">
-          {/* Protocol Type Selector (8 Protocols including X11 Server) */}
-          <div>
-            <label className="text-xs font-medium text-slate-300 mb-1.5 block">{t('conn_protocol')}</label>
-            <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
-              {[
-                { type: 'local' as SessionType, label: t('proto_local'), icon: TermIcon },
-                { type: 'ssh' as SessionType, label: t('proto_ssh'), icon: Server },
-                { type: 'telnet' as SessionType, label: t('proto_telnet'), icon: Network },
-                { type: 'serial' as SessionType, label: t('proto_serial'), icon: Cpu },
-                { type: 'rdp' as SessionType, label: t('proto_rdp'), icon: Monitor },
-                { type: 'vnc' as SessionType, label: t('proto_vnc'), icon: Monitor },
-                { type: 'spice' as SessionType, label: t('proto_spice'), icon: Layers },
-                { type: 'x11' as SessionType, label: t('proto_x11'), icon: AppWindow },
-              ].map((item) => {
-                const Icon = item.icon;
-                const isSelected = type === item.type;
-                return (
-                  <button
-                    key={item.type}
-                    type="button"
-                    onClick={() => handleTypeSelect(item.type)}
-                    className={`flex flex-col items-center justify-center py-2 px-1 rounded-lg border text-[11px] font-medium transition-all cursor-pointer ${
-                      isSelected
-                        ? 'bg-indigo-600/25 border-indigo-500 text-indigo-300 shadow-sm'
-                        : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5 mb-1" />
-                    <span className="truncate max-w-full">{item.label}</span>
-                  </button>
-                );
-              })}
+        {/* Step 1: Large Protocol Card Gallery */}
+        {step === 'select' ? (
+          <div className="p-5 space-y-5 overflow-y-auto flex-1 custom-scrollbar">
+            {(['terminal', 'graphical'] as const).map((groupKey) => {
+              const items = protocolCards.filter((c) => c.group === groupKey);
+              return (
+                <div key={groupKey} className="space-y-2.5">
+                  <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <span>
+                      {groupKey === 'terminal' ? t('proto_group_terminal') : t('proto_group_graphical')}
+                    </span>
+                    <div className="flex-1 h-px bg-slate-800/80" />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {items.map((item) => {
+                      const Icon = item.icon;
+                      return (
+                        <button
+                          key={item.type}
+                          type="button"
+                          onClick={() => {
+                            handleTypeSelect(item.type);
+                            setStep('configure');
+                          }}
+                          className="group p-3.5 rounded-xl border border-slate-800/90 bg-slate-900/55 hover:bg-slate-800/75 hover:border-indigo-500/60 transition-all text-left flex items-center gap-3.5 cursor-pointer shadow-xs hover:shadow-md hover:shadow-indigo-950/30"
+                        >
+                          <div
+                            className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 transition-transform group-hover:scale-105 ${item.accent}`}
+                          >
+                            <Icon className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-semibold text-slate-100 group-hover:text-white">
+                                {item.label}
+                              </span>
+                              <span className="px-1.5 py-0.2 rounded bg-slate-950/90 border border-slate-800 font-mono text-[10px] text-slate-400 shrink-0">
+                                {item.badge}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 mt-0.5 line-clamp-1">
+                              {item.desc}
+                            </p>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-600 group-hover:text-indigo-400 group-hover:translate-x-0.5 transition-all shrink-0" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+
+            <div className="pt-3 border-t border-slate-800 flex justify-end">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                {t('cancel')}
+              </button>
             </div>
+          </div>
+        ) : (
+        <form onSubmit={(e) => handleSubmit(e, true)} className="p-5 space-y-4 overflow-y-auto flex-1 custom-scrollbar">
+          {/* Selected Protocol Header Banner with 1-Click Switch Back */}
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-slate-900/75 border border-slate-800/90">
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${activeProtocolMeta.accent}`}
+              >
+                <ActiveProtocolIcon className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-100">
+                    {activeProtocolMeta.label}
+                  </span>
+                  <span className="px-1.5 py-0.2 rounded bg-slate-950 border border-slate-800 font-mono text-[10px] text-slate-400">
+                    {activeProtocolMeta.badge}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 truncate">{activeProtocolMeta.desc}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStep('select')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition-colors cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-3.5 h-3.5 text-indigo-400" />
+              <span>{t('change_protocol')}</span>
+            </button>
           </div>
 
           {/* Group and Name */}
@@ -695,9 +848,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   onChange={(e) => setDefaultMode(e.target.value as any)}
                   className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
                 >
-                  <option value="native">{t('mode_native_desc')}</option>
                   <option value="agent">{t('mode_agent_desc')}</option>
                   <option value="shell">{t('mode_shell_desc')}</option>
+                  <option value="native">{t('mode_native_desc')}</option>
                 </select>
               </div>
             </div>
@@ -706,7 +859,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           {/* X11 Display Server Configuration Form */}
           {type === 'x11' && (
             <div className="space-y-3 p-3.5 bg-slate-950/60 border border-slate-800/80 rounded-xl">
-              <div className="text-xs font-semibold text-fuchsia-300 flex items-center gap-1.5">
+              <div className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
                 <AppWindow className="w-3.5 h-3.5" />
                 <span>{t('proto_x11')} (:0 · TCP 6000)</span>
               </div>
@@ -1185,6 +1338,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </div>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

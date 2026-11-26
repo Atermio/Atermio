@@ -195,10 +195,61 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
           </div>
         )}
 
+        {/* Structured AI Tool Execution Trace (e.g. local LAN IP lookup, built-in TFTP server startup) */}
+        {suggestion.tool_steps && suggestion.tool_steps.length > 0 && (
+          <div className="rounded-lg bg-slate-950/75 border border-cyan-800/35 px-2.5 py-2 space-y-1.5 select-text">
+            <div className="flex items-center gap-1.5 text-[10px] font-medium text-cyan-300/90 select-none">
+              <Wrench className="w-3 h-3 text-cyan-400" />
+              <span>{t('ai_tool_trace_title')}</span>
+            </div>
+            <div className="space-y-1">
+              {suggestion.tool_steps.map((step, idx) => {
+                const i18nKey = `ai_tool_name_${step.tool_name}` as any;
+                const translated = t(i18nKey);
+                const label =
+                  translated && translated !== i18nKey ? translated : step.tool_name;
+                const isErr = step.status === 'error';
+                return (
+                  <div
+                    key={`${step.tool_name}-${idx}`}
+                    className="flex items-center justify-between gap-2 text-[11px] font-mono bg-slate-900/70 border border-slate-800/80 rounded px-2 py-1"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {isErr ? (
+                        <AlertTriangle className="w-3 h-3 text-amber-400 flex-shrink-0" />
+                      ) : (
+                        <Check className="w-3 h-3 text-emerald-400 flex-shrink-0" />
+                      )}
+                      <span className="text-slate-200 font-sans font-medium flex-shrink-0">
+                        {label}
+                      </span>
+                      {step.action && (
+                        <span className="px-1.5 py-0.2 rounded bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-[10px]">
+                          {step.action}
+                        </span>
+                      )}
+                      {step.summary && (
+                        <span className="text-cyan-300/90 truncate" title={step.summary}>
+                          {step.summary}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[10px] text-slate-500 flex-shrink-0 select-none">
+                      {step.duration_ms}ms
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Active Skill, Knowledge Base & Invoked Read-Only Tools Badges */}
         {(suggestion.matched_skill ||
           (suggestion.kb_hits && suggestion.kb_hits.length > 0) ||
-          (suggestion.used_tools && suggestion.used_tools.length > 0)) && (
+          ((!suggestion.tool_steps || suggestion.tool_steps.length === 0) &&
+            suggestion.used_tools &&
+            suggestion.used_tools.length > 0)) && (
           <div className="flex items-center flex-wrap gap-1.5 pt-0.5 select-none">
             {suggestion.matched_skill && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-950/70 border border-indigo-600/40 text-indigo-300 text-[10px] font-mono">
@@ -212,12 +263,14 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
                 <span>{t('kb_hits_badge')}: {suggestion.kb_hits.join(', ')}</span>
               </span>
             )}
-            {suggestion.used_tools && suggestion.used_tools.length > 0 && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700/40 text-cyan-300 text-[10px] font-mono">
-                <Wrench className="w-3 h-3 text-cyan-400" />
-                <span>{t('ai_tools_used_badge')}: {suggestion.used_tools.join(', ')}</span>
-              </span>
-            )}
+            {(!suggestion.tool_steps || suggestion.tool_steps.length === 0) &&
+              suggestion.used_tools &&
+              suggestion.used_tools.length > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700/40 text-cyan-300 text-[10px] font-mono">
+                  <Wrench className="w-3 h-3 text-cyan-400" />
+                  <span>{t('ai_tools_used_badge')}: {suggestion.used_tools.join(', ')}</span>
+                </span>
+              )}
           </div>
         )}
 

@@ -250,6 +250,9 @@ pub fn build_ssh_pty_args_and_envs(
         args.push("ForwardX11=yes".into());
         args.push("-o".into());
         args.push("ForwardX11Trusted=yes".into());
+        args.push("-C".into());
+        args.push("-o".into());
+        args.push("Compression=yes".into());
         Some(
             sess.x11_display
                 .as_deref()
@@ -314,6 +317,7 @@ fn prewarm_interactive_session(
 fn spawn_interactive_command(
     app: AppHandle,
     state: State<'_, PtyManager>,
+    device_state: State<'_, DeviceSessionManager>,
     serial_state: State<'_, RawSerialManager>,
     x11_state: State<'_, X11ServerManager>,
     id: String,
@@ -348,6 +352,11 @@ fn spawn_interactive_command(
             dtr: true,
             rts: true,
         };
+        // Release any active Smart/Device or prior RawSerial holder on this COM port
+        // before acquiring exclusive OS serial access.
+        device_state.close_session(&sess.id);
+        device_state.close_sessions_for_port(&cfg.port_name);
+        serial_state.close_by_port(&cfg.port_name);
         serial_state.spawn(app, id.clone(), cfg)?;
         if !command.trim().is_empty() {
             let payload = format!("{}\r\n", command.trim());
@@ -608,6 +617,8 @@ fn check_ai_intent(input: String) -> bool {
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn ask_ai(
+    app: AppHandle,
+    toolbox: tauri::State<'_, toolbox::ToolboxManager>,
     prompt: String,
     context: String,
     api_key: Option<String>,
@@ -625,6 +636,8 @@ async fn ask_ai(
     mcp_servers: Option<Vec<mcp::McpServerConfig>>,
 ) -> Result<AiSuggestion, String> {
     AiEngine::generate_suggestion(
+        Some(app),
+        Some(toolbox.inner().clone()),
         &prompt,
         &context,
         api_key,
@@ -648,6 +661,7 @@ async fn ask_ai(
 #[tauri::command]
 async fn ask_ai_chat(
     app: AppHandle,
+    toolbox: tauri::State<'_, toolbox::ToolboxManager>,
     request_id: Option<String>,
     approval_mode: Option<String>,
     history: Vec<AiChatMessage>,
@@ -666,6 +680,7 @@ async fn ask_ai_chat(
 ) -> Result<AiChatResponse, String> {
     AiEngine::chat_copilot(
         Some(app),
+        Some(toolbox.inner().clone()),
         request_id,
         approval_mode,
         history,
@@ -723,6 +738,14 @@ async fn test_ai_connection(
     model: Option<String>,
 ) -> Result<String, String> {
     AiEngine::test_connection(&api_key, base_url, model).await
+}
+
+#[tauri::command]
+async fn fetch_ai_models(
+    api_key: String,
+    base_url: Option<String>,
+) -> Result<Vec<String>, String> {
+    AiEngine::fetch_models(&api_key, base_url).await
 }
 
 use std::collections::{HashMap, HashSet};
@@ -1007,7 +1030,7 @@ fn check_session_alive(
         if serial_state.has_session(&format!("native-pty-{}", session_id)) {
             return true;
         }
-        true
+        false
     } else if session_type == "ssh" {
         remote::check_ssh_session_alive(&session_id)
     } else {
@@ -1029,9 +1052,17 @@ fn list_serial_ports_detailed() -> Result<Vec<remote::SerialPortDetail>, String>
 async fn connect_serial_session(
     app: AppHandle,
     device_state: State<'_, DeviceSessionManager>,
+    serial_state: State<'_, RawSerialManager>,
     session: remote::RemoteSessionConfig,
     language: Option<String>,
 ) -> Result<remote::TelnetConnectResult, String> {
+    if let Some(port_name) = session
+        .serial_port
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        serial_state.close_by_port(port_name);
+    }
     device_state
         .connect_serial(app, &session, language.as_deref())
         .await
@@ -1057,7 +1088,9 @@ async fn execute_session_command(
                 let is_ai = is_ai_triggered.unwrap_or(false);
 
                 if !device_state.has_session(&sess.id) {
-                    let _ = device_state.connect_serial(app.clone(), sess, None).await;
+                    device_state
+                        .connect_serial(app.clone(), sess, None)
+                        .await?;
                 }
                 if device_state.has_session(&sess.id) {
                     let state_inner = state.inner().clone();
@@ -1241,10 +1274,15 @@ async fn execute_session_command(
 
 #[tauri::command]
 async fn get_session_system_metrics(
+    app: AppHandle,
+    x11_state: State<'_, X11ServerManager>,
     session: Option<remote::RemoteSessionConfig>,
 ) -> Result<remote::SystemMetrics, String> {
     if let Some(sess) = session {
         if sess.session_type == "ssh" {
+            if sess.x11_forwarding == Some(true) {
+                let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
+            }
             let sess_clone = sess.clone();
             return tokio::task::spawn_blocking(move || {
                 remote::get_or_create_session_metrics(&sess_clone)
@@ -1317,11 +1355,38 @@ async fn append_native_command_history(
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct ReapBgJobsResult {
+    output: String,
+    has_remaining: bool,
+}
+
+#[tauri::command]
+async fn reap_ssh_background_jobs(session_id: String) -> ReapBgJobsResult {
+    tokio::task::spawn_blocking(move || {
+        let (output, has_remaining) = remote::reap_ssh_background_jobs(&session_id);
+        ReapBgJobsResult {
+            output,
+            has_remaining,
+        }
+    })
+    .await
+    .unwrap_or(ReapBgJobsResult {
+        output: String::new(),
+        has_remaining: false,
+    })
+}
+
 #[tauri::command]
 async fn reconnect_ssh_session(
+    app: AppHandle,
+    x11_state: State<'_, X11ServerManager>,
     session: remote::RemoteSessionConfig,
     cwd: Option<String>,
 ) -> Result<remote::SystemMetrics, String> {
+    if session.session_type == "ssh" && session.x11_forwarding == Some(true) {
+        let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
+    }
     tokio::task::spawn_blocking(move || {
         remote::reconnect_ssh_session(&session, cwd.as_deref())
     })
@@ -1983,6 +2048,12 @@ pub fn run() {
         })
         .setup(|app| {
             log_debug("[RUST SETUP] Entered setup hook!".to_string());
+            {
+                use tauri::Manager;
+                if let Some(tb) = app.try_state::<toolbox::ToolboxManager>() {
+                    tb.bind_app(app.handle().clone());
+                }
+            }
             // Explicitly set native window and taskbar icons (WM_SETICON) for release builds
             let icon_opt = app
                 .default_window_icon()
@@ -2049,6 +2120,7 @@ pub fn run() {
             review_command_execution,
             assess_command_risk,
             test_ai_connection,
+            fetch_ai_models,
             kb::get_managed_kb_folder,
             kb::list_kb_documents,
             kb::search_kb,
@@ -2071,6 +2143,7 @@ pub fn run() {
             get_session_system_metrics,
             stop_session_monitor,
             reconnect_ssh_session,
+            reap_ssh_background_jobs,
             check_host_port_reachable,
             get_session_command_history,
             spawn_interactive_command,
@@ -2109,6 +2182,7 @@ pub fn run() {
             graphical::generate_rdp_file_text,
             rdp_embed::connect_embedded_rdp,
             rdp_embed::update_embedded_rdp_bounds,
+            rdp_embed::capture_embedded_rdp_screenshot,
             rdp_embed::disconnect_embedded_rdp,
             rdp_embed::check_embedded_rdp_status,
             graphical::probe_spice_endpoint,
@@ -2126,6 +2200,7 @@ pub fn run() {
             x11::x11_key_event,
             x11::x11_close_window,
             x11::x11_request_refresh,
+            x11::x11_resize_screen,
             file_manager::list_remote_directory,
             file_manager::list_local_directory,
             file_manager::read_remote_file,
@@ -2146,6 +2221,7 @@ pub fn run() {
             file_manager::pick_local_folder_to_upload,
             file_manager::pick_local_save_path,
             file_manager::save_local_text_file,
+            file_manager::save_base64_image_with_dialog,
             file_manager::read_local_text_file,
             file_manager::prepare_remote_file_for_drag,
             file_manager::download_remote_file_to_temp,
@@ -2189,7 +2265,9 @@ pub fn run() {
             toolbox::toolbox_probe_ports,
             toolbox::toolbox_scan_subnet,
             toolbox::toolbox_dns_lookup,
-            toolbox::toolbox_http_check
+            toolbox::toolbox_http_check,
+            toolbox::toolbox_inspect_ssl_cert,
+            toolbox::toolbox_domain_info
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

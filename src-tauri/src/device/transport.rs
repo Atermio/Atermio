@@ -86,6 +86,34 @@ pub fn open_configured_serial_port(
     Ok(port)
 }
 
+/// Opens a hardware serial port with brief retry backoff so rapid Native <-> Smart mode handoffs
+/// wait cleanly for the previous worker thread to finish its 12ms read poll and release the OS COM handle.
+pub fn open_configured_serial_port_with_retry(
+    cfg: &SerialOpenConfig,
+    read_timeout_ms: u64,
+) -> Result<Box<dyn serialport::SerialPort>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..14 {
+        match open_configured_serial_port(cfg, read_timeout_ms) {
+            Ok(port) => return Ok(port),
+            Err(e) => {
+                let lower = e.to_lowercase();
+                let is_busy_lock = lower.contains("access is denied")
+                    || lower.contains("拒绝访问")
+                    || lower.contains("permission denied")
+                    || lower.contains("busy")
+                    || lower.contains("in use");
+                last_err = e;
+                if !is_busy_lock || attempt == 13 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        }
+    }
+    Err(last_err)
+}
+
 enum SerialIoCmd {
     Write(Vec<u8>),
     SendBreak(u64),
@@ -102,16 +130,30 @@ pub struct SerialPortTransport {
     start_time: Instant,
 }
 
+fn is_serial_port_present(port_name: &str) -> bool {
+    let target = port_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    serialport::available_ports()
+        .map(|ports| ports.iter().any(|p| p.port_name.trim().eq_ignore_ascii_case(target)))
+        .unwrap_or(true)
+}
+
 impl SerialPortTransport {
     pub fn open(cfg: &SerialOpenConfig) -> Result<Self, String> {
-        let mut port = open_configured_serial_port(cfg, 12)?;
+        let mut port = open_configured_serial_port_with_retry(cfg, 12)?;
         let (data_tx, data_rx) = mpsc::unbounded_channel::<io::Result<Vec<u8>>>();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SerialIoCmd>();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_worker = Arc::clone(&alive);
+        let port_name_watch = cfg.port_name.clone();
+        let existed_in_enum = is_serial_port_present(&port_name_watch);
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
+            let mut last_health_check = Instant::now();
+            let mut last_enum_check = Instant::now();
             while alive_worker.load(Ordering::SeqCst) {
                 // 1. Drain all queued outbound write/control commands first
                 while let Ok(cmd) = cmd_rx.try_recv() {
@@ -147,6 +189,8 @@ impl SerialPortTransport {
                 // 2. Perform bounded non-blocking/short-timeout read
                 match port.read(&mut buf) {
                     Ok(n) if n > 0 => {
+                        last_health_check = Instant::now();
+                        last_enum_check = Instant::now();
                         if data_tx.send(Ok(buf[..n].to_vec())).is_err() {
                             break;
                         }
@@ -158,6 +202,28 @@ impl SerialPortTransport {
                             || e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => {
                         let _ = data_tx.send(Err(e));
+                        break;
+                    }
+                }
+
+                // 3. Proactive USB-UART surprise-removal detection while idle
+                if last_health_check.elapsed() >= Duration::from_millis(600) {
+                    last_health_check = Instant::now();
+                    if let Err(e) = port.bytes_to_read() {
+                        let _ = data_tx.send(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            format!("Serial port '{}' disconnected: {}", port_name_watch, e),
+                        )));
+                        break;
+                    }
+                }
+                if existed_in_enum && last_enum_check.elapsed() >= Duration::from_millis(1200) {
+                    last_enum_check = Instant::now();
+                    if !is_serial_port_present(&port_name_watch) {
+                        let _ = data_tx.send(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            format!("Serial port '{}' disconnected (device removed)", port_name_watch),
+                        )));
                         break;
                     }
                 }
@@ -368,8 +434,9 @@ impl RawSerialManager {
         cfg: SerialOpenConfig,
     ) -> Result<(), String> {
         self.close(&id);
+        self.close_by_port(&cfg.port_name);
 
-        let mut port = open_configured_serial_port(&cfg, 12)?;
+        let mut port = open_configured_serial_port_with_retry(&cfg, 12)?;
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SerialIoCmd>();
         let (broadcast_tx, _) = tokio::sync::broadcast::channel::<String>(256);
         let broadcast_worker = broadcast_tx.clone();
@@ -381,6 +448,8 @@ impl RawSerialManager {
         let data_event = format!("pty-data-{}", id);
         let exit_event = format!("pty-exit-{}", id);
         let id_worker = id.clone();
+        let port_name_watch = cfg.port_name.clone();
+        let existed_in_enum = is_serial_port_present(&port_name_watch);
 
         // Emit serial connection banner so user immediately sees UART link parameters
         let parity_short = match cfg.parity.to_lowercase().as_str() {
@@ -403,6 +472,8 @@ impl RawSerialManager {
             let mut buf = [0u8; 4096];
             let mut carry: Vec<u8> = Vec::new();
             let mut exit_code: i32 = 0;
+            let mut last_health_check = Instant::now();
+            let mut last_enum_check = Instant::now();
 
             while alive_worker.load(Ordering::SeqCst) {
                 while let Ok(cmd) = cmd_rx.try_recv() {
@@ -441,6 +512,8 @@ impl RawSerialManager {
 
                 match port.read(&mut buf) {
                     Ok(n) if n > 0 => {
+                        last_health_check = Instant::now();
+                        last_enum_check = Instant::now();
                         carry.extend_from_slice(&buf[..n]);
                         let valid_up_to = match std::str::from_utf8(&carry) {
                             Ok(_) => carry.len(),
@@ -469,12 +542,34 @@ impl RawSerialManager {
                         break;
                     }
                 }
+
+                if last_health_check.elapsed() >= Duration::from_millis(600) {
+                    last_health_check = Instant::now();
+                    if port.bytes_to_read().is_err() {
+                        exit_code = 1;
+                        break;
+                    }
+                }
+                if existed_in_enum && last_enum_check.elapsed() >= Duration::from_millis(1200) {
+                    last_enum_check = Instant::now();
+                    if !is_serial_port_present(&port_name_watch) {
+                        exit_code = 1;
+                        break;
+                    }
+                }
             }
 
             if !carry.is_empty() {
                 let tail = String::from_utf8_lossy(&carry).to_string();
                 let _ = broadcast_worker.send(tail.clone());
                 let _ = app.emit(&data_event, tail);
+            }
+            if exit_code != 0 {
+                let notice = format!(
+                    "\r\n\x1b[31m[SERIAL DISCONNECTED] {} removed or connection lost\x1b[0m\r\n",
+                    port_name_watch
+                );
+                let _ = app.emit(&data_event, notice);
             }
             alive_worker.store(false, Ordering::SeqCst);
             let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -649,6 +744,25 @@ impl RawSerialManager {
         if let Some(handle) = guard.remove(id) {
             handle.alive.store(false, Ordering::SeqCst);
             let _ = handle.tx.send(SerialIoCmd::Close);
+        }
+    }
+
+    pub fn close_by_port(&self, port_name: &str) {
+        let target = port_name.trim();
+        if target.is_empty() {
+            return;
+        }
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let matching_ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, h)| h.port_name.trim().eq_ignore_ascii_case(target))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in matching_ids {
+            if let Some(handle) = guard.remove(&id) {
+                handle.alive.store(false, Ordering::SeqCst);
+                let _ = handle.tx.send(SerialIoCmd::Close);
+            }
         }
     }
 }

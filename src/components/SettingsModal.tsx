@@ -113,6 +113,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [formData, setFormData] = useState<AiConfig>({ ...config });
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
   const [testResult, setTestResult] = useState<string>('');
+  const [presetCategory, setPresetCategory] = useState<'all' | 'cn' | 'global' | 'local'>('all');
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [fetchingModels, setFetchingModels] = useState<boolean>(false);
+  const [fetchModelsError, setFetchModelsError] = useState<string | null>(null);
+  const [modelFilter, setModelFilter] = useState<string>('');
   const [showPromptDetails, setShowPromptDetails] = useState(false);
   const [rightClickAction, setRightClickAction] = useState<'smart' | 'paste' | 'menu'>('smart');
 
@@ -261,9 +266,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!isOpen) return null;
 
-  const presets = [
+  const isLocalKeylessUrl = (url: string) => {
+    const lower = (url || '').trim().toLowerCase();
+    return (
+      lower.includes('localhost') ||
+      lower.includes('127.0.0.1') ||
+      lower.includes('[::1]') ||
+      lower.includes(':11434') ||
+      lower.includes(':1234') ||
+      lower.includes(':8000')
+    );
+  };
+
+  const presets: {
+    id: string;
+    category: 'cn' | 'global' | 'local';
+    name: string;
+    baseUrl: string;
+    model: string;
+    desc: string;
+  }[] = [
+    // China Domestic Mainstream
     {
       id: 'deepseek',
+      category: 'cn',
       name: t('preset_deepseek_name'),
       baseUrl: 'https://api.deepseek.com/v1',
       model: 'deepseek-chat',
@@ -271,33 +297,148 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
     {
       id: 'qwen',
+      category: 'cn',
       name: t('preset_qwen_name'),
       baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
       model: 'qwen-plus',
       desc: t('preset_qwen_desc'),
     },
     {
+      id: 'zhipu',
+      category: 'cn',
+      name: t('preset_zhipu_name'),
+      baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+      model: 'glm-4-plus',
+      desc: t('preset_zhipu_desc'),
+    },
+    {
+      id: 'kimi',
+      category: 'cn',
+      name: t('preset_kimi_name'),
+      baseUrl: 'https://api.moonshot.cn/v1',
+      model: 'kimi-k2-0711-preview',
+      desc: t('preset_kimi_desc'),
+    },
+    {
+      id: 'doubao',
+      category: 'cn',
+      name: t('preset_doubao_name'),
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+      model: 'doubao-seed-1-6-250615',
+      desc: t('preset_doubao_desc'),
+    },
+    {
+      id: 'siliconflow',
+      category: 'cn',
+      name: t('preset_siliconflow_name'),
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      model: 'deepseek-ai/DeepSeek-V3',
+      desc: t('preset_siliconflow_desc'),
+    },
+    {
+      id: 'hunyuan',
+      category: 'cn',
+      name: t('preset_hunyuan_name'),
+      baseUrl: 'https://api.hunyuan.cloud.tencent.com/v1',
+      model: 'hunyuan-turbos-latest',
+      desc: t('preset_hunyuan_desc'),
+    },
+    {
+      id: 'minimax',
+      category: 'cn',
+      name: t('preset_minimax_name'),
+      baseUrl: 'https://api.minimaxi.com/v1',
+      model: 'MiniMax-Text-01',
+      desc: t('preset_minimax_desc'),
+    },
+    {
+      id: 'qianfan',
+      category: 'cn',
+      name: t('preset_qianfan_name'),
+      baseUrl: 'https://qianfan.baidubce.com/v2',
+      model: 'ernie-4.5-turbo-128k',
+      desc: t('preset_qianfan_desc'),
+    },
+    // Global & Gateways
+    {
       id: 'openai',
+      category: 'global',
       name: t('preset_openai_name'),
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
       desc: t('preset_openai_desc'),
     },
     {
+      id: 'anthropic',
+      category: 'global',
+      name: t('preset_anthropic_name'),
+      baseUrl: 'https://api.anthropic.com/v1',
+      model: 'claude-sonnet-4-5',
+      desc: t('preset_anthropic_desc'),
+    },
+    {
+      id: 'gemini',
+      category: 'global',
+      name: t('preset_gemini_name'),
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-2.5-flash',
+      desc: t('preset_gemini_desc'),
+    },
+    {
+      id: 'openrouter',
+      category: 'global',
+      name: t('preset_openrouter_name'),
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'anthropic/claude-sonnet-4',
+      desc: t('preset_openrouter_desc'),
+    },
+    {
+      id: 'xai',
+      category: 'global',
+      name: t('preset_xai_name'),
+      baseUrl: 'https://api.x.ai/v1',
+      model: 'grok-3-mini',
+      desc: t('preset_xai_desc'),
+    },
+    {
+      id: 'groq',
+      category: 'global',
+      name: t('preset_groq_name'),
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'llama-3.3-70b-versatile',
+      desc: t('preset_groq_desc'),
+    },
+    // Local Offline & Custom
+    {
       id: 'ollama',
+      category: 'local',
       name: t('preset_ollama_name'),
       baseUrl: 'http://localhost:11434/v1',
       model: 'qwen2.5-coder:7b',
       desc: t('preset_ollama_desc'),
     },
     {
+      id: 'lmstudio',
+      category: 'local',
+      name: t('preset_lmstudio_name'),
+      baseUrl: 'http://127.0.0.1:1234/v1',
+      model: 'local-model',
+      desc: t('preset_lmstudio_desc'),
+    },
+    {
       id: 'custom',
+      category: 'local',
       name: t('preset_custom_name'),
       baseUrl: '',
       model: '',
       desc: t('preset_custom_desc'),
     },
   ];
+
+  const visiblePresets =
+    presetCategory === 'all'
+      ? presets
+      : presets.filter((p) => p.category === presetCategory);
 
   const applyPreset = (preset: (typeof presets)[0]) => {
     setFormData((prev) => ({
@@ -306,10 +447,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       model: preset.model,
     }));
     setTestStatus('idle');
+    setFetchedModels([]);
+    setFetchModelsError(null);
+    setModelFilter('');
+  };
+
+  const handleFetchModels = async () => {
+    if (!formData.apiKey && !isLocalKeylessUrl(formData.baseUrl)) {
+      setFetchModelsError(t('api_test_need_key'));
+      return;
+    }
+    setFetchingModels(true);
+    setFetchModelsError(null);
+    try {
+      const list = await invoke<string[]>('fetch_ai_models', {
+        apiKey: formData.apiKey || '',
+        baseUrl: formData.baseUrl || null,
+      });
+      setFetchedModels(list || []);
+      setModelFilter('');
+    } catch (err: unknown) {
+      setFetchedModels([]);
+      setFetchModelsError(String(err));
+    } finally {
+      setFetchingModels(false);
+    }
   };
 
   const handleTestConnection = async () => {
-    if (!formData.apiKey && !formData.baseUrl.includes('localhost') && !formData.baseUrl.includes('11434')) {
+    if (!formData.apiKey && !isLocalKeylessUrl(formData.baseUrl)) {
       setTestStatus('error');
       setTestResult(t('api_test_need_key'));
       return;
@@ -634,18 +800,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* ==================== Tab 1: AI Provider ==================== */}
           {activeTab === 'provider' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
-              {/* Quick Presets */}
-              <div>
-                <label className="text-xs font-medium text-slate-400 mb-2 block">{t('ai_model_select')}</label>
-                <div className="grid grid-cols-3 gap-2">
-                  {presets.map((preset) => {
+              {/* Quick Presets with Category Tabs */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-medium text-slate-400">{t('ai_model_select')}</label>
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        ['all', t('preset_cat_all')],
+                        ['cn', t('preset_cat_cn')],
+                        ['global', t('preset_cat_global')],
+                        ['local', t('preset_cat_local')],
+                      ] as const
+                    ).map(([catId, catLabel]) => (
+                      <button
+                        key={catId}
+                        type="button"
+                        onClick={() => setPresetCategory(catId)}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-medium border transition-colors cursor-pointer ${
+                          presetCategory === catId
+                            ? 'bg-indigo-600/25 border-indigo-500/70 text-indigo-300'
+                            : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {catLabel}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 max-h-48 overflow-y-auto pr-1 custom-scrollbar">
+                  {visiblePresets.map((preset) => {
+                    const normalizedCurrent = formData.baseUrl.trim().replace(/\/+$/, '');
                     const isSelected =
-                      (preset.baseUrl && formData.baseUrl === preset.baseUrl) ||
-                      (preset.id === 'custom' && !presets.slice(0, 4).some((p) => p.baseUrl === formData.baseUrl));
+                      (preset.baseUrl && normalizedCurrent === preset.baseUrl.replace(/\/+$/, '')) ||
+                      (preset.id === 'custom' &&
+                        !presets
+                          .filter((p) => p.id !== 'custom')
+                          .some((p) => p.baseUrl.replace(/\/+$/, '') === normalizedCurrent));
                     return (
                       <button
                         type="button"
-                        key={preset.name}
+                        key={preset.id}
                         onClick={() => applyPreset(preset)}
                         className={`px-2.5 py-2 rounded-lg text-xs font-medium text-left border transition-all flex flex-col justify-between cursor-pointer ${
                           isSelected
@@ -682,12 +877,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </p>
               </div>
 
-              {/* Model Name */}
+              {/* Model Name + Fetch Available Models */}
               <div>
-                <label className="text-xs font-medium text-slate-300 mb-1 flex items-center gap-1.5">
-                  <Cpu className="w-3.5 h-3.5 text-slate-400" />
-                  {t('api_model_name')}
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+                    <Cpu className="w-3.5 h-3.5 text-slate-400" />
+                    {t('api_model_name')}
+                  </label>
+                  <button
+                    type="button"
+                    disabled={fetchingModels}
+                    onClick={handleFetchModels}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-[11px] text-sky-300 transition-colors cursor-pointer"
+                  >
+                    {fetchingModels ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3 h-3" />
+                    )}
+                    <span>{fetchingModels ? t('ai_fetching_models') : t('ai_fetch_models')}</span>
+                  </button>
+                </div>
                 <input
                   type="text"
                   value={formData.model}
@@ -695,9 +905,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     setFormData({ ...formData, model: e.target.value });
                     setTestStatus('idle');
                   }}
-                  placeholder="gpt-4o-mini / deepseek-chat / qwen-plus"
+                  placeholder="gpt-4o-mini / deepseek-chat / claude-sonnet-4-5 / glm-4-plus"
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
+                {fetchModelsError && (
+                  <p className="text-[11px] text-rose-400 mt-1 break-all">{fetchModelsError}</p>
+                )}
+                {fetchedModels.length > 0 && (
+                  <div className="mt-2 p-2.5 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] text-emerald-300 font-medium">
+                        {t('ai_models_loaded', { count: fetchedModels.length })}
+                      </span>
+                      <input
+                        type="text"
+                        value={modelFilter}
+                        onChange={(e) => setModelFilter(e.target.value)}
+                        placeholder={t('ai_models_filter_placeholder')}
+                        className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-[11px] font-mono text-slate-200 focus:outline-none focus:border-indigo-500 w-44"
+                      />
+                    </div>
+                    <div className="flex flex-wrap gap-1 max-h-32 overflow-y-auto custom-scrollbar">
+                      {fetchedModels
+                        .filter(
+                          (m) =>
+                            !modelFilter.trim() ||
+                            m.toLowerCase().includes(modelFilter.trim().toLowerCase())
+                        )
+                        .slice(0, 120)
+                        .map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => {
+                              setFormData((prev) => ({ ...prev, model: m }));
+                              setTestStatus('idle');
+                            }}
+                            className={`px-2 py-0.5 rounded-md font-mono text-[10px] border transition-colors cursor-pointer ${
+                              formData.model === m
+                                ? 'bg-indigo-600 text-white border-indigo-500'
+                                : 'bg-slate-900 hover:bg-slate-800 border-slate-700/80 text-slate-300'
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* API Key */}

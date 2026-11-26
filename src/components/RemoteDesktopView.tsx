@@ -35,6 +35,7 @@ interface RemoteDesktopViewProps {
   session: Session;
   aiConfig: AiConfig;
   isActive?: boolean;
+  isSplitMode?: boolean;
   onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
   onOpenCopilot?: () => void;
 }
@@ -166,6 +167,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   session,
   aiConfig,
   isActive = true,
+  isSplitMode = false,
   onUpdateSessionStatus,
   onOpenCopilot,
 }) => {
@@ -176,6 +178,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const vncContainerRef = useRef<HTMLDivElement>(null);
   const buttonMaskRef = useRef<number>(0);
+  const [vncViewportSize, setVncViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [vncConnected, setVncConnected] = useState<boolean>(false);
   const [vncConnecting, setVncConnecting] = useState<boolean>(false);
   const [vncInfo, setVncInfo] = useState<VncInitPayload | null>(null);
@@ -183,6 +186,9 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const [vncScaleMode, setVncScaleMode] = useState<'fit' | 'actual'>(session.vncScaling || 'fit');
   const [vncViewOnly, setVncViewOnly] = useState<boolean>(Boolean(session.vncViewOnly));
   const [clipboardBanner, setClipboardBanner] = useState<string | null>(null);
+  const [rdpCapturing, setRdpCapturing] = useState<boolean>(false);
+  const [rdpSaveDialogOpen, setRdpSaveDialogOpen] = useState<boolean>(false);
+  const [rdpToast, setRdpToast] = useState<string | null>(null);
 
   // Hybrid Render Mode & Local RFC 6455 WS-to-TCP Bridge state (RDP & SPICE)
   const [hybridMode, setHybridMode] = useState<'native' | 'web'>(
@@ -420,8 +426,9 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const measureRdpBounds = useCallback(() => {
     const el = rdpViewportRef.current;
     const dpr = window.devicePixelRatio || 1;
+    const scale_factor = Math.round(dpr * 100);
     if (!el) {
-      return { x: 0, y: 0, width: 0, height: 0 };
+      return { x: 0, y: 0, width: 0, height: 0, scale_factor };
     }
     const rect = el.getBoundingClientRect();
     return {
@@ -429,6 +436,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       y: Math.round(rect.top * dpr),
       width: Math.max(0, Math.round(rect.width * dpr)),
       height: Math.max(0, Math.round(rect.height * dpr)),
+      scale_factor,
     };
   }, []);
 
@@ -562,14 +570,37 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }
   }, [session.id, session.type, session.connectNonce, rdpRuntimeMode]);
 
+  // Track VNC container dimensions so 'fit' mode scales both up and down with pixel-exact pointer mapping
+  useEffect(() => {
+    if (session.type !== 'vnc') return;
+    const el = vncContainerRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      setVncViewportSize({ w: Math.floor(rect.width), h: Math.floor(rect.height) });
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    window.addEventListener('resize', updateSize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', updateSize);
+    };
+  }, [session.type]);
+
   // Keep native Win32 RDP child HWND synchronized with viewport rect, tab focus, sidebar/copilot resize, and modals
   useEffect(() => {
     if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded') return;
-    const syncBounds = () => {
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    let connectedSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const pushBounds = (applyDisplay: boolean, forceDisplay = false) => {
       const bounds = measureRdpBounds();
       const visible =
         isActive &&
         !isModalObscured &&
+        !rdpSaveDialogOpen &&
         (rdpEmbeddedState === 'connected' || rdpEmbeddedState === 'connecting') &&
         bounds.width >= 40 &&
         bounds.height >= 40;
@@ -577,20 +608,128 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         sessionId: session.id,
         bounds,
         visible,
+        applyDisplay,
+        forceDisplay,
       }).catch(() => {});
     };
 
+    const syncBounds = () => {
+      pushBounds(false, false);
+      if (settleTimer) clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
+        pushBounds(true, false);
+      }, 260);
+    };
+
     syncBounds();
+    if (rdpEmbeddedState === 'connected' && isActive && !isModalObscured && !rdpSaveDialogOpen) {
+      connectedSyncTimer = setTimeout(() => {
+        pushBounds(true, false);
+      }, 450);
+    }
+
     const ro = new ResizeObserver(syncBounds);
     if (rdpViewportRef.current) {
       ro.observe(rdpViewportRef.current);
     }
+    ro.observe(document.documentElement);
     window.addEventListener('resize', syncBounds);
+    window.addEventListener('transitionend', syncBounds);
     return () => {
+      if (settleTimer) clearTimeout(settleTimer);
+      if (connectedSyncTimer) clearTimeout(connectedSyncTimer);
       ro.disconnect();
       window.removeEventListener('resize', syncBounds);
+      window.removeEventListener('transitionend', syncBounds);
     };
-  }, [session.id, session.type, rdpRuntimeMode, isActive, isModalObscured, rdpEmbeddedState, measureRdpBounds]);
+  }, [session.id, session.type, rdpRuntimeMode, isActive, isModalObscured, rdpSaveDialogOpen, rdpEmbeddedState, measureRdpBounds]);
+
+  const handleFitRdpDisplay = useCallback(() => {
+    if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded') return;
+    const bounds = measureRdpBounds();
+    const visible =
+      isActive &&
+      !isModalObscured &&
+      !rdpSaveDialogOpen &&
+      (rdpEmbeddedState === 'connected' || rdpEmbeddedState === 'connecting') &&
+      bounds.width >= 40 &&
+      bounds.height >= 40;
+    invoke('update_embedded_rdp_bounds', {
+      sessionId: session.id,
+      bounds,
+      visible,
+      applyDisplay: true,
+      forceDisplay: true,
+    }).catch(() => {});
+  }, [session.id, session.type, rdpRuntimeMode, isActive, isModalObscured, rdpSaveDialogOpen, rdpEmbeddedState, measureRdpBounds]);
+
+  const handleRdpScreenshot = useCallback(async () => {
+    if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded' || rdpCapturing) return;
+    setRdpCapturing(true);
+    try {
+      // Capture live RDP surface BEFORE opening native OS Save File dialog
+      const dataUrl = await invoke<string>('capture_embedded_rdp_screenshot', {
+        sessionId: session.id,
+      });
+      const safeHost = (session.host || 'remote').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      const defaultName = `rdp_${safeHost}_${stamp}.png`;
+
+      // Temporarily pause the owned Win32 RDP popup so the Save As dialog is never obscured
+      setRdpSaveDialogOpen(true);
+      try {
+        const savedPath = await invoke<string | null>('save_base64_image_with_dialog', {
+          defaultName,
+          dataUrl,
+          title: t('screenshot_save_title'),
+        });
+        if (savedPath) {
+          setRdpToast(t('screenshot_saved_toast', { path: savedPath }));
+          setTimeout(() => setRdpToast(null), 3500);
+        }
+      } finally {
+        setRdpSaveDialogOpen(false);
+      }
+    } catch (err: any) {
+      setRdpEmbeddedError(String(err));
+    } finally {
+      setRdpCapturing(false);
+    }
+  }, [session.id, session.type, session.host, rdpRuntimeMode, rdpCapturing, t]);
+
+  const handleRdpAskAiWithScreen = useCallback(async () => {
+    if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded' || rdpCapturing) return;
+    setRdpCapturing(true);
+    try {
+      const dataUrl = await invoke<string>('capture_embedded_rdp_screenshot', {
+        sessionId: session.id,
+      });
+      const att: AiAttachment = {
+        id: `rdp-snap-${Date.now()}`,
+        name: `rdp_${session.host || 'desktop'}_${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`,
+        kind: 'image',
+        content: dataUrl,
+        sizeBytes: Math.round((dataUrl.length * 3) / 4),
+        mimeType: 'image/png',
+      };
+      onOpenCopilot?.();
+      setTimeout(() => {
+        window.dispatchEvent(
+          new CustomEvent('aiterminal-copilot-ask', {
+            detail: {
+              prompt: t('vnc_ask_ai_default_prompt'),
+              attachment: att,
+              autoSend: false,
+            },
+          })
+        );
+      }, 120);
+    } catch (err: any) {
+      setRdpEmbeddedError(String(err));
+    } finally {
+      setRdpCapturing(false);
+    }
+  }, [session.id, session.type, session.host, rdpRuntimeMode, rdpCapturing, onOpenCopilot, t]);
 
   // Poll embedded RDP connection state so remote logoff/disconnect updates tab status cleanly
   useEffect(() => {
@@ -767,16 +906,25 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }
   };
 
-  const handleSaveScreenshot = () => {
+  const handleSaveScreenshot = async () => {
     const cvs = canvasRef.current;
     if (!cvs) return;
-    const url = cvs.toDataURL('image/png');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `vnc_${session.host || 'remote'}_${Date.now()}.png`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    try {
+      const dataUrl = cvs.toDataURL('image/png');
+      const safeHost = (session.host || 'remote').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      const savedPath = await invoke<string | null>('save_base64_image_with_dialog', {
+        defaultName: `vnc_${safeHost}_${stamp}.png`,
+        dataUrl,
+        title: t('screenshot_save_title'),
+      });
+      if (savedPath) {
+        setClipboardBanner(t('screenshot_saved_toast', { path: savedPath }));
+        setTimeout(() => setClipboardBanner(null), 3500);
+      }
+    } catch (err: any) {
+      setVncError(String(err));
+    }
   };
 
   const handleAskAiWithScreen = () => {
@@ -1085,11 +1233,11 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 flex-shrink-0">
+          <div className="flex items-center gap-1 flex-shrink-0">
             <button
               type="button"
               onClick={() => setVncViewOnly((v) => !v)}
-              className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] cursor-pointer transition-colors ${
+              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer transition-colors whitespace-nowrap ${
                 vncViewOnly
                   ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
                   : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
@@ -1102,51 +1250,55 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             <button
               type="button"
               onClick={() => setVncScaleMode((m) => (m === 'fit' ? 'actual' : 'fit'))}
-              className="flex items-center gap-1 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-[11px] cursor-pointer"
+              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              title={vncScaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}
             >
               {vncScaleMode === 'fit' ? <Maximize2 className="w-3 h-3" /> : <Minimize2 className="w-3 h-3" />}
-              <span>{vncScaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}</span>
+              {!isSplitMode && <span>{vncScaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}</span>}
             </button>
 
             <button
               type="button"
               onClick={handleSendCtrlAltDel}
               disabled={!vncConnected || vncViewOnly}
-              className="flex items-center gap-1 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-rose-300 text-[11px] cursor-pointer"
+              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-rose-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              title={t('vnc_send_cad')}
             >
               <Keyboard className="w-3 h-3" />
-              <span>{t('vnc_send_cad')}</span>
+              {!isSplitMode && <span>{t('vnc_send_cad')}</span>}
             </button>
 
             <button
               type="button"
               onClick={handleSyncClipboardToRemote}
               disabled={!vncConnected || vncViewOnly}
-              className="flex items-center gap-1 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] cursor-pointer"
+              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              title={t('vnc_clipboard_sync')}
             >
               <Clipboard className="w-3 h-3" />
-              <span>{t('vnc_clipboard_sync')}</span>
+              {!isSplitMode && <span>{t('vnc_clipboard_sync')}</span>}
             </button>
 
             <button
               type="button"
               onClick={handleSaveScreenshot}
               disabled={!vncConnected}
-              className="flex items-center gap-1 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] cursor-pointer"
+              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              title={t('vnc_screenshot')}
             >
               <Camera className="w-3 h-3" />
-              <span>{t('vnc_screenshot')}</span>
+              {!isSplitMode && <span>{t('vnc_screenshot')}</span>}
             </button>
 
             <button
               type="button"
               onClick={handleAskAiWithScreen}
               disabled={!vncConnected}
-              className="flex items-center gap-1 px-2.5 py-1 rounded bg-gradient-to-r from-indigo-600/30 to-sky-600/30 hover:from-indigo-600/50 hover:to-sky-600/50 disabled:opacity-40 border border-indigo-500/50 text-indigo-200 text-[11px] font-medium cursor-pointer"
+              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-gradient-to-r from-indigo-600/30 to-sky-600/30 hover:from-indigo-600/50 hover:to-sky-600/50 disabled:opacity-40 border border-indigo-500/50 text-indigo-200 text-[11px] font-medium cursor-pointer whitespace-nowrap`}
               title={t('vnc_ask_ai_screen_tip')}
             >
               <Bot className="w-3.5 h-3.5 text-sky-300" />
-              <span>{t('vnc_ask_ai_screen')}</span>
+              {!isSplitMode && <span>{t('vnc_ask_ai_screen')}</span>}
             </button>
 
             <button
@@ -1168,7 +1320,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                   port: session.port || 5900,
                 }).catch((e) => setVncError(String(e)))
               }
-              className="flex items-center gap-1 px-2 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 text-[11px] cursor-pointer"
+              className="flex items-center gap-1 px-1.5 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 text-[11px] cursor-pointer"
               title={t('vnc_external_viewer')}
             >
               <ExternalLink className="w-3 h-3" />
@@ -1177,21 +1329,41 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         </div>
 
         {/* Interactive Framebuffer Viewport */}
-        <div className="flex-1 relative flex items-center justify-center overflow-auto bg-[#070a12] p-2">
-          <canvas
-            ref={canvasRef}
-            tabIndex={0}
-            onContextMenu={(e) => e.preventDefault()}
-            onMouseDown={handleVncMouseDown}
-            onMouseUp={handleVncMouseUp}
-            onMouseMove={handleVncMouseMove}
-            onWheel={handleVncWheel}
-            onKeyDown={handleVncKeyDown}
-            onKeyUp={handleVncKeyUp}
-            className={`outline-none shadow-2xl border border-slate-800/80 bg-black ${
-              vncScaleMode === 'fit' ? 'max-w-full max-h-full object-contain' : ''
-            } ${!vncConnected ? 'hidden' : 'cursor-crosshair'}`}
-          />
+        <div
+          ref={vncContainerRef}
+          className="flex-1 relative flex items-center justify-center overflow-auto bg-[#070a12] p-2"
+        >
+          {(() => {
+            const fbW = vncInfo?.width || canvasRef.current?.width || 0;
+            const fbH = vncInfo?.height || canvasRef.current?.height || 0;
+            let fitStyle: React.CSSProperties | undefined;
+            if (vncScaleMode === 'fit' && fbW > 0 && fbH > 0 && vncViewportSize.w > 32 && vncViewportSize.h > 32) {
+              const availW = Math.max(1, vncViewportSize.w - 16);
+              const availH = Math.max(1, vncViewportSize.h - 16);
+              const scale = Math.min(availW / fbW, availH / fbH);
+              fitStyle = {
+                width: `${Math.max(1, Math.floor(fbW * scale))}px`,
+                height: `${Math.max(1, Math.floor(fbH * scale))}px`,
+              };
+            }
+            return (
+              <canvas
+                ref={canvasRef}
+                tabIndex={0}
+                style={fitStyle}
+                onContextMenu={(e) => e.preventDefault()}
+                onMouseDown={handleVncMouseDown}
+                onMouseUp={handleVncMouseUp}
+                onMouseMove={handleVncMouseMove}
+                onWheel={handleVncWheel}
+                onKeyDown={handleVncKeyDown}
+                onKeyUp={handleVncKeyUp}
+                className={`outline-none shadow-2xl border border-slate-800/80 bg-black ${
+                  vncScaleMode === 'fit' && !fitStyle ? 'max-w-full max-h-full' : ''
+                } ${!vncConnected ? 'hidden' : 'cursor-crosshair'}`}
+              />
+            );
+          })()}
 
           {vncConnecting && (
             <div className="flex flex-col items-center gap-3 text-slate-300">
@@ -1269,21 +1441,34 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         style={{ backgroundColor: theme.terminal.background || '#090d16' }}
       >
         {/* Slim MobaXterm-style RDP Action Bar */}
-        <div className="h-9 px-3 border-b border-slate-800/90 bg-[#0a0f1c] flex items-center justify-between gap-2 text-xs shrink-0 select-none">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="h-9 px-2.5 border-b border-slate-800/90 bg-[#0a0f1c] flex items-center justify-between gap-2 text-xs shrink-0 select-none overflow-hidden">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
             <Monitor className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-            <span className="font-mono text-slate-200 truncate">
+            <span
+              className="font-mono text-slate-200 truncate min-w-0"
+              title={`${session.user ? `${session.user}@` : ''}${hostDisplay}:${portDisplay}`}
+            >
               {session.user ? `${session.user}@` : ''}
               {hostDisplay}:{portDisplay}
             </span>
-            {session.jumpHost && (
-              <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-[10px] text-indigo-300 font-mono truncate max-w-[140px]">
+            {!isSplitMode && session.jumpHost && (
+              <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-[10px] text-indigo-300 font-mono truncate max-w-[120px] shrink-0">
                 via {session.jumpHost}
               </span>
             )}
             <span
-              title={rdpEmbeddedEngine || undefined}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium border ${
+              title={`${
+                isConnectedNow
+                  ? rdpRuntimeMode === 'embedded'
+                    ? t('rdp_embedded_connected')
+                    : activeExternalClient || ''
+                  : isConnectingNow
+                  ? t('rdp_embedded_connecting')
+                  : t('rdp_embedded_disconnected')
+              }${rdpEmbeddedEngine ? ` · ${rdpEmbeddedEngine}` : ''}`}
+              className={`inline-flex items-center gap-1 ${
+                isSplitMode ? 'px-1.5 py-1' : 'px-2 py-0.5'
+              } rounded text-[10px] font-medium border shrink-0 whitespace-nowrap ${
                 isConnectedNow
                   ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
                   : isConnectingNow
@@ -1292,7 +1477,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
               }`}
             >
               <span
-                className={`w-1.5 h-1.5 rounded-full ${
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                   isConnectedNow
                     ? 'bg-emerald-400'
                     : isConnectingNow
@@ -1300,19 +1485,68 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                     : 'bg-slate-500'
                 }`}
               />
-              <span>
-                {isConnectedNow
-                  ? rdpRuntimeMode === 'embedded'
-                    ? t('rdp_embedded_connected')
-                    : activeExternalClient
-                  : isConnectingNow
-                  ? t('rdp_embedded_connecting')
-                  : t('rdp_embedded_disconnected')}
-              </span>
+              {!isSplitMode && (
+                <span>
+                  {isConnectedNow
+                    ? rdpRuntimeMode === 'embedded'
+                      ? t('rdp_embedded_connected')
+                      : activeExternalClient
+                    : isConnectingNow
+                    ? t('rdp_embedded_connecting')
+                    : t('rdp_embedded_disconnected')}
+                </span>
+              )}
             </span>
+            {rdpToast && (
+              <span
+                className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] truncate max-w-[180px]"
+                title={rdpToast}
+              >
+                {rdpToast}
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
+            {rdpRuntimeMode === 'embedded' && isConnectedNow && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleFitRdpDisplay}
+                  className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] transition-colors cursor-pointer whitespace-nowrap`}
+                  title={t('rdp_fit_window_tip')}
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  {!isSplitMode && <span>{t('rdp_fit_window')}</span>}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleRdpScreenshot}
+                  disabled={rdpCapturing}
+                  className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700 text-slate-300 text-[11px] transition-colors cursor-pointer"
+                  title={t('vnc_screenshot')}
+                >
+                  <Camera className="w-3 h-3" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleRdpAskAiWithScreen}
+                  disabled={rdpCapturing}
+                  className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-gradient-to-r from-indigo-600/80 to-sky-600/80 hover:from-indigo-500 hover:to-sky-500 disabled:opacity-40 border border-indigo-400/40 text-white text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap`}
+                  title={t('vnc_ask_ai_screen_tip')}
+                >
+                  {rdpCapturing ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  {!isSplitMode && <span>{t('vnc_ask_ai_screen')}</span>}
+                </button>
+              </>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -1323,10 +1557,11 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                 }
               }}
               disabled={isConnectingNow}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] transition-colors cursor-pointer disabled:opacity-50"
+              className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap`}
+              title={t('rdp_reconnect')}
             >
               <RefreshCw className={`w-3 h-3 ${isConnectingNow ? 'animate-spin text-indigo-400' : ''}`} />
-              <span>{t('rdp_reconnect')}</span>
+              {!isSplitMode && <span>{t('rdp_reconnect')}</span>}
             </button>
 
             {rdpRuntimeMode === 'embedded' ? (
@@ -1336,11 +1571,11 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                   await handleDisconnectEmbeddedRdp();
                   setRdpRuntimeMode('external');
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 text-[11px] transition-colors cursor-pointer"
-                title={t('rdp_mode_external')}
+                className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 text-[11px] transition-colors cursor-pointer whitespace-nowrap`}
+                title={t('rdp_popout_external')}
               >
                 <ExternalLink className="w-3 h-3" />
-                <span>{t('rdp_popout_external')}</span>
+                {!isSplitMode && <span>{t('rdp_popout_external')}</span>}
               </button>
             ) : (
               <button
@@ -1349,17 +1584,18 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                   await handleDisconnectExternal();
                   setRdpRuntimeMode('embedded');
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] transition-colors cursor-pointer"
+                className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] transition-colors cursor-pointer whitespace-nowrap`}
+                title={t('rdp_mode_embedded')}
               >
                 <Monitor className="w-3 h-3" />
-                <span>{t('rdp_mode_embedded')}</span>
+                {!isSplitMode && <span>{t('rdp_mode_embedded')}</span>}
               </button>
             )}
 
             <button
               type="button"
               onClick={handleExportRdpFile}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] transition-colors cursor-pointer"
               title={t('rdp_export_profile')}
             >
               <Download className="w-3 h-3" />
@@ -1375,10 +1611,11 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                     handleDisconnectExternal();
                   }
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-[11px] transition-colors cursor-pointer"
+                className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-[11px] transition-colors cursor-pointer whitespace-nowrap`}
+                title={t('rdp_disconnect')}
               >
                 <PowerOff className="w-3 h-3" />
-                <span>{t('rdp_disconnect')}</span>
+                {!isSplitMode && <span>{t('rdp_disconnect')}</span>}
               </button>
             )}
           </div>
@@ -1521,34 +1758,39 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         className="w-full h-full flex flex-col overflow-hidden"
         style={{ backgroundColor: theme.terminal.background || '#0c1220' }}
       >
-        <div className="h-9 px-3 border-b border-slate-800/90 bg-[#0a0f1c] flex items-center justify-between gap-2 text-xs shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="h-9 px-3 border-b border-slate-800/90 bg-[#0a0f1c] flex items-center justify-between gap-2 text-xs shrink-0 overflow-hidden">
+          <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
             <Globe className="w-3.5 h-3.5 text-sky-400 shrink-0" />
             <span className="font-semibold text-slate-200 truncate">{session.name}</span>
-            <span className="font-mono text-[11px] text-slate-400 truncate max-w-md">
-              {activeWebUrl}
-            </span>
-            {wsBridge && (
-              <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-mono">
+            {!isSplitMode && (
+              <span className="font-mono text-[11px] text-slate-400 truncate max-w-md">
+                {activeWebUrl}
+              </span>
+            )}
+            {!isSplitMode && wsBridge && (
+              <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-mono shrink-0">
                 {wsBridge.ws_url}
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => onOpenCopilot?.()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] cursor-pointer"
+              className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] cursor-pointer whitespace-nowrap`}
+              title={t('copilot_toggle_btn')}
             >
               <Bot className="w-3.5 h-3.5" />
-              <span>{t('copilot_toggle_btn')}</span>
+              {!isSplitMode && <span>{t('copilot_toggle_btn')}</span>}
             </button>
             <button
               type="button"
               onClick={() => setActiveWebUrl('')}
-              className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] cursor-pointer"
+              className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              title={t('edit')}
             >
-              {t('edit')}
+              <Globe className="w-3 h-3" />
+              {!isSplitMode && <span>{t('edit')}</span>}
             </button>
             <button
               type="button"
@@ -1556,9 +1798,11 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                 setHybridMode('native');
                 if (isRdp) setRdpRuntimeMode('embedded');
               }}
-              className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-indigo-300 text-[11px] cursor-pointer"
+              className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-indigo-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              title={t('hybrid_mode_native')}
             >
-              {t('hybrid_mode_native')}
+              <Monitor className="w-3 h-3" />
+              {!isSplitMode && <span>{t('hybrid_mode_native')}</span>}
             </button>
           </div>
         </div>

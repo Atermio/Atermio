@@ -51,13 +51,13 @@ const CORE_CLI_BINARIES = [
 ];
 
 const SWITCH_CLI_VERBS = [
-  'display', 'show', 'interface', 'system-view', 'configure', 'config', 'enable', 'disable',
+  'display', 'show', 'do', 'interface', 'system-view', 'configure', 'config', 'enable', 'disable',
   'vlan', 'port', 'switchport', 'trunk', 'access', 'hybrid', 'undo', 'no', 'quit', 'exit',
   'return', 'end', 'save', 'write', 'copy', 'delete', 'dir', 'more', 'ping', 'tracert',
-  'traceroute', 'telnet', 'ssh', 'ospf', 'bgp', 'stp', 'spanning-tree', 'lldp', 'lacp',
-  'acl', 'arp', 'mac-address', 'dhcp', 'nat', 'vrrp', 'qos', 'snmp-agent', 'ntp-service',
-  'logging', 'info-center', 'hostname', 'sysname', 'description', 'shutdown', 'terminal',
-  'screen-length', 'reset', 'reboot', 'reload', 'version',
+  'traceroute', 'telnet', 'ssh', 'tftp', 'ftp', 'sftp', 'scp', 'ospf', 'bgp', 'stp',
+  'spanning-tree', 'lldp', 'lacp', 'acl', 'arp', 'mac-address', 'dhcp', 'nat', 'vrrp', 'qos',
+  'snmp-agent', 'ntp-service', 'logging', 'info-center', 'hostname', 'sysname', 'description',
+  'shutdown', 'terminal', 'screen-length', 'reset', 'reboot', 'reload', 'version',
 ];
 
 const TOOL_SUBCOMMANDS: Record<string, string[]> = {
@@ -338,9 +338,70 @@ export function suggestCommandFix(
     }
 
     if (hasSwitchError) {
+      // Cisco IOS / Ruijie `do <cmd>` accidentally run in privileged EXEC mode (`Switch#`) instead of config mode
+      const ciscoDoMatch = rawCmd.match(/^do\s+(.+)$/i);
+      if (ciscoDoMatch && ciscoDoMatch[1].trim()) {
+        const stripped = ciscoDoMatch[1].trim();
+        return {
+          correctedCommand: stripped,
+          ruleId: 'switch_cisco_strip_do',
+          reasonKey: 'fix_reason_typo',
+          reasonParams: { from: 'do (config mode)', to: stripped.split(/\s+/)[0] },
+          riskLevel: assessFixRisk(stripped),
+          confidence: 'high',
+        };
+      }
+
+      // Cross-vendor CLI translation when H3C/Huawei command is run on Cisco IOS/RGOS (or vice versa)
+      const h3cTftpMatch = rawCmd.match(/^tftp\s+(\S+)\s+put\s+(\S+)(?:\s+(\S+))?$/i);
+      if (h3cTftpMatch) {
+        const [, ip, src, dst] = h3cTftpMatch;
+        const targetFile = dst || src.split(/[/:]/).pop() || 'running-config.cfg';
+        const ciscoSrc = /startup|saved/i.test(src) ? 'startup-config' : 'running-config';
+        return {
+          correctedCommand: `copy ${ciscoSrc} tftp://${ip}/${targetFile}`,
+          ruleId: 'switch_cross_vendor_tftp',
+          reasonKey: 'fix_reason_typo',
+          reasonParams: { from: 'tftp ... put (H3C/Huawei)', to: 'copy ... tftp:// (Cisco)' },
+          riskLevel: 'safe',
+          confidence: 'high',
+        };
+      }
+      if (/^display\s+current-configuration\b/i.test(rawCmd)) {
+        return {
+          correctedCommand: 'show running-config',
+          ruleId: 'switch_cross_vendor_show_run',
+          reasonKey: 'fix_reason_typo',
+          reasonParams: { from: 'display current-configuration', to: 'show running-config' },
+          riskLevel: 'safe',
+          confidence: 'high',
+        };
+      }
+      if (/^show\s+running-config\b/i.test(rawCmd)) {
+        return {
+          correctedCommand: 'display current-configuration',
+          ruleId: 'switch_cross_vendor_disp_cur',
+          reasonKey: 'fix_reason_typo',
+          reasonParams: { from: 'show running-config', to: 'display current-configuration' },
+          riskLevel: 'safe',
+          confidence: 'high',
+        };
+      }
+      if (/^system-view$/i.test(rawCmd)) {
+        return {
+          correctedCommand: 'configure terminal',
+          ruleId: 'switch_cross_vendor_conf_t',
+          reasonKey: 'fix_reason_typo',
+          reasonParams: { from: 'system-view', to: 'configure terminal' },
+          riskLevel: 'warning',
+          confidence: 'high',
+        };
+      }
+
       const tokens = rawCmd.split(/\s+/);
       const first = tokens[0];
-      const match = findClosestToken(first, SWITCH_CLI_VERBS, 2);
+      const maxDist = first.length <= 4 ? 1 : 2;
+      const match = findClosestToken(first, SWITCH_CLI_VERBS, maxDist);
       if (match) {
         const rest = tokens.slice(1).join(' ');
         const corrected = rest ? `${match.match} ${rest}` : match.match;

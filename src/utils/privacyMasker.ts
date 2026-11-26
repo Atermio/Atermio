@@ -160,6 +160,10 @@ export class PrivacyMasker {
       command: this.restore(suggestion.command),
       explanation: this.restore(suggestion.explanation),
       risk_reason: suggestion.risk_reason ? this.restore(suggestion.risk_reason) : undefined,
+      tool_steps: suggestion.tool_steps?.map((st) => ({
+        ...st,
+        summary: st.summary ? this.restore(st.summary) : st.summary,
+      })),
     };
   }
 

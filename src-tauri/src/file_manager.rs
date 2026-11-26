@@ -2974,6 +2974,53 @@ pub fn save_local_text_file(path: String, content: String) -> Result<String, Str
 }
 
 #[tauri::command]
+pub async fn save_base64_image_with_dialog(
+    default_name: String,
+    data_url: String,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        use base64::Engine;
+        let dialog_title = title.unwrap_or_else(|| "Save Screenshot".to_string());
+        let chosen = pick_local_save_path(
+            Some(default_name),
+            Some(false),
+            Some(dialog_title),
+            Some("PNG Image (*.png)|*.png|All Files (*.*)|*.*".to_string()),
+        )?;
+        let Some(mut target_path) = chosen else {
+            return Ok(None);
+        };
+        if !target_path.to_lowercase().ends_with(".png")
+            && !target_path.to_lowercase().ends_with(".jpg")
+            && !target_path.to_lowercase().ends_with(".jpeg")
+            && !target_path.to_lowercase().ends_with(".webp")
+        {
+            target_path.push_str(".png");
+        }
+        let b64_part = match data_url.split_once(',') {
+            Some((_, tail)) => tail,
+            None => data_url.as_str(),
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64_part.trim())
+            .map_err(|e| format!("Invalid image base64 data: {}", e))?;
+        let p = Path::new(&target_path);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
+            }
+        }
+        std::fs::write(p, &bytes)
+            .map_err(|e| format!("Failed to save screenshot {}: {}", target_path, e))?;
+        Ok(Some(target_path.replace('\\', "/")))
+    })
+    .await
+    .map_err(|e| format!("Save screenshot task failed: {}", e))?
+}
+
+#[tauri::command]
 pub fn read_local_text_file(path: String) -> Result<String, String> {
     let p = Path::new(&path);
     if !p.exists() {

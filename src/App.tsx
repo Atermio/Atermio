@@ -140,6 +140,36 @@ export function App() {
   const [isToolboxOpen, setIsToolboxOpen] = useState(false);
   const [toolboxActiveCount, setToolboxActiveCount] = useState(0);
 
+  // Sync Toolbox active server count on startup and live whenever AI or UI starts/stops a server
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    invoke<{ total_active: number }>('toolbox_get_summary')
+      .then((s) => {
+        if (!disposed && s && typeof s.total_active === 'number') {
+          setToolboxActiveCount(s.total_active);
+        }
+      })
+      .catch(() => {});
+    listen<{ total_active: number }>('toolbox-summary-changed', (ev) => {
+      if (!disposed && ev.payload && typeof ev.payload.total_active === 'number') {
+        setToolboxActiveCount(ev.payload.total_active);
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   // File Manager state (Requirement 1 & 2: left sidebar default, bottom dock when showLocalFiles is true)
   const [isFileManagerOpen, setIsFileManagerOpen] = useState(false);
   const [showLocalFiles, setShowLocalFiles] = useState(false);
@@ -944,6 +974,59 @@ export function App() {
     handleFocusOrAssignSession(newId);
   };
 
+  // Auto-open the built-in X11 Display tab when the first remote X11 window is mapped
+  const prevX11MappedCountRef = useRef<number>(0);
+  const openX11Ref = useRef(handleOpenX11Workbench);
+  openX11Ref.current = handleOpenX11Workbench;
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<{ windows?: { mapped?: boolean }[] }>('x11-frame', (ev) => {
+      if (disposed) return;
+      const mappedCount = (ev.payload?.windows || []).filter((w) => w.mapped).length;
+      const prevCount = prevX11MappedCountRef.current;
+      prevX11MappedCountRef.current = mappedCount;
+      if (prevCount === 0 && mappedCount > 0) {
+        openX11Ref.current();
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Suppress native browser/WebView2 right-click menu ("Back / Reload / Save as / Print / Inspect")
+  // across the desktop app while keeping native editing context menu inside standard inputs & textareas.
+  useEffect(() => {
+    const handleGlobalContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          target.isContentEditable ||
+          Boolean(target.closest('[contenteditable="true"]'))
+        ) {
+          return;
+        }
+      }
+      e.preventDefault();
+    };
+    window.addEventListener('contextmenu', handleGlobalContextMenu);
+    return () => window.removeEventListener('contextmenu', handleGlobalContextMenu);
+  }, []);
+
 
 
   const [aiConfig, setAiConfig] = useState<AiConfig>(() => {
@@ -1601,7 +1684,7 @@ export function App() {
       case 'spice':
         return <Layers className="w-3.5 h-3.5 text-purple-400" />;
       case 'x11':
-        return <AppWindow className="w-3.5 h-3.5 text-fuchsia-400" />;
+        return <AppWindow className="w-3.5 h-3.5 text-sky-400" />;
     }
   };
 
@@ -2023,14 +2106,14 @@ export function App() {
             onClick={handleOpenX11Workbench}
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] border transition-all cursor-pointer shadow-xs ${
               activeSessions.some((s) => s.type === 'x11' && s.id === activeSessionId)
-                ? 'bg-fuchsia-600/30 text-fuchsia-200 border-fuchsia-500/60 font-medium'
+                ? 'bg-sky-600/25 text-sky-200 border-sky-500/55 font-medium'
                 : theme.isLight
-                ? 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200 hover:bg-fuchsia-100'
-                : 'bg-[#0b0f19] text-fuchsia-300 border-fuchsia-500/35 hover:bg-fuchsia-500/15 hover:text-white'
+                ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
+                : 'bg-[#0b0f19] text-sky-300 border-slate-700/80 hover:border-sky-500/50 hover:bg-sky-500/10 hover:text-white'
             }`}
             title={t('x11_topbar_tip')}
           >
-            <AppWindow className="w-3.5 h-3.5 text-fuchsia-400" />
+            <AppWindow className="w-3.5 h-3.5 text-sky-400" />
             <span className="font-medium">{t('x11_topbar_btn')}</span>
           </button>
 
@@ -2528,19 +2611,20 @@ export function App() {
                           : 'bg-[#0b0f19] border-slate-800/80 text-slate-400'
                       }`}
                     >
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
                         <span
-                          className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-semibold ${
+                          className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-semibold whitespace-nowrap shrink-0 ${
                             isFocused ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400'
                           }`}
+                          title={`${t('split_screen')} #${paneIndex + 1}`}
                         >
-                          {t('split_screen')} #{paneIndex + 1}
+                          #{paneIndex + 1}
                         </span>
-                        {getSessionIcon(sess.type)}
+                        <span className="shrink-0">{getSessionIcon(sess.type)}</span>
                         <select
                           value={sess.id}
                           onChange={(e) => handleSwitchPaneSession(paneIndex, e.target.value)}
-                          className="bg-[#090d16] border border-slate-700/80 rounded px-1.5 py-0.5 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-500 max-w-[180px] truncate cursor-pointer"
+                          className="bg-[#090d16] border border-slate-700/80 rounded px-1.5 py-0.5 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-500 min-w-0 flex-1 max-w-[200px] truncate cursor-pointer"
                           title={t('pane_switch_tip')}
                         >
                           <optgroup label={t('active_sessions')}>
@@ -2565,14 +2649,15 @@ export function App() {
                         </select>
                       </div>
 
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1 shrink-0 ml-1">
                         <button
                           type="button"
                           onClick={() => handleCreateLocalSession(paneIndex)}
-                          className="px-1.5 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 text-emerald-400 text-[10px] transition-colors"
+                          className="p-1 rounded bg-slate-800/80 hover:bg-slate-700 text-emerald-400 transition-colors cursor-pointer"
                           title={t('pane_new_local_tip')}
+                          aria-label={t('pane_new_local_tip')}
                         >
-                          +{t('local_terminal')}
+                          <Plus className="w-3 h-3" />
                         </button>
                         <button
                           type="button"
@@ -2580,7 +2665,7 @@ export function App() {
                             setActiveSessionId(sess.id);
                             setSplitLayout('single');
                           }}
-                          className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
+                          className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
                           title={t('terminal_restore_single')}
                         >
                           <Maximize2 className="w-3 h-3" />

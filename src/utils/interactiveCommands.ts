@@ -452,3 +452,88 @@ export function isInteractiveCommand(command: string, sessionType: string): bool
 
   return false;
 }
+
+/**
+ * Detects long-running package manager, container image, or file transfer commands
+ * whose native animated progress bars require a real TTY (`isatty(1) == true`).
+ * Routing manual invocations through InteractiveTerminal renders live colored progress bars
+ * and seamlessly folds the final transcript back into a normal stream block on exit.
+ */
+export function isProgressBarCommand(command: string, sessionType: string): boolean {
+  if (sessionType !== 'ssh' && sessionType !== 'local') return false;
+  const raw = command.trim();
+  if (!raw) return false;
+
+  // Never hijack backgrounded commands (`&`), file redirects (`>`), or piped filters (`| grep`)
+  if (/&\s*$/.test(raw) || /(^|\s)\d?>{1,2}\s*\S/.test(raw)) return false;
+  if (splitPipeline(raw).length > 1) return false;
+
+  // Check each chained segment (`&&` or `;`) so `dnf install -y epel-release && dnf install -y xterm` matches
+  const segments = raw
+    .split(/\s*(?:&&|;)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const seg of segments) {
+    const { prog, rest } = unwrapCommand(seg);
+    if (!prog) continue;
+    const lower = prog.toLowerCase();
+    const trimmedRest = rest.trim();
+
+    // Respect explicit quiet / silent / help / version flags
+    if (/(^|\s)(-q|--quiet|-s|--silent|-h|--help|-V|--version)(\s|$)/.test(` ${trimmedRest}`)) {
+      continue;
+    }
+
+    const tokens = tokenizeArgs(trimmedRest).filter((tok) => !tok.startsWith('-'));
+    const sub = (tokens[0] || '').toLowerCase();
+    const sub2 = (tokens[1] || '').toLowerCase();
+
+    if (/^(dnf|yum|apt|apt-get|zypper|apk|brew|winget|choco|scoop)$/.test(lower)) {
+      if (
+        /^(install|reinstall|update|upgrade|dist-upgrade|full-upgrade|remove|erase|autoremove|makecache|download|groupinstall|add|sync|fetch)$/.test(
+          sub
+        )
+      ) {
+        return true;
+      }
+    }
+    if (lower === 'pacman' && /(^|\s)-[a-zA-Z]*[SU]/.test(` ${trimmedRest}`)) {
+      return true;
+    }
+    if (/^(pip|pip3|uv)$/.test(lower) && /^(install|download|sync|pip)$/.test(sub)) {
+      return true;
+    }
+    if (/^(conda|mamba)$/.test(lower) && /^(install|create|update|upgrade)$/.test(sub)) {
+      return true;
+    }
+    if (/^(npm|pnpm|yarn|bun)$/.test(lower) && /^(i|install|add|up|update|upgrade|ci)$/.test(sub)) {
+      return true;
+    }
+    if (lower === 'cargo' && /^(build|install|update|fetch|check|test|run)$/.test(sub)) {
+      return true;
+    }
+    if (/^(docker|podman|nerdctl|crictl|ctr)$/.test(lower)) {
+      if (/^(pull|push|build|buildx)$/.test(sub)) return true;
+      if (sub === 'compose' && /^(up|pull|build)$/.test(sub2)) return true;
+      if (sub === 'image' && /^(pull|push|build)$/.test(sub2)) return true;
+    }
+    if (lower === 'ollama' && /^(pull|push)$/.test(sub)) {
+      return true;
+    }
+    if (/^(wget|scp|rsync|pv|aria2c|axel)$/.test(lower) && trimmedRest.length > 0) {
+      return true;
+    }
+    if (lower === 'curl' && /(^|\s)(-#|--progress-bar|-o\b|-O\b|--output\b)/.test(` ${trimmedRest}`)) {
+      return true;
+    }
+    if (lower === 'git' && /^(clone|fetch|pull|push)$/.test(sub)) {
+      return true;
+    }
+    if (lower === 'dd' && /status=progress/i.test(trimmedRest)) {
+      return true;
+    }
+  }
+
+  return false;
+}

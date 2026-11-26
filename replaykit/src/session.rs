@@ -238,11 +238,60 @@ struct Active {
     last_progress: u64,
     step_at: u64,
     clear_idx: usize,
+    wake_probes: u8,
+    last_wake_at: u64,
     saw_data: bool,
     echo_done: bool,
     lines: Vec<String>,
     truncated: bool,
     pages: u32,
+}
+
+/// Detects unsolicited console syslog / trap lines emitted asynchronously by Cisco IOS, Ruijie RGOS,
+/// H3C Comware, or Huawei VRP switches (e.g. `*Mar  4 18:21:55.426: %LINEPROTO-5-UPDOWN: ...`,
+/// `%SYS-5-CONFIG_I: ...`, `%%01IFNET/4/LINK_STATE(l): ...`).
+/// Explicitly does NOT match CLI syntax errors such as `% Invalid input detected` (space after `%`).
+fn is_unsolicited_syslog_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    // Huawei / H3C double-percent syslog header (`%%01...`)
+    if t.contains("%%") {
+        return true;
+    }
+    // Cisco IOS / Ruijie RGOS standard `%FACILITY-SEV-MNEMONIC:` (e.g. `%LINEPROTO-5-UPDOWN:`)
+    let bytes = t.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'%' {
+            let rest = &t[i + 1..];
+            if let Some(colon) = rest.find(':') {
+                let tag = &rest[..colon];
+                if !tag.is_empty() && !tag.contains(' ') {
+                    let mut parts = tag.split('-');
+                    if let (Some(fac), Some(sev), Some(mnem)) = (parts.next(), parts.next(), parts.next()) {
+                        if fac.len() >= 2
+                            && fac.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && sev.len() == 1
+                            && sev.chars().all(|c| ('0'..='7').contains(&c))
+                            && mnem.len() >= 2
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // H3C Comware timestamped syslog (`%Jan  1 00:01:23:456 2026 Host IFNET/3/PHY_UPDOWN:`)
+    if (t.starts_with('%') || t.starts_with('#')) && t.contains('/') && t.contains(':') {
+        if let Some(second) = t.chars().nth(1) {
+            if second.is_ascii_alphabetic() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,6 +553,8 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                 last_progress: now,
                 step_at: now,
                 clear_idx: 0,
+                wake_probes: 0,
+                last_wake_at: 0,
                 saw_data: false,
                 echo_done: false,
                 lines: Vec::new(),
@@ -738,6 +789,21 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                     self.want_eval = true; // the device may still be answering the previous step
                     return Ok(());
                 }
+                // If an unsolicited console syslog was printed directly onto the prompt line without
+                // a leading CR/LF (e.g. `Switch(config)#*Mar 4 ...: %LINEPROTO-5-UPDOWN: ...`),
+                // it is NOT in the CLI input buffer: send a harmless Enter to repaint the prompt
+                // rather than backspaces / Ctrl-C (which would exit Cisco config mode!).
+                if is_unsolicited_syslog_line(input.trim()) && idx < 3 {
+                    let enter = self.cfg.profile.enter.clone();
+                    self.send(&enter).await?;
+                    if let Some(a) = self.active.as_mut() {
+                        a.clear_idx += 1;
+                        a.step_at = now;
+                        a.last_progress = now;
+                    }
+                    self.want_eval = true;
+                    return Ok(());
+                }
                 let Some(step) = self.cfg.profile.clear.get(idx).cloned() else {
                     self.finish_active(Outcome::ClearFailed)?;
                     return self.after_run().await;
@@ -772,7 +838,33 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                 }
                 self.want_eval = true;
             }
-            _ => {} // output still arriving, or something else: wait for the next quiet point
+            ScreenState::Unknown { .. } => {
+                // On serial/telnet consoles without `logging synchronous`, unsolicited syslog lines
+                // (e.g. `*Mar 4 ...: %LINEPROTO-5-UPDOWN: ...\r\n`) leave the cursor on a blank line
+                // (`Unknown`), without reprinting `Switch(config)#`. Once the line is quiet, send a
+                // harmless bare Enter to repaint the active prompt without altering CLI view!
+                if activity {
+                    self.want_eval = true;
+                    return Ok(());
+                }
+                let (idx, step_at) = {
+                    let a = self.active.as_ref().expect("active");
+                    (a.clear_idx, a.step_at)
+                };
+                if idx == 0 || (idx < 3 && now.saturating_sub(step_at) >= self.cfg.clear_step_wait_ms) {
+                    let enter = self.cfg.profile.enter.clone();
+                    self.send(&enter).await?;
+                    if let Some(a) = self.active.as_mut() {
+                        a.clear_idx += 1;
+                        a.step_at = now;
+                        a.last_progress = now;
+                    }
+                    self.want_eval = true;
+                } else if idx < 3 {
+                    self.want_eval = true;
+                }
+            }
+            _ => {} // login/confirm/password or other state: wait for next quiet point
         }
         Ok(())
     }
@@ -841,6 +933,31 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
             ScreenState::Prompt { .. } if reacted => {
                 self.finish_active(Outcome::Completed)?;
                 self.after_run().await?;
+            }
+            ScreenState::Unknown { ref line } if reacted && line.trim().is_empty() => {
+                // If an unsolicited console syslog arrived immediately after the command finished
+                // (pushing the prompt off the cursor line onto a blank line before `quiet_ms`),
+                // gently nudge the console with a single Enter after 250ms quiet to recover the prompt.
+                let (ended_with_syslog, probes, last_wake) = {
+                    let a = self.active.as_ref().expect("active");
+                    let last_non_empty = a.lines.iter().rev().find(|l| !l.trim().is_empty());
+                    let is_sys = last_non_empty.is_some_and(|l| is_unsolicited_syslog_line(l));
+                    (is_sys, a.wake_probes, a.last_wake_at)
+                };
+                if ended_with_syslog && probes < 2 {
+                    if now.saturating_sub(self.last_touch) >= 250
+                        && (probes == 0 || now.saturating_sub(last_wake) >= self.cfg.clear_step_wait_ms)
+                    {
+                        let enter = self.cfg.profile.enter.clone();
+                        self.send(&enter).await?;
+                        if let Some(a) = self.active.as_mut() {
+                            a.wake_probes += 1;
+                            a.last_wake_at = now;
+                            a.last_progress = now;
+                        }
+                    }
+                    self.want_eval = true;
+                }
             }
             _ => {}
         }

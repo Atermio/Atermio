@@ -22,6 +22,8 @@ pub struct RdpViewportBounds {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    #[serde(default)]
+    pub scale_factor: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -304,13 +306,63 @@ mod win_impl {
         fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
         fn InvalidateRect(hwnd: Hwnd, lp_rect: *const Rect, b_erase: Bool) -> Bool;
         fn UpdateWindow(hwnd: Hwnd) -> Bool;
-        #[cfg(test)]
         fn GetWindow(hwnd: Hwnd, u_cmd: u32) -> Hwnd;
+        fn GetDC(hwnd: Hwnd) -> *mut c_void;
+        fn ReleaseDC(hwnd: Hwnd, hdc: *mut c_void) -> i32;
+        fn PrintWindow(hwnd: Hwnd, hdc_blt: *mut c_void, n_flags: u32) -> Bool;
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
     }
 
     #[link(name = "gdi32")]
     unsafe extern "system" {
         fn GetStockObject(i: i32) -> *mut c_void;
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn DeleteDC(hdc: *mut c_void) -> Bool;
+        fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> Bool;
+        fn BitBlt(
+            hdc: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: *mut c_void,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> Bool;
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbm: *mut c_void,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BitmapInfo,
+            usage: u32,
+        ) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -461,44 +513,84 @@ mod win_impl {
         }
     }
 
-    unsafe fn disp_call_update_display(disp: *mut IDispatch, w: u32, h: u32) {
-        if let Ok(dispid) = unsafe { disp_get_id(disp, "UpdateSessionDisplaySettings") } {
-            // Physical size in millimeters (10..=10000 per IMsRdpClient9 spec, ~96 DPI approximation)
-            let phys_w = ((w as u64 * 254) / 960).clamp(10, 10000) as u32;
-            let phys_h = ((h as u64 * 254) / 960).clamp(10, 10000) as u32;
-            // COM DISPPARAMS passes arguments in reverse order:
-            // (ulDesktopWidth, ulDesktopHeight, ulPhysicalWidth, ulPhysicalHeight, ulOrientation, ulDesktopScaleFactor, ulDeviceScaleFactor)
-            let mut args = [
-                Variant::from_u32(100),    // deviceScaleFactor
-                Variant::from_u32(100),    // desktopScaleFactor
-                Variant::from_u32(0),      // orientation
-                Variant::from_u32(phys_h), // physicalHeight (mm)
-                Variant::from_u32(phys_w), // physicalWidth (mm)
-                Variant::from_u32(h),      // desktopHeight
-                Variant::from_u32(w),      // desktopWidth
-            ];
-            let mut params = DispParams {
-                rgvarg: args.as_mut_ptr(),
-                rgdispid_named_args: ptr::null_mut(),
-                c_args: args.len() as u32,
-                c_named_args: 0,
-            };
-            let mut res = Variant::empty();
-            unsafe {
-                let _ = ((*(*disp).vtbl).invoke)(
-                    disp,
-                    dispid,
-                    &GUID_NULL,
-                    LOCALE_USER_DEFAULT,
-                    DISPATCH_METHOD,
-                    &mut params,
-                    &mut res,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                );
-                let _ = VariantClear(&mut res);
-            }
+    fn even_dim(v: i32, min: i32, max: i32) -> i32 {
+        (v.clamp(min, max)) & !1
+    }
+
+    fn snap_rdp_scale_factor(raw: Option<u32>) -> u32 {
+        const VALID: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+        let val = raw.unwrap_or(100);
+        *VALID
+            .iter()
+            .min_by_key(|&&cand| cand.abs_diff(val))
+            .unwrap_or(&100)
+    }
+
+    unsafe fn disp_call_update_display_once(
+        disp: *mut IDispatch,
+        w: u32,
+        h: u32,
+        desktop_scale: u32,
+    ) -> bool {
+        let Ok(dispid) = (unsafe { disp_get_id(disp, "UpdateSessionDisplaySettings") }) else {
+            return false;
+        };
+        // IMsRdpClient9::UpdateSessionDisplaySettings requires even pixel dimensions in [200..=8192]
+        let ew = (w.clamp(640, 8192)) & !1;
+        let eh = (h.clamp(480, 4320)) & !1;
+        // Physical size in millimeters (10..=10000 per IMsRdpClient9 spec, ~96 DPI approximation)
+        let phys_w = ((ew as u64 * 254) / 960).clamp(10, 10000) as u32;
+        let phys_h = ((eh as u64 * 254) / 960).clamp(10, 10000) as u32;
+        // COM DISPPARAMS passes arguments in reverse order:
+        // (ulDesktopWidth, ulDesktopHeight, ulPhysicalWidth, ulPhysicalHeight, ulOrientation, ulDesktopScaleFactor, ulDeviceScaleFactor)
+        let mut args = [
+            Variant::from_u32(100),           // deviceScaleFactor (must be 100, 140, or 180)
+            Variant::from_u32(desktop_scale), // desktopScaleFactor (100..=500)
+            Variant::from_u32(0),             // orientation
+            Variant::from_u32(phys_h),        // physicalHeight (mm)
+            Variant::from_u32(phys_w),        // physicalWidth (mm)
+            Variant::from_u32(eh),            // desktopHeight (even)
+            Variant::from_u32(ew),            // desktopWidth (even)
+        ];
+        let mut params = DispParams {
+            rgvarg: args.as_mut_ptr(),
+            rgdispid_named_args: ptr::null_mut(),
+            c_args: args.len() as u32,
+            c_named_args: 0,
+        };
+        let mut res = Variant::empty();
+        let hr = unsafe {
+            let hr = ((*(*disp).vtbl).invoke)(
+                disp,
+                dispid,
+                &GUID_NULL,
+                LOCALE_USER_DEFAULT,
+                DISPATCH_METHOD,
+                &mut params,
+                &mut res,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let _ = VariantClear(&mut res);
+            hr
+        };
+        hr >= 0
+    }
+
+    unsafe fn disp_call_update_display(
+        disp: *mut IDispatch,
+        w: u32,
+        h: u32,
+        scale_factor: Option<u32>,
+    ) -> bool {
+        let snapped = snap_rdp_scale_factor(scale_factor);
+        if unsafe { disp_call_update_display_once(disp, w, h, snapped) } {
+            return true;
         }
+        if snapped != 100 {
+            return unsafe { disp_call_update_display_once(disp, w, h, 100) };
+        }
+        false
     }
 
     /// Raw Win32/COM handle owned exclusively by the Tauri main STA UI thread.
@@ -512,6 +604,7 @@ mod win_impl {
         pub visible: bool,
         pub last_width: i32,
         pub last_height: i32,
+        pub last_display_attempt: Option<std::time::Instant>,
         pub _tunnel: Option<SshPortTunnel>,
     }
 
@@ -756,7 +849,7 @@ mod win_impl {
                 "1920x1080" => (1920, 1080),
                 "1600x900" => (1600, 900),
                 "1366x768" => (1366, 768),
-                _ => (w.clamp(640, 4096), h.clamp(480, 2160)),
+                _ => (even_dim(w, 640, 8192), even_dim(h, 480, 4320)),
             };
             let _ = disp_put_variant(disp, "DesktopWidth", Variant::from_i32(desk_w));
             let _ = disp_put_variant(disp, "DesktopHeight", Variant::from_i32(desk_h));
@@ -836,8 +929,9 @@ mod win_impl {
                     smart_sizing,
                     last_bounds: bounds,
                     visible: should_show,
-                    last_width: w,
-                    last_height: h,
+                    last_width: desk_w,
+                    last_height: desk_h,
+                    last_display_attempt: None,
                     _tunnel: tunnel,
                 },
                 chosen_engine,
@@ -845,13 +939,45 @@ mod win_impl {
         }
     }
 
+    /// Ensures the inner ActiveX child window created by AtlAxCreateControlEx fills `host_hwnd`.
+    unsafe fn sync_inner_child_size(host_hwnd: Hwnd, w: i32, h: i32) {
+        const GW_CHILD: u32 = 5;
+        unsafe {
+            let child = GetWindow(host_hwnd, GW_CHILD);
+            if !child.is_null() && IsWindow(child) != 0 {
+                let mut rc = Rect::default();
+                if GetClientRect(child, &mut rc) != 0 {
+                    let cw = rc.right - rc.left;
+                    let ch = rc.bottom - rc.top;
+                    if cw != w || ch != h {
+                        SetWindowPos(
+                            child,
+                            ptr::null_mut(),
+                            0,
+                            0,
+                            w,
+                            h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     pub fn sync_geometry_on_main_thread(entry: &mut EmbeddedRdpEntry) {
         let bounds = entry.last_bounds;
         let visible = entry.visible;
-        update_bounds_on_main_thread(entry, bounds, visible);
+        update_bounds_on_main_thread(entry, bounds, visible, false, false);
     }
 
-    pub fn update_bounds_on_main_thread(entry: &mut EmbeddedRdpEntry, bounds: RdpViewportBounds, visible: bool) {
+    pub fn update_bounds_on_main_thread(
+        entry: &mut EmbeddedRdpEntry,
+        bounds: RdpViewportBounds,
+        visible: bool,
+        apply_display: bool,
+        force_display: bool,
+    ) {
         entry.last_bounds = bounds;
         entry.visible = visible;
         unsafe {
@@ -877,28 +1003,35 @@ mod win_impl {
                 h,
                 SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
+            sync_inner_child_size(hwnd, w, h);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             InvalidateRect(hwnd, ptr::null(), 0);
 
-            if entry.smart_sizing
-                && entry.control_disp != 0
-                && ((w - entry.last_width).abs() >= 24 || (h - entry.last_height).abs() >= 24)
-            {
+            let ew = even_dim(w, 640, 8192);
+            let eh = even_dim(h, 480, 4320);
+            let size_changed =
+                (ew - entry.last_width).abs() >= 8 || (eh - entry.last_height).abs() >= 8;
+            let should_sync_display =
+                entry.control_disp != 0 && (force_display || (apply_display && entry.smart_sizing && size_changed));
+
+            if should_sync_display {
                 let disp = entry.control_disp as *mut IDispatch;
                 if let Ok(mut conn_v) = disp_get_variant(disp, "Connected") {
                     let is_conn = conn_v.as_i32() == Some(1);
                     let _ = VariantClear(&mut conn_v);
                     if is_conn {
-                        disp_call_update_display(disp, w.clamp(640, 4096) as u32, h.clamp(480, 2160) as u32);
-                        entry.last_width = w;
-                        entry.last_height = h;
+                        entry.last_display_attempt = Some(std::time::Instant::now());
+                        if disp_call_update_display(disp, ew as u32, eh as u32, bounds.scale_factor) {
+                            entry.last_width = ew;
+                            entry.last_height = eh;
+                        }
                     }
                 }
             }
         }
     }
 
-    pub fn query_status_on_main_thread(entry: &EmbeddedRdpEntry) -> EmbeddedRdpStatus {
+    pub fn query_status_on_main_thread(entry: &mut EmbeddedRdpEntry) -> EmbeddedRdpStatus {
         unsafe {
             let hwnd = entry.host_hwnd as Hwnd;
             if hwnd.is_null() || IsWindow(hwnd) == 0 || entry.control_disp == 0 {
@@ -918,6 +1051,39 @@ mod win_impl {
                 }
                 Err(_) => 0,
             };
+
+            // Self-healing dynamic display sync: if the window resized while connecting or while
+            // the remote DISP virtual channel was still initializing, retry once settled.
+            if conn_code == 1 && entry.smart_sizing && entry.visible {
+                let cooldown_ok = entry
+                    .last_display_attempt
+                    .map(|t| t.elapsed() >= std::time::Duration::from_millis(1800))
+                    .unwrap_or(true);
+                if cooldown_ok {
+                    let mut rc = Rect::default();
+                    if GetClientRect(hwnd, &mut rc) != 0 {
+                        let cw = rc.right - rc.left;
+                        let ch = rc.bottom - rc.top;
+                        if cw >= 640 && ch >= 480 {
+                            let ew = even_dim(cw, 640, 8192);
+                            let eh = even_dim(ch, 480, 4320);
+                            if (ew - entry.last_width).abs() >= 16 || (eh - entry.last_height).abs() >= 16 {
+                                entry.last_display_attempt = Some(std::time::Instant::now());
+                                if disp_call_update_display(
+                                    disp,
+                                    ew as u32,
+                                    eh as u32,
+                                    entry.last_bounds.scale_factor,
+                                ) {
+                                    entry.last_width = ew;
+                                    entry.last_height = eh;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let reason = if conn_code == 0 {
                 match disp_get_variant(disp, "ExtendedDisconnectReason") {
                     Ok(mut v) => {
@@ -942,6 +1108,198 @@ mod win_impl {
                 disconnect_reason: reason,
                 error_message,
             }
+        }
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_append_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(payload);
+        let mut crc_buf = Vec::with_capacity(4 + payload.len());
+        crc_buf.extend_from_slice(chunk_type);
+        crc_buf.extend_from_slice(payload);
+        out.extend_from_slice(&crc32_ieee(&crc_buf).to_be_bytes());
+    }
+
+    pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "PNG image dimensions overflow".to_string())?;
+        if rgba.len() != expected {
+            return Err("Invalid RGBA buffer length for PNG encoding".to_string());
+        }
+
+        let stride = (width as usize) * 4;
+        let mut raw_scanlines = Vec::with_capacity((stride + 1) * (height as usize));
+        for row in 0..(height as usize) {
+            raw_scanlines.push(0u8); // Filter type 0 (None)
+            let start = row * stride;
+            raw_scanlines.extend_from_slice(&rgba[start..start + stride]);
+        }
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder
+            .write_all(&raw_scanlines)
+            .map_err(|e| format!("PNG deflate failed: {}", e))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| format!("PNG deflate finish failed: {}", e))?;
+
+        let mut png = Vec::with_capacity(compressed.len() + 64);
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // Bit depth
+        ihdr.push(6); // Color type: RGBA
+        ihdr.push(0); // Compression method
+        ihdr.push(0); // Filter method
+        ihdr.push(0); // Interlace method
+        png_append_chunk(&mut png, b"IHDR", &ihdr);
+        png_append_chunk(&mut png, b"IDAT", &compressed);
+        png_append_chunk(&mut png, b"IEND", &[]);
+        Ok(png)
+    }
+
+    /// Captures the live Embedded RDP host viewport on the Win32 UI thread as a PNG data URL.
+    pub fn capture_screenshot_on_main_thread(entry: &EmbeddedRdpEntry) -> Result<String, String> {
+        const PW_CLIENTONLY: u32 = 0x0000_0001;
+        const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+        const SRCCOPY: u32 = 0x00CC_0020;
+        const DIB_RGB_COLORS: u32 = 0;
+
+        unsafe {
+            let hwnd = entry.host_hwnd as Hwnd;
+            if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                return Err("Embedded RDP window is not active".to_string());
+            }
+            let mut rc = Rect::default();
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return Err("Failed reading RDP viewport dimensions".to_string());
+            }
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if w <= 0 || h <= 0 {
+                return Err("RDP viewport has zero size".to_string());
+            }
+
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err("Failed acquiring Win32 screen DC".to_string());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err("Failed creating memory DC for RDP capture".to_string());
+            }
+            let hbm = CreateCompatibleBitmap(screen_dc, w, h);
+            if hbm.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err("Failed allocating capture bitmap".to_string());
+            }
+            let old_obj = SelectObject(mem_dc, hbm);
+
+            let mut bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w,
+                    bi_height: -h, // Top-down DIB
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0, // BI_RGB
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+
+            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut captured = false;
+
+            // Attempt 1: PrintWindow with full DWM content rendering (works even if partially occluded)
+            if PrintWindow(hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0 {
+                if GetDIBits(
+                    mem_dc,
+                    hbm,
+                    0,
+                    h as u32,
+                    bgra.as_mut_ptr() as *mut c_void,
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                ) > 0
+                {
+                    let non_black = bgra
+                        .chunks_exact(4)
+                        .step_by(17)
+                        .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+                    if non_black {
+                        captured = true;
+                    }
+                }
+            }
+
+            // Attempt 2: Direct screen BitBlt at host_hwnd client coordinates (handles hardware-accelerated MsTscAx)
+            if !captured && IsWindowVisible(hwnd) != 0 {
+                let mut origin = Point { x: 0, y: 0 };
+                if ClientToScreen(hwnd, &mut origin) != 0 {
+                    if BitBlt(mem_dc, 0, 0, w, h, screen_dc, origin.x, origin.y, SRCCOPY) != 0 {
+                        if GetDIBits(
+                            mem_dc,
+                            hbm,
+                            0,
+                            h as u32,
+                            bgra.as_mut_ptr() as *mut c_void,
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        ) > 0
+                        {
+                            captured = true;
+                        }
+                    }
+                }
+            }
+
+            SelectObject(mem_dc, old_obj);
+            DeleteObject(hbm);
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+
+            if !captured {
+                return Err("Failed capturing embedded RDP surface".to_string());
+            }
+
+            // Convert BGRA -> opaque RGBA
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+
+            let png_bytes = encode_rgba_to_png(w as u32, h as u32, &bgra)?;
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+            Ok(format!("data:image/png;base64,{}", b64))
         }
     }
 
@@ -1088,20 +1446,25 @@ mod win_impl {
                     .expect("set AudioRedirectionMode");
                 let _ = VariantClear(&mut sec);
 
-                let entry = EmbeddedRdpEntry {
+                let mut entry = EmbeddedRdpEntry {
                     owner_hwnd: owner_hwnd as usize,
                     host_hwnd: host_hwnd as usize,
                     control_disp: disp_ptr as usize,
                     container_unk: container_unk as usize,
                     smart_sizing: true,
-                    last_bounds: RdpViewportBounds { x: 0, y: 0, width: 800, height: 600 },
+                    last_bounds: RdpViewportBounds { x: 0, y: 0, width: 800, height: 600, scale_factor: Some(100) },
                     visible: false,
                     last_width: 800,
                     last_height: 600,
+                    last_display_attempt: None,
                     _tunnel: None,
                 };
-                let status = query_status_on_main_thread(&entry);
+                let status = query_status_on_main_thread(&mut entry);
                 assert_eq!(status.state, "disconnected");
+
+                // Verify pure-Rust PNG encoder produces valid PNG header
+                let sample_png = encode_rgba_to_png(2, 2, &[255u8; 16]).expect("encode PNG");
+                assert_eq!(&sample_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 
                 destroy_on_main_thread(entry);
                 DestroyWindow(owner_hwnd);
@@ -1281,23 +1644,58 @@ pub async fn update_embedded_rdp_bounds(
     session_id: String,
     bounds: RdpViewportBounds,
     visible: bool,
+    apply_display: Option<bool>,
+    force_display: Option<bool>,
 ) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (window, state, session_id, bounds, visible);
+        let _ = (window, state, session_id, bounds, visible, apply_display, force_display);
         return Ok(());
     }
 
     #[cfg(target_os = "windows")]
     {
         let sessions_arc = Arc::clone(&state.sessions);
+        let apply = apply_display.unwrap_or(false);
+        let force = force_display.unwrap_or(false);
         let _ = window.run_on_main_thread(move || {
             let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get_mut(&session_id) {
-                win_impl::update_bounds_on_main_thread(entry, bounds, visible);
+                win_impl::update_bounds_on_main_thread(entry, bounds, visible, apply, force);
             }
         });
         Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn capture_embedded_rdp_screenshot(
+    window: WebviewWindow,
+    state: State<'_, EmbeddedRdpManager>,
+    session_id: String,
+) -> Result<String, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, state, session_id);
+        return Err("Embedded RDP screenshot is only available on Windows".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let sessions_arc = Arc::clone(&state.sessions);
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        window
+            .run_on_main_thread(move || {
+                let guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let res = match guard.get(&session_id) {
+                    Some(entry) => win_impl::capture_screenshot_on_main_thread(entry),
+                    None => Err("Embedded RDP session is not active".to_string()),
+                };
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("Failed scheduling RDP screenshot on UI thread: {}", e))?;
+        rx.await
+            .map_err(|_| "RDP screenshot channel closed unexpectedly".to_string())?
     }
 }
 
@@ -1333,8 +1731,8 @@ pub async fn check_embedded_rdp_status(
         let sessions_arc = Arc::clone(&state.sessions);
         let (tx, rx) = tokio::sync::oneshot::channel::<EmbeddedRdpStatus>();
         let _ = window.run_on_main_thread(move || {
-            let guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
-            let st = match guard.get(&session_id) {
+            let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let st = match guard.get_mut(&session_id) {
                 Some(entry) => win_impl::query_status_on_main_thread(entry),
                 None => EmbeddedRdpStatus {
                     active: false,

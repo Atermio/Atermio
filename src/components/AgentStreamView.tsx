@@ -1,7 +1,8 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Session, AiConfig, AiSuggestion, AiAttachment, AiSkill, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult } from '../types';
+import { Session, AiConfig, AiSuggestion, AgentToolStepSummary, AiAttachment, AiSkill, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult } from '../types';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
+import { AttachmentChip } from './AttachmentChip';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent, detectSubCliKind, detectSubCliEnvironmentLabel } from '../utils/aiIntent';
 import {
@@ -17,12 +18,12 @@ import { InteractiveTerminal } from './InteractiveTerminal';
 import { TerminalFlowBlock } from './TerminalFlowBlock';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play, Paperclip, Wrench, Zap, X, Image as ImageIcon, FileText } from 'lucide-react';
+import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play, Paperclip, Wrench, Zap, X, BookOpen } from 'lucide-react';
 import { RemoteStatusBar } from './RemoteStatusBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { getSavedAiSkills, isAiToolsEnabled, setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills';
-import { getKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
+import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 
@@ -76,20 +77,41 @@ function cleanSubshellStreamText(raw: string, cmd?: string, prompt?: string): st
   return lines.join('\n').trim();
 }
 
-// Stopwatch badge component to avoid full viewport re-renders
+// Stopwatch + live progress bar badge component to avoid full viewport re-renders
 interface RunningCommandBadgeProps {
   command?: string;
   hasOutput: boolean;
+  latestOutput?: string;
   onCancel: () => void;
+}
+
+function extractProgressPercent(output?: string): number | null {
+  if (!output) return null;
+  const tail = output.slice(-800);
+  const lines = tail.split('\n').filter((l) => l.trim().length > 0);
+  const scanCount = Math.min(3, lines.length);
+  for (let i = 0; i < scanCount; i++) {
+    const stripped = stripTerminalEscapes(lines[lines.length - 1 - i] || '', false);
+    const matches = stripped.match(/(?:^|\s|\[|\()(\d{1,3}(?:\.\d+)?)%/g);
+    if (matches && matches.length > 0) {
+      const rawNum = parseFloat(matches[matches.length - 1].replace(/[^\d.]/g, ''));
+      if (!Number.isNaN(rawNum) && rawNum >= 0 && rawNum <= 100) {
+        return Math.round(rawNum);
+      }
+    }
+  }
+  return null;
 }
 
 const RunningCommandBadge: React.FC<RunningCommandBadgeProps> = React.memo(({
   command,
   hasOutput,
+  latestOutput,
   onCancel,
 }) => {
   const { t } = useI18n();
   const [elapsed, setElapsed] = useState(0);
+  const progressPct = useMemo(() => extractProgressPercent(latestOutput), [latestOutput]);
 
   useEffect(() => {
     const startTime = Date.now();
@@ -100,16 +122,29 @@ const RunningCommandBadge: React.FC<RunningCommandBadgeProps> = React.memo(({
   }, []);
 
   return (
-    <div className="flex items-center justify-between py-1 px-2.5 my-1 rounded bg-[#101726]/90 border border-cyan-800/50 shadow-sm text-xs font-mono select-none">
-      <div className="flex items-center gap-2 text-cyan-400 min-w-0">
+    <div className="flex items-center justify-between gap-2 py-1 px-2.5 my-1 rounded bg-[#101726]/90 border border-cyan-800/50 shadow-sm text-xs font-mono select-none">
+      <div className="flex items-center gap-2 text-cyan-400 min-w-0 flex-1">
         <Loader2 className="w-3 h-3 animate-spin flex-shrink-0" />
         <span className="text-slate-300 font-medium flex-shrink-0">
           {hasOutput ? t('streaming_output') : t('executing_cmd')}
         </span>
         {command && (
-          <code className="px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 font-mono text-[11px] border border-slate-700 font-semibold truncate max-w-[380px]">
+          <code className="px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 font-mono text-[11px] border border-slate-700 font-semibold truncate max-w-[340px]">
             {command}
           </code>
+        )}
+        {progressPct !== null && (
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <div className="w-24 h-1.5 rounded-full bg-slate-800 border border-slate-700/80 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all duration-150"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <span className="text-cyan-300 text-[11px] font-semibold tabular-nums">
+              {progressPct}%
+            </span>
+          </div>
         )}
         <span className="text-slate-400 text-[11px] font-mono flex-shrink-0">
           ({elapsed.toFixed(1)}s)
@@ -167,6 +202,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const [input, setInput] = useState<string>('');
   const [isAiThinking, setIsAiThinking] = useState<boolean>(false);
+  const [liveAgentToolSteps, setLiveAgentToolSteps] = useState<
+    Array<AgentToolStepSummary & { step_id: string }>
+  >([]);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
   const [showPendingBar, setShowPendingBar] = useState<boolean>(false);
   const [showAiProcess, setShowAiProcess] = useState<boolean>(() =>
@@ -176,9 +214,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const aiBusyRef = useRef<boolean>(false);
   const hasPendingApprovalRef = useRef<boolean>(false);
 
-  // Multimodal Attachments, Diagnostic Tools & Custom Skills state
+  // Multimodal Attachments, Diagnostic Tools, Knowledge Base & Custom Skills state
   const [pendingAttachments, setPendingAttachments] = useState<AiAttachment[]>([]);
   const [agentToolsEnabled, setAgentToolsEnabledState] = useState<boolean>(() => isAiToolsEnabled());
+  const [kbEnabled, setKbEnabledState] = useState<boolean>(() => getKbConfig().enabled);
   const [savedSkills, setSavedSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
   const [skillsPopoverOpen, setSkillsPopoverOpen] = useState<boolean>(false);
   const attachFileInputRef = useRef<HTMLInputElement>(null);
@@ -187,14 +226,69 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const syncSkills = () => {
       setSavedSkills(getSavedAiSkills());
       setAgentToolsEnabledState(isAiToolsEnabled());
+      setKbEnabledState(getKbConfig().enabled);
     };
     window.addEventListener('aiterminal_skills_updated', syncSkills);
+    window.addEventListener('aiterminal_kb_updated', syncSkills);
     window.addEventListener('aiterminal_backup_imported', syncSkills);
     return () => {
       window.removeEventListener('aiterminal_skills_updated', syncSkills);
+      window.removeEventListener('aiterminal_kb_updated', syncSkills);
       window.removeEventListener('aiterminal_backup_imported', syncSkills);
     };
   }, []);
+
+  // Reset live tool trace whenever AI thinking ends, and listen to real-time agent-tool-step events
+  useEffect(() => {
+    if (!isAiThinking) {
+      setLiveAgentToolSteps([]);
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<{
+      session_id: string;
+      step_id: string;
+      tool_name: string;
+      action?: string;
+      status: 'running' | 'ok' | 'error';
+      summary: string;
+      duration_ms: number;
+    }>('agent-tool-step', (ev) => {
+      if (disposed || !ev.payload) return;
+      const p = ev.payload;
+      if (p.session_id && p.session_id !== session.id) return;
+      setLiveAgentToolSteps((prev) => {
+        const idx = prev.findIndex((item) => item.step_id === p.step_id);
+        const entry = {
+          step_id: p.step_id,
+          tool_name: p.tool_name,
+          action: p.action,
+          status: p.status,
+          summary: p.summary,
+          duration_ms: p.duration_ms,
+        };
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = entry;
+          return copy;
+        }
+        return [...prev, entry];
+      });
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [isAiThinking, session.id]);
 
   const addFileAsAttachment = useCallback((file: File) => {
     if (file.size > 4 * 1024 * 1024) {
@@ -352,6 +446,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [reconnectTrigger, setReconnectTrigger] = useState<number>(0);
   const hasAppendedTimeoutNoticeRef = useRef<boolean>(false);
   const isProbingHelpRef = useRef<boolean>(false);
+  const hasSshBgJobsRef = useRef<boolean>(false);
+  const [hasSshBgJobs, setHasSshBgJobs] = useState<boolean>(false);
 
   // Network Switch / appliance session indicator (Telnet, Serial, or SSH switch appliance)
   const isSwitch = Boolean(
@@ -371,6 +467,64 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         .catch(() => {});
     }
   }, [session.id, session.type, session.connectionStatus, session.connectNonce]);
+
+  // Proactively reap completed SSH background jobs (`&`) so `[1]+ Done` / `[1]+ Exit N` prints
+  // immediately when a process exits instead of waiting for the next command. Automatically stops
+  // once all tracked background jobs have finished (0 overhead when idle).
+  useEffect(() => {
+    if (
+      session.type !== 'ssh' ||
+      isSwitch ||
+      !hasSshBgJobs ||
+      isExecuting ||
+      session.connectionStatus !== 'connected'
+    ) {
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      invoke<{ output: string; has_remaining: boolean }>('reap_ssh_background_jobs', {
+        sessionId: session.id,
+      })
+        .then((res) => {
+          if (cancelled) return;
+          const rem = Boolean(res?.has_remaining);
+          hasSshBgJobsRef.current = rem;
+          if (!rem) {
+            setHasSshBgJobs(false);
+          }
+          const txt = (res?.output || '').trimEnd();
+          if (txt) {
+            setBlocks((prev) => [
+              ...prev,
+              {
+                id: `bg-reap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                type: 'command_output',
+                timestamp: Date.now(),
+                data: {
+                  command: '',
+                  output: txt,
+                  status: /\]\+\s+Exit\s+[1-9]/.test(txt) ? 'error' : 'info',
+                },
+              },
+            ]);
+            scrollToBottom(true);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [session.id, session.type, session.connectionStatus, isSwitch, hasSshBgJobs, isExecuting]);
 
   // Scroll to bottom and focus input on tab activation
   useEffect(() => {
@@ -573,6 +727,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     let unlistenFn: (() => void) | null = null;
     let isMounted = true;
     const pendingChunks: Record<string, string[]> = {};
+    const inPlaceLineState: Record<string, boolean> = {};
     let rafId: number | null = null;
 
     const flushChunks = () => {
@@ -580,65 +735,107 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const entries = Object.entries(pendingChunks);
       if (entries.length === 0) return;
 
-      const chunkMap = new Map<string, string>();
+      const batchMap = new Map<string, string[]>();
       for (const [id, lines] of entries) {
         if (lines.length > 0) {
-          const cleaned = lines.map((l) => cleanPagerLine(l));
-          chunkMap.set(id, cleaned.join('\n'));
+          batchMap.set(id, [...lines]);
         }
       }
       for (const key of Object.keys(pendingChunks)) {
         delete pendingChunks[key];
       }
-      if (chunkMap.size === 0) return;
+      if (batchMap.size === 0) return;
 
       setBlocks((prev) =>
         prev.map((b) => {
           if (b.type !== 'command_output' || b.data.status !== 'running') return b;
-          const incoming = chunkMap.get(b.id);
-          if (!incoming) return b;
-          if (incoming.includes('---- More') || incoming.includes('--More--') || incoming.includes('<BL3F-') || incoming.includes('[BL3F-')) {
-            setIsRemoteSwitch(true);
-          }
-          if (isSwitch && (incoming.trim() === '^C' || incoming.trim().startsWith('^C'))) {
-            return b;
-          }
-          const prevOut = b.data.output || '';
-          let basePrev = prevOut;
-          if (basePrev.includes('---- More') || basePrev.includes('--More--')) {
-            const lines = basePrev.split('\n');
-            while (lines.length > 0) {
-              const last = lines[lines.length - 1].trim();
-              if (last === '' || isPagerMarker(last)) {
-                lines.pop();
-              } else {
-                break;
+          const rawBatch = batchMap.get(b.id);
+          if (!rawBatch || rawBatch.length === 0) return b;
+
+          let out = b.data.output || '';
+          let lastWasCr = Boolean(inPlaceLineState[b.id]);
+
+          for (const rawLine of rawBatch) {
+            if (rawLine === '\n') {
+              // Commit preceding CR line so subsequent output starts on a new line
+              lastWasCr = false;
+              continue;
+            }
+            const isCrUpdate = rawLine.startsWith('\r');
+            const strippedLine = stripTerminalEscapes(
+              cleanPagerLine(isCrUpdate ? rawLine.slice(1) : rawLine),
+              true
+            );
+
+            if (
+              strippedLine.includes('---- More') ||
+              strippedLine.includes('--More--') ||
+              strippedLine.includes('<BL3F-') ||
+              strippedLine.includes('[BL3F-')
+            ) {
+              setIsRemoteSwitch(true);
+            }
+            if (isSwitch && (strippedLine.trim() === '^C' || strippedLine.trim().startsWith('^C'))) {
+              continue;
+            }
+
+            if (out.includes('---- More') || out.includes('--More--')) {
+              const prevLines = out.split('\n');
+              while (prevLines.length > 0) {
+                const last = prevLines[prevLines.length - 1].trim();
+                if (last === '' || isPagerMarker(last)) {
+                  prevLines.pop();
+                } else {
+                  break;
+                }
               }
+              out = prevLines.join('\n');
             }
-            basePrev = lines.join('\n');
-          }
-          let cleanIncoming = incoming;
-          const prevNonEmpty = basePrev.split('\n').filter((l: string) => l.trim().length > 0).pop()?.trim();
-          if (prevNonEmpty) {
-            const incomingLines = cleanIncoming.split('\n');
-            const firstInc = incomingLines[0]?.trim();
-            if (firstInc && (firstInc === prevNonEmpty || firstInc.replace(/\s+/g, '') === prevNonEmpty.replace(/\s+/g, ''))) {
-              cleanIncoming = incomingLines.slice(1).join('\n');
+
+            if (lastWasCr) {
+              // Overwrite the trailing in-place progress line smoothly
+              const lastNl = out.lastIndexOf('\n');
+              out = lastNl >= 0 ? `${out.slice(0, lastNl + 1)}${strippedLine}` : strippedLine;
+              lastWasCr = isCrUpdate;
+              continue;
             }
+
+            if (!strippedLine) {
+              lastWasCr = isCrUpdate;
+              continue;
+            }
+
+            const prevNonEmpty = out
+              .split('\n')
+              .filter((l: string) => l.trim().length > 0)
+              .pop()
+              ?.trim();
+            if (
+              !isCrUpdate &&
+              prevNonEmpty &&
+              (strippedLine.trim() === prevNonEmpty ||
+                strippedLine.trim().replace(/\s+/g, '') === prevNonEmpty.replace(/\s+/g, ''))
+            ) {
+              continue;
+            }
+
+            const isPromptContinuation =
+              /[:：?？]\s*$/.test(out) ||
+              /\b(?:\[y\/n\]|\(y\/n\)|\[yes\/no\]|\(yes\/no\))\s*$/i.test(out);
+            out = out
+              ? isPromptContinuation
+                ? `${out}${out.endsWith(' ') ? '' : ' '}${strippedLine}`
+                : `${out.endsWith('\n') ? out : `${out}\n`}${strippedLine}`
+              : strippedLine;
+            lastWasCr = isCrUpdate;
           }
-          const isPromptContinuation = /[:：?？]\s*$/.test(basePrev) || /\b(?:\[y\/n\]|\(y\/n\)|\[yes\/no\]|\(yes\/no\))\s*$/i.test(basePrev);
-          const nextOut = basePrev
-            ? (!cleanIncoming
-                ? basePrev
-                : isPromptContinuation
-                ? `${basePrev}${basePrev.endsWith(' ') ? '' : ' '}${cleanIncoming}`
-                : `${basePrev.endsWith('\n') ? basePrev : `${basePrev}\n`}${cleanIncoming}`)
-            : cleanIncoming;
+
+          inPlaceLineState[b.id] = lastWasCr;
           return {
             ...b,
             data: {
               ...b.data,
-              output: nextOut,
+              output: out,
             },
           };
         })
@@ -855,14 +1052,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     if (
       lower.includes('[y/n]') ||
+      lower.includes('[y/d/n]') ||
       lower.includes('(y/n)') ||
       lower.includes('[yes/no]') ||
       lower.includes('(yes/no)') ||
+      lower.includes('[confirm]') ||
       lower.includes('are you sure') ||
       lower.includes('confirm to replace') ||
       lower.includes('overwrite?[y/n]') ||
       lower.includes('overwrite? [y/n]') ||
-      /\b(?:y\/n|yes\/no)\b/i.test(lastLine)
+      /\b(?:y\/n|y\/d\/n|yes\/no)\b/i.test(lastLine)
     ) {
       return { type: 'confirm' as const, prompt: lastLine };
     }
@@ -883,12 +1082,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return { type: 'text' as const, prompt: lastLine };
     }
 
-    // Explicit interactive query prompts ending with ':', '：', or containing bracketed defaults like [flash:/startup.cfg]
+    // Explicit interactive query prompts ending with ':', '：', '?', or containing bracketed defaults like
+    // [flash:/startup.cfg], "Address or name of remote host [192.168.1.1]?", "Destination filename [running-config]?"
     if (
       lastLine.endsWith(':') ||
       lastLine.endsWith('：') ||
-      /\[.*\]$/.test(lastLine) ||
-      /\(.*\)$/.test(lastLine)
+      lastLine.endsWith('?') ||
+      /\[.*\]\??$/.test(lastLine) ||
+      /\(.*\)\??$/.test(lastLine)
     ) {
       if (
         !lastLine.startsWith('%') &&
@@ -902,6 +1103,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           lower.includes('press the enter key') ||
           lower.includes('enter key') ||
           lower.includes('file name') ||
+          lower.includes('filename') ||
+          lower.includes('remote host') ||
+          lower.includes('address or name') ||
+          lower.includes('destination') ||
+          lower.includes('source') ||
+          lower.includes('host name') ||
+          lower.includes('ip address') ||
+          lower.includes('vrf') ||
+          lower.includes('tftp') ||
+          lower.includes('ftp') ||
+          lower.includes('delete') ||
+          lower.includes('reload') ||
+          lower.includes('erase') ||
           lower.includes('.cfg') ||
           lower.includes('modulus') ||
           lower.includes('default =') ||
@@ -981,11 +1195,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [isPagerPaused, isAutoPagingAll, session.id]);
 
-  // Periodic proactive liveliness check for network switch (Telnet) & SSH connections to detect remote idle timeout
+  // Periodic proactive liveliness check for network switch (Telnet), Serial & SSH connections
   useEffect(() => {
     if (
       !isActive ||
-      (session.type !== 'telnet' && session.type !== 'ssh') ||
+      (session.type !== 'telnet' && session.type !== 'ssh' && session.type !== 'serial') ||
       session.connectionStatus !== 'connected' ||
       isExecuting ||
       loginPromptStage !== 'idle'
@@ -1003,7 +1217,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             const reason =
               session.type === 'telnet'
                 ? t('telnet_closed_by_remote')
-                : t('ssh_session_timed_out_reconnect');
+                : session.type === 'serial'
+                  ? t('serial_disconnected')
+                  : t('ssh_session_timed_out_reconnect');
             setDisconnectReason(reason);
             notifySessionTimeoutInTerminal(reason);
           }
@@ -1277,10 +1493,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       if (session.type === 'telnet') {
         const p = (remoteHostname || session.host || '127.0.0.1').trim();
-        return `Network Appliance / Switch Console (Telnet, CLI: H3C Comware / Huawei VRP / Cisco IOS, Remote Host: ${session.host || '127.0.0.1'}:${session.port || 23}, Device Prompt: ${p})`;
+        const cliHint =
+          p.startsWith('<') || p.startsWith('[')
+            ? 'H3C Comware / Huawei VRP CLI (use display / system-view / tftp <ip> put)'
+            : p.endsWith('#') || p.endsWith('>')
+            ? 'Cisco IOS / Ruijie RGOS CLI (use show / configure terminal / copy running-config tftp://<ip>/<file>; DO NOT use H3C display or tftp put)'
+            : 'H3C Comware / Huawei VRP / Cisco IOS';
+        return `Network Appliance / Switch Console (Telnet, CLI: ${cliHint}, Remote Host: ${session.host || '127.0.0.1'}:${session.port || 23}, Device Prompt: ${p})`;
       }
       if (session.type === 'serial') {
-        return `Hardware Device Console (Serial COM Port: ${session.serialPort || 'COM1'}, Baud: ${session.baudRate || 9600})`;
+        const p = (remoteHostname || '').trim();
+        const cliHint =
+          p.startsWith('<') || p.startsWith('[')
+            ? ', CLI: H3C Comware / Huawei VRP (use display / system-view / tftp <ip> put)'
+            : p.endsWith('#') || p.endsWith('>')
+            ? ', CLI: Cisco IOS / Ruijie RGOS (use show / configure terminal / copy running-config tftp://<ip>/<file>; DO NOT use H3C display or tftp put)'
+            : '';
+        return `Hardware Device Console (Serial COM Port: ${session.serialPort || 'COM1'}, Baud: ${session.baudRate || 9600}${cliHint}${p ? `, Device Prompt: ${p}` : ''})`;
       }
       const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent);
       if (isWindows) {
@@ -2113,8 +2342,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   // Append session timeout/disconnect notice into terminal stream
-  const notifySessionTimeoutInTerminal = (reason: string) => {
-    if (loginPromptStage !== 'idle') {
+  const notifySessionTimeoutInTerminal = (reason: string, force = false) => {
+    if (!force && loginPromptStage !== 'idle') {
       return;
     }
     // Security: Wipe runtime temporary password immediately on disconnect if not explicitly saved
@@ -2133,7 +2362,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           timestamp: Date.now(),
           data: {
             command: '',
-            output: `${t('session_timeout_disconnected')} (${session.host || session.name}) : ${reason}`,
+            output: `${t('session_timeout_disconnected')} (${session.serialPort || session.host || session.name}) : ${reason}`,
             status: 'error',
           },
         },
@@ -2142,14 +2371,24 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // Manually reconnect remote SSH session
+  // Manually reconnect remote SSH / Telnet / Serial session
   const handleManualReconnect = async () => {
     if (isReconnecting || session.type === 'local') return;
-    setIsReconnecting(true);
-    onUpdateSessionStatus?.('connecting');
     setDisconnectReason(null);
     hasAppendedTimeoutNoticeRef.current = false;
     authRetryCountRef.current = 0;
+
+    // Serial console reconnects directly to the UART/COM port without prompting for SSH credentials
+    if (session.type === 'serial') {
+      authAbortedRef.current = false;
+      const effectiveUser = (session.user || runtimeUser || '').trim();
+      const effectivePass = isPasswordConfiguredRef.current ? (session.password || '').trim() : '';
+      await handleConnectSerialSession(effectiveUser, effectivePass);
+      return;
+    }
+
+    setIsReconnecting(true);
+    onUpdateSessionStatus?.('connecting');
 
     // If authentication previously aborted due to repeated failures, prompt directly for credentials
     // rather than resending bad passwords and failing again
@@ -2532,6 +2771,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     let unlistenOut: (() => void) | null = null;
     let unlistenNeed: (() => void) | null = null;
     let unlistenReady: (() => void) | null = null;
+    let unlistenDisc: (() => void) | null = null;
 
     listen<{ session_id: string; lines: string[] }>('device-unsolicited-output', (ev) => {
       if (disposed) return;
@@ -2639,11 +2879,32 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       })
       .catch(() => {});
 
+    listen<{ session_id: string; reason?: string }>('device-disconnected', (ev) => {
+      if (disposed) return;
+      const p = ev.payload;
+      if (!p || p.session_id !== session.id) return;
+      const fallbackReason =
+        session.type === 'serial' ? t('serial_disconnected') : t('telnet_closed_by_remote');
+      const reason = (p.reason || '').trim() || fallbackReason;
+      setLoginPromptStage('idle');
+      setSetupPromptLabel('');
+      notifySessionTimeoutInTerminal(reason, true);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenDisc = fn;
+        }
+      })
+      .catch(() => {});
+
     return () => {
       disposed = true;
       unlistenOut?.();
       unlistenNeed?.();
       unlistenReady?.();
+      unlistenDisc?.();
     };
   }, [session.id, session.type]);
 
@@ -3064,8 +3325,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   /**
    * Launch command in real interactive PTY (xterm.js) and record it into learned storage
    */
-  const launchInteractivePty = (actualCmd: string) => {
-    rememberInteractiveCommand(actualCmd);
+  const launchInteractivePty = (actualCmd: string, rememberAsInteractive: boolean = true) => {
+    if (rememberAsInteractive) {
+      rememberInteractiveCommand(actualCmd);
+    }
     const ptyId = `pty-fg-${session.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     runningExecutionIdRef.current = ptyId;
     setIsExecuting(true);
@@ -3274,10 +3537,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
-    // 3. Check if full-screen interactive TUI program (top, htop, watch, vim, nano, claude, python, etc.): launch native full-screen PTY
+    // 3. Check if full-screen interactive TUI program (top, htop, watch, vim, nano, claude, python, etc.): launch native PTY
+    //    Progress-bar commands (dnf/yum/apt/pip/docker pull/wget/rsync/git clone) stay inline right in the stream!
     const isZmodem = /^(rz|sz|rc|zc)\b/i.test(actualCmd.trim());
-    if (!isSwitch && (isZmodem || isFullscreenTuiCommand(actualCmd, session.type) || isInteractiveCommand(actualCmd, session.type))) {
-      launchInteractivePty(actualCmd);
+    const needsInteractivePty =
+      isZmodem ||
+      isFullscreenTuiCommand(actualCmd, session.type) ||
+      isInteractiveCommand(actualCmd, session.type);
+    if (!isSwitch && needsInteractivePty) {
+      launchInteractivePty(actualCmd, true);
       return;
     }
 
@@ -3406,7 +3674,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const fullOutput = res.stdout + (res.stderr ? (res.stdout ? '\n' : '') + res.stderr : '');
       // Trim only leading blank newlines and trailing whitespace without removing column indentation
       // Preserves column indentation alignment for commands like free -h
-      let cleanOutput = fullOutput.replace(/\r\r\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^[\r\n]+/, '').trimEnd();
+      let cleanOutput = stripTerminalEscapes(fullOutput, true).replace(/\r\r\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^[\r\n]+/, '').trimEnd();
       if (isSwitch) {
         cleanOutput = cleanOutput
           .split('\n')
@@ -3448,16 +3716,32 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
 
-      // Suppress empty output notices on successful silent commands like cd or mkdir
-      const isSilentSuccessCmd = res.exit_code === 0 && !cleanOutput.trim();
+      // Suppress empty output blocks on commands with no stdout/stderr (e.g. cd, mkdir, grep/pgrep with 0 matches)
+      // while preserving SSH disconnect notices (exit code 255).
+      const isSilentEmptyOutput = !cleanOutput.trim() && res.exit_code !== 255;
 
-      if (isSilentSuccessCmd) {
+      if (isSilentEmptyOutput) {
         if (isAutoLogEnabled()) {
-          const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: 0, ${res.duration_ms}ms)\n`;
+          const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: ${res.exit_code}, ${res.duration_ms}ms)\n`;
           appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
         }
         setBlocks((prev) => prev.filter((b) => b.id !== outputBlockId));
         scrollToBottom(true);
+        if (activeCopilotExecReqRef.current) {
+          const reqId = activeCopilotExecReqRef.current;
+          activeCopilotExecReqRef.current = null;
+          window.dispatchEvent(
+            new CustomEvent('aiterminal-copilot-exec-state', {
+              detail: {
+                executionReqId: reqId,
+                phase: res.exit_code === 0 ? 'completed' : 'error',
+                exitCode: res.exit_code,
+                durationMs: res.duration_ms,
+                outputPreview: '',
+              },
+            })
+          );
+        }
         if (!isAiTriggered || !isAgentActive || (!autoReview && !aiConfig.agentMode)) {
           return;
         }
@@ -3466,8 +3750,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (!cleanOutput.trim()) {
         if (res.exit_code === 255) {
           cleanOutput = '[SSH connection terminated or remote host rejected connection (exit code 255)]';
-        } else if (res.exit_code !== 0) {
-          cleanOutput = `[Command execution error, exit code: ${res.exit_code}]`;
         } else {
           cleanOutput = '';
         }
@@ -3535,7 +3817,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
       }
       const isConnectionDropped =
-        /timed out or disconnected|connection.*(?:closed|reset)|broken pipe|network is unreachable|channel disconnected/i.test(errStr);
+        /timed out or disconnected|connection.*(?:closed|reset)|broken pipe|network is unreachable|channel disconnected|failed to open serial port|无法打开串口|serial port .* disconnected|device session disconnected|device removed|系统找不到指定的文件/i.test(errStr);
       if (session.type !== 'local' && isConnectionDropped) {
         if (!isPasswordConfiguredRef.current) {
           setRuntimePassword('');
@@ -3607,17 +3889,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setBlocks((prev) =>
           prev.map((b) => {
             if (b.id !== runningBlock.id || b.type !== 'command_output') return b;
+            const curOut = b.data.output || '';
+            const sep = curOut.endsWith(':') || curOut.endsWith('?') ? ' ' : '';
             return {
               ...b,
               data: {
                 ...b.data,
-                output: `${b.data.output || ''}${textToAppend}`,
+                output: `${curOut}${sep}${textToAppend}`,
               },
             };
           })
         );
       }
-      if (session.type === 'telnet' || isSwitch) {
+      if (session.type === 'telnet' || isSwitch || session.type === 'ssh') {
         invoke('send_telnet_input', { sessionId: session.id, input: `${enteredVal}\r` }).catch(() => {});
       } else if (activeSubshellRef.current) {
         invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredVal}\r` }).catch(() => {});
@@ -4388,6 +4672,34 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (session.type === 'serial' && needsSerialWakeup) {
         invoke('send_telnet_input', { sessionId: session.id, input: '\r' }).catch(() => {});
       }
+      if (session.type === 'ssh' && !isSwitch && hasSshBgJobsRef.current) {
+        invoke<{ output: string; has_remaining: boolean }>('reap_ssh_background_jobs', {
+          sessionId: session.id,
+        })
+          .then((res) => {
+            const rem = Boolean(res?.has_remaining);
+            hasSshBgJobsRef.current = rem;
+            setHasSshBgJobs(rem);
+            const txt = (res?.output || '').trimEnd();
+            if (txt) {
+              setBlocks((prev) => [
+                ...prev,
+                {
+                  id: `bg-reap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  type: 'command_output',
+                  timestamp: Date.now(),
+                  data: {
+                    command: '',
+                    output: txt,
+                    status: /\]\+\s+Exit\s+[1-9]/.test(txt) ? 'error' : 'info',
+                  },
+                },
+              ]);
+              scrollToBottom(true);
+            }
+          })
+          .catch(() => {});
+      }
       scrollToBottom(true);
       return;
     }
@@ -4692,6 +5004,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     } else {
       // Standard shell command (dir, ls, ping, git, etc.) -> execute directly without AI cards
+      if (session.type === 'ssh' && !isSwitch && /(?:^|[^&<>|\\])&\s*$/.test(raw)) {
+        hasSshBgJobsRef.current = true;
+        setHasSshBgJobs(true);
+      }
       executeCommand(raw, raw, false);
     }
   };
@@ -6062,6 +6378,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                         <RunningCommandBadge
                           command={block.data.command}
                           hasOutput={!!block.data.output}
+                          latestOutput={block.data.output}
                           onCancel={() => handleCancelExecution(block.id)}
                         />
                       ) : null}
@@ -6270,13 +6587,59 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           });
         })()}
 
-        {/* Display thinking badge only during actual AI reasoning */}
+        {/* Display thinking badge & real-time AI tool execution trace during AI reasoning */}
         {isAiThinking && (
-          <div className="flex items-center gap-2 py-1 text-cyan-400 text-xs select-none">
-            <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
-            <span className="font-mono text-slate-300">
-              {t('ai_thinking_prompt')}
-            </span>
+          <div className="py-1.5 space-y-1.5 select-none">
+            <div className="flex items-center gap-2 text-cyan-400 text-xs">
+              <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+              <span className="font-mono text-slate-300">
+                {t('ai_thinking_prompt')}
+              </span>
+            </div>
+            {liveAgentToolSteps.length > 0 && (
+              <div className="ml-5 max-w-2xl rounded-lg bg-slate-950/80 border border-cyan-800/40 px-2.5 py-1.5 space-y-1">
+                {liveAgentToolSteps.map((step) => {
+                  const i18nKey = `ai_tool_name_${step.tool_name}` as any;
+                  const translated = t(i18nKey);
+                  const label =
+                    translated && translated !== i18nKey ? translated : step.tool_name;
+                  const isRunning = step.status === 'running';
+                  const isErr = step.status === 'error';
+                  return (
+                    <div
+                      key={step.step_id}
+                      className="flex items-center justify-between gap-2 text-[11px] font-mono"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isRunning ? (
+                          <Loader2 className="w-3 h-3 text-cyan-400 animate-spin flex-shrink-0" />
+                        ) : isErr ? (
+                          <AlertTriangle className="w-3 h-3 text-amber-400 flex-shrink-0" />
+                        ) : (
+                          <ShieldCheck className="w-3 h-3 text-emerald-400 flex-shrink-0" />
+                        )}
+                        <span className="text-slate-200 font-sans font-medium flex-shrink-0">
+                          {label}
+                        </span>
+                        {step.action && (
+                          <span className="px-1.5 py-0.2 rounded bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-[10px]">
+                            {step.action}
+                          </span>
+                        )}
+                        <span className="text-cyan-300/90 truncate">
+                          {isRunning ? t('ai_tool_running') : step.summary}
+                        </span>
+                      </div>
+                      {!isRunning && (
+                        <span className="text-[10px] text-slate-500 flex-shrink-0">
+                          {step.duration_ms}ms
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -6396,27 +6759,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         {pendingAttachments.length > 0 && (
           <div className="flex items-center flex-wrap gap-1.5 py-1.5 px-2 my-1 rounded-lg bg-[#0d1424] border border-indigo-500/40 text-xs select-none">
             {pendingAttachments.map((att) => (
-              <span
+              <AttachmentChip
                 key={att.id}
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200 font-mono text-[11px]"
-              >
-                {att.kind === 'image' ? (
-                  <ImageIcon className="w-3 h-3 text-cyan-400" />
-                ) : (
-                  <FileText className="w-3 h-3 text-indigo-400" />
-                )}
-                <span className="truncate max-w-[160px]">{att.name}</span>
-                <span className="text-[10px] text-slate-500">
-                  ({Math.max(1, Math.round(att.sizeBytes / 1024))}KB)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))}
-                  className="text-slate-400 hover:text-rose-400 cursor-pointer"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
+                attachment={att}
+                compact
+                showSize
+                onRemove={() =>
+                  setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                }
+              />
             ))}
             <button
               type="button"
@@ -6677,7 +7028,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               <button
                 type="button"
                 onClick={() => attachFileInputRef.current?.click()}
-                className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
                   pendingAttachments.length > 0
                     ? 'bg-indigo-600 text-white border-indigo-500 font-semibold'
                     : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-indigo-500/50'
@@ -6685,10 +7036,37 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 title={t('ai_attach_tip')}
               >
                 <Paperclip className="w-2.5 h-2.5 text-indigo-400" />
-                <span>
-                  {t('ai_attach_btn')}
-                  {pendingAttachments.length > 0 ? ` (${pendingAttachments.length})` : ''}
-                </span>
+                {!isSplitMode ? (
+                  <span>
+                    {t('ai_attach_btn')}
+                    {pendingAttachments.length > 0 ? ` (${pendingAttachments.length})` : ''}
+                  </span>
+                ) : pendingAttachments.length > 0 ? (
+                  <span>{pendingAttachments.length}</span>
+                ) : null}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const cur = getKbConfig();
+                  const next = !kbEnabled;
+                  setKbEnabledState(next);
+                  saveKbConfig({ ...cur, enabled: next });
+                }}
+                className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                  kbEnabled
+                    ? theme.isLight
+                      ? 'bg-emerald-100 border-emerald-300 text-emerald-900 font-semibold'
+                      : 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
+                    : theme.isLight
+                    ? 'bg-slate-100 border-slate-300 text-slate-600'
+                    : 'bg-slate-900 border-slate-800 text-slate-500'
+                }`}
+                title={`KB · ${t('kb_enable_desc')}`}
+              >
+                <BookOpen className="w-2.5 h-2.5" />
+                {!isSplitMode && <span>KB</span>}
               </button>
 
               <button
@@ -6698,32 +7076,34 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   setAgentToolsEnabledState(next);
                   setAiToolsEnabled(next);
                 }}
-                className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
                   agentToolsEnabled
                     ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
                     : 'bg-slate-900 border-slate-800 text-slate-500'
                 }`}
-                title={t('ai_tools_tip')}
+                title={`${t('ai_tools_label')}: ${agentToolsEnabled ? t('status_on') : t('status_off')} · ${t('ai_tools_tip')}`}
               >
                 <Wrench className="w-2.5 h-2.5" />
-                <span>
-                  {t('ai_tools_label')}: {agentToolsEnabled ? t('status_on') : t('status_off')}
-                </span>
+                {!isSplitMode && (
+                  <span>
+                    {t('ai_tools_label')}: {agentToolsEnabled ? t('status_on') : t('status_off')}
+                  </span>
+                )}
               </button>
 
               <div className="relative">
                 <button
                   type="button"
                   onClick={() => setSkillsPopoverOpen((prev) => !prev)}
-                  className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                  className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
                     skillsPopoverOpen
                       ? 'bg-indigo-600 text-white border-indigo-500'
                       : 'bg-slate-900 border-slate-800 text-indigo-300 hover:border-indigo-500/50'
                   }`}
-                  title={t('ai_skills_tip')}
+                  title={`${t('ai_skills_btn')} · ${t('ai_skills_tip')}`}
                 >
                   <Zap className="w-2.5 h-2.5 text-amber-400" />
-                  <span>{t('ai_skills_btn')}</span>
+                  {!isSplitMode && <span>{t('ai_skills_btn')}</span>}
                 </button>
               </div>
             </>
@@ -6733,7 +7113,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             <button
               type="button"
               onClick={() => setAutoReview(!autoReview)}
-              className={`px-2 py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
                 autoReview
                   ? theme.isLight
                     ? 'bg-cyan-100 border-cyan-300 text-cyan-900 font-semibold'
@@ -6742,25 +7122,54 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   ? 'bg-slate-100 border-slate-300 text-slate-600'
                   : 'bg-slate-900 border-slate-800 text-slate-500'
               }`}
-              title={t('auto_review_toggle_tip')}
+              title={`${t('review_label')}: ${autoReview ? t('status_on') : t('status_off')} · ${t('auto_review_toggle_tip')}`}
             >
-              {t('review_label')}: {autoReview ? t('status_on') : t('status_off')}
+              {isSplitMode && <Sparkles className="w-2.5 h-2.5" />}
+              {!isSplitMode && (
+                <span>
+                  {t('review_label')}: {autoReview ? t('status_on') : t('status_off')}
+                </span>
+              )}
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="flex items-center gap-1 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer text-[10px] whitespace-nowrap flex-shrink-0 ml-0.5"
-            title={t('ai_settings_status_tip')}
-          >
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                aiConfig.enabled ? 'bg-emerald-500' : 'bg-slate-500'
-              }`}
-            />
-            <span>{aiConfig.enabled ? t('ai_status_ready') : t('ai_status_disabled')}</span>
-          </button>
+          {(() => {
+            const base = (aiConfig.baseUrl || '').trim();
+            const isLocalKeyless =
+              /(?:localhost|127\.0\.0\.1|0\.0\.0\.0|::1)(?::\d+)?/i.test(base) ||
+              /11434/.test(base);
+            const isAiConfigured = Boolean(
+              aiConfig.enabled &&
+                base.length > 0 &&
+                (aiConfig.model || '').trim().length > 0 &&
+                ((aiConfig.apiKey || '').trim().length > 0 || isLocalKeyless)
+            );
+            const dotClass = !aiConfig.enabled
+              ? 'bg-slate-500'
+              : isAiConfigured
+              ? 'bg-emerald-500'
+              : 'bg-amber-400';
+            const label = !aiConfig.enabled
+              ? t('ai_status_disabled')
+              : isAiConfigured
+              ? t('ai_status_ready')
+              : t('ai_status_unconfigured');
+            return (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className={`flex items-center gap-1 transition-colors cursor-pointer text-[10px] whitespace-nowrap flex-shrink-0 ml-0.5 ${
+                  aiConfig.enabled && !isAiConfigured
+                    ? 'text-amber-300/90 hover:text-amber-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+                title={t('ai_settings_status_tip')}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
+                <span>{label}</span>
+              </button>
+            );
+          })()}
         </div>
       </div>
     </div>

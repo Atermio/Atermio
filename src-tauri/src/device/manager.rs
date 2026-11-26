@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use replaykit::classify::ScreenState;
 use replaykit::profile::VendorProfile;
 use replaykit::session::{
-    Command, DeviceSession, Event, Outcome, RunOpts, SessionConfig,
+    Command, DeviceSession, Event, Outcome, RunOpts, SessionConfig, SessionEnd,
 };
 use replaykit::telnet::TelnetConfig;
 use tauri::{AppHandle, Emitter};
@@ -302,6 +302,26 @@ impl DeviceSessionManager {
         }
     }
 
+    /// Closes all active managed device sessions holding a given physical serial port (e.g. `COM9`)
+    /// so Native Terminal (`RawSerialManager`) can acquire the exclusive OS COM handle cleanly.
+    pub fn close_sessions_for_port(&self, port_name: &str) {
+        let target = port_name.trim();
+        if target.is_empty() {
+            return;
+        }
+        let matching_ids: Vec<String> = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .filter(|(_, s)| s.host.trim().eq_ignore_ascii_case(target))
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for id in matching_ids {
+            self.close_session(&id);
+        }
+    }
+
     /// Establishes or retrieves a Telnet session using the DeviceSession actor.
     pub async fn connect_telnet(
         &self,
@@ -424,11 +444,38 @@ impl DeviceSessionManager {
         let mut session = DeviceSession::new(transport, source, sink, cfg);
         let is_alive_clone = Arc::clone(&is_alive);
         let is_logged_in_clone = Arc::clone(&is_logged_in);
+        let session_id_task = session_id.clone();
+        let host_task = host.clone();
+        let app_task = app.clone();
 
         let task_handle = tokio::spawn(async move {
-            let _ = session.run().await;
-            is_alive_clone.store(false, Ordering::SeqCst);
+            let end = session.run().await;
+            let was_expected_close = !is_alive_clone.swap(false, Ordering::SeqCst);
             is_logged_in_clone.store(false, Ordering::SeqCst);
+            {
+                let mut guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cur) = guard.get(&session_id_task) {
+                    if Arc::ptr_eq(&cur.is_alive, &is_alive_clone) {
+                        guard.remove(&session_id_task);
+                    }
+                }
+            }
+            if !was_expected_close {
+                let reason = match end {
+                    SessionEnd::Error(e) => e,
+                    SessionEnd::Eof => format!("Telnet connection '{}' closed by remote host", host_task),
+                    SessionEnd::Closed | SessionEnd::SinkGone => {
+                        format!("Telnet connection '{}' closed", host_task)
+                    }
+                };
+                let _ = app_task.emit(
+                    "device-disconnected",
+                    serde_json::json!({
+                        "session_id": session_id_task,
+                        "reason": reason,
+                    }),
+                );
+            }
         });
 
         let active_session = Arc::new(ActiveDeviceSession {
@@ -736,11 +783,38 @@ impl DeviceSessionManager {
         let mut session = DeviceSession::new(transport, source, sink, cfg);
         let is_alive_clone = Arc::clone(&is_alive);
         let is_logged_in_clone = Arc::clone(&is_logged_in);
+        let session_id_task = session_id.clone();
+        let port_name_task = port_name.clone();
+        let app_task = app.clone();
 
         let task_handle = tokio::spawn(async move {
-            let _ = session.run().await;
-            is_alive_clone.store(false, Ordering::SeqCst);
+            let end = session.run().await;
+            let was_expected_close = !is_alive_clone.swap(false, Ordering::SeqCst);
             is_logged_in_clone.store(false, Ordering::SeqCst);
+            {
+                let mut guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cur) = guard.get(&session_id_task) {
+                    if Arc::ptr_eq(&cur.is_alive, &is_alive_clone) {
+                        guard.remove(&session_id_task);
+                    }
+                }
+            }
+            if !was_expected_close {
+                let reason = match end {
+                    SessionEnd::Error(e) => e,
+                    SessionEnd::Eof => format!("Serial port '{}' disconnected", port_name_task),
+                    SessionEnd::Closed | SessionEnd::SinkGone => {
+                        format!("Serial port '{}' closed", port_name_task)
+                    }
+                };
+                let _ = app_task.emit(
+                    "device-disconnected",
+                    serde_json::json!({
+                        "session_id": session_id_task,
+                        "reason": reason,
+                    }),
+                );
+            }
         });
 
         let active_session = Arc::new(ActiveDeviceSession {
@@ -1484,6 +1558,20 @@ impl DeviceSessionManager {
 
             let mut output_lines: Vec<String> = Vec::new();
             let cmd_tx_clone = sess.cmd_tx.clone();
+            let mut ai_auto_answers: u8 = 0;
+            let mut last_auto_prompt: Option<String> = None;
+            let step_lower = step_cmd.trim().to_ascii_lowercase();
+            let is_safe_export_or_save = (step_lower.starts_with("copy ")
+                || step_lower.starts_with("tftp ")
+                || step_lower.starts_with("ftp ")
+                || step_lower == "save"
+                || step_lower.starts_with("save ")
+                || step_lower == "write"
+                || step_lower.starts_with("write "))
+                && !step_lower.contains("erase")
+                && !step_lower.contains("delete")
+                && !step_lower.contains("reload")
+                && !step_lower.contains("format");
 
             loop {
                 if is_cancelled() {
@@ -1508,6 +1596,51 @@ impl DeviceSessionManager {
                                     submit: true,
                                 })
                                 .await;
+                        }
+                        Event::NeedInput {
+                            id,
+                            state: ScreenState::Input { label, default },
+                        } if id == cmd_id && is_ai && !default.is_empty() && ai_auto_answers < 6 => {
+                            // Autonomous AI switch transfers (e.g. Cisco `copy running-config tftp://<ip>/<file>`):
+                            // accept bracketed defaults automatically unless the exact same prompt repeats (indicating rejection).
+                            if last_auto_prompt.as_deref() == Some(label.as_str()) {
+                                let _ = cmd_tx_clone.send(Command::Interrupt).await;
+                            } else {
+                                last_auto_prompt = Some(label);
+                                ai_auto_answers += 1;
+                                let _ = cmd_tx_clone
+                                    .send(Command::Answer {
+                                        id,
+                                        text: String::new(),
+                                        secret: false,
+                                        submit: true,
+                                    })
+                                    .await;
+                            }
+                        }
+                        Event::NeedInput {
+                            id,
+                            state: ScreenState::Confirm { question, default },
+                        } if id == cmd_id && is_ai && is_safe_export_or_save && ai_auto_answers < 6 => {
+                            if last_auto_prompt.as_deref() == Some(question.as_str()) {
+                                let _ = cmd_tx_clone.send(Command::Interrupt).await;
+                            } else {
+                                last_auto_prompt = Some(question);
+                                ai_auto_answers += 1;
+                                let ans = if default == Some(true) {
+                                    String::new()
+                                } else {
+                                    "y".to_string()
+                                };
+                                let _ = cmd_tx_clone
+                                    .send(Command::Answer {
+                                        id,
+                                        text: ans,
+                                        secret: false,
+                                        submit: true,
+                                    })
+                                    .await;
+                            }
                         }
                         Event::Done {
                             id,

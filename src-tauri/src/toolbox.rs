@@ -501,6 +501,7 @@ struct TunnelRuntime {
 
 #[derive(Clone)]
 pub struct ToolboxManager {
+    app_handle: Arc<Mutex<Option<AppHandle>>>,
     tftp: Arc<Mutex<TftpRuntime>>,
     http: Arc<Mutex<HttpRuntime>>,
     ftp: Arc<Mutex<FtpRuntime>>,
@@ -524,6 +525,7 @@ impl ToolboxManager {
             .unwrap_or_else(|| "127.0.0.1".to_string());
 
         Self {
+            app_handle: Arc::new(Mutex::new(None)),
             tftp: Arc::new(Mutex::new(TftpRuntime {
                 config: TftpConfig {
                     bind_ip: "0.0.0.0".to_string(),
@@ -585,6 +587,17 @@ impl ToolboxManager {
                 entries: VecDeque::new(),
             })),
             tunnels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn bind_app(&self, app: AppHandle) {
+        *self.app_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
+    }
+
+    pub fn emit_summary_changed(&self) {
+        let app_opt = self.app_handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(app) = app_opt {
+            let _ = app.emit("toolbox-summary-changed", self.summary());
         }
     }
 
@@ -663,10 +676,12 @@ impl ToolboxManager {
                 push_log(&mut g.logs, "info", "server", "TFTP server stopped");
             }
         }
+        self.emit_summary_changed();
         self.tftp_status()
     }
 
     pub async fn start_tftp(&self, app: AppHandle, cfg: TftpConfig) -> Result<TftpStatus, String> {
+        self.bind_app(app.clone());
         let _ = self.stop_tftp();
         let root = PathBuf::from(&cfg.root_dir);
         std::fs::create_dir_all(&root)
@@ -690,6 +705,7 @@ impl ToolboxManager {
                 &format!("TFTP server listening on udp://{} (root: {})", bind_addr, cfg.root_dir),
             );
         }
+        self.emit_summary_changed();
 
         let state_arc = Arc::clone(&self.tftp);
         let app_clone = app.clone();
@@ -758,10 +774,12 @@ impl ToolboxManager {
                 push_log(&mut g.logs, "info", "server", "HTTP file server stopped");
             }
         }
+        self.emit_summary_changed();
         self.http_status()
     }
 
     pub async fn start_http(&self, app: AppHandle, cfg: HttpServerConfig) -> Result<HttpServerStatus, String> {
+        self.bind_app(app.clone());
         let _ = self.stop_http();
         let root = PathBuf::from(&cfg.root_dir);
         std::fs::create_dir_all(&root)
@@ -785,6 +803,7 @@ impl ToolboxManager {
                 &format!("HTTP file server listening on http://{} (root: {})", bind_addr, cfg.root_dir),
             );
         }
+        self.emit_summary_changed();
 
         let state_arc = Arc::clone(&self.http);
         let app_clone = app.clone();
@@ -849,10 +868,12 @@ impl ToolboxManager {
                 push_log(&mut g.logs, "info", "server", "FTP server stopped");
             }
         }
+        self.emit_summary_changed();
         self.ftp_status()
     }
 
     pub async fn start_ftp(&self, app: AppHandle, cfg: FtpServerConfig) -> Result<FtpServerStatus, String> {
+        self.bind_app(app.clone());
         let _ = self.stop_ftp();
         let root = PathBuf::from(&cfg.root_dir);
         std::fs::create_dir_all(&root)
@@ -895,6 +916,7 @@ impl ToolboxManager {
                 &format!("FTP server listening on ftp://{} (PASV IP: {}, root: {})", bind_addr, adv_ip, cfg.root_dir),
             );
         }
+        self.emit_summary_changed();
 
         let state_arc = Arc::clone(&self.ftp);
         let app_clone = app.clone();
@@ -960,10 +982,12 @@ impl ToolboxManager {
             }
             g.running = false;
         }
+        self.emit_summary_changed();
         self.syslog_status()
     }
 
     pub async fn start_syslog(&self, app: AppHandle, cfg: SyslogConfig) -> Result<SyslogStatus, String> {
+        self.bind_app(app.clone());
         let _ = self.stop_syslog();
         let bind_addr = format!("{}:{}", cfg.bind_ip, cfg.port);
         let socket = UdpSocket::bind(&bind_addr)
@@ -977,6 +1001,7 @@ impl ToolboxManager {
             g.shutdown_tx = Some(tx);
             g.running = true;
         }
+        self.emit_summary_changed();
 
         let state_arc = Arc::clone(&self.syslog);
         let app_clone = app.clone();
@@ -1355,15 +1380,6 @@ async fn handle_tftp_request(
         idx += 2;
     }
 
-    let transfer_bind = format!("{}:0", cfg.bind_ip);
-    let sock = match UdpSocket::bind(&transfer_bind).await {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    if sock.connect(peer).await.is_err() {
-        return;
-    }
-
     let peer_str = peer.to_string();
     let emit_log = |level: &str, msg: &str| {
         let entry = {
@@ -1372,6 +1388,19 @@ async fn handle_tftp_request(
         };
         let _ = app.emit("toolbox-tftp-log", entry);
     };
+
+    let transfer_bind = format!("{}:0", cfg.bind_ip);
+    let sock = match UdpSocket::bind(&transfer_bind).await {
+        Ok(s) => s,
+        Err(e) => {
+            emit_log("error", &format!("Failed to bind transfer UDP socket '{}': {}", transfer_bind, e));
+            return;
+        }
+    };
+    if let Err(e) = sock.connect(peer).await {
+        emit_log("error", &format!("Failed to connect transfer UDP socket to {}: {}", peer, e));
+        return;
+    }
 
     let target_path = match safe_join_root(Path::new(&cfg.root_dir), &filename) {
         Ok(p) => p,
@@ -1518,12 +1547,12 @@ async fn handle_tftp_request(
             oack_opts.push(("timeout".to_string(), to.to_string()));
         }
 
-        let initial_reply = if !oack_opts.is_empty() {
+        let mut last_ack = if !oack_opts.is_empty() {
             build_tftp_oack(&oack_opts)
         } else {
             build_tftp_ack(0)
         };
-        let _ = sock.send(&initial_reply).await;
+        let _ = sock.send(&last_ack).await;
 
         let mut expected_block: u16 = 1;
         let mut recv_buf = vec![0u8; blksize + 16];
@@ -1531,7 +1560,11 @@ async fn handle_tftp_request(
 
         loop {
             let mut got_packet = false;
-            for _ in 0..5 {
+            for attempt in 0..5 {
+                if attempt > 0 {
+                    // RFC 1350: retransmit last ACK/OACK on timeout in case the reply was dropped
+                    let _ = sock.send(&last_ack).await;
+                }
                 if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(timeout_secs), sock.recv(&mut recv_buf)).await {
                     if n >= 4 {
                         let op = u16::from_be_bytes([recv_buf[0], recv_buf[1]]);
@@ -1543,7 +1576,8 @@ async fn handle_tftp_request(
                                 emit_log("error", &format!("WRQ '{}' write error: {}", filename, e));
                                 return;
                             }
-                            let _ = sock.send(&build_tftp_ack(blk)).await;
+                            last_ack = build_tftp_ack(blk);
+                            let _ = sock.send(&last_ack).await;
                             total_received += payload.len() as u64;
                             got_packet = true;
                             if payload.len() < blksize {
@@ -1778,6 +1812,88 @@ async fn handle_http_connection(
         return;
     }
 
+    if method == "POST" && decoded_path == "/__aiterm_batch_download" {
+        if content_length == 0 || content_length > 2 * 1024 * 1024 {
+            let mut s = reader.into_inner();
+            write_http_response(
+                &mut s,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                b"Invalid batch download request",
+                "",
+            )
+            .await;
+            return;
+        }
+        let mut body = vec![0u8; content_length];
+        if reader.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        let rel_paths = parse_batch_download_paths(&body);
+        if rel_paths.is_empty() {
+            let mut s = reader.into_inner();
+            write_http_response(
+                &mut s,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                b"No files selected",
+                "",
+            )
+            .await;
+            return;
+        }
+        let root_dir = PathBuf::from(&cfg.root_dir);
+        let zip_res = tokio::task::spawn_blocking(move || build_batch_zip(&root_dir, &rel_paths)).await;
+        let mut s = reader.into_inner();
+        match zip_res {
+            Ok(Ok((zip_bytes, file_count))) => {
+                let archive_name = format!(
+                    "aiterminal_batch_{}.zip",
+                    Local::now().format("%Y%m%d_%H%M%S")
+                );
+                let extra = format!(
+                    "Content-Disposition: attachment; filename=\"{}\"\r\nCache-Control: no-store\r\n",
+                    archive_name
+                );
+                write_http_response(&mut s, "200 OK", "application/zip", &zip_bytes, &extra).await;
+                {
+                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.bytes_sent += zip_bytes.len() as u64;
+                }
+                emit_log(
+                    "success",
+                    &format!(
+                        "POST /__aiterm_batch_download -> 200 ({} file(s), {} bytes)",
+                        file_count,
+                        zip_bytes.len()
+                    ),
+                );
+            }
+            Ok(Err(err)) => {
+                write_http_response(
+                    &mut s,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    err.as_bytes(),
+                    "",
+                )
+                .await;
+                emit_log("warn", &format!("Batch download failed: {}", err));
+            }
+            Err(err) => {
+                write_http_response(
+                    &mut s,
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    format!("ZIP task error: {}", err).as_bytes(),
+                    "",
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
     if method == "POST" {
         if !cfg.allow_upload {
             let mut s = reader.into_inner();
@@ -1851,36 +1967,56 @@ async fn handle_http_connection(
     if target_path.is_dir() {
         let mut rows = String::new();
         if decoded_path != "/" && !decoded_path.is_empty() {
-            rows.push_str("<tr><td><a href=\"../\">../</a></td><td>-</td><td>DIR</td></tr>");
+            rows.push_str(
+                "<tr><td class=\"cb-col\"></td><td><a href=\"../\">../</a></td><td>-</td><td>DIR</td><td></td></tr>",
+            );
         }
+        let mut selectable_count: usize = 0;
         if let Ok(items) = list_directory_files(&target_path.to_string_lossy()) {
+            let base_prefix = if decoded_path.ends_with('/') {
+                decoded_path.clone()
+            } else {
+                format!("{}/", decoded_path)
+            };
+            let encoded_base = percent_encode_path(&base_prefix);
+            let rel_prefix = base_prefix.trim_start_matches('/');
             for item in items {
+                selectable_count += 1;
                 let slash = if item.is_dir { "/" } else { "" };
-                let base_prefix = if decoded_path.ends_with('/') {
-                    decoded_path.clone()
-                } else {
-                    format!("{}/", decoded_path)
-                };
-                let href = format!("{}{}{}", base_prefix, item.name, slash);
+                let href = format!("{}{}{}", encoded_base, percent_encode_segment(&item.name), slash);
+                let rel_path = format!("{}{}", rel_prefix, item.name);
+                let escaped_name = html_escape(&item.name);
+                let escaped_rel = html_escape(&rel_path);
                 let size_str = if item.is_dir {
-                    "-".to_string()
+                    "DIR".to_string()
                 } else {
                     format_human_size(item.size)
                 };
+                let action_cell = if item.is_dir {
+                    format!("<a class=\"row-action\" href=\"{}\">Open</a>", href)
+                } else {
+                    format!("<a class=\"row-action\" href=\"{}\" download>Download</a>", href)
+                };
                 rows.push_str(&format!(
-                    "<tr><td><a href=\"{}\">{}{}</a></td><td>{}</td><td>{}</td></tr>",
-                    href, item.name, slash, size_str, item.modified
+                    "<tr><td class=\"cb-col\"><input type=\"checkbox\" class=\"row-cb\" name=\"files\" value=\"{}\" /></td><td><a href=\"{}\">{}{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    escaped_rel, href, escaped_name, slash, size_str, html_escape(&item.modified), action_cell
                 ));
             }
         }
         let upload_html = if cfg.allow_upload {
-            "<form method=\"POST\" action=\"/upload\" enctype=\"multipart/form-data\" style=\"margin-bottom:16px;padding:12px;border:1px solid #1e293b;border-radius:10px;background:#0f172a\"><input type=\"file\" name=\"file\" required style=\"color:#cbd5e1\" /> <button type=\"submit\" style=\"background:#4f46e5;color:#fff;border:none;padding:6px 14px;border-radius:6px;cursor:pointer\">Upload</button></form>"
+            "<form method=\"POST\" action=\"/upload\" enctype=\"multipart/form-data\" class=\"toolbar-card\"><input type=\"file\" name=\"file\" required style=\"color:#cbd5e1;font-size:12px\" /> <button type=\"submit\" class=\"btn btn-primary\">Upload</button></form>"
         } else {
             ""
         };
+        let batch_toolbar = if selectable_count > 0 {
+            "<div class=\"toolbar-card batch-bar\"><div class=\"batch-left\"><button type=\"button\" id=\"btnSelectAll\" class=\"btn btn-ghost\">Select All</button><button type=\"button\" id=\"btnClearAll\" class=\"btn btn-ghost\">Clear</button><span id=\"selectedCount\" class=\"sel-badge\">0 selected</span></div><button type=\"submit\" id=\"btnBatchDownload\" class=\"btn btn-primary\" disabled>Download Selected (.zip)</button></div>"
+        } else {
+            ""
+        };
+        let escaped_title_path = html_escape(&decoded_path);
         let html = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>AITerminal HTTP Server</title><style>body{{font-family:ui-monospace,Consolas,monospace;background:#090d16;color:#e2e8f0;padding:24px;max-width:960px;margin:0 auto}}a{{color:#38bdf8;text-decoration:none}}a:hover{{text-decoration:underline}}table{{width:100%;border-collapse:collapse;background:#0f172a;border-radius:10px;overflow:hidden}}th,td{{text-align:left;padding:8px 12px;border-bottom:1px solid #1e293b;font-size:13px}}th{{color:#94a3b8;background:#111827}}</style></head><body><h3 style=\"color:#38bdf8\">AITerminal HTTP Share — {}</h3>{}<table><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>{}</tbody></table></body></html>",
-            decoded_path, upload_html, rows
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>AITerminal HTTP Server</title><style>body{{font-family:ui-monospace,Consolas,monospace;background:#090d16;color:#e2e8f0;padding:24px;max-width:1040px;margin:0 auto}}a{{color:#38bdf8;text-decoration:none}}a:hover{{text-decoration:underline}}.toolbar-card{{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px;padding:11px 14px;border:1px solid #1e293b;border-radius:10px;background:#0f172a}}.batch-left{{display:flex;align-items:center;gap:8px;flex-wrap:wrap}}.btn{{border:none;padding:6px 13px;border-radius:7px;font-size:12px;font-family:inherit;cursor:pointer;transition:opacity .15s,background .15s}}.btn:disabled{{opacity:.45;cursor:not-allowed}}.btn-primary{{background:#4f46e5;color:#fff}}.btn-primary:hover:not(:disabled){{background:#4338ca}}.btn-ghost{{background:#1e293b;color:#cbd5e1;border:1px solid #334155}}.btn-ghost:hover{{background:#334155}}.sel-badge{{font-size:12px;color:#38bdf8;padding:2px 8px;border-radius:999px;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.3)}}table{{width:100%;border-collapse:collapse;background:#0f172a;border:1px solid #1e293b;border-radius:10px;overflow:hidden}}th,td{{text-align:left;padding:8px 12px;border-bottom:1px solid #1e293b;font-size:13px}}th{{color:#94a3b8;background:#111827}}tr:hover td{{background:rgba(30,41,59,.45)}}.cb-col{{width:34px;text-align:center}}input[type=\"checkbox\"]{{width:15px;height:15px;accent-color:#4f46e5;cursor:pointer}}.row-action{{font-size:12px;color:#818cf8}}</style></head><body><h3 style=\"color:#38bdf8;margin-top:0\">AITerminal HTTP Share — {}</h3>{}<form id=\"batchForm\" method=\"POST\" action=\"/__aiterm_batch_download\">{}<table><thead><tr><th class=\"cb-col\"><input type=\"checkbox\" id=\"cbHeader\" title=\"Select all\" /></th><th>Name</th><th>Size</th><th>Modified</th><th>Action</th></tr></thead><tbody>{}</tbody></table></form><script>(function(){{var header=document.getElementById('cbHeader');var boxes=Array.prototype.slice.call(document.querySelectorAll('.row-cb'));var countEl=document.getElementById('selectedCount');var dlBtn=document.getElementById('btnBatchDownload');var selAll=document.getElementById('btnSelectAll');var clearAll=document.getElementById('btnClearAll');function sync(){{var n=boxes.filter(function(b){{return b.checked;}}).length;if(countEl)countEl.textContent=n+' selected';if(dlBtn)dlBtn.disabled=(n===0);if(header){{header.checked=(boxes.length>0&&n===boxes.length);header.indeterminate=(n>0&&n<boxes.length);}}}}if(header){{header.addEventListener('change',function(){{boxes.forEach(function(b){{b.checked=header.checked;}});sync();}});}}boxes.forEach(function(b){{b.addEventListener('change',sync);}});if(selAll){{selAll.addEventListener('click',function(){{boxes.forEach(function(b){{b.checked=true;}});sync();}});}}if(clearAll){{clearAll.addEventListener('click',function(){{boxes.forEach(function(b){{b.checked=false;}});sync();}});}}sync();}})();</script></body></html>",
+            escaped_title_path, upload_html, batch_toolbar, rows
         );
         if method == "HEAD" {
             let hdr = format!(
@@ -1954,6 +2090,249 @@ fn format_human_size(bytes: u64) -> String {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn percent_encode_path(path: &str) -> String {
+    path.split('/')
+        .map(percent_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn percent_decode_form(input: &str) -> String {
+    let plus_replaced = input.replace('+', " ");
+    percent_decode(&plus_replaced)
+}
+
+fn parse_batch_download_paths(body: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(body);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for pair in text.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "files" {
+                let decoded = percent_decode_form(v);
+                let normalized = decoded.trim().trim_start_matches('/').to_string();
+                if !normalized.is_empty() && seen.insert(normalized.clone()) {
+                    out.push(normalized);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_already_compressed_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "zip" | "gz" | "tgz" | "7z" | "rar" | "xz" | "bz2" | "jpg" | "jpeg" | "png" | "webp" | "mp4" | "mkv" | "pdf"
+    )
+}
+
+fn collect_batch_zip_entries(
+    canonical_root: &Path,
+    current_path: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+    seen: &mut std::collections::HashSet<String>,
+    total_bytes: &mut u64,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<(), String> {
+    if current_path.is_file() {
+        if out.len() >= max_files {
+            return Err(format!("Batch download exceeds {} file limit", max_files));
+        }
+        let meta = std::fs::metadata(current_path)
+            .map_err(|e| format!("Failed to inspect file: {}", e))?;
+        *total_bytes = total_bytes.saturating_add(meta.len());
+        if *total_bytes > max_bytes {
+            return Err("Batch download exceeds 256 MB total size limit".to_string());
+        }
+        let rel = current_path
+            .strip_prefix(canonical_root)
+            .map_err(|_| "Path escapes root directory".to_string())?;
+        let zip_name = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        if !zip_name.is_empty() && seen.insert(zip_name.clone()) {
+            out.push((zip_name, current_path.to_path_buf()));
+        }
+        return Ok(());
+    }
+
+    if current_path.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(current_path)
+            .map_err(|e| format!("Failed to read directory: {}", e))?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .collect();
+        entries.sort();
+        for child in entries {
+            let Ok(canon_child) = child.canonicalize() else {
+                continue;
+            };
+            if !canon_child.starts_with(canonical_root) {
+                continue;
+            }
+            collect_batch_zip_entries(
+                canonical_root,
+                &canon_child,
+                out,
+                seen,
+                total_bytes,
+                max_files,
+                max_bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn build_batch_zip(root_dir: &Path, rel_paths: &[String]) -> Result<(Vec<u8>, usize), String> {
+    use std::io::Write as _;
+
+    const MAX_FILES: usize = 2000;
+    const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+    let canonical_root = root_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid HTTP root directory: {}", e))?;
+
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_bytes: u64 = 0;
+
+    for rel in rel_paths {
+        let target = safe_join_root(root_dir, rel)?;
+        let Ok(canon_target) = target.canonicalize() else {
+            continue;
+        };
+        if !canon_target.starts_with(&canonical_root) {
+            return Err("Requested path escapes root directory".to_string());
+        }
+        collect_batch_zip_entries(
+            &canonical_root,
+            &canon_target,
+            &mut entries,
+            &mut seen,
+            &mut total_bytes,
+            MAX_FILES,
+            MAX_TOTAL_BYTES,
+        )?;
+    }
+
+    if entries.is_empty() {
+        return Err("No downloadable files found in selection".to_string());
+    }
+
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(cursor);
+    let mut buf = vec![0u8; 65536];
+
+    for (zip_name, full_path) in &entries {
+        let method = if is_already_compressed_ext(full_path) {
+            zip::CompressionMethod::Stored
+        } else {
+            zip::CompressionMethod::Deflated
+        };
+        let options = zip::write::SimpleFileOptions::default().compression_method(method);
+        zip.start_file(zip_name, options)
+            .map_err(|e| format!("Failed to add '{}' to ZIP: {}", zip_name, e))?;
+        let mut f = std::fs::File::open(full_path)
+            .map_err(|e| format!("Failed to open '{}': {}", zip_name, e))?;
+        loop {
+            let n = std::io::Read::read(&mut f, &mut buf)
+                .map_err(|e| format!("Failed to read '{}': {}", zip_name, e))?;
+            if n == 0 {
+                break;
+            }
+            zip.write_all(&buf[..n])
+                .map_err(|e| format!("Failed to write '{}' to ZIP: {}", zip_name, e))?;
+        }
+    }
+
+    let finished = zip
+        .finish()
+        .map_err(|e| format!("Failed to finalize ZIP archive: {}", e))?;
+    Ok((finished.into_inner(), entries.len()))
+}
+
+#[cfg(test)]
+mod http_batch_download_tests {
+    use super::*;
+
+    #[test]
+    fn parses_batch_form_paths_with_spaces_and_dedup() {
+        let body = b"files=foo+bar.cfg&files=sub%2Fswitch%20backup.txt&files=foo+bar.cfg&other=ignored";
+        let paths = parse_batch_download_paths(body);
+        assert_eq!(
+            paths,
+            vec!["foo bar.cfg".to_string(), "sub/switch backup.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn builds_valid_zip_from_files_and_folders_and_blocks_traversal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aiterminal_http_batch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("configs")).unwrap();
+        std::fs::write(tmp.join("a.txt"), b"hello-a").unwrap();
+        std::fs::write(tmp.join("configs").join("sw1.cfg"), b"hostname SW1\n").unwrap();
+
+        let (zip_bytes, count) =
+            build_batch_zip(&tmp, &["a.txt".to_string(), "configs".to_string()]).unwrap();
+        assert_eq!(count, 2);
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+        assert_eq!(archive.len(), 2);
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("configs/sw1.cfg").unwrap(), &mut s)
+            .unwrap();
+        assert_eq!(s, "hostname SW1\n");
+
+        // Ensure path traversal is rejected
+        let err = build_batch_zip(&tmp, &["../outside.txt".to_string()]);
+        assert!(err.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 
@@ -2827,10 +3206,971 @@ pub async fn toolbox_dns_lookup(host: String) -> Result<DnsLookupResult, String>
     dns_lookup(host).await
 }
 
+// ============================================================================
+// SSL/TLS Certificate Inspector & Domain WHOIS / Extended DNS
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SslCertInfo {
+    pub host: String,
+    pub port: u16,
+    pub valid: bool,
+    pub expired: bool,
+    pub expiring_soon: bool,
+    pub days_remaining: i64,
+    pub subject: String,
+    pub common_name: String,
+    pub issuer: String,
+    pub not_before: String,
+    pub not_after: String,
+    pub serial_number: String,
+    pub sha256_fingerprint: String,
+    pub sha1_fingerprint: String,
+    pub signature_algorithm: String,
+    pub tls_protocol: String,
+    pub cipher_suite: String,
+    pub san_list: Vec<String>,
+    pub chain_subjects: Vec<String>,
+    pub validation_error: Option<String>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsRecordEntry {
+    pub record_type: String,
+    pub value: String,
+    pub ttl: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainInfoResult {
+    pub domain: String,
+    pub root_domain: String,
+    pub latency_ms: u64,
+    pub source: String,
+    pub registrar: Option<String>,
+    pub created_date: Option<String>,
+    pub updated_date: Option<String>,
+    pub expiry_date: Option<String>,
+    pub days_until_expiry: Option<i64>,
+    pub statuses: Vec<String>,
+    pub nameservers: Vec<String>,
+    pub dnssec: Option<String>,
+    pub dns_records: Vec<DnsRecordEntry>,
+    pub raw_whois: Option<String>,
+    pub whois_error: Option<String>,
+}
+
+fn parse_host_and_port(input: &str, default_port: u16) -> Result<(String, u16), String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Host or URL is required".to_string());
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("tls://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme).trim();
+    let authority = authority.split('?').next().unwrap_or(authority).trim();
+    if authority.is_empty() {
+        return Err("Invalid host".to_string());
+    }
+    // IPv6 bracket notation [::1]:443
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((ip, tail)) = rest.split_once(']') {
+            if let Some(p_str) = tail.strip_prefix(':') {
+                let port = p_str.parse::<u16>().unwrap_or(default_port);
+                return Ok((ip.to_string(), port));
+            }
+            return Ok((ip.to_string(), default_port));
+        }
+    }
+    if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if let Ok(p) = p_str.parse::<u16>() {
+            if !h.is_empty() {
+                return Ok((h.trim_end_matches('.').to_string(), p));
+            }
+        }
+    }
+    Ok((authority.trim_end_matches('.').to_string(), default_port))
+}
+
+fn extract_root_domain(host: &str) -> String {
+    let clean = host.trim().trim_end_matches('.').to_lowercase();
+    if clean.parse::<IpAddr>().is_ok() {
+        return clean;
+    }
+    let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 2 {
+        return clean;
+    }
+    let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    const MULTI_PART_TLDS: &[&str] = &[
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+        "co.uk", "org.uk", "ac.uk", "gov.uk",
+        "co.jp", "ne.jp", "or.jp", "go.jp",
+        "com.au", "net.au", "org.au",
+        "com.hk", "org.hk", "edu.hk",
+        "com.tw", "org.tw", "edu.tw",
+        "com.sg", "com.my", "co.kr", "com.br", "co.in", "co.nz",
+    ];
+    if MULTI_PART_TLDS.contains(&last2.as_str()) && parts.len() >= 3 {
+        format!("{}.{}", parts[parts.len() - 3], last2)
+    } else {
+        last2
+    }
+}
+
+fn format_colon_hex(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    clean
+        .as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+pub async fn inspect_ssl_certificate(
+    host_input: String,
+    port_override: Option<u16>,
+    timeout_ms: u64,
+) -> Result<SslCertInfo, String> {
+    let (host, parsed_port) = parse_host_and_port(&host_input, 443)?;
+    let port = port_override.unwrap_or(parsed_port);
+    let timeout_clamped = timeout_ms.clamp(1000, 20_000);
+    let start = Instant::now();
+
+    #[cfg(target_os = "windows")]
+    {
+        let host_clone = host.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$targetHost = $env:AITERMINAL_SSL_HOST
+$targetPort = [int]$env:AITERMINAL_SSL_PORT
+$timeoutMs  = [int]$env:AITERMINAL_SSL_TIMEOUT
+$script:policyErr = ''
+$tcp = New-Object System.Net.Sockets.TcpClient
+$iar = $tcp.BeginConnect($targetHost, $targetPort, $null, $null)
+if (-not $iar.AsyncWaitHandle.WaitOne($timeoutMs, $false)) {
+  $tcp.Close()
+  throw "TCP connection timed out after ${timeoutMs}ms"
+}
+$tcp.EndConnect($iar)
+$tcp.ReceiveTimeout = $timeoutMs
+$tcp.SendTimeout = $timeoutMs
+$callback = [System.Net.Security.RemoteCertificateValidationCallback]{
+  param($sender, $cert, $chain, $sslPolicyErrors)
+  if ($sslPolicyErrors -ne [System.Net.Security.SslPolicyErrors]::None) {
+    $script:policyErr = $sslPolicyErrors.ToString()
+  }
+  return $true
+}
+$ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, $callback)
+try {
+  $ssl.AuthenticateAsClient($targetHost)
+  $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+  $notBeforeUtc = $cert.NotBefore.ToUniversalTime()
+  $notAfterUtc  = $cert.NotAfter.ToUniversalTime()
+  $daysRem = [int][Math]::Floor(($notAfterUtc - [DateTime]::UtcNow).TotalDays)
+
+  $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
+  $sha256Hex = [BitConverter]::ToString($sha256Alg.ComputeHash($cert.RawData)).Replace('-', ':')
+  $sha256Alg.Dispose()
+
+  $sanList = @()
+  foreach ($ext in $cert.Extensions) {
+    if ($ext.Oid.Value -eq '2.5.29.17') {
+      $formatted = $ext.Format($false)
+      foreach ($part in ($formatted -split ',\s*')) {
+        $cleaned = $part -replace '^(DNS Name|IP Address|DNS 名称|IP 地址)\s*=\s*', ''
+        if ($cleaned -and ($sanList -notcontains $cleaned)) {
+          $sanList += $cleaned.Trim()
+        }
+      }
+    }
+  }
+
+  $chainSubjects = @()
+  try {
+    $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+    $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+    $null = $chain.Build($cert)
+    foreach ($el in $chain.ChainElements) {
+      $chainSubjects += $el.Certificate.Subject
+    }
+  } catch {}
+
+  $cn = $cert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+  $cipher = "$($ssl.CipherAlgorithm) ($($ssl.CipherStrength)-bit)"
+  $res = [ordered]@{
+    valid               = ($script:policyErr -eq '' -and $daysRem -ge 0)
+    expired             = ($daysRem -lt 0)
+    expiring_soon       = ($daysRem -ge 0 -and $daysRem -le 30)
+    days_remaining      = $daysRem
+    subject             = $cert.Subject
+    common_name         = $cn
+    issuer              = $cert.Issuer
+    not_before          = $notBeforeUtc.ToString('yyyy-MM-dd HH:mm:ss UTC')
+    not_after           = $notAfterUtc.ToString('yyyy-MM-dd HH:mm:ss UTC')
+    serial_number       = $cert.SerialNumber
+    sha256_fingerprint  = $sha256Hex
+    sha1_fingerprint    = $cert.Thumbprint
+    signature_algorithm = $cert.SignatureAlgorithm.FriendlyName
+    tls_protocol        = $ssl.SslProtocol.ToString()
+    cipher_suite        = $cipher
+    san_list            = $sanList
+    chain_subjects      = $chainSubjects
+    validation_error    = if ($script:policyErr) { $script:policyErr } else { $null }
+  }
+  $res | ConvertTo-Json -Compress -Depth 4
+} finally {
+  $ssl.Dispose()
+  $tcp.Close()
+}
+"#;
+            std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    ps_script,
+                ])
+                .env("AITERMINAL_SSL_HOST", &host_clone)
+                .env("AITERMINAL_SSL_PORT", port.to_string())
+                .env("AITERMINAL_SSL_TIMEOUT", timeout_clamped.to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        })
+        .await
+        .map_err(|e| format!("SSL inspection task failed: {}", e))?
+        .map_err(|e| format!("Failed launching PowerShell TLS inspector: {}", e))?;
+
+        let latency_ms = start.elapsed().as_millis() as u64;
+        if !output.status.success() {
+            let err_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Ok(SslCertInfo {
+                host,
+                port,
+                valid: false,
+                expired: false,
+                expiring_soon: false,
+                days_remaining: 0,
+                subject: String::new(),
+                common_name: String::new(),
+                issuer: String::new(),
+                not_before: String::new(),
+                not_after: String::new(),
+                serial_number: String::new(),
+                sha256_fingerprint: String::new(),
+                sha1_fingerprint: String::new(),
+                signature_algorithm: String::new(),
+                tls_protocol: String::new(),
+                cipher_suite: String::new(),
+                san_list: Vec::new(),
+                chain_subjects: Vec::new(),
+                validation_error: None,
+                latency_ms,
+                error: Some(if err_txt.is_empty() {
+                    "TLS handshake failed".to_string()
+                } else {
+                    err_txt.lines().next().unwrap_or(&err_txt).to_string()
+                }),
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let json_start = stdout.find('{').unwrap_or(0);
+        let v: serde_json::Value = serde_json::from_str(&stdout[json_start..])
+            .map_err(|e| format!("Failed parsing TLS certificate output: {}", e))?;
+
+        let str_arr = |k: &str| -> Vec<String> {
+            match v.get(k) {
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                _ => Vec::new(),
+            }
+        };
+
+        Ok(SslCertInfo {
+            host,
+            port,
+            valid: v.get("valid").and_then(|x| x.as_bool()).unwrap_or(false),
+            expired: v.get("expired").and_then(|x| x.as_bool()).unwrap_or(false),
+            expiring_soon: v.get("expiring_soon").and_then(|x| x.as_bool()).unwrap_or(false),
+            days_remaining: v.get("days_remaining").and_then(|x| x.as_i64()).unwrap_or(0),
+            subject: v.get("subject").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            common_name: v.get("common_name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            issuer: v.get("issuer").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            not_before: v.get("not_before").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            not_after: v.get("not_after").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            serial_number: v.get("serial_number").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            sha256_fingerprint: v
+                .get("sha256_fingerprint")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            sha1_fingerprint: format_colon_hex(
+                v.get("sha1_fingerprint").and_then(|x| x.as_str()).unwrap_or(""),
+            ),
+            signature_algorithm: v
+                .get("signature_algorithm")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            tls_protocol: v.get("tls_protocol").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            cipher_suite: v.get("cipher_suite").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            san_list: str_arr("san_list"),
+            chain_subjects: str_arr("chain_subjects"),
+            validation_error: v
+                .get("validation_error")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            latency_ms,
+            error: None,
+        })
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let host_clone = host.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+
+            let mut s_client = Command::new("openssl")
+                .args([
+                    "s_client",
+                    "-servername",
+                    &host_clone,
+                    "-connect",
+                    &format!("{}:{}", host_clone, port),
+                    "-showcerts",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = s_client.stdin.take() {
+                let _ = stdin.write_all(b"Q\n");
+            }
+            let out = s_client.wait_with_output()?;
+            let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
+            let pem_start = stdout_str.find("-----BEGIN CERTIFICATE-----");
+            let pem_end = stdout_str.find("-----END CERTIFICATE-----");
+            let pem = match (pem_start, pem_end) {
+                (Some(s), Some(e)) if e > s => stdout_str[s..e + "-----END CERTIFICATE-----".len()].to_string(),
+                _ => return Ok((stdout_str, String::new(), String::from_utf8_lossy(&out.stderr).to_string())),
+            };
+
+            let mut x509 = Command::new("openssl")
+                .args([
+                    "x509",
+                    "-noout",
+                    "-subject",
+                    "-issuer",
+                    "-dates",
+                    "-serial",
+                    "-fingerprint",
+                    "-sha256",
+                    "-ext",
+                    "subjectAltName",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = x509.stdin.take() {
+                let _ = stdin.write_all(pem.as_bytes());
+            }
+            let x509_out = x509.wait_with_output()?;
+            Ok::<_, std::io::Error>((
+                stdout_str,
+                String::from_utf8_lossy(&x509_out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            ))
+        })
+        .await
+        .map_err(|e| format!("SSL inspection task failed: {}", e))?
+        .map_err(|e| format!("Failed invoking openssl: {}", e))?;
+
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let (sclient_out, x509_out, err_out) = output;
+        if x509_out.trim().is_empty() {
+            return Ok(SslCertInfo {
+                host,
+                port,
+                valid: false,
+                expired: false,
+                expiring_soon: false,
+                days_remaining: 0,
+                subject: String::new(),
+                common_name: String::new(),
+                issuer: String::new(),
+                not_before: String::new(),
+                not_after: String::new(),
+                serial_number: String::new(),
+                sha256_fingerprint: String::new(),
+                sha1_fingerprint: String::new(),
+                signature_algorithm: String::new(),
+                tls_protocol: String::new(),
+                cipher_suite: String::new(),
+                san_list: Vec::new(),
+                chain_subjects: Vec::new(),
+                validation_error: None,
+                latency_ms,
+                error: Some(err_out.lines().next().unwrap_or("TLS handshake failed").to_string()),
+            });
+        }
+
+        let mut subject = String::new();
+        let mut issuer = String::new();
+        let mut not_before = String::new();
+        let mut not_after = String::new();
+        let mut serial_number = String::new();
+        let mut sha256_fp = String::new();
+        let mut san_list = Vec::new();
+        for line in x509_out.lines() {
+            let l = line.trim();
+            if let Some(v) = l.strip_prefix("subject=") {
+                subject = v.trim().to_string();
+            } else if let Some(v) = l.strip_prefix("issuer=") {
+                issuer = v.trim().to_string();
+            } else if let Some(v) = l.strip_prefix("notBefore=") {
+                not_before = v.trim().to_string();
+            } else if let Some(v) = l.strip_prefix("notAfter=") {
+                not_after = v.trim().to_string();
+            } else if let Some(v) = l.strip_prefix("serial=") {
+                serial_number = v.trim().to_string();
+            } else if let Some(v) = l.strip_prefix("sha256 Fingerprint=").or_else(|| l.strip_prefix("SHA256 Fingerprint=")) {
+                sha256_fp = v.trim().to_string();
+            } else if l.contains("DNS:") || l.contains("IP Address:") {
+                for tok in l.split(',') {
+                    let clean = tok.trim().trim_start_matches("DNS:").trim_start_matches("IP Address:").trim();
+                    if !clean.is_empty() {
+                        san_list.push(clean.to_string());
+                    }
+                }
+            }
+        }
+        let mut tls_protocol = String::new();
+        let mut cipher_suite = String::new();
+        let mut verify_ok = false;
+        for line in sclient_out.lines() {
+            let l = line.trim();
+            if let Some(v) = l.strip_prefix("Protocol  :") {
+                tls_protocol = v.trim().to_string();
+            } else if let Some(v) = l.strip_prefix("Cipher    :") {
+                cipher_suite = v.trim().to_string();
+            } else if l.starts_with("Verify return code: 0 ") {
+                verify_ok = true;
+            }
+        }
+        let common_name = subject
+            .split(',')
+            .find_map(|p| p.trim().strip_prefix("CN =").or_else(|| p.trim().strip_prefix("CN=")))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let days_remaining = chrono::NaiveDateTime::parse_from_str(
+            not_after.trim_end_matches(" GMT").trim(),
+            "%b %e %H:%M:%S %Y",
+        )
+        .map(|dt| (dt.and_utc() - chrono::Utc::now()).num_days())
+        .unwrap_or(0);
+
+        Ok(SslCertInfo {
+            host,
+            port,
+            valid: verify_ok && days_remaining >= 0,
+            expired: days_remaining < 0,
+            expiring_soon: (0..=30).contains(&days_remaining),
+            days_remaining,
+            subject,
+            common_name,
+            issuer,
+            not_before,
+            not_after,
+            serial_number,
+            sha256_fingerprint: sha256_fp,
+            sha1_fingerprint: String::new(),
+            signature_algorithm: String::new(),
+            tls_protocol,
+            cipher_suite,
+            san_list,
+            chain_subjects: Vec::new(),
+            validation_error: if verify_ok { None } else { Some("Certificate chain verification failed".to_string()) },
+            latency_ms,
+            error: None,
+        })
+    }
+}
+
+fn parse_iso_days_remaining(date_str: &str) -> Option<i64> {
+    let trimmed = date_str.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some((dt.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days());
+    }
+    let normalized = trimmed.replace(' ', "T");
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&normalized) {
+        return Some((dt.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days());
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d"] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some((ndt.and_utc() - chrono::Utc::now()).num_days());
+        }
+        if let Ok(nd) = chrono::NaiveDate::parse_from_str(trimmed, fmt) {
+            if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+                return Some((ndt.and_utc() - chrono::Utc::now()).num_days());
+            }
+        }
+    }
+    None
+}
+
+async fn query_doh_records(client: &reqwest::Client, domain: &str) -> Vec<DnsRecordEntry> {
+    const RECORD_TYPES: &[(&str, u16)] = &[
+        ("A", 1),
+        ("AAAA", 28),
+        ("CNAME", 5),
+        ("MX", 15),
+        ("TXT", 16),
+        ("NS", 2),
+        ("SOA", 6),
+    ];
+
+    let mut handles = Vec::new();
+    for &(rtype, rcode) in RECORD_TYPES {
+        let cli = client.clone();
+        let dom = domain.to_string();
+        handles.push(tokio::spawn(async move {
+            let endpoints = [
+                format!("https://dns.alidns.com/resolve?name={}&type={}", dom, rtype),
+                format!("https://cloudflare-dns.com/dns-query?name={}&type={}", dom, rtype),
+                format!("https://dns.google/resolve?name={}&type={}", dom, rtype),
+            ];
+            for url in endpoints {
+                let req = cli.get(&url).header("Accept", "application/dns-json");
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            let mut out = Vec::new();
+                            if let Some(answers) = json.get("Answer").and_then(|a| a.as_array()) {
+                                for ans in answers {
+                                    let ans_type = ans.get("type").and_then(|t| t.as_u64()).unwrap_or(0) as u16;
+                                    let data = ans.get("data").and_then(|d| d.as_str()).unwrap_or("").trim();
+                                    let ttl = ans.get("TTL").and_then(|t| t.as_u64()).map(|t| t as u32);
+                                    if ans_type == rcode && !data.is_empty() {
+                                        out.push(DnsRecordEntry {
+                                            record_type: rtype.to_string(),
+                                            value: data.trim_end_matches('.').to_string(),
+                                            ttl,
+                                        });
+                                    }
+                                }
+                            }
+                            return out;
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        }));
+    }
+
+    let mut records = Vec::new();
+    for h in handles {
+        if let Ok(mut part) = h.await {
+            records.append(&mut part);
+        }
+    }
+
+    // Fallback to local OS DNS resolver if DoH did not return A/AAAA (e.g., intranet domains)
+    if !records.iter().any(|r| r.record_type == "A" || r.record_type == "AAAA") {
+        if let Ok(addrs) = tokio::net::lookup_host(format!("{}:0", domain)).await {
+            for addr in addrs {
+                let (rtype, val) = match addr.ip() {
+                    IpAddr::V4(v4) => ("A", v4.to_string()),
+                    IpAddr::V6(v6) => ("AAAA", v6.to_string()),
+                };
+                if !records.iter().any(|r| r.record_type == rtype && r.value == val) {
+                    records.push(DnsRecordEntry {
+                        record_type: rtype.to_string(),
+                        value: val,
+                        ttl: None,
+                    });
+                }
+            }
+        }
+    }
+    records
+}
+
+async fn tcp_whois_query(server: &str, query: &str) -> Result<String, String> {
+    let addr_str = if server.contains(':') {
+        server.to_string()
+    } else {
+        format!("{}:43", server)
+    };
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr_str))
+        .await
+        .map_err(|_| format!("WHOIS server {} timed out", server))?
+        .map_err(|e| format!("WHOIS connect {} failed: {}", server, e))?;
+    let payload = format!("{}\r\n", query);
+    stream
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|e| format!("WHOIS write failed: {}", e))?;
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn default_whois_server_for_tld(tld: &str) -> Option<&'static str> {
+    match tld {
+        "com" | "net" => Some("whois.verisign-grs.com"),
+        "org" => Some("whois.pir.org"),
+        "cn" => Some("whois.cnnic.cn"),
+        "io" => Some("whois.nic.io"),
+        "ai" => Some("whois.nic.ai"),
+        "dev" | "app" | "page" => Some("whois.nic.google"),
+        "me" => Some("whois.nic.me"),
+        "co" => Some("whois.nic.co"),
+        "xyz" => Some("whois.nic.xyz"),
+        "top" => Some("whois.nic.top"),
+        "cc" => Some("ccwhois.verisign-grs.com"),
+        "tv" => Some("tvwhois.verisign-grs.com"),
+        "uk" => Some("whois.nic.uk"),
+        "jp" => Some("whois.jprs.jp"),
+        "de" => Some("whois.denic.de"),
+        "hk" => Some("whois.hkirc.hk"),
+        "tw" => Some("whois.twnic.net.tw"),
+        _ => None,
+    }
+}
+
+pub async fn query_domain_info(domain_input: String) -> Result<DomainInfoResult, String> {
+    let (host, _) = parse_host_and_port(&domain_input, 443)?;
+    let domain = host.to_lowercase();
+    let root_domain = extract_root_domain(&domain);
+    let start = Instant::now();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent("AITerminal-NetOps/1.0")
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let dns_fut = query_doh_records(&client, &domain);
+
+    let rdap_client = client.clone();
+    let root_for_whois = root_domain.clone();
+    let whois_fut = async move {
+        // Attempt 1: Modern RDAP (JSON WHOIS via IANA bootstrap)
+        let rdap_url = format!("https://rdap.org/domain/{}", root_for_whois);
+        if let Ok(resp) = rdap_client
+            .get(&rdap_url)
+            .header("Accept", "application/rdap+json, application/json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    let mut registrar: Option<String> = None;
+                    if let Some(entities) = json.get("entities").and_then(|e| e.as_array()) {
+                        for ent in entities {
+                            let is_reg = ent
+                                .get("roles")
+                                .and_then(|r| r.as_array())
+                                .map(|arr| arr.iter().any(|x| x.as_str() == Some("registrar")))
+                                .unwrap_or(false);
+                            if is_reg {
+                                if let Some(vcard) = ent.get("vcardArray").and_then(|v| v.as_array()) {
+                                    if let Some(props) = vcard.get(1).and_then(|p| p.as_array()) {
+                                        for p in props {
+                                            if p.get(0).and_then(|k| k.as_str()) == Some("fn") {
+                                                if let Some(name) = p.get(3).and_then(|n| n.as_str()) {
+                                                    if !name.trim().is_empty() {
+                                                        registrar = Some(name.trim().to_string());
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if registrar.is_none() {
+                                    registrar = ent
+                                        .get("handle")
+                                        .and_then(|h| h.as_str())
+                                        .map(str::to_string);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut created_date = None;
+                    let mut updated_date = None;
+                    let mut expiry_date = None;
+                    if let Some(events) = json.get("events").and_then(|e| e.as_array()) {
+                        for ev in events {
+                            let action = ev.get("eventAction").and_then(|a| a.as_str()).unwrap_or("");
+                            let date = ev.get("eventDate").and_then(|d| d.as_str()).map(str::to_string);
+                            match action {
+                                "registration" => created_date = date,
+                                "last changed" | "last update of RDAP database" if updated_date.is_none() => {
+                                    updated_date = date
+                                }
+                                "expiration" => expiry_date = date,
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let statuses: Vec<String> = json
+                        .get("status")
+                        .and_then(|s| s.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let nameservers: Vec<String> = json
+                        .get("nameservers")
+                        .and_then(|ns| ns.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.get("ldhName").and_then(|n| n.as_str()).map(|s| s.to_lowercase()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let dnssec = json
+                        .get("secureDNS")
+                        .and_then(|s| s.get("delegationSigned"))
+                        .and_then(|b| b.as_bool())
+                        .map(|signed| if signed { "signedDelegation".to_string() } else { "unsigned".to_string() });
+
+                    let days_until_expiry = expiry_date.as_deref().and_then(parse_iso_days_remaining);
+
+                    return (
+                        "RDAP".to_string(),
+                        registrar,
+                        created_date,
+                        updated_date,
+                        expiry_date,
+                        days_until_expiry,
+                        statuses,
+                        nameservers,
+                        dnssec,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+
+        // Attempt 2: Classic TCP Port 43 WHOIS fallback
+        let tld = root_for_whois.rsplit('.').next().unwrap_or("");
+        let mut whois_server = default_whois_server_for_tld(tld).map(str::to_string);
+        if whois_server.is_none() {
+            if let Ok(iana) = tcp_whois_query("whois.iana.org", &root_for_whois).await {
+                for line in iana.lines() {
+                    let lower = line.to_lowercase();
+                    if lower.starts_with("refer:") || lower.starts_with("whois:") {
+                        if let Some((_, val)) = line.split_once(':') {
+                            let srv = val.trim();
+                            if !srv.is_empty() {
+                                whois_server = Some(srv.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(srv) = whois_server else {
+            return (
+                "DNS".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                Some("RDAP/WHOIS server unavailable for this domain".to_string()),
+            );
+        };
+
+        match tcp_whois_query(&srv, &root_for_whois).await {
+            Ok(raw) => {
+                let mut registrar = None;
+                let mut created_date = None;
+                let mut updated_date = None;
+                let mut expiry_date = None;
+                let mut statuses = Vec::new();
+                let mut nameservers = Vec::new();
+                let mut dnssec = None;
+
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('%') || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let Some((k, v)) = trimmed.split_once(':') else {
+                        continue;
+                    };
+                    let kl = k.trim().to_lowercase();
+                    let val = v.trim();
+                    if val.is_empty() {
+                        continue;
+                    }
+                    if (kl == "registrar" || kl == "sponsoring registrar") && registrar.is_none() {
+                        registrar = Some(val.to_string());
+                    } else if (kl.contains("creation date") || kl.contains("registration time") || kl == "created")
+                        && created_date.is_none()
+                    {
+                        created_date = Some(val.to_string());
+                    } else if (kl.contains("updated date") || kl.contains("last modified")) && updated_date.is_none() {
+                        updated_date = Some(val.to_string());
+                    } else if (kl.contains("expiry date") || kl.contains("expiration time") || kl.contains("expiration date"))
+                        && expiry_date.is_none()
+                    {
+                        expiry_date = Some(val.to_string());
+                    } else if kl == "domain status" || kl == "status" {
+                        let clean_status = val.split_whitespace().next().unwrap_or(val).to_string();
+                        if !statuses.contains(&clean_status) {
+                            statuses.push(clean_status);
+                        }
+                    } else if kl == "name server" || kl == "nserver" {
+                        let ns = val.split_whitespace().next().unwrap_or(val).to_lowercase();
+                        if !nameservers.contains(&ns) {
+                            nameservers.push(ns);
+                        }
+                    } else if kl == "dnssec" && dnssec.is_none() {
+                        dnssec = Some(val.to_string());
+                    }
+                }
+                let days_until_expiry = expiry_date.as_deref().and_then(parse_iso_days_remaining);
+                let trimmed_raw = if raw.len() > 4096 {
+                    format!("{}...", &raw[..4096])
+                } else {
+                    raw
+                };
+                (
+                    format!("WHOIS ({})", srv),
+                    registrar,
+                    created_date,
+                    updated_date,
+                    expiry_date,
+                    days_until_expiry,
+                    statuses,
+                    nameservers,
+                    dnssec,
+                    Some(trimmed_raw),
+                    None,
+                )
+            }
+            Err(e) => (
+                "DNS".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                Some(e),
+            ),
+        }
+    };
+
+    let (dns_records, whois_tuple) = tokio::join!(dns_fut, whois_fut);
+    let (
+        source,
+        registrar,
+        created_date,
+        updated_date,
+        expiry_date,
+        days_until_expiry,
+        statuses,
+        mut nameservers,
+        dnssec,
+        raw_whois,
+        whois_error,
+    ) = whois_tuple;
+
+    // Backfill nameservers from NS DNS records if WHOIS omitted them
+    if nameservers.is_empty() {
+        for r in &dns_records {
+            if r.record_type == "NS" && !nameservers.contains(&r.value) {
+                nameservers.push(r.value.clone());
+            }
+        }
+    }
+
+    Ok(DomainInfoResult {
+        domain,
+        root_domain,
+        latency_ms: start.elapsed().as_millis() as u64,
+        source,
+        registrar,
+        created_date,
+        updated_date,
+        expiry_date,
+        days_until_expiry,
+        statuses,
+        nameservers,
+        dnssec,
+        dns_records,
+        raw_whois,
+        whois_error,
+    })
+}
+
 #[tauri::command]
 pub async fn toolbox_http_check(
     url: String,
     timeout_ms: Option<u64>,
 ) -> Result<HttpCheckResult, String> {
     http_endpoint_check(url, timeout_ms.unwrap_or(5000)).await
+}
+
+#[tauri::command]
+pub async fn toolbox_inspect_ssl_cert(
+    host: String,
+    port: Option<u16>,
+    timeout_ms: Option<u64>,
+) -> Result<SslCertInfo, String> {
+    inspect_ssl_certificate(host, port, timeout_ms.unwrap_or(6000)).await
+}
+
+#[tauri::command]
+pub async fn toolbox_domain_info(domain: String) -> Result<DomainInfoResult, String> {
+    query_domain_info(domain).await
 }

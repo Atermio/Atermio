@@ -27,6 +27,8 @@ import {
   Folder,
   Loader2,
   Search,
+  ShieldCheck,
+  ShieldAlert,
 } from 'lucide-react';
 import { SavedSession } from '../types';
 import { useI18n } from '../utils/i18n';
@@ -183,6 +185,55 @@ interface HttpCheckResult {
   error?: string | null;
 }
 
+interface SslCertInfo {
+  host: string;
+  port: number;
+  valid: boolean;
+  expired: boolean;
+  expiring_soon: boolean;
+  days_remaining: number;
+  subject: string;
+  common_name: string;
+  issuer: string;
+  not_before: string;
+  not_after: string;
+  serial_number: string;
+  sha256_fingerprint: string;
+  sha1_fingerprint: string;
+  signature_algorithm: string;
+  tls_protocol: string;
+  cipher_suite: string;
+  san_list: string[];
+  chain_subjects: string[];
+  validation_error?: string | null;
+  latency_ms: number;
+  error?: string | null;
+}
+
+interface DnsRecordEntry {
+  record_type: string;
+  value: string;
+  ttl?: number | null;
+}
+
+interface DomainInfoResult {
+  domain: string;
+  root_domain: string;
+  latency_ms: number;
+  source: string;
+  registrar?: string | null;
+  created_date?: string | null;
+  updated_date?: string | null;
+  expiry_date?: string | null;
+  days_until_expiry?: number | null;
+  statuses: string[];
+  nameservers: string[];
+  dnssec?: string | null;
+  dns_records: DnsRecordEntry[];
+  raw_whois?: string | null;
+  whois_error?: string | null;
+}
+
 type ToolboxTab = 'tftp' | 'http' | 'ftp' | 'syslog' | 'tunnels' | 'netdiag' | 'calc';
 
 interface ToolboxModalProps {
@@ -275,16 +326,21 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
   const [tunBusy, setTunBusy] = useState(false);
 
   // 6. Network Diagnostics State
-  const [diagMode, setDiagMode] = useState<'tcp' | 'subnet' | 'dns' | 'http'>('tcp');
+  const [diagMode, setDiagMode] = useState<'tcp' | 'subnet' | 'dns' | 'http' | 'ssl' | 'domain'>('tcp');
   const [diagHost, setDiagHost] = useState('127.0.0.1');
   const [diagPorts, setDiagPorts] = useState('22,23,80,443,3306,3389,5432,6379,8080');
   const [diagCidr, setDiagCidr] = useState('192.168.1.0/24');
   const [diagUrl, setDiagUrl] = useState('https://www.baidu.com');
+  const [diagSslHost, setDiagSslHost] = useState('github.com');
+  const [diagSslPort, setDiagSslPort] = useState('443');
+  const [diagDomain, setDiagDomain] = useState('github.com');
   const [diagRunning, setDiagRunning] = useState(false);
   const [portResults, setPortResults] = useState<PortProbeResult[]>([]);
   const [subnetResults, setSubnetResults] = useState<SubnetHostResult[]>([]);
   const [dnsResult, setDnsResult] = useState<DnsLookupResult | null>(null);
   const [httpCheckResult, setHttpCheckResult] = useState<HttpCheckResult | null>(null);
+  const [sslCertResult, setSslCertResult] = useState<SslCertInfo | null>(null);
+  const [domainInfoResult, setDomainInfoResult] = useState<DomainInfoResult | null>(null);
 
   // 7. Calculator & Codecs State
   const [calcTab, setCalcTab] = useState<'subnet' | 'mac' | 'codec'>('subnet');
@@ -361,6 +417,29 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
     setErrorBanner(null);
     refreshLocalIps();
 
+    let unlistenSummary: (() => void) | null = null;
+    listen<ToolboxSummary>('toolbox-summary-changed', async (ev) => {
+      if (ev.payload) {
+        onSummaryChange?.(ev.payload);
+      }
+      try {
+        const [tSt, hSt, fSt, sSt] = await Promise.all([
+          invoke<TftpStatus>('toolbox_tftp_status'),
+          invoke<HttpServerStatus>('toolbox_http_status'),
+          invoke<FtpServerStatus>('toolbox_ftp_status'),
+          invoke<SyslogStatus>('toolbox_syslog_status'),
+        ]);
+        setTftpStatus(tSt);
+        setHttpStatus(hSt);
+        setFtpStatus(fSt);
+        setSyslogStatus(sSt);
+      } catch {}
+    })
+      .then((fn) => {
+        unlistenSummary = fn;
+      })
+      .catch(() => {});
+
     (async () => {
       try {
         const [defDir, tSt, hSt, fSt, sSt, tunList] = await Promise.all([
@@ -405,6 +484,10 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
         setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
       }
     })();
+
+    return () => {
+      unlistenSummary?.();
+    };
   }, [isOpen, refreshLocalIps, refreshDirFiles, syncSummary]);
 
   // Subscribe to real-time backend toolbox events while modal is open
@@ -694,12 +777,27 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
       } else if (diagMode === 'dns') {
         const res = await invoke<DnsLookupResult>('toolbox_dns_lookup', { host: diagHost });
         setDnsResult(res);
-      } else {
+      } else if (diagMode === 'http') {
         const res = await invoke<HttpCheckResult>('toolbox_http_check', {
           url: diagUrl,
           timeoutMs: 6000,
         });
         setHttpCheckResult(res);
+      } else if (diagMode === 'ssl') {
+        const parsedPort = diagSslPort.trim()
+          ? Math.max(1, Math.min(65535, parseInt(diagSslPort, 10) || 443))
+          : null;
+        const res = await invoke<SslCertInfo>('toolbox_inspect_ssl_cert', {
+          host: diagSslHost,
+          port: parsedPort,
+          timeoutMs: 7000,
+        });
+        setSslCertResult(res);
+      } else {
+        const res = await invoke<DomainInfoResult>('toolbox_domain_info', {
+          domain: diagDomain,
+        });
+        setDomainInfoResult(res);
       }
     } catch (err: any) {
       setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
@@ -1816,6 +1914,8 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
                       ['subnet', t('toolbox_diag_subnet')],
                       ['dns', t('toolbox_diag_dns')],
                       ['http', t('toolbox_diag_http')],
+                      ['ssl', t('toolbox_diag_ssl')],
+                      ['domain', t('toolbox_diag_domain')],
                     ] as const
                   ).map(([id, label]) => (
                     <button
@@ -1888,6 +1988,49 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
                         type="text"
                         value={diagUrl}
                         onChange={(e) => setDiagUrl(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && handleRunDiag()}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-700/80 text-xs font-mono text-slate-200"
+                      />
+                    </div>
+                  )}
+
+                  {diagMode === 'ssl' && (
+                    <div className="grid grid-cols-4 gap-3">
+                      <div className="col-span-3">
+                        <label className="block text-[11px] text-slate-400 mb-1">{t('toolbox_diag_ssl_host')}</label>
+                        <input
+                          type="text"
+                          value={diagSslHost}
+                          onChange={(e) => setDiagSslHost(e.target.value)}
+                          onKeyDown={(e) => e.key === 'Enter' && handleRunDiag()}
+                          placeholder="github.com"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-700/80 text-xs font-mono text-slate-200"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">{t('toolbox_diag_ssl_port')}</label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={diagSslPort}
+                          onChange={(e) => setDiagSslPort(e.target.value.replace(/[^\d]/g, ''))}
+                          onKeyDown={(e) => e.key === 'Enter' && handleRunDiag()}
+                          placeholder="443"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-700/80 text-xs font-mono text-slate-200"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {diagMode === 'domain' && (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">{t('toolbox_diag_domain_input')}</label>
+                      <input
+                        type="text"
+                        value={diagDomain}
+                        onChange={(e) => setDiagDomain(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && handleRunDiag()}
+                        placeholder="github.com"
                         className="w-full px-2.5 py-1.5 rounded-lg bg-[#070b14] border border-slate-700/80 text-xs font-mono text-slate-200"
                       />
                     </div>
@@ -1997,6 +2140,294 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
                     {httpCheckResult.server && <div className="text-slate-400">Server: {httpCheckResult.server}</div>}
                     {httpCheckResult.content_type && <div className="text-slate-400">Content-Type: {httpCheckResult.content_type}</div>}
                     {httpCheckResult.error && <div className="text-rose-400">{httpCheckResult.error}</div>}
+                  </div>
+                )}
+
+                {diagMode === 'ssl' && sslCertResult && (
+                  <div className="p-4 rounded-xl border border-slate-800/80 bg-[#070b14] space-y-3 text-xs select-text">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        {sslCertResult.error ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                            ERR
+                          </span>
+                        ) : sslCertResult.expired ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                            {t('toolbox_ssl_expired')}
+                          </span>
+                        ) : !sslCertResult.valid ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                            {t('toolbox_ssl_invalid')}
+                          </span>
+                        ) : sslCertResult.expiring_soon ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                            {t('toolbox_ssl_expiring_soon')}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                            {t('toolbox_ssl_valid')}
+                          </span>
+                        )}
+                        <span className="font-mono text-cyan-300 font-semibold">
+                          {sslCertResult.host}:{sslCertResult.port}
+                        </span>
+                        {!sslCertResult.error && (
+                          <span
+                            className={`px-2 py-0.5 rounded font-mono text-[11px] border ${
+                              sslCertResult.days_remaining < 0
+                                ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                : sslCertResult.days_remaining <= 30
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                : 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                            }`}
+                          >
+                            {sslCertResult.days_remaining < 0
+                              ? t('toolbox_ssl_days_overdue', { days: Math.abs(sslCertResult.days_remaining) })
+                              : t('toolbox_ssl_days_left', { days: sslCertResult.days_remaining })}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-amber-300">{sslCertResult.latency_ms}ms</span>
+                    </div>
+
+                    {sslCertResult.error ? (
+                      <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/30 font-mono text-rose-300 break-all">
+                        {sslCertResult.error}
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5 font-mono text-[11px]">
+                        {sslCertResult.validation_error && (
+                          <div className="p-2 rounded-lg bg-amber-950/40 border border-amber-500/30 text-amber-300">
+                            {sslCertResult.validation_error}
+                          </div>
+                        )}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-0.5">{t('toolbox_ssl_subject')}</div>
+                            <div className="text-emerald-300 font-semibold break-all">
+                              {sslCertResult.common_name || sslCertResult.subject}
+                            </div>
+                            {sslCertResult.subject && sslCertResult.subject !== sslCertResult.common_name && (
+                              <div className="text-slate-400 text-[10px] break-all mt-0.5">{sslCertResult.subject}</div>
+                            )}
+                          </div>
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-0.5">{t('toolbox_ssl_issuer')}</div>
+                            <div className="text-sky-300 break-all">{sslCertResult.issuer}</div>
+                          </div>
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-0.5">{t('toolbox_ssl_validity')}</div>
+                            <div className="text-slate-200">{sslCertResult.not_before}</div>
+                            <div className="text-amber-300">→ {sslCertResult.not_after}</div>
+                          </div>
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-0.5">{t('toolbox_ssl_protocol')}</div>
+                            <div className="text-purple-300">
+                              {sslCertResult.tls_protocol} {sslCertResult.cipher_suite ? `· ${sslCertResult.cipher_suite}` : ''}
+                            </div>
+                            <div className="text-slate-400 text-[10px] mt-0.5 break-all">
+                              {t('toolbox_ssl_serial')}: {sslCertResult.serial_number}
+                              {sslCertResult.signature_algorithm ? ` (${sslCertResult.signature_algorithm})` : ''}
+                            </div>
+                          </div>
+                        </div>
+
+                        {sslCertResult.sha256_fingerprint && (
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-0.5">{t('toolbox_ssl_fingerprint')}</div>
+                            <div className="text-slate-300 break-all">{sslCertResult.sha256_fingerprint}</div>
+                          </div>
+                        )}
+
+                        {sslCertResult.san_list.length > 0 && (
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-1.5">
+                              {t('toolbox_ssl_sans')} ({sslCertResult.san_list.length})
+                            </div>
+                            <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto custom-scrollbar">
+                              {sslCertResult.san_list.map((san) => (
+                                <span
+                                  key={san}
+                                  className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/35 text-indigo-300"
+                                >
+                                  {san}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {sslCertResult.chain_subjects.length > 1 && (
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80 space-y-1">
+                            <div className="text-[10px] text-slate-500">{t('toolbox_ssl_chain')}</div>
+                            {sslCertResult.chain_subjects.map((sub, i) => (
+                              <div key={i} className="text-slate-300 break-all">
+                                <span className="text-slate-500 mr-1.5">#{i + 1}</span>
+                                {sub}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {diagMode === 'domain' && domainInfoResult && (
+                  <div className="p-4 rounded-xl border border-slate-800/80 bg-[#070b14] space-y-3 text-xs select-text">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Globe className="w-4 h-4 text-cyan-400" />
+                        <span className="font-mono text-cyan-300 font-semibold">{domainInfoResult.domain}</span>
+                        {domainInfoResult.root_domain !== domainInfoResult.domain && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-mono text-[10px]">
+                            root: {domainInfoResult.root_domain}
+                          </span>
+                        )}
+                        <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/35 text-indigo-300 font-mono text-[10px]">
+                          {domainInfoResult.source}
+                        </span>
+                        {domainInfoResult.days_until_expiry != null && (
+                          <span
+                            className={`px-2 py-0.5 rounded font-mono text-[10px] border ${
+                              domainInfoResult.days_until_expiry < 0
+                                ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                : domainInfoResult.days_until_expiry <= 30
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                            }`}
+                          >
+                            {domainInfoResult.days_until_expiry < 0
+                              ? t('toolbox_ssl_days_overdue', { days: Math.abs(domainInfoResult.days_until_expiry) })
+                              : t('toolbox_ssl_days_left', { days: domainInfoResult.days_until_expiry })}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-amber-300">{domainInfoResult.latency_ms}ms</span>
+                    </div>
+
+                    {domainInfoResult.whois_error && (
+                      <div className="p-2 rounded-lg bg-amber-950/35 border border-amber-500/30 font-mono text-[11px] text-amber-300">
+                        {domainInfoResult.whois_error}
+                      </div>
+                    )}
+
+                    {/* Registration Summary Grid */}
+                    {(domainInfoResult.registrar || domainInfoResult.created_date || domainInfoResult.expiry_date) && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 font-mono text-[11px]">
+                        {domainInfoResult.registrar && (
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-0.5">{t('toolbox_domain_registrar')}</div>
+                            <div className="text-emerald-300 break-all">{domainInfoResult.registrar}</div>
+                          </div>
+                        )}
+                        {domainInfoResult.created_date && (
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-0.5">{t('toolbox_domain_created')}</div>
+                            <div className="text-slate-200">{domainInfoResult.created_date}</div>
+                          </div>
+                        )}
+                        {domainInfoResult.updated_date && (
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-0.5">{t('toolbox_domain_updated')}</div>
+                            <div className="text-slate-300">{domainInfoResult.updated_date}</div>
+                          </div>
+                        )}
+                        {domainInfoResult.expiry_date && (
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                            <div className="text-[10px] text-slate-500 mb-0.5">{t('toolbox_domain_expiry')}</div>
+                            <div className="text-amber-300">{domainInfoResult.expiry_date}</div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Statuses & Nameservers */}
+                    {domainInfoResult.statuses.length > 0 && (
+                      <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                        <div className="text-[10px] text-slate-500 mb-1.5">{t('toolbox_domain_status')}</div>
+                        <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                          {domainInfoResult.statuses.map((s) => (
+                            <span key={s} className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300">
+                              {s}
+                            </span>
+                          ))}
+                          {domainInfoResult.dnssec && (
+                            <span className="px-2 py-0.5 rounded bg-purple-500/15 border border-purple-500/35 text-purple-300">
+                              DNSSEC: {domainInfoResult.dnssec}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {domainInfoResult.nameservers.length > 0 && (
+                      <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                        <div className="text-[10px] text-slate-500 mb-1.5">{t('toolbox_domain_ns')}</div>
+                        <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                          {domainInfoResult.nameservers.map((ns) => (
+                            <span key={ns} className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-sky-300">
+                              {ns}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Extended DNS Records */}
+                    <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80 space-y-1.5">
+                      <div className="text-[10px] text-slate-500">
+                        {t('toolbox_domain_dns_records')} ({domainInfoResult.dns_records.length})
+                      </div>
+                      {domainInfoResult.dns_records.length === 0 ? (
+                        <div className="text-[11px] text-slate-500">{t('toolbox_domain_no_records')}</div>
+                      ) : (
+                        <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/60 font-mono text-[11px] custom-scrollbar">
+                          {domainInfoResult.dns_records.map((rec, idx) => (
+                            <div key={idx} className="py-1 flex items-start justify-between gap-2">
+                              <div className="flex items-start gap-2 min-w-0">
+                                <span
+                                  className={`px-1.5 py-0.2 rounded text-[10px] font-bold flex-shrink-0 ${
+                                    rec.record_type === 'A'
+                                      ? 'bg-sky-500/20 text-sky-300'
+                                      : rec.record_type === 'AAAA'
+                                      ? 'bg-purple-500/20 text-purple-300'
+                                      : rec.record_type === 'MX'
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : rec.record_type === 'TXT'
+                                      ? 'bg-amber-500/20 text-amber-300'
+                                      : 'bg-indigo-500/20 text-indigo-300'
+                                  }`}
+                                >
+                                  {rec.record_type}
+                                </span>
+                                <span className="text-slate-200 break-all">{rec.value}</span>
+                              </div>
+                              {rec.ttl != null && (
+                                <span className="text-slate-500 text-[10px] flex-shrink-0">TTL {rec.ttl}s</span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Collapsible Raw WHOIS if returned */}
+                    {domainInfoResult.raw_whois && (
+                      <details className="rounded-lg bg-slate-900/60 border border-slate-800/80 p-2">
+                        <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200">
+                          {t('toolbox_domain_raw_whois')}
+                        </summary>
+                        <pre className="mt-2 max-h-48 overflow-auto font-mono text-[10px] text-slate-300 whitespace-pre-wrap custom-scrollbar">
+                          {domainInfoResult.raw_whois}
+                        </pre>
+                      </details>
+                    )}
                   </div>
                 )}
               </div>
