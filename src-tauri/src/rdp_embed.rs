@@ -1577,7 +1577,7 @@ pub async fn connect_embedded_rdp(
                     jh,
                     &host_trimmed,
                     opts_for_tunnel.port,
-                    opts_for_tunnel.password.as_deref(),
+                    opts_for_tunnel.jump_host_password.as_deref(),
                     opts_for_tunnel.ssh_key_path.as_deref(),
                 )?;
                 let lp = tun.local_port;

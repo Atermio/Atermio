@@ -91,6 +91,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [authType, setAuthType] = useState<'password' | 'key'>('password');
   const [keyPath, setKeyPath] = useState('');
   const [jumpHost, setJumpHost] = useState('');
+  const [jumpHostAuthType, setJumpHostAuthType] = useState<'password' | 'key'>('password');
+  const [jumpHostPassword, setJumpHostPassword] = useState('');
+  const [showJumpHostPassword, setShowJumpHostPassword] = useState(false);
+  const [saveJumpHostPassword, setSaveJumpHostPassword] = useState(true);
   const [proxyCommand, setProxyCommand] = useState('');
   const [remoteCommand, setRemoteCommand] = useState('');
   const [sshAlgorithms, setSshAlgorithms] = useState<'legacy' | 'standard' | 'all'>('legacy');
@@ -205,6 +209,11 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setAuthType(initialData.authType || 'password');
       setKeyPath(initialData.keyPath || '');
       setJumpHost(initialData.jumpHost || '');
+      setJumpHostAuthType(
+        initialData.jumpHostAuthType || (initialData.keyPath && !initialData.jumpHostPassword ? 'key' : 'password')
+      );
+      setJumpHostPassword(initialData.jumpHostPassword || '');
+      setSaveJumpHostPassword(true);
       setProxyCommand(initialData.proxyCommand || '');
       setRemoteCommand(initialData.remoteCommand || '');
       setSshAlgorithms(initialData.sshAlgorithms || 'legacy');
@@ -241,6 +250,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setAuthType('password');
       setKeyPath('');
       setJumpHost('');
+      setJumpHostAuthType('password');
+      setJumpHostPassword('');
+      setSaveJumpHostPassword(true);
       setProxyCommand('');
       setRemoteCommand('');
       setSshAlgorithms('legacy');
@@ -421,12 +433,26 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         password: savePassword && password && type !== 'x11' ? password : undefined,
         authType: type === 'ssh' ? authType : undefined,
         keyPath:
-          (type === 'ssh' && authType === 'key') || (isGraphicalType && type !== 'x11' && keyPath)
-            ? keyPath
+          (type === 'ssh' && authType === 'key') ||
+          (isGraphicalType && type !== 'x11' && jumpHost.trim() && jumpHostAuthType === 'key' && keyPath.trim())
+            ? keyPath.trim()
             : undefined,
         jumpHost:
-          (type === 'ssh' || (isGraphicalType && type !== 'x11')) && jumpHost
-            ? jumpHost
+          (type === 'ssh' || (isGraphicalType && type !== 'x11')) && jumpHost.trim()
+            ? jumpHost.trim()
+            : undefined,
+        jumpHostAuthType:
+          isGraphicalType && type !== 'x11' && jumpHost.trim()
+            ? jumpHostAuthType
+            : undefined,
+        jumpHostPassword:
+          isGraphicalType &&
+          type !== 'x11' &&
+          jumpHost.trim() &&
+          jumpHostAuthType === 'password' &&
+          saveJumpHostPassword &&
+          jumpHostPassword
+            ? jumpHostPassword
             : undefined,
         proxyCommand: type === 'ssh' && proxyCommand.trim() ? proxyCommand.trim() : undefined,
         remoteCommand: type === 'ssh' && remoteCommand.trim() ? remoteCommand.trim() : undefined,
@@ -1204,20 +1230,137 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
               {/* Jump Host (SSH ProxyJump or Local Port Tunnel for RDP/VNC/SPICE) */}
               {(type === 'ssh' || isGraphicalType) && (
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-medium text-slate-400">{t('jump_host')}</label>
-                    <span className="text-[10px] text-indigo-400 font-mono">
-                      {isGraphicalType ? t('graphical_Bastion_hint') : t('jump_host_tip')}
-                    </span>
+                <div className="space-y-2.5">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 flex-wrap mb-1">
+                      <label className="text-[11px] font-medium text-slate-400">{t('jump_host')}</label>
+                      {isGraphicalType && savedSessions.some((s) => s.type === 'ssh' && s.host) ? (
+                        <div className="flex items-center gap-1.5 text-[11px]">
+                          <span className="text-slate-500">{t('tunnel_reuse_ssh')}</span>
+                          <select
+                            defaultValue=""
+                            onChange={(e) => {
+                              const sshSess = savedSessions.find((s) => s.id === e.target.value);
+                              if (!sshSess || !sshSess.host) return;
+                              const u = (sshSess.user || 'root').trim();
+                              const p = sshSess.port || 22;
+                              setJumpHost(`${u}@${sshSess.host}:${p}`);
+                              if (sshSess.authType === 'key') {
+                                setJumpHostAuthType('key');
+                                setKeyPath(sshSess.keyPath || '');
+                                setJumpHostPassword('');
+                              } else {
+                                setJumpHostAuthType('password');
+                                setJumpHostPassword(sshSess.password || '');
+                                setSaveJumpHostPassword(Boolean(sshSess.password));
+                              }
+                            }}
+                            className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-[11px] text-indigo-300 focus:outline-none cursor-pointer"
+                          >
+                            <option value="" disabled>
+                              {t('tunnel_select_ssh')}
+                            </option>
+                            {savedSessions
+                              .filter((s) => s.type === 'ssh' && s.host)
+                              .map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name} ({s.user || 'root'}@{s.host}:{s.port || 22})
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                      ) : (
+                        <span className="text-[10px] text-indigo-400 font-mono">
+                          {isGraphicalType ? t('graphical_Bastion_hint') : t('jump_host_tip')}
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={jumpHost}
+                      onChange={(e) => setJumpHost(e.target.value)}
+                      placeholder={t('jump_host_placeholder')}
+                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                    />
                   </div>
-                  <input
-                    type="text"
-                    value={jumpHost}
-                    onChange={(e) => setJumpHost(e.target.value)}
-                    placeholder={t('jump_host_placeholder')}
-                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
+
+                  {/* Independent SSH Tunnel Authentication (VNC / RDP / SPICE only) */}
+                  {isGraphicalType && jumpHost.trim() && (
+                    <div className="p-3 rounded-xl bg-slate-900/75 border border-indigo-500/25 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[11px] font-semibold text-indigo-300 flex items-center gap-1.5">
+                          <KeyRound className="w-3.5 h-3.5" />
+                          <span>{t('tunnel_auth_section')}</span>
+                        </span>
+                        <div className="flex items-center gap-3 text-[11px]">
+                          <label className="flex items-center gap-1 text-slate-300 cursor-pointer">
+                            <input
+                              type="radio"
+                              name="jumpHostAuthType"
+                              checked={jumpHostAuthType === 'password'}
+                              onChange={() => setJumpHostAuthType('password')}
+                              className="text-indigo-600 focus:ring-0"
+                            />
+                            <span>{t('auth_password')}</span>
+                          </label>
+                          <label className="flex items-center gap-1 text-slate-300 cursor-pointer">
+                            <input
+                              type="radio"
+                              name="jumpHostAuthType"
+                              checked={jumpHostAuthType === 'key'}
+                              onChange={() => setJumpHostAuthType('key')}
+                              className="text-indigo-600 focus:ring-0"
+                            />
+                            <span>{t('auth_key')}</span>
+                          </label>
+                        </div>
+                      </div>
+
+                      {jumpHostAuthType === 'password' ? (
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-[11px] text-slate-400">{t('tunnel_password_label')}</label>
+                            <label className="flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={saveJumpHostPassword}
+                                onChange={(e) => setSaveJumpHostPassword(e.target.checked)}
+                                className="rounded text-indigo-600 focus:ring-0"
+                              />
+                              <span>{t('tunnel_save_password')}</span>
+                            </label>
+                          </div>
+                          <div className="relative">
+                            <input
+                              type={showJumpHostPassword ? 'text' : 'password'}
+                              value={jumpHostPassword}
+                              onChange={(e) => setJumpHostPassword(e.target.value)}
+                              placeholder={t('tunnel_password_placeholder')}
+                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500 pr-8"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowJumpHostPassword((v) => !v)}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 cursor-pointer"
+                            >
+                              {showJumpHostPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div>
+                          <label className="text-[11px] text-slate-400 mb-1 block">{t('private_key_path')}</label>
+                          <input
+                            type="text"
+                            value={keyPath}
+                            onChange={(e) => setKeyPath(e.target.value)}
+                            placeholder={t('tunnel_key_placeholder')}
+                            className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 

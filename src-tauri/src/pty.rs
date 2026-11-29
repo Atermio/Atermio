@@ -557,7 +557,7 @@ impl PtyManager {
         } else {
             format!("stty sane 2>/dev/null; stty echo 2>/dev/null; exec {}", command)
         };
-        let exec_cmd = format!("{}{}{}{}\r\n", cd_part, env_part, hist_part, run_part);
+        let exec_cmd = format!("{}{}{}{}\r", cd_part, env_part, hist_part, run_part);
         if standby.writer.write_all(exec_cmd.as_bytes()).is_err() {
             let _ = standby.child.kill();
             if let Some(p) = standby.cleanup_file.take() {

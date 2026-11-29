@@ -2175,6 +2175,8 @@ pub fn run() {
             graphical::vnc_key_event,
             graphical::vnc_client_cut_text,
             graphical::vnc_request_refresh,
+            graphical::vnc_set_desktop_size,
+            graphical::vnc_pull_frame,
             graphical::disconnect_vnc_session,
             graphical::launch_external_vnc_session,
             graphical::probe_rdp_endpoint,

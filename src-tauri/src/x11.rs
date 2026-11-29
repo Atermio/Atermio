@@ -1116,7 +1116,7 @@ fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
 }
 
 /// Fast, zero-extra-dependency PNG encoder (RGBA8) backed by `flate2::Compression::fast()`.
-fn encode_rgba_png_fast(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+pub fn encode_rgba_png_fast(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let mut png = Vec::with_capacity((width * height) as usize / 2 + 128);
     png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -3248,46 +3248,58 @@ pub struct X11ServerManager {
     external: Arc<Mutex<Option<ExternalX11Runtime>>>,
 }
 
-pub fn detect_external_x11_binaries() -> Vec<String> {
-    let mut found = Vec::new();
-    #[cfg(target_os = "windows")]
-    let candidates = [
-        r"C:\Program Files\VcXsrv\vcxsrv.exe",
-        r"C:\Program Files (x86)\VcXsrv\vcxsrv.exe",
-        r"C:\Program Files\Xming\Xming.exe",
-        r"C:\Program Files (x86)\Xming\Xming.exe",
-        r"C:\cygwin64\bin\XWin.exe",
-        "vcxsrv.exe",
-        "Xming.exe",
-    ];
-    #[cfg(target_os = "macos")]
-    let candidates = ["/opt/X11/bin/Xquartz", "Xquartz", "Xephyr"];
-    #[cfg(target_os = "linux")]
-    let candidates = ["Xephyr", "Xwayland", "Xvfb"];
+static EXTERNAL_X11_BINARIES_CACHE: OnceLock<Vec<String>> = OnceLock::new();
 
-    for cand in candidates {
-        if cand.contains('\\') || cand.contains('/') {
-            if std::path::Path::new(cand).is_file() && !found.contains(&cand.to_string()) {
-                found.push(cand.to_string());
-            }
-        } else {
+pub fn detect_external_x11_binaries() -> Vec<String> {
+    EXTERNAL_X11_BINARIES_CACHE
+        .get_or_init(|| {
+            let mut found = Vec::new();
             #[cfg(target_os = "windows")]
-            let which_cmd = "where";
-            #[cfg(not(target_os = "windows"))]
-            let which_cmd = "which";
-            if let Ok(out) = Command::new(which_cmd).arg(cand).output() {
-                if out.status.success() {
-                    if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                        let p = first.trim().to_string();
-                        if !p.is_empty() && !found.contains(&p) {
-                            found.push(p);
+            let candidates = [
+                r"C:\Program Files\VcXsrv\vcxsrv.exe",
+                r"C:\Program Files (x86)\VcXsrv\vcxsrv.exe",
+                r"C:\Program Files\Xming\Xming.exe",
+                r"C:\Program Files (x86)\Xming\Xming.exe",
+                r"C:\cygwin64\bin\XWin.exe",
+                "vcxsrv.exe",
+                "Xming.exe",
+            ];
+            #[cfg(target_os = "macos")]
+            let candidates = ["/opt/X11/bin/Xquartz", "Xquartz", "Xephyr"];
+            #[cfg(target_os = "linux")]
+            let candidates = ["Xephyr", "Xwayland", "Xvfb"];
+
+            for cand in candidates {
+                if cand.contains('\\') || cand.contains('/') {
+                    if std::path::Path::new(cand).is_file() && !found.contains(&cand.to_string()) {
+                        found.push(cand.to_string());
+                    }
+                } else {
+                    #[cfg(target_os = "windows")]
+                    let mut cmd = {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x08000000;
+                        let mut c = Command::new("where");
+                        c.creation_flags(CREATE_NO_WINDOW);
+                        c
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let mut cmd = Command::new("which");
+                    if let Ok(out) = cmd.arg(cand).output() {
+                        if out.status.success() {
+                            if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                                let p = first.trim().to_string();
+                                if !p.is_empty() && !found.contains(&p) {
+                                    found.push(p);
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-    }
-    found
+            found
+        })
+        .clone()
 }
 
 /// Checks whether a local TCP port is already occupied by another process (e.g. MobaXterm XWin / VcXsrv).
@@ -3914,6 +3926,26 @@ impl X11ServerManager {
         w.dirty = true;
     }
 
+    /// Zero-cost lock-only check for an active X11 display endpoint (never spawns external commands
+    /// or clones window summaries — safe to call on the hot SSH command execution path).
+    pub fn active_display_env(&self) -> Option<String> {
+        if let Some(rt) = self.embedded.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if rt.alive.load(Ordering::Relaxed) {
+                return Some(format!("127.0.0.1:{}.0", rt.display_num));
+            }
+        }
+        let mut ext_guard = self.external.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ext) = ext_guard.as_mut() {
+            if matches!(ext.child.try_wait(), Ok(None)) {
+                return Some(format!("127.0.0.1:{}.0", ext.display_num));
+            } else {
+                *ext_guard = None;
+                set_active_x11_display_env(None);
+            }
+        }
+        None
+    }
+
     pub fn request_refresh(&self) {
         if let Some(rt) = self.embedded.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let mut w = rt.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -3928,10 +3960,9 @@ impl X11ServerManager {
 /// display (such as :1 / TCP 6001). Users who explicitly want a third-party X server can set
 /// `x11_display` in SSH session settings or switch to External X Server mode.
 pub fn ensure_x11_display_for_ssh(app: &AppHandle, mgr: &X11ServerManager) -> String {
-    let st = mgr.get_status();
-    if st.running {
-        set_active_x11_display_env(Some(st.display_env.clone()));
-        return st.display_env;
+    if let Some(disp) = mgr.active_display_env() {
+        set_active_x11_display_env(Some(disp.clone()));
+        return disp;
     }
     match mgr.start_embedded(app.clone(), Some(0), Some(1280), Some(800)) {
         Ok(started) => started.display_env,

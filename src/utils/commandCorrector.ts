@@ -61,6 +61,10 @@ const SWITCH_CLI_VERBS = [
 ];
 
 const TOOL_SUBCOMMANDS: Record<string, string[]> = {
+  ip: [
+    'addr', 'address', 'addrlabel', 'link', 'route', 'rule', 'neigh', 'neighbor',
+    'netns', 'tunnel', 'tuntap', 'maddress', 'mroute', 'monitor', 'vrf', 'xfrm', 'mptcp',
+  ],
   git: [
     'status', 'checkout', 'switch', 'commit', 'branch', 'pull', 'push', 'fetch', 'merge', 'rebase',
     'stash', 'diff', 'log', 'add', 'reset', 'restore', 'cherry-pick', 'clone', 'remote', 'tag',
@@ -74,14 +78,22 @@ const TOOL_SUBCOMMANDS: Record<string, string[]> = {
     'ps', 'images', 'run', 'exec', 'logs', 'build', 'pull', 'push', 'stop', 'start', 'restart',
     'rm', 'rmi', 'inspect', 'stats', 'top', 'network', 'volume', 'compose', 'system', 'prune', 'cp', 'tag',
   ],
+  podman: [
+    'ps', 'images', 'run', 'exec', 'logs', 'build', 'pull', 'push', 'stop', 'start', 'restart',
+    'rm', 'rmi', 'inspect', 'stats', 'top', 'network', 'volume', 'compose', 'system', 'prune', 'cp', 'tag',
+  ],
   kubectl: [
     'get', 'describe', 'logs', 'exec', 'apply', 'delete', 'create', 'edit', 'patch', 'scale',
     'rollout', 'top', 'port-forward', 'cp', 'config', 'cluster-info', 'events', 'drain', 'cordon',
   ],
+  nmcli: ['general', 'networking', 'radio', 'connection', 'device', 'agent', 'monitor'],
+  ufw: ['status', 'enable', 'disable', 'allow', 'deny', 'reject', 'delete', 'reload', 'reset'],
   npm: [
     'install', 'run', 'test', 'build', 'start', 'init', 'uninstall', 'update', 'outdated', 'audit',
     'list', 'ci', 'publish', 'cache', 'version', 'exec',
   ],
+  pnpm: ['install', 'run', 'dev', 'test', 'build', 'start', 'add', 'remove', 'update', 'list'],
+  yarn: ['install', 'run', 'dev', 'test', 'build', 'start', 'add', 'remove', 'upgrade', 'list'],
   cargo: [
     'build', 'check', 'test', 'run', 'clippy', 'fmt', 'clean', 'doc', 'update', 'add', 'remove', 'bench', 'tree',
   ],
@@ -151,8 +163,11 @@ const LINUX_GHOST_TEMPLATES = [
   'chown -R ',
   'curl -sSL ',
   'firewall-cmd --list-all',
+  'ip addr',
   'ip addr show',
+  'ip -br addr',
   'ip route show',
+  'ip link show',
   'ls -lah',
 ];
 
@@ -581,7 +596,7 @@ export function suggestCommandFix(
     const sub = parts[1];
     if (sub && !sub.startsWith('-') && !TOOL_SUBCOMMANDS[firstLower].includes(sub.toLowerCase())) {
       const subErrorLikely =
-        /unknown (?:command|operation|subcommand)|invalid (?:command|operation)|no such command|is not a .* command|unrecognized|usage:/i.test(
+        /unknown (?:command|operation|subcommand)|object ".*" is unknown|invalid (?:command|operation)|no such command|is not a .* command|unrecognized|usage:/i.test(
           rawOut
         );
       if (subErrorLikely) {
@@ -678,7 +693,30 @@ export function computeInlineTypoHint(input: string, isSwitch: boolean): InlineT
   }
 
   const dict = isSwitch ? SWITCH_CLI_VERBS : CORE_CLI_BINARIES;
-  if (dict.includes(firstLower)) return null;
+  if (dict.includes(firstLower)) {
+    // When first token is a valid tool (e.g. `ip`, `systemctl`, `git`, `docker`), check if the 2nd token is a subcommand typo (e.g. `ip adrr` -> `addr`)
+    if (!isSwitch && TOOL_SUBCOMMANDS[firstLower]) {
+      const m = rest.match(/^(\s+)([a-zA-Z0-9_-]+)(.*)$/);
+      if (m) {
+        const [, ws, subTok, afterSub] = m;
+        const subLower = subTok.toLowerCase();
+        const subs = TOOL_SUBCOMMANDS[firstLower];
+        // Never nag while typing a valid prefix (e.g. `ip ad` is a valid prefix of `addr`/`address`)
+        const isPrefixOrExact = subs.some((s) => s.toLowerCase().startsWith(subLower));
+        if (!isPrefixOrExact && subTok.length >= 3) {
+          const subClosest = findClosestToken(subTok, subs, 1);
+          if (subClosest) {
+            return {
+              typoToken: subTok,
+              suggestedToken: subClosest.match,
+              correctedInput: `${firstToken}${ws}${subClosest.match}${afterSub}`,
+            };
+          }
+        }
+      }
+    }
+    return null;
+  }
   // On switches, valid abbreviations (e.g. `dis`, `sh`, `int`, `conf`, `sys`) are NOT typos
   if (isSwitch && SWITCH_CLI_VERBS.some((v) => v.startsWith(firstLower))) {
     return null;

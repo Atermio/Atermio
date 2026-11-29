@@ -191,8 +191,28 @@ pub fn vnc_encrypt_challenge(password: &str, challenge: &[u8; 16]) -> [u8; 16] {
 // Cross-Platform SSH Local Port Forwarding Tunnel (for RDP / VNC / SPICE Bastion)
 // ============================================================================
 
+pub fn extract_jump_hostname(jump_host: &str) -> String {
+    let trimmed = jump_host.trim();
+    let without_user = trimmed.rsplit_once('@').map(|(_, h)| h).unwrap_or(trimmed);
+    if let Some(rest) = without_user.strip_prefix('[') {
+        rest.split_once(']')
+            .map(|(h, _)| h)
+            .unwrap_or(without_user)
+            .to_string()
+    } else if let Some((h, p)) = without_user.rsplit_once(':') {
+        if p.parse::<u16>().is_ok() {
+            h.to_string()
+        } else {
+            without_user.to_string()
+        }
+    } else {
+        without_user.to_string()
+    }
+}
+
 pub struct SshPortTunnel {
     pub local_port: u16,
+    pub forward_host: String,
     child: Child,
     cleanup_dir: Option<PathBuf>,
 }
@@ -204,6 +224,41 @@ impl SshPortTunnel {
         remote_port: u16,
         ssh_password: Option<&str>,
         ssh_key_path: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::establish_with_options(
+            jump_host,
+            remote_host,
+            remote_port,
+            ssh_password,
+            ssh_key_path,
+            true,
+        )
+    }
+
+    pub fn establish_exact(
+        jump_host: &str,
+        remote_host: &str,
+        remote_port: u16,
+        ssh_password: Option<&str>,
+        ssh_key_path: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::establish_with_options(
+            jump_host,
+            remote_host,
+            remote_port,
+            ssh_password,
+            ssh_key_path,
+            false,
+        )
+    }
+
+    fn establish_with_options(
+        jump_host: &str,
+        remote_host: &str,
+        remote_port: u16,
+        ssh_password: Option<&str>,
+        ssh_key_path: Option<&str>,
+        prefer_loopback_on_same_host: bool,
     ) -> Result<Self, String> {
         let trimmed_jump = jump_host.trim();
         if trimmed_jump.is_empty() {
@@ -219,6 +274,21 @@ impl SshPortTunnel {
             }
         } else {
             (trimmed_jump.to_string(), 22)
+        };
+
+        // When tunneling directly to a service running on the same host as the SSH jump server
+        // (e.g. target=10.0.2.200 and jump=root@10.0.2.200:22), prefer 127.0.0.1 on the remote
+        // host so services bound with `-localhost yes` (VNC/SPICE/xrdp) as well as 0.0.0.0 work
+        // without requiring users to manually rewrite the target host to 127.0.0.1.
+        let jump_hostname = extract_jump_hostname(trimmed_jump);
+        let remote_trimmed = remote_host.trim();
+        let forward_host = if prefer_loopback_on_same_host
+            && !jump_hostname.is_empty()
+            && remote_trimmed.eq_ignore_ascii_case(&jump_hostname)
+        {
+            "127.0.0.1".to_string()
+        } else {
+            remote_trimmed.to_string()
         };
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -237,11 +307,12 @@ impl SshPortTunnel {
         let ssh_bin = crate::resolve_ssh_binary();
         let mut cmd = Command::new(&ssh_bin);
         cmd.args([
+            "-v",
             "-N",
             "-p",
             &jump_port.to_string(),
             "-L",
-            &format!("127.0.0.1:{}:{}:{}", local_port, remote_host, remote_port),
+            &format!("127.0.0.1:{}:{}:{}", local_port, forward_host, remote_port),
             "-o",
             "ExitOnForwardFailure=yes",
             "-o",
@@ -253,8 +324,24 @@ impl SshPortTunnel {
             "-o",
             "ServerAliveInterval=15",
             "-o",
+            "ServerAliveCountMax=3",
+            "-o",
             "GSSAPIAuthentication=no",
+            "-o",
+            "AddressFamily=inet",
+            "-o",
+            "IPQoS=lowdelay",
+            "-o",
+            "NumberOfPasswordPrompts=1",
         ]);
+
+        // Enable legacy SSH host/key/KEX compatibility so older Linux/OpenSSH servers work seamlessly
+        for arg in remote::get_ssh_algorithm_args(Some("legacy")) {
+            cmd.arg(arg);
+        }
+
+        let has_key = ssh_key_path.map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let has_pass = ssh_password.map(|p| !p.is_empty()).unwrap_or(false);
 
         if let Some(k) = ssh_key_path.filter(|s| !s.trim().is_empty()) {
             cmd.args(["-i", k.trim()]);
@@ -262,12 +349,25 @@ impl SshPortTunnel {
 
         let mut cleanup_dir = None;
         if let Some(pass) = ssh_password.filter(|p| !p.is_empty()) {
+            cmd.args(["-o", "BatchMode=no"]);
+            if !has_key {
+                cmd.args([
+                    "-o",
+                    "PubkeyAuthentication=no",
+                    "-o",
+                    "PreferredAuthentications=password,keyboard-interactive",
+                ]);
+            }
             if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "gtunnel") {
                 cmd.env("SSH_ASKPASS", script_path.to_string_lossy().to_string());
-                cmd.env("SSH_ASKPASS_REQUIRE", "prefer");
+                cmd.env("SSH_ASKPASS_REQUIRE", "force");
                 cmd.env("DISPLAY", "1");
                 cleanup_dir = Some(auth_dir);
             }
+        } else {
+            // No tunnel password provided: try SSH keys / ssh-agent non-interactively and fail fast
+            // with SSH_TUNNEL_AUTH_REQUIRED if the bastion requests a password!
+            cmd.args(["-o", "BatchMode=yes"]);
         }
 
         cmd.arg(&jump_target);
@@ -286,31 +386,153 @@ impl SshPortTunnel {
             .spawn()
             .map_err(|e| format!("Failed to spawn SSH jump tunnel via {}: {}", jump_target, e))?;
 
-        let deadline = Instant::now() + Duration::from_secs(7);
-        let addr: SocketAddr = format!("127.0.0.1:{}", local_port).parse().unwrap();
+        // Monitor OpenSSH `-v` stderr in a dedicated drain thread so we detect local port
+        // forwarding readiness WITHOUT opening a spurious probe TCP connection to the remote
+        // VNC/RDP/SPICE service (which triggers TigerVNC's "Too many security failures" blacklist)
+        // and continuously drain stderr so the pipe never fills on long-lived tunnels.
+        enum TunnelSignal {
+            Listening,
+            Ready,
+            Closed(String),
+        }
+        let (sig_tx, sig_rx) = std::sync::mpsc::channel::<TunnelSignal>();
+        if let Some(se) = child.stderr.take() {
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(se);
+                let mut non_debug_lines: Vec<String> = Vec::new();
+                let mut all_tail: Vec<String> = Vec::new();
+                let mut signaled_ready = false;
+                let mut signaled_listening = false;
+                for line_res in reader.lines() {
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let lower = trimmed.to_lowercase();
+                    if !lower.starts_with("debug1:")
+                        && !lower.starts_with("debug2:")
+                        && !lower.starts_with("debug3:")
+                        && !lower.starts_with("warning: permanently added")
+                    {
+                        if non_debug_lines.len() < 16 {
+                            non_debug_lines.push(trimmed.to_string());
+                        }
+                    }
+                    if all_tail.len() >= 20 {
+                        all_tail.remove(0);
+                    }
+                    all_tail.push(trimmed.to_string());
+
+                    if !signaled_ready {
+                        if lower.contains("entering interactive session")
+                            || lower.contains("pledge: network")
+                        {
+                            signaled_ready = true;
+                            let _ = sig_tx.send(TunnelSignal::Ready);
+                        } else if !signaled_listening
+                            && lower.contains("local forwarding listening on")
+                        {
+                            signaled_listening = true;
+                            let _ = sig_tx.send(TunnelSignal::Listening);
+                        }
+                    }
+                }
+                if !signaled_ready {
+                    let summary = if !non_debug_lines.is_empty() {
+                        non_debug_lines.join(" | ")
+                    } else {
+                        all_tail.join(" | ")
+                    };
+                    let _ = sig_tx.send(TunnelSignal::Closed(summary));
+                }
+            });
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut listening_since: Option<Instant> = None;
         while Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
-                let mut err_text = String::new();
-                if let Some(mut se) = child.stderr.take() {
-                    let _ = se.read_to_string(&mut err_text);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_slice = if listening_since.is_some() {
+                remaining.min(Duration::from_millis(40))
+            } else {
+                remaining.min(Duration::from_millis(120))
+            };
+            match sig_rx.recv_timeout(wait_slice) {
+                Ok(TunnelSignal::Ready) => {
+                    if let Some(p) = cleanup_dir.take() {
+                        let _ = std::fs::remove_dir_all(p);
+                    }
+                    return Ok(Self {
+                        local_port,
+                        forward_host,
+                        child,
+                        cleanup_dir: None,
+                    });
                 }
-                if let Some(p) = cleanup_dir.take() {
-                    let _ = std::fs::remove_dir_all(p);
+                Ok(TunnelSignal::Listening) => {
+                    if listening_since.is_none() {
+                        listening_since = Some(Instant::now());
+                    }
                 }
-                return Err(format!(
-                    "SSH jump tunnel exited (code {:?}): {}",
-                    status.code(),
-                    err_text.trim()
-                ));
+                Ok(TunnelSignal::Closed(err_summary)) => {
+                    let status_code = child.wait().ok().and_then(|s| s.code());
+                    if let Some(p) = cleanup_dir.take() {
+                        let _ = std::fs::remove_dir_all(p);
+                    }
+                    let trimmed_err = err_summary.trim();
+                    let lower_err = trimmed_err.to_lowercase();
+                    let is_auth_err = lower_err.contains("permission denied")
+                        || lower_err.contains("authentication failed")
+                        || lower_err.contains("publickey,password")
+                        || lower_err.contains("keyboard-interactive");
+                    if is_auth_err {
+                        let prefix = if has_pass {
+                            "SSH_TUNNEL_AUTH_FAILED"
+                        } else {
+                            "SSH_TUNNEL_AUTH_REQUIRED"
+                        };
+                        return Err(format!(
+                            "{}: SSH tunnel authentication via {} failed ({})",
+                            prefix, jump_target, trimmed_err
+                        ));
+                    }
+                    return Err(format!(
+                        "SSH jump tunnel exited (code {:?}): {}",
+                        status_code, trimmed_err
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(since) = listening_since {
+                        if since.elapsed() >= Duration::from_millis(120)
+                            && child.try_wait().ok().flatten().is_none()
+                        {
+                            if let Some(p) = cleanup_dir.take() {
+                                let _ = std::fs::remove_dir_all(p);
+                            }
+                            return Ok(Self {
+                                local_port,
+                                forward_host,
+                                child,
+                                cleanup_dir: None,
+                            });
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let status_code = child.wait().ok().and_then(|s| s.code());
+                    if let Some(p) = cleanup_dir.take() {
+                        let _ = std::fs::remove_dir_all(p);
+                    }
+                    return Err(format!(
+                        "SSH jump tunnel closed unexpectedly (code {:?})",
+                        status_code
+                    ));
+                }
             }
-            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
-                return Ok(Self {
-                    local_port,
-                    child,
-                    cleanup_dir,
-                });
-            }
-            std::thread::sleep(Duration::from_millis(90));
         }
 
         let _ = child.kill();
@@ -343,6 +565,7 @@ pub struct VncSessionOptions {
     pub password: Option<String>,
     pub view_only: Option<bool>,
     pub jump_host: Option<String>,
+    pub jump_host_password: Option<String>,
     pub ssh_key_path: Option<String>,
 }
 
@@ -356,38 +579,534 @@ pub struct VncInitPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum VncRectOp {
-    Raw {
-        x: u16,
-        y: u16,
-        w: u16,
-        h: u16,
-        rgba_base64: String,
-    },
-    CopyRect {
-        x: u16,
-        y: u16,
-        w: u16,
-        h: u16,
-        src_x: u16,
-        src_y: u16,
-    },
-    Resize {
-        w: u16,
-        h: u16,
-    },
+pub struct VncCursorPayload {
+    pub data_url: Option<String>,
+    pub hot_x: u16,
+    pub hot_y: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VncFramePayload {
-    pub rects: Vec<VncRectOp>,
+struct VncFramebufferState {
+    width: u16,
+    height: u16,
+    rgba: Vec<u8>,
+    dirty_rects: Vec<(u16, u16, u16, u16)>,
+    notify_pending: bool,
+    resized: bool,
+    supports_resize: bool,
+}
+
+impl VncFramebufferState {
+    fn new(width: u16, height: u16) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 12;
+            px[1] = 18;
+            px[2] = 32;
+            px[3] = 255;
+        }
+        Self {
+            width: w,
+            height: h,
+            rgba,
+            dirty_rects: Vec::with_capacity(16),
+            notify_pending: false,
+            resized: false,
+            supports_resize: false,
+        }
+    }
+
+    fn mark_dirty(&mut self, x: u16, y: u16, w: u16, h: u16) {
+        let mut x0 = x.min(self.width);
+        let mut y0 = y.min(self.height);
+        let mut x1 = x.saturating_add(w).min(self.width);
+        let mut y1 = y.saturating_add(h).min(self.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        // Coalesce overlapping or nearby (within 16px) rectangles to keep IPC overhead tiny
+        // without merging distant opposite-corner updates into a full-screen 5.5MB copy.
+        let margin: u16 = 16;
+        let mut i = 0;
+        while i < self.dirty_rects.len() {
+            let (ox0, oy0, ox1, oy1) = self.dirty_rects[i];
+            if x0 <= ox1.saturating_add(margin)
+                && ox0 <= x1.saturating_add(margin)
+                && y0 <= oy1.saturating_add(margin)
+                && oy0 <= y1.saturating_add(margin)
+            {
+                x0 = x0.min(ox0);
+                y0 = y0.min(oy0);
+                x1 = x1.max(ox1);
+                y1 = y1.max(oy1);
+                self.dirty_rects.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.dirty_rects.push((x0, y0, x1, y1));
+
+        // Safety cap: if too many disjoint fragments accumulate, merge into one bounding box
+        if self.dirty_rects.len() > 16 {
+            let mut bx0 = self.width;
+            let mut by0 = self.height;
+            let mut bx1 = 0u16;
+            let mut by1 = 0u16;
+            for &(rx0, ry0, rx1, ry1) in &self.dirty_rects {
+                bx0 = bx0.min(rx0);
+                by0 = by0.min(ry0);
+                bx1 = bx1.max(rx1);
+                by1 = by1.max(ry1);
+            }
+            self.dirty_rects.clear();
+            self.dirty_rects.push((bx0, by0, bx1, by1));
+        }
+    }
+
+    fn fill_solid_rgb(&mut self, rx: u16, ry: u16, rw: u16, rh: u16, rgb: [u8; 3]) {
+        if rx >= self.width || ry >= self.height || rw == 0 || rh == 0 {
+            return;
+        }
+        let copy_w = rw.min(self.width - rx) as usize;
+        let copy_h = rh.min(self.height - ry) as usize;
+        let dst_stride = (self.width as usize) * 4;
+        let px_bytes = [rgb[0], rgb[1], rgb[2], 255];
+        for row in 0..copy_h {
+            let d_off = ((ry as usize) + row) * dst_stride + (rx as usize) * 4;
+            let end = d_off + copy_w * 4;
+            if end <= self.rgba.len() {
+                for dst in self.rgba[d_off..end].chunks_exact_mut(4) {
+                    dst.copy_from_slice(&px_bytes);
+                }
+            }
+        }
+        self.mark_dirty(rx, ry, copy_w as u16, copy_h as u16);
+    }
+
+    fn blit_rgb24(&mut self, rx: u16, ry: u16, rw: u16, rh: u16, src_rgb: &[u8]) {
+        if rx >= self.width || ry >= self.height || rw == 0 || rh == 0 {
+            return;
+        }
+        let copy_w = rw.min(self.width - rx) as usize;
+        let copy_h = rh.min(self.height - ry) as usize;
+        let src_stride = (rw as usize) * 3;
+        let dst_stride = (self.width as usize) * 4;
+        for row in 0..copy_h {
+            let s_off = row * src_stride;
+            let d_off = ((ry as usize) + row) * dst_stride + (rx as usize) * 4;
+            if s_off + copy_w * 3 <= src_rgb.len() && d_off + copy_w * 4 <= self.rgba.len() {
+                let s_row = &src_rgb[s_off..s_off + copy_w * 3];
+                let d_row = &mut self.rgba[d_off..d_off + copy_w * 4];
+                for col in 0..copy_w {
+                    let si = col * 3;
+                    let di = col * 4;
+                    d_row[di] = s_row[si];
+                    d_row[di + 1] = s_row[si + 1];
+                    d_row[di + 2] = s_row[si + 2];
+                    d_row[di + 3] = 255;
+                }
+            }
+        }
+        self.mark_dirty(rx, ry, copy_w as u16, copy_h as u16);
+    }
+
+    fn blit_rgba(&mut self, rx: u16, ry: u16, rw: u16, rh: u16, src: &[u8]) {
+        if rx >= self.width || ry >= self.height || rw == 0 || rh == 0 {
+            return;
+        }
+        let copy_w = rw.min(self.width - rx) as usize;
+        let copy_h = rh.min(self.height - ry) as usize;
+        let src_stride = (rw as usize) * 4;
+        let dst_stride = (self.width as usize) * 4;
+        let row_bytes = copy_w * 4;
+        for row in 0..copy_h {
+            let s_off = row * src_stride;
+            let d_off = ((ry as usize) + row) * dst_stride + (rx as usize) * 4;
+            if s_off + row_bytes <= src.len() && d_off + row_bytes <= self.rgba.len() {
+                self.rgba[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+            }
+        }
+        self.mark_dirty(rx, ry, copy_w as u16, copy_h as u16);
+    }
+
+    fn copy_rect(&mut self, dx: u16, dy: u16, rw: u16, rh: u16, sx: u16, sy: u16) {
+        if dx >= self.width || dy >= self.height || sx >= self.width || sy >= self.height || rw == 0 || rh == 0 {
+            return;
+        }
+        let copy_w = rw.min(self.width - dx).min(self.width - sx) as usize;
+        let copy_h = rh.min(self.height - dy).min(self.height - sy) as usize;
+        if copy_w == 0 || copy_h == 0 || (dx == sx && dy == sy) {
+            return;
+        }
+        let stride = (self.width as usize) * 4;
+        let row_bytes = copy_w * 4;
+        if dy > sy {
+            for row in (0..copy_h).rev() {
+                let s_off = ((sy as usize) + row) * stride + (sx as usize) * 4;
+                let d_off = ((dy as usize) + row) * stride + (dx as usize) * 4;
+                self.rgba.copy_within(s_off..s_off + row_bytes, d_off);
+            }
+        } else {
+            for row in 0..copy_h {
+                let s_off = ((sy as usize) + row) * stride + (sx as usize) * 4;
+                let d_off = ((dy as usize) + row) * stride + (dx as usize) * 4;
+                self.rgba.copy_within(s_off..s_off + row_bytes, d_off);
+            }
+        }
+        self.mark_dirty(dx, dy, copy_w as u16, copy_h as u16);
+    }
+
+    fn resize(&mut self, nw: u16, nh: u16, supports_resize: bool) {
+        if supports_resize {
+            self.supports_resize = true;
+        }
+        let nw = nw.max(1);
+        let nh = nh.max(1);
+        if nw == self.width && nh == self.height {
+            return;
+        }
+        let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        for px in next.chunks_exact_mut(4) {
+            px[0] = 12;
+            px[1] = 18;
+            px[2] = 32;
+            px[3] = 255;
+        }
+        let copy_w = self.width.min(nw) as usize;
+        let copy_h = self.height.min(nh) as usize;
+        let old_stride = (self.width as usize) * 4;
+        let new_stride = (nw as usize) * 4;
+        let row_bytes = copy_w * 4;
+        for row in 0..copy_h {
+            let s_off = row * old_stride;
+            let d_off = row * new_stride;
+            next[d_off..d_off + row_bytes].copy_from_slice(&self.rgba[s_off..s_off + row_bytes]);
+        }
+        self.width = nw;
+        self.height = nh;
+        self.rgba = next;
+        self.resized = true;
+        self.dirty_rects.clear();
+        self.dirty_rects.push((0, 0, nw, nh));
+    }
+}
+
+/// Inflates a complete zlib-compressed RFB block from a persistent stream (ZRLE / Tight).
+fn inflate_zlib_stream_all(
+    inflater: &mut Decompress,
+    input: &[u8],
+    max_out: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len().saturating_mul(4)).min(max_out).max(4096));
+    let mut in_off = 0usize;
+    let mut scratch = [0u8; 32768];
+    loop {
+        let before_in = inflater.total_in();
+        let before_out = inflater.total_out();
+        let status = inflater
+            .decompress(&input[in_off..], &mut scratch, FlushDecompress::Sync)
+            .map_err(|e| format!("zlib inflate error: {}", e))?;
+        let consumed = (inflater.total_in() - before_in) as usize;
+        let produced = (inflater.total_out() - before_out) as usize;
+        in_off += consumed;
+        if produced > 0 {
+            if out.len().saturating_add(produced) > max_out {
+                return Err("zlib inflated payload exceeded safety cap".to_string());
+            }
+            out.extend_from_slice(&scratch[..produced]);
+        }
+        if status == flate2::Status::StreamEnd {
+            break;
+        }
+        if in_off >= input.len() && produced < scratch.len() {
+            break;
+        }
+        if consumed == 0 && produced == 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Inflates a zlib-compressed RFB block with a known exact uncompressed byte length (Tight / Zlib).
+fn inflate_zlib_stream_exact(
+    inflater: &mut Decompress,
+    input: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; expected_len];
+    let mut in_off = 0usize;
+    let mut out_off = 0usize;
+    while out_off < expected_len && in_off <= input.len() {
+        let before_in = inflater.total_in();
+        let before_out = inflater.total_out();
+        let status = inflater
+            .decompress(&input[in_off..], &mut out[out_off..], FlushDecompress::Sync)
+            .map_err(|e| format!("zlib inflate exact error: {}", e))?;
+        let consumed = (inflater.total_in() - before_in) as usize;
+        let produced = (inflater.total_out() - before_out) as usize;
+        in_off += consumed;
+        out_off += produced;
+        if status == flate2::Status::StreamEnd || (consumed == 0 && produced == 0) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Reads Tight compact 1..3-byte variable-length integer.
+async fn read_tight_compact_len<R: AsyncReadExt + Unpin>(rd: &mut R) -> Result<usize, std::io::Error> {
+    let b0 = rd.read_u8().await?;
+    let mut len = (b0 & 0x7F) as usize;
+    if (b0 & 0x80) != 0 {
+        let b1 = rd.read_u8().await?;
+        len |= ((b1 & 0x7F) as usize) << 7;
+        if (b1 & 0x80) != 0 {
+            let b2 = rd.read_u8().await?;
+            len |= (b2 as usize) << 14;
+        }
+    }
+    Ok(len)
+}
+
+/// Decodes an inflated RFC 6143 §7.7.6 ZRLE rectangle (3-byte RGB CPIXEL for 32bpp/depth-24 RGBA)
+/// directly into the framebuffer RGBA buffer.
+fn decode_zrle_rect_into_fb(
+    fb: &mut VncFramebufferState,
+    rx: u16,
+    ry: u16,
+    rw: u16,
+    rh: u16,
+    data: &[u8],
+) -> Result<(), String> {
+    let mut pos = 0usize;
+    let w_total = rw as usize;
+    let h_total = rh as usize;
+    let mut tile_rgba = vec![0u8; 64 * 64 * 4];
+
+    let mut ty = 0usize;
+    while ty < h_total {
+        let th = (h_total - ty).min(64);
+        let mut tx = 0usize;
+        while tx < w_total {
+            let tw = (w_total - tx).min(64);
+            let tile_pixels = tw * th;
+            if pos >= data.len() {
+                return Err("ZRLE stream truncated at tile header".to_string());
+            }
+            let sub = data[pos];
+            pos += 1;
+
+            let dst_x = rx.saturating_add(tx as u16);
+            let dst_y = ry.saturating_add(ty as u16);
+
+            match sub {
+                0 => {
+                    // Raw CPIXEL tile (3 bytes RGB per pixel)
+                    let needed = tile_pixels * 3;
+                    if pos + needed > data.len() {
+                        return Err("ZRLE raw tile truncated".to_string());
+                    }
+                    fb.blit_rgb24(dst_x, dst_y, tw as u16, th as u16, &data[pos..pos + needed]);
+                    pos += needed;
+                }
+                1 => {
+                    // Solid tile (1 CPIXEL = 3 bytes)
+                    if pos + 3 > data.len() {
+                        return Err("ZRLE solid tile truncated".to_string());
+                    }
+                    let rgb = [data[pos], data[pos + 1], data[pos + 2]];
+                    pos += 3;
+                    fb.fill_solid_rgb(dst_x, dst_y, tw as u16, th as u16, rgb);
+                }
+                2..=16 => {
+                    // Packed palette tile
+                    let pal_size = sub as usize;
+                    if pos + pal_size * 3 > data.len() {
+                        return Err("ZRLE packed palette truncated".to_string());
+                    }
+                    let mut pal = [[0u8; 4]; 16];
+                    for c in 0..pal_size {
+                        pal[c] = [data[pos], data[pos + 1], data[pos + 2], 255];
+                        pos += 3;
+                    }
+                    let bits: usize = if pal_size <= 2 {
+                        1
+                    } else if pal_size <= 4 {
+                        2
+                    } else {
+                        4
+                    };
+                    let mask = (1u8 << bits) - 1;
+                    let row_bytes = (tw * bits + 7) / 8;
+                    if pos + row_bytes * th > data.len() {
+                        return Err("ZRLE packed palette indices truncated".to_string());
+                    }
+                    for row in 0..th {
+                        let rslice = &data[pos..pos + row_bytes];
+                        pos += row_bytes;
+                        let mut bit_off = 0usize;
+                        for col in 0..tw {
+                            let byte_val = rslice[bit_off >> 3];
+                            let shift = 8 - bits - (bit_off & 7);
+                            let idx = ((byte_val >> shift) & mask) as usize;
+                            let px = pal[idx.min(pal_size - 1)];
+                            let d = (row * tw + col) * 4;
+                            tile_rgba[d..d + 4].copy_from_slice(&px);
+                            bit_off += bits;
+                        }
+                    }
+                    fb.blit_rgba(dst_x, dst_y, tw as u16, th as u16, &tile_rgba[..tile_pixels * 4]);
+                }
+                128 => {
+                    // Plain RLE tile
+                    let mut written = 0usize;
+                    while written < tile_pixels {
+                        if pos + 4 > data.len() {
+                            return Err("ZRLE plain RLE truncated".to_string());
+                        }
+                        let px = [data[pos], data[pos + 1], data[pos + 2], 255];
+                        pos += 3;
+                        let mut run_len = 1usize;
+                        loop {
+                            if pos >= data.len() {
+                                return Err("ZRLE plain RLE length truncated".to_string());
+                            }
+                            let b = data[pos];
+                            pos += 1;
+                            run_len += b as usize;
+                            if b != 255 {
+                                break;
+                            }
+                        }
+                        let count = run_len.min(tile_pixels - written);
+                        for k in 0..count {
+                            let d = (written + k) * 4;
+                            tile_rgba[d..d + 4].copy_from_slice(&px);
+                        }
+                        written += count;
+                    }
+                    fb.blit_rgba(dst_x, dst_y, tw as u16, th as u16, &tile_rgba[..tile_pixels * 4]);
+                }
+                130..=255 => {
+                    // Palette RLE tile
+                    let pal_size = (sub - 128) as usize;
+                    if pos + pal_size * 3 > data.len() {
+                        return Err("ZRLE palette RLE table truncated".to_string());
+                    }
+                    let mut pal = [[0u8; 4]; 128];
+                    for c in 0..pal_size {
+                        pal[c] = [data[pos], data[pos + 1], data[pos + 2], 255];
+                        pos += 3;
+                    }
+                    let mut written = 0usize;
+                    while written < tile_pixels {
+                        if pos >= data.len() {
+                            return Err("ZRLE palette RLE index truncated".to_string());
+                        }
+                        let b = data[pos];
+                        pos += 1;
+                        let idx = (b & 0x7F) as usize;
+                        let px = pal[idx.min(pal_size - 1)];
+                        let mut run_len = 1usize;
+                        if (b & 0x80) != 0 {
+                            loop {
+                                if pos >= data.len() {
+                                    return Err("ZRLE palette RLE length truncated".to_string());
+                                }
+                                let lb = data[pos];
+                                pos += 1;
+                                run_len += lb as usize;
+                                if lb != 255 {
+                                    break;
+                                }
+                            }
+                        }
+                        let count = run_len.min(tile_pixels - written);
+                        for k in 0..count {
+                            let d = (written + k) * 4;
+                            tile_rgba[d..d + 4].copy_from_slice(&px);
+                        }
+                        written += count;
+                    }
+                    fb.blit_rgba(dst_x, dst_y, tw as u16, th as u16, &tile_rgba[..tile_pixels * 4]);
+                }
+                other => {
+                    return Err(format!("Unsupported ZRLE tile subencoding {}", other));
+                }
+            }
+            tx += 64;
+        }
+        ty += 64;
+    }
+    Ok(())
+}
+
+/// Decodes a Tight (encoding 7) GradientFilter (filter_id = 2) RGB24 buffer into RGBA32.
+fn decode_tight_gradient_to_rgba(rw: usize, rh: usize, diff_rgb: &[u8]) -> Vec<u8> {
+    let mut prev_row = vec![0u8; rw * 3];
+    let mut cur_row = vec![0u8; rw * 3];
+    let mut out = vec![0u8; rw * rh * 4];
+    for y in 0..rh {
+        let row_src = y * rw * 3;
+        let row_dst = y * rw * 4;
+        for x in 0..rw {
+            let s = row_src + x * 3;
+            let d = row_dst + x * 4;
+            if s + 3 > diff_rgb.len() {
+                break;
+            }
+            for c in 0..3 {
+                let left = if x > 0 { cur_row[(x - 1) * 3 + c] as i32 } else { 0 };
+                let above = prev_row[x * 3 + c] as i32;
+                let above_left = if x > 0 { prev_row[(x - 1) * 3 + c] as i32 } else { 0 };
+                let est = (left + above - above_left).clamp(0, 255);
+                let val = ((est + diff_rgb[s + c] as i32) & 0xFF) as u8;
+                cur_row[x * 3 + c] = val;
+                out[d + c] = val;
+            }
+            out[d + 3] = 255;
+        }
+        std::mem::swap(&mut prev_row, &mut cur_row);
+    }
+    out
+}
+
+#[inline]
+fn fill_opaque_alpha_fast(raw: &mut [u8]) {
+    let mut chunks = raw.chunks_exact_mut(64);
+    for c in &mut chunks {
+        c[3] = 255;
+        c[7] = 255;
+        c[11] = 255;
+        c[15] = 255;
+        c[19] = 255;
+        c[23] = 255;
+        c[27] = 255;
+        c[31] = 255;
+        c[35] = 255;
+        c[39] = 255;
+        c[43] = 255;
+        c[47] = 255;
+        c[51] = 255;
+        c[55] = 255;
+        c[59] = 255;
+        c[63] = 255;
+    }
+    for px in chunks.into_remainder().chunks_exact_mut(4) {
+        px[3] = 255;
+    }
 }
 
 enum VncClientCmd {
     Pointer { button_mask: u8, x: u16, y: u16 },
     Key { down: bool, keysym: u32 },
     CutText { text: String },
+    SetDesktopSize { width: u16, height: u16 },
+    EnableContinuousUpdates { enable: bool, width: u16, height: u16 },
+    FenceReply { flags: u32, payload: Vec<u8> },
     RefreshFull,
     Disconnect,
 }
@@ -395,6 +1114,7 @@ enum VncClientCmd {
 struct ActiveVncHandle {
     cmd_tx: mpsc::UnboundedSender<VncClientCmd>,
     alive: Arc<AtomicBool>,
+    fb_state: Arc<Mutex<VncFramebufferState>>,
     _tunnel: Option<Arc<Mutex<SshPortTunnel>>>,
 }
 
@@ -433,6 +1153,7 @@ pub struct RdpLaunchOptions {
     pub audio_mode: Option<u8>, // 0 = local, 1 = remote, 2 = mute
     pub redirect_drives: Option<bool>,
     pub jump_host: Option<String>,
+    pub jump_host_password: Option<String>,
     pub ssh_key_path: Option<String>,
 }
 
@@ -450,6 +1171,7 @@ pub struct SpiceLaunchOptions {
     pub usb_redirect: Option<bool>,
     pub fullscreen: Option<bool>,
     pub jump_host: Option<String>,
+    pub jump_host_password: Option<String>,
     pub ssh_key_path: Option<String>,
     pub raw_vv_content: Option<String>,
 }
@@ -588,24 +1310,26 @@ impl GraphicalSessionManager {
         }
 
         // Establish SSH Jump Tunnel in blocking pool if configured
-        let mut tunnel_holder: Option<Arc<Mutex<SshPortTunnel>>> = None;
-        let (connect_host, connect_port, via_tunnel) = if let Some(ref jh) = opts
+        let jump_host_opt = opts
             .jump_host
             .as_ref()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        let mut tunnel_holder: Option<Arc<Mutex<SshPortTunnel>>> = None;
+        let mut active_forward_host = host_trimmed.clone();
+        let (mut connect_host, mut connect_port, via_tunnel) = if let Some(ref jh) = jump_host_opt {
             let jh_clone = jh.clone();
             let rh = host_trimmed.clone();
             let rp = opts.port;
             let kp = opts.ssh_key_path.clone();
-            let pw = opts.password.clone();
+            let pw = opts.jump_host_password.clone();
             let tun = tokio::task::spawn_blocking(move || {
                 SshPortTunnel::establish(&jh_clone, &rh, rp, pw.as_deref(), kp.as_deref())
             })
             .await
             .map_err(|e| format!("SSH tunnel task error: {}", e))??;
             let lp = tun.local_port;
+            active_forward_host = tun.forward_host.clone();
             tunnel_holder = Some(Arc::new(Mutex::new(tun)));
             ("127.0.0.1".to_string(), lp, true)
         } else {
@@ -624,10 +1348,77 @@ impl GraphicalSessionManager {
 
         // 1. ProtocolVersion handshake (12 bytes: "RFB xxx.yyy\n")
         let mut ver_buf = [0u8; 12];
-        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut ver_buf))
+        let banner_res = tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut ver_buf))
             .await
-            .map_err(|_| "Timed out waiting for VNC RFB version banner".to_string())?
-            .map_err(|e| format!("Failed reading VNC banner: {}", e))?;
+            .map_err(|_| "Timed out waiting for VNC RFB version banner".to_string())?;
+        if let Err(first_err) = banner_res {
+            // If we auto-rewrote same-host tunneling to 127.0.0.1 and the remote VNC server only
+            // listens on its external NIC IP (not loopback), transparently retry with the exact host.
+            if via_tunnel
+                && first_err.kind() == std::io::ErrorKind::UnexpectedEof
+                && !active_forward_host.eq_ignore_ascii_case(&host_trimmed)
+            {
+                if let Some(ref jh) = jump_host_opt {
+                    drop(stream);
+                    drop(tunnel_holder.take());
+                    let jh_clone = jh.clone();
+                    let rh = host_trimmed.clone();
+                    let rp = opts.port;
+                    let kp = opts.ssh_key_path.clone();
+                    let pw = opts.jump_host_password.clone();
+                    let tun = tokio::task::spawn_blocking(move || {
+                        SshPortTunnel::establish_exact(
+                            &jh_clone,
+                            &rh,
+                            rp,
+                            pw.as_deref(),
+                            kp.as_deref(),
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("SSH tunnel task error: {}", e))??;
+                    connect_host = "127.0.0.1".to_string();
+                    connect_port = tun.local_port;
+                    active_forward_host = tun.forward_host.clone();
+                    tunnel_holder = Some(Arc::new(Mutex::new(tun)));
+
+                    let retry_addr = format!("{}:{}", connect_host, connect_port);
+                    stream = tokio::time::timeout(
+                        Duration::from_secs(6),
+                        tokio::net::TcpStream::connect(&retry_addr),
+                    )
+                    .await
+                    .map_err(|_| format!("VNC connection timed out ({})", retry_addr))?
+                    .map_err(|e| format!("Failed to connect to VNC server {}: {}", retry_addr, e))?;
+                    let _ = stream.set_nodelay(true);
+
+                    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut ver_buf))
+                        .await
+                        .map_err(|_| "Timed out waiting for VNC RFB version banner".to_string())?
+                        .map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                                format!(
+                                    "SSH tunnel via {} connected, but remote VNC target {}:{} closed the connection immediately (early eof). Please verify VNC is listening on that host/port.",
+                                    jh, active_forward_host, opts.port
+                                )
+                            } else {
+                                format!("Failed reading VNC banner: {}", e)
+                            }
+                        })?;
+                } else {
+                    return Err(format!("Failed reading VNC banner: {}", first_err));
+                }
+            } else if via_tunnel && first_err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Err(format!(
+                    "SSH tunnel via {} connected, but remote VNC target {}:{} closed the connection immediately (early eof). Please verify VNC is listening on that host/port.",
+                    jump_host_opt.as_deref().unwrap_or("bastion"),
+                    active_forward_host,
+                    opts.port
+                ));
+            } else {
+                return Err(format!("Failed reading VNC banner: {}", first_err));
+            }
+        }
 
         let server_ver = String::from_utf8_lossy(&ver_buf).trim().to_string();
         if !server_ver.starts_with("RFB ") {
@@ -689,12 +1480,16 @@ impl GraphicalSessionManager {
 
             let has_none = sec_types.contains(&1);
             let has_vnc_auth = sec_types.contains(&2);
-            let picked = if has_vnc_auth && opts.password.as_ref().map(|p| !p.is_empty()).unwrap_or(false) {
+            let has_pass = opts.password.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
+            let picked = if has_vnc_auth && has_pass {
                 2
             } else if has_none {
                 1
             } else if has_vnc_auth {
-                2
+                // Return BEFORE writing security type 2 so TigerVNC / Xvnc does not start a
+                // VncAuth challenge and count the missing-password disconnect toward its
+                // "Too many security failures" IP blacklist!
+                return Err("VNC server requires a password".to_string());
             } else {
                 return Err(format!(
                     "Unsupported VNC security types {:?} (server requires TLS/VeNCrypt or proprietary auth; try external VNC client)",
@@ -797,8 +1592,21 @@ impl GraphicalSessionManager {
             .await
             .map_err(|e| format!("Failed sending VNC SetPixelFormat: {}", e))?;
 
-        // 5. SetEncodings: Zlib (6), CopyRect (1), Raw (0), DesktopSize (-223)
-        let encodings: [i32; 4] = [6, 1, 0, -223];
+        // 5. SetEncodings (priority order):
+        //    1    = CopyRect (instant 16-byte hardware block copy when dragging windows or scrolling)
+        //    7    = Tight (TigerVNC native: lossless Fill/Palette for razor-sharp text + fast JPEG for wallpaper!)
+        //   16    = ZRLE (RFC 6143 §7.7.6 universal lossless fallback for non-Tight servers: QEMU/RealVNC/WayVNC)
+        //    6    = Zlib (legacy lossless fallback)
+        //    0    = Raw (universal lossless fallback)
+        //   -239  = Cursor / RichCursor (zero-latency OS hardware cursor; stops Xvnc repainting cursor on mouse move!)
+        //   -223  = DesktopSize pseudo-encoding
+        //   -224  = LastRect pseudo-encoding (required by TigerVNC Tight + ContinuousUpdates so dynamic rect splits never desync!)
+        //   -308  = ExtendedDesktopSize pseudo-encoding (enables SetDesktopSize for 1:1 viewport resolution)
+        //   -313  = ContinuousUpdates pseudo-encoding (eliminates per-frame RTT stall during smooth window drags)
+        //   -312  = Fence pseudo-encoding (congestion control & frame pacing sync with TigerVNC)
+        //   -254  = CompressionLevel 2 (optimal bandwidth vs CPU balance for Tight/ZRLE)
+        //   -26   = JPEG Quality 6 (high visual fidelity for wallpaper while keeping text 100% lossless via Tight Palette/Fill)
+        let encodings: [i32; 13] = [1, 7, 16, 6, 0, -239, -223, -224, -308, -313, -312, -254, -26];
         let mut enc_msg = Vec::with_capacity(4 + encodings.len() * 4);
         enc_msg.push(2u8); // SetEncodings
         enc_msg.push(0u8); // padding
@@ -824,79 +1632,194 @@ impl GraphicalSessionManager {
         let _ = stream.flush().await;
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<VncClientCmd>();
+        let cmd_tx_reader = cmd_tx.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_task = Arc::clone(&alive);
+        let fb_state = Arc::new(Mutex::new(VncFramebufferState::new(fb_width, fb_height)));
+        let fb_state_task = Arc::clone(&fb_state);
         let sessions_arc = Arc::clone(&self.vnc_sessions);
         let sid = opts.session_id.clone();
         let view_only = opts.view_only.unwrap_or(false);
 
-        let frame_event = format!("vnc-frame-{}", sid);
+        let dirty_event = format!("vnc-dirty-{}", sid);
+        let cursor_event = format!("vnc-cursor-{}", sid);
         let clip_event = format!("vnc-clipboard-{}", sid);
         let closed_event = format!("vnc-closed-{}", sid);
 
         tokio::spawn(async move {
-            let (mut rd, mut wr) = stream.into_split();
+            let (rd_raw, mut wr) = stream.into_split();
+            let mut rd = tokio::io::BufReader::with_capacity(256 * 1024, rd_raw);
             let mut zlib_inflater = Decompress::new(true);
+            let mut zrle_inflater = Decompress::new(true);
+            let mut tight_inflaters = [
+                Decompress::new(true),
+                Decompress::new(true),
+                Decompress::new(true),
+                Decompress::new(true),
+            ];
             let mut cur_w = fb_width;
             let mut cur_h = fb_height;
+            let cur_size_shared = Arc::new(Mutex::new((fb_width, fb_height)));
+            let ext_screen_shared = Arc::new(Mutex::new((false, 0u32, 0u32)));
+            let continuous_active = Arc::new(AtomicBool::new(false));
+            let next_frame_notify = Arc::new(tokio::sync::Notify::new());
             let b64 = base64::engine::general_purpose::STANDARD;
 
             let alive_writer = Arc::clone(&alive_task);
+            let cur_size_writer = Arc::clone(&cur_size_shared);
+            let ext_screen_writer = Arc::clone(&ext_screen_shared);
+            let continuous_writer = Arc::clone(&continuous_active);
+            let next_frame_writer = Arc::clone(&next_frame_notify);
             let writer_handle = tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(33));
+                // Demand-driven frame pacing when ContinuousUpdates is inactive, plus 300ms keepalive fallback.
+                let mut fallback_tick = tokio::time::interval(Duration::from_millis(300));
+                fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                fallback_tick.tick().await; // consume immediate 0ms tick
+
+                let mut queued_cmd: Option<VncClientCmd> = None;
+
                 while alive_writer.load(Ordering::SeqCst) {
-                    tokio::select! {
-                         maybe_cmd = cmd_rx.recv() => {
-                            match maybe_cmd {
-                                Some(VncClientCmd::Pointer { button_mask, x, y }) => {
-                                    if view_only { continue; }
-                                    let mut pkt = [0u8; 6];
-                                    pkt[0] = 5;
-                                    pkt[1] = button_mask;
-                                    pkt[2..4].copy_from_slice(&x.to_be_bytes());
-                                    pkt[4..6].copy_from_slice(&y.to_be_bytes());
-                                    if wr.write_all(&pkt).await.is_err() { break; }
+                    let cmd_opt = if let Some(c) = queued_cmd.take() {
+                        Some(c)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            maybe_cmd = cmd_rx.recv() => maybe_cmd,
+                            _ = next_frame_writer.notified() => {
+                                if continuous_writer.load(Ordering::Relaxed) {
+                                    continue;
                                 }
-                                Some(VncClientCmd::Key { down, keysym }) => {
-                                    if view_only { continue; }
-                                    let mut pkt = [0u8; 8];
-                                    pkt[0] = 4;
-                                    pkt[1] = if down { 1 } else { 0 };
-                                    pkt[4..8].copy_from_slice(&keysym.to_be_bytes());
-                                    if wr.write_all(&pkt).await.is_err() { break; }
+                                let (w, h) = *cur_size_writer.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut req = [0u8; 10];
+                                req[0] = 3;
+                                req[1] = 1; // incremental update
+                                req[6..8].copy_from_slice(&w.to_be_bytes());
+                                req[8..10].copy_from_slice(&h.to_be_bytes());
+                                if wr.write_all(&req).await.is_err() { break; }
+                                let _ = wr.flush().await;
+                                continue;
+                            }
+                            _ = fallback_tick.tick() => {
+                                if continuous_writer.load(Ordering::Relaxed) {
+                                    continue;
                                 }
-                                Some(VncClientCmd::CutText { text }) => {
-                                    if view_only { continue; }
-                                    let bytes = text.as_bytes();
-                                    let mut pkt = Vec::with_capacity(8 + bytes.len());
-                                    pkt.extend_from_slice(&[6, 0, 0, 0]);
-                                    pkt.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-                                    pkt.extend_from_slice(bytes);
-                                    if wr.write_all(&pkt).await.is_err() { break; }
-                                }
-                                Some(VncClientCmd::RefreshFull) => {
-                                    let mut req = [0u8; 10];
-                                    req[0] = 3;
-                                    req[1] = 0; // non-incremental full frame
-                                    req[6..8].copy_from_slice(&4096u16.to_be_bytes());
-                                    req[8..10].copy_from_slice(&4096u16.to_be_bytes());
-                                    if wr.write_all(&req).await.is_err() { break; }
-                                }
-                                Some(VncClientCmd::Disconnect) | None => {
-                                    break;
+                                let (w, h) = *cur_size_writer.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut req = [0u8; 10];
+                                req[0] = 3;
+                                req[1] = 1; // incremental keepalive update
+                                req[6..8].copy_from_slice(&w.to_be_bytes());
+                                req[8..10].copy_from_slice(&h.to_be_bytes());
+                                if wr.write_all(&req).await.is_err() { break; }
+                                let _ = wr.flush().await;
+                                continue;
+                            }
+                        }
+                    };
+
+                    match cmd_opt {
+                        Some(VncClientCmd::Pointer { button_mask, mut x, mut y }) => {
+                            if view_only { continue; }
+                            // Coalesce bursty drag/move pointer events with identical button_mask so the
+                            // remote Xvnc server never backlogs stale intermediate window-drag positions.
+                            while let Ok(next) = cmd_rx.try_recv() {
+                                match next {
+                                    VncClientCmd::Pointer {
+                                        button_mask: next_mask,
+                                        x: next_x,
+                                        y: next_y,
+                                    } if next_mask == button_mask => {
+                                        x = next_x;
+                                        y = next_y;
+                                    }
+                                    other => {
+                                        queued_cmd = Some(other);
+                                        break;
+                                    }
                                 }
                             }
-                            let _ = wr.flush().await;
+                            let mut pkt = [0u8; 6];
+                            pkt[0] = 5;
+                            pkt[1] = button_mask;
+                            pkt[2..4].copy_from_slice(&x.to_be_bytes());
+                            pkt[4..6].copy_from_slice(&y.to_be_bytes());
+                            if wr.write_all(&pkt).await.is_err() { break; }
                         }
-                        _ = tick.tick() => {
+                        Some(VncClientCmd::Key { down, keysym }) => {
+                            if view_only { continue; }
+                            let mut pkt = [0u8; 8];
+                            pkt[0] = 4;
+                            pkt[1] = if down { 1 } else { 0 };
+                            pkt[4..8].copy_from_slice(&keysym.to_be_bytes());
+                            if wr.write_all(&pkt).await.is_err() { break; }
+                        }
+                        Some(VncClientCmd::CutText { text }) => {
+                            if view_only { continue; }
+                            let bytes = text.as_bytes();
+                            let mut pkt = Vec::with_capacity(8 + bytes.len());
+                            pkt.extend_from_slice(&[6, 0, 0, 0]);
+                            pkt.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                            pkt.extend_from_slice(bytes);
+                            if wr.write_all(&pkt).await.is_err() { break; }
+                        }
+                        Some(VncClientCmd::SetDesktopSize { width, height }) => {
+                            let (supported, screen_id, screen_flags) =
+                                *ext_screen_writer.lock().unwrap_or_else(|e| e.into_inner());
+                            if !supported {
+                                continue;
+                            }
+                            let w = width.clamp(320, 3840);
+                            let h = height.clamp(240, 2160);
+                            // RFB SetDesktopSize (message type 251)
+                            let mut pkt = [0u8; 24];
+                            pkt[0] = 251;
+                            pkt[1] = 0; // padding
+                            pkt[2..4].copy_from_slice(&w.to_be_bytes());
+                            pkt[4..6].copy_from_slice(&h.to_be_bytes());
+                            pkt[6] = 1; // number-of-screens
+                            pkt[7] = 0; // padding
+                            pkt[8..12].copy_from_slice(&screen_id.to_be_bytes());
+                            pkt[12..14].copy_from_slice(&0u16.to_be_bytes()); // x = 0
+                            pkt[14..16].copy_from_slice(&0u16.to_be_bytes()); // y = 0
+                            pkt[16..18].copy_from_slice(&w.to_be_bytes());
+                            pkt[18..20].copy_from_slice(&h.to_be_bytes());
+                            pkt[20..24].copy_from_slice(&screen_flags.to_be_bytes());
+                            if wr.write_all(&pkt).await.is_err() { break; }
+                        }
+                        Some(VncClientCmd::EnableContinuousUpdates { enable, width, height }) => {
+                            // RFB EnableContinuousUpdates (client message type 150)
+                            let mut pkt = [0u8; 10];
+                            pkt[0] = 150;
+                            pkt[1] = if enable { 1 } else { 0 };
+                            pkt[2..4].copy_from_slice(&0u16.to_be_bytes());
+                            pkt[4..6].copy_from_slice(&0u16.to_be_bytes());
+                            pkt[6..8].copy_from_slice(&width.to_be_bytes());
+                            pkt[8..10].copy_from_slice(&height.to_be_bytes());
+                            if wr.write_all(&pkt).await.is_err() { break; }
+                        }
+                        Some(VncClientCmd::FenceReply { flags, payload }) => {
+                            // RFB Fence (client message type 248)
+                            let plen = payload.len().min(64);
+                            let mut pkt = Vec::with_capacity(9 + plen);
+                            pkt.extend_from_slice(&[248, 0, 0, 0]);
+                            pkt.extend_from_slice(&flags.to_be_bytes());
+                            pkt.push(plen as u8);
+                            pkt.extend_from_slice(&payload[..plen]);
+                            if wr.write_all(&pkt).await.is_err() { break; }
+                        }
+                        Some(VncClientCmd::RefreshFull) => {
+                            let (w, h) = *cur_size_writer.lock().unwrap_or_else(|e| e.into_inner());
                             let mut req = [0u8; 10];
                             req[0] = 3;
-                            req[1] = 1; // incremental update
-                            req[6..8].copy_from_slice(&4096u16.to_be_bytes());
-                            req[8..10].copy_from_slice(&4096u16.to_be_bytes());
+                            req[1] = 0; // non-incremental full frame
+                            req[6..8].copy_from_slice(&w.to_be_bytes());
+                            req[8..10].copy_from_slice(&h.to_be_bytes());
                             if wr.write_all(&req).await.is_err() { break; }
                         }
+                        Some(VncClientCmd::Disconnect) | None => {
+                            break;
+                        }
                     }
+                    let _ = wr.flush().await;
                 }
             });
 
@@ -923,10 +1846,14 @@ impl GraphicalSessionManager {
                             Err(_) => break,
                         };
 
-                        let mut ops = Vec::with_capacity(num_rects as usize);
                         let mut protocol_err = false;
+                        let mut rect_idx = 0usize;
 
-                        for _ in 0..num_rects {
+                        loop {
+                            if num_rects != 0xFFFF && rect_idx >= num_rects as usize {
+                                break;
+                            }
+                            rect_idx += 1;
                             let mut rhdr = [0u8; 12];
                             if rd.read_exact(&mut rhdr).await.is_err() {
                                 protocol_err = true;
@@ -951,21 +1878,14 @@ impl GraphicalSessionManager {
                                         protocol_err = true;
                                         break;
                                     }
-                                    for alpha in raw.iter_mut().skip(3).step_by(4) {
-                                        *alpha = 255;
-                                    }
                                     if rw > 0 && rh > 0 {
-                                        ops.push(VncRectOp::Raw {
-                                            x: rx,
-                                            y: ry,
-                                            w: rw,
-                                            h: rh,
-                                            rgba_base64: b64.encode(&raw),
-                                        });
+                                        fill_opaque_alpha_fast(&mut raw);
+                                        let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.blit_rgba(rx, ry, rw, rh, &raw);
                                     }
                                 }
                                 1 => {
-                                    // CopyRect
+                                    // CopyRect (in-memory SIMD memmove inside Rust framebuffer)
                                     let mut src_buf = [0u8; 4];
                                     if rd.read_exact(&mut src_buf).await.is_err() {
                                         protocol_err = true;
@@ -973,14 +1893,8 @@ impl GraphicalSessionManager {
                                     }
                                     let src_x = u16::from_be_bytes([src_buf[0], src_buf[1]]);
                                     let src_y = u16::from_be_bytes([src_buf[2], src_buf[3]]);
-                                    ops.push(VncRectOp::CopyRect {
-                                        x: rx,
-                                        y: ry,
-                                        w: rw,
-                                        h: rh,
-                                        src_x,
-                                        src_y,
-                                    });
+                                    let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.copy_rect(rx, ry, rw, rh, src_x, src_y);
                                 }
                                 6 => {
                                     // Zlib compressed Raw pixels
@@ -997,36 +1911,303 @@ impl GraphicalSessionManager {
                                         break;
                                     }
                                     let expected = (rw as usize) * (rh as usize) * 4;
-                                    let mut raw = vec![0u8; expected];
-                                    let mut in_off = 0usize;
-                                    let mut out_off = 0usize;
-                                    while out_off < expected && in_off <= zbuf.len() {
-                                        let before_in = zlib_inflater.total_in();
-                                        let before_out = zlib_inflater.total_out();
-                                        let status = zlib_inflater.decompress(
-                                            &zbuf[in_off..],
-                                            &mut raw[out_off..],
-                                            FlushDecompress::Sync,
-                                        );
-                                        let consumed = (zlib_inflater.total_in() - before_in) as usize;
-                                        let produced = (zlib_inflater.total_out() - before_out) as usize;
-                                        in_off += consumed;
-                                        out_off += produced;
-                                        if status.is_err() || (consumed == 0 && produced == 0) {
+                                    let mut raw = match inflate_zlib_stream_exact(&mut zlib_inflater, &zbuf, expected) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            close_reason = e;
+                                            protocol_err = true;
+                                            break;
+                                        }
+                                    };
+                                    if rw > 0 && rh > 0 {
+                                        fill_opaque_alpha_fast(&mut raw);
+                                        let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.blit_rgba(rx, ry, rw, rh, &raw);
+                                    }
+                                }
+                                7 => {
+                                    // Tight encoding (TigerVNC / TightVNC: Fill, JPEG, Copy/Palette/Gradient + 4 zlib streams)
+                                    let cc = match rd.read_u8().await {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            protocol_err = true;
+                                            break;
+                                        }
+                                    };
+                                    for i in 0..4 {
+                                        if (cc & (1 << i)) != 0 {
+                                            tight_inflaters[i] = Decompress::new(true);
+                                        }
+                                    }
+                                    let comp_type = (cc >> 4) & 0x0F;
+                                    match comp_type {
+                                        8 => {
+                                            // FillCompression: single 3-byte TPIXEL RGB
+                                            let mut rgb = [0u8; 3];
+                                            if rd.read_exact(&mut rgb).await.is_err() {
+                                                protocol_err = true;
+                                                break;
+                                            }
+                                            if rw > 0 && rh > 0 {
+                                                let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                                st.fill_solid_rgb(rx, ry, rw, rh, rgb);
+                                            }
+                                        }
+                                        9 => {
+                                            // JpegCompression: compact length + JPEG bitstream decoded directly to RGBA
+                                            let jlen = match read_tight_compact_len(&mut rd).await {
+                                                Ok(l) if l <= 16 * 1024 * 1024 => l,
+                                                _ => {
+                                                    protocol_err = true;
+                                                    break;
+                                                }
+                                            };
+                                            let mut jbuf = vec![0u8; jlen];
+                                            if jlen > 0 && rd.read_exact(&mut jbuf).await.is_err() {
+                                                protocol_err = true;
+                                                break;
+                                            }
+                                            if rw > 0 && rh > 0 && !jbuf.is_empty() {
+                                                let opts = zune_jpeg::zune_core::options::DecoderOptions::default()
+                                                    .jpeg_set_out_colorspace(
+                                                        zune_jpeg::zune_core::colorspace::ColorSpace::RGBA,
+                                                    );
+                                                let mut dec = zune_jpeg::JpegDecoder::new_with_options(
+                                                    jbuf.as_slice(),
+                                                    opts,
+                                                );
+                                                match dec.decode() {
+                                                    Ok(rgba) => {
+                                                        let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                                        st.blit_rgba(rx, ry, rw, rh, &rgba);
+                                                    }
+                                                    Err(e) => {
+                                                        close_reason = format!("Tight JPEG decode error: {:?}", e);
+                                                        protocol_err = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        0..=7 => {
+                                            // BasicCompression: optional filter (0=Copy, 1=Palette, 2=Gradient) + zlib stream
+                                            let stream_id = (comp_type & 0x03) as usize;
+                                            let read_filter = (comp_type & 0x04) != 0;
+                                            let filter_id = if read_filter {
+                                                match rd.read_u8().await {
+                                                    Ok(f) => f,
+                                                    Err(_) => {
+                                                        protocol_err = true;
+                                                        break;
+                                                    }
+                                                }
+                                            } else {
+                                                0u8
+                                            };
+
+                                            let w_us = rw as usize;
+                                            let h_us = rh as usize;
+                                            let mut palette: Vec<[u8; 4]> = Vec::new();
+                                            let uncomp_len = match filter_id {
+                                                1 => {
+                                                    let n_colors = match rd.read_u8().await {
+                                                        Ok(c) => (c as usize) + 1,
+                                                        Err(_) => {
+                                                            protocol_err = true;
+                                                            break;
+                                                        }
+                                                    };
+                                                    let mut pal_raw = vec![0u8; n_colors * 3];
+                                                    if rd.read_exact(&mut pal_raw).await.is_err() {
+                                                        protocol_err = true;
+                                                        break;
+                                                    }
+                                                    palette.reserve(n_colors);
+                                                    for c in 0..n_colors {
+                                                        palette.push([
+                                                            pal_raw[c * 3],
+                                                            pal_raw[c * 3 + 1],
+                                                            pal_raw[c * 3 + 2],
+                                                            255,
+                                                        ]);
+                                                    }
+                                                    if n_colors <= 2 {
+                                                        ((w_us + 7) / 8) * h_us
+                                                    } else {
+                                                        w_us * h_us
+                                                    }
+                                                }
+                                                0 | 2 => w_us * h_us * 3,
+                                                other => {
+                                                    close_reason = format!("Unsupported Tight filter id {}", other);
+                                                    protocol_err = true;
+                                                    break;
+                                                }
+                                            };
+
+                                            let payload = if uncomp_len < 12 {
+                                                let mut raw_small = vec![0u8; uncomp_len];
+                                                if uncomp_len > 0 && rd.read_exact(&mut raw_small).await.is_err() {
+                                                    protocol_err = true;
+                                                    break;
+                                                }
+                                                raw_small
+                                            } else {
+                                                let zlen = match read_tight_compact_len(&mut rd).await {
+                                                    Ok(l) if l <= 32 * 1024 * 1024 => l,
+                                                    _ => {
+                                                        protocol_err = true;
+                                                        break;
+                                                    }
+                                                };
+                                                let mut zbuf = vec![0u8; zlen];
+                                                if zlen > 0 && rd.read_exact(&mut zbuf).await.is_err() {
+                                                    protocol_err = true;
+                                                    break;
+                                                }
+                                                match inflate_zlib_stream_exact(
+                                                    &mut tight_inflaters[stream_id],
+                                                    &zbuf,
+                                                    uncomp_len,
+                                                ) {
+                                                    Ok(v) => v,
+                                                    Err(e) => {
+                                                        close_reason = e;
+                                                        protocol_err = true;
+                                                        break;
+                                                    }
+                                                }
+                                            };
+
+                                            if rw > 0 && rh > 0 {
+                                                match filter_id {
+                                                    0 => {
+                                                        let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                                        st.blit_rgb24(rx, ry, rw, rh, &payload);
+                                                    }
+                                                    1 => {
+                                                        let mut rgba = vec![0u8; w_us * h_us * 4];
+                                                        let pal_len = palette.len().max(1);
+                                                        if pal_len <= 2 {
+                                                            let row_bytes = (w_us + 7) / 8;
+                                                            for row in 0..h_us {
+                                                                let r_off = row * row_bytes;
+                                                                for col in 0..w_us {
+                                                                    let b = payload.get(r_off + (col >> 3)).copied().unwrap_or(0);
+                                                                    let idx = ((b >> (7 - (col & 7))) & 1) as usize;
+                                                                    let px = palette[idx.min(pal_len - 1)];
+                                                                    let d = (row * w_us + col) * 4;
+                                                                    rgba[d..d + 4].copy_from_slice(&px);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            for (i, &idx) in payload.iter().take(w_us * h_us).enumerate() {
+                                                                let px = palette[(idx as usize).min(pal_len - 1)];
+                                                                let d = i * 4;
+                                                                rgba[d..d + 4].copy_from_slice(&px);
+                                                            }
+                                                        }
+                                                        let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                                        st.blit_rgba(rx, ry, rw, rh, &rgba);
+                                                    }
+                                                    2 => {
+                                                        let rgba = decode_tight_gradient_to_rgba(w_us, h_us, &payload);
+                                                        let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                                        st.blit_rgba(rx, ry, rw, rh, &rgba);
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        other => {
+                                            close_reason = format!("Unsupported Tight compression type {}", other);
+                                            protocol_err = true;
                                             break;
                                         }
                                     }
-                                    for alpha in raw.iter_mut().skip(3).step_by(4) {
-                                        *alpha = 255;
+                                }
+                                16 => {
+                                    // ZRLE (RFC 6143 §7.7.6: 64x64 tiled RLE/Palette/Solid/Raw over persistent zlib stream)
+                                    let zlen = match rd.read_u32().await {
+                                        Ok(l) if (l as usize) <= 32 * 1024 * 1024 => l as usize,
+                                        _ => {
+                                            protocol_err = true;
+                                            break;
+                                        }
+                                    };
+                                    let mut zbuf = vec![0u8; zlen];
+                                    if zlen > 0 && rd.read_exact(&mut zbuf).await.is_err() {
+                                        protocol_err = true;
+                                        break;
                                     }
+                                    let max_uncomp = (rw as usize)
+                                        .saturating_mul(rh as usize)
+                                        .saturating_mul(4)
+                                        .saturating_add(65536);
+                                    let decoded = match inflate_zlib_stream_all(&mut zrle_inflater, &zbuf, max_uncomp) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            close_reason = e;
+                                            protocol_err = true;
+                                            break;
+                                        }
+                                    };
                                     if rw > 0 && rh > 0 {
-                                        ops.push(VncRectOp::Raw {
-                                            x: rx,
-                                            y: ry,
-                                            w: rw,
-                                            h: rh,
-                                            rgba_base64: b64.encode(&raw),
-                                        });
+                                        let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Err(e) = decode_zrle_rect_into_fb(&mut st, rx, ry, rw, rh, &decoded) {
+                                            close_reason = e;
+                                            protocol_err = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                -239 => {
+                                    // RichCursor pseudo-encoding (RFC 6143 §7.8.1): local OS hardware cursor!
+                                    if rw == 0 || rh == 0 {
+                                        let _ = app.emit(
+                                            &cursor_event,
+                                            VncCursorPayload {
+                                                data_url: None,
+                                                hot_x: 0,
+                                                hot_y: 0,
+                                            },
+                                        );
+                                    } else {
+                                        let w = rw as usize;
+                                        let h = rh as usize;
+                                        let pix_len = w.saturating_mul(h).saturating_mul(4);
+                                        let mask_stride = (w + 7) / 8;
+                                        let mask_len = mask_stride.saturating_mul(h);
+                                        if pix_len > 4 * 1024 * 1024 {
+                                            protocol_err = true;
+                                            break;
+                                        }
+                                        let mut pix_buf = vec![0u8; pix_len];
+                                        let mut mask_buf = vec![0u8; mask_len];
+                                        if rd.read_exact(&mut pix_buf).await.is_err()
+                                            || rd.read_exact(&mut mask_buf).await.is_err()
+                                        {
+                                            protocol_err = true;
+                                            break;
+                                        }
+                                        for y in 0..h {
+                                            let m_row = y * mask_stride;
+                                            let p_row = y * w * 4;
+                                            for x in 0..w {
+                                                let opaque = (mask_buf[m_row + (x >> 3)] & (0x80 >> (x & 7))) != 0;
+                                                pix_buf[p_row + x * 4 + 3] = if opaque { 255 } else { 0 };
+                                            }
+                                        }
+                                        let png = crate::x11::encode_rgba_png_fast(rw as u32, rh as u32, &pix_buf);
+                                        let data_url = format!("data:image/png;base64,{}", b64.encode(&png));
+                                        let _ = app.emit(
+                                            &cursor_event,
+                                            VncCursorPayload {
+                                                data_url: Some(data_url),
+                                                hot_x: rx.min(rw.saturating_sub(1)),
+                                                hot_y: ry.min(rh.saturating_sub(1)),
+                                            },
+                                        );
                                     }
                                 }
                                 -223 => {
@@ -1034,8 +2215,74 @@ impl GraphicalSessionManager {
                                     if rw > 0 && rh > 0 && (rw != cur_w || rh != cur_h) {
                                         cur_w = rw;
                                         cur_h = rh;
-                                        ops.push(VncRectOp::Resize { w: rw, h: rh });
+                                        *cur_size_shared.lock().unwrap_or_else(|e| e.into_inner()) = (rw, rh);
+                                        {
+                                            let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                            st.resize(rw, rh, false);
+                                        }
+                                        if continuous_active.load(Ordering::Relaxed) {
+                                            let _ = cmd_tx_reader.send(VncClientCmd::EnableContinuousUpdates {
+                                                enable: true,
+                                                width: rw,
+                                                height: rh,
+                                            });
+                                        }
                                     }
+                                }
+                                -308 => {
+                                    // ExtendedDesktopSize pseudo-encoding
+                                    let mut ext_hdr = [0u8; 4];
+                                    if rd.read_exact(&mut ext_hdr).await.is_err() {
+                                        protocol_err = true;
+                                        break;
+                                    }
+                                    let num_screens = ext_hdr[0] as usize;
+                                    let mut screen_id = 0u32;
+                                    let mut screen_flags = 0u32;
+                                    for s_idx in 0..num_screens {
+                                        let mut sbuf = [0u8; 16];
+                                        if rd.read_exact(&mut sbuf).await.is_err() {
+                                            protocol_err = true;
+                                            break;
+                                        }
+                                        if s_idx == 0 {
+                                            screen_id = u32::from_be_bytes([sbuf[0], sbuf[1], sbuf[2], sbuf[3]]);
+                                            screen_flags = u32::from_be_bytes([sbuf[12], sbuf[13], sbuf[14], sbuf[15]]);
+                                        }
+                                    }
+                                    if protocol_err {
+                                        break;
+                                    }
+                                    *ext_screen_shared.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        (true, screen_id, screen_flags);
+                                    if rw > 0 && rh > 0 {
+                                        let size_changed = rw != cur_w || rh != cur_h;
+                                        cur_w = rw;
+                                        cur_h = rh;
+                                        *cur_size_shared.lock().unwrap_or_else(|e| e.into_inner()) = (rw, rh);
+                                        {
+                                            let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                            if !st.supports_resize {
+                                                st.supports_resize = true;
+                                                st.resized = true;
+                                            }
+                                            st.resize(rw, rh, true);
+                                        }
+                                        if size_changed && continuous_active.load(Ordering::Relaxed) {
+                                            let _ = cmd_tx_reader.send(VncClientCmd::EnableContinuousUpdates {
+                                                enable: true,
+                                                width: rw,
+                                                height: rh,
+                                            });
+                                        }
+                                    }
+                                }
+                                -224 => {
+                                    // LastRect pseudo-encoding (RFC 6143 §7.8.2): terminates current FramebufferUpdate
+                                    break;
+                                }
+                                -313 | -312 => {
+                                    // ContinuousUpdates / Fence pseudo-encoding ack (0 payload bytes)
                                 }
                                 _ => {
                                     close_reason = format!("Unsupported VNC rectangle encoding: {}", encoding);
@@ -1045,11 +2292,24 @@ impl GraphicalSessionManager {
                             }
                         }
 
-                        if !ops.is_empty() {
-                            let _ = app.emit(&frame_event, VncFramePayload { rects: ops });
-                        }
                         if protocol_err {
                             break;
+                        }
+                        let should_notify_frontend = {
+                            let mut st = fb_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                            if (!st.dirty_rects.is_empty() || st.resized) && !st.notify_pending {
+                                st.notify_pending = true;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_notify_frontend {
+                            let _ = app.emit(&dirty_event, ());
+                        }
+                        // Pipeline next incremental update when ContinuousUpdates is inactive
+                        if !continuous_active.load(Ordering::Relaxed) {
+                            next_frame_notify.notify_one();
                         }
                     }
                     1 => {
@@ -1068,21 +2328,66 @@ impl GraphicalSessionManager {
                         // Bell - ignore
                     }
                     3 => {
-                        // ServerCutText
+                        // ServerCutText: always drain full `total_len` from TCP stream so large clipboards never desync!
                         let mut pad = [0u8; 3];
                         if rd.read_exact(&mut pad).await.is_err() {
                             break;
                         }
-                        let len = match rd.read_u32().await {
-                            Ok(l) => (l as usize).min(256 * 1024),
+                        let total_len = match rd.read_u32().await {
+                            Ok(l) => l as usize,
                             Err(_) => break,
                         };
-                        let mut text_buf = vec![0u8; len];
-                        if rd.read_exact(&mut text_buf).await.is_err() {
+                        let keep_len = total_len.min(256 * 1024);
+                        let mut text_buf = vec![0u8; keep_len];
+                        if keep_len > 0 && rd.read_exact(&mut text_buf).await.is_err() {
+                            break;
+                        }
+                        let mut remaining = total_len.saturating_sub(keep_len);
+                        let mut discard = [0u8; 8192];
+                        let mut drain_err = false;
+                        while remaining > 0 {
+                            let step = remaining.min(discard.len());
+                            if rd.read_exact(&mut discard[..step]).await.is_err() {
+                                drain_err = true;
+                                break;
+                            }
+                            remaining -= step;
+                        }
+                        if drain_err {
                             break;
                         }
                         let text = String::from_utf8_lossy(&text_buf).to_string();
                         let _ = app.emit(&clip_event, text);
+                    }
+                    150 => {
+                        // EndOfContinuousUpdates: server advertises ContinuousUpdates support; enable immediately!
+                        if !continuous_active.swap(true, Ordering::SeqCst) {
+                            let _ = cmd_tx_reader.send(VncClientCmd::EnableContinuousUpdates {
+                                enable: true,
+                                width: cur_w,
+                                height: cur_h,
+                            });
+                        }
+                    }
+                    248 => {
+                        // Fence: TigerVNC congestion control / frame sync handshake (always read exact wire `plen`)
+                        let mut fhdr = [0u8; 8];
+                        if rd.read_exact(&mut fhdr).await.is_err() {
+                            break;
+                        }
+                        let flags = u32::from_be_bytes([fhdr[3], fhdr[4], fhdr[5], fhdr[6]]);
+                        let plen = fhdr[7] as usize;
+                        let mut payload = vec![0u8; plen];
+                        if plen > 0 && rd.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        if (flags & 0x8000_0000) != 0 {
+                            let reply_flags = flags & !0x8000_0000;
+                            let _ = cmd_tx_reader.send(VncClientCmd::FenceReply {
+                                flags: reply_flags,
+                                payload,
+                            });
+                        }
                     }
                     other => {
                         close_reason = format!("Unexpected VNC server message type {}", other);
@@ -1106,6 +2411,7 @@ impl GraphicalSessionManager {
             ActiveVncHandle {
                 cmd_tx,
                 alive,
+                fb_state,
                 _tunnel: tunnel_holder,
             },
         );
@@ -1165,6 +2471,66 @@ impl GraphicalSessionManager {
             .map_err(|e| format!("VNC refresh request failed: {}", e))
     }
 
+    pub fn set_vnc_desktop_size(&self, session_id: &str, width: u16, height: u16) -> Result<(), String> {
+        let guard = self.vnc_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let h = guard
+            .get(session_id)
+            .ok_or_else(|| "VNC session is not connected".to_string())?;
+        h.cmd_tx
+            .send(VncClientCmd::SetDesktopSize { width, height })
+            .map_err(|e| format!("VNC resize request failed: {}", e))
+    }
+
+    pub fn pull_vnc_frame(&self, session_id: &str) -> Result<Vec<u8>, String> {
+        let fb_arc = {
+            let guard = self.vnc_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let h = guard
+                .get(session_id)
+                .ok_or_else(|| "VNC session is not connected".to_string())?;
+            Arc::clone(&h.fb_state)
+        };
+        let mut st = fb_arc.lock().unwrap_or_else(|e| e.into_inner());
+        st.notify_pending = false;
+        let rects = std::mem::take(&mut st.dirty_rects);
+        let resized = std::mem::replace(&mut st.resized, false);
+        if rects.is_empty() && !resized {
+            return Ok(Vec::new());
+        }
+        let flags: u8 = (if st.supports_resize { 1 } else { 0 }) | (if resized { 2 } else { 0 });
+        let mut total_payload = 8usize;
+        for &(x0, y0, x1, y1) in &rects {
+            let dw = x1.saturating_sub(x0) as usize;
+            let dh = y1.saturating_sub(y0) as usize;
+            total_payload += 8 + dw * dh * 4;
+        }
+        let mut out = Vec::with_capacity(total_payload);
+        // V2 multi-rect binary frame header (8 bytes): fbW, fbH, flags, rect_count, magic(0x5632)
+        out.extend_from_slice(&st.width.to_le_bytes());
+        out.extend_from_slice(&st.height.to_le_bytes());
+        out.push(flags);
+        out.push(rects.len().min(255) as u8);
+        out.extend_from_slice(&0x5632u16.to_le_bytes());
+        let src_stride = (st.width as usize) * 4;
+        for &(x0, y0, x1, y1) in rects.iter().take(255) {
+            let dw = x1.saturating_sub(x0);
+            let dh = y1.saturating_sub(y0);
+            out.extend_from_slice(&x0.to_le_bytes());
+            out.extend_from_slice(&y0.to_le_bytes());
+            out.extend_from_slice(&dw.to_le_bytes());
+            out.extend_from_slice(&dh.to_le_bytes());
+            if dw > 0 && dh > 0 {
+                let row_bytes = (dw as usize) * 4;
+                for row in 0..(dh as usize) {
+                    let s_off = ((y0 as usize) + row) * src_stride + (x0 as usize) * 4;
+                    if s_off + row_bytes <= st.rgba.len() {
+                        out.extend_from_slice(&st.rgba[s_off..s_off + row_bytes]);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // ========================================================================
     // Cross-Platform RDP Launch & Lifecycle Management
     // ========================================================================
@@ -1188,7 +2554,7 @@ impl GraphicalSessionManager {
                 jh,
                 &host_trimmed,
                 opts.port,
-                opts.password.as_deref(),
+                opts.jump_host_password.as_deref(),
                 opts.ssh_key_path.as_deref(),
             )?;
             let lp = tun.local_port;
@@ -1407,7 +2773,7 @@ impl GraphicalSessionManager {
                 jh,
                 &effective_host,
                 main_port,
-                opts.password.as_deref(),
+                opts.jump_host_password.as_deref(),
                 opts.ssh_key_path.as_deref(),
             )?;
             let lp = tun.local_port;
@@ -2215,6 +3581,25 @@ pub fn vnc_request_refresh(
 }
 
 #[tauri::command]
+pub fn vnc_set_desktop_size(
+    state: tauri::State<'_, GraphicalSessionManager>,
+    session_id: String,
+    width: u16,
+    height: u16,
+) -> Result<(), String> {
+    state.set_vnc_desktop_size(&session_id, width, height)
+}
+
+#[tauri::command]
+pub fn vnc_pull_frame(
+    state: tauri::State<'_, GraphicalSessionManager>,
+    session_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = state.pull_vnc_frame(&session_id)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 pub fn disconnect_vnc_session(
     state: tauri::State<'_, GraphicalSessionManager>,
     session_id: String,
@@ -2241,15 +3626,17 @@ pub async fn probe_rdp_endpoint(
     host: String,
     port: u16,
     jump_host: Option<String>,
+    jump_host_password: Option<String>,
     password: Option<String>,
     ssh_key_path: Option<String>,
 ) -> Result<ProtocolProbeResult, String> {
+    let tunnel_pw = jump_host_password.or(password);
     tokio::task::spawn_blocking(move || {
         probe_rdp_server(
             &host,
             port,
             jump_host.as_deref(),
-            password.as_deref(),
+            tunnel_pw.as_deref(),
             ssh_key_path.as_deref(),
         )
     })
@@ -2291,16 +3678,18 @@ pub async fn probe_spice_endpoint(
     port: u16,
     proxy: Option<String>,
     jump_host: Option<String>,
+    jump_host_password: Option<String>,
     password: Option<String>,
     ssh_key_path: Option<String>,
 ) -> Result<ProtocolProbeResult, String> {
+    let tunnel_pw = jump_host_password.or(password);
     tokio::task::spawn_blocking(move || {
         probe_spice_server(
             &host,
             port,
             proxy.as_deref(),
             jump_host.as_deref(),
-            password.as_deref(),
+            tunnel_pw.as_deref(),
             ssh_key_path.as_deref(),
         )
     })
@@ -2599,6 +3988,7 @@ pub async fn start_ws_tcp_bridge(
     port: u16,
     proxy: Option<String>,
     jump_host: Option<String>,
+    jump_host_password: Option<String>,
     password: Option<String>,
     ssh_key_path: Option<String>,
 ) -> Result<WsBridgeInfo, String> {
@@ -2609,7 +3999,7 @@ pub async fn start_ws_tcp_bridge(
         jump_host.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     {
         let rh = host.trim().to_string();
-        let pw = password.clone();
+        let pw = jump_host_password.or(password);
         let kp = ssh_key_path.clone();
         let tun = tokio::task::spawn_blocking(move || {
             SshPortTunnel::establish(&jh, &rh, port, pw.as_deref(), kp.as_deref())
@@ -2705,5 +4095,49 @@ mod tests {
         assert_eq!(cfg.tls_port, Some(61000));
         assert_eq!(cfg.password.as_deref(), Some("TICKET123"));
         assert_eq!(cfg.proxy.as_deref(), Some("http://10.0.0.10:3128"));
+    }
+
+    #[test]
+    fn test_zrle_solid_packed_and_rle_decode() {
+        let mut fb = VncFramebufferState::new(4, 2);
+        // Subencoding 1 (solid RGB [10, 20, 30])
+        decode_zrle_rect_into_fb(&mut fb, 0, 0, 4, 2, &[1, 10, 20, 30]).unwrap();
+        assert_eq!(&fb.rgba[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&fb.rgba[7 * 4..8 * 4], &[10, 20, 30, 255]);
+
+        // Subencoding 2 (2-color 1bpp packed palette: [255,0,0] and [0,255,0], row0=0b1010_0000, row1=0b0101_0000)
+        let packed = [2u8, 255, 0, 0, 0, 255, 0, 0b1010_0000, 0b0101_0000];
+        decode_zrle_rect_into_fb(&mut fb, 0, 0, 4, 2, &packed).unwrap();
+        assert_eq!(&fb.rgba[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&fb.rgba[4..8], &[255, 0, 0, 255]);
+        assert_eq!(&fb.rgba[4 * 4..5 * 4], &[255, 0, 0, 255]);
+        assert_eq!(&fb.rgba[5 * 4..6 * 4], &[0, 255, 0, 255]);
+
+        // Subencoding 128 (plain RLE: 5 pixels of [1,2,3], 3 pixels of [4,5,6])
+        let rle = [128u8, 1, 2, 3, 4, 4, 5, 6, 2];
+        decode_zrle_rect_into_fb(&mut fb, 0, 0, 4, 2, &rle).unwrap();
+        assert_eq!(&fb.rgba[4 * 4..5 * 4], &[1, 2, 3, 255]);
+        assert_eq!(&fb.rgba[5 * 4..6 * 4], &[4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn test_tight_gradient_filter_decode() {
+        // 2x2 rect: pixel (0,0)=[10,20,30], (1,0)=diff[5,5,5]=>[15,25,35], (0,1)=diff[2,2,2]=>[12,22,32],
+        // (1,1): est=12+15-10=17, diff[3,3,3]=>[20,30,40]
+        let diff = [10u8, 20, 30, 5, 5, 5, 2, 2, 2, 3, 3, 3];
+        let rgba = decode_tight_gradient_to_rgba(2, 2, &diff);
+        assert_eq!(&rgba[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&rgba[4..8], &[15, 25, 35, 255]);
+        assert_eq!(&rgba[8..12], &[12, 22, 32, 255]);
+        assert_eq!(&rgba[12..16], &[20, 30, 40, 255]);
+    }
+
+    #[test]
+    fn test_extract_jump_hostname() {
+        assert_eq!(extract_jump_hostname("root@10.0.2.200:22"), "10.0.2.200");
+        assert_eq!(extract_jump_hostname("root@10.0.2.200"), "10.0.2.200");
+        assert_eq!(extract_jump_hostname("10.0.2.200:2222"), "10.0.2.200");
+        assert_eq!(extract_jump_hostname("10.0.2.200"), "10.0.2.200");
+        assert_eq!(extract_jump_hostname("admin@[::1]:22"), "::1");
     }
 }

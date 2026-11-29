@@ -88,6 +88,19 @@ const MULTI_SUBCOMMAND_CLI_FAMILIES = new Set([
   'nerdctl', 'pm2', 'supervisorctl', 'qm', 'pct', 'zfs', 'zpool', 'ip',
 ]);
 
+/**
+ * Line-oriented password & prompt tools handled in-place via inline PTY (`script -qefc` + FIFO)
+ * on SSH sessions without jumping to the full-screen InteractiveTerminal viewport.
+ * Never persist these into the full-screen learned-command cache.
+ */
+const INLINE_TTY_PROMPT_PROGRAMS = new Set([
+  'passwd', 'vncpasswd', 'tigervncpasswd', 'tightvncpasswd', 'smbpasswd', 'gpasswd',
+  'htpasswd', 'mosquitto_passwd', 'kpasswd', 'yppasswd', 'ldappasswd', 'lpasswd',
+  'ssh-keygen', 'ssh-copy-id', 'kinit', 'keytool', 'adduser',
+  'mysql_secure_installation', 'mariadb-secure-installation', 'cryptsetup',
+  'chsh', 'chfn', 'certbot', 'gpg', 'gpg2',
+]);
+
 export function getLearnedInteractiveCommands(): Set<string> {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_INTERACTIVE_COMMANDS);
@@ -100,7 +113,8 @@ export function getLearnedInteractiveCommands(): Set<string> {
           (s) =>
             Boolean(s) &&
             !STANDARD_NON_INTERACTIVE_UTILITIES.has(s) &&
-            !MULTI_SUBCOMMAND_CLI_FAMILIES.has(s)
+            !MULTI_SUBCOMMAND_CLI_FAMILIES.has(s) &&
+            !INLINE_TTY_PROMPT_PROGRAMS.has(s)
         );
       if (filtered.length !== arr.length) {
         localStorage.setItem(STORAGE_KEY_INTERACTIVE_COMMANDS, JSON.stringify(filtered));
@@ -118,7 +132,7 @@ export function rememberInteractiveCommand(progOrCmd: string): void {
     const { prog, rest } = unwrapCommand(progOrCmd);
     if (!prog) return;
     const lower = prog.toLowerCase().trim();
-    if (!lower || STANDARD_NON_INTERACTIVE_UTILITIES.has(lower)) return;
+    if (!lower || STANDARD_NON_INTERACTIVE_UTILITIES.has(lower) || INLINE_TTY_PROMPT_PROGRAMS.has(lower)) return;
     const set = getLearnedInteractiveCommands();
     if (MULTI_SUBCOMMAND_CLI_FAMILIES.has(lower)) {
       const sub = tokenizeArgs(rest)[0]?.toLowerCase();
@@ -165,6 +179,11 @@ const TTY_DEMAND_PATTERNS = [
   /stdin\s*(?:is\s*)?not\s*a\s*tty/i,
   /stdout\s*(?:is\s*)?not\s*a\s*tty/i,
   /not\s*a\s*(?:tty|terminal)/i,
+  /no\s*tty\s*present/i,
+  /a\s*terminal\s*is\s*required\s*to\s*read\s*the\s*password/i,
+  /no\s*askpass\s*program\s*specified/i,
+  /cannot\s*turn\s*off\s*echo/i,
+  /tcgetattr.*failed/i,
   /inappropriate\s*ioctl\s*for\s*device/i,
   /must\s*be\s*run\s*(?:from|in)\s*a\s*terminal/i,
   /requires\s*(?:an?\s*)?interactive\s*terminal/i,
@@ -178,12 +197,42 @@ const TTY_DEMAND_PATTERNS = [
   /could\s*not\s*detect\s*a\s*terminal/i,
 ];
 
+const UNANSWERED_PASSWORD_PROMPT_LINE_REGEX =
+  /^(?:(?:enter\s+|new\s+|old\s+|current\s+|retype\s+(?:new\s+)?|confirm\s+|verify\s+|view-only\s+|\[sudo\]\s+)?(?:password|passphrase|passcode|pin|密码|口令)(?:\s+for\s+[^:：]+)?|verify)[：:]\s*$/i;
+
 /**
- * Inspects execution output to detect whether any command failed or warned due to missing TTY/stdin.
+ * Inspects execution output to detect whether any command failed or exited on an unanswered
+ * interactive prompt due to missing TTY/stdin.
  */
-export function isRequiresTtyOutput(output: string): boolean {
+export function isRequiresTtyOutput(output: string, command?: string): boolean {
   if (!output) return false;
-  return TTY_DEMAND_PATTERNS.some((pattern) => pattern.test(output));
+  if (TTY_DEMAND_PATTERNS.some((pattern) => pattern.test(output))) {
+    return true;
+  }
+
+  // Detect commands that printed a trailing password/passphrase prompt (e.g. `Password:`)
+  // and immediately exited due to EOF on `</dev/null` or missing `/dev/tty`.
+  if (command) {
+    const trimmedCmd = command.trim();
+    if (splitPipeline(trimmedCmd).length > 1) return false;
+    const { prog } = unwrapCommand(trimmedCmd);
+    if (prog && STANDARD_NON_INTERACTIVE_UTILITIES.has(prog.toLowerCase())) {
+      return false;
+    }
+  }
+  const stripped = output
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07]*\x07/g, '')
+    .trimEnd();
+  const lastNonEmptyLine = stripped
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .pop();
+  if (lastNonEmptyLine && UNANSWERED_PASSWORD_PROMPT_LINE_REGEX.test(lastNonEmptyLine)) {
+    return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +294,170 @@ export function splitPipeline(cmd: string): string[] {
   }
   if (cur.trim()) segments.push(cur.trim());
   return segments;
+}
+
+/**
+ * Splits a pasted multiline shell snippet into individual executable shell statements while keeping
+ * heredocs (`<< 'EOF' ... EOF`), quoted strings, backslash continuations (`\`), trailing pipe/logic
+ * continuations (`|`, `||`, `&&`), and compound control blocks (`if..fi`, `for/while/until..done`,
+ * `case..esac`, `{ .. }`, `( .. )`) intact as single statements.
+ */
+export function splitMultilineShellCommands(input: string): string[] {
+  const normalized = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!normalized.includes('\n')) {
+    const single = normalized.trim();
+    return single ? [single] : [];
+  }
+
+  const lines = normalized.split('\n');
+  const statements: string[] = [];
+  let currentLines: string[] = [];
+  const heredocStack: Array<{ delimiter: string; stripTabs: boolean }> = [];
+  let inSingle = false;
+  let inDouble = false;
+  let compoundDepth = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+
+  const flushCurrent = () => {
+    const stmt = currentLines.join('\n').trim();
+    if (stmt) {
+      statements.push(stmt);
+    }
+    currentLines = [];
+  };
+
+  const scanShellLine = (line: string) => {
+    // Strip unquoted trailing comment for syntactic keyword/operator analysis
+    let code = '';
+    let escaped = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (escaped) {
+        code += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\' && !inSingle) {
+        code += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === "'" && !inDouble) {
+        inSingle = !inSingle;
+        code += ch;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        code += ch;
+        continue;
+      }
+      if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
+        break;
+      }
+      if (!inSingle && !inDouble) {
+        if (ch === '{' && (i === 0 || /[\s;(&|]/.test(line[i - 1]))) {
+          braceDepth++;
+        } else if (ch === '}' && braceDepth > 0 && (i === 0 || /[\s;)]/.test(line[i - 1]))) {
+          braceDepth--;
+        } else if (ch === '(') {
+          parenDepth++;
+        } else if (ch === ')' && parenDepth > 0) {
+          parenDepth--;
+        }
+      }
+      code += ch;
+    }
+
+    // Detect heredoc openers outside quotes (ignore here-strings `<<<`)
+    if (!inSingle && !inDouble) {
+      const heredocRe = /(^|[^<])<<(-)?\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|\\?([A-Za-z_][A-Za-z0-9_-]*))/g;
+      let m: RegExpExecArray | null;
+      while ((m = heredocRe.exec(code)) !== null) {
+        const matchStart = m.index + (m[1] ? m[1].length : 0);
+        if (code.slice(matchStart, matchStart + 3) === '<<<') continue;
+        const delim = m[3] || m[4] || m[5];
+        if (delim) {
+          heredocStack.push({ delimiter: delim, stripTabs: Boolean(m[2]) });
+        }
+      }
+
+      // Track compound shell blocks (`if..fi`, `case..esac`, `for/while/until/select..done`)
+      const tokens = code.split(/[;\s|&()]+/).filter(Boolean);
+      for (const tok of tokens) {
+        if (tok === 'if' || tok === 'case' || tok === 'for' || tok === 'while' || tok === 'until' || tok === 'select') {
+          compoundDepth++;
+        } else if ((tok === 'fi' || tok === 'esac' || tok === 'done') && compoundDepth > 0) {
+          compoundDepth--;
+        }
+      }
+    }
+
+    const trimmedCode = code.trimEnd();
+    const endsWithBackslash = /(^|[^\\])(?:\\\\)*\\$/.test(trimmedCode);
+    const endsWithCaret = /(^|\s)\^$/.test(trimmedCode);
+    const endsWithContinuationOp = /(?:&&|\|\||\|)$/.test(trimmedCode);
+    return { endsWithContinuation: endsWithBackslash || endsWithCaret || endsWithContinuationOp };
+  };
+
+  for (const rawLine of lines) {
+    // Inside an active heredoc: copy verbatim until delimiter line matches
+    if (heredocStack.length > 0) {
+      currentLines.push(rawLine);
+      const top = heredocStack[0];
+      const candidate = top.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
+      if (candidate === top.delimiter) {
+        heredocStack.shift();
+        if (
+          heredocStack.length === 0 &&
+          !inSingle &&
+          !inDouble &&
+          compoundDepth === 0 &&
+          braceDepth === 0 &&
+          parenDepth === 0
+        ) {
+          flushCurrent();
+        }
+      }
+      continue;
+    }
+
+    const trimmed = rawLine.trim();
+    // Skip empty lines and standalone comments between top-level statements
+    if (
+      currentLines.length === 0 &&
+      !inSingle &&
+      !inDouble &&
+      compoundDepth === 0 &&
+      braceDepth === 0 &&
+      parenDepth === 0 &&
+      (!trimmed || trimmed.startsWith('#'))
+    ) {
+      continue;
+    }
+
+    currentLines.push(rawLine);
+    const { endsWithContinuation } = scanShellLine(rawLine);
+
+    if (
+      heredocStack.length === 0 &&
+      !inSingle &&
+      !inDouble &&
+      compoundDepth === 0 &&
+      braceDepth === 0 &&
+      parenDepth === 0 &&
+      !endsWithContinuation
+    ) {
+      flushCurrent();
+    }
+  }
+
+  if (currentLines.length > 0) {
+    flushCurrent();
+  }
+
+  return statements;
 }
 
 /** Strip sudo, env vars, time wrappers and return the target program and arguments */
@@ -353,17 +566,22 @@ export function isFullscreenTuiCommand(command: string, sessionType: string): bo
   const lower = prog.toLowerCase();
   const trimmedRest = rest.trim();
 
-  // 0. Standard non-interactive utilities and package managers must NEVER trigger full-screen PTY
+  // 0. Container interactive TTY sessions (docker, podman, kubectl): ONLY interactive when -it or -ti is specified
+  if (lower === 'docker' || lower === 'podman' || lower === 'kubectl') {
+    return /(^|\s)-(it|ti|[a-z]*t[a-z]*i|[a-z]*i[a-z]*t)(\s|$)/.test(rest);
+  }
+
+  // 1. Standard non-interactive utilities and package managers must NEVER trigger full-screen PTY
   if (STANDARD_NON_INTERACTIVE_UTILITIES.has(lower)) {
     return false;
   }
 
-  // 1. If explicit batch / quiet / print / version flags are present, it is non-interactive
+  // 2. If explicit batch / quiet / print / version flags are present, it is non-interactive
   if (BATCH_OR_NON_INTERACTIVE_FLAGS.test(trimmedRest)) {
     return false;
   }
 
-  // 2. Baseline classic TUI programs (top, htop, watch, vim, nano, claude, etc.)
+  // 3. Baseline classic TUI programs (top, htop, watch, vim, nano, claude, etc.)
   if (lower === 'top') {
     return !/(^|\s)-[a-zA-Z]*b/.test(rest);
   }
@@ -371,16 +589,11 @@ export function isFullscreenTuiCommand(command: string, sessionType: string): bo
   if (PAGER_PROGRAMS.has(lower)) return true;
   if (BASELINE_FULLSCREEN_PROGRAMS.has(lower)) return true;
 
-  // 3. Dynamically learned interactive programs from user sessions (supports both `prog` and `prog subcmd`)
+  // 4. Dynamically learned interactive programs from user sessions (supports both `prog` and `prog subcmd`)
   const learned = getLearnedInteractiveCommands();
   const firstSubToken = tokenizeArgs(trimmedRest)[0]?.toLowerCase() || '';
   if (learned.has(lower) || (firstSubToken && learned.has(`${lower} ${firstSubToken}`))) {
     return true;
-  }
-
-  // 4. Container sessions (docker, podman, kubectl): ONLY interactive when -it or -ti is specified
-  if (lower === 'docker' || lower === 'podman' || lower === 'kubectl') {
-    return /(^|\s)-(it|ti|[a-z]*t[a-z]*i|[a-z]*i[a-z]*t)(\s|$)/.test(rest);
   }
 
   // 5. Interactive subcommands (e.g. ollama run model, gh copilot)
@@ -413,14 +626,39 @@ export function isInteractiveCommand(command: string, sessionType: string): bool
   const { prog, rest } = unwrapCommand(raw);
   if (!prog) return false;
   const lower = prog.toLowerCase();
+  const trimmedRest = rest.trim();
+  const hasHelpOrVersion = /(^|\s)(-h|--help|-V|--version)(\s|$)/.test(` ${trimmedRest}`);
+
+  if (isSubshellCommand(raw, sessionType)) return true;
+  if (isFullscreenTuiCommand(raw, sessionType)) return true;
+
+  // Piped or stdin-redirected commands (e.g. `echo pass | vncpasswd -f > ~/.vnc/passwd`)
+  // are non-interactive batch flows and must not hijack into a foreground PTY.
+  if (splitPipeline(raw).length > 1 || /(^|\s)\d?<|<<</.test(raw)) {
+    return false;
+  }
+
+  // Interactive auth subcommands of standard CLI tools:
+  // On SSH, these run in-place via inline PTY (`script -qefc` + FIFO) without jumping screens.
+  if (sessionType === 'local') {
+    if (lower === 'docker' || lower === 'podman' || lower === 'nerdctl') {
+      const sub = tokenizeArgs(trimmedRest).find((tok) => !tok.startsWith('-'))?.toLowerCase() || '';
+      if (sub === 'login') {
+        return !hasHelpOrVersion && !/(^|\s)(-p|--password|--password-stdin)(\s|=|$)/.test(` ${trimmedRest}`);
+      }
+    }
+    if (lower === 'npm' || lower === 'pnpm' || lower === 'yarn') {
+      const sub = tokenizeArgs(trimmedRest).find((tok) => !tok.startsWith('-'))?.toLowerCase() || '';
+      if (sub === 'login' || sub === 'adduser') {
+        return !hasHelpOrVersion;
+      }
+    }
+  }
 
   // 0. Standard non-interactive utilities and package managers must NEVER trigger PTY
   if (STANDARD_NON_INTERACTIVE_UTILITIES.has(lower)) {
     return false;
   }
-
-  if (isSubshellCommand(raw, sessionType)) return true;
-  if (isFullscreenTuiCommand(raw, sessionType)) return true;
 
   // Remote programs with non-interactive flags or batch files
   if (REMOTE_PROGRAMS.has(lower)) {
@@ -429,11 +667,74 @@ export function isInteractiveCommand(command: string, sessionType: string): bool
     return true;
   }
 
-  // System configuration and interactive tools
-  if (lower === 'passwd') return true;
-  if (/^(fdisk|cfdisk|gdisk|parted)$/.test(lower)) return true;
+  // Line-oriented password / credential / setup tools:
+  // On SSH sessions, keep them in-place via inline PTY (`script -qefc` + FIFO) so there is zero screen jump.
+  // Only fall back to full-screen InteractiveTerminal for local sessions where no inline SSH FIFO exists.
+  if (sessionType === 'local') {
+    if (
+      /(?:^|[-_a-z0-9])passwd$/i.test(lower) &&
+      !/^(?:chpasswd|mkpasswd|makepasswd)$/i.test(lower)
+    ) {
+      if (hasHelpOrVersion) return false;
+      if (lower === 'vncpasswd' || /vncpasswd$/i.test(lower)) {
+        return !/(^|\s)(-f|--filter)(\s|$)/i.test(` ${trimmedRest}`);
+      }
+      if (lower === 'htpasswd' || lower === 'mosquitto_passwd') {
+        return !/(^|\s)(-[a-zA-Z]*[biD]|--batch)(\s|$)/.test(` ${trimmedRest}`);
+      }
+      if (lower === 'smbpasswd') {
+        return !/(^|\s)(-[a-zA-Z]*[sde]|--stdin)(\s|$)/.test(` ${trimmedRest}`);
+      }
+      if (lower === 'passwd') {
+        return !/(^|\s)(--stdin|-S|--status|-d|--delete|-l|--lock|-u|--unlock|-e|--expire)(\s|$)/.test(
+          ` ${trimmedRest}`
+        );
+      }
+      return !/(^|\s)(--stdin|--batch|--non-interactive|-f)(\s|$)/i.test(` ${trimmedRest}`);
+    }
+
+    if (lower === 'x11vnc' && /(^|\s)-storepasswd(\s|$)/i.test(` ${trimmedRest}`)) {
+      if (hasHelpOrVersion) return false;
+      const tokens = tokenizeArgs(trimmedRest);
+      const idx = tokens.findIndex((tok) => tok.toLowerCase() === '-storepasswd');
+      const afterArgs: string[] = [];
+      for (let i = idx + 1; i < tokens.length; i++) {
+        if (tokens[i].startsWith('-')) break;
+        afterArgs.push(tokens[i]);
+      }
+      return afterArgs.length < 2;
+    }
+
+    if (lower === 'ssh-copy-id' || lower === 'kinit') {
+      return !hasHelpOrVersion;
+    }
+    if (lower === 'ssh-keygen') {
+      return !/(^|\s)(-[RFHBlieyQMTN]|-h|--help|-V|--version)(\s|$)/.test(` ${trimmedRest}`);
+    }
+    if (lower === 'mysql_secure_installation' || lower === 'mariadb-secure-installation') {
+      return !hasHelpOrVersion && !/(^|\s)(--non-interactive|--noninteractive)(\s|$)/i.test(` ${trimmedRest}`);
+    }
+    if (lower === 'adduser') {
+      return !hasHelpOrVersion && !/(^|\s)(--disabled-password|--disabled-login|--gecos)(\s|$)/i.test(` ${trimmedRest}`);
+    }
+    if (lower === 'chsh' || lower === 'chfn') {
+      return !hasHelpOrVersion && !/(^|\s)(-[slfrwho]|--shell|--list-shells)(\s|$)/.test(` ${trimmedRest}`);
+    }
+    if (lower === 'cryptsetup') {
+      const sub = tokenizeArgs(trimmedRest).find((tok) => !tok.startsWith('-'))?.toLowerCase() || '';
+      if (/^(luksformat|open|luksopen|luksaddkey|lukschangekey|luksremovekey)$/.test(sub)) {
+        return !hasHelpOrVersion && !/(^|\s)(-d|--key-file|-q|--batch-mode)(\s|=|$)/.test(` ${trimmedRest}`);
+      }
+    }
+  }
+
+  // Full-screen / cursor-addressed system configuration and TUI tools
+  if (lower === 'dpkg-reconfigure') {
+    return !hasHelpOrVersion && !/(^|\s)(--non-interactive|--noninteractive|-f\s*noninteractive)(\s|$)/i.test(` ${trimmedRest}`);
+  }
+  if (/^(fdisk|cfdisk|gdisk|parted)$/.test(lower)) return !hasHelpOrVersion;
   if (lower === 'crontab') return /(^|\s)-e(\s|$)/.test(rest);
-  if (lower === 'systemctl') return /^(edit)\b/.test(rest.trim());
+  if (lower === 'systemctl') return /^(edit)\b/.test(trimmedRest);
   if (lower === 'mtr') return !/(^|\s)(-r|--report|-w|--report-wide|-j|--json|-c\s*\d+)/.test(rest);
 
   // REPL / database client shells

@@ -81,6 +81,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   const currentLineRef = useRef<string>('');
   const usedAltScreenRef = useRef<boolean>(false);
   const detectedPromptRef = useRef<string>('');
+  const isPasswordPromptRef = useRef<boolean>(false);
+  const isInlinePromptRef = useRef<boolean>(false);
   const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { t, lang } = useI18n();
   const zmodemHandlerRef = useRef<ZmodemHandler | null>(null);
@@ -366,33 +368,43 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       if (exited) return;
 
       // Intercept @ai query or natural language in Agent mode typed directly onto xterm canvas
-      // Respect active sub-CLI (mysql/psql/redis/mongo/python) so SQL/REPL statements are never misrouted!
+      // Respect active sub-CLI (mysql/psql/redis/mongo/python) and NEVER intercept password or inline prompts!
       if (data === '\r' || data === '\n') {
-        const line = currentLineRef.current.trim();
-        const sessionType = remoteSession?.session_type || 'ssh';
-        const activeSubCli = detectSubCliKind(command, detectedPromptRef.current);
-        const isExplicitAi = /^(@ai|\/ai|\?)\s+/i.test(line);
-        const isNaturalLanguage =
-          !usedAltScreenRef.current &&
-          isAgentActiveRef.current &&
-          isAiIntent(line, sessionType, false, activeSubCli);
+        const wasPromptInput = isPasswordPromptRef.current || isInlinePromptRef.current;
+        isPasswordPromptRef.current = false;
+        isInlinePromptRef.current = false;
+        if (!wasPromptInput) {
+          const line = currentLineRef.current.trim();
+          const sessionType = remoteSession?.session_type || 'ssh';
+          const activeSubCli = detectSubCliKind(command, detectedPromptRef.current);
+          const isExplicitAi = /^(@ai|\/ai|\?)\s+/i.test(line);
+          const isNaturalLanguage =
+            !usedAltScreenRef.current &&
+            isAgentActiveRef.current &&
+            isAiIntent(line, sessionType, false, activeSubCli);
 
-        if (isExplicitAi || isNaturalLanguage) {
-          // Erase the typed line cleanly with Ctrl+U (line-discard) without triggering ^C in shell
-          invoke('write_pty', { id, data: '\x15' }).catch(() => {});
-          currentLineRef.current = '';
-          const query = line.replace(/^(@ai|\/ai|\?)\s+/i, '').trim();
-          if (query) {
-            if (onAiQueryRef.current) {
-              onAiQueryRef.current(query);
-            } else {
-              submitSubCliAiQueryRef.current(query);
+          if (isExplicitAi || isNaturalLanguage) {
+            // Erase the typed line cleanly with Ctrl+U (line-discard) without triggering ^C in shell
+            invoke('write_pty', { id, data: '\x15' }).catch(() => {});
+            currentLineRef.current = '';
+            const query = line.replace(/^(@ai|\/ai|\?)\s+/i, '').trim();
+            if (query) {
+              if (onAiQueryRef.current) {
+                onAiQueryRef.current(query);
+              } else {
+                submitSubCliAiQueryRef.current(query);
+              }
             }
+            return;
           }
-          return;
         }
         currentLineRef.current = '';
       } else if (data === '\x03' || data === '\x15') {
+        isPasswordPromptRef.current = false;
+        isInlinePromptRef.current = false;
+        currentLineRef.current = '';
+      } else if (isPasswordPromptRef.current) {
+        // Never buffer password keystrokes in memory
         currentLineRef.current = '';
       } else if (data === '\x7f' || data === '\x08') {
         currentLineRef.current = currentLineRef.current.slice(0, -1);
@@ -491,8 +503,16 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
             publishInteractiveSnapshot();
           }, 450);
 
-          // Detect password prompt (e.g. 密码： or password: )
-          const isPasswordPrompt = /(?:password|密码|passcode)[：:]\s*$/i.test(raw.trimEnd());
+          // Detect password / passphrase / inline confirmation prompts (e.g. 密码：, Password:, Verify:, (y/n)?)
+          const cleanTrimEnd = cleanRaw.trimEnd();
+          const isPasswordPrompt = /(?:password|passphrase|passcode|verify|pin|密码|口令)[：:]\s*$/i.test(cleanTrimEnd);
+          const isInlineConfirm = /(?:\(y\/n\)|\[y\/n\]|\(yes\/no\)|\[yes\/no\]|\(y\/N\)|\[Y\/n\])\s*[?？:：]?\s*$/i.test(cleanTrimEnd);
+          if (isPasswordPrompt) {
+            isPasswordPromptRef.current = true;
+            currentLineRef.current = '';
+          } else if (isInlineConfirm) {
+            isInlinePromptRef.current = true;
+          }
           if (onPasswordPromptChangeRef.current) {
             onPasswordPromptChangeRef.current(isPasswordPrompt);
           }

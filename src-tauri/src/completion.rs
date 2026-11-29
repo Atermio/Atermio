@@ -238,14 +238,37 @@ pub fn get_ssh_hosts() -> Vec<String> {
     hosts
 }
 
-/// Path completion: resolves files and directories in current working directory
+/// Path completion: resolves files and directories in current working directory (with `~/` expansion)
 fn get_path_completions(cwd: &Path, raw_token: &str) -> Vec<String> {
     let mut results = Vec::new();
     let token_clean = raw_token.trim_matches('\'').trim_matches('"');
 
-    let (search_dir, prefix, is_relative_or_abs) = if token_clean.contains('/') || token_clean.contains('\\') {
-        let path = PathBuf::from(token_clean);
-        if token_clean.ends_with('/') || token_clean.ends_with('\\') {
+    if token_clean == "~" {
+        return vec!["~/".to_string()];
+    }
+
+    let (display_dir_prefix, expanded_token) = if token_clean.starts_with("~/") || token_clean.starts_with("~\\") {
+        if let Some(home) = get_user_home_dir() {
+            let sep = if token_clean.starts_with("~\\") { '\\' } else { '/' };
+            let rest = &token_clean[2..];
+            let home_str = home.to_string_lossy();
+            let expanded = format!("{}{}{}", home_str.trim_end_matches(&['/', '\\'][..]), sep, rest);
+            let display_prefix = if let Some(last_slash) = token_clean.rfind(|c| c == '/' || c == '\\') {
+                Some(token_clean[..=last_slash].to_string())
+            } else {
+                Some(format!("~{}", sep))
+            };
+            (display_prefix, expanded)
+        } else {
+            (None, token_clean.to_string())
+        }
+    } else {
+        (None, token_clean.to_string())
+    };
+
+    let (search_dir, prefix, is_relative_or_abs) = if expanded_token.contains('/') || expanded_token.contains('\\') {
+        let path = PathBuf::from(&expanded_token);
+        if expanded_token.ends_with('/') || expanded_token.ends_with('\\') {
             let resolved_dir = if path.is_absolute() {
                 path
             } else {
@@ -265,38 +288,53 @@ fn get_path_completions(cwd: &Path, raw_token: &str) -> Vec<String> {
             (resolved_dir, file_prefix, true)
         }
     } else {
-        (cwd.to_path_buf(), token_clean.to_string(), false)
+        (cwd.to_path_buf(), expanded_token.clone(), false)
     };
 
     if let Ok(entries) = std::fs::read_dir(&search_dir) {
         let prefix_lower = prefix.to_lowercase();
         let use_backslash = token_clean.contains('\\');
+        let show_hidden = prefix.starts_with('.');
+        let mut hidden_fallback = Vec::new();
 
         for entry in entries.flatten() {
             if let Ok(file_name) = entry.file_name().into_string() {
                 if file_name.to_lowercase().starts_with(&prefix_lower) {
+                    let is_hidden = file_name.starts_with('.');
                     let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
                     let mut candidate = file_name;
                     if is_dir {
                         candidate.push(if use_backslash { '\\' } else { '/' });
                     }
 
-                    if is_relative_or_abs {
+                    let formatted = if let Some(ref tilde_prefix) = display_dir_prefix {
+                        format!("{}{}", tilde_prefix, candidate)
+                    } else if is_relative_or_abs {
                         if token_clean.ends_with('/') || token_clean.ends_with('\\') {
-                            results.push(format!("{}{}", token_clean, candidate));
+                            format!("{}{}", token_clean, candidate)
                         } else {
                             let parent_str = if let Some(last_slash) = token_clean.rfind(|c| c == '/' || c == '\\') {
                                 &token_clean[..=last_slash]
                             } else {
                                 ""
                             };
-                            results.push(format!("{}{}", parent_str, candidate));
+                            format!("{}{}", parent_str, candidate)
                         }
                     } else {
-                        results.push(candidate);
+                        candidate
+                    };
+
+                    if show_hidden || !is_hidden {
+                        results.push(formatted);
+                    } else {
+                        hidden_fallback.push(formatted);
                     }
                 }
             }
+        }
+
+        if results.is_empty() && !hidden_fallback.is_empty() {
+            results = hidden_fallback;
         }
     }
 
@@ -695,6 +733,516 @@ fn has_builtin_command_options(cmd: &str) -> bool {
     )
 }
 
+/// Dynamically extracts subcommand identifiers from `--help` output (e.g. indented command tables or `ip` OBJECT := { ... } lists)
+fn extract_subcommands_from_help_text(text: &str) -> Vec<String> {
+    let mut subs = Vec::new();
+
+    // 1. Parse brace-delimited object lists such as iproute2 `OBJECT := { address | addrlabel | link | route | ... }`
+    if let Some(obj_idx) = text.find("OBJECT :=") {
+        if let Some(open_b) = text[obj_idx..].find('{') {
+            let after_open = &text[obj_idx + open_b + 1..];
+            if let Some(close_b) = after_open.find('}') {
+                for part in after_open[..close_b].split('|') {
+                    let tok = part.trim();
+                    if tok.len() >= 2
+                        && tok.len() <= 28
+                        && tok.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+                        && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        subs.push(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Parse indented subcommand rows (`  install   Install packages` or `  up, start   Start services`)
+    let mut in_commands_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(':')
+            && (lower.contains("command")
+                || lower.contains("subcommand")
+                || lower.contains("operation")
+                || lower.contains("action")
+                || lower.contains("object"))
+        {
+            in_commands_section = true;
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') && lower.ends_with(':') {
+            in_commands_section = false;
+            continue;
+        }
+        let leading_ws = line.len() - line.trim_start().len();
+        if (in_commands_section || (2..=6).contains(&leading_ws))
+            && !trimmed.starts_with('-')
+            && (trimmed.contains("  ") || trimmed.contains('\t'))
+        {
+            let first_col = trimmed
+                .split("  ")
+                .next()
+                .unwrap_or(trimmed)
+                .split('\t')
+                .next()
+                .unwrap_or(trimmed)
+                .trim();
+            for alias in first_col.split(',') {
+                let word = alias.split_whitespace().next().unwrap_or("").trim();
+                if word.len() >= 2
+                    && word.len() <= 28
+                    && word.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+                    && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && !matches!(
+                        word,
+                        "usage" | "or" | "and" | "the" | "for" | "with" | "from" | "default" | "example" | "note"
+                    )
+                {
+                    subs.push(word.to_string());
+                }
+            }
+        }
+    }
+
+    subs.sort();
+    subs.dedup();
+    subs
+}
+
+/// Queries a remote SSH probe and caches the line-separated token list in `REMOTE_TAB_CACHE`.
+fn query_remote_cached_tokens(
+    sess: &crate::remote::RemoteSessionConfig,
+    cache_suffix: &str,
+    probe_cmd: &str,
+    ttl_secs: u64,
+) -> Vec<String> {
+    let Some(ref host) = sess.host else {
+        return Vec::new();
+    };
+    let cache_key = format!("{}:dyn:{}", host, cache_suffix);
+    if let Ok(guard) = REMOTE_TAB_CACHE.lock() {
+        if let Some(ref map) = *guard {
+            if let Some((items, instant)) = map.get(&cache_key) {
+                if instant.elapsed() < Duration::from_secs(ttl_secs) {
+                    return items.clone();
+                }
+            }
+        }
+    }
+    if let Ok(stdout) = crate::remote::run_ssh_quick_probe(sess, probe_cmd, None) {
+        let mut items: Vec<String> = stdout
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && !l.contains("__AITERMINAL_"))
+            .collect();
+        items.sort();
+        items.dedup();
+        if !items.is_empty() {
+            if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
+                let map = guard.get_or_insert_with(HashMap::new);
+                map.insert(cache_key, (items.clone(), Instant::now()));
+            }
+        }
+        items
+    } else {
+        Vec::new()
+    }
+}
+
+/// Parses prior tokens (between `base_cmd` and the active token) into positional subcommands and trailing flag.
+fn parse_prior_cli_context<'a>(base_cmd: &str, prior_words: &[&'a str]) -> (Vec<&'a str>, Option<&'a str>) {
+    let mut pos_args: Vec<&'a str> = Vec::new();
+    let mut skip_next = false;
+    for &w in prior_words {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if w.starts_with('-') {
+            if !w.contains('=')
+                && matches!(
+                    (base_cmd, w),
+                    ("ip", "-n" | "-netns" | "-V" | "-rc" | "-l" | "-c")
+                        | ("systemctl", "-t" | "--type" | "--state" | "-H" | "-M")
+                        | ("journalctl", "-u" | "--unit" | "-n" | "--lines" | "-p" | "-o" | "-S" | "-U")
+                        | ("git", "-C" | "-c" | "--git-dir" | "--work-tree")
+                        | ("docker" | "podman", "-H" | "--host" | "--context" | "--config" | "-l")
+                        | ("kubectl", "-n" | "--namespace" | "--context" | "--kubeconfig" | "-o")
+                )
+            {
+                skip_next = true;
+            }
+            continue;
+        }
+        pos_args.push(w);
+    }
+    let last_flag = prior_words.last().copied().filter(|w| w.starts_with('-'));
+    (pos_args, last_flag)
+}
+
+/// Context-aware CLI subcommand, systemd unit, and network interface completion.
+/// Returns `Some((candidates, authoritative))` where `authoritative = true` prevents falling back
+/// to listing unrelated files/dotfiles in `$PWD` when completing subcommand positions (e.g. `ip `, `ip ad`).
+fn get_cli_subcommand_completions(
+    base_cmd: &str,
+    prior_words: &[&str],
+    clean_token: &str,
+    sess_opt: Option<&crate::remote::RemoteSessionConfig>,
+) -> Option<(Vec<String>, bool)> {
+    // Explicit filesystem path tokens always defer to path completion
+    if clean_token.contains('/')
+        || clean_token.contains('\\')
+        || clean_token.starts_with('~')
+        || clean_token == "."
+        || clean_token == ".."
+    {
+        return None;
+    }
+
+    let (pos_args, last_flag) = parse_prior_cli_context(base_cmd, prior_words);
+    let tok_lower = clean_token.to_ascii_lowercase();
+    let filter_static = |list: &[&str]| -> Vec<String> {
+        let mut out: Vec<String> = list
+            .iter()
+            .filter(|cand| cand.to_ascii_lowercase().starts_with(&tok_lower))
+            .map(|s| (*s).to_string())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let filter_owned = |list: Vec<String>| -> Vec<String> {
+        let mut out: Vec<String> = list
+            .into_iter()
+            .filter(|cand| cand.to_ascii_lowercase().starts_with(&tok_lower))
+            .collect();
+        out.sort();
+        out.dedup();
+        if out.len() > 80 {
+            out.truncate(80);
+        }
+        out
+    };
+
+    // Flag-value completion (e.g. `journalctl -u <unit>`)
+    if base_cmd == "journalctl" && matches!(last_flag, Some("-u" | "--unit")) {
+        if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+            let units = query_remote_cached_tokens(
+                sess,
+                "systemd_units",
+                "systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null | awk '{print $1}'; systemctl list-units --type=service --all --no-legend --no-pager 2>/dev/null | awk '{print $1}'",
+                15,
+            );
+            return Some((filter_owned(units), true));
+        }
+    }
+
+    match base_cmd {
+        "ip" => {
+            if prior_words.last().copied() == Some("dev") {
+                if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                    let nics = query_remote_cached_tokens(sess, "net_devs", "ls -1 /sys/class/net 2>/dev/null", 10);
+                    return Some((filter_owned(nics), true));
+                }
+            }
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "addr", "address", "addrlabel", "link", "route", "rule", "neigh", "neighbor",
+                        "netns", "tunnel", "tuntap", "maddress", "mroute", "monitor", "vrf", "xfrm",
+                        "mptcp", "nexthop", "tcpmetrics", "token", "l2tp",
+                    ]),
+                    true,
+                ));
+            }
+            let sub0 = pos_args[0].to_ascii_lowercase();
+            if pos_args.len() == 1 {
+                if "address".starts_with(sub0.as_str()) || sub0 == "addr" {
+                    return Some((
+                        filter_static(&["show", "add", "del", "flush", "change", "replace", "dev", "up", "down"]),
+                        true,
+                    ));
+                }
+                if "link".starts_with(sub0.as_str()) {
+                    return Some((
+                        filter_static(&[
+                            "show", "set", "add", "delete", "dev", "up", "down", "mtu", "promisc", "master", "nomaster",
+                        ]),
+                        true,
+                    ));
+                }
+                if "route".starts_with(sub0.as_str()) && sub0 != "r" {
+                    return Some((
+                        filter_static(&[
+                            "show", "list", "get", "add", "del", "change", "replace", "flush", "default", "via", "dev", "table",
+                        ]),
+                        true,
+                    ));
+                }
+                if sub0 == "r" {
+                    return Some((
+                        filter_static(&["show", "list", "get", "add", "del", "replace", "flush", "default", "via", "dev"]),
+                        true,
+                    ));
+                }
+                if "neighbor".starts_with(sub0.as_str()) || "neighbour".starts_with(sub0.as_str()) {
+                    return Some((filter_static(&["show", "add", "del", "replace", "flush", "dev"]), true));
+                }
+                if "rule".starts_with(sub0.as_str()) {
+                    return Some((
+                        filter_static(&["show", "list", "add", "del", "flush", "from", "to", "table", "lookup"]),
+                        true,
+                    ));
+                }
+                if sub0 == "netns" {
+                    return Some((
+                        filter_static(&["list", "add", "delete", "exec", "identify", "pids", "monitor"]),
+                        true,
+                    ));
+                }
+            } else if pos_args.len() == 2 && "link".starts_with(sub0.as_str()) && pos_args[1] == "set" {
+                if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                    let nics = query_remote_cached_tokens(sess, "net_devs", "ls -1 /sys/class/net 2>/dev/null", 10);
+                    return Some((filter_owned(nics), true));
+                }
+            }
+            None
+        }
+        "systemctl" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "status", "start", "stop", "restart", "reload", "enable", "disable",
+                        "daemon-reload", "is-active", "is-enabled", "list-units", "list-unit-files",
+                        "list-timers", "list-sockets", "cat", "edit", "mask", "unmask", "show",
+                        "reset-failed", "isolate", "get-default", "set-default", "reboot", "poweroff",
+                    ]),
+                    true,
+                ));
+            }
+            if pos_args.len() >= 1
+                && matches!(
+                    pos_args[0],
+                    "status"
+                        | "start"
+                        | "stop"
+                        | "restart"
+                        | "reload"
+                        | "enable"
+                        | "disable"
+                        | "cat"
+                        | "edit"
+                        | "mask"
+                        | "unmask"
+                        | "is-active"
+                        | "is-enabled"
+                        | "show"
+                )
+            {
+                if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                    let units = query_remote_cached_tokens(
+                        sess,
+                        "systemd_units",
+                        "systemctl list-unit-files --no-legend --no-pager 2>/dev/null | awk '{print $1}'; systemctl list-units --all --no-legend --no-pager 2>/dev/null | awk '{print $1}'",
+                        15,
+                    );
+                    return Some((filter_owned(units), true));
+                }
+            }
+            None
+        }
+        "service" => {
+            if pos_args.is_empty() {
+                if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                    let svcs = query_remote_cached_tokens(
+                        sess,
+                        "sysv_services",
+                        "ls -1 /etc/init.d 2>/dev/null; systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null | awk '{sub(/\\.service$/,\"\",$1); print $1}'",
+                        20,
+                    );
+                    return Some((filter_owned(svcs), true));
+                }
+            } else if pos_args.len() == 1 {
+                return Some((filter_static(&["status", "start", "stop", "restart", "reload"]), true));
+            }
+            None
+        }
+        "nmcli" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&["general", "networking", "radio", "connection", "device", "agent", "monitor"]),
+                    true,
+                ));
+            }
+            if pos_args.len() == 1 {
+                if "connection".starts_with(&pos_args[0].to_ascii_lowercase()) {
+                    return Some((
+                        filter_static(&["show", "up", "down", "modify", "add", "delete", "reload"]),
+                        true,
+                    ));
+                }
+                if "device".starts_with(&pos_args[0].to_ascii_lowercase()) {
+                    return Some((
+                        filter_static(&["status", "show", "connect", "reapply", "modify", "disconnect", "wifi"]),
+                        true,
+                    ));
+                }
+            }
+            None
+        }
+        "firewall-cmd" => Some((
+            filter_static(&[
+                "--state",
+                "--reload",
+                "--permanent",
+                "--list-all",
+                "--list-ports",
+                "--list-services",
+                "--add-port=",
+                "--remove-port=",
+                "--add-service=",
+                "--remove-service=",
+                "--get-active-zones",
+                "--zone=",
+            ]),
+            true,
+        )),
+        "ufw" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "status", "enable", "disable", "allow", "deny", "reject", "delete", "reload", "reset",
+                    ]),
+                    true,
+                ));
+            }
+            None
+        }
+        "timedatectl" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&["status", "set-time", "set-timezone", "list-timezones", "set-ntp"]),
+                    true,
+                ));
+            }
+            None
+        }
+        "hostnamectl" => {
+            if pos_args.is_empty() {
+                return Some((filter_static(&["status", "set-hostname"]), true));
+            }
+            None
+        }
+        "dnf" | "yum" | "apt" | "apt-get" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "install", "remove", "erase", "update", "upgrade", "search", "info", "list",
+                        "provides", "clean", "makecache", "repolist", "autoremove", "history", "groupinstall",
+                    ]),
+                    true,
+                ));
+            }
+            None
+        }
+        "docker" | "podman" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "ps", "images", "run", "exec", "logs", "stop", "start", "restart", "rm", "rmi",
+                        "pull", "push", "build", "compose", "inspect", "network", "volume", "system",
+                        "stats", "top", "cp", "login", "logout", "tag", "info", "version",
+                    ]),
+                    true,
+                ));
+            }
+            if pos_args.len() == 1 && pos_args[0] == "compose" {
+                return Some((
+                    filter_static(&[
+                        "up", "down", "ps", "logs", "restart", "pull", "build", "exec", "stop", "start", "config",
+                    ]),
+                    true,
+                ));
+            }
+            None
+        }
+        "kubectl" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "get", "describe", "logs", "exec", "apply", "delete", "create", "edit", "scale",
+                        "rollout", "port-forward", "top", "config", "cluster-info", "explain", "cordon",
+                        "drain", "uncordon", "label", "annotate",
+                    ]),
+                    true,
+                ));
+            }
+            if pos_args.len() == 1
+                && matches!(pos_args[0], "get" | "describe" | "delete" | "edit" | "top" | "explain")
+            {
+                return Some((
+                    filter_static(&[
+                        "pods", "deployments", "services", "nodes", "namespaces", "ingresses",
+                        "configmaps", "secrets", "statefulsets", "daemonsets", "jobs", "cronjobs",
+                        "pv", "pvc", "events", "all",
+                    ]),
+                    true,
+                ));
+            }
+            None
+        }
+        "git" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "status", "add", "commit", "push", "pull", "fetch", "checkout", "switch", "branch",
+                        "merge", "rebase", "log", "diff", "stash", "reset", "restore", "clone", "remote",
+                        "tag", "cherry-pick", "show", "blame", "init",
+                    ]),
+                    true,
+                ));
+            }
+            None
+        }
+        "cargo" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "build", "check", "test", "run", "clippy", "fmt", "clean", "doc", "update", "add", "remove", "bench", "tree",
+                    ]),
+                    true,
+                ));
+            }
+            None
+        }
+        "npm" | "pnpm" | "yarn" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "install", "run", "dev", "build", "test", "start", "init", "add", "remove", "update", "audit", "list",
+                    ]),
+                    true,
+                ));
+            }
+            None
+        }
+        "vncserver" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[":1", ":2", ":3", "-list", "-kill", "-geometry", "-localhost", "-depth"]),
+                    false,
+                ));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub fn complete_input(
     input_line: &str,
     cursor_pos: usize,
@@ -715,7 +1263,13 @@ pub fn complete_input(
     let token_lower = raw_token.to_lowercase();
     let words: Vec<&str> = before_cursor.split_whitespace().collect();
 
-    // Extract root command name (skipping sudo)
+    // Extract root command name (skipping sudo) and intermediate tokens preceding `raw_token`
+    let tokens_before_raw: Vec<&str> = before_cursor[..replace_start].split_whitespace().collect();
+    let cmd_idx = if tokens_before_raw.first().copied() == Some("sudo") && tokens_before_raw.len() > 1 {
+        1
+    } else {
+        0
+    };
     let base_cmd_opt: Option<String> = if !words.is_empty() {
         let idx = if words[0] == "sudo" && words.len() > 1 { 1 } else { 0 };
         words.get(idx).map(|w| {
@@ -727,6 +1281,11 @@ pub fn complete_input(
         })
     } else {
         None
+    };
+    let prior_sub_words: &[&str] = if tokens_before_raw.len() > cmd_idx + 1 {
+        &tokens_before_raw[cmd_idx + 1..]
+    } else {
+        &[]
     };
 
     // Network switch sessions (Telnet / Serial) are handled purely by live hardware probe
@@ -903,15 +1462,42 @@ pub fn complete_input(
                     };
                 }
             } else {
-                // 1.3 Remote path completion via channel
+                // 1.25 Context-aware CLI subcommand / systemd unit / NIC completion (e.g. `ip ad` -> `ip addr`, `systemctl status ...`)
+                if let Some(ref base_cmd) = base_cmd_opt {
+                    if !tokens_before_raw.is_empty() {
+                        if let Some((sub_cands, authoritative)) =
+                            get_cli_subcommand_completions(base_cmd, prior_sub_words, &clean_token, Some(sess))
+                        {
+                            if !sub_cands.is_empty() || authoritative {
+                                return TabCompletionResult {
+                                    token: raw_token.to_string(),
+                                    replace_start,
+                                    replace_end: cursor,
+                                    candidates: sub_cands,
+                                };
+                            }
+                        }
+                    }
+                }
+
+                // 1.3 Remote path completion via channel (supports ~/, ~user/, dotfiles, spaces, and relative/absolute paths)
                 if let Some(ref host) = sess.host {
+                    if clean_token == "~" {
+                        return TabCompletionResult {
+                            token: raw_token.to_string(),
+                            replace_start,
+                            replace_end: cursor,
+                            candidates: vec!["~/".to_string()],
+                        };
+                    }
+
                     let cache_key = format!("{}:path:{}:{}", host, remote_cwd_str, clean_token);
                     let mut cached_result: Option<Vec<String>> = None;
 
                     if let Ok(guard) = REMOTE_TAB_CACHE.lock() {
                         if let Some(ref map) = *guard {
                             if let Some((items, instant)) = map.get(&cache_key) {
-                                if instant.elapsed() < Duration::from_secs(30) {
+                                if instant.elapsed() < Duration::from_secs(3) {
                                     cached_result = Some(items.clone());
                                 }
                             }
@@ -927,29 +1513,99 @@ pub fn complete_input(
                         };
                     }
 
-                    let probe_cmd = if clean_token.is_empty() {
-                        "ls -1 -a -p 2>/dev/null | grep -v '^\\./$' | grep -v '^\\.\\./$' | head -n 80".to_string()
-                    } else if clean_token.ends_with('/') {
-                        format!(
-                            "ls -1 -a -p '{0}' 2>/dev/null | grep -v '^\\./$' | grep -v '^\\.\\./$' | sed 's|^|{0}|' | head -n 80",
-                            clean_token
-                        )
+                    // Split into (display_dir_prefix, file_prefix) and build a tilde-safe shell directory expression.
+                    // Never single-quote a leading `~`, because POSIX shells do not perform tilde expansion inside quotes.
+                    let (display_dir_prefix, file_prefix) = if let Some(slash_idx) = clean_token.rfind('/') {
+                        (&clean_token[..=slash_idx], &clean_token[slash_idx + 1..])
                     } else {
-                        format!(
-                            "ls -1 -d -p '{0}'* 2>/dev/null || compgen -f -- '{0}' 2>/dev/null | head -n 80",
-                            clean_token
-                        )
+                        ("", clean_token.as_str())
                     };
 
+                    let resolved_shell_dir = if display_dir_prefix.is_empty() {
+                        ".".to_string()
+                    } else if display_dir_prefix == "~/" {
+                        "\"$HOME\"/".to_string()
+                    } else if let Some(sub_path) = display_dir_prefix.strip_prefix("~/") {
+                        format!("\"$HOME\"/'{}'", sub_path.replace('\'', "'\\''"))
+                    } else if let Some(after_tilde) = display_dir_prefix.strip_prefix('~') {
+                        if let Some(first_slash) = after_tilde.find('/') {
+                            let uname = &after_tilde[..first_slash];
+                            let rest_sub = &after_tilde[first_slash + 1..];
+                            if !uname.is_empty()
+                                && uname
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                            {
+                                if rest_sub.is_empty() {
+                                    format!("~{}/", uname)
+                                } else {
+                                    format!("~{}/'{}'", uname, rest_sub.replace('\'', "'\\''"))
+                                }
+                            } else {
+                                format!("'{}'", display_dir_prefix.replace('\'', "'\\''"))
+                            }
+                        } else {
+                            format!("'{}'", display_dir_prefix.replace('\'', "'\\''"))
+                        }
+                    } else {
+                        format!("'{}'", display_dir_prefix.replace('\'', "'\\''"))
+                    };
+
+                    let probe_cmd = format!("ls -1 -a -p {} 2>/dev/null", resolved_shell_dir);
+
                     if let Ok(stdout) = crate::remote::run_ssh_quick_probe(sess, &probe_cmd, Some(&remote_cwd_str)) {
-                        let mut candidates: Vec<String> = stdout
+                        let raw_entries: Vec<String> = stdout
                             .lines()
                             .map(|l| l.trim().to_string())
-                            .filter(|l| !l.is_empty() && l != "." && l != ".." && !l.contains("__AITERMINAL_"))
+                            .filter(|l| {
+                                !l.is_empty()
+                                    && l != "."
+                                    && l != "./"
+                                    && l != ".."
+                                    && l != "../"
+                                    && !l.contains("__AITERMINAL_")
+                            })
+                            .collect();
+
+                        let mut matched: Vec<String> = if file_prefix.is_empty() {
+                            // Standard POSIX Bash behavior: hide `.dotfiles` on empty prefix unless directory has only dotfiles
+                            let non_hidden: Vec<String> = raw_entries
+                                .iter()
+                                .filter(|e| !e.starts_with('.'))
+                                .cloned()
+                                .collect();
+                            if !non_hidden.is_empty() {
+                                non_hidden
+                            } else {
+                                raw_entries
+                            }
+                        } else {
+                            let exact: Vec<String> = raw_entries
+                                .iter()
+                                .filter(|e| e.starts_with(file_prefix))
+                                .cloned()
+                                .collect();
+                            if !exact.is_empty() {
+                                exact
+                            } else {
+                                let fp_lower = file_prefix.to_lowercase();
+                                raw_entries
+                                    .into_iter()
+                                    .filter(|e| e.to_lowercase().starts_with(&fp_lower))
+                                    .collect()
+                            }
+                        };
+
+                        let mut candidates: Vec<String> = matched
+                            .drain(..)
+                            .map(|entry| format!("{}{}", display_dir_prefix, entry))
                             .collect();
 
                         candidates.sort();
                         candidates.dedup();
+                        if candidates.len() > 80 {
+                            candidates.truncate(80);
+                        }
 
                         if !candidates.is_empty() {
                             if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
@@ -963,6 +1619,62 @@ pub fn complete_input(
                                 replace_end: cursor,
                                 candidates,
                             };
+                        }
+
+                        // 1.4 Universal fallback for unlisted CLI tools: if completing the 1st argument with a non-path prefix
+                        // and no file matched in $PWD, dynamically parse subcommands from `<base_cmd> --help` (cached 600s)!
+                        if prior_sub_words.is_empty()
+                            && !clean_token.is_empty()
+                            && !clean_token.contains('/')
+                            && !clean_token.starts_with('.')
+                        {
+                            if let Some(ref base_cmd) = base_cmd_opt {
+                                if base_cmd
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                                {
+                                    let sub_cache_key = format!("{}:helpsubs:{}", host, base_cmd);
+                                    let mut help_subs: Option<Vec<String>> = None;
+                                    if let Ok(guard) = REMOTE_TAB_CACHE.lock() {
+                                        if let Some(ref map) = *guard {
+                                            if let Some((items, instant)) = map.get(&sub_cache_key) {
+                                                if instant.elapsed() < Duration::from_secs(600) {
+                                                    help_subs = Some(items.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if help_subs.is_none() {
+                                        let help_probe = format!(
+                                            "LC_ALL=C {} --help 2>&1; LC_ALL=C {} -h 2>&1",
+                                            base_cmd, base_cmd
+                                        );
+                                        if let Ok(help_out) = crate::remote::run_ssh_quick_probe(sess, &help_probe, None) {
+                                            let parsed = extract_subcommands_from_help_text(&help_out);
+                                            if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
+                                                let map = guard.get_or_insert_with(HashMap::new);
+                                                map.insert(sub_cache_key, (parsed.clone(), Instant::now()));
+                                            }
+                                            help_subs = Some(parsed);
+                                        }
+                                    }
+                                    if let Some(subs) = help_subs {
+                                        let tok_low = clean_token.to_ascii_lowercase();
+                                        let filtered: Vec<String> = subs
+                                            .into_iter()
+                                            .filter(|s| s.to_ascii_lowercase().starts_with(&tok_low))
+                                            .collect();
+                                        if !filtered.is_empty() {
+                                            return TabCompletionResult {
+                                                token: raw_token.to_string(),
+                                                replace_start,
+                                                replace_end: cursor,
+                                                candidates: filtered,
+                                            };
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1041,6 +1753,25 @@ pub fn complete_input(
                         replace_start,
                         replace_end: cursor,
                         candidates,
+                    };
+                }
+            }
+        }
+    }
+
+    // 2.6 Local CLI subcommand completion (`git`, `docker`, `kubectl`, `cargo`, `npm`, `ip`, etc.)
+    if !raw_token.starts_with('-') && !tokens_before_raw.is_empty() {
+        if let Some(ref base_cmd) = base_cmd_opt {
+            let clean_local_tok = raw_token.trim_matches('\'').trim_matches('"');
+            if let Some((sub_cands, _)) =
+                get_cli_subcommand_completions(base_cmd, prior_sub_words, clean_local_tok, None)
+            {
+                if !sub_cands.is_empty() {
+                    return TabCompletionResult {
+                        token: raw_token.to_string(),
+                        replace_start,
+                        replace_end: cursor,
+                        candidates: sub_cands,
                     };
                 }
             }

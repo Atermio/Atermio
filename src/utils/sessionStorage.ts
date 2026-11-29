@@ -195,6 +195,7 @@ export function getSavedSessions(): SavedSession[] {
         return parsed.map((s: SavedSession) => ({
           ...s,
           password: s.password ? decryptSecret(s.password) : undefined,
+          jumpHostPassword: s.jumpHostPassword ? decryptSecret(s.jumpHostPassword) : undefined,
         }));
       }
     }
@@ -210,6 +211,7 @@ export function saveAllSessions(sessions: SavedSession[]): void {
     const secured = sessions.map((s) => ({
       ...s,
       password: s.password ? encryptSecret(s.password) : undefined,
+      jumpHostPassword: s.jumpHostPassword ? encryptSecret(s.jumpHostPassword) : undefined,
     }));
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(secured));
   } catch (err) {

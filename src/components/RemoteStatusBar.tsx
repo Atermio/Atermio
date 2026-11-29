@@ -310,6 +310,9 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         data_bits: null,
         stop_bits: null,
         parity: null,
+        ssh_algorithms: curSession.sshAlgorithms || 'legacy',
+        x11_forwarding: Boolean(curSession.x11Forwarding),
+        x11_display: curSession.x11Display || null,
       } : null;
 
       const res = await invoke<SystemMetrics>('get_session_system_metrics', {

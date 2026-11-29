@@ -332,4 +332,11 @@ pre, code, .font-mono {
   animation: terminal-cursor-blink 1s steps(1, start) infinite !important;
 }
 
+/* Hide native Edge / WebView2 password reveal and clear controls to prevent duplicate eye icons */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
+
+
 

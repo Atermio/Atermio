@@ -2068,6 +2068,8 @@ struct PersistentSshShell {
     x11_forwarding: bool,
     x11_display: Option<String>,
     last_prompt: String,
+    last_cwd: Option<String>,
+    last_cols: Option<u16>,
 }
 
 fn resolve_effective_x11_display(x11_forwarding: bool, x11_display: Option<&str>) -> Option<String> {
@@ -2196,7 +2198,7 @@ fn spawn_ssh_child_process(
         "-o",
         "TCPKeepAlive=yes",
         "-o",
-        "IPQoS=throughput",
+        "IPQoS=lowdelay",
         "-o",
         "CheckHostIP=no",
         "-o",
@@ -2359,72 +2361,159 @@ fn spawn_persistent_ssh_shell(
         let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
         let line_tx_out = line_tx.clone();
 
+        let (raw_tx, raw_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
             use std::io::Read;
-            let mut reader = std::io::BufReader::new(stdout);
+            let mut reader = stdout;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if raw_tx.send(chunk[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let mut byte = [0u8; 1];
             let mut pending_cr = false;
-            while let Ok(1) = reader.read(&mut byte) {
-                let b = byte[0];
-                if b == b'\n' {
-                    if pending_cr && buf.is_empty() {
-                        pending_cr = false;
-                        // Commit preceding CR line as a finalized CRLF line
-                        if line_tx_out.send("\n".to_string()).is_err() {
-                            break;
-                        }
-                    } else {
-                        pending_cr = false;
-                        if !buf.is_empty() {
-                            let l = String::from_utf8_lossy(&buf).to_string();
-                            buf.clear();
-                            if line_tx_out.send(l).is_err() {
-                                break;
+            let mut just_flushed_prompt = false;
+            loop {
+                match raw_rx.recv_timeout(Duration::from_millis(120)) {
+                    Ok(bytes) => {
+                        for b in bytes {
+                            if just_flushed_prompt {
+                                just_flushed_prompt = false;
+                                if b == b' ' {
+                                    continue;
+                                }
+                            }
+                            if b == b'\n' {
+                                if pending_cr && buf.is_empty() {
+                                    pending_cr = false;
+                                    // Commit preceding CR line as a finalized CRLF line
+                                    if line_tx_out.send("\n".to_string()).is_err() {
+                                        return;
+                                    }
+                                } else {
+                                    pending_cr = false;
+                                    if !buf.is_empty() {
+                                        let l = String::from_utf8_lossy(&buf).to_string();
+                                        buf.clear();
+                                        if line_tx_out.send(l).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            } else if b == b'\r' {
+                                if !buf.is_empty() {
+                                    let l = String::from_utf8_lossy(&buf).to_string();
+                                    buf.clear();
+                                    pending_cr = true;
+                                    // Prefix standalone carriage-return updates with "\r" so UI overwrites in-place
+                                    if line_tx_out.send(format!("\r{}", l)).is_err() {
+                                        return;
+                                    }
+                                } else {
+                                    pending_cr = true;
+                                }
+                            } else {
+                                if pending_cr {
+                                    pending_cr = false;
+                                }
+                                buf.push(b);
+                                // Instant 0ms flush for well-known interactive prompts without trailing '\n'
+                                let ends_cjk_punct =
+                                    buf.ends_with("：".as_bytes()) || buf.ends_with("？".as_bytes());
+                                if (b == b':' || b == b'?' || b == b' ' || ends_cjk_punct) && buf.len() >= 5 {
+                                    let lower = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                                    let trimmed_l = lower.trim_end();
+                                    let is_prompt = trimmed_l.ends_with("[y/n]:")
+                                        || trimmed_l.ends_with("[y/n]?")
+                                        || trimmed_l.ends_with("[y/d/n]:")
+                                        || trimmed_l.ends_with("(y/n):")
+                                        || trimmed_l.ends_with("(y/n)?")
+                                        || trimmed_l.ends_with("[yes/no]:")
+                                        || trimmed_l.ends_with("(yes/no)?")
+                                        || trimmed_l.ends_with("(yes/no/[fingerprint])?")
+                                        || trimmed_l.ends_with("password:")
+                                        || trimmed_l.ends_with("password：")
+                                        || trimmed_l.ends_with("passphrase:")
+                                        || trimmed_l.ends_with("passphrase：")
+                                        || trimmed_l.ends_with("passcode:")
+                                        || trimmed_l.ends_with("verify:")
+                                        || trimmed_l.ends_with("username:")
+                                        || trimmed_l.ends_with("login:")
+                                        || trimmed_l.ends_with("密码:")
+                                        || trimmed_l.ends_with("密码：")
+                                        || trimmed_l.ends_with("口令:")
+                                        || trimmed_l.ends_with("口令：")
+                                        || trimmed_l.ends_with("continue?")
+                                        || trimmed_l.ends_with("overwrite?")
+                                        || trimmed_l.ends_with("proceed?")
+                                        || trimmed_l.ends_with("again:")
+                                        || trimmed_l.ends_with("again：")
+                                        || ((trimmed_l.ends_with(':') || trimmed_l.ends_with('：'))
+                                            && trimmed_l.len() <= 120
+                                            && (trimmed_l.contains("password")
+                                                || trimmed_l.contains("passphrase")
+                                                || trimmed_l.contains("密码")
+                                                || trimmed_l.contains("enter file")
+                                                || trimmed_l.contains("save the key")
+                                                || trimmed_l.contains("type 'yes'")
+                                                || trimmed_l.ends_with("[]:")))
+                                        || (trimmed_l.ends_with('?')
+                                            && (trimmed_l.starts_with("rm:")
+                                                || trimmed_l.starts_with("cp:")
+                                                || trimmed_l.starts_with("mv:")))
+                                        || (b == b' '
+                                            && (lower.ends_with("[y/n] ")
+                                                || lower.ends_with("[y/d/n] ")
+                                                || lower.ends_with("(y/n) ")
+                                                || lower.ends_with("[yes/no] ")));
+                                    if is_prompt {
+                                        let l = String::from_utf8_lossy(&buf).to_string();
+                                        buf.clear();
+                                        just_flushed_prompt = b != b' ';
+                                        if line_tx_out.send(format!("\x1e{}", l)).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                } else if b == b'\r' {
-                    if !buf.is_empty() {
-                        let l = String::from_utf8_lossy(&buf).to_string();
-                        buf.clear();
-                        pending_cr = true;
-                        // Prefix standalone carriage-return updates with "\r" so UI overwrites in-place
-                        if line_tx_out.send(format!("\r{}", l)).is_err() {
-                            break;
-                        }
-                    } else {
-                        pending_cr = true;
-                    }
-                } else {
-                    if pending_cr {
-                        pending_cr = false;
-                    }
-                    buf.push(b);
-                    // Flush interactive confirmation / password prompts immediately even before '\n' arrives
-                    // so commands like `dnf install xclock` (`Is this ok [y/N]: `) prompt inline without stalling.
-                    if (b == b':' || b == b'?' || b == b' ') && buf.len() >= 5 {
-                        let lower = String::from_utf8_lossy(&buf).to_ascii_lowercase();
-                        let trimmed_l = lower.trim_end();
-                        let is_prompt = trimmed_l.ends_with("[y/n]:")
-                            || trimmed_l.ends_with("[y/n]?")
-                            || trimmed_l.ends_with("[y/d/n]:")
-                            || trimmed_l.ends_with("(y/n):")
-                            || trimmed_l.ends_with("(y/n)?")
-                            || trimmed_l.ends_with("[yes/no]:")
-                            || trimmed_l.ends_with("(yes/no)?")
-                            || trimmed_l.ends_with("password:")
-                            || trimmed_l.ends_with("passphrase:")
-                            || trimmed_l.ends_with("continue?")
-                            || (b == b' ' && (lower.ends_with("[y/n] ") || lower.ends_with("[y/d/n] ")));
-                        if is_prompt {
-                            let l = String::from_utf8_lossy(&buf).to_string();
-                            buf.clear();
-                            if line_tx_out.send(l).is_err() {
-                                break;
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Universal idle-prompt flush: if remote process paused >= 120ms on an unterminated
+                        // short line ending in prompt punctuation (e.g. `请输入端口号：` or `Enter token> `),
+                        // flush it immediately with the \x1e live-prompt sentinel so arbitrary unlisted scripts work inline!
+                        if !buf.is_empty() && buf.len() <= 240 {
+                            let s = String::from_utf8_lossy(&buf).to_string();
+                            let trimmed = s.trim_end();
+                            let looks_like_prompt = !trimmed.is_empty()
+                                && !trimmed.contains("__AITERMINAL_")
+                                && (trimmed.ends_with(':')
+                                    || trimmed.ends_with('：')
+                                    || trimmed.ends_with('?')
+                                    || trimmed.ends_with('？')
+                                    || trimmed.ends_with('>')
+                                    || trimmed.ends_with(']')
+                                    || trimmed.ends_with(')'));
+                            if looks_like_prompt {
+                                let last_was_space = s.ends_with(' ');
+                                buf.clear();
+                                just_flushed_prompt = !last_was_space;
+                                if line_tx_out.send(format!("\x1e{}", s)).is_err() {
+                                    return;
+                                }
                             }
                         }
                     }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
             if !buf.is_empty() {
@@ -2523,7 +2612,7 @@ fn spawn_persistent_ssh_shell(
             "}\n",
         );
         let init_script = format!(
-            "shopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1 ANSIBLE_FORCE_COLOR=1\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
+            "exec 2>&1\nshopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1 ANSIBLE_FORCE_COLOR=1\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
             bg_job_helpers, cd_init
         );
         let _ = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush());
@@ -2602,6 +2691,14 @@ fn spawn_persistent_ssh_shell(
                 x11_forwarding,
                 x11_display: resolve_effective_x11_display(x11_forwarding, x11_display),
                 last_prompt: String::new(),
+                last_cwd: Some(
+                    initial_cwd
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("~")
+                        .to_string(),
+                ),
+                last_cols: None,
             });
         }
 
@@ -2811,6 +2908,8 @@ fn spawn_persistent_ssh_shell(
             x11_forwarding,
             x11_display: resolve_effective_x11_display(x11_forwarding, x11_display),
             last_prompt: sw_last_prompt,
+            last_cwd: None,
+            last_cols: None,
         });
     }
 
@@ -2914,12 +3013,341 @@ fn is_inline_progress_command(cmd: &str) -> bool {
     false
 }
 
-/// Detects commands that may prompt for interactive inline confirmation (`[y/N]`, `[Y/n]`, password)
-/// and therefore need a live stdin FIFO instead of `</dev/null` so they never abort with EOF.
-fn needs_inline_stdin_fifo(cmd: &str) -> bool {
-    if is_inline_progress_command(cmd) {
+/// Runtime self-learning cache of unlisted commands discovered to require `/dev/tty` (via `script -qefc`)
+static DYNAMIC_INLINE_PTY_COMMANDS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn extract_base_binary_name(cmd: &str) -> Option<String> {
+    let mut parts = cmd.trim().split_whitespace();
+    let mut prog = parts.next()?;
+    while matches!(prog, "sudo" | "env" | "time" | "nice" | "ionice" | "nohup") || prog.contains('=') {
+        prog = parts.next()?;
+    }
+    let lower = prog.rsplit('/').next().unwrap_or(prog).to_ascii_lowercase();
+    if lower.is_empty() {
+        None
+    } else {
+        Some(lower)
+    }
+}
+
+fn is_dynamically_learned_inline_pty(cmd: &str) -> bool {
+    if let Some(bin) = extract_base_binary_name(cmd) {
+        if let Ok(guard) = DYNAMIC_INLINE_PTY_COMMANDS.lock() {
+            if let Some(ref set) = *guard {
+                return set.contains(&bin);
+            }
+        }
+    }
+    false
+}
+
+fn remember_dynamic_inline_pty(cmd: &str) {
+    if let Some(bin) = extract_base_binary_name(cmd) {
+        if !is_trivial_no_stdin_command(&bin) {
+            if let Ok(mut guard) = DYNAMIC_INLINE_PTY_COMMANDS.lock() {
+                guard
+                    .get_or_insert_with(std::collections::HashSet::new)
+                    .insert(bin);
+            }
+        }
+    }
+}
+
+/// Pure query / builtin utilities that never read interactive stdin, so we skip `mkfifo` overhead for them.
+fn is_trivial_no_stdin_command(lower_bin: &str) -> bool {
+    matches!(
+        lower_bin,
+        "cd" | "pwd"
+            | "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | "export"
+            | "unset"
+            | "alias"
+            | "unalias"
+            | "history"
+            | "type"
+            | "which"
+            | "whereis"
+            | "ls"
+            | "ll"
+            | "la"
+            | "dir"
+            | "df"
+            | "du"
+            | "free"
+            | "ps"
+            | "uname"
+            | "uptime"
+            | "whoami"
+            | "id"
+            | "groups"
+            | "w"
+            | "who"
+            | "last"
+            | "hostname"
+            | "date"
+            | "cal"
+            | "env"
+            | "printenv"
+            | "dmesg"
+            | "lsblk"
+            | "lscpu"
+            | "ip"
+            | "ifconfig"
+            | "ss"
+            | "netstat"
+            | "route"
+            | "ping"
+            | "traceroute"
+            | "dig"
+            | "nslookup"
+            | "mkdir"
+            | "rmdir"
+            | "touch"
+            | "chmod"
+            | "chown"
+            | "ln"
+            | "stat"
+            | "file"
+            | "wc"
+            | "head"
+            | "tail"
+            | "cat"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "find"
+            | "locate"
+            | "systemctl"
+            | "journalctl"
+            | "kill"
+            | "pkill"
+            | "killall"
+            | "sleep"
+    )
+}
+
+/// Inspects a short-lived non-PTY command's output to detect whether an unlisted binary aborted
+/// immediately because it tried to read `/dev/tty` or hit EOF on an interactive prompt.
+fn should_auto_retry_inline_pty(cmd: &str, lines: &[String], exit_code: i32, elapsed: Duration) -> bool {
+    let raw = cmd.trim();
+    if raw.is_empty()
+        || raw.contains('\n')
+        || raw.contains('|')
+        || raw.contains('>')
+        || raw.contains('<')
+        || raw.contains("&&")
+        || raw.contains(';')
+        || raw.ends_with('&')
+    {
+        return false;
+    }
+    if elapsed > Duration::from_millis(2500) || lines.is_empty() || lines.len() > 8 {
+        return false;
+    }
+    if let Some(bin) = extract_base_binary_name(raw) {
+        if is_trivial_no_stdin_command(&bin) {
+            return false;
+        }
+    }
+    let joined = lines.join("\n");
+    let lower = joined.to_ascii_lowercase();
+    let explicit_tty_err = lower.contains("cannot open /dev/tty")
+        || lower.contains("no tty present")
+        || lower.contains("a terminal is required to read the password")
+        || lower.contains("inappropriate ioctl for device")
+        || lower.contains("stdin is not a tty")
+        || lower.contains("the input device is not a tty")
+        || lower.contains("must be run from a terminal")
+        || lower.contains("must be run in a terminal")
+        || lower.contains("tcgetattr");
+    if explicit_tty_err {
         return true;
     }
+    if let Some(last) = lines.iter().rev().find(|l| !l.trim().is_empty()) {
+        let lt = last.trim().to_ascii_lowercase();
+        let is_unanswered_prompt = lt == "password:"
+            || lt == "verify:"
+            || lt == "passphrase:"
+            || lt == "密码:"
+            || lt == "密码："
+            || lt.ends_with("[y/n]:")
+            || lt.ends_with("[y/n]?")
+            || lt.ends_with("(y/n)?")
+            || lt.ends_with("[yes/no]:")
+            || lt.ends_with("(yes/no)?")
+            || lt.ends_with("username:")
+            || lt.ends_with("login:")
+            || ((lt.ends_with(':') || lt.ends_with('：'))
+                && lt.len() <= 80
+                && (lt.ends_with("password:")
+                    || lt.ends_with("password：")
+                    || lt.ends_with("passphrase:")
+                    || lt.ends_with("passphrase：")
+                    || lt.ends_with("密码:")
+                    || lt.ends_with("密码：")
+                    || lt.ends_with("口令:")
+                    || lt.ends_with("口令：")))
+            || (exit_code != 0
+                && lt.len() <= 80
+                && !lt.starts_with("error")
+                && !lt.contains("no such file")
+                && !lt.contains("not found")
+                && !lt.contains("permission denied")
+                && (lt.ends_with("continue?") || lt.ends_with("overwrite?") || lt.ends_with("proceed?")));
+        if is_unanswered_prompt {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects line-oriented interactive password / setup / confirmation tools that read from
+/// `/dev/tty` or `getpass()` (e.g. `vncpasswd`, `passwd`, `smbpasswd`, `htpasswd`, `ssh-keygen`,
+/// `ssh-copy-id`, `adduser`, `docker login`) so they run inside an inline PTY (`script -qefc`)
+/// with a live stdin FIFO right in place — zero screen jump!
+fn needs_inline_tty_prompt(cmd: &str) -> bool {
+    let raw = cmd.trim();
+    if raw.is_empty()
+        || raw.contains('\n')
+        || raw.ends_with('&')
+        || raw.contains('|')
+        || raw.contains('<')
+    {
+        return false;
+    }
+    if is_dynamically_learned_inline_pty(raw) {
+        return true;
+    }
+    let mut parts = raw.split_whitespace();
+    let mut prog = match parts.next() {
+        Some(p) => p,
+        None => return false,
+    };
+    while matches!(prog, "sudo" | "env" | "time" | "nice" | "ionice" | "nohup") || prog.contains('=') {
+        prog = match parts.next() {
+            Some(p) => p,
+            None => return false,
+        };
+    }
+    let lower = prog.rsplit('/').next().unwrap_or(prog).to_ascii_lowercase();
+    let rest: Vec<&str> = parts.collect();
+    if rest
+        .iter()
+        .any(|&t| matches!(t, "-h" | "--help" | "-V" | "--version"))
+    {
+        return false;
+    }
+    let sub = rest
+        .iter()
+        .copied()
+        .find(|t| !t.starts_with('-'))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Password utilities (*passwd except batch-only chpasswd/mkpasswd/makepasswd)
+    if lower.ends_with("passwd") && !matches!(lower.as_str(), "chpasswd" | "mkpasswd" | "makepasswd") {
+        if lower == "vncpasswd" || lower.ends_with("vncpasswd") {
+            return !rest.iter().any(|&t| matches!(t, "-f" | "--filter"));
+        }
+        if matches!(lower.as_str(), "htpasswd" | "mosquitto_passwd") {
+            return !rest
+                .iter()
+                .any(|t| *t == "--batch" || (t.starts_with('-') && !t.starts_with("--") && (t.contains('b') || t.contains('i') || t.contains('D'))));
+        }
+        if lower == "smbpasswd" {
+            return !rest
+                .iter()
+                .any(|t| *t == "--stdin" || (t.starts_with('-') && !t.starts_with("--") && (t.contains('s') || t.contains('d') || t.contains('e'))));
+        }
+        if lower == "passwd" {
+            return !rest.iter().any(|&t| {
+                matches!(
+                    t,
+                    "--stdin" | "-S" | "--status" | "-d" | "--delete" | "-l" | "--lock" | "-u" | "--unlock" | "-e" | "--expire"
+                )
+            });
+        }
+        return !rest
+            .iter()
+            .any(|&t| matches!(t, "--stdin" | "--batch" | "--non-interactive" | "-f"));
+    }
+
+    // Local executable scripts (`./install.sh`, `./setup`) frequently prompt via `read` or `getpass`
+    if prog.starts_with("./") {
+        return true;
+    }
+
+    match lower.as_str() {
+        "vncserver" => !rest
+            .iter()
+            .any(|&t| matches!(t, "-list" | "-kill" | "-version" | "--version")),
+        "sh" | "bash" | "zsh" | "python" | "python3" => {
+            !sub.is_empty()
+                && !rest
+                    .iter()
+                    .any(|&t| matches!(t, "-c" | "-m" | "-e" | "-n"))
+        }
+        "x11vnc" => {
+            if let Some(pos) = rest.iter().position(|t| t.eq_ignore_ascii_case("-storepasswd")) {
+                let after = rest[pos + 1..]
+                    .iter()
+                    .take_while(|t| !t.starts_with('-'))
+                    .count();
+                after < 2
+            } else {
+                false
+            }
+        }
+        "ssh-copy-id" | "kinit" | "keytool" => true,
+        "ssh-keygen" => !rest.iter().any(|t| {
+            t.starts_with('-')
+                && !t.starts_with("--")
+                && t[1..]
+                    .chars()
+                    .any(|c| matches!(c, 'R' | 'F' | 'H' | 'B' | 'l' | 'i' | 'e' | 'y' | 'Q' | 'M' | 'T' | 'N'))
+        }),
+        "mysql_secure_installation" | "mariadb-secure-installation" => {
+            !rest.iter().any(|&t| matches!(t, "--non-interactive" | "--noninteractive"))
+        }
+        "adduser" => !rest
+            .iter()
+            .any(|&t| matches!(t, "--disabled-password" | "--disabled-login" | "--gecos")),
+        "chsh" | "chfn" => !rest
+            .iter()
+            .any(|t| matches!(*t, "--shell" | "--list-shells") || (t.starts_with('-') && !t.starts_with("--") && t[1..].chars().any(|c| matches!(c, 's' | 'l' | 'f' | 'r' | 'w' | 'h' | 'o')))),
+        "certbot" => !rest
+            .iter()
+            .any(|&t| matches!(t, "-n" | "--non-interactive" | "--noninteractive")),
+        "gpg" | "gpg2" => rest.iter().any(|&t| {
+            matches!(
+                t,
+                "--gen-key" | "--full-generate-key" | "--quick-generate-key" | "--edit-key" | "--passwd" | "-c" | "--symmetric" | "-d" | "--decrypt"
+            )
+        }) && !rest.iter().any(|&t| matches!(t, "--batch" | "--passphrase" | "--passphrase-fd" | "--passphrase-file")),
+        "cryptsetup" => {
+            matches!(
+                sub.as_str(),
+                "luksformat" | "open" | "luksopen" | "luksaddkey" | "lukschangekey" | "luksremovekey"
+            ) && !rest
+                .iter()
+                .any(|t| *t == "-d" || *t == "-q" || *t == "--batch-mode" || t.starts_with("--key-file"))
+        }
+        "docker" | "podman" | "nerdctl" => {
+            sub == "login"
+                && !rest
+                    .iter()
+                    .any(|t| *t == "-p" || *t == "--password" || *t == "--password-stdin" || t.starts_with("--password="))
+        }
+        "npm" | "pnpm" | "yarn" => matches!(sub.as_str(), "login" | "adduser"),
+        _ => false,
+    }
+}
+
+/// Detects interactive file confirmation flags (`rm -i`, `cp -i`, `mv -i`).
+fn is_interactive_file_op(cmd: &str) -> bool {
     let raw = cmd.trim();
     if raw.is_empty() || raw.contains('\n') || raw.ends_with('&') || raw.contains('|') {
         return false;
@@ -2937,11 +3365,15 @@ fn needs_inline_stdin_fifo(cmd: &str) -> bool {
     }
     let lower = prog.rsplit('/').next().unwrap_or(prog).to_ascii_lowercase();
     let rest: Vec<&str> = parts.collect();
-    match lower.as_str() {
-        "rm" | "cp" | "mv" => rest.iter().any(|t| t.starts_with('-') && t.contains('i')),
-        "ssh-keygen" | "certbot" | "keytool" | "gpg" | "gpg2" | "adduser" => true,
-        _ => false,
-    }
+    matches!(lower.as_str(), "rm" | "cp" | "mv") && rest.iter().any(|t| t.starts_with('-') && t.contains('i'))
+}
+
+/// Inline stdin FIFO + PTY pairing guard:
+/// Always pair an open stdin FIFO (`<&3 3>&-`) with an inline PTY (`script -qefc`) so `isatty(1) == 1`
+/// and libc stdout never 4KB-block-buffers a prompt into a silent deadlock!
+/// Unlisted binaries run first with `</dev/null`, fail fast on EOF, and get auto-upgraded to inline PTY + FIFO.
+fn needs_inline_stdin_fifo(cmd: &str) -> bool {
+    is_inline_progress_command(cmd) || needs_inline_tty_prompt(cmd) || is_interactive_file_op(cmd)
 }
 
 /// Extracts the inner command when a single-line shell command ends with a standalone background `&`
@@ -3064,17 +3496,13 @@ pub fn check_ssh_session_alive(session_id: &str) -> bool {
 /// Pre-warms persistent SSH command channel in background
 pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
     let session_id = sess.id.clone();
-    let desired_x11 = sess.x11_forwarding.unwrap_or(false);
-    let desired_x11_display = resolve_effective_x11_display(desired_x11, sess.x11_display.as_deref());
     {
         let guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = guard.as_ref() {
             if let Some(shell_arc) = map.get(&session_id) {
                 if let Ok(shell) = shell_arc.try_lock() {
-                    if shell.alive
-                        && shell.x11_forwarding == desired_x11
-                        && shell.x11_display == desired_x11_display
-                    {
+                    if shell.alive {
+                        // Never tear down or overwrite an already-alive command channel from background prewarm
                         return;
                     }
                 } else {
@@ -3173,24 +3601,96 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
     })
 }
 
+/// Identifies non-blocking, single-statement user commands (`ls`, `cd`, `pwd`, `ip addr`, `df -h`, etc.)
+/// that can execute directly in the persistent shell without forking a job-controlled background subshell
+/// or entering the `read -t` polling loop — cutting LAN execution latency to ~2ms in a single TCP packet!
+fn is_fast_direct_ssh_command(trimmed_cmd: &str) -> bool {
+    if trimmed_cmd.is_empty()
+        || trimmed_cmd.contains('\n')
+        || trimmed_cmd.contains('|')
+        || trimmed_cmd.contains(';')
+        || trimmed_cmd.contains("&&")
+        || trimmed_cmd.contains("||")
+        || trimmed_cmd.contains('<')
+        || trimmed_cmd.contains('$')
+        || trimmed_cmd.contains('`')
+        || trimmed_cmd.ends_with('&')
+    {
+        return false;
+    }
+    let mut parts = trimmed_cmd.split_whitespace();
+    let Some(prog) = parts.next() else {
+        return false;
+    };
+    if prog.contains('/') || prog.contains('=') {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    if rest.iter().any(|&t| {
+        matches!(
+            t,
+            "-f" | "-F" | "--follow" | "-w" | "--watch" | "-i" | "--interactive" | "monitor" | "mon"
+        )
+    }) {
+        return false;
+    }
+    let lower = prog.to_ascii_lowercase();
+    let sub = rest
+        .iter()
+        .copied()
+        .find(|t| !t.starts_with('-'))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match lower.as_str() {
+        "cd" | "pwd" | "echo" | "printf" | "true" | "false" | "export" | "unset" | "alias"
+        | "unalias" | "history" | "type" | "which" | "whereis" | "umask" | "ls" | "ll" | "la"
+        | "dir" | "df" | "free" | "uname" | "uptime" | "whoami" | "id" | "groups" | "w"
+        | "who" | "last" | "hostname" | "hostnamectl" | "timedatectl" | "localectl" | "date"
+        | "cal" | "env" | "printenv" | "lsblk" | "lscpu" | "lsmod" | "lspci" | "lsusb" | "arch"
+        | "nproc" | "ps" | "ip" | "ifconfig" | "ss" | "netstat" | "route" | "arp" | "mkdir"
+        | "rmdir" | "touch" | "chmod" | "chown" | "ln" | "stat" | "file" | "wc" | "mount"
+        | "findmnt" | "blkid" | "swapon" | "sysctl" | "ulimit" | "getent" | "realpath"
+        | "readlink" | "basename" | "dirname" | "md5sum" | "sha256sum" | "dmesg" => true,
+        "cat" | "head" | "tail" => rest.iter().any(|t| !t.starts_with('-')),
+        "systemctl" => matches!(
+            sub.as_str(),
+            "status" | "is-active" | "is-enabled" | "is-failed" | "list-units" | "list-unit-files" | "list-timers" | "list-sockets" | "show" | "cat"
+        ),
+        "docker" | "podman" => matches!(
+            sub.as_str(),
+            "ps" | "images" | "info" | "version" | "network" | "volume" | "inspect" | "stats"
+        ) && (sub != "stats" || rest.iter().any(|t| *t == "--no-stream")),
+        "git" => matches!(
+            sub.as_str(),
+            "status" | "branch" | "log" | "diff" | "show" | "remote" | "rev-parse" | "tag" | "config"
+        ),
+        _ => false,
+    }
+}
+
 /// Helper to detect and filter out leaked internal bash compound execution AST statements
 /// when an interactive PTY shell unexpectedly echoes commands.
 fn is_leaked_bash_wrapper_line(s: &str) -> bool {
     let t = s.trim();
-    if t == ">" || t == "{" || t == "}" || t == "(" || t == ")" {
+    if t == ">" || t == "{" || t == "}" || t == "} </dev/null" || t == "(" || t == ")" {
         return true;
     }
     t.starts_with("> ")
         || t.starts_with("export COLUMNS=")
+        || t.starts_with("unset COLUMNS")
         || t.starts_with("export PYTHONUNBUFFERED=")
         || t.starts_with("set -m")
         || t.starts_with("set +m")
         || t.starts_with("trap ':' INT QUIT")
+        || t.starts_with("trap ':' CHLD")
+        || t.starts_with("trap - CHLD")
         || t.starts_with("history -s ")
         || t.starts_with("__aiterm_")
         || t.starts_with("while kill -0")
         || t.starts_with("if LC_NUMERIC=C read")
+        || t.starts_with("if IFS= LC_NUMERIC=C read")
         || t.starts_with("if [ \"$__aiterm_")
+        || t.starts_with("if [ \"$PWD\" != \"$__aiterm_")
         || t.starts_with("wait $__aiterm_")
         || (t.starts_with("cd '") && t.ends_with("2>/dev/null;"))
         || t == "cd ~ 2>/dev/null;"
@@ -3215,7 +3715,7 @@ where
     let host = sess.host.as_deref().unwrap_or("127.0.0.1");
     let port = sess.port.unwrap_or(22);
 
-    for attempt in 0..2 {
+    'attempt: for attempt in 0..2 {
         // 1. Get or create persistent SSH shell for session
         let shell_arc = {
             let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3554,24 +4054,41 @@ where
             });
         }
 
-        let cd_prefix = match cwd {
-            Some(dir) if !dir.trim().is_empty() && dir.trim() != "~" => {
-                let escaped = dir.trim().replace('\'', "'\\''");
-                format!("cd '{}' 2>/dev/null;\n", escaped)
+        let is_user_cmd = execution_id.starts_with("output-");
+        let target_cwd_opt: Option<&str> = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => Some(dir),
+            None if is_user_cmd => Some("~"),
+            None => None,
+        };
+        let cd_stmt = match target_cwd_opt {
+            Some(target_dir) if shell.last_cwd.as_deref() != Some(target_dir) => {
+                if target_dir == "~" {
+                    "cd ~ 2>/dev/null;\n".to_string()
+                } else {
+                    let escaped = target_dir.replace('\'', "'\\''");
+                    format!("cd '{}' 2>/dev/null;\n", escaped)
+                }
             }
-            _ => "cd ~ 2>/dev/null;\n".to_string(),
+            _ => String::new(),
         };
-        // Sync visual column width for commands relying on COLUMNS env variable;
-        // when None (e.g. AI Copilot background commands), unset COLUMNS so ps/systemctl/journalctl never truncate horizontally
-        let cd_prefix = match term_cols {
-            Some(c) if c >= 20 => format!("export COLUMNS={} 2>/dev/null;\n{}", c, cd_prefix),
-            _ => format!("unset COLUMNS 2>/dev/null;\n{}", cd_prefix),
+        // Sync visual column width only when changed since the previous command on this shell
+        let cols_stmt = if shell.last_cols != term_cols {
+            match term_cols {
+                Some(c) if c >= 20 => format!("export COLUMNS={} 2>/dev/null;\n", c),
+                _ => "unset COLUMNS 2>/dev/null;\n".to_string(),
+            }
+        } else {
+            String::new()
         };
+        let cd_prefix = format!("{}{}", cols_stmt, cd_stmt);
+
+        // Normalize Windows CRLF / stray CR to Unix LF so pasted multiline scripts & heredocs
+        // never create ^M filenames or break heredoc terminators on remote Linux shells.
+        let normalized_command = command.replace("\r\n", "\n").replace('\r', "\n");
+        let command = normalized_command.as_str();
+        let mut force_inline_pty_retry = false;
 
         let safe_exec_tag = execution_id.replace('-', "_");
-        let meta_prefix = format!("__AITERMINAL_META_{}__", safe_exec_tag);
-        let subdone_prefix = format!("__AITERMINAL_SUBDONE_{}__", safe_exec_tag);
-        let is_user_cmd = execution_id.starts_with("output-");
         let trimmed_cmd = command.trim();
         let history_record_stmt = if is_user_cmd {
             let escaped_hist = trimmed_cmd.replace('\'', "'\\''");
@@ -3587,17 +4104,49 @@ where
             String::new()
         };
 
+        for pty_pass in 0..2 {
+        let pass_tag = if pty_pass == 0 {
+            safe_exec_tag.clone()
+        } else {
+            format!("{}_pty", safe_exec_tag)
+        };
+        let meta_prefix = format!("__AITERMINAL_META_{}__", pass_tag);
+        let subdone_prefix = format!("__AITERMINAL_SUBDONE_{}__", pass_tag);
+
         let use_inline_fifo = is_user_cmd
             && trimmed_cmd != "jobs"
             && trimmed_cmd != "jobs -l"
             && extract_trailing_background_command(trimmed_cmd).is_none()
-            && needs_inline_stdin_fifo(trimmed_cmd);
+            && (force_inline_pty_retry || needs_inline_stdin_fifo(trimmed_cmd));
 
-        let payload = if is_user_cmd && (trimmed_cmd == "jobs" || trimmed_cmd == "jobs -l") {
+        let payload = if !is_user_cmd && execution_id.starts_with("probe_") {
+            // Fast-path for lightweight internal probes (Tab completion, metrics, history):
+            // Execute directly without background subshell or read-timeout polling loop (~2ms latency).
+            format!(
+                "{{\n{}{}\n__aiterm_ec=$?\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$PWD\" \"$HOME\" \"${{HOSTNAME%%.*}}\"\n}}\n",
+                cd_prefix, command, meta_prefix
+            )
+        } else if is_user_cmd && (trimmed_cmd == "jobs" || trimmed_cmd == "jobs -l") {
             let list_arg = if trimmed_cmd == "jobs -l" { " -l" } else { "" };
             format!(
-                "{{\n{}{}{}__aiterm_list_jobs{} 2>/dev/null\nprintf \"{}\\t0\\t%s\\t%s\\t%s\\n\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
-                cd_prefix, history_record_stmt, "", list_arg, meta_prefix
+                "{{\n{}__aiterm_list_jobs{} 2>/dev/null\nprintf \"{}\\t0\\t%s\\t%s\\t%s\\n\" \"$PWD\" \"$HOME\" \"${{HOSTNAME%%.*}}\"\n{}}}\n",
+                cd_prefix, list_arg, meta_prefix, history_record_stmt
+            )
+        } else if is_user_cmd
+            && !force_inline_pty_retry
+            && !use_inline_fifo
+            && is_fast_direct_ssh_command(trimmed_cmd)
+        {
+            // Ultra-low-latency direct execution path for non-blocking commands (`ls`, `cd`, `pwd`, `ip addr`, `df -h`, etc.):
+            // Runs directly in the persistent shell with stdin redirected from `/dev/null` (so builtins like `cd`/`export`
+            // update shell state directly without forking a subshell), and flushes output + META in a single TCP burst
+            // (eliminating both `read -t` polling sleep and Windows 200ms TCP Delayed-ACK + Nagle stall!).
+            format!(
+                "{{\n{}__aiterm_reap_jobs 2>/dev/null\n{{\n{}\n}} </dev/null\n__aiterm_ec=$?\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$PWD\" \"$HOME\" \"${{HOSTNAME%%.*}}\"\n{}}}\n",
+                cd_prefix,
+                command,
+                meta_prefix,
+                if pty_pass == 0 { history_record_stmt.as_str() } else { "" }
             )
         } else if let Some(bg_inner) = if is_user_cmd {
             extract_trailing_background_command(trimmed_cmd)
@@ -3606,8 +4155,8 @@ where
         } {
             let safe_label = bg_inner.replace('|', "/").replace('\'', "'\\''");
             format!(
-                "{{\n{}{}__aiterm_reap_jobs 2>/dev/null\n__aiterm_bg_seq=$(( ${{__aiterm_bg_seq:-0}} + 1 ))\n__aiterm_jid=$__aiterm_bg_seq\n__aiterm_rcf=\"/tmp/.aiterm_bg_${{$}}_${{__aiterm_jid}}.rc\"\n__aiterm_errf=\"/tmp/.aiterm_bg_${{$}}_${{__aiterm_jid}}.err\"\nrm -f \"$__aiterm_rcf\" \"$__aiterm_errf\" 2>/dev/null\n(\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {{\n    {}\n  }}\n  __aiterm_bg_rc=$?\n  printf \"%d\" \"$__aiterm_bg_rc\" > \"$__aiterm_rcf\"\n) </dev/null >/dev/null 2>\"$__aiterm_errf\" &\n__aiterm_jpid=$!\nprintf \"[%d] %d\\n\" \"$__aiterm_jid\" \"$__aiterm_jpid\"\nsleep 0.2 2>/dev/null\nif [ -f \"$__aiterm_rcf\" ]; then\n  __aiterm_jrc=\"$(cat \"$__aiterm_rcf\" 2>/dev/null)\"\n  [ -z \"$__aiterm_jrc\" ] && __aiterm_jrc=0\n  if [ \"$__aiterm_jrc\" = \"0\" ]; then\n    printf \"[%d]+  Done                    %s\\n\" \"$__aiterm_jid\" '{}'\n  else\n    printf \"[%d]+  Exit %-18s %s\\n\" \"$__aiterm_jid\" \"$__aiterm_jrc\" '{}'\n    if [ -s \"$__aiterm_errf\" ]; then head -n 5 \"$__aiterm_errf\" 2>/dev/null; fi\n  fi\n  rm -f \"$__aiterm_rcf\" \"$__aiterm_errf\" 2>/dev/null\n  [ -z \"$__aiterm_bg_jobs\" ] && __aiterm_bg_seq=0\nelse\n  __aiterm_entry=\"${{__aiterm_jid}}|${{__aiterm_jpid}}|${{__aiterm_rcf}}|${{__aiterm_errf}}|\"\n  __aiterm_entry=\"${{__aiterm_entry}}\"'{}'\n  if [ -z \"$__aiterm_bg_jobs\" ]; then __aiterm_bg_jobs=\"$__aiterm_entry\"; else __aiterm_bg_jobs=\"${{__aiterm_bg_jobs}}\n${{__aiterm_entry}}\"; fi\nfi\nprintf \"{}\\t0\\t%s\\t%s\\t%s\\n\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
-                cd_prefix, history_record_stmt, bg_inner, safe_label, safe_label, safe_label, meta_prefix
+                "{{\n{}__aiterm_reap_jobs 2>/dev/null\n__aiterm_bg_seq=$(( ${{__aiterm_bg_seq:-0}} + 1 ))\n__aiterm_jid=$__aiterm_bg_seq\n__aiterm_rcf=\"/tmp/.aiterm_bg_${{$}}_${{__aiterm_jid}}.rc\"\n__aiterm_errf=\"/tmp/.aiterm_bg_${{$}}_${{__aiterm_jid}}.err\"\nrm -f \"$__aiterm_rcf\" \"$__aiterm_errf\" 2>/dev/null\n(\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {{\n{}\n  }}\n  __aiterm_bg_rc=$?\n  printf \"%d\" \"$__aiterm_bg_rc\" > \"$__aiterm_rcf\"\n) </dev/null >/dev/null 2>\"$__aiterm_errf\" &\n__aiterm_jpid=$!\nprintf \"[%d] %d\\n\" \"$__aiterm_jid\" \"$__aiterm_jpid\"\nsleep 0.2 2>/dev/null\nif [ -f \"$__aiterm_rcf\" ]; then\n  __aiterm_jrc=\"$(cat \"$__aiterm_rcf\" 2>/dev/null)\"\n  [ -z \"$__aiterm_jrc\" ] && __aiterm_jrc=0\n  if [ \"$__aiterm_jrc\" = \"0\" ]; then\n    printf \"[%d]+  Done                    %s\\n\" \"$__aiterm_jid\" '{}'\n  else\n    printf \"[%d]+  Exit %-18s %s\\n\" \"$__aiterm_jid\" \"$__aiterm_jrc\" '{}'\n    if [ -s \"$__aiterm_errf\" ]; then head -n 5 \"$__aiterm_errf\" 2>/dev/null; fi\n  fi\n  rm -f \"$__aiterm_rcf\" \"$__aiterm_errf\" 2>/dev/null\n  [ -z \"$__aiterm_bg_jobs\" ] && __aiterm_bg_seq=0\nelse\n  __aiterm_entry=\"${{__aiterm_jid}}|${{__aiterm_jpid}}|${{__aiterm_rcf}}|${{__aiterm_errf}}|\"\n  __aiterm_entry=\"${{__aiterm_entry}}\"'{}'\n  if [ -z \"$__aiterm_bg_jobs\" ]; then __aiterm_bg_jobs=\"$__aiterm_entry\"; else __aiterm_bg_jobs=\"${{__aiterm_bg_jobs}}\n${{__aiterm_entry}}\"; fi\nfi\nprintf \"{}\\t0\\t%s\\t%s\\t%s\\n\" \"$PWD\" \"$HOME\" \"${{HOSTNAME%%.*}}\"\n{}}}\n",
+                cd_prefix, bg_inner, safe_label, safe_label, safe_label, meta_prefix, history_record_stmt
             )
         } else {
             let reap_stmt = if is_user_cmd {
@@ -3615,51 +4164,62 @@ where
             } else {
                 ""
             };
-            let exec_body = if is_user_cmd && is_inline_progress_command(trimmed_cmd) {
+            let use_inline_pty = is_user_cmd
+                && (force_inline_pty_retry
+                    || is_inline_progress_command(trimmed_cmd)
+                    || needs_inline_tty_prompt(trimmed_cmd)
+                    || is_interactive_file_op(trimmed_cmd));
+            let exec_body = if use_inline_pty {
                 let escaped_script_cmd = trimmed_cmd.replace('\'', "'\\''");
                 format!(
-                    "if command -v script >/dev/null 2>&1 && script --version 2>&1 | grep -qi util-linux; then\n    script -qefc 'stty -echo cols '\"${{COLUMNS:-100}}\"' 2>/dev/null; {}' /dev/null\n  else\n    {{\n      {}\n    }}\n  fi",
+                    "if command -v script >/dev/null 2>&1 && script --version 2>&1 | grep -qi util-linux; then\n    script -qefc 'stty -echo cols '\"${{COLUMNS:-100}}\"' 2>/dev/null; {}' /dev/null\n  else\n    {{\n{}\n    }}\n  fi",
                     escaped_script_cmd, command
                 )
             } else {
-                format!("{{\n    {}\n  }}", command)
+                format!("{{\n{}\n}}", command)
             };
-            let (fifo_open, subshell_stdin, fifo_stdin_case, fifo_cleanup) = if use_inline_fifo {
+            let (fifo_open, subshell_stdin, fifo_stdin_case, fifo_sigint_ctrl_c, fifo_cleanup) = if use_inline_fifo {
                 (
                     format!(
                         "__aiterm_fifo=\"/tmp/.aiterm_in_${{$}}_{}\"\nrm -f \"$__aiterm_fifo\" 2>/dev/null\nmkfifo \"$__aiterm_fifo\" 2>/dev/null\nexec 3<>\"$__aiterm_fifo\"\n",
-                        safe_exec_tag
+                        pass_tag
                     ),
                     "<&3 3>&-",
                     "      *__AITERM_STDIN__:*)\n        printf '%s\\n' \"${__aiterm_ctrl#*__AITERM_STDIN__:}\" >&3 2>/dev/null\n        ;;\n",
+                    "        printf '\\003' >&3 2>/dev/null\n",
                     "exec 3>&- 2>/dev/null\nrm -f \"$__aiterm_fifo\" 2>/dev/null\n",
                 )
             } else {
-                (String::new(), "</dev/null", "", "")
+                (String::new(), "</dev/null", "", "", "")
             };
             // Key architectural design:
             // 1. Wrap in compound block { ... } so bash -s parses the entire script into AST before execution,
             //    preventing read inside while loop from consuming remaining script commands.
-            // 2. Isolate subshell stdin (either /dev/null or dedicated FIFO fd 3 for interactive [y/N] commands)
+            // 2. Isolate subshell stdin (either /dev/null or dedicated FIFO fd 3 for interactive [y/N] / password commands)
             //    so child commands cannot steal __AITERM_SIGINT__ from the parent control loop.
-            // 3. Enable set -m so subshell has independent process group without setting SIGINT to SIG_IGN,
-            //    allowing programs like ping to catch SIGINT and print summary statistics cleanly.
-            // 4. Keep the control loop alive after SIGINT so a stubborn SIGINT-trapping process can still be
-            //    terminated cleanly via __AITERM_SIGKILL__ without tearing down the persistent SSH connection.
+            // 3. Enable set -m + `trap ':' CHLD` so `SIGCHLD` interrupts `read -t` immediately when the subshell exits,
+            //    and emit SUBDONE only if `$PWD` actually changed inside the subshell to avoid 2-packet Nagle stalls!
             format!(
-                "{{\n{}{}{}{}export PYTHONUNBUFFERED=1 2>/dev/null\nset -m 2>/dev/null\n(\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {}\n  __aiterm_sub_ec=$?\n  printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$(pwd 2>/dev/null)\"\n  exit $__aiterm_sub_ec\n) {} &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  if LC_NUMERIC=C read -r -t 0.05 __aiterm_ctrl 2>/dev/null; then\n    case \"$__aiterm_ctrl\" in\n      *__AITERM_SIGINT__*)\n        __aiterm_cancelled=1\n        printf \"^C\"\n        kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n        ;;\n      *__AITERM_SIGKILL__*)\n        __aiterm_cancelled=1\n        kill -KILL -$__aiterm_subpid 2>/dev/null || pkill -KILL -P $__aiterm_subpid 2>/dev/null || kill -KILL $__aiterm_subpid 2>/dev/null\n        break\n        ;;\n{}    esac\n  fi\ndone\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\n{}if [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\n}}\n",
+                "{{\n{}{}{}__aiterm_orig_pwd=\"$PWD\"\nexport PYTHONUNBUFFERED=1 2>/dev/null\ntrap ':' CHLD 2>/dev/null\nset -m 2>/dev/null\n(\n  trap - CHLD 2>/dev/null\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {}\n  __aiterm_sub_ec=$?\n  if [ \"$PWD\" != \"$__aiterm_orig_pwd\" ]; then printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$PWD\"; fi\n  exit $__aiterm_sub_ec\n) {} &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\n__aiterm_w=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  __aiterm_t=0.025; if [ $__aiterm_w -lt 4 ]; then __aiterm_t=0.005; __aiterm_w=$((__aiterm_w + 1)); fi\n  if IFS= LC_NUMERIC=C read -r -t $__aiterm_t __aiterm_ctrl 2>/dev/null; then\n    case \"$__aiterm_ctrl\" in\n{}      *__AITERM_SIGINT__*)\n        __aiterm_cancelled=1\n        printf \"^C\"\n{}        kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n        ;;\n      *__AITERM_SIGKILL__*)\n        __aiterm_cancelled=1\n        kill -KILL -$__aiterm_subpid 2>/dev/null || pkill -KILL -P $__aiterm_subpid 2>/dev/null || kill -KILL $__aiterm_subpid 2>/dev/null\n        break\n        ;;\n    esac\n  fi\ndone\ntrap - CHLD 2>/dev/null\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\n{}if [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$PWD\" \"$HOME\" \"${{HOSTNAME%%.*}}\"\n{}}}\n",
                 cd_prefix,
-                history_record_stmt,
                 reap_stmt,
                 fifo_open,
                 exec_body,
                 subdone_prefix,
                 subshell_stdin,
                 fifo_stdin_case,
+                fifo_sigint_ctrl_c,
                 fifo_cleanup,
-                meta_prefix
+                meta_prefix,
+                if pty_pass == 0 { history_record_stmt.as_str() } else { "" }
             )
         };
+        let used_inline_pty_this_pass = is_user_cmd
+            && (force_inline_pty_retry
+                || is_inline_progress_command(trimmed_cmd)
+                || needs_inline_tty_prompt(trimmed_cmd)
+                || is_interactive_file_op(trimmed_cmd));
+        let pass_start = Instant::now();
 
         // Register interactive stdin channel for inline [y/N] confirmation / password forwarding
         struct LinuxSshInputCleanup<'a>(&'a str, bool);
@@ -3694,7 +4254,7 @@ where
                 map.remove(session_id);
             }
             if attempt == 0 {
-                continue;
+                continue 'attempt;
             }
             return Err("SSH session timed out or disconnected, please click Reconnect".to_string());
         }
@@ -3820,6 +4380,11 @@ where
                     } else if let Some(err_msg) = line.strip_prefix("__AITERMINAL_SSH_ERR__\t") {
                         clean_lines.push(err_msg.to_string());
                         on_chunk(err_msg);
+                    } else if let Some(prompt_body) = line.strip_prefix('\x1e') {
+                        // Live unterminated interactive prompt flushed from stdout reader
+                        last_clean_was_cr = false;
+                        clean_lines.push(prompt_body.to_string());
+                        on_chunk(&line);
                     } else {
                         if line == "\n" {
                             last_clean_was_cr = false;
@@ -3879,16 +4444,58 @@ where
             }
             // Transparently retry once on dead connection before initial output
             if attempt == 0 && clean_lines.is_empty() && command.trim() != "exit" {
-                continue;
+                continue 'attempt;
             }
             if command.trim() != "exit" {
                 return Err("SSH session timed out or disconnected, please click Reconnect".to_string());
             }
+            if clean_lines.last().map(|s| s.is_empty()).unwrap_or(false) {
+                clean_lines.pop();
+            }
+            return Ok(CommandOutputResult {
+                stdout: clean_lines.join("\n"),
+                stderr: if cancel_sent { "^C".to_string() } else { String::new() },
+                exit_code: if cancel_sent { 130 } else { exit_code },
+                duration_ms: start.elapsed().as_millis() as u64,
+                cwd: detected_cwd,
+                hostname: detected_hostname,
+            });
         }
 
         // Trim trailing newline from prompt delimiter
         if clean_lines.last().map(|s| s.is_empty()).unwrap_or(false) {
             clean_lines.pop();
+        }
+
+        // Dynamic self-learning & seamless in-place inline-PTY retry for unlisted `/dev/tty`-only binaries:
+        // If a single user command ran without `script -qefc`, exited immediately with an unanswered
+        // password prompt or missing-TTY error, learn it and transparently retry in-place with inline PTY!
+        if pty_pass == 0
+            && is_user_cmd
+            && !used_inline_pty_this_pass
+            && !cancel_sent
+            && !disconnected_unexpectedly
+            && should_auto_retry_inline_pty(trimmed_cmd, &clean_lines, exit_code, pass_start.elapsed())
+        {
+            remember_dynamic_inline_pty(trimmed_cmd);
+            force_inline_pty_retry = true;
+            drop(_linux_input_cleanup);
+            on_chunk("\x1f__AITERM_RESET__");
+            continue;
+        }
+
+        shell.last_cols = term_cols;
+        if let Some(ref cwd_now) = detected_cwd {
+            // Note: if a subshell changed `$PWD` (`subshell_pwd`), the parent persistent shell is still
+            // at the prior directory until the next `cd`, so only mark `last_cwd` synchronized when
+            // `$PWD` of the persistent shell itself matches `cwd_now`!
+            if subshell_pwd.is_none() {
+                shell.last_cwd = Some(cwd_now.clone());
+            } else {
+                shell.last_cwd = None;
+            }
+        } else {
+            shell.last_cwd = None;
         }
 
         return Ok(CommandOutputResult {
@@ -3899,6 +4506,7 @@ where
             cwd: detected_cwd,
             hostname: detected_hostname,
         });
+        } // end for pty_pass in 0..2
     }
 
     Err("Failed to establish persistent SSH command channel".to_string())

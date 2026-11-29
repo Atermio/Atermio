@@ -29,6 +29,8 @@ export interface Session {
   authType?: 'password' | 'key';
   keyPath?: string;
   jumpHost?: string; // Bastion / Jump host (ProxyJump or SSH Local Tunnel)
+  jumpHostAuthType?: 'password' | 'key'; // Independent SSH tunnel auth mode for RDP / VNC / SPICE
+  jumpHostPassword?: string; // Independent SSH tunnel password (encrypted at rest in sessionStorage)
   proxyCommand?: string; // OpenSSH ProxyCommand
   remoteCommand?: string; // OpenSSH RemoteCommand executed on interactive connect
   tags?: string[];

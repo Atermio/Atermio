@@ -20,6 +20,8 @@ import {
   Loader2,
   Keyboard,
   Eye,
+  EyeOff,
+  Lock,
   Usb,
   Network,
   Bot,
@@ -48,13 +50,10 @@ interface VncInitPayload {
   via_tunnel: boolean;
 }
 
-type VncRectOp =
-  | { op: 'raw'; x: number; y: number; w: number; h: number; rgba_base64: string }
-  | { op: 'copy_rect'; x: number; y: number; w: number; h: number; src_x: number; src_y: number }
-  | { op: 'resize'; w: number; h: number };
-
-interface VncFramePayload {
-  rects: VncRectOp[];
+interface VncCursorPayload {
+  data_url?: string | null;
+  hot_x: number;
+  hot_y: number;
 }
 
 interface ProtocolProbeResult {
@@ -174,16 +173,43 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const { t, lang } = useI18n();
   const { theme } = useTheme();
 
-  // VNC live canvas state
+  // VNC live canvas state (backing 1:1 framebuffer canvas + HiDPI crisp display canvas)
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const fbCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const vncContainerRef = useRef<HTMLDivElement>(null);
+  const vncViewportRef = useRef<HTMLDivElement>(null);
   const buttonMaskRef = useRef<number>(0);
+  const pendingMoveRef = useRef<{ x: number; y: number; mask: number } | null>(null);
+  const moveRafRef = useRef<number | null>(null);
+  const renderRafRef = useRef<number | null>(null);
+  const lastRequestedVncSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const [vncViewportSize, setVncViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [vncConnected, setVncConnected] = useState<boolean>(false);
   const [vncConnecting, setVncConnecting] = useState<boolean>(false);
   const [vncInfo, setVncInfo] = useState<VncInitPayload | null>(null);
+  const [vncSupportsResize, setVncSupportsResize] = useState<boolean>(false);
+  const [vncCursorCss, setVncCursorCss] = useState<string>('default');
   const [vncError, setVncError] = useState<string | null>(null);
+  const [vncNeedsPassword, setVncNeedsPassword] = useState<boolean>(false);
+  const [vncRuntimePassword, setVncRuntimePassword] = useState<string>('');
+  const vncRuntimePasswordRef = useRef<string>('');
+  const [vncShowPassword, setVncShowPassword] = useState<boolean>(false);
+  const vncPasswordInputRef = useRef<HTMLInputElement>(null);
+  // Independent runtime in-memory SSH tunnel password state (shared by VNC / RDP / SPICE)
+  const [tunnelNeedsPassword, setTunnelNeedsPassword] = useState<boolean>(false);
+  const [tunnelRuntimePassword, setTunnelRuntimePassword] = useState<string>('');
+  const tunnelRuntimePasswordRef = useRef<string>('');
+  const [tunnelShowPassword, setTunnelShowPassword] = useState<boolean>(false);
+  const [tunnelAuthError, setTunnelAuthError] = useState<string | null>(null);
+  const tunnelPasswordInputRef = useRef<HTMLInputElement>(null);
+  const pendingTunnelActionRef = useRef<
+    'vnc' | 'rdp_embedded' | 'rdp_external' | 'spice_external' | 'probe' | 'ws_bridge' | null
+  >(null);
   const [vncScaleMode, setVncScaleMode] = useState<'fit' | 'actual'>(session.vncScaling || 'fit');
+  const vncScaleModeRef = useRef<'fit' | 'actual'>(vncScaleMode);
+  vncScaleModeRef.current = vncScaleMode;
+  const vncViewportSizeRef = useRef<{ w: number; h: number }>(vncViewportSize);
+  vncViewportSizeRef.current = vncViewportSize;
   const [vncViewOnly, setVncViewOnly] = useState<boolean>(Boolean(session.vncViewOnly));
   const [clipboardBanner, setClipboardBanner] = useState<string | null>(null);
   const [rdpCapturing, setRdpCapturing] = useState<boolean>(false);
@@ -259,12 +285,207 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
 
   const onStatusRef = useRef(onUpdateSessionStatus);
   onStatusRef.current = onUpdateSessionStatus;
+  const pendingBlitRectsRef = useRef<Array<[number, number, number, number]> | null>(null);
 
-  // Connect Pure-Rust VNC RFB session
-  const connectVnc = useCallback(async () => {
+  // Blit 1:1 offscreen VNC framebuffer to HiDPI physical-pixel display canvas for maximum sharpness.
+  // When 1:1 physical pixel mapping is active and only dirty sub-rectangles changed, copy ONLY those
+  // dirty regions instead of redrawing the entire 1080p/2K display canvas every animation frame!
+  const blitVncToDisplay = useCallback(() => {
+    renderRafRef.current = null;
+    const fb = fbCanvasRef.current;
+    const display = canvasRef.current;
+    if (!fb || !display || !fb.width || !fb.height) return;
+
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const vp = vncViewportSizeRef.current;
+    let cssW = fb.width / dpr;
+    let cssH = fb.height / dpr;
+
+    if (vncScaleModeRef.current === 'fit' && vp.w > 16 && vp.h > 16) {
+      if (Math.abs(fb.width - vp.w * dpr) <= 6 && Math.abs(fb.height - vp.h * dpr) <= 6) {
+        cssW = Math.min(vp.w, fb.width / dpr);
+        cssH = Math.min(vp.h, fb.height / dpr);
+      } else {
+        const scale = Math.min(vp.w / fb.width, vp.h / fb.height);
+        cssW = Math.max(1, Math.floor(fb.width * scale));
+        cssH = Math.max(1, Math.floor(fb.height * scale));
+      }
+    }
+
+    const physW = Math.max(1, Math.round(cssW * dpr));
+    const physH = Math.max(1, Math.round(cssH * dpr));
+    const canvasResized = display.width !== physW || display.height !== physH;
+    if (canvasResized) {
+      display.width = physW;
+      display.height = physH;
+    }
+
+    const ctx = display.getContext('2d', { alpha: false });
+    if (!ctx) return;
+
+    const dirtyRects = pendingBlitRectsRef.current;
+    pendingBlitRectsRef.current = [];
+
+    const isExact1to1 = physW === fb.width && physH === fb.height;
+    ctx.imageSmoothingEnabled = !isExact1to1;
+    if (!isExact1to1 && 'imageSmoothingQuality' in ctx) {
+      ctx.imageSmoothingQuality = 'high';
+    }
+
+    if (isExact1to1 && !canvasResized && dirtyRects && dirtyRects.length > 0) {
+      for (const [rx, ry, rw, rh] of dirtyRects) {
+        if (rw > 0 && rh > 0) {
+          ctx.drawImage(fb, rx, ry, rw, rh, rx, ry, rw, rh);
+        }
+      }
+    } else {
+      ctx.drawImage(fb, 0, 0, fb.width, fb.height, 0, 0, physW, physH);
+    }
+  }, []);
+
+  const scheduleVncBlit = useCallback((fullRedraw: boolean = false) => {
+    if (fullRedraw) {
+      pendingBlitRectsRef.current = null;
+    }
+    if (renderRafRef.current === null) {
+      renderRafRef.current = requestAnimationFrame(blitVncToDisplay);
+    }
+  }, [blitVncToDisplay]);
+
+  // Re-blit crisply when scale mode or viewport size changes
+  useEffect(() => {
+    if (session.type === 'vnc' && vncConnected) {
+      scheduleVncBlit(true);
+    }
+  }, [session.type, vncConnected, vncScaleMode, vncViewportSize.w, vncViewportSize.h, scheduleVncBlit]);
+
+  // Dynamically resize remote VNC framebuffer to exact 1:1 physical viewport pixels (zero blur, zero scrollbars)
+  useEffect(() => {
+    if (session.type !== 'vnc' || !vncConnected || !vncSupportsResize || vncScaleMode !== 'fit') return;
+    if (vncViewportSize.w < 320 || vncViewportSize.h < 240) return;
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const targetW = Math.max(640, Math.min(3840, Math.floor((vncViewportSize.w * dpr) / 2) * 2));
+    const targetH = Math.max(480, Math.min(2160, Math.floor((vncViewportSize.h * dpr) / 2) * 2));
+    const curW = vncInfo?.width || 0;
+    const curH = vncInfo?.height || 0;
+    if (
+      (Math.abs(targetW - curW) <= 4 && Math.abs(targetH - curH) <= 4) ||
+      (Math.abs(targetW - lastRequestedVncSizeRef.current.w) <= 4 &&
+        Math.abs(targetH - lastRequestedVncSizeRef.current.h) <= 4)
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      lastRequestedVncSizeRef.current = { w: targetW, h: targetH };
+      invoke('vnc_set_desktop_size', {
+        sessionId: session.id,
+        width: targetW,
+        height: targetH,
+      }).catch(() => {});
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [session.id, session.type, vncConnected, vncSupportsResize, vncScaleMode, vncViewportSize.w, vncViewportSize.h, vncInfo?.width, vncInfo?.height]);
+
+  // Auto-focus runtime password input whenever VNC or SSH tunnel authentication prompt appears
+  useEffect(() => {
+    if (tunnelNeedsPassword) {
+      const id = requestAnimationFrame(() => {
+        tunnelPasswordInputRef.current?.focus();
+      });
+      return () => cancelAnimationFrame(id);
+    }
+    if (session.type === 'vnc' && vncNeedsPassword && !vncConnecting && !vncConnected) {
+      const id = requestAnimationFrame(() => {
+        vncPasswordInputRef.current?.focus();
+      });
+      return () => cancelAnimationFrame(id);
+    }
+  }, [session.type, tunnelNeedsPassword, vncNeedsPassword, vncConnecting, vncConnected]);
+
+  // Clear temporary in-memory VNC and SSH tunnel passwords when switching sessions or reconnecting fresh
+  useEffect(() => {
+    vncRuntimePasswordRef.current = '';
+    setVncRuntimePassword('');
+    setVncNeedsPassword(false);
+    setVncShowPassword(false);
+    tunnelRuntimePasswordRef.current = '';
+    setTunnelRuntimePassword('');
+    setTunnelNeedsPassword(false);
+    setTunnelShowPassword(false);
+    setTunnelAuthError(null);
+    pendingTunnelActionRef.current = null;
+  }, [session.id, session.connectNonce]);
+
+  const handleTunnelAuthError = useCallback(
+    (
+      msg: string,
+      action: 'vnc' | 'rdp_embedded' | 'rdp_external' | 'spice_external' | 'probe' | 'ws_bridge'
+    ): boolean => {
+      const isRequired = msg.includes('SSH_TUNNEL_AUTH_REQUIRED');
+      const isFailed = msg.includes('SSH_TUNNEL_AUTH_FAILED');
+      if (!isRequired && !isFailed) return false;
+      tunnelRuntimePasswordRef.current = '';
+      setTunnelRuntimePassword('');
+      setTunnelNeedsPassword(true);
+      setTunnelAuthError(
+        isFailed ? msg.replace(/^SSH_TUNNEL_AUTH_FAILED:\s*/i, '') : null
+      );
+      pendingTunnelActionRef.current = action;
+      onStatusRef.current?.(isFailed ? 'error' : 'disconnected');
+      return true;
+    },
+    []
+  );
+
+  // Connect Pure-Rust VNC RFB session (supports in-memory runtime VNC & SSH tunnel passwords)
+  const connectVnc = useCallback(async (passwordOverride?: string, tunnelPasswordOverride?: string, allowEmptyPassword: boolean = false) => {
     if (session.type !== 'vnc') return;
+
+    const effectivePassword =
+      passwordOverride !== undefined
+        ? passwordOverride
+        : vncRuntimePasswordRef.current || session.password || '';
+    const effectiveTunnelPassword =
+      tunnelPasswordOverride !== undefined
+        ? tunnelPasswordOverride
+        : tunnelRuntimePasswordRef.current || session.jumpHostPassword || '';
+
+    // Avoid sending unauthenticated probe connections to TigerVNC/Xvnc when no VNC password is
+    // saved (which increments TigerVNC's "Too many security failures" IP blacklist counter).
+    if (!effectivePassword && !allowEmptyPassword) {
+      const needsTunnelPrompt =
+        Boolean(session.jumpHost?.trim()) &&
+        !effectiveTunnelPassword &&
+        session.jumpHostAuthType !== 'key' &&
+        !session.keyPath?.trim() &&
+        tunnelPasswordOverride === undefined;
+      if (needsTunnelPrompt) {
+        setTunnelNeedsPassword(true);
+        setTunnelAuthError(null);
+        setVncNeedsPassword(false);
+        setVncError(null);
+        pendingTunnelActionRef.current = 'vnc';
+        setVncConnected(false);
+        setVncConnecting(false);
+        onStatusRef.current?.('disconnected');
+        return;
+      }
+      setTunnelNeedsPassword(false);
+      setTunnelAuthError(null);
+      setVncNeedsPassword(true);
+      setVncError(null);
+      setVncConnected(false);
+      setVncConnecting(false);
+      onStatusRef.current?.('disconnected');
+      return;
+    }
+
     setVncConnecting(true);
     setVncError(null);
+    setTunnelAuthError(null);
+    setVncSupportsResize(false);
+    setVncCursorCss('default');
+    lastRequestedVncSizeRef.current = { w: 0, h: 0 };
     setAiAdvice(null);
     onStatusRef.current?.('connecting');
 
@@ -274,96 +495,233 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           session_id: session.id,
           host: session.host || '127.0.0.1',
           port: session.port || 5900,
-          password: session.password || null,
+          password: effectivePassword ? effectivePassword : null,
           view_only: vncViewOnly,
           jump_host: session.jumpHost || null,
+          jump_host_password: effectiveTunnelPassword ? effectiveTunnelPassword : null,
           ssh_key_path: session.keyPath || null,
         },
       });
       setVncInfo(initRes);
+      setVncNeedsPassword(false);
+      setTunnelNeedsPassword(false);
       setVncConnected(true);
       onStatusRef.current?.('connected');
 
-      if (canvasRef.current) {
-        canvasRef.current.width = initRes.width;
-        canvasRef.current.height = initRes.height;
-        const ctx = canvasRef.current.getContext('2d');
-        if (ctx) {
-          ctx.fillStyle = '#0c1220';
-          ctx.fillRect(0, 0, initRes.width, initRes.height);
-        }
+      if (!fbCanvasRef.current) {
+        fbCanvasRef.current = document.createElement('canvas');
       }
+      fbCanvasRef.current.width = initRes.width;
+      fbCanvasRef.current.height = initRes.height;
+      const fbCtx = fbCanvasRef.current.getContext('2d', { alpha: false });
+      if (fbCtx) {
+        fbCtx.fillStyle = '#0c1220';
+        fbCtx.fillRect(0, 0, initRes.width, initRes.height);
+      }
+      scheduleVncBlit(true);
     } catch (err: any) {
       const msg = typeof err === 'string' ? err : err?.message || String(err);
-      setVncError(msg);
-      setVncConnected(false);
-      onStatusRef.current?.('error');
+      if (handleTunnelAuthError(msg, 'vnc')) {
+        setVncConnected(false);
+        return;
+      }
+      const isPasswordRequired = /requires a password/i.test(msg);
+      const isAuthFailed = /authentication failed/i.test(msg);
+      if (isPasswordRequired || isAuthFailed) {
+        setTunnelNeedsPassword(false);
+        setVncNeedsPassword(true);
+        vncRuntimePasswordRef.current = '';
+        setVncRuntimePassword('');
+        setVncError(isAuthFailed ? msg : null);
+        setVncConnected(false);
+        onStatusRef.current?.(isAuthFailed ? 'error' : 'disconnected');
+      } else {
+        setVncError(msg);
+        setVncConnected(false);
+        onStatusRef.current?.('error');
+      }
     } finally {
       setVncConnecting(false);
     }
-  }, [session.id, session.type, session.host, session.port, session.password, session.jumpHost, session.keyPath, vncViewOnly]);
+  }, [session.id, session.type, session.host, session.port, session.password, session.jumpHost, session.jumpHostAuthType, session.jumpHostPassword, session.keyPath, vncViewOnly, scheduleVncBlit, handleTunnelAuthError]);
 
-  // Setup VNC event listeners & lifecycle
+  // Setup VNC event listeners & lifecycle (zero-Base64 raw binary pull IPC + hardware RichCursor)
   useEffect(() => {
     if (session.type !== 'vnc') return;
     let disposed = false;
     const unlisteners: UnlistenFn[] = [];
+    let pulling = false;
+    let needsAnotherPull = false;
+
+    const pullLatestFrame = async () => {
+      if (pulling || disposed) {
+        needsAnotherPull = true;
+        return;
+      }
+      pulling = true;
+      try {
+        do {
+          needsAnotherPull = false;
+          const rawResp = await invoke<ArrayBuffer | Uint8Array | number[]>('vnc_pull_frame', {
+            sessionId: session.id,
+          });
+          if (disposed || !rawResp) break;
+          const bytes =
+            rawResp instanceof ArrayBuffer
+              ? new Uint8Array(rawResp)
+              : rawResp instanceof Uint8Array
+              ? rawResp
+              : new Uint8Array(rawResp);
+          if (bytes.byteLength < 8) break;
+
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const fbW = view.getUint16(0, true);
+          const fbH = view.getUint16(2, true);
+          const isV2 = view.getUint16(6, true) === 0x5632;
+          const flags = isV2 ? view.getUint8(4) : bytes.byteLength >= 16 ? view.getUint8(12) : 0;
+          const supportsResize = (flags & 1) !== 0;
+          const resized = (flags & 2) !== 0;
+
+          if (supportsResize) {
+            setVncSupportsResize(true);
+          }
+
+          if (!fbCanvasRef.current) {
+            fbCanvasRef.current = document.createElement('canvas');
+          }
+          const fb = fbCanvasRef.current;
+          let fbResized = false;
+          if (fbW > 0 && fbH > 0 && (fb.width !== fbW || fb.height !== fbH)) {
+            fbResized = true;
+            const oldCtx = fb.getContext('2d', { alpha: false });
+            const snap =
+              fb.width > 0 && fb.height > 0 && oldCtx ? oldCtx.getImageData(0, 0, fb.width, fb.height) : null;
+            fb.width = fbW;
+            fb.height = fbH;
+            const nextCtx = fb.getContext('2d', { alpha: false });
+            if (nextCtx) {
+              nextCtx.fillStyle = '#0c1220';
+              nextCtx.fillRect(0, 0, fbW, fbH);
+              if (snap) nextCtx.putImageData(snap, 0, 0);
+            }
+          }
+          if (resized && fbW > 0 && fbH > 0) {
+            setVncInfo((prev) =>
+              prev && (prev.width !== fbW || prev.height !== fbH) ? { ...prev, width: fbW, height: fbH } : prev
+            );
+          }
+
+          const fbCtx = fb.getContext('2d', { alpha: false });
+          if (isV2 && fbCtx) {
+            const rectCount = view.getUint8(5);
+            let offset = 8;
+            for (let r = 0; r < rectCount; r++) {
+              if (offset + 8 > bytes.byteLength) break;
+              const dx = view.getUint16(offset, true);
+              const dy = view.getUint16(offset + 2, true);
+              const dw = view.getUint16(offset + 4, true);
+              const dh = view.getUint16(offset + 6, true);
+              offset += 8;
+              const pixelBytes = dw * dh * 4;
+              if (dw > 0 && dh > 0 && offset + pixelBytes <= bytes.byteLength) {
+                const rgbaView =
+                  bytes.buffer instanceof ArrayBuffer
+                    ? new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + offset, pixelBytes)
+                    : new Uint8ClampedArray(bytes.slice(offset, offset + pixelBytes).buffer);
+                fbCtx.putImageData(new ImageData(rgbaView, dw, dh), dx, dy);
+                if (pendingBlitRectsRef.current !== null) {
+                  pendingBlitRectsRef.current.push([dx, dy, dw, dh]);
+                }
+              }
+              offset += pixelBytes;
+            }
+          } else if (!isV2 && bytes.byteLength >= 16 && fbCtx) {
+            const dx = view.getUint16(4, true);
+            const dy = view.getUint16(6, true);
+            const dw = view.getUint16(8, true);
+            const dh = view.getUint16(10, true);
+            const pixelBytes = dw * dh * 4;
+            if (dw > 0 && dh > 0 && bytes.byteLength >= 16 + pixelBytes) {
+              const rgbaView =
+                bytes.buffer instanceof ArrayBuffer
+                  ? new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + 16, pixelBytes)
+                  : new Uint8ClampedArray(bytes.slice(16, 16 + pixelBytes).buffer);
+              fbCtx.putImageData(new ImageData(rgbaView, dw, dh), dx, dy);
+              if (pendingBlitRectsRef.current !== null) {
+                pendingBlitRectsRef.current.push([dx, dy, dw, dh]);
+              }
+            }
+          }
+          scheduleVncBlit(fbResized || resized);
+        } while (needsAnotherPull && !disposed);
+      } catch {
+        // Ignore pull error on disconnect
+      } finally {
+        pulling = false;
+      }
+    };
 
     const setup = async () => {
-      const uFrame = await listen<VncFramePayload>(`vnc-frame-${session.id}`, (ev) => {
-        if (disposed) return;
-        const cvs = canvasRef.current;
-        if (!cvs) return;
-        const ctx = cvs.getContext('2d');
-        if (!ctx) return;
-
-        for (const rect of ev.payload.rects) {
-          if (rect.op === 'raw') {
-            try {
-              const bin = window.atob(rect.rgba_base64);
-              const bytes = new Uint8ClampedArray(bin.length);
-              for (let i = 0; i < bin.length; i++) {
-                bytes[i] = bin.charCodeAt(i);
-              }
-              if (bytes.length === rect.w * rect.h * 4) {
-                const imgData = new ImageData(bytes, rect.w, rect.h);
-                ctx.putImageData(imgData, rect.x, rect.y);
-              }
-            } catch {
-              // Ignore malformed chunk
-            }
-          } else if (rect.op === 'copy_rect') {
-            ctx.drawImage(cvs, rect.src_x, rect.src_y, rect.w, rect.h, rect.x, rect.y, rect.w, rect.h);
-          } else if (rect.op === 'resize') {
-            const snapshot = ctx.getImageData(0, 0, cvs.width, cvs.height);
-            cvs.width = rect.w;
-            cvs.height = rect.h;
-            ctx.putImageData(snapshot, 0, 0);
-            setVncInfo((prev) => (prev ? { ...prev, width: rect.w, height: rect.h } : prev));
+      const [uDirty, uCursor, uClip, uClosed] = await Promise.all([
+        listen(`vnc-dirty-${session.id}`, () => {
+          if (!disposed) {
+            pullLatestFrame();
           }
-        }
-      });
+        }),
+        listen<VncCursorPayload>(`vnc-cursor-${session.id}`, (ev) => {
+          if (disposed) return;
+          const p = ev.payload;
+          if (p?.data_url) {
+            setVncCursorCss(`url("${p.data_url}") ${p.hot_x || 0} ${p.hot_y || 0}, default`);
+          } else {
+            setVncCursorCss('none');
+          }
+        }),
+        listen<string>(`vnc-clipboard-${session.id}`, (ev) => {
+          if (disposed || !ev.payload) return;
+          navigator.clipboard?.writeText(ev.payload).catch(() => {});
+        }),
+        listen<string>(`vnc-closed-${session.id}`, (ev) => {
+          if (disposed) return;
+          vncRuntimePasswordRef.current = '';
+          setVncRuntimePassword('');
+          tunnelRuntimePasswordRef.current = '';
+          setTunnelRuntimePassword('');
+          setVncConnected(false);
+          setVncError(ev.payload || null);
+          onStatusRef.current?.('disconnected');
+        }),
+      ]);
 
-      const uClip = await listen<string>(`vnc-clipboard-${session.id}`, (ev) => {
-        if (disposed || !ev.payload) return;
-        navigator.clipboard?.writeText(ev.payload).catch(() => {});
-      });
+      // Guard against React StrictMode unmount during async listener registration so we
+      // never leak listeners or open duplicate VNC/SSH connections simultaneously.
+      if (disposed) {
+        uDirty();
+        uCursor();
+        uClip();
+        uClosed();
+        return;
+      }
 
-      const uClosed = await listen<string>(`vnc-closed-${session.id}`, (ev) => {
-        if (disposed) return;
-        setVncConnected(false);
-        setVncError(ev.payload || null);
-        onStatusRef.current?.('disconnected');
-      });
-
-      unlisteners.push(uFrame, uClip, uClosed);
+      unlisteners.push(uDirty, uCursor, uClip, uClosed);
       await connectVnc();
+      if (!disposed) {
+        pullLatestFrame();
+      }
     };
 
     setup();
 
     return () => {
       disposed = true;
+      if (renderRafRef.current !== null) {
+        cancelAnimationFrame(renderRafRef.current);
+        renderRafRef.current = null;
+      }
+      if (moveRafRef.current !== null) {
+        cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
       unlisteners.forEach((u) => u());
       invoke('disconnect_vnc_session', { sessionId: session.id }).catch(() => {});
     };
@@ -382,16 +740,21 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       // Ignore client scan errors
     }
 
+    const effectiveTunnelPassword =
+      tunnelRuntimePasswordRef.current || session.jumpHostPassword || null;
+
     try {
       if (session.type === 'rdp') {
         const res = await invoke<ProtocolProbeResult>('probe_rdp_endpoint', {
           host: session.host || '127.0.0.1',
           port: session.port || 3389,
           jumpHost: session.jumpHost || null,
-          password: session.password || null,
+          jumpHostPassword: effectiveTunnelPassword,
+          password: null,
           sshKeyPath: session.keyPath || null,
         });
         setProbeResult(res);
+        setTunnelNeedsPassword(false);
         onStatusRef.current?.(activeExternalClient ? 'connected' : 'disconnected');
       } else {
         const targetPort = Number(spicePort) || Number(spiceTlsPort) || 5900;
@@ -400,21 +763,27 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           port: targetPort,
           proxy: spiceProxy.trim() || null,
           jumpHost: session.jumpHost || null,
-          password: spicePassword || null,
+          jumpHostPassword: effectiveTunnelPassword,
+          password: null,
           sshKeyPath: session.keyPath || null,
         });
         setProbeResult(res);
+        setTunnelNeedsPassword(false);
         onStatusRef.current?.(activeExternalClient ? 'connected' : 'disconnected');
       }
     } catch (err: any) {
       const msg = typeof err === 'string' ? err : err?.message || String(err);
+      if (handleTunnelAuthError(msg, 'probe')) {
+        setProbeResult(null);
+        return;
+      }
       setProbeError(msg);
       setProbeResult(null);
       onStatusRef.current?.('error');
     } finally {
       setProbeLoading(false);
     }
-  }, [session.type, session.host, session.port, session.jumpHost, session.password, session.keyPath, spiceHost, spicePort, spiceTlsPort, spiceProxy, spicePassword, activeExternalClient]);
+  }, [session.type, session.host, session.port, session.jumpHost, session.jumpHostPassword, session.keyPath, spiceHost, spicePort, spiceTlsPort, spiceProxy, activeExternalClient, handleTunnelAuthError]);
 
   useEffect(() => {
     if (session.type === 'spice') {
@@ -458,6 +827,9 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       height: Math.max(480, bounds.height),
     };
 
+    const effectiveTunnelPassword =
+      tunnelRuntimePasswordRef.current || session.jumpHostPassword || null;
+
     try {
       const res = await invoke<{
         embedded: boolean;
@@ -477,11 +849,13 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           audio_mode: rdpAudio,
           redirect_drives: rdpDrives,
           jump_host: session.jumpHost || null,
+          jump_host_password: effectiveTunnelPassword,
           ssh_key_path: session.keyPath || null,
         },
         bounds: safeBounds,
       });
       setRdpEmbeddedEngine(res.engine);
+      setTunnelNeedsPassword(false);
       // Connect() is asynchronous; keep 'connecting' until MsTscAx.Connected reports 1
       setRdpEmbeddedState('connecting');
       onStatusRef.current?.('connecting');
@@ -490,6 +864,10 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       if (msg.includes('EMBEDDED_RDP_UNSUPPORTED')) {
         // Cross-platform graceful fallback on macOS/Linux -> launch native external client
         setRdpRuntimeMode('external');
+        setRdpEmbeddedState('disconnected');
+        return;
+      }
+      if (handleTunnelAuthError(msg, 'rdp_embedded')) {
         setRdpEmbeddedState('disconnected');
         return;
       }
@@ -506,12 +884,14 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     session.user,
     session.password,
     session.jumpHost,
+    session.jumpHostPassword,
     session.keyPath,
     rdpResolution,
     rdpClipboard,
     rdpAudio,
     rdpDrives,
     measureRdpBounds,
+    handleTunnelAuthError,
   ]);
 
   const handleDisconnectEmbeddedRdp = useCallback(async () => {
@@ -570,14 +950,15 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }
   }, [session.id, session.type, session.connectNonce, rdpRuntimeMode]);
 
-  // Track VNC container dimensions so 'fit' mode scales both up and down with pixel-exact pointer mapping
+  // Track inner VNC viewport dimensions (`clientWidth` / `clientHeight`) so 'fit' mode never overflows or spawns scrollbars
   useEffect(() => {
     if (session.type !== 'vnc') return;
-    const el = vncContainerRef.current;
+    const el = vncViewportRef.current;
     if (!el) return;
     const updateSize = () => {
-      const rect = el.getBoundingClientRect();
-      setVncViewportSize({ w: Math.floor(rect.width), h: Math.floor(rect.height) });
+      const w = Math.floor(el.clientWidth);
+      const h = Math.floor(el.clientHeight);
+      setVncViewportSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
     };
     updateSize();
     const ro = new ResizeObserver(updateSize);
@@ -587,7 +968,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       ro.disconnect();
       window.removeEventListener('resize', updateSize);
     };
-  }, [session.type]);
+  }, [session.id, session.type, vncScaleMode]);
 
   // Keep native Win32 RDP child HWND synchronized with viewport rect, tab focus, sidebar/copilot resize, and modals
   useEffect(() => {
@@ -788,21 +1169,65 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     return () => clearInterval(timer);
   }, [session.id, session.type]);
 
-  // VNC Canvas coordinate helper
-  const mapPointerCoords = (e: React.MouseEvent<HTMLCanvasElement>): { x: number; y: number } | null => {
+  // VNC Canvas coordinate helper (maps CSS pointer coords onto exact native remote framebuffer dimensions)
+  const mapPointerCoords = (e: { clientX: number; clientY: number }): { x: number; y: number } | null => {
     const cvs = canvasRef.current;
-    if (!cvs || !cvs.width || !cvs.height) return null;
+    const fbW = fbCanvasRef.current?.width || vncInfo?.width || 0;
+    const fbH = fbCanvasRef.current?.height || vncInfo?.height || 0;
+    if (!cvs || !fbW || !fbH) return null;
     const rect = cvs.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
-    const x = Math.max(0, Math.min(cvs.width - 1, Math.floor(((e.clientX - rect.left) / rect.width) * cvs.width)));
-    const y = Math.max(0, Math.min(cvs.height - 1, Math.floor(((e.clientY - rect.top) / rect.height) * cvs.height)));
+    const x = Math.max(0, Math.min(fbW - 1, Math.floor(((e.clientX - rect.left) / rect.width) * fbW)));
+    const y = Math.max(0, Math.min(fbH - 1, Math.floor(((e.clientY - rect.top) / rect.height) * fbH)));
     return { x, y };
   };
+
+  const flushPendingPointerMove = useCallback(() => {
+    if (moveRafRef.current !== null) {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
+    const pending = pendingMoveRef.current;
+    pendingMoveRef.current = null;
+    if (!pending) return;
+    invoke('vnc_pointer_event', {
+      sessionId: session.id,
+      buttonMask: pending.mask,
+      x: pending.x,
+      y: pending.y,
+    }).catch(() => {});
+  }, [session.id]);
+
+  // Safety cleanup if mouse button is released outside canvas during fast window drag
+  useEffect(() => {
+    if (session.type !== 'vnc') return;
+    const onWinMouseUp = (e: MouseEvent) => {
+      if (buttonMaskRef.current === 0) return;
+      buttonMaskRef.current = 0;
+      pendingMoveRef.current = null;
+      if (moveRafRef.current !== null) {
+        cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
+      const coords = mapPointerCoords(e);
+      if (coords && vncConnected && !vncViewOnly) {
+        invoke('vnc_pointer_event', {
+          sessionId: session.id,
+          buttonMask: 0,
+          x: coords.x,
+          y: coords.y,
+        }).catch(() => {});
+      }
+    };
+    window.addEventListener('mouseup', onWinMouseUp);
+    return () => window.removeEventListener('mouseup', onWinMouseUp);
+  }, [session.id, session.type, vncConnected, vncViewOnly, vncInfo?.width, vncInfo?.height]);
 
   const handleVncMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     canvasRef.current?.focus();
     if (!vncConnected || vncViewOnly) return;
+    flushPendingPointerMove();
     const coords = mapPointerCoords(e);
     if (!coords) return;
     const bit = e.button === 0 ? 1 : e.button === 1 ? 2 : e.button === 2 ? 4 : 0;
@@ -818,6 +1243,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const handleVncMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     if (!vncConnected || vncViewOnly) return;
+    flushPendingPointerMove();
     const coords = mapPointerCoords(e);
     if (!coords) return;
     const bit = e.button === 0 ? 1 : e.button === 1 ? 2 : e.button === 2 ? 4 : 0;
@@ -834,12 +1260,23 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     if (!vncConnected || vncViewOnly) return;
     const coords = mapPointerCoords(e);
     if (!coords) return;
-    invoke('vnc_pointer_event', {
-      sessionId: session.id,
-      buttonMask: buttonMaskRef.current,
-      x: coords.x,
-      y: coords.y,
-    }).catch(() => {});
+    // Coalesce high-frequency mousemove events to 1 IPC packet per animation frame (60fps)
+    // so dragging terminal/desktop windows never floods the remote Xvnc event queue!
+    pendingMoveRef.current = { x: coords.x, y: coords.y, mask: buttonMaskRef.current };
+    if (moveRafRef.current === null) {
+      moveRafRef.current = requestAnimationFrame(() => {
+        moveRafRef.current = null;
+        const p = pendingMoveRef.current;
+        pendingMoveRef.current = null;
+        if (!p) return;
+        invoke('vnc_pointer_event', {
+          sessionId: session.id,
+          buttonMask: p.mask,
+          x: p.x,
+          y: p.y,
+        }).catch(() => {});
+      });
+    }
   };
 
   const handleVncWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -907,7 +1344,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   };
 
   const handleSaveScreenshot = async () => {
-    const cvs = canvasRef.current;
+    const cvs = fbCanvasRef.current || canvasRef.current;
     if (!cvs) return;
     try {
       const dataUrl = cvs.toDataURL('image/png');
@@ -928,7 +1365,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   };
 
   const handleAskAiWithScreen = () => {
-    const cvs = canvasRef.current;
+    const cvs = fbCanvasRef.current || canvasRef.current;
     if (!cvs) return;
     const dataUrl = cvs.toDataURL('image/png');
     const att: AiAttachment = {
@@ -956,6 +1393,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const handleStartWsBridge = async () => {
     setWsBridgeLoading(true);
     setLaunchError(null);
+    const effectiveTunnelPassword =
+      tunnelRuntimePasswordRef.current || session.jumpHostPassword || null;
     try {
       const targetHost = session.type === 'rdp' ? session.host || '127.0.0.1' : spiceHost || '127.0.0.1';
       const targetPort =
@@ -970,14 +1409,20 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           port: targetPort,
           proxy: session.type === 'spice' && spiceProxy.trim() ? spiceProxy.trim() : null,
           jumpHost: session.jumpHost || null,
-          password: session.type === 'spice' ? spicePassword || null : session.password || null,
+          jumpHostPassword: effectiveTunnelPassword,
+          password: null,
           sshKeyPath: session.keyPath || null,
         }
       );
       setWsBridge(res);
+      setTunnelNeedsPassword(false);
       onStatusRef.current?.('connected');
     } catch (err: any) {
-      setLaunchError(String(err));
+      const msg = typeof err === 'string' ? err : err?.message || String(err);
+      if (handleTunnelAuthError(msg, 'ws_bridge')) {
+        return;
+      }
+      setLaunchError(msg);
     } finally {
       setWsBridgeLoading(false);
     }
@@ -998,6 +1443,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     setIsLaunching(true);
     setLaunchError(null);
     onStatusRef.current?.('connecting');
+    const effectiveTunnelPassword =
+      tunnelRuntimePasswordRef.current || session.jumpHostPassword || null;
     try {
       const res = await invoke<ExternalLaunchResult>('launch_rdp_session', {
         options: {
@@ -1012,13 +1459,18 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           audio_mode: rdpAudio,
           redirect_drives: rdpDrives,
           jump_host: session.jumpHost || null,
+          jump_host_password: effectiveTunnelPassword,
           ssh_key_path: session.keyPath || null,
         },
       });
       setActiveExternalClient(res.client_used);
+      setTunnelNeedsPassword(false);
       onStatusRef.current?.('connected');
     } catch (err: any) {
       const msg = typeof err === 'string' ? err : err?.message || String(err);
+      if (handleTunnelAuthError(msg, 'rdp_external')) {
+        return;
+      }
       setLaunchError(msg);
       onStatusRef.current?.('error');
     } finally {
@@ -1092,6 +1544,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     setIsLaunching(true);
     setLaunchError(null);
     onStatusRef.current?.('connecting');
+    const effectiveTunnelPassword =
+      tunnelRuntimePasswordRef.current || session.jumpHostPassword || null;
     try {
       const res = await invoke<ExternalLaunchResult>('launch_spice_session', {
         options: {
@@ -1107,18 +1561,47 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           usb_redirect: spiceUsb,
           fullscreen: false,
           jump_host: session.jumpHost || null,
+          jump_host_password: effectiveTunnelPassword,
           ssh_key_path: session.keyPath || null,
           raw_vv_content: spiceRawVv || null,
         },
       });
       setActiveExternalClient(res.client_used);
+      setTunnelNeedsPassword(false);
       onStatusRef.current?.('connected');
     } catch (err: any) {
       const msg = typeof err === 'string' ? err : err?.message || String(err);
+      if (handleTunnelAuthError(msg, 'spice_external')) {
+        return;
+      }
       setLaunchError(msg);
       onStatusRef.current?.('error');
     } finally {
       setIsLaunching(false);
+    }
+  };
+
+  const handleSubmitTunnelPassword = (e: React.FormEvent) => {
+    e.preventDefault();
+    const pw = tunnelRuntimePassword;
+    if (!pw) return;
+    tunnelRuntimePasswordRef.current = pw;
+    setTunnelNeedsPassword(false);
+    setTunnelAuthError(null);
+    const action = pendingTunnelActionRef.current;
+    pendingTunnelActionRef.current = null;
+    if (action === 'vnc') {
+      connectVnc(undefined, pw);
+    } else if (action === 'rdp_embedded') {
+      connectEmbeddedRdp();
+    } else if (action === 'rdp_external') {
+      handleLaunchRdp();
+    } else if (action === 'spice_external') {
+      handleLaunchSpice();
+    } else if (action === 'probe') {
+      runEndpointProbe();
+    } else if (action === 'ws_bridge') {
+      handleStartWsBridge();
     }
   };
 
@@ -1207,7 +1690,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     return (
       <div
         ref={vncContainerRef}
-        className="w-full h-full flex flex-col overflow-hidden select-none"
+        className="w-full h-full min-h-0 min-w-0 flex flex-col overflow-hidden select-none"
         style={{ backgroundColor: theme.terminal.background || '#0c1220' }}
       >
         {/* VNC Control Bar */}
@@ -1330,27 +1813,63 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
 
         {/* Interactive Framebuffer Viewport */}
         <div
-          ref={vncContainerRef}
-          className="flex-1 relative flex items-center justify-center overflow-auto bg-[#070a12] p-2"
+          ref={vncViewportRef}
+          className={`flex-1 min-h-0 min-w-0 relative w-full h-full bg-[#070a12] ${
+            vncScaleMode === 'fit'
+              ? 'flex items-center justify-center overflow-hidden'
+              : 'overflow-auto grid place-items-center'
+          }`}
         >
           {(() => {
-            const fbW = vncInfo?.width || canvasRef.current?.width || 0;
-            const fbH = vncInfo?.height || canvasRef.current?.height || 0;
-            let fitStyle: React.CSSProperties | undefined;
-            if (vncScaleMode === 'fit' && fbW > 0 && fbH > 0 && vncViewportSize.w > 32 && vncViewportSize.h > 32) {
-              const availW = Math.max(1, vncViewportSize.w - 16);
-              const availH = Math.max(1, vncViewportSize.h - 16);
-              const scale = Math.min(availW / fbW, availH / fbH);
-              fitStyle = {
-                width: `${Math.max(1, Math.floor(fbW * scale))}px`,
-                height: `${Math.max(1, Math.floor(fbH * scale))}px`,
-              };
+            const fbW = fbCanvasRef.current?.width || vncInfo?.width || 0;
+            const fbH = fbCanvasRef.current?.height || vncInfo?.height || 0;
+            const dpr = Math.max(1, window.devicePixelRatio || 1);
+            const effectiveCursor = vncViewOnly ? 'default' : vncCursorCss;
+            let canvasStyle: React.CSSProperties = { cursor: effectiveCursor };
+            if (fbW > 0 && fbH > 0) {
+              if (vncScaleMode === 'fit') {
+                if (vncViewportSize.w > 16 && vncViewportSize.h > 16) {
+                  if (
+                    Math.abs(fbW - vncViewportSize.w * dpr) <= 6 &&
+                    Math.abs(fbH - vncViewportSize.h * dpr) <= 6
+                  ) {
+                    canvasStyle = {
+                      width: `${Math.min(vncViewportSize.w, fbW / dpr)}px`,
+                      height: `${Math.min(vncViewportSize.h, fbH / dpr)}px`,
+                      cursor: effectiveCursor,
+                    };
+                  } else {
+                    const scale = Math.min(vncViewportSize.w / fbW, vncViewportSize.h / fbH);
+                    canvasStyle = {
+                      width: `${Math.max(1, Math.floor(fbW * scale))}px`,
+                      height: `${Math.max(1, Math.floor(fbH * scale))}px`,
+                      cursor: effectiveCursor,
+                    };
+                  }
+                } else {
+                  canvasStyle = {
+                    maxWidth: '100%',
+                    maxHeight: '100%',
+                    width: 'auto',
+                    height: 'auto',
+                    cursor: effectiveCursor,
+                  };
+                }
+              } else {
+                // True 1:1 physical pixel mapping on HiDPI screens (125% / 150% / 200% Windows scaling)
+                canvasStyle = {
+                  width: `${Math.max(1, Math.round(fbW / dpr))}px`,
+                  height: `${Math.max(1, Math.round(fbH / dpr))}px`,
+                  imageRendering: 'pixelated',
+                  cursor: effectiveCursor,
+                };
+              }
             }
             return (
               <canvas
                 ref={canvasRef}
                 tabIndex={0}
-                style={fitStyle}
+                style={canvasStyle}
                 onContextMenu={(e) => e.preventDefault()}
                 onMouseDown={handleVncMouseDown}
                 onMouseUp={handleVncMouseUp}
@@ -1358,9 +1877,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                 onWheel={handleVncWheel}
                 onKeyDown={handleVncKeyDown}
                 onKeyUp={handleVncKeyUp}
-                className={`outline-none shadow-2xl border border-slate-800/80 bg-black ${
-                  vncScaleMode === 'fit' && !fitStyle ? 'max-w-full max-h-full' : ''
-                } ${!vncConnected ? 'hidden' : 'cursor-crosshair'}`}
+                className={`block outline-none bg-black ${!vncConnected ? 'hidden' : ''}`}
               />
             );
           })()}
@@ -1373,42 +1890,171 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           )}
 
           {!vncConnecting && !vncConnected && (
-            <div className="max-w-md w-full p-5 rounded-2xl bg-[#0c1220] border border-slate-800 shadow-2xl space-y-3 text-center">
-              <AlertTriangle className="w-8 h-8 text-amber-400 mx-auto" />
-              <div className="text-sm font-semibold text-slate-100">{t('vnc_disconnected')}</div>
-              {vncError && (
-                <div className="text-xs font-mono text-rose-300 bg-rose-950/30 border border-rose-800/40 rounded-lg p-2.5 break-all">
-                  {vncError}
-                </div>
-              )}
-              <div className="flex items-center justify-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={connectVnc}
-                  className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5" />
-                  <span>{t('vnc_connect_now')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleAiDiagnose}
-                  disabled={aiDiagnosing}
-                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 text-xs cursor-pointer"
-                >
-                  {aiDiagnosing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                  <span>{t('graphical_ai_diagnose_btn')}</span>
-                </button>
-              </div>
-              {aiAdvice && (
-                <div className="text-left p-3 rounded-lg bg-slate-900 border border-indigo-500/30 space-y-1.5 text-xs">
-                  <div className="text-slate-300">{aiAdvice.explanation}</div>
-                  {aiAdvice.command && (
-                    <code className="block p-2 rounded bg-slate-950 text-amber-300 font-mono text-[11px] break-all select-text">
-                      {aiAdvice.command}
-                    </code>
+            <div className="max-w-md w-full p-5 rounded-2xl bg-[#0c1220] border border-slate-800/90 shadow-2xl space-y-3 text-center">
+              {tunnelNeedsPassword ? (
+                <form className="space-y-3" onSubmit={handleSubmitTunnelPassword}>
+                  <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center mx-auto">
+                    <Lock className="w-5 h-5 text-sky-400" />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-sm font-semibold text-slate-100">{t('tunnel_auth_title')}</div>
+                    <div className="text-xs text-slate-400">
+                      {t('tunnel_auth_desc').replace('{host}', session.jumpHost || '')}
+                    </div>
+                  </div>
+                  {tunnelAuthError && (
+                    <div className="text-xs font-mono text-rose-300 bg-rose-950/30 border border-rose-800/40 rounded-lg p-2.5 break-all">
+                      {tunnelAuthError}
+                    </div>
                   )}
-                </div>
+                  <div className="relative">
+                    <input
+                      ref={tunnelPasswordInputRef}
+                      type={tunnelShowPassword ? 'text' : 'password'}
+                      value={tunnelRuntimePassword}
+                      onChange={(e) => setTunnelRuntimePassword(e.target.value)}
+                      placeholder={t('tunnel_auth_placeholder')}
+                      autoComplete="off"
+                      className="w-full px-3 py-2 pr-9 rounded-lg bg-slate-950 border border-slate-800/90 focus:border-indigo-500/70 focus:outline-none text-xs font-mono text-slate-100 placeholder:text-slate-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setTunnelShowPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                      tabIndex={-1}
+                    >
+                      {tunnelShowPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-center gap-2 pt-0.5 flex-wrap">
+                    <button
+                      type="submit"
+                      disabled={!tunnelRuntimePassword}
+                      className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>{t('tunnel_auth_connect')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        tunnelRuntimePasswordRef.current = '';
+                        setTunnelRuntimePassword('');
+                        setTunnelNeedsPassword(false);
+                        setTunnelAuthError(null);
+                        connectVnc(undefined, '');
+                      }}
+                      className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-300 text-xs cursor-pointer transition-colors"
+                    >
+                      {t('tunnel_use_ssh_key')}
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-slate-500">{t('tunnel_auth_not_saved_hint')}</div>
+                </form>
+              ) : vncNeedsPassword ? (
+                <form
+                  className="space-y-3"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const pw = vncRuntimePassword;
+                    if (!pw) return;
+                    vncRuntimePasswordRef.current = pw;
+                    connectVnc(pw);
+                  }}
+                >
+                  <div className="w-10 h-10 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center mx-auto">
+                    <Lock className="w-5 h-5 text-indigo-400" />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-sm font-semibold text-slate-100">{t('vnc_auth_title')}</div>
+                    <div className="text-xs text-slate-400">{t('vnc_auth_desc')}</div>
+                  </div>
+                  {vncError && (
+                    <div className="text-xs font-mono text-rose-300 bg-rose-950/30 border border-rose-800/40 rounded-lg p-2.5 break-all">
+                      {vncError}
+                    </div>
+                  )}
+                  <div className="relative">
+                    <input
+                      ref={vncPasswordInputRef}
+                      type={vncShowPassword ? 'text' : 'password'}
+                      value={vncRuntimePassword}
+                      onChange={(e) => setVncRuntimePassword(e.target.value)}
+                      placeholder={t('vnc_auth_placeholder')}
+                      autoComplete="off"
+                      className="w-full px-3 py-2 pr-9 rounded-lg bg-slate-950 border border-slate-800/90 focus:border-indigo-500/70 focus:outline-none text-xs font-mono text-slate-100 placeholder:text-slate-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setVncShowPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                      tabIndex={-1}
+                    >
+                      {vncShowPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-center gap-2 pt-0.5 flex-wrap">
+                    <button
+                      type="submit"
+                      disabled={!vncRuntimePassword}
+                      className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>{t('vnc_auth_connect')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        vncRuntimePasswordRef.current = '';
+                        setVncRuntimePassword('');
+                        connectVnc('', undefined, true);
+                      }}
+                      className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-300 text-xs cursor-pointer transition-colors"
+                    >
+                      {t('vnc_connect_without_password')}
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-slate-500">{t('vnc_auth_not_saved_hint')}</div>
+                </form>
+              ) : (
+                <>
+                  <AlertTriangle className="w-8 h-8 text-amber-400 mx-auto" />
+                  <div className="text-sm font-semibold text-slate-100">{t('vnc_disconnected')}</div>
+                  {vncError && (
+                    <div className="text-xs font-mono text-rose-300 bg-rose-950/30 border border-rose-800/40 rounded-lg p-2.5 break-all">
+                      {vncError}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => connectVnc()}
+                      className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>{t('vnc_connect_now')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAiDiagnose}
+                      disabled={aiDiagnosing}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 text-xs cursor-pointer"
+                    >
+                      {aiDiagnosing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                      <span>{t('graphical_ai_diagnose_btn')}</span>
+                    </button>
+                  </div>
+                  {aiAdvice && (
+                    <div className="text-left p-3 rounded-lg bg-slate-900 border border-indigo-500/30 space-y-1.5 text-xs">
+                      <div className="text-slate-300">{aiAdvice.explanation}</div>
+                      {aiAdvice.command && (
+                        <code className="block p-2 rounded bg-slate-950 text-amber-300 font-mono text-[11px] break-all select-text">
+                          {aiAdvice.command}
+                        </code>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -1643,7 +2289,58 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             </div>
           )}
 
-          {rdpRuntimeMode === 'embedded' && rdpEmbeddedState === 'disconnected' && (
+          {rdpRuntimeMode === 'embedded' && rdpEmbeddedState === 'disconnected' && tunnelNeedsPassword && (
+            <div className="max-w-md w-full mx-4 p-6 rounded-2xl bg-[#0c1220] border border-slate-800/90 shadow-2xl text-center space-y-3">
+              <form className="space-y-3" onSubmit={handleSubmitTunnelPassword}>
+                <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center mx-auto">
+                  <Lock className="w-5 h-5 text-sky-400" />
+                </div>
+                <div className="space-y-1">
+                  <div className="text-sm font-semibold text-slate-100">{t('tunnel_auth_title')}</div>
+                  <div className="text-xs text-slate-400">
+                    {t('tunnel_auth_desc').replace('{host}', session.jumpHost || '')}
+                  </div>
+                </div>
+                {tunnelAuthError && (
+                  <div className="text-xs font-mono text-rose-300 bg-rose-950/30 border border-rose-800/40 rounded-lg p-2.5 break-all">
+                    {tunnelAuthError}
+                  </div>
+                )}
+                <div className="relative">
+                  <input
+                    ref={tunnelPasswordInputRef}
+                    type={tunnelShowPassword ? 'text' : 'password'}
+                    value={tunnelRuntimePassword}
+                    onChange={(e) => setTunnelRuntimePassword(e.target.value)}
+                    placeholder={t('tunnel_auth_placeholder')}
+                    autoComplete="off"
+                    className="w-full px-3 py-2 pr-9 rounded-lg bg-slate-950 border border-slate-800/90 focus:border-indigo-500/70 focus:outline-none text-xs font-mono text-slate-100 placeholder:text-slate-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setTunnelShowPassword((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                    tabIndex={-1}
+                  >
+                    {tunnelShowPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <div className="flex items-center justify-center gap-2 pt-0.5">
+                  <button
+                    type="submit"
+                    disabled={!tunnelRuntimePassword}
+                    className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>{t('tunnel_auth_connect')}</span>
+                  </button>
+                </div>
+                <div className="text-[11px] text-slate-500">{t('tunnel_auth_not_saved_hint')}</div>
+              </form>
+            </div>
+          )}
+
+          {rdpRuntimeMode === 'embedded' && rdpEmbeddedState === 'disconnected' && !tunnelNeedsPassword && (
             <div className="max-w-md w-full mx-4 p-6 rounded-2xl bg-[#0d1424] border border-slate-800 shadow-2xl text-center space-y-4">
               <div className="w-11 h-11 mx-auto rounded-xl bg-indigo-500/15 border border-indigo-500/35 flex items-center justify-center text-indigo-300">
                 <Monitor className="w-5 h-5" />
@@ -2176,6 +2873,71 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Runtime SSH Tunnel Password Modal for External RDP / SPICE / WebSocket Bridge */}
+      {tunnelNeedsPassword && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4">
+          <div className="max-w-md w-full p-5 rounded-2xl bg-[#0c1220] border border-slate-800/90 shadow-2xl text-center space-y-3">
+            <form className="space-y-3" onSubmit={handleSubmitTunnelPassword}>
+              <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center mx-auto">
+                <Lock className="w-5 h-5 text-sky-400" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-sm font-semibold text-slate-100">{t('tunnel_auth_title')}</div>
+                <div className="text-xs text-slate-400">
+                  {t('tunnel_auth_desc').replace('{host}', session.jumpHost || '')}
+                </div>
+              </div>
+              {tunnelAuthError && (
+                <div className="text-xs font-mono text-rose-300 bg-rose-950/30 border border-rose-800/40 rounded-lg p-2.5 break-all">
+                  {tunnelAuthError}
+                </div>
+              )}
+              <div className="relative">
+                <input
+                  ref={tunnelPasswordInputRef}
+                  type={tunnelShowPassword ? 'text' : 'password'}
+                  value={tunnelRuntimePassword}
+                  onChange={(e) => setTunnelRuntimePassword(e.target.value)}
+                  placeholder={t('tunnel_auth_placeholder')}
+                  autoComplete="off"
+                  className="w-full px-3 py-2 pr-9 rounded-lg bg-slate-950 border border-slate-800/90 focus:border-indigo-500/70 focus:outline-none text-xs font-mono text-slate-100 placeholder:text-slate-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setTunnelShowPassword((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                  tabIndex={-1}
+                >
+                  {tunnelShowPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              <div className="flex items-center justify-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTunnelNeedsPassword(false);
+                    setTunnelAuthError(null);
+                    pendingTunnelActionRef.current = null;
+                  }}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                >
+                  {t('cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={!tunnelRuntimePassword}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer transition-colors"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>{t('tunnel_auth_connect')}</span>
+                </button>
+              </div>
+              <div className="text-[11px] text-slate-500">{t('tunnel_auth_not_saved_hint')}</div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

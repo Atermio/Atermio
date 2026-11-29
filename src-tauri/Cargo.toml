@@ -32,6 +32,7 @@ encoding_rs = "0.8"
 tauri-plugin-drag = "2.1.1"
 base64 = "0.22"
 flate2 = "1"
+zune-jpeg = "0.4"
 sha2 = "0.10"
 hmac = "0.12"
 chrono = { version = "0.4", features = ["serde"] }
@@ -51,6 +52,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.base64]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
 opt-level = 3
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
