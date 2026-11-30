@@ -1008,6 +1008,10 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                         ['kbConfig', 'cloud_scope_kb'],
                         ['mcpServers', 'cloud_scope_mcp'],
                         ['preferences', 'cloud_scope_prefs'],
+                        ['totpEntries', 'cloud_scope_totp'],
+                        ['managedKeys', 'cloud_scope_managed_keys'],
+                        ['bastionProviders', 'cloud_scope_bastion'],
+                        ['hubSources', 'cloud_scope_hub'],
                       ] as const
                     ).map(([key, labelKey]) => (
                       <label
@@ -1016,7 +1020,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                       >
                         <input
                           type="checkbox"
-                          checked={config.scope[key]}
+                          checked={config.scope[key] !== false}
                           onChange={(e) => {
                             const next: CloudSyncConfig = {
                               ...config,

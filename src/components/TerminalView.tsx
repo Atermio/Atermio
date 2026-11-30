@@ -6,7 +6,10 @@ import { NativeTerminal } from './NativeTerminal';
 import { RemoteDesktopView } from './RemoteDesktopView';
 import { X11ServerView } from './X11ServerView';
 import { FileManager } from './FileManager';
-import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow } from 'lucide-react';
+import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow, Circle, Square, Bookmark } from 'lucide-react';
+import { getCustomLogDir } from '../utils/logging';
+import { startDomRecording, stopDomRecording, isDomRecordingSession, formatDurationHms } from '../utils/domRecorder';
+import { RecordingStatus } from '../types';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 
@@ -78,6 +81,80 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   // Terminal cwd & File Manager state
   const [terminalCwd, setTerminalCwd] = useState<string>('~');
   const hasAutoOpenedRef = useRef<number | null>(null);
+
+  // Vector terminal recording state (.cast)
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [recElapsed, setRecElapsed] = useState<number>(0);
+
+  useEffect(() => {
+    invoke<RecordingStatus>('get_recording_status', { sessionId: session.id })
+      .then((st) => {
+        setIsRecording(st.recording);
+        setRecElapsed(Math.floor(st.elapsedSecs || 0));
+        if (st.recording && !isDomRecordingSession(session.id)) {
+          startDomRecording(session.id);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      if (isDomRecordingSession(session.id)) {
+        void stopDomRecording(session.id).finally(() => {
+          invoke('stop_session_recording', { sessionId: session.id }).catch(() => {});
+        });
+      }
+    };
+  }, [session.id]);
+
+  useEffect(() => {
+    if (!isRecording) return;
+    const timer = setInterval(() => setRecElapsed((s) => s + 1), 1000);
+    return () => clearInterval(timer);
+  }, [isRecording]);
+
+  const handleToggleRecording = async () => {
+    try {
+      if (isRecording) {
+        await stopDomRecording(session.id);
+        await invoke('stop_session_recording', { sessionId: session.id });
+        setIsRecording(false);
+        setRecElapsed(0);
+      } else {
+        await invoke('start_session_recording', {
+          sessionId: session.id,
+          title: session.name || session.id,
+          host: session.host || null,
+          protocol: session.type,
+          cols: 110,
+          rows: 32,
+          redactSecrets: true,
+          customLogDir: getCustomLogDir() || null,
+        });
+        startDomRecording(session.id);
+        await invoke('record_session_chunk', {
+          sessionId: session.id,
+          text: `\x1b[36m[AITerminal Recording Started · ${session.name || session.id}]\x1b[0m\r\n`,
+          markerKind: 'manual',
+          markerLabel: 'Recording Started',
+        }).catch(() => {});
+        setIsRecording(true);
+        setRecElapsed(0);
+      }
+    } catch (err) {
+      console.error('Recording toggle failed:', err);
+    }
+  };
+
+  const handleAddRecordingBookmark = async () => {
+    const label = window.prompt(t('rec_marker_prompt'));
+    if (!label || !label.trim()) return;
+    await invoke('add_recording_marker', {
+      sessionId: session.id,
+      kind: 'manual',
+      label: label.trim(),
+    }).catch(() => {});
+  };
+
+  const formatRecElapsed = (secs: number) => formatDurationHms(secs);
 
   // Auto-open SFTP file manager ONLY for active SSH sessions (never on non-SSH sessions)
   useEffect(() => {
@@ -192,7 +269,44 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               {!isSplitMode && <span>{session.type.toUpperCase()}</span>}
             </div>
           ) : (
-          /* Tri-mode workbench switcher */
+          <div className="flex items-center gap-1.5">
+          {/* Vector Session Recorder Controls */}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void handleToggleRecording()}
+              className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-medium transition-all cursor-pointer ${
+                isRecording
+                  ? 'bg-rose-500/20 border-rose-500/50 text-rose-300 shadow-xs'
+                  : 'bg-[#070b14] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+              }`}
+              title={isRecording ? t('rec_stop_btn') : t('rec_start_btn')}
+            >
+              {isRecording ? (
+                <>
+                  <Square className="w-2.5 h-2.5 fill-rose-400 text-rose-400 animate-pulse" />
+                  <span className="font-mono">{formatRecElapsed(recElapsed)}</span>
+                </>
+              ) : (
+                <>
+                  <Circle className="w-2.5 h-2.5 fill-rose-500 text-rose-500" />
+                  {!isSplitMode && <span>{t('rec_btn_short')}</span>}
+                </>
+              )}
+            </button>
+            {isRecording && (
+              <button
+                type="button"
+                onClick={() => void handleAddRecordingBookmark()}
+                className="p-1 rounded-lg bg-[#070b14] border border-amber-500/40 text-amber-300 hover:bg-amber-500/15 cursor-pointer"
+                title={t('rec_add_marker_tip')}
+              >
+                <Bookmark className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          {/* Tri-mode workbench switcher */}
           <div className="bg-[#070b14] p-0.5 rounded-lg border border-slate-800 flex items-center gap-0.5 shadow-inner">
             {/* 1. Native Terminal Mode */}
             <button
@@ -241,6 +355,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
               {!isSplitMode && <span>{t('agent_mode')}</span>}
             </button>
+          </div>
           </div>
           )}
         </div>

@@ -504,6 +504,7 @@ impl DeviceSessionManager {
         // Automated initial authentication & setup dialog inspection sequence
         let user_opt = sess_cfg.user.clone().filter(|u| !u.trim().is_empty());
         let pass_opt = sess_cfg.password.clone().filter(|p| !p.trim().is_empty());
+        let mut used_auto_auth = false;
 
         let timeout_deadline = Instant::now() + Duration::from_secs(12);
         let mut banner_lines = Vec::new();
@@ -528,6 +529,7 @@ impl DeviceSessionManager {
                         }
                         ScreenState::Login { .. } => {
                             if let Some(ref u) = user_opt {
+                                used_auto_auth = true;
                                 let _ = cmd_tx
                                     .send(Command::Answer {
                                         id,
@@ -554,6 +556,7 @@ impl DeviceSessionManager {
                         }
                         ScreenState::Password { .. } => {
                             if let Some(ref p) = pass_opt {
+                                used_auto_auth = true;
                                 let _ = cmd_tx
                                     .send(Command::Answer {
                                         id,
@@ -596,7 +599,7 @@ impl DeviceSessionManager {
                         _ => {}
                     },
                     Event::Ready { prompt } => {
-                        let banner = banner_lines.join("\n");
+                        let banner = clean_auto_login_banner(&banner_lines, user_opt.as_deref(), used_auto_auth);
                         *banner_text.lock().unwrap_or_else(|e| e.into_inner()) = banner.clone();
                         emit_unsolicited.store(true, Ordering::SeqCst);
                         return Ok(TelnetConnectResult {
@@ -623,7 +626,7 @@ impl DeviceSessionManager {
 
         emit_unsolicited.store(true, Ordering::SeqCst);
         if is_logged_in.load(Ordering::SeqCst) {
-            let banner = banner_lines.join("\n");
+            let banner = clean_auto_login_banner(&banner_lines, user_opt.as_deref(), used_auto_auth);
             *banner_text.lock().unwrap_or_else(|e| e.into_inner()) = banner.clone();
             let prompt = last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
             Ok(TelnetConnectResult {
@@ -842,6 +845,7 @@ impl DeviceSessionManager {
 
         let user_opt = sess_cfg.user.clone().filter(|u| !u.trim().is_empty());
         let pass_opt = sess_cfg.password.clone().filter(|p| !p.trim().is_empty());
+        let mut used_auto_auth = false;
         let started_at = Instant::now();
         let hard_deadline = started_at + Duration::from_millis(8000);
         let mut last_rx_at = started_at;
@@ -892,6 +896,7 @@ impl DeviceSessionManager {
                             }
                             ScreenState::Login { .. } => {
                                 if let Some(ref u) = user_opt {
+                                    used_auto_auth = true;
                                     let _ = cmd_tx
                                         .send(Command::Answer {
                                             id,
@@ -918,6 +923,7 @@ impl DeviceSessionManager {
                             }
                             ScreenState::Password { .. } => {
                                 if let Some(ref p) = pass_opt {
+                                    used_auto_auth = true;
                                     let _ = cmd_tx
                                         .send(Command::Answer {
                                             id,
@@ -961,7 +967,7 @@ impl DeviceSessionManager {
                         }
                     }
                     Event::Ready { prompt } => {
-                        let banner = banner_lines.join("\n");
+                        let banner = clean_auto_login_banner(&banner_lines, user_opt.as_deref(), used_auto_auth);
                         *banner_text.lock().unwrap_or_else(|e| e.into_inner()) = banner.clone();
                         emit_unsolicited.store(true, Ordering::SeqCst);
                         return Ok(TelnetConnectResult {
@@ -987,7 +993,7 @@ impl DeviceSessionManager {
         // Physical serial port is open and alive even if target MCU/board does not emit a CLI prompt yet
         is_logged_in.store(true, Ordering::SeqCst);
         emit_unsolicited.store(true, Ordering::SeqCst);
-        let banner = banner_lines.join("\n");
+        let banner = clean_auto_login_banner(&banner_lines, user_opt.as_deref(), used_auto_auth);
         *banner_text.lock().unwrap_or_else(|e| e.into_inner()) = banner.clone();
         let prompt = last_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Ok(TelnetConnectResult {
@@ -1742,6 +1748,46 @@ impl DeviceSessionManager {
             hostname,
         })
     }
+}
+
+/// Strips automated credential handshake lines (`login: admin`, `Username: admin`, `Password:`, etc.)
+/// from the initial Telnet/Serial banner when saved credentials completed authentication automatically,
+/// while preserving the device's genuine copyright/welcome MOTD banner.
+fn clean_auto_login_banner(lines: &[String], auto_user: Option<&str>, used_auto_auth: bool) -> String {
+    if !used_auto_auth {
+        return lines.join("\n");
+    }
+    let user_trim = auto_user.map(str::trim).unwrap_or("");
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    for line in lines {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        let is_login_prompt = lower == "login:"
+            || lower == "username:"
+            || lower == "user name:"
+            || lower == "user:"
+            || lower == "password:"
+            || lower == "passcode:"
+            || lower == "login as:"
+            || lower.starts_with("login:")
+            || lower.starts_with("username:")
+            || lower.starts_with("user name:")
+            || lower.starts_with("password:")
+            || lower.starts_with("passcode:")
+            || lower == "user access verification"
+            || (!user_trim.is_empty() && t == user_trim);
+        if is_login_prompt {
+            continue;
+        }
+        kept.push(line.as_str());
+    }
+    while kept.first().is_some_and(|l| l.trim().is_empty()) {
+        kept.remove(0);
+    }
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+    kept.join("\n")
 }
 
 /// Inspects command execution output lines from network switches to detect command errors.

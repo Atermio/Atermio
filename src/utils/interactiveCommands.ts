@@ -212,13 +212,15 @@ export function isRequiresTtyOutput(output: string, command?: string): boolean {
 
   // Detect commands that printed a trailing password/passphrase prompt (e.g. `Password:`)
   // and immediately exited due to EOF on `</dev/null` or missing `/dev/tty`.
-  if (command) {
-    const trimmedCmd = command.trim();
-    if (splitPipeline(trimmedCmd).length > 1) return false;
-    const { prog } = unwrapCommand(trimmedCmd);
-    if (prog && STANDARD_NON_INTERACTIVE_UTILITIES.has(prog.toLowerCase())) {
-      return false;
-    }
+  // Require a non-empty command so connection welcome banners (command === '') never trigger this card.
+  const trimmedCmd = (command || '').trim();
+  if (!trimmedCmd) {
+    return false;
+  }
+  if (splitPipeline(trimmedCmd).length > 1) return false;
+  const { prog } = unwrapCommand(trimmedCmd);
+  if (prog && STANDARD_NON_INTERACTIVE_UTILITIES.has(prog.toLowerCase())) {
+    return false;
   }
   const stripped = output
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
@@ -302,7 +304,20 @@ export function splitPipeline(cmd: string): string[] {
  * continuations (`|`, `||`, `&&`), and compound control blocks (`if..fi`, `for/while/until..done`,
  * `case..esac`, `{ .. }`, `( .. )`) intact as single statements.
  */
-export function splitMultilineShellCommands(input: string): string[] {
+export interface SplitMultilineOptions {
+  /**
+   * When true (non-subshell persistent SSH channel), contiguous background-job chains
+   * (`cmd &` followed by `$!` or `wait`) are kept together so `$!` and background stdout
+   * remain shared, while regular assignments, `read`, and sequential commands still split
+   * into separate clear blocks.
+   */
+  preserveBackgroundGroups?: boolean;
+}
+
+export function splitMultilineShellCommands(
+  input: string,
+  options: SplitMultilineOptions = {}
+): string[] {
   const normalized = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   if (!normalized.includes('\n')) {
     const single = normalized.trim();
@@ -457,7 +472,42 @@ export function splitMultilineShellCommands(input: string): string[] {
     flushCurrent();
   }
 
-  return statements;
+  if (statements.length <= 1 || !options.preserveBackgroundGroups) {
+    return statements;
+  }
+
+  // Group ONLY contiguous background-job chains (`... &` + subsequent statements referencing `$!` or `wait`)
+  // while keeping variable assignments (`C=...`, `BODY=...`), `read`, and independent commands as separate blocks!
+  const grouped: string[] = [];
+  let i = 0;
+  while (i < statements.length) {
+    const stmt = statements[i];
+    const endsWithBg = /(?:^|[^&<>|\\])&\s*$/.test(stmt.trim());
+    if (endsWithBg && i + 1 < statements.length) {
+      let j = i + 1;
+      let consumedAny = false;
+      while (j < statements.length) {
+        const next = statements[j];
+        const usesBgJob =
+          /\$!/.test(next) || /(?:^|[;\s]|&&|\|\|)(?:wait|kill|fg|bg|disown)\b/.test(next);
+        if (usesBgJob) {
+          consumedAny = true;
+          j++;
+        } else {
+          break;
+        }
+      }
+      if (consumedAny) {
+        grouped.push(statements.slice(i, j).join('\n'));
+        i = j;
+        continue;
+      }
+    }
+    grouped.push(stmt);
+    i++;
+  }
+
+  return grouped;
 }
 
 /** Strip sudo, env vars, time wrappers and return the target program and arguments */

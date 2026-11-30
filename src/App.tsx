@@ -1,7 +1,7 @@
 import { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, SshConfigUpdatedEvent } from './types';
+import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, SshConfigUpdatedEvent, ExternalLaunchRequest } from './types';
 import { Sidebar } from './components/Sidebar';
 import { TerminalView } from './components/TerminalView';
 import { UnifiedCommandBar } from './components/UnifiedCommandBar';
@@ -16,8 +16,12 @@ import { CloudSyncModal } from './components/CloudSyncModal';
 import { SessionLogsModal } from './components/SessionLogsModal';
 import { SnippetsModal } from './components/SnippetsModal';
 import { ToolboxModal } from './components/ToolboxModal';
+import { TotpVaultModal } from './components/TotpVaultModal';
+import { BastionModal } from './components/BastionModal';
+import { HubModal } from './components/HubModal';
 import { AiCopilotDrawer, PaneContextSnapshot } from './components/AiCopilotDrawer';
 import { FileDiffApprovalModal } from './components/FileDiffApprovalModal';
+import { hydrateVaultSecretsFromStorage } from './utils/vault';
 import {
   Terminal as TermIcon,
   Server,
@@ -50,6 +54,10 @@ import {
   Download,
   Cloud,
   Wrench,
+  KeyRound,
+  Shield,
+  Store,
+  Video,
 } from 'lucide-react';
 import {
   getSavedGroups,
@@ -139,6 +147,86 @@ export function App() {
   const [isSnippetsOpen, setIsSnippetsOpen] = useState(false);
   const [isToolboxOpen, setIsToolboxOpen] = useState(false);
   const [toolboxActiveCount, setToolboxActiveCount] = useState(0);
+  const [isTotpVaultOpen, setIsTotpVaultOpen] = useState(false);
+  const [isBastionOpen, setIsBastionOpen] = useState(false);
+  const [isHubOpen, setIsHubOpen] = useState(false);
+  const [sessionLogsInitialView, setSessionLogsInitialView] = useState<'logs' | 'recordings'>('logs');
+
+  // Hydrate AES-256-GCM Vault cache & transparently migrate legacy enc:v1: secrets on startup
+  useEffect(() => {
+    void hydrateVaultSecretsFromStorage();
+    const reloadOnVault = () => {
+      setSavedSessions(getSavedSessions());
+    };
+    window.addEventListener('aiterminal_vault_hydrated', reloadOnVault);
+    window.addEventListener('aiterminal_vault_changed', reloadOnVault);
+    return () => {
+      window.removeEventListener('aiterminal_vault_hydrated', reloadOnVault);
+      window.removeEventListener('aiterminal_vault_changed', reloadOnVault);
+    };
+  }, []);
+
+  // Open an external bastion launch request (SecureCRT CLI / Xshell / PuTTY / jms:// / aiterminal:// / JumpServer API)
+  const handleExternalBastionLaunch = useCallback((req: ExternalLaunchRequest) => {
+    const proto: Session['type'] =
+      req.protocol === 'telnet'
+        ? 'telnet'
+        : req.protocol === 'rdp'
+        ? 'rdp'
+        : req.protocol === 'vnc'
+        ? 'vnc'
+        : 'ssh';
+    const newId = `bastion-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newSess: Session = {
+      id: newId,
+      name: req.name || `Bastion · ${req.host}`,
+      type: proto,
+      groupId: 'default',
+      host: req.host,
+      port: req.port || (proto === 'telnet' ? 23 : 22),
+      user: req.user || undefined,
+      password: req.password || undefined,
+      authType: req.keyPath ? 'key' : 'password',
+      keyPath: req.keyPath || undefined,
+      jumpHost: req.jumpHost || undefined,
+      remoteCommand: req.remoteCommand || undefined,
+      defaultMode: proto === 'ssh' || proto === 'telnet' ? 'native' : undefined,
+      active: true,
+      connectionStatus: 'connecting',
+      connectNonce: Date.now(),
+    };
+    setActiveSessions((prev) => [
+      ...prev.map((s) => ({ ...s, active: false })),
+      newSess,
+    ]);
+    setActiveSessionId(newId);
+  }, []);
+
+  // Listen for cold-start and single-instance external bastion launch requests
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    invoke<ExternalLaunchRequest[]>('bastion_take_pending_launches')
+      .then((list) => {
+        for (const req of list || []) {
+          handleExternalBastionLaunch(req);
+        }
+      })
+      .catch(() => {});
+
+    listen<ExternalLaunchRequest>('bastion-external-launch', (event) => {
+      if (event.payload) {
+        handleExternalBastionLaunch(event.payload);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      unlisten?.();
+    };
+  }, [handleExternalBastionLaunch]);
 
   // Sync Toolbox active server count on startup and live whenever AI or UI starts/stops a server
   useEffect(() => {
@@ -417,11 +505,13 @@ export function App() {
     };
   }, []);
 
-  // Sync live workspace session inventory & masked context snapshots into Rust Inbound MCP Server
+  // Sync both open tabs AND unopened saved CLI sessions (SSH/Telnet/Serial) into Rust Inbound MCP Server
+  // so authorized external Agents (Antigravity / Claude / Codex) with the Bearer token can diagnose
+  // saved hosts on-demand without requiring the user to manually open each tab first.
   useEffect(() => {
     const syncWorkspace = () => {
       const kbCfg = getKbConfig();
-      const mappedSessions = activeSessions.map((s) => ({
+      const mapToMcpSession = (s: Session | SavedSession) => ({
         id: s.id,
         name: s.name || s.host || s.id,
         session_type: s.type,
@@ -441,10 +531,32 @@ export function App() {
         ssh_algorithms: s.sshAlgorithms || 'legacy',
         x11_forwarding: Boolean(s.x11Forwarding),
         device_type: (s as any).deviceType || null,
-      }));
+      });
+
+      const isCliSessionType = (t: string) =>
+        t === 'local' || t === 'ssh' || t === 'telnet' || t === 'serial';
+
+      const openCliSessions = activeSessions.filter((s) => isCliSessionType(s.type));
+      const openSessionIds = openCliSessions.map((s) => s.id);
+      const openSavedIds = new Set(
+        openCliSessions
+          .map((s) => s.savedId || s.id)
+          .filter(Boolean)
+      );
+
+      const unopenedSavedCliSessions = savedSessions.filter(
+        (s) => isCliSessionType(s.type) && !openSavedIds.has(s.id)
+      );
+
+      const mappedSessions = [
+        ...openCliSessions.map(mapToMcpSession),
+        ...unopenedSavedCliSessions.map(mapToMcpSession),
+      ];
+
       invoke('sync_mcp_workspace_state', {
         payload: {
           sessions: mappedSessions,
+          open_session_ids: openSessionIds,
           active_session_id: activeSessionId || null,
           pane_snapshots: paneTextMap,
           approval_mode: getApprovalMode(),
@@ -463,7 +575,7 @@ export function App() {
       window.removeEventListener('aiterminal_approval_mode_changed', syncWorkspace);
       window.removeEventListener('aiterminal_kb_updated', syncWorkspace);
     };
-  }, [activeSessions, activeSessionId, paneTextMap]);
+  }, [activeSessions, savedSessions, activeSessionId, paneTextMap]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -1033,7 +1145,13 @@ export function App() {
     try {
       const saved = localStorage.getItem('aiterminal_ai_config');
       if (saved) {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        return {
+          ...parsed,
+          autoReviewResult: parsed.autoReviewResult ?? true,
+          agentMode: parsed.agentMode ?? true,
+          maxAgentSteps: parsed.maxAgentSteps || 8,
+        };
       }
     } catch {
       // ignore
@@ -1043,6 +1161,9 @@ export function App() {
       apiKey: '',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
+      autoReviewResult: true,
+      agentMode: true,
+      maxAgentSteps: 8,
     };
   });
 
@@ -1709,8 +1830,8 @@ export function App() {
           color: theme.ui.textColor,
         }}
       >
-        <div className="flex items-center gap-1.5" ref={menuContainerRef}>
-          <div className="flex items-center gap-1.5 font-semibold text-xs tracking-wide pr-2">
+        <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap" ref={menuContainerRef}>
+          <div className="flex items-center gap-1.5 font-semibold text-xs tracking-wide pr-2 shrink-0">
             <img src="/icon.png" className="w-4 h-4 object-contain rounded" alt="AITerminal" />
             <span className="font-bold text-slate-100">AITerminal</span>
           </div>
@@ -1722,7 +1843,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'session' ? null : 'session')}
-              className={`px-2.5 py-1 rounded text-xs transition-colors cursor-pointer ${
+              className={`px-2 py-1 rounded text-xs whitespace-nowrap transition-colors cursor-pointer ${
                 openMenu === 'session'
                   ? 'bg-indigo-600/25 text-indigo-200 font-medium'
                   : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
@@ -1809,6 +1930,7 @@ export function App() {
                   type="button"
                   onClick={() => {
                     const currentSess = activeSessions.find((s) => s.id === activeSessionId) || activeSessions[0] || null;
+                    setSessionLogsInitialView('logs');
                     setSessionLogsState({ isOpen: true, session: currentSess });
                     setOpenMenu(null);
                   }}
@@ -1816,6 +1938,42 @@ export function App() {
                 >
                   <FileText className="w-3.5 h-3.5 text-cyan-400" />
                   <span>{t('menu_session_logs')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const currentSess = activeSessions.find((s) => s.id === activeSessionId) || activeSessions[0] || null;
+                    setSessionLogsInitialView('recordings');
+                    setSessionLogsState({ isOpen: true, session: currentSess });
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <Video className="w-3.5 h-3.5 text-rose-400" />
+                  <span>{t('rec_tab_recordings')}</span>
+                </button>
+                <div className="h-px bg-slate-800/80 my-1" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsBastionOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <Shield className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{t('bastion_title')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTotpVaultOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{t('totp_vault_title')}</span>
                 </button>
                 <div className="h-px bg-slate-800/80 my-1" />
                 <button
@@ -1939,6 +2097,17 @@ export function App() {
                     </span>
                   )}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsHubOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <Store className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>{t('hub_btn')}</span>
+                </button>
                 <div className="h-px bg-slate-800/80 my-1.5" />
                 <div className="px-3 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
                   {t('menu_theme_select')}
@@ -2043,6 +2212,40 @@ export function App() {
                   </div>
                   <span className="text-[10px] text-slate-500 font-mono">Ctrl+/</span>
                 </button>
+                <div className="h-px bg-slate-800/80 my-1" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsHubOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <Store className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>{t('hub_btn')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsBastionOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <Shield className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{t('bastion_title')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTotpVaultOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{t('totp_vault_title')}</span>
+                </button>
               </div>
             )}
           </div>
@@ -2098,7 +2301,7 @@ export function App() {
           </div>
         </div>
 
-        {/* Right: X11 Server, Snippets, Split dropdown, Broadcast, and AI Copilot */}
+        {/* Right: X11 Server, Snippets, Toolbox, Split dropdown, Broadcast, and AI Copilot */}
         <div className="flex items-center gap-2">
           {/* X11 (X Server) Display Workbench quick-launch button */}
           <button
@@ -2130,6 +2333,26 @@ export function App() {
           >
             <FileCode className="w-3.5 h-3.5 text-indigo-400" />
             <span className="font-medium">{t('snippets')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsToolboxOpen(true)}
+            className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
+              isToolboxOpen || toolboxActiveCount > 0
+                ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/50 font-medium shadow-xs'
+                : 'bg-[#0b0f19] text-cyan-300 border-cyan-500/35 hover:bg-cyan-500/15'
+            }`}
+            title={t('toolbox_btn_tip')}
+          >
+            <Wrench className="w-3 h-3" />
+            <span>{t('toolbox_btn')}</span>
+            {toolboxActiveCount > 0 && (
+              <span className="inline-flex items-center gap-1 px-1 rounded-full bg-emerald-500/25 text-emerald-300 font-mono text-[10px]">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                {toolboxActiveCount}
+              </span>
+            )}
           </button>
 
           {/* Split layout dropdown */}
@@ -2249,26 +2472,6 @@ export function App() {
               </div>
             )}
           </div>
-
-          <button
-            type="button"
-            onClick={() => setIsToolboxOpen(true)}
-            className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] border transition-all cursor-pointer ${
-              isToolboxOpen || toolboxActiveCount > 0
-                ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/50 font-medium shadow-xs'
-                : 'bg-[#0b0f19] text-cyan-300 border-cyan-500/35 hover:bg-cyan-500/15'
-            }`}
-            title={t('toolbox_btn_tip')}
-          >
-            <Wrench className="w-3 h-3" />
-            <span>{t('toolbox_btn')}</span>
-            {toolboxActiveCount > 0 && (
-              <span className="inline-flex items-center gap-1 px-1 rounded-full bg-emerald-500/25 text-emerald-300 font-mono text-[10px]">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                {toolboxActiveCount}
-              </span>
-            )}
-          </button>
 
           <button
             type="button"
@@ -3089,11 +3292,16 @@ export function App() {
         }}
       />
 
-      {/* Modal: Session Logs */}
+      {/* Modal: Session Logs & Vector Replay Studio */}
       <SessionLogsModal
         isOpen={sessionLogsState.isOpen}
         session={sessionLogsState.session}
-        onClose={() => setSessionLogsState({ isOpen: false, session: null })}
+        aiConfig={aiConfig}
+        initialView={sessionLogsInitialView}
+        onClose={() => {
+          setSessionLogsState({ isOpen: false, session: null });
+          setSessionLogsInitialView('logs');
+        }}
       />
 
       {/* Modal: Ops Snippets Library */}
@@ -3402,6 +3610,48 @@ export function App() {
         onClose={() => setIsToolboxOpen(false)}
         savedSessions={savedSessions}
         onSummaryChange={(summary) => setToolboxActiveCount(summary.total_active)}
+      />
+
+      {/* 2FA Authenticator, Managed SSH Keys & Vault Security Modal */}
+      <TotpVaultModal
+        isOpen={isTotpVaultOpen}
+        onClose={() => setIsTotpVaultOpen(false)}
+        onSendCodeToActiveTerminal={(code) => {
+          const ptyId = `native-pty-${activeSessionId}`;
+          invoke('suppress_recording_secret', { sessionId: activeSessionId, durationMs: 900 }).catch(() => {});
+          invoke('write_pty', { id: ptyId, data: `${code}\r` }).catch(() => {
+            invoke('write_pty', { id: activeSessionId, data: `${code}\r` }).catch(() => {});
+          });
+        }}
+      />
+
+      {/* Bastion Launcher & Adapter Modal (DAS-Security/安恒, JumpServer, URI Protocols, Cloud Presets) */}
+      <BastionModal
+        isOpen={isBastionOpen}
+        onClose={() => setIsBastionOpen(false)}
+        onLaunchExternalRequest={handleExternalBastionLaunch}
+        onCreatePresetSession={(draft) => {
+          const added = addSavedSession(draft);
+          setSavedSessions(getSavedSessions());
+          setEditingSession(added);
+          setIsNewSessionOpen(true);
+        }}
+      />
+
+      {/* AITerminal Unified Ecosystem Hub (Skills, MCP Tools, One-Click Deploy Recipes, KB Packs) */}
+      <HubModal
+        isOpen={isHubOpen}
+        onClose={() => setIsHubOpen(false)}
+        sessions={[...activeSessions, ...savedSessions.filter((sv) => !activeSessions.some((a) => a.savedId === sv.id || a.id === sv.id))]}
+        activeSessionId={activeSessionId}
+        aiConfig={aiConfig}
+        onUseSkill={(slashCmd) => {
+          window.dispatchEvent(
+            new CustomEvent('aiterminal-insert-command', {
+              detail: { command: `${slashCmd} `, targetSessionId: activeSessionId },
+            })
+          );
+        }}
       />
     </div>
   );

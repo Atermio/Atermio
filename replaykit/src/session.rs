@@ -900,6 +900,7 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
             }
             s @ (ScreenState::Confirm { .. }
             | ScreenState::Input { .. }
+            | ScreenState::Login { .. }
             | ScreenState::Password { .. }
             | ScreenState::AnyKey
             | ScreenState::FullScreen) => {

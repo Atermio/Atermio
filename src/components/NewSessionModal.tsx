@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { SessionType, SessionGroup, SavedSession, SerialPortDetail } from '../types';
+import { SessionType, SessionGroup, SavedSession, SerialPortDetail, TotpEntrySummary, ManagedSshKeySummary } from '../types';
+import { listManagedSshKeys, listTotpEntries } from '../utils/vault';
 import { useI18n } from '../utils/i18n';
 import {
   X,
@@ -90,6 +91,11 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [password, setPassword] = useState('');
   const [authType, setAuthType] = useState<'password' | 'key'>('password');
   const [keyPath, setKeyPath] = useState('');
+  const [managedKeyId, setManagedKeyId] = useState('');
+  const [totpEntryId, setTotpEntryId] = useState('');
+  const [totpAutoFill, setTotpAutoFill] = useState(false);
+  const [availableTotps, setAvailableTotps] = useState<TotpEntrySummary[]>([]);
+  const [availableManagedKeys, setAvailableManagedKeys] = useState<ManagedSshKeySummary[]>([]);
   const [jumpHost, setJumpHost] = useState('');
   const [jumpHostAuthType, setJumpHostAuthType] = useState<'password' | 'key'>('password');
   const [jumpHostPassword, setJumpHostPassword] = useState('');
@@ -208,6 +214,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setPassword(initialData.password || '');
       setAuthType(initialData.authType || 'password');
       setKeyPath(initialData.keyPath || '');
+      setManagedKeyId(initialData.managedKeyId || '');
+      setTotpEntryId(initialData.totpEntryId || '');
+      setTotpAutoFill(Boolean(initialData.totpAutoFill));
       setJumpHost(initialData.jumpHost || '');
       setJumpHostAuthType(
         initialData.jumpHostAuthType || (initialData.keyPath && !initialData.jumpHostPassword ? 'key' : 'password')
@@ -249,6 +258,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setPassword('');
       setAuthType('password');
       setKeyPath('');
+      setManagedKeyId('');
+      setTotpEntryId('');
+      setTotpAutoFill(false);
       setJumpHost('');
       setJumpHostAuthType('password');
       setJumpHostPassword('');
@@ -283,6 +295,12 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setGroupId(defaultGroupId || 'default');
     }
   }, [initialData, isOpen, defaultGroupId]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    listTotpEntries().then(setAvailableTotps).catch(() => {});
+    listManagedSshKeys().then(setAvailableManagedKeys).catch(() => {});
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -437,6 +455,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           (isGraphicalType && type !== 'x11' && jumpHost.trim() && jumpHostAuthType === 'key' && keyPath.trim())
             ? keyPath.trim()
             : undefined,
+        managedKeyId: type === 'ssh' && authType === 'key' && managedKeyId ? managedKeyId : undefined,
+        totpEntryId: (type === 'ssh' || type === 'telnet' || type === 'serial') && totpEntryId ? totpEntryId : undefined,
+        totpAutoFill: (type === 'ssh' || type === 'telnet' || type === 'serial') && totpEntryId ? totpAutoFill : undefined,
+        bastionExpectSteps: initialData?.bastionExpectSteps,
         jumpHost:
           (type === 'ssh' || (isGraphicalType && type !== 'x11')) && jumpHost.trim()
             ? jumpHost.trim()
@@ -1449,6 +1471,75 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   </select>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Cross-Platform Vault Managed SSH Key & 2FA Authentication Binding (SSH / Telnet / Serial) */}
+          {(type === 'ssh' || type === 'telnet' || type === 'serial') && (
+            <div className="p-3 rounded-xl bg-slate-900/50 border border-slate-800/80 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-sky-300 flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>{t('session_2fa_vault_section')}</span>
+                </span>
+              </div>
+
+              {type === 'ssh' && authType === 'key' && availableManagedKeys.length > 0 && (
+                <div>
+                  <label className="text-[11px] text-slate-400 mb-1 block">
+                    {t('session_managed_ssh_key_label')}
+                  </label>
+                  <select
+                    value={managedKeyId}
+                    onChange={(e) => setManagedKeyId(e.target.value)}
+                    className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="">{t('session_managed_ssh_key_none')}</option>
+                    {availableManagedKeys.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {k.name} ({k.keyType} · {k.fingerprint.slice(0, 18)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                <div>
+                  <label className="text-[11px] text-slate-400 mb-1 block">
+                    {t('session_2fa_token_label')}
+                  </label>
+                  <select
+                    value={totpEntryId}
+                    onChange={(e) => setTotpEntryId(e.target.value)}
+                    className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="">{t('session_2fa_token_none')}</option>
+                    {availableTotps.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label
+                  className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer ${
+                    totpEntryId
+                      ? 'bg-slate-950 border-slate-700/80 text-slate-200'
+                      : 'bg-slate-950/40 border-slate-800/60 text-slate-500 cursor-not-allowed'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!totpEntryId}
+                    checked={totpAutoFill}
+                    onChange={(e) => setTotpAutoFill(e.target.checked)}
+                    className="rounded text-indigo-600 focus:ring-0"
+                  />
+                  <span className="truncate">{t('session_2fa_autofill_label')}</span>
+                </label>
+              </div>
             </div>
           )}
 

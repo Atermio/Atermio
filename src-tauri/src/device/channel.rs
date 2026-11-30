@@ -134,8 +134,12 @@ impl EventSink for TauriDeviceEventSink {
         if let Some(ref app) = self.app {
             match &event {
                 Event::Raw(bytes) => {
+                    use tauri::Manager;
                     let event_name = format!("pty-data-{}", self.session_id);
                     let text = String::from_utf8_lossy(bytes).to_string();
+                    if let Some(rec) = app.try_state::<crate::recorder::SessionRecorderManager>() {
+                        rec.record_output(&self.session_id, &text);
+                    }
                     let _ = app.emit(&event_name, text);
                 }
                 Event::Ready { prompt } => {

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { ExecutionReview, ApprovalMode } from '../types';
-import { Bot, Check, Copy, RotateCw, Play, Edit3, Lightbulb, Pause } from 'lucide-react';
+import { Bot, Check, Copy, RotateCw, Play, Edit3, Lightbulb, Pause, AlertTriangle } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { highlightShellCommand } from '../utils/codeHighlighter';
@@ -44,6 +44,7 @@ export interface AiReviewBlockProps {
   goal?: string;
   isAgentMode?: boolean;
   agentStep?: number;
+  maxAgentSteps?: number;
   autoApprove?: boolean;
   approvalMode?: ApprovalMode;
   isLatest?: boolean;
@@ -56,6 +57,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
   review,
   isAgentMode = false,
   agentStep = 1,
+  maxAgentSteps = 8,
   autoApprove = false,
   approvalMode = 'manual',
   isLatest = true,
@@ -72,11 +74,18 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
   const [countdown, setCountdown] = useState<number>(2);
 
   const isNextSafe = review.next_command ? isCommandSafe(review.next_command) : false;
+  const isStepLimitReached =
+    isLatest &&
+    !isNextExecuted &&
+    !review.is_goal_met &&
+    Boolean(review.next_command) &&
+    agentStep >= maxAgentSteps;
   const isAutoAllowed =
     isLatest &&
     !isNextExecuted &&
     !isPaused &&
     !review.is_goal_met &&
+    agentStep < maxAgentSteps &&
     Boolean(review.next_command) &&
     (approvalMode === 'full' || (approvalMode === 'safe' && isNextSafe) || (autoApprove && approvalMode === 'manual'));
 
@@ -165,8 +174,8 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
         </div>
 
         {isAgentMode && (
-          <span className="text-[11px] font-medium text-indigo-300 bg-indigo-950/80 border border-indigo-700/50 px-2 py-0.5 rounded">
-            {t('agent_step_badge', { step: agentStep })}
+          <span className="text-[11px] font-medium text-indigo-300 bg-indigo-950/80 border border-indigo-700/50 px-2 py-0.5 rounded font-mono">
+            {t('agent_step_badge', { step: agentStep })} / {maxAgentSteps}
           </span>
         )}
       </div>
@@ -324,6 +333,17 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
                 )}
               </div>
             </div>
+
+            {isStepLimitReached && (
+              <div className="flex items-start gap-2 px-2.5 py-2 rounded-lg bg-amber-950/50 border border-amber-500/40 text-[11px] text-amber-200 leading-relaxed">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 mt-0.5" />
+                <span>
+                  {t('agent_step_limit_reached')
+                    .replace('{step}', String(agentStep))
+                    .replace('{max}', String(maxAgentSteps))}
+                </span>
+              </div>
+            )}
 
             {/* Monospace Code Box */}
             <div

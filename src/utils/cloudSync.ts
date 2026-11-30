@@ -23,6 +23,14 @@ import {
 } from './sessionStorage';
 import { getSavedAiSkills, saveAiSkills } from './aiSkills';
 import { getKbConfig, getSavedMcpServers, saveKbConfig, saveMcpServers } from './aiEcosystem';
+import { getSavedJumpServers, saveJumpServers } from './bastionStorage';
+import { getHubSources, saveHubSources } from './hubStorage';
+import {
+  exportManagedSshKeysPortable,
+  exportTotpPortable,
+  importManagedSshKeysPortable,
+  importTotpPortable,
+} from './vault';
 import {
   BackupData,
   applyBackupData,
@@ -109,6 +117,10 @@ export function getDefaultCloudSyncConfig(): CloudSyncConfig {
       kbConfig: true,
       mcpServers: true,
       preferences: true,
+      totpEntries: true,
+      managedKeys: true,
+      bastionProviders: true,
+      hubSources: true,
     },
     deviceId: getOrCreateDeviceId(),
   };
@@ -248,7 +260,32 @@ export function collectScopedSnapshotData(scope: CloudSyncScope): CloudSnapshotD
     skills,
     kbConfig,
     mcpServers,
+    bastionProviders: scope.bastionProviders !== false ? getSavedJumpServers() : undefined,
+    hubSources: scope.hubSources !== false ? getHubSources() : undefined,
     preferences,
+  };
+}
+
+/**
+ * Collects full cross-platform snapshot including Vault-decrypted 2FA entries & Managed SSH Keys
+ * (strictly only when `allowEncryptedSecrets` is true so sensitive keys are never uploaded plaintext).
+ */
+export async function collectScopedSnapshotDataAsync(
+  scope: CloudSyncScope,
+  allowEncryptedSecrets: boolean
+): Promise<CloudSnapshotData> {
+  const base = collectScopedSnapshotData(scope);
+  if (!allowEncryptedSecrets) {
+    return base;
+  }
+  const [totpEntries, managedKeys] = await Promise.all([
+    scope.totpEntries !== false ? exportTotpPortable() : Promise.resolve([]),
+    scope.managedKeys !== false ? exportManagedSshKeysPortable() : Promise.resolve([]),
+  ]);
+  return {
+    ...base,
+    totpEntries: totpEntries.length > 0 ? totpEntries : undefined,
+    managedKeys: managedKeys.length > 0 ? managedKeys : undefined,
   };
 }
 
@@ -293,6 +330,10 @@ export function applyScopedSnapshotData(
     skills: scope.skills ? snapshot.skills : undefined,
     kbConfig: scope.kbConfig ? snapshot.kbConfig : undefined,
     mcpServers: scope.mcpServers ? snapshot.mcpServers : undefined,
+    totpEntries: scope.totpEntries !== false ? snapshot.totpEntries : undefined,
+    managedKeys: scope.managedKeys !== false ? snapshot.managedKeys : undefined,
+    bastionProviders: scope.bastionProviders !== false ? snapshot.bastionProviders : undefined,
+    hubSources: scope.hubSources !== false ? snapshot.hubSources : undefined,
   };
 
   applyBackupData(filtered, mode);
@@ -336,6 +377,28 @@ export function mergeCloudSnapshots(
   for (const m of remote.mcpServers || []) mcpMap.set(m.id, m);
   for (const m of local.mcpServers || []) mcpMap.set(m.id, m);
 
+  const totpMap = new Map<string, any>();
+  for (const t of remote.totpEntries || []) totpMap.set(t.id, t);
+  for (const t of local.totpEntries || []) {
+    const ex = totpMap.get(t.id);
+    if (!ex || (t.updatedAt || 0) >= (ex.updatedAt || 0)) totpMap.set(t.id, t);
+  }
+
+  const keyMap = new Map<string, any>();
+  for (const k of remote.managedKeys || []) keyMap.set(k.id, k);
+  for (const k of local.managedKeys || []) {
+    const ex = keyMap.get(k.id);
+    if (!ex || (k.updatedAt || 0) >= (ex.updatedAt || 0)) keyMap.set(k.id, k);
+  }
+
+  const bastionMap = new Map<string, any>();
+  for (const b of remote.bastionProviders || []) bastionMap.set(b.id, b);
+  for (const b of local.bastionProviders || []) bastionMap.set(b.id, b);
+
+  const hubMap = new Map<string, any>();
+  for (const h of remote.hubSources || []) hubMap.set(h.id, h);
+  for (const h of local.hubSources || []) hubMap.set(h.id, h);
+
   const mergedKb: KbConfig | undefined =
     local.kbConfig || remote.kbConfig
       ? {
@@ -353,6 +416,10 @@ export function mergeCloudSnapshots(
     skills: skillMap.size > 0 ? Array.from(skillMap.values()) : undefined,
     kbConfig: mergedKb,
     mcpServers: mcpMap.size > 0 ? Array.from(mcpMap.values()) : undefined,
+    totpEntries: totpMap.size > 0 ? Array.from(totpMap.values()) : undefined,
+    managedKeys: keyMap.size > 0 ? Array.from(keyMap.values()) : undefined,
+    bastionProviders: bastionMap.size > 0 ? Array.from(bastionMap.values()) : undefined,
+    hubSources: hubMap.size > 0 ? Array.from(hubMap.values()) : undefined,
     preferences: {
       ...(remote.preferences || {}),
       ...(local.preferences || {}),
@@ -407,7 +474,9 @@ export async function pushSnapshotToCloud(
   config: CloudSyncConfig,
   options: { force?: boolean; customData?: CloudSnapshotData } = {}
 ): Promise<CloudSyncActionResult> {
-  const data = options.customData || collectScopedSnapshotData(config.scope);
+  const data =
+    options.customData ||
+    (await collectScopedSnapshotDataAsync(config.scope, Boolean(config.encryptSnapshot)));
   const revision = await computeSnapshotRevision(data);
   const content = await encodeSnapshotEnvelope(data, config);
 
@@ -466,8 +535,17 @@ export async function pullSnapshotFromCloud(
   );
   const remoteData = await decodeSnapshotEnvelope(downloaded.content, config);
   applyScopedSnapshotData(remoteData, config.scope, mode);
+  if (config.scope.totpEntries !== false && remoteData.totpEntries?.length) {
+    await importTotpPortable(remoteData.totpEntries, mode === 'overwrite').catch(() => {});
+  }
+  if (config.scope.managedKeys !== false && remoteData.managedKeys?.length) {
+    await importManagedSshKeysPortable(remoteData.managedKeys, mode === 'overwrite').catch(() => {});
+  }
 
-  const newLocalData = collectScopedSnapshotData(config.scope);
+  const newLocalData = await collectScopedSnapshotDataAsync(
+    config.scope,
+    Boolean(config.encryptSnapshot)
+  );
   const newRevision = await computeSnapshotRevision(newLocalData);
 
   const updated: CloudSyncConfig = {
@@ -508,7 +586,10 @@ export async function pullSnapshotFromCloud(
 export async function performSmartCloudSync(
   config: CloudSyncConfig
 ): Promise<CloudSyncActionResult> {
-  const localData = collectScopedSnapshotData(config.scope);
+  const localData = await collectScopedSnapshotDataAsync(
+    config.scope,
+    Boolean(config.encryptSnapshot)
+  );
   const localRev = await computeSnapshotRevision(localData);
   const remoteMeta = await invoke<CloudRemoteMetadata>('cloud_sync_fetch_metadata', {
     config: toBackendPayloadConfig(config),
@@ -626,7 +707,10 @@ export async function resolveCloudSyncConflict(
   }
 
   // Smart merge both sides, apply locally, and push merged snapshot
-  const localData = collectScopedSnapshotData(config.scope);
+  const localData = await collectScopedSnapshotDataAsync(
+    config.scope,
+    Boolean(config.encryptSnapshot)
+  );
   const merged = mergeCloudSnapshots(localData, conflict.remoteData);
   if (config.scope.sessions) {
     saveAllSessions(merged.sessions);
@@ -643,6 +727,18 @@ export async function resolveCloudSyncConflict(
   }
   if (config.scope.mcpServers && merged.mcpServers) {
     saveMcpServers(merged.mcpServers);
+  }
+  if (config.scope.bastionProviders !== false && merged.bastionProviders) {
+    saveJumpServers(merged.bastionProviders);
+  }
+  if (config.scope.hubSources !== false && merged.hubSources) {
+    saveHubSources(merged.hubSources);
+  }
+  if (config.scope.totpEntries !== false && merged.totpEntries?.length) {
+    await importTotpPortable(merged.totpEntries, true).catch(() => {});
+  }
+  if (config.scope.managedKeys !== false && merged.managedKeys?.length) {
+    await importManagedSshKeysPortable(merged.managedKeys, true).catch(() => {});
   }
   window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
 

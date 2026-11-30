@@ -38,6 +38,10 @@ pub struct RemoteSessionConfig {
     pub remote_command: Option<String>,
     #[serde(default)]
     pub proxy_command: Option<String>,
+    #[serde(default)]
+    pub managed_key_id: Option<String>,
+    #[serde(default)]
+    pub totp_entry_id: Option<String>,
 }
 
 /// Helper to determine if a session targets a network switch/router appliance rather than standard Linux server.
@@ -450,8 +454,15 @@ pub fn get_ssh_algorithm_args(mode: Option<&str>) -> Vec<String> {
     }
 }
 
-/// Creates an askpass script and temporary password file in an isolated directory
-pub fn create_ssh_askpass_dir(pass: &str, tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+/// Creates an askpass script and temporary password file in an isolated directory.
+/// When `otp_code` is provided, the askpass script inspects OpenSSH's prompt argument
+/// and returns the OTP code for 2FA/MFA/Verification/OTP challenges while returning
+/// the regular password for standard password prompts.
+pub fn create_ssh_askpass_dir_with_otp(
+    pass: &str,
+    otp_code: Option<&str>,
+    tag: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let temp_dir = std::env::temp_dir();
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -466,11 +477,50 @@ pub fn create_ssh_askpass_dir(pass: &str, tag: &str) -> Option<(std::path::PathB
         let _ = std::fs::remove_dir_all(&auth_dir);
         return None;
     }
+    let has_otp = otp_code.map(|c| !c.trim().is_empty()).unwrap_or(false);
+    if let Some(code) = otp_code.filter(|c| !c.trim().is_empty()) {
+        let otp_file = auth_dir.join("otp.txt");
+        if std::fs::write(&otp_file, code.trim().as_bytes()).is_err() {
+            let _ = std::fs::remove_dir_all(&auth_dir);
+            return None;
+        }
+    }
 
     #[cfg(target_os = "windows")]
-    let (script_name, script_content) = ("askpass.cmd", "@type \"%~dp0pwd.txt\"\r\n");
+    let (script_name, script_content) = if has_otp {
+        (
+            "askpass.cmd",
+            concat!(
+                "@echo off\r\n",
+                "set \"PROMPT=%*\"\r\n",
+                "echo %PROMPT% | findstr /I \"verification otp mfa authenticator token passcode\" >nul\r\n",
+                "if not errorlevel 1 (\r\n",
+                "  type \"%~dp0otp.txt\"\r\n",
+                ") else (\r\n",
+                "  type \"%~dp0pwd.txt\"\r\n",
+                ")\r\n"
+            ),
+        )
+    } else {
+        ("askpass.cmd", "@type \"%~dp0pwd.txt\"\r\n")
+    };
+
     #[cfg(not(target_os = "windows"))]
-    let (script_name, script_content) = ("askpass.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/pwd.txt\"\n");
+    let (script_name, script_content) = if has_otp {
+        (
+            "askpass.sh",
+            concat!(
+                "#!/bin/sh\n",
+                "PROMPT=$(printf '%s' \"$*\" | tr '[:upper:]' '[:lower:]')\n",
+                "case \"$PROMPT\" in\n",
+                "  *verification*|*otp*|*mfa*|*authenticator*|*token*|*passcode*) cat \"$(dirname \"$0\")/otp.txt\" ;;\n",
+                "  *) cat \"$(dirname \"$0\")/pwd.txt\" ;;\n",
+                "esac\n"
+            ),
+        )
+    } else {
+        ("askpass.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/pwd.txt\"\n")
+    };
 
     let script_path = auth_dir.join(script_name);
     if std::fs::write(&script_path, script_content).is_err() {
@@ -485,6 +535,11 @@ pub fn create_ssh_askpass_dir(pass: &str, tag: &str) -> Option<(std::path::PathB
     }
 
     Some((script_path, auth_dir))
+}
+
+/// Creates an askpass script and temporary password file in an isolated directory
+pub fn create_ssh_askpass_dir(pass: &str, tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    create_ssh_askpass_dir_with_otp(pass, None, tag)
 }
 
 pub fn is_interactive_prompt_text(s: &str) -> bool {
@@ -519,6 +574,12 @@ pub fn is_interactive_prompt_text(s: &str) -> bool {
             || last_lower.contains("user name")
             || last_lower.contains("password")
             || last_lower.contains("passcode")
+            || last_lower.contains("verification code")
+            || last_lower.contains("authenticator")
+            || last_lower.contains("mfa")
+            || last_lower.contains("otp")
+            || last_lower.contains("动态口令")
+            || last_lower.contains("验证码")
             || last_lower.contains("please input")
             || last_lower.contains("press the enter key")
             || last_lower.contains("enter key")
@@ -560,9 +621,16 @@ pub fn is_telnet_prompt(s: &str) -> bool {
         if l.starts_with('#') {
             return false;
         }
-        // Shell commands, redirects, or scripts are NEVER device prompts
-        if l.contains("2>")
-            || l.contains("1>")
+        // Shell commands, redirects, or scripts are NEVER device prompts.
+        // Note: match explicit shell redirect forms (` 2>`, `2>&`, `2>/`, ` 1>`, `1>&`, `1>/`)
+        // instead of bare `"1>"` / `"2>"`, which would falsely reject switch prompts ending in `1` or `2`
+        // (e.g. `<SW1>`, `<SZNS_10D#1-10.0.0.1>`, `<CORE-10.0.0.2>`, `Switch2>`).
+        if l.contains(" 2>")
+            || l.contains(" 1>")
+            || l.contains("2>&")
+            || l.contains("1>&")
+            || l.contains("2>/")
+            || l.contains("1>/")
             || l.contains("&>")
             || l.contains(">&")
             || l.contains("/dev/null")
@@ -576,12 +644,28 @@ pub fn is_telnet_prompt(s: &str) -> bool {
         }
 
         // 1. H3C Comware / Huawei VRP prompt: <hostname> or [hostname] or [hostname-view]
-        // Examples: <BL3F-JG10-10.0.0.27>, [BL3F-JG10-10.0.0.27], [BL3F-JG10-10.0.0.27-Vlan-interface300]
-        if (l.starts_with('<') && l.ends_with('>')) || (l.starts_with('[') && l.ends_with(']')) {
-            let inner = &l[1..l.len() - 1].trim();
-            if inner.len() >= 1 && !inner.contains(' ') && !inner.contains(';') && inner.chars().any(|c| c.is_alphanumeric()) {
-                return true;
+        // Examples: <BL3F-JG10-10.0.0.27>, <SZNS_10D#1-10.0.0.1>, [BL3F-JG10-10.0.0.27-Vlan-interface300]
+        // IMPORTANT: If a line starts with '<' (or non-Linux '['), it MUST be closed with '>' (or ']')
+        // so switch sysnames containing '#' (e.g. `<SZNS_10D#1>`) are never truncated mid-prompt!
+        if l.starts_with('<') {
+            if !l.ends_with('>') {
+                return false;
             }
+            let inner = l[1..l.len() - 1].trim();
+            return !inner.is_empty()
+                && !inner.contains(' ')
+                && !inner.contains(';')
+                && inner.chars().any(|c| c.is_alphanumeric());
+        }
+        if l.starts_with('[') && !l.contains('@') && !l.contains('~') {
+            if !l.ends_with(']') {
+                return false;
+            }
+            let inner = l[1..l.len() - 1].trim();
+            return !inner.is_empty()
+                && !inner.contains(' ')
+                && !inner.contains(';')
+                && inner.chars().any(|c| c.is_alphanumeric());
         }
 
         // 2. Cisco IOS / Arista EOS / Linux shell prompt: Hostname# or Hostname> or user@host:~$
@@ -2461,7 +2545,11 @@ fn spawn_persistent_ssh_shell(
                                             && trimmed_l.len() <= 120
                                             && (trimmed_l.contains("password")
                                                 || trimmed_l.contains("passphrase")
+                                                || trimmed_l.contains("api key")
+                                                || trimmed_l.contains("secret")
+                                                || trimmed_l.contains("token")
                                                 || trimmed_l.contains("密码")
+                                                || trimmed_l.contains("密钥")
                                                 || trimmed_l.contains("enter file")
                                                 || trimmed_l.contains("save the key")
                                                 || trimmed_l.contains("type 'yes'")
@@ -2752,8 +2840,15 @@ fn spawn_persistent_ssh_shell(
         let mut reader = std::io::BufReader::new(switch_stdout);
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
+        let mut just_flushed_prompt = false;
         while let Ok(1) = reader.read(&mut byte) {
             let b = byte[0];
+            if just_flushed_prompt {
+                just_flushed_prompt = false;
+                if b == b' ' {
+                    continue;
+                }
+            }
             if b == b'\n' || b == b'\r' {
                 if !buf.is_empty() {
                     let l = String::from_utf8_lossy(&buf).to_string();
@@ -2768,12 +2863,13 @@ fn spawn_persistent_ssh_shell(
                 let trimmed = curr_str.trim();
                 let is_pager = b == b'-' && (trimmed == "---- More ----" || trimmed == "--More--" || (trimmed.starts_with("---- More") && trimmed.ends_with("----")));
                 let is_prompt = (b == b'>' || b == b']' || b == b'#') && is_telnet_prompt(trimmed);
-                let is_delimiter = b == b':' || b == b')';
+                let is_delimiter = b == b':' || b == b')' || b == b']' || b == b'?';
                 let is_interactive = is_delimiter && is_interactive_prompt_text(trimmed);
 
                 if is_pager || is_prompt || is_interactive {
                     let l = curr_str.to_string();
                     buf.clear();
+                    just_flushed_prompt = is_interactive;
                     if sw_tx_out.send(l).is_err() {
                         break;
                     }
@@ -2857,7 +2953,9 @@ fn spawn_persistent_ssh_shell(
                 || (sw_last_prompt.starts_with('[') && sw_last_prompt.ends_with(']') && !sw_last_prompt.contains('@'))
                 || (!sw_last_prompt.contains('@') && (sw_last_prompt.ends_with('#') || sw_last_prompt.ends_with('>'))))
                 && !sw_last_prompt.contains("shopt")
-                && !sw_last_prompt.contains("2>")
+                && !sw_last_prompt.contains(" 2>")
+                && !sw_last_prompt.contains("2>/")
+                && !sw_last_prompt.contains("2>&")
                 && !sw_last_prompt.contains("expand_aliases"));
 
         let (os_name, detected_hostname) = if is_real_switch {
@@ -3368,12 +3466,314 @@ fn is_interactive_file_op(cmd: &str) -> bool {
     matches!(lower.as_str(), "rm" | "cp" | "mv") && rest.iter().any(|t| t.starts_with('-') && t.contains('i'))
 }
 
+/// Detects interactive shell `read` prompts (e.g. `read -rsp 'API Key: ' KEY; echo` or
+/// a multi-line script containing `read -p ... VAR`) while excluding non-interactive
+/// `echo x | read`, `read x <<< y`, and `while read ... done < file` idioms.
+fn has_interactive_shell_read(cmd: &str) -> bool {
+    let raw = cmd.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Split top-level segments by `;`, `&&`, `||` outside quotes
+        let mut segs: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut in_s = false;
+        let mut in_d = false;
+        let mut esc = false;
+        let chars: Vec<char> = trimmed.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if esc {
+                cur.push(c);
+                esc = false;
+                i += 1;
+                continue;
+            }
+            if c == '\\' && !in_s {
+                cur.push(c);
+                esc = true;
+                i += 1;
+                continue;
+            }
+            if c == '\'' && !in_d {
+                in_s = !in_s;
+                cur.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '"' && !in_s {
+                in_d = !in_d;
+                cur.push(c);
+                i += 1;
+                continue;
+            }
+            if !in_s && !in_d {
+                if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+                    break;
+                }
+                if c == ';' {
+                    segs.push(std::mem::take(&mut cur));
+                    i += 1;
+                    continue;
+                }
+                if (c == '&' || c == '|') && i + 1 < chars.len() && chars[i + 1] == c {
+                    segs.push(std::mem::take(&mut cur));
+                    i += 2;
+                    continue;
+                }
+            }
+            cur.push(c);
+            i += 1;
+        }
+        if !cur.trim().is_empty() {
+            segs.push(cur);
+        }
+
+        for seg in segs {
+            let s = seg.trim();
+            if s.is_empty() || s.contains("<<<") || s.contains('|') {
+                continue;
+            }
+            // Skip file-redirected read (`read x < file`)
+            if s.contains(" < ") || s.contains(" <") {
+                continue;
+            }
+            let mut parts = s.split_whitespace();
+            let mut tok = match parts.next() {
+                Some(t) => t,
+                None => continue,
+            };
+            while matches!(tok, "builtin" | "command") || (tok.contains('=') && !tok.starts_with('-')) {
+                tok = match parts.next() {
+                    Some(t) => t,
+                    None => break,
+                };
+            }
+            if tok == "read" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts target shell variable names from a single-line `read` command
+/// (e.g. `read -rsp 'API Key: ' KEY; echo` -> `["KEY"]`) so values read inside an
+/// inline PTY subshell can be synced back into the parent persistent SSH shell.
+fn extract_read_var_names(cmd: &str) -> Vec<String> {
+    let raw = cmd.trim();
+    if raw.is_empty() || raw.contains('\n') {
+        return Vec::new();
+    }
+    // Extract first `;`-separated segment that invokes `read`
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut esc = false;
+    let mut read_seg = String::new();
+    for ch in raw.chars() {
+        if esc {
+            read_seg.push(ch);
+            esc = false;
+            continue;
+        }
+        if ch == '\\' && !in_s {
+            read_seg.push(ch);
+            esc = true;
+            continue;
+        }
+        if ch == '\'' && !in_d {
+            in_s = !in_s;
+            read_seg.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_s {
+            in_d = !in_d;
+            read_seg.push(ch);
+            continue;
+        }
+        if !in_s && !in_d && ch == ';' {
+            if read_seg.trim_start().starts_with("read") {
+                break;
+            }
+            read_seg.clear();
+            continue;
+        }
+        read_seg.push(ch);
+    }
+
+    // Tokenize respecting quotes
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    in_s = false;
+    in_d = false;
+    esc = false;
+    for ch in read_seg.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+            continue;
+        }
+        if ch == '\\' && !in_s {
+            esc = true;
+            continue;
+        }
+        if ch == '\'' && !in_d {
+            in_s = !in_s;
+            continue;
+        }
+        if ch == '"' && !in_s {
+            in_d = !in_d;
+            continue;
+        }
+        if !in_s && !in_d && ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    let Some(read_pos) = tokens.iter().position(|t| t == "read") else {
+        return Vec::new();
+    };
+    let mut vars = Vec::new();
+    let mut idx = read_pos + 1;
+    let mut after_double_dash = false;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            idx += 1;
+            continue;
+        }
+        if !after_double_dash && tok.starts_with('-') && tok.len() > 1 {
+            // Options taking a separate argument when they appear at the end of a flag cluster (e.g. -rsp 'API Key: ', -t 5, -n 1, -d :, -a arr, -i init, -u 3)
+            let last_flag = tok.chars().last().unwrap_or(' ');
+            if matches!(last_flag, 'p' | 'a' | 'd' | 'i' | 'n' | 'N' | 't' | 'u') {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        let is_valid_ident = !tok.is_empty()
+            && tok
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic() || c == '_')
+                .unwrap_or(false)
+            && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if is_valid_ident {
+            vars.push(tok.clone());
+        }
+        idx += 1;
+    }
+    if vars.is_empty() {
+        vars.push("REPLY".to_string());
+    }
+    vars
+}
+
+/// Detects single-line shell state-mutating commands (`VAR=...`, `BODY=$(...)`, `export ...`, `unset ...`)
+/// that must run in the parent persistent SSH shell so variables persist across sequential commands.
+fn is_parent_shell_state_command(trimmed_cmd: &str) -> bool {
+    if trimmed_cmd.is_empty()
+        || trimmed_cmd.contains('\n')
+        || trimmed_cmd.ends_with('&')
+        || trimmed_cmd.contains("<<<")
+    {
+        return false;
+    }
+    let first_word = trimmed_cmd.split_whitespace().next().unwrap_or("");
+    if matches!(first_word, "export" | "unset" | "declare" | "typeset" | "readonly" | "alias" | "unalias")
+        && !trimmed_cmd.contains(';')
+        && !trimmed_cmd.contains("&&")
+        && !trimmed_cmd.contains("||")
+        && !trimmed_cmd.contains('|')
+    {
+        return true;
+    }
+    // Pure variable assignment: `IDENT=VALUE` with no trailing unquoted command token
+    // (properly respects quotes and `$(...)` command substitutions like `BODY=$(python3 -c '...')`)
+    let Some(eq_idx) = trimmed_cmd.find('=') else {
+        return false;
+    };
+    let lhs = &trimmed_cmd[..eq_idx];
+    if lhs.is_empty()
+        || !lhs
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+        || !lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let rhs = &trimmed_cmd[eq_idx + 1..];
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut esc = false;
+    let mut paren_depth = 0i32;
+    let mut backtick = false;
+    for ch in rhs.chars() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if ch == '\\' && !in_s {
+            esc = true;
+            continue;
+        }
+        if ch == '\'' && !in_d && !backtick {
+            in_s = !in_s;
+            continue;
+        }
+        if ch == '"' && !in_s && !backtick {
+            in_d = !in_d;
+            continue;
+        }
+        if !in_s && !in_d {
+            if ch == '`' {
+                backtick = !backtick;
+                continue;
+            }
+            if !backtick {
+                if ch == '(' {
+                    paren_depth += 1;
+                    continue;
+                }
+                if ch == ')' && paren_depth > 0 {
+                    paren_depth -= 1;
+                    continue;
+                }
+                if paren_depth == 0 && (ch.is_whitespace() || matches!(ch, ';' | '|' | '&')) {
+                    return false;
+                }
+            }
+        }
+    }
+    !in_s && !in_d && !backtick && paren_depth == 0
+}
+
 /// Inline stdin FIFO + PTY pairing guard:
 /// Always pair an open stdin FIFO (`<&3 3>&-`) with an inline PTY (`script -qefc`) so `isatty(1) == 1`
 /// and libc stdout never 4KB-block-buffers a prompt into a silent deadlock!
 /// Unlisted binaries run first with `</dev/null`, fail fast on EOF, and get auto-upgraded to inline PTY + FIFO.
 fn needs_inline_stdin_fifo(cmd: &str) -> bool {
-    is_inline_progress_command(cmd) || needs_inline_tty_prompt(cmd) || is_interactive_file_op(cmd)
+    is_inline_progress_command(cmd)
+        || needs_inline_tty_prompt(cmd)
+        || is_interactive_file_op(cmd)
+        || has_interactive_shell_read(cmd)
 }
 
 /// Extracts the inner command when a single-line shell command ends with a standalone background `&`
@@ -3851,6 +4251,8 @@ where
             let mut has_seen_any_output = false;
             let mut auto_page = false;
             let mut disconnected_eof = false;
+            let mut pending_inline_prompt = false;
+            let mut pending_echo_answer: Option<String> = None;
 
             loop {
                 if is_cancelled() {
@@ -3918,6 +4320,12 @@ where
                         auto_page = false;
                     } else {
                         let to_write = user_input;
+                        if pending_inline_prompt {
+                            let ans_trim = to_write.trim_end_matches(&['\r', '\n'][..]).trim();
+                            if !ans_trim.is_empty() {
+                                pending_echo_answer = Some(ans_trim.to_string());
+                            }
+                        }
                         let _ = shell.stdin.write_all(to_write.as_bytes()).and_then(|_| shell.stdin.flush());
                     }
                 }
@@ -3975,6 +4383,36 @@ where
 
                         has_seen_any_output = true;
                         let line_final = clean_telnet_pager_markers(&clean_line);
+                        let line_final_trim = line_final.trim();
+
+                        // If the previous line was an inline interactive prompt (`login:`, `Username:`, `[Y/N]:`)
+                        // and the switch just echoed back the user's answer (e.g. `admin` or `y`),
+                        // merge it onto the same prompt line (`login: admin`) instead of starting a new line!
+                        if pending_inline_prompt && !line_final_trim.is_empty() {
+                            pending_inline_prompt = false;
+                            if let Some(expected) = pending_echo_answer.take() {
+                                let matches_echo = line_final_trim == expected
+                                    || line_final_trim.ends_with(&format!(": {}", expected))
+                                    || line_final_trim.ends_with(&format!(":{}", expected));
+                                if matches_echo {
+                                    if full_output.ends_with('\n') {
+                                        full_output.pop();
+                                    }
+                                    if !full_output.ends_with(' ') {
+                                        full_output.push(' ');
+                                    }
+                                    full_output.push_str(&expected);
+                                    full_output.push('\n');
+                                    continue;
+                                }
+                            }
+                        } else if !line_final_trim.is_empty() {
+                            pending_echo_answer = None;
+                        }
+
+                        if is_interactive_prompt_text(line_final_trim) {
+                            pending_inline_prompt = true;
+                        }
                         full_output.push_str(&line_final);
                         full_output.push('\n');
                         on_chunk(&line_final);
@@ -4135,7 +4573,7 @@ where
         } else if is_user_cmd
             && !force_inline_pty_retry
             && !use_inline_fifo
-            && is_fast_direct_ssh_command(trimmed_cmd)
+            && (is_fast_direct_ssh_command(trimmed_cmd) || is_parent_shell_state_command(trimmed_cmd))
         {
             // Ultra-low-latency direct execution path for non-blocking commands (`ls`, `cd`, `pwd`, `ip addr`, `df -h`, etc.):
             // Runs directly in the persistent shell with stdin redirected from `/dev/null` (so builtins like `cd`/`export`
@@ -4164,17 +4602,60 @@ where
             } else {
                 ""
             };
+            let has_shell_read = has_interactive_shell_read(trimmed_cmd);
+            let read_sync_vars = if has_shell_read && !trimmed_cmd.contains('\n') {
+                extract_read_var_names(trimmed_cmd)
+            } else {
+                Vec::new()
+            };
+            let read_vars_file = format!("/tmp/.aiterm_rv_${{$}}_{}.sh", pass_tag);
+            let parent_read_vars_import = if !read_sync_vars.is_empty() {
+                format!(
+                    "if [ -f \"{0}\" ]; then . \"{0}\" 2>/dev/null; rm -f \"{0}\" 2>/dev/null; fi\n",
+                    read_vars_file
+                )
+            } else {
+                String::new()
+            };
             let use_inline_pty = is_user_cmd
                 && (force_inline_pty_retry
                     || is_inline_progress_command(trimmed_cmd)
                     || needs_inline_tty_prompt(trimmed_cmd)
-                    || is_interactive_file_op(trimmed_cmd));
+                    || is_interactive_file_op(trimmed_cmd)
+                    || has_shell_read);
             let exec_body = if use_inline_pty {
-                let escaped_script_cmd = trimmed_cmd.replace('\'', "'\\''");
-                format!(
-                    "if command -v script >/dev/null 2>&1 && script --version 2>&1 | grep -qi util-linux; then\n    script -qefc 'stty -echo cols '\"${{COLUMNS:-100}}\"' 2>/dev/null; {}' /dev/null\n  else\n    {{\n{}\n    }}\n  fi",
-                    escaped_script_cmd, command
-                )
+                if trimmed_cmd.contains('\n') || has_shell_read {
+                    // Use a Base64-decoded temp bash script inside `script -qefc` so multi-line scripts,
+                    // nested quotes, CJK literals, `read -rsp`, background jobs (`&`), and `wait` execute
+                    // in ONE real bash PTY with zero quoting/dash pitfalls.
+                    // For single-line `read ... VAR`, persist read variables back into the parent SSH shell via a 0600 file.
+                    use base64::Engine as _;
+                    let script_src = if !read_sync_vars.is_empty() {
+                        let var_list = read_sync_vars.join(" ");
+                        format!(
+                            "{}\n__ait_rrc=$?\nif [ $__ait_rrc -eq 0 ]; then (umask 077; declare -p {} > \"$__AITERM_RV_FILE\" 2>/dev/null); fi\nexit $__ait_rrc\n",
+                            command, var_list
+                        )
+                    } else {
+                        command.to_string()
+                    };
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(script_src.as_bytes());
+                    let rv_env = if !read_sync_vars.is_empty() {
+                        format!("export __AITERM_RV_FILE=\"{}\"\n  rm -f \"$__AITERM_RV_FILE\" 2>/dev/null\n  ", read_vars_file)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}__aiterm_sf=\"/tmp/.aiterm_sc_${{$}}_{}.sh\"\n  printf '%s' '{}' | base64 -d > \"$__aiterm_sf\"\n  if command -v script >/dev/null 2>&1 && script --version 2>&1 | grep -qi util-linux; then\n    script -qefc 'stty -echo cols '\"${{COLUMNS:-100}}\"' 2>/dev/null; bash \"'\"$__aiterm_sf\"'\"' /dev/null\n  else\n    bash \"$__aiterm_sf\"\n  fi\n  __aiterm_sc_ec=$?\n  rm -f \"$__aiterm_sf\" 2>/dev/null\n  (exit $__aiterm_sc_ec)",
+                        rv_env, pass_tag, b64
+                    )
+                } else {
+                    let escaped_script_cmd = trimmed_cmd.replace('\'', "'\\''");
+                    format!(
+                        "if command -v script >/dev/null 2>&1 && script --version 2>&1 | grep -qi util-linux; then\n    script -qefc 'stty -echo cols '\"${{COLUMNS:-100}}\"' 2>/dev/null; {}' /dev/null\n  else\n    {{\n{}\n    }}\n  fi",
+                        escaped_script_cmd, command
+                    )
+                }
             } else {
                 format!("{{\n{}\n}}", command)
             };
@@ -4200,7 +4681,7 @@ where
             // 3. Enable set -m + `trap ':' CHLD` so `SIGCHLD` interrupts `read -t` immediately when the subshell exits,
             //    and emit SUBDONE only if `$PWD` actually changed inside the subshell to avoid 2-packet Nagle stalls!
             format!(
-                "{{\n{}{}{}__aiterm_orig_pwd=\"$PWD\"\nexport PYTHONUNBUFFERED=1 2>/dev/null\ntrap ':' CHLD 2>/dev/null\nset -m 2>/dev/null\n(\n  trap - CHLD 2>/dev/null\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {}\n  __aiterm_sub_ec=$?\n  if [ \"$PWD\" != \"$__aiterm_orig_pwd\" ]; then printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$PWD\"; fi\n  exit $__aiterm_sub_ec\n) {} &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\n__aiterm_w=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  __aiterm_t=0.025; if [ $__aiterm_w -lt 4 ]; then __aiterm_t=0.005; __aiterm_w=$((__aiterm_w + 1)); fi\n  if IFS= LC_NUMERIC=C read -r -t $__aiterm_t __aiterm_ctrl 2>/dev/null; then\n    case \"$__aiterm_ctrl\" in\n{}      *__AITERM_SIGINT__*)\n        __aiterm_cancelled=1\n        printf \"^C\"\n{}        kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n        ;;\n      *__AITERM_SIGKILL__*)\n        __aiterm_cancelled=1\n        kill -KILL -$__aiterm_subpid 2>/dev/null || pkill -KILL -P $__aiterm_subpid 2>/dev/null || kill -KILL $__aiterm_subpid 2>/dev/null\n        break\n        ;;\n    esac\n  fi\ndone\ntrap - CHLD 2>/dev/null\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\n{}if [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$PWD\" \"$HOME\" \"${{HOSTNAME%%.*}}\"\n{}}}\n",
+                "{{\n{}{}{}__aiterm_orig_pwd=\"$PWD\"\nexport PYTHONUNBUFFERED=1 2>/dev/null\ntrap ':' CHLD 2>/dev/null\nset -m 2>/dev/null\n(\n  trap - CHLD 2>/dev/null\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {}\n  __aiterm_sub_ec=$?\n  if [ \"$PWD\" != \"$__aiterm_orig_pwd\" ]; then printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$PWD\"; fi\n  exit $__aiterm_sub_ec\n) {} &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\n__aiterm_w=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  __aiterm_t=0.025; if [ $__aiterm_w -lt 4 ]; then __aiterm_t=0.005; __aiterm_w=$((__aiterm_w + 1)); fi\n  if IFS= LC_NUMERIC=C read -r -t $__aiterm_t __aiterm_ctrl 2>/dev/null; then\n    case \"$__aiterm_ctrl\" in\n{}      *__AITERM_SIGINT__*)\n        __aiterm_cancelled=1\n        printf \"^C\"\n{}        kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n        ;;\n      *__AITERM_SIGKILL__*)\n        __aiterm_cancelled=1\n        kill -KILL -$__aiterm_subpid 2>/dev/null || pkill -KILL -P $__aiterm_subpid 2>/dev/null || kill -KILL $__aiterm_subpid 2>/dev/null\n        break\n        ;;\n    esac\n  fi\ndone\ntrap - CHLD 2>/dev/null\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\n{}{}if [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$PWD\" \"$HOME\" \"${{HOSTNAME%%.*}}\"\n{}}}\n",
                 cd_prefix,
                 reap_stmt,
                 fifo_open,
@@ -4210,6 +4691,7 @@ where
                 fifo_stdin_case,
                 fifo_sigint_ctrl_c,
                 fifo_cleanup,
+                parent_read_vars_import,
                 meta_prefix,
                 if pty_pass == 0 { history_record_stmt.as_str() } else { "" }
             )
@@ -4218,7 +4700,8 @@ where
             && (force_inline_pty_retry
                 || is_inline_progress_command(trimmed_cmd)
                 || needs_inline_tty_prompt(trimmed_cmd)
-                || is_interactive_file_op(trimmed_cmd));
+                || is_interactive_file_op(trimmed_cmd)
+                || has_interactive_shell_read(trimmed_cmd));
         let pass_start = Instant::now();
 
         // Register interactive stdin channel for inline [y/N] confirmation / password forwarding
@@ -4936,7 +5419,7 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     });
 
     let init_script = if cfg!(target_os = "windows") {
-        "chcp 65001 >$null\n[Console]::InputEncoding = [System.Text.Encoding]::UTF8\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$OutputEncoding = [System.Text.Encoding]::UTF8\nif (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering = 'Ansi' }\nfunction prompt { \"\" }\nfunction ll { Get-ChildItem -Force @args }\nfunction la { Get-ChildItem -Force @args }\n[Console]::Out.WriteLine(\"__AITERMINAL_LOCAL_READY__\")\n[Console]::Out.Flush()\n"
+        "chcp 65001 >$null\n$__ait_utf8 = [System.Text.UTF8Encoding]::new($false)\n[Console]::InputEncoding = $__ait_utf8\n[Console]::OutputEncoding = $__ait_utf8\n$OutputEncoding = $__ait_utf8\nif (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering = 'Ansi' }\nfunction prompt { \"\" }\nfunction ll { Get-ChildItem -Force @args }\nfunction la { Get-ChildItem -Force @args }\n[Console]::Out.WriteLine(\"__AITERMINAL_LOCAL_READY__\")\n[Console]::Out.Flush()\n"
     } else {
         "shopt -s expand_aliases 2>/dev/null\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nunalias ll la 2>/dev/null\nll() { ls -l --color=always \"$@\"; }\nla() { ls -A --color=always \"$@\"; }\necho \"__AITERMINAL_LOCAL_READY__\"\n"
     };
@@ -5053,9 +5536,24 @@ where
                 }
                 _ => String::new(),
             };
+            // Windows PowerShell 5.1 opens its `-Command -` stdin StreamReader with the system OEM
+            // codepage (e.g. CP936/GBK) at process startup, ignoring later `[Console]::InputEncoding`
+            // updates. Tunnel any non-ASCII script or CWD through pure-ASCII Base64 + UTF-8 decode so
+            // CJK/Unicode literals (e.g. Format-Table Chinese headers) never suffer UTF-8-as-GBK mojibake.
+            let exec_body = if cd_stmt.is_ascii() && command.is_ascii() {
+                format!("{}$global:LASTEXITCODE = 0\n{}", cd_stmt, command)
+            } else {
+                use base64::Engine as _;
+                let combined = format!("{}$global:LASTEXITCODE = 0\n{}", cd_stmt, command);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(combined.as_bytes());
+                format!(
+                    "Invoke-Expression ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}')))",
+                    b64
+                )
+            };
             format!(
-                "{}$global:LASTEXITCODE = 0\n{}\n$__ec = if ($? -eq $false -and ($LASTEXITCODE -eq $null -or $LASTEXITCODE -eq 0)) {{ 1 }} elseif ($LASTEXITCODE -ne $null) {{ $LASTEXITCODE }} else {{ 0 }}\n[Console]::Out.WriteLine(\"`n{}`t$__ec`t\" + (Get-Location).Path + \"`t\" + $HOME + \"`t\" + $env:COMPUTERNAME)\n[Console]::Out.Flush()\n",
-                cd_stmt, command, meta_prefix
+                "{}\n$__ec = if ($? -eq $false -and ($LASTEXITCODE -eq $null -or $LASTEXITCODE -eq 0)) {{ 1 }} elseif ($LASTEXITCODE -ne $null) {{ $LASTEXITCODE }} else {{ 0 }}\n[Console]::Out.WriteLine(\"`n{}`t$__ec`t\" + (Get-Location).Path + \"`t\" + $HOME + \"`t\" + $env:COMPUTERNAME)\n[Console]::Out.Flush()\n",
+                exec_body, meta_prefix
             )
         } else {
             let cd_stmt = match cwd {
@@ -7058,6 +7556,60 @@ mod tests {
         assert_eq!(decode_local_output(ascii_bytes), "Ethernet adapter");
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_local_powershell_unicode_no_mojibake() {
+        let res = run_local_command_streaming(
+            "test-utf8-hdr",
+            "Write-Output '总内存(GB) 可用(GB) 已用(GB) 使用率(%)'",
+            None,
+            |_| {},
+            || false,
+        )
+        .expect("local PowerShell command should succeed");
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            res.stdout.contains("总内存(GB) 可用(GB) 已用(GB) 使用率(%)"),
+            "Unexpected PowerShell output (possible mojibake): {}",
+            res.stdout
+        );
+    }
+
+    #[test]
+    fn test_has_interactive_shell_read() {
+        assert!(has_interactive_shell_read("read -rsp 'API Key: ' KEY; echo"));
+        let multi = r#"read -rsp 'API Key: ' KEY; echo
+BODY=$(python3 -c 'import json;print(json.dumps({"inputs":["显卡负载测试 "*200]*8}))')
+( for i in $(seq 100); do curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/embed -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$BODY"; done | sort | uniq -c ) &
+while kill -0 $! 2>/dev/null; do
+  grep . /sys/class/drm/card1/device/gpu_busy_percent
+  sleep 0.2
+done
+wait; unset KEY"#;
+        assert!(has_interactive_shell_read(multi));
+        assert!(needs_inline_stdin_fifo(multi));
+        assert!(!has_interactive_shell_read("echo hi | read x"));
+        assert!(!has_interactive_shell_read("read x <<< 'hello'"));
+        assert!(!has_interactive_shell_read("while IFS= read -r line; do echo $line; done < /etc/hosts"));
+        assert!(!has_interactive_shell_read("readlink -f /bin/sh"));
+
+        assert_eq!(
+            extract_read_var_names("read -rsp 'API Key: ' KEY; echo"),
+            vec!["KEY".to_string()]
+        );
+        assert_eq!(
+            extract_read_var_names("read -p \"Host & Port: \" HOST PORT"),
+            vec!["HOST".to_string(), "PORT".to_string()]
+        );
+        assert!(is_parent_shell_state_command("C=bge-m3-fp16-4096-trial"));
+        assert!(is_parent_shell_state_command(
+            r#"BODY=$(python3 -c 'import json;print(json.dumps({"inputs":["显卡负载测试 "*200]*8}))')"#
+        ));
+        assert!(is_parent_shell_state_command("export FOO=bar"));
+        assert!(is_parent_shell_state_command("unset KEY"));
+        assert!(!is_parent_shell_state_command("FOO=bar docker ps"));
+    }
+
     #[test]
     fn test_apply_backspaces_ansi_and_erasure() {
         // Plain string
@@ -7171,5 +7723,25 @@ mod tests {
             cleaned_ruijie_err,
             "               ^\n% Invalid input detected at '^' marker."
         );
+    }
+
+    #[test]
+    fn test_is_telnet_prompt_handles_hash_inside_angle_or_square_sysname() {
+        // Unclosed `<SZNS_10D#` must NEVER match mid-prompt while streaming `<SZNS_10D#1-10.0.0.1>`
+        assert!(!is_telnet_prompt("<SZNS_10D#"));
+        assert!(!is_telnet_prompt("[SZNS_10D#"));
+        assert!(!is_telnet_prompt("[SZNS_10D#1-Vlan10"));
+        assert!(is_telnet_prompt("<SZNS_10D#1-10.0.0.1>"));
+        assert!(is_telnet_prompt("<CORE-10.0.0.2>"));
+        assert!(is_telnet_prompt("<SW1>"));
+        assert!(is_telnet_prompt("Switch2>"));
+        assert!(is_telnet_prompt("[SZNS_10D#1-10.0.0.1]"));
+        assert!(is_telnet_prompt("[SZNS_10D#1-Vlan-interface10]"));
+        assert!(is_telnet_prompt("Switch#"));
+        assert!(is_telnet_prompt("Switch(config-if)#"));
+        assert!(is_telnet_prompt("[root@ks ~]#"));
+        // Real shell redirects must still be rejected
+        assert!(!is_telnet_prompt("echo hi 2>/dev/null"));
+        assert!(!is_telnet_prompt("cmd 1>&2"));
     }
 }

@@ -126,18 +126,23 @@ impl PtyManager {
             .map_err(|e| format!("Failed to take PTY writer: {}", e))?;
 
         let session_id = opts.id.clone();
+        let rec_session_id = session_id.clone();
         let event_name = format!("pty-data-{}", session_id);
         let (broadcast_tx, _) = tokio::sync::broadcast::channel::<String>(256);
         let broadcast_tx_reader = broadcast_tx.clone();
 
         // Spawn background reader thread
         std::thread::spawn(move || {
+            use tauri::Manager;
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break, // EOF
                     Ok(n) => {
                         let data = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if let Some(rec) = app.try_state::<crate::recorder::SessionRecorderManager>() {
+                            rec.record_output(&rec_session_id, &data);
+                        }
                         let _ = broadcast_tx_reader.send(data.clone());
                         let _ = app.emit(&event_name, data);
                     }
@@ -231,6 +236,7 @@ impl PtyManager {
         let broadcast_tx_reader = broadcast_tx.clone();
 
         std::thread::spawn(move || {
+            use tauri::Manager;
             let mut buf = [0u8; 8192];
             let mut carry: Vec<u8> = Vec::new();
             loop {
@@ -251,6 +257,11 @@ impl PtyManager {
                         if valid_up_to > 0 {
                             let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
                             let text = String::from_utf8_lossy(&chunk).to_string();
+                            if let Some(rec) =
+                                app_reader.try_state::<crate::recorder::SessionRecorderManager>()
+                            {
+                                rec.record_output(&id_reader, &text);
+                            }
                             let _ = broadcast_tx_reader.send(text.clone());
                             let _ = app_reader.emit(&data_event, text);
                         }
@@ -260,6 +271,10 @@ impl PtyManager {
             }
             if !carry.is_empty() {
                 let tail = String::from_utf8_lossy(&carry).to_string();
+                if let Some(rec) = app_reader.try_state::<crate::recorder::SessionRecorderManager>()
+                {
+                    rec.record_output(&id_reader, &tail);
+                }
                 let _ = broadcast_tx_reader.send(tail.clone());
                 let _ = app_reader.emit(&data_event, tail);
             }
@@ -752,7 +767,11 @@ impl PtyManager {
             }
         }
 
-        let clean = crate::strip_ansi_and_control_chars(&collected);
+        // Normalize Windows ConPTY soft-wrap re-emission (`<ch>\r\n\x1b[row;colH<ch>`)
+        // and bottom-row over-column space-wrap (`\x1b[row;colH\r\n`) before stripping ANSI codes
+        // so foreground subshell taps (MCP / AI Copilot) never see duplicated wrap characters.
+        let normalized = normalize_conpty_soft_wraps(&collected);
+        let clean = crate::strip_ansi_and_control_chars(&normalized);
         let mut lines: Vec<&str> = clean.lines().collect();
         // Strip leading echoed command line if echoed by the PTY
         if let Some(first) = lines.first().map(|l| l.trim()) {
@@ -786,5 +805,81 @@ impl PtyManager {
             cwd: None,
             hostname: None,
         })
+    }
+}
+
+/// Collapses Windows ConPTY soft-wrap cursor-repositioning artifacts before plain-text stripping:
+/// 1. `<ch>\r\n\x1b[<row>;<col>H<ch>` -> `<ch>` (eliminates duplicate wrapped character)
+/// 2. `<spaces>\x1b[<row>;<col>H\r\n` -> `<spaces>` (eliminates spurious bottom-row break)
+fn normalize_conpty_soft_wraps(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        // Pattern 1: \r\n\x1b[row;colH followed by duplicate of last emitted non-whitespace byte
+        if i + 5 < len && bytes[i] == b'\r' && bytes[i + 1] == b'\n' && bytes[i + 2] == 0x1b && bytes[i + 3] == b'[' {
+            let mut j = i + 4;
+            let mut has_semi = false;
+            while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                if bytes[j] == b';' {
+                    has_semi = true;
+                }
+                j += 1;
+            }
+            if has_semi && j + 1 < len && (bytes[j] == b'H' || bytes[j] == b'f') {
+                let after = bytes[j + 1];
+                if let Some(&prev) = out.last() {
+                    if prev == after && prev >= 0x21 && prev <= 0x7e {
+                        i = j + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Pattern 2: \x1b[row;colH\r\n right after trailing padding spaces (ConPTY bottom-row wrap)
+        if i + 4 < len && bytes[i] == 0x1b && bytes[i + 1] == b'[' && out.last() == Some(&b' ') {
+            let mut j = i + 2;
+            let mut has_semi = false;
+            while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                if bytes[j] == b';' {
+                    has_semi = true;
+                }
+                j += 1;
+            }
+            if has_semi
+                && j + 2 < len
+                && (bytes[j] == b'H' || bytes[j] == b'f')
+                && bytes[j + 1] == b'\r'
+                && bytes[j + 2] == b'\n'
+            {
+                i = j + 3;
+                continue;
+            }
+        }
+
+        out.push(bytes[i]);
+        i += 1;
+    }
+
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod pty_tests {
+    use super::normalize_conpty_soft_wraps;
+
+    #[test]
+    fn test_normalize_conpty_soft_wraps_dedups_and_joins() {
+        let s1 = "users:((\"nginx\",pid=3122,f\r\n\x1b[31;106Hfd=7))";
+        assert_eq!(normalize_conpty_soft_wraps(s1), "users:((\"nginx\",pid=3122,fd=7))");
+
+        let s2 = "LISTEN     0      128    :::*     \x1b[32;126H\r\nusers:((\"sshd\",pid=1258,fd=4))\r\n";
+        assert_eq!(
+            normalize_conpty_soft_wraps(s2),
+            "LISTEN     0      128    :::*     users:((\"sshd\",pid=1258,fd=4))\r\n"
+        );
     }
 }

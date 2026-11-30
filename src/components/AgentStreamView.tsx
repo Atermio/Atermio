@@ -11,7 +11,15 @@ import {
   computeInlineTypoHint,
   CommandFixSuggestion,
 } from '../utils/commandCorrector';
+import {
+  getSharedGhostHistory,
+  recordSharedGhostHistory,
+  getSnippetGhostCommands,
+  getEnabledPackCommands,
+  GHOST_SOURCES_UPDATED_EVENT,
+} from '../utils/ghostTemplates';
 import { colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine, stripTerminalEscapes, isPagerMarker } from '../utils/terminalColorizer';
+import { SubshellVtEmulator } from '../utils/subshellVt';
 import { highlightShellCommand } from '../utils/codeHighlighter';
 import { isSubshellCommand, isFullscreenTuiCommand, isInteractiveCommand, isRequiresTtyOutput, rememberInteractiveCommand, splitMultilineShellCommands } from '../utils/interactiveCommands';
 import { InteractiveTerminal } from './InteractiveTerminal';
@@ -22,7 +30,7 @@ import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, Alert
 import { RemoteStatusBar } from './RemoteStatusBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
-import { getSavedAiSkills, isAiToolsEnabled, setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills';
+import { getSavedAiSkills, isAiToolsEnabled, setAiToolsEnabled, resolveSlashSkillFromInput, getLocalizedSkillText } from '../utils/aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
@@ -32,15 +40,72 @@ import { useI18n } from '../utils/i18n';
 // Network switches `<SW>` / `[SW]` (strictly whole-line anchored so XML tags like `<error>` never false-match!),
 // and DB REPL prompts (`mysql>`, `postgres=#`, `127.0.0.1:6379>`).
 const TRAILING_PROMPT_REGEX = /^(?:(?:\([a-zA-Z0-9_.-]+\)\s*)?(?:\[[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[^\]]*\][#$%]|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$\r\n]*[#$%]|<[a-zA-Z0-9_.-]+>|\[[a-zA-Z0-9_.-]+\][#$>]?|[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+[#$%]|bash-[0-9.]+[#$]|sh-[0-9.]+[#$]|(?:➜|❯)\s*[^\r\n]{0,40}|(?:mysql|mariadb|postgres|sqlite|redis|mongo|mongosh)[^>\r\n]*[>#]|[a-zA-Z0-9_.-]+:[0-9]+>))\s*$/i;
-const PASSWORD_PROMPT_REGEX = /(?:password|密码|passcode|passphrase|\[sudo\] password for [^:]+)[：:]\s*$/i;
+const PASSWORD_PROMPT_REGEX = /(?:password|密码|passcode|passphrase|api\s*key|secret|token|pin|密钥|\[sudo\] password for [^:]+)[：:]\s*$/i;
 const CONFIRM_PROMPT_REGEX = /(?:\(yes\/no(?:\/\[fingerprint\])?\)\?|\[y\/n\]\??)\s*$/i;
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
 
 function stripAnsiForPrompt(str: string): string {
   return stripTerminalEscapes(str, false);
 }
 
+function cleanSubshellVtLines(rawLines: string[], cmd?: string, prompt?: string): string {
+  let lines = rawLines.slice();
+
+  if (cmd && lines.length > 0) {
+    const firstClean = stripTerminalEscapes(lines[0], false).trim();
+    const cmdClean = cmd.trim();
+    if (cmdClean && (firstClean === cmdClean || firstClean.endsWith(cmdClean))) {
+      lines.shift();
+    }
+  }
+
+  if (prompt && lines.length > 0) {
+    const lastClean = stripTerminalEscapes(lines[lines.length - 1], false).trim();
+    const promptClean = stripTerminalEscapes(prompt, false).trim();
+    if (promptClean && (lastClean === promptClean || lastClean.endsWith(promptClean))) {
+      lines.pop();
+    }
+  }
+
+  lines = lines
+    .filter((line) => {
+      if (line.includes('export LINES=') && (line.includes('stty sane') || line.includes('HISTFILE'))) {
+        return false;
+      }
+      const clean = stripTerminalEscapes(line, false).trim();
+      if (!clean && (line.includes('\x1b') || line.trim() === '[m' || line.trim() === '[0m')) {
+        return false;
+      }
+      return true;
+    })
+    .map((line) => line.replace(/[ \t]+$/, ''));
+
+  while (lines.length > 0 && !stripTerminalEscapes(lines[0], false).trim()) {
+    lines.shift();
+  }
+  while (lines.length > 0 && !stripTerminalEscapes(lines[lines.length - 1], false).trim()) {
+    lines.pop();
+  }
+
+  return lines.join('\n');
+}
+
 function cleanSubshellStreamText(raw: string, cmd?: string, prompt?: string): string {
-  let text = stripTerminalEscapes(raw, true)
+  // Preserve horizontal spacing when Windows ConPTY optimizes space/tab runs
+  // into CSI Cursor Forward (`\x1b[nC`) before stripping non-SGR escape codes.
+  const expanded = raw.replace(/\x1b\[(\d*)C/g, (_m, n) => {
+    const count = Math.min(Math.max(parseInt(n || '1', 10) || 1, 1), 200);
+    return ' '.repeat(count);
+  });
+  let text = stripTerminalEscapes(expanded, true)
     .replace(/\r\r\n/g, '\n')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n');
@@ -63,18 +128,51 @@ function cleanSubshellStreamText(raw: string, cmd?: string, prompt?: string): st
   }
 
   // Filter out stray lines that contain ONLY ANSI color resets or internal shell startup lines
-  lines = lines.filter((line) => {
-    if (line.includes('export LINES=') && (line.includes('stty sane') || line.includes('HISTFILE'))) {
-      return false;
-    }
-    const clean = stripTerminalEscapes(line, false).trim();
-    if (!clean && (line.includes('\x1b') || line.trim() === '[m' || line.trim() === '[0m')) {
-      return false;
-    }
-    return true;
-  });
+  lines = lines
+    .filter((line) => {
+      if (line.includes('export LINES=') && (line.includes('stty sane') || line.includes('HISTFILE'))) {
+        return false;
+      }
+      const clean = stripTerminalEscapes(line, false).trim();
+      if (!clean && (line.includes('\x1b') || line.trim() === '[m' || line.trim() === '[0m')) {
+        return false;
+      }
+      return true;
+    })
+    // Trim trailing padding spaces so padded table rows never wrap onto spurious blank lines
+    .map((line) => line.replace(/[ \t]+$/, ''));
 
   return lines.join('\n').trim();
+}
+
+/**
+ * Display-only helper: when an interactive prompt (e.g. `API Key:`, `Password:`,
+ * Cisco setup `[yes/no]:`, or 3-step switch `save` prompts) is actively shown in-place
+ * on the live command input bar right below, omit the matching trailing line from the
+ * preceding block's rendered text so the prompt never appears twice.
+ * Underlying `block.data.output`, logs, and state-machine detection remain untouched.
+ */
+function stripTrailingDuplicatePromptLine(
+  output: string,
+  activePrompt: string | null | undefined
+): string {
+  if (!output || !activePrompt) return output;
+  const target = stripAnsiForPrompt(activePrompt).trim();
+  if (!target) return output;
+  const lines = output.replace(/\r\n/g, '\n').split('\n');
+  let lastIdx = lines.length - 1;
+  while (lastIdx >= 0 && !stripAnsiForPrompt(lines[lastIdx]).trim()) {
+    lastIdx--;
+  }
+  if (lastIdx < 0) return output;
+  const lastClean = stripAnsiForPrompt(lines[lastIdx]).trim();
+  if (
+    lastClean === target ||
+    (target.length >= 4 && lastClean.endsWith(target) && lastClean.length - target.length <= 4)
+  ) {
+    return lines.slice(0, lastIdx).join('\n');
+  }
+  return output;
 }
 
 // Stopwatch + live progress bar badge component to avoid full viewport re-renders
@@ -220,7 +318,38 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [kbEnabled, setKbEnabledState] = useState<boolean>(() => getKbConfig().enabled);
   const [savedSkills, setSavedSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
   const [skillsPopoverOpen, setSkillsPopoverOpen] = useState<boolean>(false);
+  const skillsPopoverRef = useRef<HTMLDivElement>(null);
+  const skillsBtnRef = useRef<HTMLButtonElement>(null);
   const attachFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Auto-hide Skills quick picker popover on outside click, focus loss, or Escape
+  useEffect(() => {
+    if (!skillsPopoverOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (skillsPopoverRef.current?.contains(target) || skillsBtnRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setSkillsPopoverOpen(false);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSkillsPopoverOpen(false);
+      }
+    };
+    const handleWindowBlur = () => setSkillsPopoverOpen(false);
+    document.addEventListener('mousedown', handleOutside, true);
+    document.addEventListener('keydown', handleKey, true);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside, true);
+      document.removeEventListener('keydown', handleKey, true);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [skillsPopoverOpen]);
 
   useEffect(() => {
     const syncSkills = () => {
@@ -342,6 +471,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     parentPrompt: string;
   } | null>(null);
   const [isSubshellPasswordPrompt, setIsSubshellPasswordPrompt] = useState<boolean>(false);
+  const [subshellPasswordPromptLabel, setSubshellPasswordPromptLabel] = useState<string>('');
   const [subshellConfirmPrompt, setSubshellConfirmPrompt] = useState<string | null>(null);
   const isSubshellStartingRef = useRef<boolean>(false);
   const startupBlockIdRef = useRef<string | null>(null);
@@ -349,9 +479,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     id: string;
     cmd: string;
     accumulated: string;
+    startAbsRow?: number;
     goal?: string;
     isAiTriggered?: boolean;
+    startMarker?: string;
+    markerSeen?: boolean;
+    preMarkerBuf?: string;
+    hasInteractiveRead?: boolean;
+    onComplete?: () => void;
   } | null>(null);
+  const subshellVtRef = useRef<SubshellVtEmulator | null>(null);
+  const startupStartRowRef = useRef<number>(0);
   const subshellUnlistenersRef = useRef<(() => void)[]>([]);
 
   const bufferReaderRef = useRef<(() => string) | null>(null);
@@ -428,7 +566,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       out.includes('Ambiguous command') ||
       out.includes('Unrecognized command') ||
       out.includes('Incomplete command') ||
-      out.includes('Invalid input')
+      out.includes('Invalid input') ||
+      out.includes('Wrong parameter') ||
+      out.includes('Too many parameters')
     );
   };
 
@@ -701,9 +841,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           return;
         }
         // Pass Ctrl+C as SIGINT when no text is selected
-        if (!sel && runningExecutionIdRef.current && !isCancellingRef.current) {
+        if (
+          !sel &&
+          (runningExecutionIdRef.current || currentSubshellCmdRef.current) &&
+          !isCancellingRef.current
+        ) {
           ev.preventDefault();
-          handleCancelExecution(runningExecutionIdRef.current);
+          handleCancelExecution(
+            runningExecutionIdRef.current || activeSubshellRef.current?.id || ''
+          );
         }
         return;
       }
@@ -830,10 +976,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               ?.trim();
             if (
               !isCrUpdate &&
-              !out.endsWith('\n') &&
               prevNonEmpty &&
-              (strippedLine.trim() === prevNonEmpty ||
-                strippedLine.trim().replace(/\s+/g, '') === prevNonEmpty.replace(/\s+/g, ''))
+              ((!out.endsWith('\n') &&
+                (strippedLine.trim() === prevNonEmpty ||
+                  strippedLine.trim().replace(/\s+/g, '') === prevNonEmpty.replace(/\s+/g, ''))) ||
+                (out.endsWith('\n') &&
+                  /[:：?？]\s+\S+$/.test(prevNonEmpty) &&
+                  (strippedLine.trim() === prevNonEmpty ||
+                    prevNonEmpty.endsWith(`: ${strippedLine.trim()}`) ||
+                    prevNonEmpty.endsWith(`:${strippedLine.trim()}`))))
             ) {
               continue;
             }
@@ -1074,8 +1225,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Real-time detection of switch / command interactive confirmation or credential prompt
   // e.g. switch save -> [Y/N]:, vncpasswd -> Password: / Verify: / (y/n)?, ssh-keygen -> Enter file...:
+  // Subshells manage their own dedicated prompt states (`isSubshellPasswordPrompt` / `subshellConfirmPrompt`),
+  // so skip `interactivePromptInfo` whenever a subshell is active to prevent duplicate prompts or misrouted input.
   const interactivePromptInfo = useMemo(() => {
-    if (!isExecuting) return null;
+    if (!isExecuting || activeSubshell) return null;
     const runningBlock = blocks.slice().reverse().find((b) => b.type === 'command_output' && b.data.status === 'running');
     if (!runningBlock || runningBlock.type !== 'command_output') return null;
     const rawOut = runningBlock.data.output || '';
@@ -1106,7 +1259,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (
       lastLine.length <= 120 &&
       !lastLine.startsWith('%') &&
-      /(?:password|passphrase|passcode|verify|pin|密码|口令)[^:\n：]*[：:]\s*$/i.test(lastLine)
+      /(?:password|passphrase|passcode|api\s*key|secret|token|verify|pin|密码|口令|密钥)[^:\n：]*[：:]\s*$/i.test(lastLine)
     ) {
       return { type: 'password' as const, prompt: lastLine };
     }
@@ -1195,7 +1348,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     return null;
-  }, [isExecuting, blocks]);
+  }, [isExecuting, activeSubshell, blocks]);
 
   const isInteractivePromptWaiting = Boolean(interactivePromptInfo);
 
@@ -1458,6 +1611,27 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return isAiIntent(trimmedLive, session.type, isSwitch, activeSubCliLive);
   }, [input, isAgentActive, savedSkills, pendingAttachments.length, intentRouteOverride, session.type, isSwitch]);
 
+  // Subscribe to Ghost Autocomplete source updates (shared history, custom snippets, imported packs)
+  const [ghostSourcesVersion, setGhostSourcesVersion] = useState(0);
+  useEffect(() => {
+    const bump = () => setGhostSourcesVersion((v) => v + 1);
+    window.addEventListener(GHOST_SOURCES_UPDATED_EVENT, bump);
+    window.addEventListener('storage', bump);
+    return () => {
+      window.removeEventListener(GHOST_SOURCES_UPDATED_EVENT, bump);
+      window.removeEventListener('storage', bump);
+    };
+  }, []);
+
+  const ghostExtraSources = useMemo(
+    () => ({
+      sharedHistory: getSharedGhostHistory(isSwitch),
+      snippetCommands: getSnippetGhostCommands(),
+      packCommands: getEnabledPackCommands(isSwitch),
+    }),
+    [isSwitch, ghostSourcesVersion]
+  );
+
   const ghostSuggestion = useMemo(() => {
     if (
       liveWillUseAi ||
@@ -1471,7 +1645,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     ) {
       return null;
     }
-    return computeGhostSuggestion(input, historyRef.current, isSwitch);
+    return computeGhostSuggestion(input, historyRef.current, isSwitch, ghostExtraSources);
   }, [
     input,
     liveWillUseAi,
@@ -1483,6 +1657,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     isInteractivePromptWaiting,
     isPagerActive,
     isSwitch,
+    ghostExtraSources,
     blocks.length,
   ]);
 
@@ -1875,14 +2050,48 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   // Manually cancel running command via SIGINT so processes output summary before exit
   const handleCancelExecution = async (blockId: string) => {
     batchAbortRef.current = true;
+    setIsSubshellPasswordPrompt(false);
+    setSubshellPasswordPromptLabel('');
+    setSubshellConfirmPrompt(null);
+    setInput('');
+
     if (activeSubshellRef.current) {
+      const activeSubCmd = currentSubshellCmdRef.current;
       try {
-        await invoke('write_pty', { id: activeSubshellRef.current.id, data: '\x03\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r\n' });
+        // Send pure SIGINT (\x03) without trailing \r\n so `read -rsp` / prompts abort cleanly
+        // without injecting an unintended empty Enter into the prompt or next command.
+        await invoke('write_pty', { id: activeSubshellRef.current.id, data: '\x03' });
       } catch (err) {
         console.error('Subshell SIGINT error:', err);
       }
+      if (activeSubCmd) {
+        const cmdBlockId = activeSubCmd.id;
+        const doneCb = activeSubCmd.onComplete;
+        const vt = subshellVtRef.current;
+        const cleaned = vt
+          ? cleanSubshellVtLines(
+              vt.extractLogicalLinesSince(activeSubCmd.startAbsRow ?? 0, { preserveColors: true }),
+              activeSubCmd.cmd
+            )
+          : cleanSubshellStreamText(activeSubCmd.accumulated + '^C', activeSubCmd.cmd);
+        currentSubshellCmdRef.current = null;
+        if (isAutoLogEnabled()) {
+          const promptTag = activeSubshellRef.current?.prompt?.trim() || '';
+          const logText = `[${new Date().toLocaleTimeString()}] ${promptTag ? `${promptTag} ` : ''}$ ${activeSubCmd.cmd} (Cancelled)\n${cleaned}\n`;
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+        }
+        setBlocks((prev) =>
+          prev.map((b) =>
+            b.id === cmdBlockId
+              ? { ...b, data: { ...b.data, output: cleaned, status: 'cancelled' } }
+              : b
+          )
+        );
+        doneCb?.();
+      }
       setIsExecuting(false);
       setShowPendingBar(false);
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
       return;
     }
 
@@ -2648,38 +2857,118 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // Measure real rendered monospace glyph width via Canvas to align COLUMNS accurately with xterm
-  const measuredCharWidthRef = useRef<number | null>(null);
+  // Measure real rendered `font-mono text-xs` glyph metrics directly in the DOM
+  // so PTY cols/rows and remote COLUMNS match TerminalFlowBlock accurately.
+  const measuredGlyphMetricsRef = useRef<{ charW: number; lineH: number } | null>(null);
+  const measureMonoGlyphMetrics = (): { charW: number; lineH: number } => {
+    if (measuredGlyphMetricsRef.current) {
+      return measuredGlyphMetricsRef.current;
+    }
+    if (scrollContainerRef.current && typeof document !== 'undefined') {
+      try {
+        const probe = document.createElement('span');
+        probe.className = 'font-mono text-xs leading-snug';
+        probe.style.position = 'absolute';
+        probe.style.visibility = 'hidden';
+        probe.style.whiteSpace = 'pre';
+        probe.style.pointerEvents = 'none';
+        probe.style.top = '-9999px';
+        probe.textContent = '01234567890123456789';
+        scrollContainerRef.current.appendChild(probe);
+        const rect = probe.getBoundingClientRect();
+        probe.remove();
+        const charW = rect.width / 20;
+        const lineH = rect.height;
+        if (charW >= 5 && charW <= 14 && lineH >= 10 && lineH <= 32) {
+          const metrics = { charW, lineH };
+          measuredGlyphMetricsRef.current = metrics;
+          return metrics;
+        }
+      } catch {}
+    }
+    return { charW: 7.22, lineH: 16.5 };
+  };
+
+  useEffect(() => {
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        measuredGlyphMetricsRef.current = null;
+      }).catch(() => {});
+    }
+  }, []);
+
   const calculateTermCols = (): number => {
     if (scrollContainerRef.current) {
       const style = window.getComputedStyle(scrollContainerRef.current);
       const padLeft = parseFloat(style.paddingLeft || '16') || 16;
       const padRight = parseFloat(style.paddingRight || '16') || 16;
       const widthPx = scrollContainerRef.current.clientWidth - padLeft - padRight;
-      let charW = measuredCharWidthRef.current;
-      if (!charW && typeof document !== 'undefined') {
-        try {
-          const canvas = document.createElement('canvas');
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            const fontSize = style.fontSize || '12px';
-            const fontFamily = style.fontFamily || 'monospace';
-            ctx.font = `${fontSize} ${fontFamily}`;
-            const w = ctx.measureText('MMMMMMMMMM').width / 10;
-            if (w >= 5 && w <= 16) {
-              charW = w;
-              measuredCharWidthRef.current = w;
-            }
-          }
-        } catch {}
-      }
-      const cols = Math.floor(widthPx / (charW || 7.2));
-      if (cols >= 40 && cols <= 500) {
-        return cols;
+      if (widthPx > 120) {
+        const { charW } = measureMonoGlyphMetrics();
+        // Leave a 1-column safety margin so full-width CLI tables (ss, ps, ls, systemctl)
+        // never wrap onto a second line due to subpixel rounding.
+        const cols = Math.floor(widthPx / charW) - 1;
+        return Math.max(60, Math.min(260, cols));
       }
     }
     return 120;
   };
+
+  const calculateTermRows = (): number => {
+    if (scrollContainerRef.current) {
+      const style = window.getComputedStyle(scrollContainerRef.current);
+      const padTop = parseFloat(style.paddingTop || '12') || 12;
+      const padBottom = parseFloat(style.paddingBottom || '12') || 12;
+      const heightPx = scrollContainerRef.current.clientHeight - padTop - padBottom;
+      if (heightPx > 80) {
+        const { lineH } = measureMonoGlyphMetrics();
+        const rows = Math.floor(heightPx / lineH);
+        return Math.max(20, Math.min(100, rows));
+      }
+    }
+    return 36;
+  };
+
+  // Keep active subshell PTY (nested ssh, su, sudo -i) synced with viewport resize / split toggles
+  useEffect(() => {
+    const subshellId = activeSubshell?.id;
+    const container = scrollContainerRef.current;
+    if (!subshellId || !container || typeof ResizeObserver === 'undefined') return;
+
+    let lastCols = subshellVtRef.current?.getCols() || 0;
+    let lastRows = subshellVtRef.current?.getRows() || 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const syncResize = () => {
+      if (activeSubshellRef.current?.id !== subshellId) return;
+      const cols = calculateTermCols();
+      const rows = calculateTermRows();
+      if (cols === lastCols && rows === lastRows) return;
+      lastCols = cols;
+      lastRows = rows;
+      subshellVtRef.current?.resize(cols, rows);
+      invoke('resize_pty', { id: subshellId, cols, rows }).catch(() => {});
+    };
+
+    const observer = new ResizeObserver(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(syncResize, 120);
+    });
+    observer.observe(container);
+
+    // Re-check once custom monospace fonts finish loading so glyph width is exact
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        measuredGlyphMetricsRef.current = null;
+        syncResize();
+      }).catch(() => {});
+    }
+
+    return () => {
+      observer.disconnect();
+      if (timer) clearTimeout(timer);
+    };
+  }, [activeSubshell?.id]);
 
   // Handle exit of interactive PTY sessions:
   // - Full-screen alternate-screen TUIs (vim, top, htop, less): discard redraw frames (keep errors only)
@@ -3150,72 +3439,115 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const parent = activeSubshellRef.current.parentPrompt;
       setActiveSubshell(null);
       activeSubshellRef.current = null;
+      subshellVtRef.current = null;
+      startupStartRowRef.current = 0;
       isSubshellStartingRef.current = false;
       startupBlockIdRef.current = null;
+      const pendingDone = currentSubshellCmdRef.current?.onComplete;
       currentSubshellCmdRef.current = null;
       setIsSubshellPasswordPrompt(false);
+      setSubshellPasswordPromptLabel('');
+      setSubshellConfirmPrompt(null);
       setIsExecuting(false);
       setRemoteHostname(parent);
+      pendingDone?.();
       setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
     }
   };
 
-  // Subshell streaming data processor
-  const handleSubshellPtyData = (rawChunk: string) => {
-    const cleanChunk = stripAnsiForPrompt(rawChunk);
+  // Subshell streaming data processor (backed by synchronous VT100 emulator for ConPTY fidelity)
+  const handleSubshellPtyData = (incomingChunk: string) => {
+    let rawChunk = incomingChunk;
+    const vt = subshellVtRef.current;
 
-    // 1. Password prompt detection (e.g. 密码： or Password: or [sudo] password for ks: )
-    const isPass = PASSWORD_PROMPT_REGEX.test(cleanChunk.trimEnd());
-    if (isPass) {
-      setIsSubshellPasswordPrompt(true);
-      setSubshellConfirmPrompt(null);
-      setIsExecuting(false);
-      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
-      return;
+    // 0. Strip single-line Base64 multi-line wrapper echo until the runtime start marker is printed,
+    // while keeping the VT100 emulator fed in exact lockstep with ConPTY's cursor position.
+    if (currentSubshellCmdRef.current?.startMarker && !currentSubshellCmdRef.current.markerSeen) {
+      const marker = currentSubshellCmdRef.current.startMarker;
+      const prevLen = (currentSubshellCmdRef.current.preMarkerBuf || '').length;
+      const buf = (currentSubshellCmdRef.current.preMarkerBuf || '') + rawChunk;
+      const idx = buf.indexOf(marker);
+      if (idx === -1) {
+        vt?.feed(rawChunk);
+        currentSubshellCmdRef.current.preMarkerBuf = buf;
+        return;
+      }
+      currentSubshellCmdRef.current.markerSeen = true;
+      currentSubshellCmdRef.current.preMarkerBuf = '';
+      const afterMarkerInBuf = idx + marker.length;
+      const nlMatch = buf.slice(afterMarkerInBuf).match(/^(?:\r?\n)+/);
+      const cutInBuf = afterMarkerInBuf + (nlMatch ? nlMatch[0].length : 0);
+      const cutInIncoming = Math.max(0, cutInBuf - prevLen);
+      const prefixPart = incomingChunk.slice(0, cutInIncoming);
+      rawChunk = incomingChunk.slice(cutInIncoming);
+      if (vt) {
+        if (prefixPart) vt.feed(prefixPart);
+        currentSubshellCmdRef.current.startAbsRow = vt.getAbsoluteCursorRow();
+      }
+      if (!rawChunk) {
+        return;
+      }
     }
 
-    // 2. Interactive confirmation prompt (e.g. Are you sure you want to continue connecting (yes/no)? )
-    const isConfirm = CONFIRM_PROMPT_REGEX.test(cleanChunk.trimEnd());
-    if (isConfirm) {
-      setSubshellConfirmPrompt('(yes/no)? ');
-      setIsExecuting(false);
-      const targetBlockId = currentSubshellCmdRef.current?.id || startupBlockIdRef.current;
-      if (targetBlockId) {
-        setBlocks((prev) =>
-          prev.map((b) => {
-            if (b.id !== targetBlockId) return b;
-            const currentOut = b.data.output || '';
-            const cleanRaw = cleanSubshellStreamText(rawChunk);
-            return {
-              ...b,
-              data: {
-                ...b.data,
-                output: currentOut ? `${currentOut}\n${cleanRaw}` : cleanRaw,
-              },
-            };
-          })
+    if (vt) {
+      vt.feed(rawChunk);
+    }
+
+    const extractCurrentSubshellOutput = (cmdStr?: string, promptStr?: string): string => {
+      if (vt && currentSubshellCmdRef.current) {
+        const startRow = currentSubshellCmdRef.current.startAbsRow ?? 0;
+        return cleanSubshellVtLines(
+          vt.extractLogicalLinesSince(startRow, { preserveColors: true }),
+          cmdStr,
+          promptStr
         );
       }
-      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
-      return;
-    }
+      if (vt && isSubshellStartingRef.current) {
+        return cleanSubshellVtLines(
+          vt.extractLogicalLinesSince(startupStartRowRef.current, { preserveColors: true }),
+          undefined,
+          promptStr
+        );
+      }
+      return cleanSubshellStreamText(
+        (currentSubshellCmdRef.current?.accumulated || '') + rawChunk,
+        cmdStr,
+        promptStr
+      );
+    };
 
-    // 2.5 Subshell termination notice (logout, Connection to ... closed., exit, etc.)
-    const isLogoutNotice = /^(?:logout|Connection to \S+ closed\.|\[Process completed\])/im.test(cleanChunk.trim());
-    if (isLogoutNotice) {
-      handleSubshellExit();
-      invoke('close_pty', { id: activeSubshellRef.current?.id || '' }).catch(() => {});
-      return;
+    const cleanChunk = stripAnsiForPrompt(rawChunk);
+    let combinedEndsWithNewline: boolean;
+    let activeTrailingLine: string;
+    if (vt) {
+      const activeLine = vt.getActiveCursorLine();
+      combinedEndsWithNewline = activeLine.isAtFreshLine;
+      activeTrailingLine = activeLine.isAtFreshLine ? '' : activeLine.text.trim();
+    } else {
+      const combinedClean = currentSubshellCmdRef.current
+        ? stripAnsiForPrompt(currentSubshellCmdRef.current.accumulated + rawChunk)
+        : cleanChunk;
+      // IMPORTANT: Never strip trailing newlines when extracting the active trailing line!
+      // Otherwise an ANSI-only chunk (e.g. `\x1b[?2004h` or `\x1b]0;...\x07`) arriving right after
+      // submitting a password (`accumulated` ends with `API Key: \n`) would trim the `\n` and
+      // falsely re-trigger `API Key:` a second time!
+      combinedEndsWithNewline = /(?:\r?\n)$/.test(combinedClean);
+      activeTrailingLine = combinedEndsWithNewline
+        ? ''
+        : (combinedClean.split(/\r?\n/).pop() || '').trim();
     }
+    const hasVisibleChunkText = cleanChunk.trim().length > 0;
 
-    // 3. Prompt match detection: ONLY inspect the final trailing line (when chunk does NOT end with newline)
-    // so XML/HTML tags like `<error>` or `<configuration>` mid-output NEVER falsely terminate a subshell command!
-    const trailingLine = !cleanChunk.endsWith('\n')
-      ? cleanChunk.split(/\r?\n/).pop()?.trim() || ''
-      : '';
-    const promptMatch = trailingLine ? trailingLine.match(TRAILING_PROMPT_REGEX) : null;
+    // 1. Prompt match detection FIRST (TCP-fragment-safe via VT100 active line):
+    // Always clear all transient interactive prompt flags when the shell returns to its prompt.
+    const promptMatch =
+      !combinedEndsWithNewline && activeTrailingLine
+        ? activeTrailingLine.match(TRAILING_PROMPT_REGEX)
+        : null;
     if (promptMatch) {
       const newPrompt = promptMatch[0].trim();
+      setIsSubshellPasswordPrompt(false);
+      setSubshellPasswordPromptLabel('');
       setSubshellConfirmPrompt(null);
       if (activeSubshellRef.current) {
         activeSubshellRef.current.prompt = newPrompt;
@@ -3224,48 +3556,150 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
 
       if (currentSubshellCmdRef.current) {
-        const { id: cmdBlockId, cmd, accumulated, goal, isAiTriggered } = currentSubshellCmdRef.current;
-        const fullOutput = accumulated + rawChunk;
-        const cleaned = cleanSubshellStreamText(fullOutput, cmd, newPrompt);
+        const { id: cmdBlockId, cmd, goal, isAiTriggered, onComplete } = currentSubshellCmdRef.current;
+        const cleaned = extractCurrentSubshellOutput(cmd, newPrompt);
         const isNotFound = isCommandNotFoundOutput(cleaned);
         const hasError = isNotFound || /(?:error|failed|permission denied|command not found)/i.test(cleaned);
+        const quickFix = hasError
+          ? suggestCommandFix(cmd, cleaned, 1, {
+              isSwitch: false,
+              sessionType: session.type,
+              history: historyRef.current,
+            })
+          : null;
 
         setBlocks((prev) =>
           prev.map((b) =>
             b.id === cmdBlockId
-              ? { ...b, data: { ...b.data, output: cleaned, status: hasError ? 'error' : 'success' } }
+              ? { ...b, data: { ...b.data, output: cleaned, status: hasError ? 'error' : 'success', quickFix } }
               : b
           )
         );
         currentSubshellCmdRef.current = null;
         setIsExecuting(false);
+        onComplete?.();
 
-        // For manual commands that are unrecognized (e.g. command not found / 未找到命令):
-        // Do NOT auto-execute AI review! The UI will render the interactive prompt pill:
-        // "未识别命令 {cmd}，是否由 AI 协助排查？ [交由 AI 诊断并排查]"
-        // Only auto-trigger review if:
-        // a) Explicitly AI-triggered command (isAiTriggered === true)
-        // b) Other runtime error that is not an unrecognized command
+        if (isAutoLogEnabled()) {
+          const promptTag = newPrompt ? `${newPrompt} ` : '';
+          const logText = `[${new Date().toLocaleTimeString()}] ${promptTag}$ ${cmd}\n${cleaned ? `${cleaned}\n` : ''}`;
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+        }
+
         if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode)) {
           triggerAiReview(cleaned, cmd, goal);
         }
       } else if (isSubshellStartingRef.current) {
+        const cleanedBanner = extractCurrentSubshellOutput(undefined, newPrompt);
         isSubshellStartingRef.current = false;
         const startBlockId = startupBlockIdRef.current;
+        if (isAutoLogEnabled() && activeSubshellRef.current?.command) {
+          const logText = `[${new Date().toLocaleTimeString()}] $ ${activeSubshellRef.current.command}\n${cleanedBanner ? `${cleanedBanner}\n` : ''}`;
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+        }
         if (startBlockId) {
           setBlocks((prev) =>
             prev
               .map((b) =>
                 b.id === startBlockId
-                  ? { ...b, data: { ...b.data, status: 'success' } }
+                  ? { ...b, data: { ...b.data, output: cleanedBanner || b.data.output, status: 'success' } }
                   : b
               )
               .filter((b) => b.id !== startBlockId || Boolean(b.data.output && b.data.output.trim()))
           );
         }
         setIsExecuting(false);
+      } else {
+        // Ensure returning to shell prompt can never leave the input bar stuck in executing state
+        setIsExecuting(false);
       }
       setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      return;
+    }
+
+    // 2. Password / API Key / Secret prompt detection (only on visible non-newline-ended trailing lines)
+    const isPass =
+      hasVisibleChunkText &&
+      !combinedEndsWithNewline &&
+      PASSWORD_PROMPT_REGEX.test(activeTrailingLine);
+    if (isPass) {
+      if (currentSubshellCmdRef.current) {
+        currentSubshellCmdRef.current.accumulated += rawChunk;
+        const cmdBlockId = currentSubshellCmdRef.current.id;
+        const partialClean = extractCurrentSubshellOutput(currentSubshellCmdRef.current.cmd);
+        setBlocks((prev) =>
+          prev.map((b) =>
+            b.id === cmdBlockId ? { ...b, data: { ...b.data, output: partialClean } } : b
+          )
+        );
+      }
+      setSubshellPasswordPromptLabel(activeTrailingLine ? `${activeTrailingLine} ` : '');
+      setIsSubshellPasswordPrompt(true);
+      setSubshellConfirmPrompt(null);
+      setIsExecuting(false);
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      return;
+    }
+
+    // 3. Interactive confirmation prompt (e.g. Are you sure you want to continue connecting (yes/no)? )
+    const isConfirm =
+      hasVisibleChunkText &&
+      !combinedEndsWithNewline &&
+      CONFIRM_PROMPT_REGEX.test(activeTrailingLine);
+    if (isConfirm) {
+      const promptDisplay = activeTrailingLine ? `${activeTrailingLine} ` : '(yes/no)? ';
+      setSubshellConfirmPrompt(promptDisplay);
+      setIsExecuting(false);
+      if (currentSubshellCmdRef.current) {
+        currentSubshellCmdRef.current.accumulated += rawChunk;
+        const cmdBlockId = currentSubshellCmdRef.current.id;
+        const partialClean = extractCurrentSubshellOutput(currentSubshellCmdRef.current.cmd);
+        setBlocks((prev) =>
+          prev.map((b) =>
+            b.id === cmdBlockId ? { ...b, data: { ...b.data, output: partialClean } } : b
+          )
+        );
+      } else if (startupBlockIdRef.current) {
+        const targetBlockId = startupBlockIdRef.current;
+        const cleanedBanner = extractCurrentSubshellOutput();
+        setBlocks((prev) =>
+          prev.map((b) =>
+            b.id === targetBlockId ? { ...b, data: { ...b.data, output: cleanedBanner } } : b
+          )
+        );
+      }
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      return;
+    }
+
+    // 3.2 Generic `read -p` interactive text prompt inside subshell
+    if (
+      currentSubshellCmdRef.current?.hasInteractiveRead &&
+      hasVisibleChunkText &&
+      !combinedEndsWithNewline &&
+      activeTrailingLine.length > 0 &&
+      activeTrailingLine.length <= 120 &&
+      /[：:?？]$/.test(activeTrailingLine) &&
+      !TRAILING_PROMPT_REGEX.test(activeTrailingLine)
+    ) {
+      currentSubshellCmdRef.current.accumulated += rawChunk;
+      const cmdBlockId = currentSubshellCmdRef.current.id;
+      const partialClean = extractCurrentSubshellOutput(currentSubshellCmdRef.current.cmd);
+      setBlocks((prev) =>
+        prev.map((b) =>
+          b.id === cmdBlockId ? { ...b, data: { ...b.data, output: partialClean } } : b
+        )
+      );
+      setSubshellConfirmPrompt(`${activeTrailingLine} `);
+      setIsExecuting(false);
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      return;
+    }
+
+    // 3.5 Subshell termination notice (logout, Connection to ... closed., exit, etc.)
+    const isLogoutNotice = /^(?:logout|Connection to \S+ closed\.|\[Process completed\])/im.test(cleanChunk.trim());
+    if (isLogoutNotice) {
+      handleSubshellExit();
+      invoke('close_pty', { id: activeSubshellRef.current?.id || '' }).catch(() => {});
       return;
     }
 
@@ -3273,7 +3707,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (currentSubshellCmdRef.current) {
       currentSubshellCmdRef.current.accumulated += rawChunk;
       const cmdBlockId = currentSubshellCmdRef.current.id;
-      const partialClean = cleanSubshellStreamText(currentSubshellCmdRef.current.accumulated);
+      const partialClean = extractCurrentSubshellOutput(currentSubshellCmdRef.current.cmd);
       setBlocks((prev) =>
         prev.map((b) =>
           b.id === cmdBlockId
@@ -3283,19 +3717,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       );
     } else if (isSubshellStartingRef.current && startupBlockIdRef.current) {
       const startBlockId = startupBlockIdRef.current;
+      const cleanedBanner = extractCurrentSubshellOutput();
       setBlocks((prev) =>
-        prev.map((b) => {
-          if (b.id !== startBlockId) return b;
-          const currentOut = b.data.output || '';
-          const full = currentOut ? `${currentOut}${rawChunk}` : rawChunk;
-          return {
-            ...b,
-            data: {
-              ...b.data,
-              output: cleanSubshellStreamText(full),
-            },
-          };
-        })
+        prev.map((b) =>
+          b.id === startBlockId ? { ...b, data: { ...b.data, output: cleanedBanner } } : b
+        )
       );
     }
   };
@@ -3391,13 +3817,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     } : null;
 
     try {
+      const initCols = calculateTermCols();
+      const initRows = calculateTermRows();
+      subshellVtRef.current = new SubshellVtEmulator(initCols, initRows);
+      startupStartRowRef.current = 0;
       await invoke('spawn_interactive_command', {
         id: ptyId,
         session: remoteSession,
         command: cmd,
         cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
-        cols: calculateTermCols(),
-        rows: 24,
+        cols: initCols,
+        rows: initRows,
       });
     } catch (err: any) {
       const msg = typeof err === 'string' ? err : err?.message || String(err);
@@ -3550,10 +3980,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     } : null;
 
     // Record original user command into internal history stack for Up arrow recall
+    // and into persistent cross-session shared history for Ghost Text autocomplete
     const historyEntry = command.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
     if (historyEntry && historyRef.current[historyRef.current.length - 1] !== historyEntry) {
       historyRef.current.push(historyEntry);
       historyIndexRef.current = historyRef.current.length;
+    }
+    if (historyEntry) {
+      recordSharedGhostHistory(historyEntry, isSwitch);
     }
 
     // Sync local command into native PowerShell/Unix shell history.
@@ -3574,6 +4008,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       const outputBlockId = `output-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       runningExecutionIdRef.current = outputBlockId;
+      setIsSubshellPasswordPrompt(false);
+      setSubshellPasswordPromptLabel('');
+      setSubshellConfirmPrompt(null);
       setIsExecuting(true);
       setShowPendingBar(false);
 
@@ -3606,25 +4043,61 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setBlocks((prev) => [...prev, subOutputBlock]);
       }
 
-      currentSubshellCmdRef.current = {
-        id: outputBlockId,
-        cmd: actualCmd,
-        accumulated: '',
-        goal,
-        isAiTriggered,
-      };
+      const hasInteractiveRead =
+        /(?:^|[;\n]|&&|\|\|)\s*(?:IFS=\S*\s+)?read(?:\s+|$)/.test(actualCmd) &&
+        !actualCmd.includes('<<<');
 
-      invoke('write_pty', { id: sub.id, data: `${actualCmd}\r` }).catch(() => {});
+      const startAbsRow = subshellVtRef.current ? subshellVtRef.current.getAbsoluteCursorRow() : 0;
 
-      // For exit/logout: proactively safeguard against hanging subshells by scheduling an exit check
-      if (isExitCmd) {
-        setTimeout(() => {
-          if (activeSubshellRef.current?.id === sub.id) {
-            handleSubshellExit();
-            invoke('close_pty', { id: sub.id }).catch(() => {});
-          }
-        }, 600);
-      }
+      await new Promise<void>((resolve) => {
+        if (actualCmd.includes('\n')) {
+          // Multi-line single compound statement (e.g. `while ... do\n...\ndone`) inside active PTY subshell:
+          // Decode via UTF-8 Base64 into a temp script and dot-source (`.`) it in the current shell
+          // so variables, cwd, background jobs (`&`), `$!`, `wait`, and interactive `read` all work natively.
+          const startMarker = `__AIT_SUB_BEGIN_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}__`;
+          const m1 = startMarker.slice(0, 6);
+          const m2 = startMarker.slice(6);
+          const b64 = utf8ToBase64(actualCmd);
+          const wireCmd = ` __ait_f="/tmp/.ait_sub_$$.sh"; printf '%s' '${b64}' | base64 -d > "$__ait_f"; printf '\\n${m1}''${m2}\\n'; . "$__ait_f"; __ait_rc=$?; rm -f "$__ait_f"; (exit $__ait_rc)`;
+
+          currentSubshellCmdRef.current = {
+            id: outputBlockId,
+            cmd: actualCmd,
+            accumulated: '',
+            startAbsRow,
+            goal,
+            isAiTriggered,
+            startMarker,
+            markerSeen: false,
+            preMarkerBuf: '',
+            hasInteractiveRead,
+            onComplete: resolve,
+          };
+          invoke('write_pty', { id: sub.id, data: `${wireCmd}\r` }).catch(() => resolve());
+        } else {
+          currentSubshellCmdRef.current = {
+            id: outputBlockId,
+            cmd: actualCmd,
+            accumulated: '',
+            startAbsRow,
+            goal,
+            isAiTriggered,
+            hasInteractiveRead,
+            onComplete: resolve,
+          };
+          invoke('write_pty', { id: sub.id, data: `${actualCmd}\r` }).catch(() => resolve());
+        }
+
+        // For exit/logout: proactively safeguard against hanging subshells by scheduling an exit check
+        if (isExitCmd) {
+          setTimeout(() => {
+            if (activeSubshellRef.current?.id === sub.id) {
+              handleSubshellExit();
+              invoke('close_pty', { id: sub.id }).catch(() => {});
+            }
+          }, 600);
+        }
+      });
       return;
     }
 
@@ -3794,15 +4267,24 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       // Sync remote session connection status accurately
       if (session.type !== 'local') {
-        const isAuthErr = /permission denied|authentication failed/i.test(cleanOutput);
-        if (isAuthErr && res.exit_code !== 0) {
+        // Never treat normal remote command errors (e.g. `docker: permission denied`,
+        // `cat: Permission denied`, app-level `authentication failed`) as SSH login failure!
+        // Only trigger SSH re-authentication on SSH transport exit code 255 with explicit
+        // SSH authentication rejection messages.
+        const isSshExit255 = res.exit_code === 255;
+        const sshErrText = `${res.stderr || ''}\n${cleanOutput}`;
+        const isSshTransportAuthErr =
+          isSshExit255 &&
+          /(?:permission denied\s*\((?:publickey|password|keyboard-interactive|gssapi)|ssh.*authentication failed|too many authentication failures)/i.test(
+            sshErrText
+          );
+        if (isSshTransportAuthErr) {
           setLoginPromptStage('need_password');
           setRuntimePassword('');
         }
         // Never treat remote command application errors (like curl Connection Refused) as SSH transport disconnect
-        const isSshExit255 = res.exit_code === 255;
         const isTransportDropped = isSshExit255 && /(?:connection.*(?:closed|reset|timed out)|network is unreachable|broken pipe)/i.test(res.stderr || '');
-        if (isTransportDropped) {
+        if (isTransportDropped || isSshTransportAuthErr) {
           if (!isPasswordConfiguredRef.current) {
             setRuntimePassword('');
           }
@@ -3855,8 +4337,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
 
+      // Network switches (Huawei/H3C/Cisco/Ruijie) do not expose POSIX `$?` exit codes, so
+      // `res.exit_code` is commonly 0 even on syntax/command errors (e.g. `% Unrecognized command...`).
+      // Promote explicit switch CLI error outputs to failed status so both Layer 1 command
+      // correction (`quickFix`) and Layer 2 AI help (`cmd_unrecognized_ask_ai`) trigger reliably.
+      const isSwitchCliError =
+        isSwitch &&
+        (isCommandNotFoundOutput(cleanOutput) ||
+          /(?:^|\n)\s*%\s*(?:unrecognized|invalid|ambiguous|incomplete|unknown|wrong|too many|bad command)/i.test(cleanOutput) ||
+          /(?:^|\n)\s*error:\s*(?:unrecognized|ambiguous|incomplete|wrong parameter|too many parameters|invalid)/i.test(cleanOutput) ||
+          /(?:^|\n)\s*ssh:\s*unknown host or wrong ip address/i.test(cleanOutput));
+      const effectiveExitCode = res.exit_code !== 0 ? res.exit_code : isSwitchCliError ? 1 : 0;
+
       // Compute zero-latency Layer 1 `thefuck`-style command fix suggestion on errors
-      const quickFix = suggestCommandFix(command, cleanOutput, res.exit_code, {
+      const quickFix = suggestCommandFix(command, cleanOutput, effectiveExitCode, {
         isSwitch,
         sessionType: session.type,
         history: historyRef.current,
@@ -3872,8 +4366,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             data: {
               ...b.data,
               output: cleanOutput,
-              status: res.exit_code === 0 ? 'success' : 'error',
-              exitCode: res.exit_code,
+              status: effectiveExitCode === 0 ? 'success' : 'error',
+              exitCode: effectiveExitCode,
               durationMs: res.duration_ms,
               quickFix,
             },
@@ -3885,9 +4379,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       scrollToBottom(true);
 
       if (isAutoLogEnabled()) {
-        const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: ${res.exit_code}, ${res.duration_ms}ms)\n${cleanOutput}\n`;
+        const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: ${effectiveExitCode}, ${res.duration_ms}ms)\n${cleanOutput}\n`;
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
       }
+
+      // Forward Agent/Shell block command + output + chapter marker into active vector recording (no-op if not recording)
+      invoke('record_session_chunk', {
+        sessionId: session.id,
+        text: `\x1b[33m❯ ${command}\x1b[0m\r\n${cleanOutput}${cleanOutput.endsWith('\n') ? '' : '\r\n'}\x1b[90m[exit ${effectiveExitCode} · ${res.duration_ms}ms]\x1b[0m\r\n`,
+        markerKind: effectiveExitCode === 0 ? 'cmd' : 'error',
+        markerLabel: command.slice(0, 120),
+      }).catch(() => {});
 
       if (activeCopilotExecReqRef.current) {
         const reqId = activeCopilotExecReqRef.current;
@@ -3896,8 +4398,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           new CustomEvent('aiterminal-copilot-exec-state', {
             detail: {
               executionReqId: reqId,
-              phase: res.exit_code === 0 ? 'completed' : 'error',
-              exitCode: res.exit_code,
+              phase: effectiveExitCode === 0 ? 'completed' : 'error',
+              exitCode: effectiveExitCode,
               durationMs: res.duration_ms,
               outputPreview: stripTerminalEscapes(cleanOutput, false).slice(0, 800),
             },
@@ -3916,6 +4418,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Error)\n${errStr}\n`;
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
       }
+      invoke('record_session_chunk', {
+        sessionId: session.id,
+        text: `\x1b[33m❯ ${command}\x1b[0m\r\n\x1b[31m${errStr}\x1b[0m\r\n`,
+        markerKind: 'error',
+        markerLabel: `${command.slice(0, 100)} (Error)`,
+      }).catch(() => {});
       const isConnectionDropped =
         /timed out or disconnected|connection.*(?:closed|reset)|broken pipe|network is unreachable|channel disconnected|failed to open serial port|无法打开串口|serial port .* disconnected|device session disconnected|device removed|系统找不到指定的文件/i.test(errStr);
       if (session.type !== 'local' && isConnectionDropped) {
@@ -4004,10 +4512,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           })
         );
       }
-      if (session.type === 'telnet' || isSwitch || session.type === 'ssh') {
-        invoke('send_telnet_input', { sessionId: session.id, input: `${enteredVal}\r` }).catch(() => {});
-      } else if (activeSubshellRef.current) {
+      if (activeSubshellRef.current) {
         invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredVal}\r` }).catch(() => {});
+      } else if (session.type === 'telnet' || isSwitch || session.type === 'ssh') {
+        invoke('send_telnet_input', { sessionId: session.id, input: `${enteredVal}\r` }).catch(() => {});
       }
       scrollToBottom(true);
       return;
@@ -4488,7 +4996,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const enteredPass = overrideText !== undefined ? overrideText : input;
         setInput('');
         setIsSubshellPasswordPrompt(false);
+        setSubshellPasswordPromptLabel('');
         setIsExecuting(true);
+        if (currentSubshellCmdRef.current) {
+          currentSubshellCmdRef.current.accumulated += '\n';
+        }
         invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredPass}\r` }).catch(() => {});
         return;
       }
@@ -4498,17 +5010,37 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setInput('');
         setSubshellConfirmPrompt(null);
         setIsExecuting(true);
-        const confirmBlock: StreamBlock = {
-          id: `confirm-prompt-${Date.now()}`,
-          type: 'user_prompt',
-          timestamp: Date.now(),
-          data: {
-            promptText: enteredVal,
-            promptPrefix: subshellConfirmPrompt,
-            isAiIntent: false,
-          },
-        };
-        setBlocks((prev) => [...prev, confirmBlock]);
+        if (currentSubshellCmdRef.current) {
+          currentSubshellCmdRef.current.accumulated += `${enteredVal ? ` ${enteredVal}` : ''}\n`;
+          const cmdBlockId = currentSubshellCmdRef.current.id;
+          const vt = subshellVtRef.current;
+          const partialClean = vt
+            ? cleanSubshellVtLines(
+                vt.extractLogicalLinesSince(currentSubshellCmdRef.current.startAbsRow ?? 0, { preserveColors: true }),
+                currentSubshellCmdRef.current.cmd
+              )
+            : cleanSubshellStreamText(
+                currentSubshellCmdRef.current.accumulated,
+                currentSubshellCmdRef.current.cmd
+              );
+          setBlocks((prev) =>
+            prev.map((b) =>
+              b.id === cmdBlockId ? { ...b, data: { ...b.data, output: partialClean } } : b
+            )
+          );
+        } else {
+          const confirmBlock: StreamBlock = {
+            id: `confirm-prompt-${Date.now()}`,
+            type: 'user_prompt',
+            timestamp: Date.now(),
+            data: {
+              promptText: enteredVal,
+              promptPrefix: subshellConfirmPrompt,
+              isAiIntent: false,
+            },
+          };
+          setBlocks((prev) => [...prev, confirmBlock]);
+        }
         invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredVal}\r` }).catch(() => {});
         return;
       }
@@ -4531,6 +5063,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           },
         };
         setBlocks((prev) => [...prev, exitBlock]);
+        if (isAutoLogEnabled()) {
+          const promptTag = promptSnapshot.trim();
+          const logText = `[${new Date().toLocaleTimeString()}] ${promptTag ? `${promptTag} ` : ''}$ ${raw}\n`;
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+        }
         setIsExecuting(true);
         invoke('write_pty', { id: activeSubshellRef.current.id, data: `${raw}\r` }).catch(() => {});
         return;
@@ -4853,11 +5390,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     // For pasted multiline shell scripts (non-AI, non-switch), split into syntactic shell statements
-    // (preserving heredocs, compound blocks, and continuations) so each command executes sequentially,
-    // supports inline interactive prompts (e.g. `vncserver`), and records individually in Up-Arrow history!
+    // (preserving heredocs, compound blocks, and continuations) so each command executes sequentially
+    // with its own clear prompt header and output block, supports inline interactive prompts (`read`, `vncserver`),
+    // and records individually in Up-Arrow history!
     const splitBatchStatements =
-      !isAi && !isSwitch && !activeSubshellRef.current && raw.includes('\n')
-        ? splitMultilineShellCommands(raw)
+      !isAi && !isSwitch && raw.includes('\n')
+        ? splitMultilineShellCommands(raw, { preserveBackgroundGroups: !activeSubshellRef.current })
         : [];
     if (splitBatchStatements.length > 1) {
       batchAbortRef.current = false;
@@ -4871,7 +5409,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
         historyIndexRef.current = historyRef.current.length;
 
-        const stmtPrompt = getFormattedPrompt(currentCwdRef.current);
+        const stmtPrompt = activeSubshellRef.current?.prompt || getFormattedPrompt(currentCwdRef.current);
         setBlocks((prev) => [
           ...prev,
           {
@@ -5899,7 +6437,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
       setActiveTabCandidates([]);
-      if (loginPromptStage === 'need_user' || loginPromptStage === 'need_password') {
+      if (loginPromptStage === 'need_user' || loginPromptStage === 'need_password' || loginPromptStage === 'need_setup_input') {
         e.preventDefault();
         e.stopPropagation();
         setInput('');
@@ -5911,19 +6449,40 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             timestamp: Date.now(),
             data: {
               promptText: '^C',
-              promptPrefix: getFormattedPrompt(),
+              promptPrefix:
+                loginPromptStage === 'need_setup_input'
+                  ? (setupPromptLabel || getFormattedPrompt())
+                  : getFormattedPrompt(),
               isAiIntent: false,
             },
           },
         ]);
+        // Exit login/password prompt stage cleanly on Ctrl+C (matching OpenSSH behavior):
+        // if already connected, immediately return to the active shell prompt;
+        // if not yet connected, abort the login handshake so the user is never trapped.
+        setLoginPromptStage('idle');
+        setSetupPromptLabel('');
+        if (session.connectionStatus !== 'connected') {
+          authAbortedRef.current = true;
+          onUpdateSessionStatus?.('disconnected');
+        }
         scrollToBottom(true);
         return;
       }
-      if (isExecuting && runningExecutionIdRef.current) {
-        e.preventDefault();
-        e.stopPropagation();
-        handleCancelExecution(runningExecutionIdRef.current);
-        return;
+      if (
+        isExecuting ||
+        isSubshellPasswordPrompt ||
+        Boolean(subshellConfirmPrompt) ||
+        isInteractivePromptWaiting ||
+        Boolean(currentSubshellCmdRef.current)
+      ) {
+        const cancelId = runningExecutionIdRef.current || activeSubshellRef.current?.id || '';
+        if (cancelId) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleCancelExecution(cancelId);
+          return;
+        }
       }
       if (input) {
         e.preventDefault();
@@ -6167,34 +6726,50 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     scrollToBottom(true);
   };
 
+  // Active in-place prompt text rendered on the bottom input bar (used for display-only deduplication
+  // so prompts like `API Key:`, Cisco setup `[yes/no]:`, and 3-step switch `save` never appear twice)
+  const activeInlinePromptForDedup = isSubshellPasswordPrompt
+    ? (subshellPasswordPromptLabel || '')
+    : subshellConfirmPrompt
+    ? subshellConfirmPrompt
+    : interactivePromptInfo?.prompt
+    ? interactivePromptInfo.prompt
+    : loginPromptStage === 'need_setup_input' ||
+      loginPromptStage === 'need_user' ||
+      loginPromptStage === 'need_password'
+    ? setupPromptLabel
+    : '';
+
   // Unified command line input component (reused in both default stream mode and interactive sessions)
   const renderCommandLineInput = () => (
     <div
-      className={`flex items-start gap-1.5 pt-0.5 pb-6 min-w-0 ${
+      className={`flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 pt-0.5 pb-6 min-w-0 ${
         isInputDisabled ? 'cursor-not-allowed opacity-60' : ''
       }`}
       onClick={(e) => {
         e.stopPropagation();
         if (!isInputDisabled) {
           inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
+          setIsInputFocused(true);
         }
       }}
     >
-      <div className="flex items-center flex-shrink-0 font-mono text-xs select-none">
+      <div className="flex items-center max-w-full font-mono text-xs select-none">
         <span
           className={`${
             isRemoteNotConnected && !isLoginPrompt
               ? 'text-slate-400'
               : 'text-emerald-400'
-          } font-semibold`}
+          } font-semibold whitespace-pre-wrap break-words`}
         >
           {isSubshellPasswordPrompt
-            ? t('interactive_pwd_prompt')
+            ? (subshellPasswordPromptLabel || t('interactive_pwd_prompt'))
             : subshellConfirmPrompt
             ? subshellConfirmPrompt
             : interactivePromptInfo
-            ? (interactivePromptInfo.type === 'confirm'
+            ? (interactivePromptInfo.prompt
+                ? `${interactivePromptInfo.prompt.trim()} `
+                : interactivePromptInfo.type === 'confirm'
                 ? '[Y/N] > '
                 : interactivePromptInfo.type === 'password'
                 ? t('interactive_pwd_prompt')
@@ -6204,7 +6779,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             : (activeSubshell?.prompt ? activeSubshell.prompt.trim() : getFormattedPrompt().trim())}
         </span>
         {(loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt || interactivePromptInfo?.type === 'password') && (
-          <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5" />
+          <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5 flex-shrink-0" />
         )}
         {loginPromptStage === 'authenticating' && (
           <div className="inline-flex items-center gap-1.5 text-[11px] text-cyan-300 font-mono ml-2 py-0.5">
@@ -6214,7 +6789,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         )}
       </div>
 
-      <div className="flex-1 relative flex items-start min-w-0">
+      <div className="flex-1 min-w-[140px] relative flex items-start">
         {loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt || interactivePromptInfo?.type === 'password' ? (
           <input
             ref={inputRef as React.RefObject<HTMLInputElement>}
@@ -6332,7 +6907,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               spellCheck={false}
             />
             {/* Dedicated hardware-accelerated blinking terminal cursor bar when input is empty and focused */}
-            {input === '' && !isInputDisabled && isInputFocused && !isSubshellPasswordPrompt && !interactivePromptInfo?.type && (loginPromptStage === 'idle' || loginPromptStage === 'need_setup_input' || loginPromptStage === 'need_user') && (
+            {input === '' && !isInputDisabled && isInputFocused && !isSubshellPasswordPrompt && (loginPromptStage === 'idle' || loginPromptStage === 'need_setup_input' || loginPromptStage === 'need_user') && (
               <span
                 className="absolute left-0 top-[2px] w-[2px] h-[15px] bg-cyan-400 terminal-cursor-blink pointer-events-none select-none z-10 shadow-[0_0_4px_rgba(6,182,212,0.8)]"
                 aria-hidden="true"
@@ -6495,7 +7070,33 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
             // Standard command output stream rendering
             if (block.type === 'command_output') {
-              if (!block.data.bannerInfo && !block.data.output && block.data.status !== 'running') {
+              const isLastBlock = idx === blocks.length - 1;
+              const shouldDedupTrailingPrompt =
+                Boolean(activeInlinePromptForDedup) &&
+                (block.data.status === 'running' ||
+                  (isLastBlock &&
+                    (loginPromptStage === 'need_setup_input' ||
+                      loginPromptStage === 'need_user' ||
+                      loginPromptStage === 'need_password' ||
+                      Boolean(subshellConfirmPrompt) ||
+                      isSubshellPasswordPrompt)));
+              const displayOutput = shouldDedupTrailingPrompt
+                ? stripTrailingDuplicatePromptLine(block.data.output || '', activeInlinePromptForDedup)
+                : (block.data.output || '');
+              const showRunningBadge =
+                block.data.status === 'running' &&
+                showPendingBar &&
+                !isSwitch &&
+                !isRemoteSwitch &&
+                session.type !== 'telnet' &&
+                session.type !== 'serial' &&
+                !isPagerActive &&
+                !hasPagerTriggered &&
+                !isPagerPaused &&
+                !isInteractivePromptWaiting &&
+                !isSubshellPasswordPrompt &&
+                !subshellConfirmPrompt;
+              if (!block.data.bannerInfo && !displayOutput && !showRunningBadge && (block.data.status !== 'running' || shouldDedupTrailingPrompt)) {
                 return null;
               }
               return (
@@ -6540,14 +7141,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   ) : block.data.status === 'running' ? (
                     <>
                       {/* Real-time streaming output rendering via Flow Canvas TerminalFlowBlock */}
-                      <TerminalFlowBlock
-                        command={block.data.command}
-                        output={block.data.output || ''}
-                        status="running"
-                        isSwitch={isSwitch}
-                        promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
-                      />
-                      {showPendingBar && !isSwitch && !isRemoteSwitch && session.type !== 'telnet' && session.type !== 'serial' && !isPagerActive && !hasPagerTriggered && !isPagerPaused && !isInteractivePromptWaiting ? (
+                      {displayOutput ? (
+                        <TerminalFlowBlock
+                          command={block.data.command}
+                          output={displayOutput}
+                          status="running"
+                          isSwitch={isSwitch}
+                          promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
+                        />
+                      ) : null}
+                      {showRunningBadge ? (
                         <RunningCommandBadge
                           command={block.data.command}
                           hasOutput={!!block.data.output}
@@ -6560,13 +7163,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     <>
                       <TerminalFlowBlock
                         command={block.data.command}
-                        output={block.data.output || ''}
+                        output={displayOutput}
                         status={block.data.status}
                         isSwitch={isSwitch}
                         executionTimeMs={block.data.durationMs}
                         promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
                       />
-                      {!block.data.fromInteractivePty && block.data.status !== 'cancelled' && isRequiresTtyOutput(block.data.output, block.data.command) && (
+                      {!block.data.fromInteractivePty && !isSwitch && Boolean(block.data.command?.trim()) && block.data.status !== 'info' && block.data.status !== 'cancelled' && isRequiresTtyOutput(block.data.output, block.data.command) && (
                         <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-950/40 border border-amber-500/30 text-xs">
                           <Terminal className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
                           <span className="text-slate-300">
@@ -6738,6 +7341,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     goal={block.data.goal}
                     isAgentMode={isAgentActive}
                     agentStep={block.data.agentStep}
+                    maxAgentSteps={aiConfig.maxAgentSteps || 8}
                     autoApprove={approvalMode === 'full'}
                     approvalMode={approvalMode}
                     isLatest={isLatestActiveReview}
@@ -7055,6 +7659,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       {/* Floating Custom Skills Quick Picker Popover */}
       {skillsPopoverOpen && isAgentActive && (
         <div
+          ref={skillsPopoverRef}
           className="absolute bottom-8 right-6 z-50 w-72 rounded-xl bg-[#0d1424]/98 border border-slate-700/90 shadow-2xl p-2 space-y-1 text-xs backdrop-blur-md select-none"
           onClick={(e) => e.stopPropagation()}
         >
@@ -7074,7 +7679,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           <div className="max-h-52 overflow-y-auto space-y-1 py-0.5">
             {savedSkills
               .filter((s) => s.enabled)
-              .map((skill) => (
+              .map((skill) => {
+                const loc = getLocalizedSkillText(skill, lang);
+                return (
                 <button
                   key={skill.id}
                   type="button"
@@ -7090,15 +7697,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                       setIsInputFocused(true);
                     }, 20);
                   }}
+                  title={loc.description}
                   className="w-full px-2.5 py-1.5 rounded-lg hover:bg-slate-800/90 text-left flex flex-col gap-0.5 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center justify-between">
                     <code className="text-[11px] font-mono text-indigo-300 font-semibold">{skill.slashCommand}</code>
                     <span className="text-[10px] text-slate-500 uppercase">{skill.scope}</span>
                   </div>
-                  <span className="text-[11px] text-slate-300 truncate">{skill.name}</span>
+                  <span className="text-[11px] text-slate-300 truncate">{loc.name}</span>
                 </button>
-              ))}
+                );
+              })}
           </div>
         </div>
       )}
@@ -7129,11 +7738,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           {isAgentActive && (
             <div
               className={`flex items-center rounded border p-0.5 text-[11px] whitespace-nowrap flex-shrink-0 leading-none ${
-                theme.isLight ? 'bg-slate-100 border-slate-300' : 'bg-slate-900/90 border-slate-800/80'
+                theme.isLight ? 'bg-slate-100 border-indigo-200' : 'bg-slate-900/90 border-indigo-500/30'
               }`}
             >
-              <span className={`px-1.5 text-[10px] whitespace-nowrap flex-shrink-0 ${theme.isLight ? 'text-slate-600' : 'text-slate-500'}`}>
-                {t('approval_label')}:
+              <span
+                className={`inline-flex items-center gap-1 px-1.5 text-[10px] font-semibold whitespace-nowrap flex-shrink-0 ${
+                  theme.isLight ? 'text-indigo-700' : 'text-indigo-300'
+                }`}
+              >
+                <ShieldCheck className={`w-2.5 h-2.5 ${theme.isLight ? 'text-indigo-600' : 'text-indigo-400'}`} />
+                <span>{t('approval_label')}:</span>
               </span>
               <button
                 type="button"
@@ -7266,6 +7880,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
               <div className="relative">
                 <button
+                  ref={skillsBtnRef}
                   type="button"
                   onClick={() => setSkillsPopoverOpen((prev) => !prev)}
                   className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${

@@ -531,6 +531,8 @@ pub struct McpWorkspaceSyncPayload {
     #[serde(default)]
     pub sessions: Vec<crate::remote::RemoteSessionConfig>,
     #[serde(default)]
+    pub open_session_ids: Vec<String>,
+    #[serde(default)]
     pub active_session_id: Option<String>,
     #[serde(default)]
     pub pane_snapshots: HashMap<String, String>,
@@ -784,7 +786,7 @@ fn inbound_tools_catalog() -> serde_json::Value {
                 "properties": {
                     "session_id": {
                         "type": "string",
-                        "description": "Target session ID from list_terminal_sessions. Omit to target the active session."
+                        "description": "Target session ID, host IP/hostname, or session name from list_terminal_sessions (works for both open tabs and unopened saved CLI sessions). Omit to target the active session."
                     },
                     "command": {
                         "type": "string",
@@ -875,6 +877,8 @@ async fn execute_inbound_mcp_tool(
                 .sessions
                 .iter()
                 .map(|s| {
+                    let is_open = ws_snapshot.open_session_ids.is_empty()
+                        || ws_snapshot.open_session_ids.iter().any(|id| id == &s.id);
                     serde_json::json!({
                         "id": s.id,
                         "name": s.name,
@@ -884,6 +888,7 @@ async fn execute_inbound_mcp_tool(
                         "serial_port": s.serial_port,
                         "baud_rate": s.baud_rate,
                         "device_type": s.device_type,
+                        "is_open_tab": is_open,
                         "is_active_tab": s.id == active_id,
                         "has_live_snapshot": ws_snapshot.pane_snapshots.contains_key(&s.id),
                     })
@@ -950,7 +955,21 @@ async fn execute_inbound_mcp_tool(
                 .or_else(|| ws_snapshot.active_session_id.clone());
 
             let sess_cfg = if let Some(ref sid) = target_id {
-                ws_snapshot.sessions.iter().find(|s| &s.id == sid).cloned()
+                ws_snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == sid)
+                    .or_else(|| {
+                        let sid_lower = sid.to_lowercase();
+                        ws_snapshot.sessions.iter().find(|s| {
+                            s.host
+                                .as_deref()
+                                .map(|h| h.trim().eq_ignore_ascii_case(&sid_lower))
+                                .unwrap_or(false)
+                                || s.name.trim().eq_ignore_ascii_case(&sid_lower)
+                        })
+                    })
+                    .cloned()
             } else {
                 None
             };
@@ -1088,9 +1107,24 @@ async fn execute_inbound_mcp_tool(
                 .get("prefix")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let matched_sess = ws_snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .or_else(|| {
+                    let sid_lower = sid.to_lowercase();
+                    ws_snapshot.sessions.iter().find(|s| {
+                        s.host
+                            .as_deref()
+                            .map(|h| h.trim().eq_ignore_ascii_case(&sid_lower))
+                            .unwrap_or(false)
+                            || s.name.trim().eq_ignore_ascii_case(&sid_lower)
+                    })
+                });
+            let resolved_sid = matched_sess.map(|s| s.id.as_str()).unwrap_or(sid);
             let dm = crate::device::DeviceSessionManager::new();
-            if !dm.has_session(sid) {
-                if let Some(sess_cfg) = ws_snapshot.sessions.iter().find(|s| s.id == sid) {
+            if !dm.has_session(resolved_sid) {
+                if let Some(sess_cfg) = matched_sess {
                     if sess_cfg.session_type == "serial" {
                         let _ = dm.connect_serial(app.clone(), sess_cfg, None).await;
                     } else if sess_cfg.session_type == "telnet" {
@@ -1098,7 +1132,7 @@ async fn execute_inbound_mcp_tool(
                     }
                 }
             }
-            let help_text = dm.probe_help(None, sid, prefix, None, || false).await?;
+            let help_text = dm.probe_help(None, resolved_sid, prefix, None, || false).await?;
             Ok(if help_text.trim().is_empty() {
                 "(No '?' CLI help returned by device)".to_string()
             } else {

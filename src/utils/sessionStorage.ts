@@ -1,4 +1,10 @@
 import { SessionGroup, SavedSession } from '../types';
+import {
+  ENC_V2_PREFIX,
+  getCachedCipherForPlaintext,
+  getCachedDecryptedSecret,
+  vaultEncryptSecret,
+} from './vault';
 
 const STORAGE_KEY_GROUPS = 'aiterminal_session_groups';
 const STORAGE_KEY_SESSIONS = 'aiterminal_saved_sessions';
@@ -7,12 +13,17 @@ const STORAGE_KEY_CUSTOM_DATA_DIR = 'aiterminal_custom_data_dir';
 const ENC_PREFIX = 'enc:v1:';
 
 /**
- * Persistent sensitive credential obfuscation and protection
- * Prevents exposing plaintext server credentials in localStorage
+ * Persistent sensitive credential protection.
+ * Prefers Vault AES-256-GCM (`enc:v2:`) via in-memory cache + async background upgrade,
+ * falling back to legacy `enc:v1:` only before the Vault finishes its first async encrypt.
  */
 export function encryptSecret(secret: string): string {
   if (!secret) return secret;
-  if (secret.startsWith(ENC_PREFIX)) return secret;
+  if (secret.startsWith(ENC_V2_PREFIX) || secret.startsWith(ENC_PREFIX)) return secret;
+  const cachedV2 = getCachedCipherForPlaintext(secret);
+  if (cachedV2) return cachedV2;
+  // Trigger async Vault encryption in background so next write/hydration uses AES-256-GCM enc:v2:
+  void vaultEncryptSecret(secret);
   try {
     const encoded = encodeURIComponent(secret);
     let cipher = '';
@@ -27,7 +38,12 @@ export function encryptSecret(secret: string): string {
 }
 
 export function decryptSecret(cipherText: string): string {
-  if (!cipherText || !cipherText.startsWith(ENC_PREFIX)) return cipherText;
+  if (!cipherText) return cipherText;
+  if (cipherText.startsWith(ENC_V2_PREFIX)) {
+    const cached = getCachedDecryptedSecret(cipherText);
+    return cached !== undefined ? cached : '';
+  }
+  if (!cipherText.startsWith(ENC_PREFIX)) return cipherText;
   try {
     const rawCipher = atob(cipherText.slice(ENC_PREFIX.length));
     let decoded = '';

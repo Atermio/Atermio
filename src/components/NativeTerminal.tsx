@@ -4,12 +4,14 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
-import { Session } from '../types';
+import { Session, TotpEntrySummary } from '../types';
 import { useTheme, getActiveTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
-import { Upload, Download, X } from 'lucide-react';
+import { detectTotpChallenge } from '../utils/totpDetector';
+import { generateSingleTotpCode, listTotpEntries } from '../utils/vault';
+import { Upload, Download, X, KeyRound, Send } from 'lucide-react';
 
 interface NativeTerminalProps {
   session: Session;
@@ -56,6 +58,54 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   const isActiveRef = useRef<boolean>(isActive);
   isActiveRef.current = isActive;
   const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 2FA challenge detection & Bastion Expect state
+  const outputTailRef = useRef<string>('');
+  const lastTotpTriggerRef = useRef<number>(0);
+  const expectStepIndexRef = useRef<number>(0);
+  const [totpPrompt, setTotpPrompt] = useState<{
+    promptText: string;
+    entries: TotpEntrySummary[];
+    selectedId: string;
+    code: string;
+    remaining: number;
+    statusNote?: string;
+  } | null>(null);
+
+  const injectTotpCodeIntoPty = useCallback(async (entryId: string, waitRollover = true) => {
+    try {
+      const live = await generateSingleTotpCode(entryId, waitRollover ? 3 : 0);
+      await invoke('suppress_recording_secret', {
+        sessionId: sessionRef.current.id,
+        durationMs: 900,
+      }).catch(() => {});
+      await invoke('write_pty', {
+        id: ptyIdRef.current,
+        data: `${live.code}\r`,
+      });
+      setTotpPrompt(null);
+    } catch (err: any) {
+      console.warn('2FA code injection failed:', err);
+    }
+  }, []);
+
+  // Refresh live code inside the floating 2FA prompt bar every second while visible
+  useEffect(() => {
+    if (!totpPrompt || !totpPrompt.selectedId) return;
+    const timer = setInterval(async () => {
+      try {
+        const live = await generateSingleTotpCode(totpPrompt.selectedId, 0);
+        setTotpPrompt((prev) =>
+          prev && prev.selectedId === totpPrompt.selectedId
+            ? { ...prev, code: live.code, remaining: live.remainingSeconds }
+            : prev
+        );
+      } catch {
+        // Ignore while vault locked
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [totpPrompt?.selectedId]);
 
   // Extract clean text snapshot from xterm active buffer and publish to AI Copilot & Inbound MCP Server
   const publishNativeSnapshot = useCallback(() => {
@@ -299,6 +349,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       );
 
       // 1. Listen for PTY output
+      outputTailRef.current = '';
+      expectStepIndexRef.current = 0;
       const u1 = await listen<string>(`pty-data-${ptyId}`, (event) => {
         if (disposed) return;
         const raw = event.payload;
@@ -309,6 +361,81 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
             term.write(raw);
           }
           scheduleNativeSnapshot();
+
+          // Rolling tail buffer for 2FA challenge & Bastion Expect step matching
+          outputTailRef.current = (outputTailRef.current + raw).slice(-600);
+          const curSess = sessionRef.current;
+
+          // (A) Menu-driven Bastion Expect auto-navigation chain
+          if (curSess.bastionExpectSteps && expectStepIndexRef.current < curSess.bastionExpectSteps.length) {
+            const step = curSess.bastionExpectSteps[expectStepIndexRef.current];
+            try {
+              const rx = new RegExp(step.expectPattern, 'i');
+              if (rx.test(outputTailRef.current)) {
+                expectStepIndexRef.current += 1;
+                outputTailRef.current = '';
+                const delay = Math.max(80, step.delayMs ?? 250);
+                setTimeout(async () => {
+                  if (disposed) return;
+                  let textToSend = step.sendText
+                    .replace(/\{target_host\}/g, curSess.host || '')
+                    .replace(/\{target_user\}/g, curSess.user || '');
+                  if (step.useTotp && curSess.totpEntryId) {
+                    const live = await generateSingleTotpCode(curSess.totpEntryId, 3).catch(() => null);
+                    if (live) {
+                      textToSend = textToSend.includes('{totp}')
+                        ? textToSend.replace(/\{totp\}/g, live.code)
+                        : live.code;
+                    }
+                  }
+                  if (step.isSecret || step.useTotp) {
+                    await invoke('suppress_recording_secret', {
+                      sessionId: curSess.id,
+                      durationMs: 900,
+                    }).catch(() => {});
+                  }
+                  await invoke('write_pty', { id: ptyId, data: `${textToSend}\r` }).catch(() => {});
+                }, delay);
+              }
+            } catch {
+              // Ignore malformed user regex
+            }
+          }
+
+          // (B) Full-protocol 2FA challenge detection (SSH / Bastion / Telnet / Serial)
+          const nowMs = Date.now();
+          if (nowMs - lastTotpTriggerRef.current > 12_000) {
+            const matchedPrompt = detectTotpChallenge(outputTailRef.current);
+            if (matchedPrompt) {
+              lastTotpTriggerRef.current = nowMs;
+              outputTailRef.current = '';
+              void (async () => {
+                const allEntries = await listTotpEntries();
+                if (disposed || allEntries.length === 0) return;
+                const boundId = curSess.totpEntryId && allEntries.some((e) => e.id === curSess.totpEntryId)
+                  ? curSess.totpEntryId
+                  : allEntries[0].id;
+                if (curSess.totpAutoFill && curSess.totpEntryId && boundId === curSess.totpEntryId) {
+                  await injectTotpCodeIntoPty(boundId, true);
+                  return;
+                }
+                try {
+                  const live = await generateSingleTotpCode(boundId, 0);
+                  if (!disposed) {
+                    setTotpPrompt({
+                      promptText: matchedPrompt,
+                      entries: allEntries,
+                      selectedId: boundId,
+                      code: live.code,
+                      remaining: live.remainingSeconds,
+                    });
+                  }
+                } catch {
+                  // Vault may be locked
+                }
+              })();
+            }
+          }
         }
       });
 
@@ -336,6 +463,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         user: effectiveUser,
         password: sess.password || null,
         key_path: sess.keyPath || null,
+        managed_key_id: sess.managedKeyId || null,
+        totp_entry_id: sess.totpEntryId || null,
         passphrase: (sess as any).passphrase || null,
         jump_host: sess.jumpHost || null,
         proxy_command: sess.proxyCommand || null,
@@ -540,6 +669,62 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
             className="px-2 py-0.5 bg-amber-600 hover:bg-amber-500 text-white rounded text-[11px] font-sans font-medium transition-colors cursor-pointer"
           >
             {t('manual_reconnect')}
+          </button>
+        </div>
+      )}
+
+      {/* Floating 2FA Challenge Quick-Fill Capsule */}
+      {totpPrompt && (
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-40 max-w-[92%] px-3.5 py-2 bg-[#0c1220]/95 border border-indigo-500/60 rounded-2xl shadow-2xl backdrop-blur-md flex flex-wrap items-center gap-2.5 text-xs">
+          <span className="flex items-center gap-1.5 text-sky-300 font-medium">
+            <KeyRound className="w-4 h-4 flex-shrink-0" />
+            <span>{t('totp_detected_banner')}</span>
+          </span>
+          {totpPrompt.entries.length > 1 && (
+            <select
+              value={totpPrompt.selectedId}
+              onChange={async (e) => {
+                const nextId = e.target.value;
+                try {
+                  const live = await generateSingleTotpCode(nextId, 0);
+                  setTotpPrompt((prev) =>
+                    prev
+                      ? { ...prev, selectedId: nextId, code: live.code, remaining: live.remainingSeconds }
+                      : null
+                  );
+                } catch {}
+              }}
+              className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 max-w-[160px]"
+            >
+              {totpPrompt.entries.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+          )}
+          <span className="rr-mask px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-sm font-bold text-emerald-300 tracking-wider">
+            {totpPrompt.code.length === 6
+              ? `${totpPrompt.code.slice(0, 3)} ${totpPrompt.code.slice(3)}`
+              : totpPrompt.code}
+            <span className="ml-1.5 text-[10px] font-normal text-slate-400">
+              {totpPrompt.remaining}s
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void injectTotpCodeIntoPty(totpPrompt.selectedId, true)}
+            className="px-3 py-1 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 text-white font-semibold hover:opacity-95 flex items-center gap-1 cursor-pointer"
+          >
+            <Send className="w-3 h-3" />
+            {t('totp_fill_now_btn')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTotpPrompt(null)}
+            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}

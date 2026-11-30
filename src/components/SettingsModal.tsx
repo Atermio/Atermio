@@ -54,6 +54,7 @@ import {
   setAiToolsEnabled,
   parseSkillMarkdown,
   serializeSkillToMarkdown,
+  getLocalizedSkillText,
 } from '../utils/aiSkills';
 import {
   getKbConfig,
@@ -159,6 +160,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [kbSearchQuery, setKbSearchQuery] = useState<string>('');
   const [kbSearchHits, setKbSearchHits] = useState<KbSearchHit[] | null>(null);
   const [kbStatusMsg, setKbStatusMsg] = useState<string>('');
+  const [kbImportingChm, setKbImportingChm] = useState<boolean>(false);
+  const [kbIndexingPath, setKbIndexingPath] = useState<string | null>(null);
 
   // MCP External Tool Servers state
   const [mcpServers, setMcpServersState] = useState<McpServerConfig[]>(() => getSavedMcpServers());
@@ -181,7 +184,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     String(getInboundMcpConfig().port || 17380)
   );
   const [maxAgentStepsInput, setMaxAgentStepsInput] = useState<string>(() =>
-    String(config.maxAgentSteps || 5)
+    String(config.maxAgentSteps || 8)
   );
   const [inboundMcpStatus, setInboundMcpStatus] = useState<InboundMcpStatus | null>(null);
   const [inboundMcpBusy, setInboundMcpBusy] = useState<boolean>(false);
@@ -214,6 +217,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  // Auto-refresh KB document list whenever switching to KB tab or Hub installs/removes a KB pack
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const onKbUpdated = () => {
+      const latest = getKbConfig();
+      setKbConfigState(latest);
+      void refreshKbDocs(latest.sources);
+    };
+    if (activeTab === 'kb') {
+      onKbUpdated();
+    }
+    window.addEventListener('aiterminal_kb_updated', onKbUpdated);
+    return () => window.removeEventListener('aiterminal_kb_updated', onKbUpdated);
+  }, [isOpen, activeTab]);
+
   // Sync latest configuration whenever modal opens
   React.useEffect(() => {
     if (isOpen) {
@@ -223,11 +241,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setFormData({
         ...config,
         autoReviewResult: config.autoReviewResult ?? true,
-        agentMode: config.agentMode ?? false,
-        maxAgentSteps: config.maxAgentSteps || 5,
+        agentMode: config.agentMode ?? true,
+        maxAgentSteps: config.maxAgentSteps || 8,
         toolsEnabled: config.toolsEnabled ?? isAiToolsEnabled(),
       });
-      setMaxAgentStepsInput(String(config.maxAgentSteps || 5));
+      setMaxAgentStepsInput(String(config.maxAgentSteps || 8));
       setSkills(getSavedAiSkills());
       setToolsEnabledState(isAiToolsEnabled());
       setEditingSkill(null);
@@ -572,6 +590,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setKbSearchHits(hits);
     } catch {
       setKbSearchHits([]);
+    }
+  };
+
+  const handleImportChmManual = async () => {
+    try {
+      const picked = await invoke<string | null>('pick_kb_chm_file');
+      if (!picked) return;
+      setKbImportingChm(true);
+      setKbStatusMsg(t('kb_chm_indexing'));
+      const doc = await invoke<KbDocInfo>('import_kb_chm_file', { sourcePath: picked });
+      if (!kbConfig.enabled) {
+        const updated = { ...kbConfig, enabled: true };
+        setKbConfigState(updated);
+        saveKbConfig(updated);
+      }
+      await refreshKbDocs(kbConfig.sources);
+      setKbStatusMsg(
+        `${t('kb_chm_imported_ok')}: ${doc.title} (${doc.page_count ?? 0} ${t('kb_chm_pages_unit')})`
+      );
+    } catch (err: any) {
+      setKbStatusMsg(String(err?.message || err));
+    } finally {
+      setKbImportingChm(false);
+    }
+  };
+
+  const handleReindexChm = async (docPath: string) => {
+    setKbIndexingPath(docPath);
+    setKbStatusMsg(t('kb_chm_indexing'));
+    try {
+      const doc = await invoke<KbDocInfo>('reindex_kb_chm', { path: docPath });
+      await refreshKbDocs(kbConfig.sources);
+      setKbStatusMsg(
+        `${t('kb_chm_indexed_ok')}: ${doc.title} (${doc.page_count ?? 0} ${t('kb_chm_pages_unit')})`
+      );
+    } catch (err: any) {
+      setKbStatusMsg(String(err?.message || err));
+    } finally {
+      setKbIndexingPath(null);
     }
   };
 
@@ -1067,7 +1124,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <input
                     type="checkbox"
-                    checked={formData.agentMode ?? false}
+                    checked={formData.agentMode ?? true}
                     onChange={(e) => setFormData({ ...formData, agentMode: e.target.checked })}
                     className="w-4 h-4 rounded text-indigo-600 bg-slate-800 border-slate-700 focus:ring-indigo-500 cursor-pointer"
                   />
@@ -1079,14 +1136,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <input
                         type="number"
                         min={1}
-                        max={15}
+                        max={30}
                         value={maxAgentStepsInput}
-                        placeholder="5"
+                        placeholder="8"
                         onChange={(e) => {
                           const cleaned = e.target.value.replace(/[^\d]/g, '');
                           setMaxAgentStepsInput(cleaned);
                           const parsed = parseInt(cleaned, 10);
-                          if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 15) {
+                          if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 30) {
                             setFormData({
                               ...formData,
                               maxAgentSteps: parsed,
@@ -1095,7 +1152,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }}
                         onBlur={() => {
                           const parsed = parseInt(maxAgentStepsInput, 10);
-                          const clamped = Math.max(1, Math.min(15, Number.isNaN(parsed) ? 5 : parsed));
+                          const clamped = Math.max(1, Math.min(30, Number.isNaN(parsed) ? 8 : parsed));
                           setMaxAgentStepsInput(String(clamped));
                           setFormData({
                             ...formData,
@@ -1302,7 +1359,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* Skills List */}
               <div className="space-y-2">
-                {skills.map((skill) => (
+                {skills.map((skill) => {
+                  const loc = getLocalizedSkillText(skill, lang);
+                  return (
                   <div
                     key={skill.id}
                     className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 flex items-start justify-between gap-3"
@@ -1312,12 +1371,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <code className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 font-mono text-[11px]">
                           {skill.slashCommand}
                         </code>
-                        <span className="text-xs font-semibold text-slate-200">{skill.name}</span>
+                        <span className="text-xs font-semibold text-slate-200">{loc.name}</span>
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase">
                           {skill.scope}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{skill.description}</p>
+                      <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{loc.description}</p>
                     </div>
 
                     <div className="flex items-center gap-1.5 flex-shrink-0">
@@ -1359,7 +1418,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1370,6 +1430,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div>
                 <h4 className="text-xs font-semibold text-slate-100">{t('kb_title')}</h4>
                 <p className="text-[11px] text-slate-400 mt-0.5">{t('kb_subtitle')}</p>
+                <p className="text-[10px] text-slate-500 font-mono mt-1">{t('kb_supported_formats_hint')}</p>
               </div>
 
               <div className="p-3.5 rounded-xl border border-emerald-800/40 bg-emerald-950/20 flex items-center justify-between gap-3">
@@ -1398,7 +1459,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="text-[11px] text-slate-400">{t('kb_managed_dir_label')}</div>
                   <div className="text-xs font-mono text-slate-200 truncate mt-0.5">{managedKbDir || '...'}</div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                   <button
                     type="button"
                     onClick={() => managedKbDir && invoke('open_path_in_os', { path: managedKbDir })}
@@ -1406,6 +1467,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   >
                     <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
                     <span>{t('kb_open_folder_btn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={kbImportingChm}
+                    onClick={() => void handleImportChmManual()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-300 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {kbImportingChm ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>{t('kb_import_chm_btn')}</span>
                   </button>
                   <button
                     type="button"
@@ -1568,22 +1642,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="space-y-1.5">
                 <div className="text-xs font-medium text-slate-300 flex items-center justify-between">
                   <span>{t('kb_docs_list_title')}</span>
-                  <span className="text-[11px] text-slate-500 font-mono">{kbDocs.length}</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void refreshKbDocs(kbConfig.sources)}
+                      className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer"
+                      title={t('kb_chm_reindex_tip')}
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                    </button>
+                    <span className="text-[11px] text-slate-400 font-mono">{kbDocs.length}</span>
+                  </div>
                 </div>
                 {kbDocs.length === 0 ? (
                   <div className="p-4 rounded-xl border border-dashed border-slate-800 text-center text-xs text-slate-500">
                     {t('kb_docs_empty')}
                   </div>
                 ) : (
-                  <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
-                    {kbDocs.map((doc) => (
+                  <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+                    {kbDocs.map((doc) => {
+                      const fileBaseName = doc.path.replace(/\\/g, '/').split('/').pop() || '';
+                      return (
                       <div
                         key={doc.path}
                         className="px-3 py-2 rounded-lg bg-slate-950/60 border border-slate-800 flex items-center justify-between gap-2 text-xs"
                       >
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="font-medium text-slate-200 truncate">{doc.title}</span>
+                            {fileBaseName && fileBaseName !== doc.title && (
+                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800/90 border border-slate-700/80 text-cyan-300 font-mono">
+                                {fileBaseName}
+                              </span>
+                            )}
+                            {doc.doc_type === 'chm' && (
+                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/20 border border-amber-500/35 text-amber-300 font-mono">
+                                {doc.indexed
+                                  ? `CHM · ${doc.page_count ?? 0} ${t('kb_chm_pages_unit')}`
+                                  : `CHM · ${t('kb_chm_unindexed')}`}
+                              </span>
+                            )}
                             <span
                               className={`text-[10px] px-1.5 py-0.2 rounded ${
                                 doc.is_managed
@@ -1593,13 +1691,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             >
                               {doc.is_managed ? t('kb_managed_tag') : t('kb_external_tag')}
                             </span>
+                            <span className="text-[10px] text-slate-500 font-mono">
+                              {doc.size_bytes >= 1024 * 1024
+                                ? `${(doc.size_bytes / (1024 * 1024)).toFixed(1)} MB`
+                                : `${Math.max(1, Math.round(doc.size_bytes / 1024))} KB`}
+                            </span>
                           </div>
                           <div className="text-[10px] font-mono text-slate-500 truncate">{doc.path}</div>
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
+                          {doc.doc_type === 'chm' && (
+                            <button
+                              type="button"
+                              disabled={kbIndexingPath === doc.path}
+                              onClick={() => void handleReindexChm(doc.path)}
+                              className="p-1 rounded hover:bg-slate-800 text-amber-400 hover:text-amber-300 cursor-pointer disabled:opacity-50"
+                              title={t('kb_chm_reindex_tip')}
+                            >
+                              {kbIndexingPath === doc.path ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
                           {doc.is_managed && (
                             <>
+                              {doc.doc_type !== 'chm' && (
                               <button
                                 type="button"
                                 onClick={async () => {
@@ -1619,6 +1738,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               >
                                 <Edit2 className="w-3.5 h-3.5" />
                               </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={async () => {
@@ -1636,7 +1756,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           )}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

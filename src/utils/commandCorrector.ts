@@ -24,7 +24,13 @@ export interface CommandFixSuggestion {
 export interface GhostSuggestion {
   fullText: string;
   suffix: string;
-  source: 'history' | 'template';
+  source: 'history' | 'shared_history' | 'snippet' | 'pack' | 'template';
+}
+
+export interface GhostExtraSources {
+  sharedHistory?: string[];
+  snippetCommands?: string[];
+  packCommands?: string[];
 }
 
 export interface InlineTypoHint {
@@ -34,19 +40,34 @@ export interface InlineTypoHint {
 }
 
 const CORE_CLI_BINARIES = [
-  'ls', 'll', 'la', 'cd', 'pwd', 'cat', 'less', 'more', 'head', 'tail', 'grep', 'egrep', 'rg',
-  'find', 'awk', 'sed', 'sort', 'uniq', 'wc', 'cut', 'tr', 'xargs', 'tee', 'diff', 'touch',
-  'mkdir', 'rmdir', 'rm', 'cp', 'mv', 'ln', 'chmod', 'chown', 'tar', 'gzip', 'gunzip', 'zip', 'unzip',
-  'ps', 'top', 'htop', 'kill', 'killall', 'pkill', 'lsof', 'free', 'df', 'du', 'lsblk', 'mount', 'umount',
-  'uname', 'uptime', 'whoami', 'id', 'sudo', 'su', 'passwd', 'useradd', 'usermod', 'crontab',
-  'systemctl', 'journalctl', 'service', 'hostnamectl', 'timedatectl', 'firewall-cmd', 'ufw', 'iptables', 'nft',
-  'ip', 'ifconfig', 'ss', 'netstat', 'ping', 'traceroute', 'mtr', 'curl', 'wget', 'ssh', 'scp', 'rsync', 'sftp',
-  'nslookup', 'dig', 'tcpdump', 'nmap', 'nmcli', 'ethtool', 'arp',
-  'git', 'gh', 'docker', 'docker-compose', 'podman', 'kubectl', 'helm', 'terraform', 'ansible',
+  'ls', 'll', 'la', 'cd', 'pwd', 'cat', 'less', 'more', 'head', 'tail', 'tac', 'grep', 'egrep', 'rg',
+  'ack', 'ag', 'find', 'locate', 'awk', 'sed', 'sort', 'uniq', 'wc', 'cut', 'tr', 'xargs', 'tee', 'diff',
+  'patch', 'touch', 'stat', 'file', 'tree', 'realpath', 'basename', 'dirname', 'column', 'split', 'shuf',
+  'mkdir', 'rmdir', 'rm', 'cp', 'mv', 'ln', 'chmod', 'chown', 'chgrp', 'chattr', 'lsattr', 'getfacl', 'setfacl',
+  'tar', 'gzip', 'gunzip', 'bzip2', 'xz', 'pigz', 'zip', 'unzip', '7z', 'unrar', 'zcat', 'cpio', 'dd',
+  'ps', 'top', 'htop', 'atop', 'iotop', 'iftop', 'nethogs', 'slabtop', 'pstree', 'pidof', 'pgrep', 'pkill',
+  'kill', 'killall', 'fuser', 'lsof', 'pmap', 'strace', 'ltrace', 'nice', 'renice', 'nohup', 'timeout', 'watch',
+  'free', 'df', 'du', 'ncdu', 'lsblk', 'blkid', 'blockdev', 'fdisk', 'parted', 'partprobe', 'mkfs', 'fsck',
+  'e2fsck', 'mount', 'umount', 'swapon', 'swapoff', 'mkswap', 'sync', 'losetup', 'hdparm', 'smartctl',
+  'pvs', 'vgs', 'lvs', 'pvcreate', 'pvdisplay', 'vgcreate', 'vgdisplay', 'vgextend', 'lvcreate', 'lvdisplay', 'lvextend', 'lvresize',
+  'uname', 'uptime', 'whoami', 'id', 'w', 'who', 'last', 'lastb', 'lastlog', 'sudo', 'su', 'passwd', 'chage',
+  'useradd', 'usermod', 'userdel', 'groupadd', 'groupmod', 'groupdel', 'groups', 'visudo', 'chroot', 'getent',
+  'crontab', 'at', 'systemctl', 'journalctl', 'service', 'hostnamectl', 'timedatectl', 'hwclock', 'sysctl',
+  'dmesg', 'dmidecode', 'lscpu', 'lspci', 'lsusb', 'lsmod', 'modprobe', 'modinfo', 'insmod', 'rmmod', 'nproc',
+  'lsb_release', 'ldd', 'ldconfig', 'ulimit', 'logrotate', 'logger', 'getenforce', 'setenforce', 'semanage', 'restorecon', 'getsebool', 'setsebool',
+  'firewall-cmd', 'ufw', 'iptables', 'iptables-save', 'iptables-restore', 'ip6tables', 'ipset', 'nft',
+  'ip', 'ifconfig', 'netplan', 'nmcli', 'nmtui', 'route', 'ss', 'netstat', 'ping', 'fping', 'arping',
+  'traceroute', 'tracepath', 'mtr', 'curl', 'wget', 'axel', 'ssh', 'scp', 'rsync', 'sftp', 'ssh-keygen', 'ssh-copy-id', 'ssh-keyscan', 'sshpass',
+  'nslookup', 'dig', 'host', 'whois', 'tcpdump', 'ngrep', 'nmap', 'hping3', 'nc', 'socat', 'iperf', 'iperf3', 'ab', 'ethtool', 'arp', 'ipcalc', 'dhclient', 'wg',
+  'exportfs', 'showmount', 'nfsstat', 'iscsiadm', 'smbclient',
+  'iostat', 'vmstat', 'mpstat', 'pidstat', 'sar', 'dstat',
+  'git', 'gh', 'docker', 'docker-compose', 'podman', 'kubectl', 'helm', 'terraform', 'ansible', 'ansible-playbook',
   'apt', 'apt-get', 'dnf', 'yum', 'pacman', 'apk', 'brew', 'rpm', 'dpkg', 'winget', 'choco',
   'python', 'python3', 'pip', 'pip3', 'uv', 'node', 'npm', 'pnpm', 'yarn', 'npx', 'cargo', 'rustc', 'go',
-  'vim', 'nvim', 'nano', 'tmux', 'screen', 'clear', 'cls', 'history', 'echo', 'env', 'export', 'source',
-  'mysql', 'psql', 'redis-cli', 'mongosh', 'sqlite3', 'openssl', 'jq', 'yq', 'pm2', 'virsh',
+  'nvidia-smi', 'rocm-smi', 'amd-smi', 'ollama', 'vllm',
+  'vim', 'nvim', 'nano', 'tmux', 'screen', 'clear', 'cls', 'history', 'echo', 'env', 'export', 'source', 'which', 'whereis', 'base64', 'md5sum', 'sha256sum', 'iconv', 'dos2unix', 'bc',
+  'mysql', 'mysqldump', 'psql', 'redis-cli', 'mongosh', 'sqlite3', 'nginx', 'apachectl', 'openssl', 'gpg', 'htpasswd', 'mkcert', 'jq', 'yq', 'pm2', 'virsh', 'supervisord',
+  'reboot', 'shutdown', 'poweroff', 'grub2-mkconfig',
   'ipconfig', 'tasklist', 'taskkill', 'netsh', 'systeminfo', 'powershell', 'pwsh',
 ];
 
@@ -59,6 +80,126 @@ const SWITCH_CLI_VERBS = [
   'snmp-agent', 'ntp-service', 'logging', 'info-center', 'hostname', 'sysname', 'description',
   'shutdown', 'terminal', 'screen-length', 'reset', 'reboot', 'reload', 'version',
 ];
+
+// High-frequency switch CLI command & abbreviation transpositions (Huawei VRP, H3C Comware, Cisco IOS, Ruijie RGOS)
+const SWITCH_EXACT_SWAPS: Record<string, string> = {
+  'dsi': 'display',
+  'dsip': 'display',
+  'dips': 'display',
+  'diplay': 'display',
+  'dispaly': 'display',
+  'disply': 'display',
+  'disaply': 'display',
+  'dislpay': 'display',
+  'shwo': 'show',
+  'sohw': 'show',
+  'swho': 'show',
+  'hsow': 'show',
+  'ssy': 'system-view',
+  'sysy': 'system-view',
+  'sytem-view': 'system-view',
+  'system-veiw': 'system-view',
+  'systme-view': 'system-view',
+  'itn': 'interface',
+  'inft': 'interface',
+  'itnerface': 'interface',
+  'interafce': 'interface',
+  'inteface': 'interface',
+  'cnof': 'configure',
+  'cofn': 'configure',
+  'confgi': 'configure',
+  'configuer': 'configure',
+  'udno': 'undo',
+  'unod': 'undo',
+  'quti': 'quit',
+  'qiut': 'quit',
+  'exti': 'exit',
+  'exiy': 'exit',
+  'svae': 'save',
+  'saev': 'save',
+  'wrtie': 'write',
+  'wirte': 'write',
+  'pign': 'ping',
+  'pnig': 'ping',
+  'vlna': 'vlan',
+  'valn': 'vlan',
+  'enabel': 'enable',
+  'enble': 'enable',
+  'rebot': 'reboot',
+  'reobot': 'reboot',
+  'reloda': 'reload',
+  'relaod': 'reload',
+  'shudown': 'shutdown',
+  'shutdwon': 'shutdown',
+};
+
+const SWITCH_SUBCOMMANDS: Record<string, string[]> = {
+  display: [
+    'version', 'current-configuration', 'saved-configuration', 'interface', 'ip', 'vlan',
+    'mac-address', 'arp', 'logbuffer', 'device', 'cpu-usage', 'memory', 'memory-usage',
+    'lldp', 'stp', 'ospf', 'bgp', 'acl', 'dhcp', 'vrrp', 'clock', 'alarm', 'trapbuffer',
+    'users', 'power', 'fan', 'environment', 'transceiver', 'link-aggregation', 'eth-trunk',
+    'port', 'qos', 'nat', 'route-policy', 'ssh', 'telnet', 'snmp-agent', 'ntp-service',
+  ],
+  show: [
+    'version', 'running-config', 'startup-config', 'interfaces', 'interface', 'ip', 'vlan',
+    'mac', 'arp', 'logging', 'processes', 'memory', 'cdp', 'lldp', 'spanning-tree', 'ospf',
+    'bgp', 'access-lists', 'etherchannel', 'port-channel', 'inventory', 'environment',
+    'clock', 'users', 'line', 'controllers', 'power', 'vtp', 'standby', 'vrrp', 'crypto',
+  ],
+};
+
+// Canonical full-word expansions for switch abbreviations when the device reports `% Ambiguous command`
+const SWITCH_VERB_PREFIX_EXPANSIONS: Record<string, string> = {
+  dis: 'display',
+  disp: 'display',
+  sh: 'show',
+  sho: 'show',
+  sys: 'system-view',
+  int: 'interface',
+  conf: 'configure',
+  und: 'undo',
+  wr: 'write',
+  ret: 'return',
+  ter: 'terminal',
+};
+
+const SWITCH_SUBCOMMAND_PREFIX_EXPANSIONS: Record<string, Record<string, string>> = {
+  display: {
+    ver: 'version',
+    vers: 'version',
+    cur: 'current-configuration',
+    curr: 'current-configuration',
+    sav: 'saved-configuration',
+    int: 'interface',
+    inter: 'interface',
+    mac: 'mac-address',
+    log: 'logbuffer',
+    dev: 'device',
+    cpu: 'cpu-usage',
+    mem: 'memory',
+    tra: 'transceiver',
+    env: 'environment',
+    ala: 'alarm',
+    clk: 'clock',
+  },
+  show: {
+    ver: 'version',
+    vers: 'version',
+    run: 'running-config',
+    runn: 'running-config',
+    sta: 'startup-config',
+    start: 'startup-config',
+    int: 'interfaces',
+    inter: 'interfaces',
+    log: 'logging',
+    pro: 'processes',
+    mem: 'memory',
+    inv: 'inventory',
+    env: 'environment',
+    clk: 'clock',
+  },
+};
 
 const TOOL_SUBCOMMANDS: Record<string, string[]> = {
   ip: [
@@ -87,6 +228,7 @@ const TOOL_SUBCOMMANDS: Record<string, string[]> = {
     'rollout', 'top', 'port-forward', 'cp', 'config', 'cluster-info', 'events', 'drain', 'cordon',
   ],
   nmcli: ['general', 'networking', 'radio', 'connection', 'device', 'agent', 'monitor'],
+  netplan: ['apply', 'try', 'generate', 'status', 'get', 'set', 'info', 'ip'],
   ufw: ['status', 'enable', 'disable', 'allow', 'deny', 'reject', 'delete', 'reload', 'reset'],
   npm: [
     'install', 'run', 'test', 'build', 'start', 'init', 'uninstall', 'update', 'outdated', 'audit',
@@ -128,79 +270,432 @@ const EXACT_COMMAND_SWAPS: Record<string, string> = {
 };
 
 const LINUX_GHOST_TEMPLATES = [
+  // Systemd & Journald
   'systemctl status ',
   'systemctl restart ',
   'systemctl reload ',
+  'systemctl start ',
+  'systemctl stop ',
   'systemctl enable --now ',
+  'systemctl disable --now ',
+  'systemctl daemon-reload',
+  'systemctl --failed',
+  'systemctl list-units --type=service --state=running',
+  'systemctl list-timers --all',
   'journalctl -u ',
   'journalctl -xe --no-pager',
+  'journalctl -f -u ',
+  'journalctl -p 3 -xb',
+  'journalctl --since "1 hour ago" --no-pager',
+  'journalctl --disk-usage',
+  'journalctl --vacuum-time=7d',
+
+  // Docker, Compose & Podman
   'docker ps -a',
+  'docker ps --format "table {{.Names}}\\t{{.Status}}\\t{{.Ports}}"',
+  'docker images --format "table {{.Repository}}:{{.Tag}}\\t{{.Size}}"',
   'docker compose up -d',
-  'docker compose logs -f ',
+  'docker compose down',
+  'docker compose restart',
+  'docker compose pull && docker compose up -d',
+  'docker compose logs -f --tail 100 ',
+  'docker compose ps',
   'docker logs -f --tail 100 ',
   'docker exec -it ',
+  'docker inspect ',
+  'docker stats --no-stream',
   'docker system df',
+  'docker system prune -af',
+  'docker network ls',
+  'docker volume ls',
+  'podman ps -a',
+  'podman logs -f --tail 100 ',
+  'podman exec -it ',
+
+  // Kubernetes & Helm
   'kubectl get pods -A',
+  'kubectl get pods -o wide',
+  'kubectl get nodes -o wide',
+  'kubectl get svc -A',
+  'kubectl get ingress -A',
+  'kubectl get events --sort-by=.lastTimestamp',
   'kubectl describe pod ',
-  'kubectl logs -f ',
-  'git status',
-  'git log --oneline -n 15',
-  'git pull --rebase',
-  'git checkout ',
-  'git commit -m ""',
-  'git diff --stat',
+  'kubectl logs -f --tail=100 ',
+  'kubectl exec -it ',
+  'kubectl top pods -A --sort-by=memory',
+  'kubectl top nodes',
+  'kubectl rollout status deployment/',
+  'kubectl rollout restart deployment/',
+  'kubectl rollout undo deployment/',
+  'kubectl apply -f ',
+  'kubectl delete -f ',
+  'kubectl port-forward ',
+  'kubectl config get-contexts',
+  'kubectl config use-context ',
+  'helm list -A',
+  'helm upgrade --install ',
+
+  // GPU / AI / LLM Operations
+  'nvidia-smi',
+  'nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv',
+  'watch -n 1 nvidia-smi',
+  'rocm-smi',
+  'rocm-smi --showuse --showmemuse --showtemp',
+  'amd-smi monitor',
+  'ollama list',
+  'ollama ps',
+  'ollama run ',
+  'vllm serve ',
+
+  // Networking, Sockets, DNS & Firewall
   'ss -tulnp',
+  'ss -antp',
+  'ss -s',
   'netstat -tulnp',
-  'df -hT',
-  'du -sh * | sort -rh | head -n 20',
-  'free -h',
-  'ps aux --sort=-%mem | head -n 15',
-  'ps aux --sort=-%cpu | head -n 15',
-  'tail -f /var/log/',
-  'tar -zxvf ',
-  'tar -zcvf ',
-  'chmod +x ',
-  'chown -R ',
-  'curl -sSL ',
-  'firewall-cmd --list-all',
+  'netstat -ant | awk \'{print $6}\' | sort | uniq -c | sort -n',
   'ip addr',
   'ip addr show',
   'ip -br addr',
+  'ip -br link',
   'ip route show',
   'ip link show',
+  'ip neigh show',
+  'ip rule show',
+  'ethtool ',
+  'tcpdump -i any -nn port ',
+  'tcpdump -i any -nn -w capture.pcap port ',
+  'curl -sSL ',
+  'curl -I ',
+  'curl -v ',
+  'curl -w "DNS:%{time_namelookup}s Connect:%{time_connect}s TTFB:%{time_starttransfer}s Total:%{time_total}s Code:%{http_code}\\n" -o /dev/null -s ',
+  'wget -c ',
+  'dig +short ',
+  'dig @8.8.8.8 ',
+  'nslookup ',
+  'mtr -rwzc 10 ',
+  'traceroute -n ',
+  'ping -c 4 ',
+  'nmap -sV -Pn ',
+  'nc -zv ',
+  'firewall-cmd --list-all',
+  'firewall-cmd --permanent --add-port=',
+  'firewall-cmd --reload',
+  'ufw status verbose',
+  'ufw allow ',
+  'iptables -L -n -v --line-numbers',
+  'iptables -t nat -L -n -v',
+  'nft list ruleset',
+  'wg show',
+  'nmcli device status',
+  'nmcli connection show',
+  'netplan status',
+  'netplan apply',
+  'netplan try',
+  'netplan generate',
+  'netplan --debug apply',
+  'sudo netplan apply',
+  'sudo netplan try --timeout 30',
+  'sudo netplan generate',
+  'arping -I eth0 -c 4 ',
+  'fping -a -g ',
+  'iperf3 -s',
+  'iperf3 -c ',
+  'socat TCP-LISTEN:8080,fork TCP:',
+  'whois ',
+  'host ',
+  'ipcalc ',
+
+  // Hardware, Kernel, Sysctl, LVM & Storage Ops (curated from linux-command)
+  'sysctl -a | grep ',
+  'sysctl -p',
+  'sysctl -w ',
+  'lscpu',
+  'lspci -nn | grep -iE "vga|3d|nvidia|amd|network|eth"',
+  'lsusb',
+  'dmidecode -t memory',
+  'dmidecode -t system',
+  'lsmod | grep ',
+  'modinfo ',
+  'modprobe ',
+  'smartctl -a /dev/sda',
+  'smartctl -H /dev/nvme0n1',
+  'fdisk -l',
+  'parted -l',
+  'pvs && vgs && lvs',
+  'pvdisplay',
+  'vgdisplay',
+  'lvdisplay',
+  'lvextend -r -l +100%FREE ',
+  'swapon --show',
+  'ncdu -x /',
+  'fuser -v -n tcp ',
+  'strace -f -p ',
+  'pstree -ap',
+  'iotop -oPa',
+  'iftop -nNP',
+  'nethogs',
+  'mpstat -P ALL 1 5',
+  'pidstat -u -r -d 1 5',
+  'slabtop -o',
+  'getenforce',
+  'setenforce 0',
+  'semanage port -l | grep ',
+  'restorecon -Rv ',
+  'getfacl ',
+  'setfacl -m u::rwx ',
+  'lsattr ',
+  'chattr +i ',
+  'chattr -i ',
+  'logrotate -f /etc/logrotate.conf',
+  'dpkg -l | grep -i ',
+  'rpm -qa | grep -i ',
+  'rpm -qf ',
+  'ldd ',
+  'sha256sum ',
+  'md5sum ',
+  'base64 -d',
+  'dos2unix ',
+  'mysqldump -u root -p --single-transaction ',
+  'ab -n 1000 -c 50 ',
+  'showmount -e ',
+  'exportfs -v',
+  'iscsiadm -m session',
+  'chage -l ',
+  'visudo',
+  'ulimit -a',
+  'tree -L 2',
+  'watch -n 2 ',
+  'nohup  > app.log 2>&1 &',
+  'timeout 30 ',
+  '7z x ',
+  'unzip ',
+  'zip -r ',
+
+  // Process, CPU, Memory & Disk Performance
+  'ps aux --sort=-%mem | head -n 15',
+  'ps aux --sort=-%cpu | head -n 15',
+  'ps -ef | grep -i ',
+  'pgrep -af ',
+  'free -h',
+  'df -hT',
+  'df -i',
+  'du -sh * | sort -rh | head -n 20',
+  'du -h --max-depth=1 | sort -rh',
+  'lsblk -f',
+  'blkid',
+  'mount | column -t',
+  'lsof -i :',
+  'lsof +L1',
+  'uptime',
+  'uname -a',
+  'cat /etc/os-release',
+  'hostnamectl',
+  'timedatectl',
+  'dmesg -T | tail -n 50',
+  'dmesg -T -l err,crit,alert,emerg',
+  'iostat -xz 1 5',
+  'vmstat 1 5',
+  'sar -u 1 5',
+  'top -bn1 | head -n 20',
+  'htop',
+
+  // Files, Archives, Search & Remote Transfer
   'ls -lah',
+  'ls -laht | head -n 20',
+  'find . -type f -size +100M -exec ls -lh {} + 2>/dev/null',
+  'find . -type f -mtime -1',
+  'find . -name ""',
+  'grep -rn --color=auto "" .',
+  'grep -iE "" ',
+  'tail -f /var/log/',
+  'tail -n 100 ',
+  'tar -zxvf ',
+  'tar -zcvf ',
+  'tar -xvf ',
+  'tar -Jxf ',
+  'rsync -avz --progress ',
+  'rsync -avz --delete ',
+  'scp -r ',
+  'chmod +x ',
+  'chmod 600 ',
+  'chown -R ',
+  'ln -s ',
+
+  // Git & Development Toolchains
+  'git status',
+  'git log --oneline -n 15',
+  'git log --oneline --graph --decorate -n 20',
+  'git pull --rebase',
+  'git push -u origin ',
+  'git checkout ',
+  'git switch -c ',
+  'git branch -a',
+  'git commit -m ""',
+  'git diff --stat',
+  'git stash push -m ""',
+  'git stash pop',
+  'git fetch --all --prune',
+  'git reset --hard HEAD',
+  'npm run build',
+  'npm run dev',
+  'pnpm install',
+  'pnpm run build',
+  'cargo check',
+  'cargo test',
+  'cargo build --release',
+  'python3 -m venv .venv',
+  'python3 -m http.server 8000',
+  'pip list',
+  'uv pip install ',
+
+  // Web, TLS, Security, Databases & Cron
+  'nginx -t && systemctl reload nginx',
+  'openssl x509 -in  -noout -text',
+  'openssl s_client -connect :443 -servername ',
+  'ssh-keygen -t ed25519 -C ""',
+  'ssh-copy-id ',
+  'last -n 20',
+  'lastb -n 20',
+  'crontab -l',
+  'crontab -e',
+  'mysql -u root -p',
+  'psql -U postgres',
+  'redis-cli ping',
+  'redis-cli info memory',
+  'tmux ls',
+  'tmux attach -t ',
+  'tmux new -s ',
+
+  // Package Managers
+  'apt update && apt upgrade -y',
+  'apt install -y ',
+  'dnf update -y',
+  'dnf install -y ',
+  'yum install -y ',
+
+  // Windows Local Shell
+  'ipconfig /all',
+  'netstat -ano | findstr ',
+  'tasklist /fi "imagename eq "',
+  'Get-Process | Sort-Object WorkingSet -Descending | Select-Object -First 15',
+  'Get-Service | Where-Object {$_.Status -eq "Running"}',
+  'Test-NetConnection -ComputerName  -Port ',
 ];
 
 const SWITCH_GHOST_TEMPLATES = [
-  'display current-configuration',
-  'display interface brief',
-  'display ip interface brief',
-  'display vlan all',
-  'display mac-address',
-  'display arp',
-  'display ip routing-table',
-  'display logbuffer',
+  // Huawei VRP / H3C Comware — System & Hardware Health
   'display version',
   'display device',
+  'display device manuinfo',
   'display cpu-usage',
   'display memory',
-  'display lldp neighbor-information list',
-  'display stp brief',
+  'display memory-usage',
+  'display power',
+  'display fan',
+  'display environment',
+  'display temperature',
+  'display alarm active',
+  'display clock',
+  'display users',
+  'display patch-information',
+  'display license',
+  'display esn',
+
+  // Huawei VRP / H3C Comware — Config & Logs
+  'display current-configuration',
+  'display current-configuration interface ',
+  'display current-configuration configuration ',
+  'display saved-configuration',
+  'display logbuffer',
+  'display logbuffer reverse',
+  'display trapbuffer',
+  'display this',
   'system-view',
   'save force',
+  'save safely',
+  'compare configuration',
+  'reset saved-configuration',
+  'screen-length 0 temporary',
+  'undo terminal monitor',
+
+  // Huawei VRP / H3C Comware — L2 / Interfaces / Optics / Trunk
+  'display interface brief',
+  'display ip interface brief',
+  'display interface description',
+  'display interface GigabitEthernet ',
+  'display interface Ten-GigabitEthernet ',
+  'display transceiver diagnosis interface ',
+  'display transceiver interface ',
+  'display optical-module brief',
+  'display vlan all',
+  'display vlan brief',
+  'display port vlan',
+  'display mac-address',
+  'display mac-address count',
+  'display arp',
+  'display arp all',
+  'display stp brief',
+  'display stp abnormal-port',
+  'display lldp neighbor-information list',
+  'display lldp neighbor brief',
+  'display link-aggregation summary',
+  'display eth-trunk',
+  'reset counters interface',
+
+  // Huawei VRP / H3C Comware — L3 / Routing / ACL / VRRP / DHCP
+  'display ip routing-table',
+  'display ip routing-table statistics',
+  'display ip vpn-instance',
+  'display ospf peer brief',
+  'display ospf interface',
+  'display bgp peer',
+  'display bgp routing-table',
+  'display vrrp brief',
+  'display acl all',
+  'display dhcp server ip-in-use all',
+  'display nat session',
+  'display ssh user-information',
+  'display ntp-service status',
+
+  // Cisco IOS / NX-OS / Ruijie RGOS
+  'show version',
   'show running-config',
+  'show running-config interface ',
+  'show startup-config',
   'show ip interface brief',
   'show interfaces status',
+  'show interfaces description',
+  'show interfaces transceiver detail',
   'show vlan brief',
   'show mac address-table',
+  'show ip arp',
   'show ip route',
-  'show version',
-  'show logging',
+  'show ip route summary',
+  'show ip ospf neighbor',
+  'show ip bgp summary',
+  'show spanning-tree',
+  'show etherchannel summary',
+  'show port-channel summary',
   'show cdp neighbors',
+  'show cdp neighbors detail',
   'show lldp neighbors',
+  'show lldp neighbors detail',
+  'show logging',
+  'show processes cpu sorted',
+  'show memory statistics',
+  'show environment all',
+  'show inventory',
+  'show standby brief',
+  'show vrrp brief',
+  'show access-lists',
   'configure terminal',
+  'copy running-config startup-config',
   'write memory',
+  'terminal length 0',
 ];
+
+export const BUILTIN_LINUX_TEMPLATE_COUNT = LINUX_GHOST_TEMPLATES.length;
+export const BUILTIN_SWITCH_TEMPLATE_COUNT = SWITCH_GHOST_TEMPLATES.length;
 
 /**
  * Computes optimal string alignment (Damerau-Levenshtein) distance between two lowercase strings.
@@ -329,11 +824,12 @@ export function suggestCommandFix(
   const outLower = rawOut.toLowerCase();
   const cmdLower = rawCmd.toLowerCase();
 
-  // Do not suggest fixes for commands that succeeded (unless switch printed explicit % error)
+  // Do not suggest fixes for commands that succeeded (unless switch printed explicit % or Error: CLI error)
   const hasSwitchError =
     isSwitch &&
-    (/%\s*(?:unrecognized|invalid|ambiguous|incomplete|unknown|wrong|too many)/i.test(rawOut) ||
-      /error:\s*(?:unrecognized|ambiguous|incomplete)/i.test(rawOut));
+    (/%\s*(?:unrecognized|invalid|ambiguous|incomplete|unknown|wrong|too many|bad command)/i.test(rawOut) ||
+      /error:\s*(?:unrecognized|ambiguous|incomplete|wrong|too many|invalid)/i.test(rawOut) ||
+      /ssh:\s*unknown host or wrong ip address/i.test(rawOut));
   if (exitCode === 0 && !hasSwitchError) {
     return null;
   }
@@ -342,6 +838,22 @@ export function suggestCommandFix(
   // A. Network Switch CLI Correction Rules (H3C Comware, Huawei VRP, Cisco IOS)
   // ---------------------------------------------------------------------------
   if (isSwitch) {
+    // H3C Comware / Huawei VRP switch `ssh` / `ssh2` does NOT accept Linux `user@host` syntax:
+    // passing `ssh admin@10.0.0.1` causes the switch to treat `admin@10.0.0.1` as a literal hostname
+    // and fail with `ssh: Unknown host or wrong IP address.`
+    const switchSshUserAtHost = rawCmd.match(/^ssh2?\s+[^\s@]+@([^\s]+)(.*)$/i);
+    if (switchSshUserAtHost && /unknown host or wrong ip address/i.test(rawOut)) {
+      const targetHost = switchSshUserAtHost[1];
+      const extraArgs = switchSshUserAtHost[2] || '';
+      return {
+        correctedCommand: `ssh2 ${targetHost}${extraArgs}`.trim(),
+        ruleId: 'switch_ssh_user_at_host',
+        reasonKey: 'fix_reason_switch_ssh_syntax',
+        riskLevel: 'safe',
+        confidence: 'high',
+      };
+    }
+
     if (/incomplete command/i.test(rawOut) && !rawCmd.endsWith('?')) {
       return {
         correctedCommand: `${rawCmd} ?`,
@@ -350,6 +862,48 @@ export function suggestCommandFix(
         riskLevel: 'safe',
         confidence: 'high',
       };
+    }
+
+    if (/ambiguous command/i.test(rawOut)) {
+      const tokens = rawCmd.split(/\s+/);
+      const firstLow = tokens[0].toLowerCase();
+      const expandedTokens = [...tokens];
+      const canonicalVerb = SWITCH_VERB_PREFIX_EXPANSIONS[firstLow] || (SWITCH_SUBCOMMANDS[firstLow] ? firstLow : null);
+      if (SWITCH_VERB_PREFIX_EXPANSIONS[firstLow]) {
+        expandedTokens[0] = SWITCH_VERB_PREFIX_EXPANSIONS[firstLow];
+      }
+      if (canonicalVerb && tokens.length >= 2) {
+        const subLow = tokens[1].toLowerCase();
+        const subExpansion = SWITCH_SUBCOMMAND_PREFIX_EXPANSIONS[canonicalVerb]?.[subLow];
+        if (subExpansion) {
+          expandedTokens[1] = subExpansion;
+        } else if (SWITCH_SUBCOMMANDS[canonicalVerb]) {
+          const prefixMatches = SWITCH_SUBCOMMANDS[canonicalVerb].filter((s) => s.startsWith(subLow));
+          if (prefixMatches.length === 1 && prefixMatches[0] !== subLow) {
+            expandedTokens[1] = prefixMatches[0];
+          }
+        }
+      }
+      const expandedCmd = expandedTokens.join(' ');
+      if (expandedCmd.toLowerCase() !== rawCmd.toLowerCase()) {
+        return {
+          correctedCommand: expandedCmd,
+          ruleId: 'switch_ambiguous_expand',
+          reasonKey: 'fix_reason_switch_ambiguous',
+          riskLevel: assessFixRisk(expandedCmd),
+          confidence: 'high',
+        };
+      }
+      if (!rawCmd.endsWith('?')) {
+        return {
+          correctedCommand: `${rawCmd}?`,
+          ruleId: 'switch_ambiguous_help',
+          reasonKey: 'fix_reason_switch_ambiguous_help',
+          riskLevel: 'safe',
+          confidence: 'high',
+        };
+      }
+      return null;
     }
 
     if (hasSwitchError) {
@@ -415,19 +969,74 @@ export function suggestCommandFix(
 
       const tokens = rawCmd.split(/\s+/);
       const first = tokens[0];
-      const maxDist = first.length <= 4 ? 1 : 2;
-      const match = findClosestToken(first, SWITCH_CLI_VERBS, maxDist);
-      if (match) {
+      const firstLow = first.toLowerCase();
+
+      // Exact switch command & abbreviation typo swaps (e.g. `dsi version` -> `display version`, `shwo ver` -> `show ver`)
+      if (SWITCH_EXACT_SWAPS[firstLow]) {
+        const replacement = SWITCH_EXACT_SWAPS[firstLow];
         const rest = tokens.slice(1).join(' ');
-        const corrected = rest ? `${match.match} ${rest}` : match.match;
+        const corrected = rest ? `${replacement} ${rest}` : replacement;
         return {
           correctedCommand: corrected,
-          ruleId: 'switch_verb_typo',
+          ruleId: 'switch_exact_swap',
           reasonKey: 'fix_reason_typo',
-          reasonParams: { from: first, to: match.match },
+          reasonParams: { from: first, to: replacement },
           riskLevel: assessFixRisk(corrected),
-          confidence: match.dist === 1 ? 'high' : 'medium',
+          confidence: 'high',
         };
+      }
+
+      // Never treat a valid switch verb or valid prefix abbreviation (e.g. `dis`, `sh`, `int`, `sys`, `conf`)
+      // as a first-token typo (otherwise `dis` would falsely match `dir`).
+      const isValidSwitchVerbOrPrefix = SWITCH_CLI_VERBS.some((v) => v.startsWith(firstLow));
+      if (!isValidSwitchVerbOrPrefix) {
+        const maxDist = first.length <= 4 ? 1 : 2;
+        const match = findClosestToken(first, SWITCH_CLI_VERBS, maxDist);
+        if (match) {
+          const rest = tokens.slice(1).join(' ');
+          const corrected = rest ? `${match.match} ${rest}` : match.match;
+          return {
+            correctedCommand: corrected,
+            ruleId: 'switch_verb_typo',
+            reasonKey: 'fix_reason_typo',
+            reasonParams: { from: first, to: match.match },
+            riskLevel: assessFixRisk(corrected),
+            confidence: match.dist === 1 ? 'high' : 'medium',
+          };
+        }
+      }
+
+      // Switch 2nd-token subcommand typo correction (e.g. `dis vresion` -> `dis version`, `sh runnign-config` -> `sh running-config`)
+      if (tokens.length >= 2) {
+        const canonicalVerb =
+          firstLow === 'display' || firstLow === 'dis' || firstLow === 'disp'
+            ? 'display'
+            : firstLow === 'show' || firstLow === 'sh' || firstLow === 'sho'
+            ? 'show'
+            : null;
+        if (canonicalVerb && SWITCH_SUBCOMMANDS[canonicalVerb]) {
+          const sub = tokens[1];
+          const subLow = sub.toLowerCase();
+          const subs = SWITCH_SUBCOMMANDS[canonicalVerb];
+          const isValidPrefix = subs.some((s) => s.startsWith(subLow));
+          if (!isValidPrefix && sub.length >= 3) {
+            const subMatch = findClosestToken(sub, subs, 2);
+            if (subMatch) {
+              const rest = tokens.slice(2).join(' ');
+              const corrected = rest
+                ? `${first} ${subMatch.match} ${rest}`
+                : `${first} ${subMatch.match}`;
+              return {
+                correctedCommand: corrected,
+                ruleId: 'switch_subcommand_typo',
+                reasonKey: 'fix_reason_typo',
+                reasonParams: { from: sub, to: subMatch.match },
+                riskLevel: assessFixRisk(corrected),
+                confidence: subMatch.dist === 1 ? 'high' : 'medium',
+              };
+            }
+          }
+        }
       }
     }
     return null;
@@ -629,7 +1238,8 @@ export function suggestCommandFix(
 export function computeGhostSuggestion(
   input: string,
   history: string[],
-  isSwitch: boolean
+  isSwitch: boolean,
+  extraSources: GhostExtraSources = {}
 ): GhostSuggestion | null {
   if (!input || input.includes('\n') || input.length < 2) {
     return null;
@@ -639,7 +1249,9 @@ export function computeGhostSuggestion(
     return null;
   }
 
-  // 1. Prioritize most-recent matching command in session history
+  const inputLower = input.toLowerCase();
+
+  // 1. Prioritize most-recent matching command in current session history
   for (let i = history.length - 1; i >= 0; i--) {
     const entry = history[i];
     if (!entry || entry.includes('\n')) continue;
@@ -652,9 +1264,51 @@ export function computeGhostSuggestion(
     }
   }
 
-  // 2. Fall back to high-frequency DevOps / Switch command templates
+  // 2. Cross-session persistent shared history (most-recent first)
+  if (extraSources.sharedHistory && extraSources.sharedHistory.length > 0) {
+    for (let i = extraSources.sharedHistory.length - 1; i >= 0; i--) {
+      const entry = extraSources.sharedHistory[i];
+      if (!entry || entry.includes('\n')) continue;
+      if (entry.length > input.length && entry.startsWith(input)) {
+        return {
+          fullText: entry,
+          suffix: entry.slice(input.length),
+          source: 'shared_history',
+        };
+      }
+    }
+  }
+
+  // 3. User Snippets & Built-in Ops Snippets (case-insensitive prefix match)
+  if (extraSources.snippetCommands && extraSources.snippetCommands.length > 0) {
+    for (const cmd of extraSources.snippetCommands) {
+      if (!cmd || cmd.includes('\n')) continue;
+      if (cmd.length > input.length && cmd.toLowerCase().startsWith(inputLower)) {
+        return {
+          fullText: input + cmd.slice(input.length),
+          suffix: cmd.slice(input.length),
+          source: 'snippet',
+        };
+      }
+    }
+  }
+
+  // 4. Imported / Online-Updated Community Command Packs (`tldr`, `cheat`, `.cheat`, `.txt`, `.json`)
+  if (extraSources.packCommands && extraSources.packCommands.length > 0) {
+    for (const cmd of extraSources.packCommands) {
+      if (!cmd || cmd.includes('\n')) continue;
+      if (cmd.length > input.length && cmd.toLowerCase().startsWith(inputLower)) {
+        return {
+          fullText: input + cmd.slice(input.length),
+          suffix: cmd.slice(input.length),
+          source: 'pack',
+        };
+      }
+    }
+  }
+
+  // 5. Fall back to expanded built-in DevOps / Switch curated command templates
   const templates = isSwitch ? SWITCH_GHOST_TEMPLATES : LINUX_GHOST_TEMPLATES;
-  const inputLower = input.toLowerCase();
   for (const tpl of templates) {
     if (tpl.length > input.length && tpl.toLowerCase().startsWith(inputLower)) {
       return {
@@ -682,6 +1336,15 @@ export function computeInlineTypoHint(input: string, isSwitch: boolean): InlineT
   if (!/^[a-zA-Z0-9_-]+$/.test(firstToken)) return null;
   const firstLower = firstToken.toLowerCase();
   const rest = input.slice(spaceIdx);
+
+  if (isSwitch && SWITCH_EXACT_SWAPS[firstLower]) {
+    const target = SWITCH_EXACT_SWAPS[firstLower];
+    return {
+      typoToken: firstToken,
+      suggestedToken: target,
+      correctedInput: `${target}${rest}`,
+    };
+  }
 
   if (EXACT_COMMAND_SWAPS[firstLower] && !isSwitch) {
     const target = EXACT_COMMAND_SWAPS[firstLower];

@@ -1545,7 +1545,7 @@ impl AiEngine {
                 "type": "function",
                 "function": {
                     "name": "search_knowledge_base",
-                    "description": "Search local DevOps manuals, environment topology docs, switch/server runbooks, and SOP notes by keyword or phrase.",
+                    "description": "Search local DevOps manuals, vendor CHM network device command references (Huawei/H3C/Ruijie/Cisco), environment topology docs, switch/server runbooks, and SOP notes by keyword or phrase.",
                     "parameters": {
                         "type": "object",
                         "properties": {

@@ -19,8 +19,37 @@ import {
   Sliders,
   ShieldCheck,
   Folder,
+  Sparkles,
+  Download,
+  RefreshCw,
+  Upload,
+  Globe,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
+import {
+  BUILTIN_LINUX_TEMPLATE_COUNT,
+  BUILTIN_SWITCH_TEMPLATE_COUNT,
+} from '../utils/commandCorrector';
+import {
+  GhostCommandPack,
+  GhostPackTarget,
+  ONLINE_GHOST_PACK_PRESETS,
+  GHOST_SOURCES_UPDATED_EVENT,
+  getGhostCommandPacks,
+  upsertGhostCommandPack,
+  removeGhostCommandPack,
+  toggleGhostCommandPack,
+  getSharedGhostHistory,
+  clearSharedGhostHistory,
+  parseCommandPackText,
+  syncOnlinePresetPack,
+  syncCustomUrlPack,
+} from '../utils/ghostTemplates';
+
+const GHOST_PACKS_NAV_KEY = '__ghost_packs__';
 
 interface SnippetsModalProps {
   isOpen: boolean;
@@ -262,6 +291,24 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   const [newCategoryInput, setNewCategoryInput] = useState('');
   const dropdownRef = useRef<HTMLDivElement>(null);
 
+  // Ghost Autocomplete Template Library state
+  const [ghostPacks, setGhostPacks] = useState<GhostCommandPack[]>(() => getGhostCommandPacks());
+  const [sharedHistoryCount, setSharedHistoryCount] = useState<number>(
+    () => getSharedGhostHistory(false).length + getSharedGhostHistory(true).length
+  );
+  const [syncingPackId, setSyncingPackId] = useState<string | null>(null);
+  const [customPackUrl, setCustomPackUrl] = useState('');
+  const [customPackName, setCustomPackName] = useState('');
+  const [customPackTarget, setCustomPackTarget] = useState<GhostPackTarget>('linux');
+  const [packBanner, setPackBanner] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setGhostPacks(getGhostCommandPacks());
+    setSharedHistoryCount(getSharedGhostHistory(false).length + getSharedGhostHistory(true).length);
+  }, [isOpen]);
+
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
@@ -371,6 +418,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
 
     const customOnly = updated.filter((s) => s.id.startsWith('custom-'));
     localStorage.setItem('aiterminal_snippets', JSON.stringify(customOnly));
+    window.dispatchEvent(new CustomEvent(GHOST_SOURCES_UPDATED_EVENT));
 
     setNewTitle('');
     setNewCommand('');
@@ -383,7 +431,135 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     setSnippets(updated);
     const customOnly = updated.filter((s) => s.id.startsWith('custom-'));
     localStorage.setItem('aiterminal_snippets', JSON.stringify(customOnly));
+    window.dispatchEvent(new CustomEvent(GHOST_SOURCES_UPDATED_EVENT));
   };
+
+  const handleSyncPresetPack = async (presetId: string) => {
+    const preset = ONLINE_GHOST_PACK_PRESETS.find((p) => p.id === presetId);
+    if (!preset || syncingPackId) return;
+    setSyncingPackId(preset.id);
+    setPackBanner(null);
+    try {
+      const displayName = t(preset.nameKey as any);
+      const { pack } = await syncOnlinePresetPack(preset, displayName);
+      setGhostPacks(getGhostCommandPacks());
+      setPackBanner({
+        type: 'ok',
+        msg: t('ghost_pack_synced_ok')
+          .replace('{name}', pack.name)
+          .replace('{count}', String(pack.commands.length)),
+      });
+    } catch (err) {
+      setPackBanner({
+        type: 'err',
+        msg: t('ghost_pack_sync_failed').replace('{error}', String(err)),
+      });
+    } finally {
+      setSyncingPackId(null);
+    }
+  };
+
+  const handleFetchCustomUrlPack = async () => {
+    const url = customPackUrl.trim();
+    if (!url || syncingPackId) return;
+    setSyncingPackId('custom-url');
+    setPackBanner(null);
+    try {
+      const pack = await syncCustomUrlPack(url, customPackName, customPackTarget);
+      setGhostPacks(getGhostCommandPacks());
+      setCustomPackUrl('');
+      setCustomPackName('');
+      setPackBanner({
+        type: 'ok',
+        msg: t('ghost_pack_synced_ok')
+          .replace('{name}', pack.name)
+          .replace('{count}', String(pack.commands.length)),
+      });
+    } catch (err) {
+      setPackBanner({
+        type: 'err',
+        msg: t('ghost_pack_sync_failed').replace('{error}', String(err)),
+      });
+    } finally {
+      setSyncingPackId(null);
+    }
+  };
+
+  const handleRefreshExistingPack = async (pack: GhostCommandPack) => {
+    if (syncingPackId) return;
+    if (pack.presetId) {
+      await handleSyncPresetPack(pack.presetId);
+      return;
+    }
+    if (!pack.sourceUrl) return;
+    setSyncingPackId(pack.id);
+    setPackBanner(null);
+    try {
+      const updated = await syncCustomUrlPack(pack.sourceUrl, pack.name, pack.target, pack.id);
+      setGhostPacks(getGhostCommandPacks());
+      setPackBanner({
+        type: 'ok',
+        msg: t('ghost_pack_synced_ok')
+          .replace('{name}', updated.name)
+          .replace('{count}', String(updated.commands.length)),
+      });
+    } catch (err) {
+      setPackBanner({
+        type: 'err',
+        msg: t('ghost_pack_sync_failed').replace('{error}', String(err)),
+      });
+    } finally {
+      setSyncingPackId(null);
+    }
+  };
+
+  const handleLocalPackFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPackBanner(null);
+    try {
+      const text = await file.text();
+      const commands = parseCommandPackText(text, 'auto');
+      if (commands.length === 0) {
+        setPackBanner({ type: 'err', msg: t('ghost_pack_no_commands') });
+        return;
+      }
+      const packName = customPackName.trim() || file.name.replace(/\.[^.]+$/, '');
+      const pack: GhostCommandPack = {
+        id: `pack-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: packName,
+        target: customPackTarget,
+        sourceType: 'local-file',
+        enabled: true,
+        commands,
+        updatedAt: Date.now(),
+      };
+      setGhostPacks(upsertGhostCommandPack(pack));
+      setCustomPackName('');
+      setPackBanner({
+        type: 'ok',
+        msg: t('ghost_pack_imported_ok')
+          .replace('{name}', pack.name)
+          .replace('{count}', String(pack.commands.length)),
+      });
+    } catch (err) {
+      setPackBanner({
+        type: 'err',
+        msg: t('ghost_pack_sync_failed').replace('{error}', String(err)),
+      });
+    }
+  };
+
+  const isGhostPacksView = selectedCategory === GHOST_PACKS_NAV_KEY;
+  const totalPackCommands = ghostPacks.reduce((acc, p) => acc + (p.enabled ? p.commands.length : 0), 0);
+  const singleLineSnippetsCount = snippets.filter((s) => !s.command.includes('\n')).length;
+  const targetBadgeLabel = (target: GhostPackTarget) =>
+    target === 'switch'
+      ? t('ghost_target_switch')
+      : target === 'all'
+      ? t('ghost_target_all')
+      : t('ghost_target_linux');
 
   const handleCopyCommand = (id: string, cmd: string) => {
     navigator.clipboard.writeText(cmd);
@@ -413,21 +589,21 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                 {t('snippets_title')} (Snippets)
               </h3>
               <p className="text-xs text-slate-400">
-                {lang === 'zh-CN'
-                  ? '高频运维指令 · 系统排查脚本 · 一键填入与执行'
-                  : 'Pre-configured commands · Operations scripts · Quick execution'}
+                {t('snippets_subtitle')}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => setIsAddingCustom(!isAddingCustom)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-xs"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>{isAddingCustom ? t('snippets_cancel_add') : t('snippets_add')}</span>
-            </button>
+            {!isGhostPacksView && (
+              <button
+                type="button"
+                onClick={() => setIsAddingCustom(!isAddingCustom)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer shadow-xs"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{isAddingCustom ? t('snippets_cancel_add') : t('snippets_add')}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -489,6 +665,36 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                   </div>
                 );
               })}
+
+              {/* Dedicated Ghost Autocomplete Template Library & Online Sync section */}
+              <div className="pt-2 mt-2 border-t border-slate-800/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedCategory(GHOST_PACKS_NAV_KEY);
+                    setIsAddingCustom(false);
+                  }}
+                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                    isGhostPacksView
+                      ? 'bg-gradient-to-r from-indigo-600/25 to-sky-500/20 text-sky-200 font-semibold border border-sky-500/45 shadow-xs'
+                      : 'border border-transparent text-cyan-300/90 hover:text-cyan-200 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 truncate">
+                    <Sparkles className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0" />
+                    <span className="truncate">{t('ghost_packs_nav')}</span>
+                  </div>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono flex-shrink-0 ${
+                      isGhostPacksView
+                        ? 'bg-sky-500/30 text-sky-100'
+                        : 'bg-slate-800/80 text-cyan-300'
+                    }`}
+                  >
+                    {BUILTIN_LINUX_TEMPLATE_COUNT + BUILTIN_SWITCH_TEMPLATE_COUNT + totalPackCommands}
+                  </span>
+                </button>
+              </div>
             </div>
 
             {/* Bottom: Add new category */}
@@ -542,7 +748,310 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
             </div>
           </div>
 
-          {/* Right: Snippets display area */}
+          {/* Right: Snippets OR Ghost Autocomplete Template Library */}
+          {isGhostPacksView ? (
+            <div className="flex-1 overflow-y-auto p-5 bg-slate-900/60 flex flex-col space-y-4 custom-scrollbar">
+              <div>
+                <h4 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-cyan-400" />
+                  <span>{t('ghost_packs_title')}</span>
+                </h4>
+                <p className="text-xs text-slate-400 mt-0.5">{t('ghost_packs_subtitle')}</p>
+              </div>
+
+              {packBanner && (
+                <div
+                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs ${
+                    packBanner.type === 'ok'
+                      ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-200'
+                      : 'bg-rose-950/40 border-rose-500/40 text-rose-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {packBanner.type === 'ok' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                    )}
+                    <span className="truncate">{packBanner.msg}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPackBanner(null)}
+                    className="p-0.5 text-slate-400 hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Live source metrics */}
+              <div className="grid grid-cols-4 gap-2.5">
+                <div className="p-3 rounded-xl bg-[#0c1322] border border-slate-800/90">
+                  <div className="text-[11px] text-slate-400">{t('ghost_stat_builtin')}</div>
+                  <div className="text-base font-semibold font-mono text-indigo-300 mt-1">
+                    {BUILTIN_LINUX_TEMPLATE_COUNT + BUILTIN_SWITCH_TEMPLATE_COUNT}
+                  </div>
+                  <div className="text-[10px] text-slate-500 font-mono mt-0.5">
+                    Linux {BUILTIN_LINUX_TEMPLATE_COUNT} · Switch {BUILTIN_SWITCH_TEMPLATE_COUNT}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-[#0c1322] border border-slate-800/90 flex flex-col justify-between">
+                  <div>
+                    <div className="text-[11px] text-slate-400">{t('ghost_stat_shared_history')}</div>
+                    <div className="text-base font-semibold font-mono text-emerald-300 mt-1">
+                      {sharedHistoryCount}
+                    </div>
+                  </div>
+                  {sharedHistoryCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearSharedGhostHistory();
+                        setSharedHistoryCount(0);
+                        setPackBanner({ type: 'ok', msg: t('ghost_shared_history_cleared') });
+                      }}
+                      className="text-[10px] text-slate-400 hover:text-rose-300 text-left mt-0.5 cursor-pointer transition-colors"
+                    >
+                      {t('ghost_clear_shared_history')}
+                    </button>
+                  )}
+                </div>
+                <div className="p-3 rounded-xl bg-[#0c1322] border border-slate-800/90">
+                  <div className="text-[11px] text-slate-400">{t('ghost_stat_snippets')}</div>
+                  <div className="text-base font-semibold font-mono text-sky-300 mt-1">
+                    {singleLineSnippetsCount}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-[#0c1322] border border-slate-800/90">
+                  <div className="text-[11px] text-slate-400">{t('ghost_stat_packs')}</div>
+                  <div className="text-base font-semibold font-mono text-cyan-300 mt-1">
+                    {totalPackCommands}
+                  </div>
+                </div>
+              </div>
+
+              {/* Built-in Open-Source Community Online Packs */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{t('ghost_online_presets_title')}</span>
+                </div>
+                <div className="space-y-2">
+                  {ONLINE_GHOST_PACK_PRESETS.map((preset) => {
+                    const installed = ghostPacks.find((p) => p.id === preset.id);
+                    const isBusy = syncingPackId === preset.id;
+                    return (
+                      <div
+                        key={preset.id}
+                        className="p-3 rounded-xl bg-[#0c1322] border border-slate-800/90 hover:border-indigo-500/40 transition-colors flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-semibold text-slate-100">
+                              {t(preset.nameKey as any)}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 border border-slate-700/80 font-mono">
+                              {targetBadgeLabel(preset.target)}
+                            </span>
+                            {installed && (
+                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-500/35 font-mono">
+                                {t('ghost_pack_commands_count').replace(
+                                  '{count}',
+                                  String(installed.commands.length)
+                                )}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                            {t(preset.descKey as any)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(syncingPackId)}
+                          onClick={() => handleSyncPresetPack(preset.id)}
+                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap flex-shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
+                            installed
+                              ? 'bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/35'
+                              : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs'
+                          }`}
+                        >
+                          {isBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : installed ? (
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {isBusy
+                              ? t('ghost_btn_syncing')
+                              : installed
+                              ? t('ghost_btn_update_online')
+                              : t('ghost_btn_install_online')}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Custom Online URL / Local File Import */}
+              <div className="p-3.5 rounded-xl bg-[#0c1322] border border-slate-800/90 space-y-2.5">
+                <div>
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                    <Upload className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>{t('ghost_custom_import_title')}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">{t('ghost_custom_import_desc')}</p>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    value={customPackName}
+                    onChange={(e) => setCustomPackName(e.target.value)}
+                    placeholder={t('ghost_custom_name_placeholder')}
+                    className="col-span-2 bg-[#080d1a] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                  <select
+                    value={customPackTarget}
+                    onChange={(e) => setCustomPackTarget(e.target.value as GhostPackTarget)}
+                    className="bg-[#080d1a] border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                  >
+                    <option value="linux">{t('ghost_target_linux')}</option>
+                    <option value="switch">{t('ghost_target_switch')}</option>
+                    <option value="all">{t('ghost_target_all')}</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={customPackUrl}
+                    onChange={(e) => setCustomPackUrl(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleFetchCustomUrlPack();
+                      }
+                    }}
+                    placeholder={t('ghost_custom_url_placeholder')}
+                    className="flex-1 bg-[#080d1a] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={!customPackUrl.trim() || Boolean(syncingPackId)}
+                    onClick={handleFetchCustomUrlPack}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    {syncingPackId === 'custom-url' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>{t('ghost_btn_fetch_url')}</span>
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".txt,.md,.cheat,.json,.sh,.cfg,.conf"
+                    onChange={handleLocalPackFileSelected}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{t('ghost_btn_import_file')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Installed External Packs List */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-slate-200">
+                  {t('ghost_installed_packs_title')} ({ghostPacks.length})
+                </div>
+                {ghostPacks.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-[#0c1322]/60 border border-dashed border-slate-800 text-center text-xs text-slate-500">
+                    {t('ghost_installed_packs_empty')}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {ghostPacks.map((pack) => (
+                      <div
+                        key={pack.id}
+                        className={`p-3 rounded-xl bg-[#0c1322] border transition-colors flex items-center justify-between gap-3 ${
+                          pack.enabled ? 'border-slate-800/90' : 'border-slate-800/40 opacity-60'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-semibold text-slate-100 truncate">
+                              {pack.name}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 border border-slate-700/80 font-mono">
+                              {targetBadgeLabel(pack.target)}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-indigo-950/60 text-indigo-300 border border-indigo-500/30 font-mono">
+                              {t('ghost_pack_commands_count').replace(
+                                '{count}',
+                                String(pack.commands.length)
+                              )}
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-slate-500 font-mono mt-0.5 truncate">
+                            {new Date(pack.updatedAt).toLocaleString()}
+                            {pack.sourceUrl ? ` · ${pack.sourceUrl}` : ''}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setGhostPacks(toggleGhostCommandPack(pack.id, !pack.enabled))}
+                            title={t('ghost_pack_toggle_tip')}
+                            className={`w-8 h-4.5 rounded-full transition-colors p-0.5 cursor-pointer flex items-center ${
+                              pack.enabled ? 'bg-emerald-600 justify-end' : 'bg-slate-700 justify-start'
+                            }`}
+                          >
+                            <span className="w-3.5 h-3.5 rounded-full bg-white shadow-xs" />
+                          </button>
+                          {(pack.sourceType === 'builtin-online' || pack.sourceType === 'custom-url') && (
+                            <button
+                              type="button"
+                              disabled={Boolean(syncingPackId)}
+                              onClick={() => handleRefreshExistingPack(pack)}
+                              title={t('ghost_pack_refresh_tip')}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-cyan-300 hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-40"
+                            >
+                              {syncingPackId === pack.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setGhostPacks(removeGhostCommandPack(pack.id))}
+                            title={t('ghost_pack_delete_tip')}
+                            className="p-1.5 rounded-lg text-rose-400/75 hover:text-rose-300 hover:bg-rose-950/50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
           <div className="flex-1 overflow-y-auto p-5 bg-slate-900/60 flex flex-col space-y-3.5">
             {/* Top: Search bar */}
             <div className="relative flex-shrink-0">
@@ -767,6 +1276,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               )}
             </div>
           </div>
+          )}
         </div>
 
         {/* Footer */}

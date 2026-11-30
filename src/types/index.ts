@@ -28,6 +28,11 @@ export interface Session {
   password?: string;
   authType?: 'password' | 'key';
   keyPath?: string;
+  managedKeyId?: string; // Cross-platform Vault-managed SSH private key ID
+  totpEntryId?: string; // Bound 2FA TOTP/HOTP entry ID for this session
+  jumpHostTotpEntryId?: string; // Optional separate 2FA entry ID for jump host / bastion
+  totpAutoFill?: boolean; // Auto-inject TOTP on detected 2FA prompts (default false = one-click confirm bar)
+  bastionExpectSteps?: BastionExpectStep[]; // Optional menu-driven bastion auto-navigation steps
   jumpHost?: string; // Bastion / Jump host (ProxyJump or SSH Local Tunnel)
   jumpHostAuthType?: 'password' | 'key'; // Independent SSH tunnel auth mode for RDP / VNC / SPICE
   jumpHostPassword?: string; // Independent SSH tunnel password (encrypted at rest in sessionStorage)
@@ -101,8 +106,10 @@ export interface AiAttachment {
 export interface AiSkill {
   id: string;
   name: string;
+  nameZh?: string;
   slashCommand: string; // e.g. "/net-audit"
   description: string;
+  descriptionZh?: string;
   instructions: string;
   scope: 'all' | 'linux' | 'windows' | 'network';
   enabled: boolean;
@@ -140,6 +147,9 @@ export interface KbDocInfo {
   size_bytes: number;
   modified_ts: number;
   is_managed: boolean;
+  doc_type?: 'text' | 'chm';
+  page_count?: number | null;
+  indexed?: boolean;
 }
 
 export interface KbSearchHit {
@@ -479,6 +489,10 @@ export interface CloudSyncScope {
   kbConfig: boolean;
   mcpServers: boolean;
   preferences: boolean;
+  totpEntries?: boolean;
+  managedKeys?: boolean;
+  bastionProviders?: boolean;
+  hubSources?: boolean;
 }
 
 export interface CloudSyncConfig {
@@ -542,4 +556,368 @@ export interface CloudSyncHistoryEntry {
   status: 'success' | 'conflict' | 'error';
   message: string;
   revision?: string;
+}
+
+// ==================== Credential Vault & Managed SSH Keys ====================
+
+export type VaultMode = 'os_keyring' | 'master_password' | 'local_key';
+
+export interface VaultStatus {
+  mode: VaultMode;
+  unlocked: boolean;
+  keyringAvailable: boolean;
+  autoLockMinutes: number;
+  managedKeysCount: number;
+}
+
+export interface ManagedSshKeySummary {
+  id: string;
+  name: string;
+  keyType: string;
+  fingerprint: string;
+  hasPassphrase: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ManagedSshKeyPortable {
+  id: string;
+  name: string;
+  keyType: string;
+  fingerprint: string;
+  privateKey: string;
+  passphrase?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+// ==================== 2FA TOTP / HOTP Vault ====================
+
+export type OtpKind = 'totp' | 'hotp';
+export type OtpAlgorithm = 'SHA1' | 'SHA256' | 'SHA512';
+
+export interface TotpEntrySummary {
+  id: string;
+  label: string;
+  issuer: string;
+  account: string;
+  group: string;
+  kind: OtpKind;
+  algorithm: OtpAlgorithm;
+  digits: number;
+  period: number;
+  counter: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TotpLiveCode {
+  id: string;
+  code: string;
+  remainingSeconds: number;
+  period: number;
+}
+
+export interface TotpEntryInput {
+  id?: string | null;
+  label: string;
+  issuer?: string;
+  account?: string;
+  group?: string;
+  kind?: OtpKind;
+  algorithm?: OtpAlgorithm;
+  digits?: number;
+  period?: number;
+  counter?: number;
+  secret?: string | null;
+}
+
+export interface TotpEntryPortable {
+  id: string;
+  label: string;
+  issuer: string;
+  account: string;
+  group: string;
+  kind: OtpKind;
+  algorithm: OtpAlgorithm;
+  digits: number;
+  period: number;
+  counter: number;
+  secret: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ParsedOtpDraft {
+  label: string;
+  issuer: string;
+  account: string;
+  kind: OtpKind;
+  algorithm: OtpAlgorithm;
+  digits: number;
+  period: number;
+  counter: number;
+  secret: string;
+}
+
+// ==================== Terminal Vector Recording & Replay ====================
+
+export interface RecordingMeta {
+  id: string;
+  path: string;
+  filename: string;
+  title: string;
+  sessionId: string;
+  host: string;
+  protocol: string;
+  cols: number;
+  rows: number;
+  startedAt: number;
+  durationSecs: number;
+  sizeBytes: number;
+  markersCount: number;
+  hasDomReplay?: boolean;
+  domEventsCount?: number;
+}
+
+export interface RecordingStatus {
+  recording: boolean;
+  sessionId: string;
+  recordingId?: string | null;
+  path?: string | null;
+  elapsedSecs: number;
+  bytesWritten: number;
+  markersCount: number;
+}
+
+export interface RecordingMarker {
+  time: number;
+  kind: string; // "cmd" | "error" | "ai" | "manual"
+  label: string;
+}
+
+export interface CastEvent {
+  time: number;
+  code: string; // "o" | "r" | "m"
+  data: string;
+}
+
+export interface CastPlaybackData {
+  version: number;
+  width: number;
+  height: number;
+  timestamp: number;
+  title: string;
+  host: string;
+  protocol: string;
+  durationSecs: number;
+  events: CastEvent[];
+  markers: RecordingMarker[];
+}
+
+// ==================== Bastion Launcher & Adapters ====================
+
+export interface BastionExpectStep {
+  id: string;
+  expectPattern: string;
+  sendText: string;
+  isSecret?: boolean;
+  useTotp?: boolean;
+  delayMs?: number;
+}
+
+export interface ExternalLaunchRequest {
+  source: string;
+  protocol: string;
+  name: string;
+  host: string;
+  port: number;
+  user?: string | null;
+  password?: string | null;
+  keyPath?: string | null;
+  jumpHost?: string | null;
+  remoteCommand?: string | null;
+  rawHint: string;
+}
+
+export interface ProtocolRegistrationStatus {
+  scheme: string;
+  registered: boolean;
+  registeredCommand?: string | null;
+  supported: boolean;
+}
+
+export interface BastionLauncherInfo {
+  executablePath: string;
+  osPlatform: string;
+  securecrtTemplate: string;
+  xshellTemplate: string;
+  puttyTemplate: string;
+  protocols: ProtocolRegistrationStatus[];
+}
+
+export interface JumpServerConfig {
+  id: string;
+  name: string;
+  baseUrl: string;
+  token: string;
+  orgId?: string;
+  sshGatewayHost?: string;
+  sshGatewayPort?: number;
+  insecureTls?: boolean;
+}
+
+export interface JumpServerAccountOption {
+  id: string;
+  name: string;
+  username: string;
+}
+
+export interface JumpServerAsset {
+  id: string;
+  name: string;
+  address: string;
+  platform: string;
+  protocols: string[];
+  accounts: JumpServerAccountOption[];
+  comment: string;
+}
+
+export interface JumpServerTestResult {
+  ok: boolean;
+  username: string;
+  message: string;
+}
+
+// ==================== AITerminal Hub & One-Click Deploy ====================
+
+export type HubTrustLevel = 'official' | 'community' | 'private';
+
+export interface HubRegistrySource {
+  id: string;
+  name: string;
+  url: string;
+  trust: HubTrustLevel;
+  enabled: boolean;
+}
+
+export interface LocalRuntimeInfo {
+  name: string;
+  available: boolean;
+  version?: string | null;
+}
+
+export interface RemoteHostProbeResult {
+  osFamily: string;
+  distro: string;
+  prettyName: string;
+  arch: string;
+  pkgManager: string;
+  isRoot: boolean;
+  hasSudo: boolean;
+  hasDocker: boolean;
+  hasCurl: boolean;
+  hasWget: boolean;
+  hasSystemd: boolean;
+  rawSummary: string;
+}
+
+export interface HubSkillItem {
+  id: string;
+  name: string;
+  nameZh: string;
+  slashCommand: string;
+  description: string;
+  descriptionZh: string;
+  category: string;
+  scope: 'all' | 'linux' | 'windows' | 'network';
+  trust: HubTrustLevel;
+  author: string;
+  version: string;
+  tags: string[];
+  instructions: string;
+}
+
+export interface HubMcpEnvField {
+  key: string;
+  label: string;
+  labelZh: string;
+  placeholder: string;
+  required?: boolean;
+  secret?: boolean;
+}
+
+export interface HubMcpItem {
+  id: string;
+  name: string;
+  nameZh: string;
+  description: string;
+  descriptionZh: string;
+  category: string;
+  trust: HubTrustLevel;
+  author: string;
+  version: string;
+  runtime: 'npx' | 'uvx' | 'docker' | 'http' | 'binary';
+  transport: 'stdio' | 'http';
+  command?: string;
+  args: string[];
+  url?: string;
+  envFields: HubMcpEnvField[];
+  permissions: string[];
+  tags: string[];
+}
+
+export interface HubDeployParam {
+  key: string;
+  label: string;
+  labelZh: string;
+  type: 'text' | 'number' | 'password' | 'select' | 'boolean';
+  defaultValue: string;
+  options?: { value: string; label: string; labelZh: string }[];
+  placeholder?: string;
+}
+
+export interface HubDeployStep {
+  id: string;
+  title: string;
+  titleZh: string;
+  risk: RiskLevel;
+  commandTemplate: string;
+  optional?: boolean;
+}
+
+export interface HubDeployRecipe {
+  id: string;
+  name: string;
+  nameZh: string;
+  description: string;
+  descriptionZh: string;
+  category: 'diagnostics' | 'containers' | 'monitoring' | 'middleware' | 'network_security';
+  trust: HubTrustLevel;
+  author: string;
+  version: string;
+  platforms: ('linux' | 'macos' | 'windows')[];
+  supportsOfflineBundle?: boolean;
+  offlineHint?: string;
+  offlineHintZh?: string;
+  params: HubDeployParam[];
+  steps: HubDeployStep[];
+  verifyCommand: string;
+  uninstallCommand?: string;
+  tags: string[];
+}
+
+export interface HubKbPack {
+  id: string;
+  name: string;
+  nameZh: string;
+  description: string;
+  descriptionZh: string;
+  category: string;
+  trust: HubTrustLevel;
+  author: string;
+  version: string;
+  filename: string;
+  content: string;
+  tags: string[];
 }

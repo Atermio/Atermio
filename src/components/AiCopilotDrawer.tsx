@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -48,6 +48,7 @@ import {
   isAiToolsEnabled,
   setAiToolsEnabled,
   resolveSlashSkillFromInput,
+  getLocalizedSkillText,
 } from '../utils/aiSkills';
 import {
   getKbConfig,
@@ -464,6 +465,86 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const [kbOn, setKbOn] = useState<boolean>(() => getKbConfig().enabled);
   const [skills, setSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
   const [showSkillsMenu, setShowSkillsMenu] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [selectedSkillIdx, setSelectedSkillIdx] = useState(0);
+  const skillsMenuRef = useRef<HTMLDivElement>(null);
+  const skillsBtnRef = useRef<HTMLButtonElement>(null);
+
+  // Detect live `/` slash prefix in Copilot input (e.g. `/`, `/net`, `/k8s`)
+  const slashInputMatch = !slashDismissed && /^\/[a-zA-Z0-9_-]*$/.test(input);
+  const slashFilterToken = slashInputMatch ? input.slice(1).toLowerCase() : '';
+  const visibleSkills = useMemo(() => {
+    const enabled = skills.filter((s) => s.enabled);
+    if (!slashInputMatch || !slashFilterToken) return enabled;
+    return enabled.filter((s) => {
+      const loc = getLocalizedSkillText(s, lang);
+      return (
+        s.slashCommand.toLowerCase().includes(slashFilterToken) ||
+        loc.name.toLowerCase().includes(slashFilterToken) ||
+        loc.description.toLowerCase().includes(slashFilterToken) ||
+        s.name.toLowerCase().includes(slashFilterToken) ||
+        (s.nameZh && s.nameZh.toLowerCase().includes(slashFilterToken))
+      );
+    });
+  }, [skills, slashInputMatch, slashFilterToken, lang]);
+
+  const isSkillsPopupVisible = (showSkillsMenu || slashInputMatch) && visibleSkills.length > 0;
+
+  useEffect(() => {
+    setSelectedSkillIdx(0);
+  }, [slashFilterToken, isSkillsPopupVisible]);
+
+  // Auto-hide Copilot skills popup on outside click, window blur, or Escape
+  useEffect(() => {
+    if (!showSkillsMenu && !slashInputMatch) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (skillsMenuRef.current?.contains(target) ||
+          skillsBtnRef.current?.contains(target) ||
+          (slashInputMatch && textareaRef.current?.contains(target)))
+      ) {
+        return;
+      }
+      setShowSkillsMenu(false);
+      if (slashInputMatch) setSlashDismissed(true);
+    };
+    const handleWindowBlur = () => {
+      setShowSkillsMenu(false);
+      if (slashInputMatch) setSlashDismissed(true);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowSkillsMenu(false);
+        if (slashInputMatch) setSlashDismissed(true);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside, true);
+    document.addEventListener('keydown', handleKey, true);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside, true);
+      document.removeEventListener('keydown', handleKey, true);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [showSkillsMenu, slashInputMatch]);
+
+  const applyCopilotSkill = (skill: AiSkill) => {
+    setInput((prev) => {
+      const trimmed = prev.trim();
+      if (/^\/[a-zA-Z0-9_-]*$/.test(trimmed)) {
+        return `${skill.slashCommand} `;
+      }
+      if (trimmed.startsWith('/')) {
+        return `${skill.slashCommand} ${trimmed.replace(/^\/[a-zA-Z0-9_-]+\s*/, '')}`;
+      }
+      return trimmed ? `${skill.slashCommand} ${trimmed}` : `${skill.slashCommand} `;
+    });
+    setShowSkillsMenu(false);
+    setSlashDismissed(true);
+    setTimeout(() => textareaRef.current?.focus(), 10);
+  };
   const [toastText, setToastText] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string; sizeBytes?: number } | null>(null);
   const [cmdTrackers, setCmdTrackers] = useState<Record<string, CmdExecTracker>>({});
@@ -1952,27 +2033,43 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
 
       {/* Composer */}
       <div className="p-3 border-t border-slate-800/80 bg-slate-950/80 relative">
-        {showSkillsMenu && (
-          <div className="absolute bottom-full left-3 right-3 mb-2 max-h-52 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-950 shadow-2xl z-50 p-1.5 space-y-1">
-            {skills
-              .filter((s) => s.enabled)
-              .map((s) => (
+        {isSkillsPopupVisible && (
+          <div
+            ref={skillsMenuRef}
+            className="absolute bottom-full left-3 right-3 mb-2 max-h-56 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-950 shadow-2xl z-50 p-1.5 space-y-1"
+          >
+            {visibleSkills.map((s, idx) => {
+              const loc = getLocalizedSkillText(s, lang);
+              const isHighlighted = idx === selectedSkillIdx;
+              return (
                 <button
                   key={s.id}
-                  onClick={() => {
-                    setInput((prev) => `${s.slashCommand} ${prev}`.trim() + ' ');
-                    setShowSkillsMenu(false);
-                    textareaRef.current?.focus();
+                  type="button"
+                  onMouseEnter={() => setSelectedSkillIdx(idx)}
+                  onMouseDown={(e) => {
+                    // Prevent textarea blur before selection completes
+                    e.preventDefault();
+                    applyCopilotSkill(s);
                   }}
-                  className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-800/90 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                  className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                    isHighlighted
+                      ? 'bg-indigo-600/25 border border-indigo-500/40'
+                      : 'border border-transparent hover:bg-slate-800/90'
+                  }`}
                 >
-                  <div className="min-w-0">
-                    <span className="font-mono text-indigo-400 mr-2">{s.slashCommand}</span>
-                    <span className="text-slate-200 font-medium">{s.name}</span>
-                    <p className="text-[11px] text-slate-400 truncate">{s.description}</p>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 truncate">
+                        <span className="font-mono text-indigo-400 font-semibold mr-2">{s.slashCommand}</span>
+                        <span className="text-slate-200 font-medium">{loc.name}</span>
+                      </div>
+                      <span className="text-[10px] text-slate-500 uppercase flex-shrink-0">{s.scope}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 truncate mt-0.5">{loc.description}</p>
                   </div>
                 </button>
-              ))}
+              );
+            })}
           </div>
         )}
 
@@ -2001,9 +2098,36 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         <textarea
           ref={textareaRef}
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            setInput(e.target.value);
+            setSlashDismissed(false);
+          }}
           onPaste={handlePaste}
           onKeyDown={(e) => {
+            if (isSkillsPopupVisible) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSelectedSkillIdx((prev) => (prev + 1) % visibleSkills.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSelectedSkillIdx((prev) => (prev - 1 + visibleSkills.length) % visibleSkills.length);
+                return;
+              }
+              if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && slashInputMatch)) {
+                e.preventDefault();
+                const picked = visibleSkills[selectedSkillIdx] || visibleSkills[0];
+                if (picked) applyCopilotSkill(picked);
+                return;
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setShowSkillsMenu(false);
+                setSlashDismissed(true);
+                return;
+              }
+            }
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               sendCopilotTurn();
@@ -2033,8 +2157,17 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
               {t('ai_attach_btn')}
             </button>
             <button
-              onClick={() => setShowSkillsMenu((v) => !v)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 transition-colors cursor-pointer"
+              ref={skillsBtnRef}
+              type="button"
+              onClick={() => {
+                setSlashDismissed(false);
+                setShowSkillsMenu((v) => !v);
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${
+                isSkillsPopupVisible
+                  ? 'bg-indigo-600 text-white border-indigo-500'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
+              }`}
               title={t('ai_skills_tip')}
             >
               <Zap className="w-3.5 h-3.5 text-violet-400" />

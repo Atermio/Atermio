@@ -1,7 +1,26 @@
-import { SavedSession, SessionGroup, Snippet, AiSkill, KbConfig, McpServerConfig } from '../types';
+import {
+  SavedSession,
+  SessionGroup,
+  Snippet,
+  AiSkill,
+  KbConfig,
+  McpServerConfig,
+  TotpEntryPortable,
+  ManagedSshKeyPortable,
+  JumpServerConfig,
+  HubRegistrySource,
+} from '../types';
 import { getSavedSessions, saveAllSessions, getSavedGroups, saveGroups } from './sessionStorage';
 import { getSavedAiSkills, saveAiSkills } from './aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, saveMcpServers } from './aiEcosystem';
+import { getSavedJumpServers, saveJumpServers } from './bastionStorage';
+import { getHubSources, saveHubSources } from './hubStorage';
+import {
+  exportManagedSshKeysPortable,
+  exportTotpPortable,
+  importManagedSshKeysPortable,
+  importTotpPortable,
+} from './vault';
 
 export interface BackupData {
   sessions: SavedSession[];
@@ -10,6 +29,10 @@ export interface BackupData {
   skills?: AiSkill[];
   kbConfig?: KbConfig;
   mcpServers?: McpServerConfig[];
+  totpEntries?: TotpEntryPortable[];
+  managedKeys?: ManagedSshKeyPortable[];
+  bastionProviders?: JumpServerConfig[];
+  hubSources?: HubRegistrySource[];
 }
 
 export interface EncryptedBackupEnvelope {
@@ -102,7 +125,33 @@ export function collectCurrentBackupData(): BackupData {
   } catch {
     snippets = [];
   }
-  return { sessions, groups, snippets, skills, kbConfig, mcpServers };
+  return {
+    sessions,
+    groups,
+    snippets,
+    skills,
+    kbConfig,
+    mcpServers,
+    bastionProviders: getSavedJumpServers(),
+    hubSources: getHubSources(),
+  };
+}
+
+/**
+ * Async full backup collector including Vault-protected TOTP entries & Managed SSH Keys
+ * (for cross-platform encrypted backup/cloud sync).
+ */
+export async function collectFullBackupDataAsync(): Promise<BackupData> {
+  const base = collectCurrentBackupData();
+  const [totpEntries, managedKeys] = await Promise.all([
+    exportTotpPortable(),
+    exportManagedSshKeysPortable(),
+  ]);
+  return {
+    ...base,
+    totpEntries: totpEntries.length > 0 ? totpEntries : undefined,
+    managedKeys: managedKeys.length > 0 ? managedKeys : undefined,
+  };
 }
 
 /**
@@ -372,6 +421,37 @@ export function applyBackupData(
       backup.mcpServers.forEach((m) => mcpMap.set(m.id, m));
       saveMcpServers(Array.from(mcpMap.values()));
     }
+  }
+  if (Array.isArray(backup.bastionProviders) && backup.bastionProviders.length > 0) {
+    if (mode === 'overwrite') {
+      saveJumpServers(backup.bastionProviders);
+    } else {
+      const bMap = new Map<string, JumpServerConfig>();
+      getSavedJumpServers().forEach((b) => bMap.set(b.id, b));
+      backup.bastionProviders.forEach((b) => bMap.set(b.id, b));
+      saveJumpServers(Array.from(bMap.values()));
+    }
+  }
+  if (Array.isArray(backup.hubSources) && backup.hubSources.length > 0) {
+    if (mode === 'overwrite') {
+      saveHubSources(backup.hubSources);
+    } else {
+      const hMap = new Map<string, HubRegistrySource>();
+      getHubSources().forEach((h) => hMap.set(h.id, h));
+      backup.hubSources.forEach((h) => hMap.set(h.id, h));
+      saveHubSources(Array.from(hMap.values()));
+    }
+  }
+  // Re-encrypt Vault-protected TOTP & Managed SSH Keys into this device's local Vault
+  if (Array.isArray(backup.totpEntries) && backup.totpEntries.length > 0) {
+    void importTotpPortable(backup.totpEntries, mode === 'overwrite').catch((err) =>
+      console.warn('Failed importing synced TOTP entries:', err)
+    );
+  }
+  if (Array.isArray(backup.managedKeys) && backup.managedKeys.length > 0) {
+    void importManagedSshKeysPortable(backup.managedKeys, mode === 'overwrite').catch((err) =>
+      console.warn('Failed importing synced managed SSH keys:', err)
+    );
   }
 
   // Dispatch custom event to notify components to refresh

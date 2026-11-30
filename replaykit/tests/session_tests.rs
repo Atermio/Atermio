@@ -762,4 +762,44 @@ fn cisco_serial_unsolicited_syslog_right_after_command_recovers_prompt() {
     assert!(o.replay.finish().is_clean());
 }
 
+#[test]
+fn nested_telnet_prompts_for_login_and_completes_on_new_switch_prompt() {
+    // Reproduces nested `telnet 10.0.0.1` inside an already-logged-in Telnet switch session:
+    // 1. Outer switch is Ready at `<BL3F-JG10-10.0.0.27>`
+    // 2. Running `telnet 10.0.0.1` outputs banner + `login:` -> must emit NeedInput(Login) immediately (NOT time out!)
+    // 3. Answering `admin` -> outputs `Password:` -> emits NeedInput(Password)
+    // 4. Answering secret -> reaches `<SZNS_10D#1-10.0.0.1>` and completes cleanly!
+    let fx = fixture(
+        r#"
+ {"t":0,"dir":"rx","text":"<BL3F-JG10-10.0.0.27>"},
+ {"t":100,"dir":"tx","text":"telnet 10.0.0.1\r"},
+ {"t":130,"dir":"rx","text":"telnet 10.0.0.1\r\nTrying 10.0.0.1 ...\r\nConnected to 10.0.0.1 ...\r\nlogin: "},
+ {"t":260,"dir":"tx","text":"admin\r"},
+ {"t":290,"dir":"rx","text":"admin\r\nPassword: "},
+ {"t":420,"dir":"tx","text":"s3cr3t\r"},
+ {"t":460,"dir":"rx","text":"\r\n<SZNS_10D#1-10.0.0.1>"}"#,
+    );
+    let mut cfg = SessionConfig::new(VendorProfile::h3c());
+    cfg.quiet_ms = 30;
+    cfg.flush_ms = 20;
+    let o = run(
+        &fx,
+        ChunkSpec::Recorded,
+        strict(),
+        cfg,
+        vec![(100, run_cmd(1, "telnet 10.0.0.1"))],
+        vec![
+            answer(1, "admin"),
+            Command::Answer { id: 1, text: "s3cr3t".into(), secret: true, submit: true },
+        ],
+    );
+    assert!(o.events.iter().any(|e| matches!(e, Event::NeedInput { id: 1, state: ScreenState::Login { .. } })));
+    assert!(o.events.iter().any(|e| matches!(e, Event::NeedInput { id: 1, state: ScreenState::Password { .. } })));
+    let (_out, end_prompt, outcome) = done(&o.events, 1);
+    assert_eq!(outcome, replaykit::session::Outcome::Completed);
+    assert_eq!(end_prompt.as_deref(), Some("<SZNS_10D#1-10.0.0.1>"));
+    assert!(o.replay.finish().is_clean());
+}
+
+
 
