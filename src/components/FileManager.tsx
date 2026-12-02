@@ -622,6 +622,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const localCurrentPathRef = useRef(localCurrentPath);
   localCurrentPathRef.current = localCurrentPath;
   const activeRemoteLoadingRef = useRef<string | null>(null);
+  const remoteLoadReqIdRef = useRef<number>(0);
+  const prevConnSignatureRef = useRef<string>('');
   const lastFollowedCwdRef = useRef<string | null>(null);
 
   // File Editor state
@@ -782,10 +784,21 @@ export const FileManager: React.FC<FileManagerProps> = ({
       }
       if (!session && activeProtocol !== 'ftp' && !sess) return;
 
+      // Defer automatic SFTP probing while the parent SSH session is still handshaking / prompting for credentials
+      // so we never race ahead with incomplete credentials or hit sshd MaxStartups rate limits.
+      if (
+        !force &&
+        activeProtocol === 'sftp' &&
+        !activeSftp &&
+        session?.type === 'ssh' &&
+        session.connectionStatus === 'connecting'
+      ) {
+        return;
+      }
+
       if (activeRemoteLoadingRef.current === dirPath && !force) {
         return;
       }
-      activeRemoteLoadingRef.current = dirPath;
 
       const cacheTarget =
         activeProtocol === 'ftp'
@@ -797,7 +810,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       }
       const cached = remoteDirCache.get(cacheKey);
 
-      // Instantly serve cached directory if available and not forced
+      // Instantly serve cached directory if available and not forced (before setting loading lock)
       if (cached && !force) {
         setFiles(cached.items);
         setCurrentPath(dirPath);
@@ -806,6 +819,9 @@ export const FileManager: React.FC<FileManagerProps> = ({
           return;
         }
       }
+
+      activeRemoteLoadingRef.current = dirPath;
+      const reqId = ++remoteLoadReqIdRef.current;
 
       setLoading(!cached);
       setErrorMessage(null);
@@ -817,11 +833,15 @@ export const FileManager: React.FC<FileManagerProps> = ({
           protocol: activeProtocol,
           force,
         });
-        remoteDirCache.set(cacheKey, { items: res.items, timestamp: Date.now() });
+        if (reqId !== remoteLoadReqIdRef.current) return;
+        if (res.items.length > 0 || (res.current_path && res.current_path !== '~')) {
+          remoteDirCache.set(cacheKey, { items: res.items, timestamp: Date.now() });
+        }
         setFiles(res.items);
-        setCurrentPath(res.current_path);
-        setPathInput(res.current_path);
+        setCurrentPath(res.current_path || dirPath);
+        setPathInput(res.current_path || dirPath);
       } catch (err: any) {
+        if (reqId !== remoteLoadReqIdRef.current) return;
         const msg = typeof err === 'string' ? err : err?.message || String(err);
         const isPermissionOrNotFound =
           msg.toLowerCase().includes('permission denied') ||
@@ -829,13 +849,16 @@ export const FileManager: React.FC<FileManagerProps> = ({
           msg.toLowerCase().includes('cannot find the path');
         if (dirPath !== '~' && isPermissionOrNotFound) {
           // Auto fallback to home directory "~"
+          activeRemoteLoadingRef.current = null;
           loadRemoteDirectory('~', true, override);
           return;
         }
         setErrorMessage(msg);
       } finally {
-        activeRemoteLoadingRef.current = null;
-        setLoading(false);
+        if (reqId === remoteLoadReqIdRef.current) {
+          activeRemoteLoadingRef.current = null;
+          setLoading(false);
+        }
       }
     },
     [session, buildBackendSession, protocol, ftpConfig, sftpConfig, t]
@@ -919,6 +942,28 @@ export const FileManager: React.FC<FileManagerProps> = ({
       }
     }
   }, [isOpen, protocol, isDualPane]);
+
+  // Auto-recover SFTP directory listing once SSH finishes connecting or interactive login credentials arrive
+  useEffect(() => {
+    if (!isOpen || protocol !== 'sftp' || !session || session.type !== 'ssh') return;
+    if (session.connectionStatus !== 'connected') return;
+    const sig = `${session.id}|${session.connectionStatus}|${session.user || ''}|${session.password ? '1' : '0'}|${session.keyPath || ''}`;
+    if (prevConnSignatureRef.current !== sig) {
+      prevConnSignatureRef.current = sig;
+      activeRemoteLoadingRef.current = null;
+      remoteDirCache.clear();
+      loadRemoteDirectory(currentPathRef.current || '~', true);
+    }
+  }, [
+    isOpen,
+    protocol,
+    session?.id,
+    session?.connectionStatus,
+    session?.user,
+    session?.password,
+    session?.keyPath,
+    loadRemoteDirectory,
+  ]);
 
   // Follow terminal directory if enabled (skip overwriting switch storage paths like flash:/)
   useEffect(() => {
@@ -1141,8 +1186,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
   };
 
   const handleRemoteRefresh = () => {
+    activeRemoteLoadingRef.current = null;
     remoteDirCache.clear();
-    loadRemoteDirectory(currentPathRef.current, true);
+    const target = currentPathRef.current?.trim() || '~';
+    loadRemoteDirectory(target, true);
   };
 
   const handleLocalRefresh = () => {
@@ -3443,6 +3490,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
                   <span className="whitespace-pre-wrap">{errorMessage}</span>
                 </div>
                 <div className="flex items-center flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRemoteRefresh}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                    <span>{t('refresh')}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {

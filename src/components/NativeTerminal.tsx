@@ -8,6 +8,7 @@ import { Session, TotpEntrySummary } from '../types';
 import { useTheme, getActiveTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 import { TerminalContextMenu } from './TerminalContextMenu';
+import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
 import { detectTotpChallenge } from '../utils/totpDetector';
 import { generateSingleTotpCode, listTotpEntries } from '../utils/vault';
@@ -16,6 +17,7 @@ import { Upload, Download, X, KeyRound, Send } from 'lucide-react';
 interface NativeTerminalProps {
   session: Session;
   isActive: boolean;
+  isViewSelected?: boolean;
   onUpdateSessionStatus?: (status: 'connected' | 'error' | 'disconnected') => void;
   onUpdateSessionCredentials?: (user?: string, pass?: string) => void;
   onOpenSettings?: () => void;
@@ -27,6 +29,7 @@ interface NativeTerminalProps {
 export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   session,
   isActive,
+  isViewSelected = true,
   onUpdateSessionStatus,
   onUpdateSessionCredentials,
   onSplitScreen,
@@ -527,6 +530,38 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
     };
   }, [session.id, session.connectNonce]);
 
+  // Support snippet/pinned-bar command execution & insertion when Native mode is selected
+  const isViewSelectedRef = useRef(isViewSelected);
+  isViewSelectedRef.current = isViewSelected;
+
+  useEffect(() => {
+    const onBroadcast = (e: Event) => {
+      if (!isViewSelectedRef.current || !isStartedRef.current) return;
+      const customEv = e as CustomEvent<{ commandsBySessionId?: Record<string, string> }>;
+      const cmdForThisSession = customEv.detail?.commandsBySessionId?.[session.id];
+      if (cmdForThisSession !== undefined && cmdForThisSession.length > 0) {
+        invoke('write_pty', { id: ptyIdRef.current, data: `${cmdForThisSession}\r` }).catch(() => {});
+        termRef.current?.focus();
+      }
+    };
+    const onInsert = (e: Event) => {
+      if (!isViewSelectedRef.current || !isStartedRef.current) return;
+      const customEv = e as CustomEvent<{ targetSessionId?: string; command?: string }>;
+      if (customEv.detail?.command !== undefined) {
+        if (!customEv.detail.targetSessionId || customEv.detail.targetSessionId === session.id) {
+          invoke('write_pty', { id: ptyIdRef.current, data: customEv.detail.command }).catch(() => {});
+          termRef.current?.focus();
+        }
+      }
+    };
+    window.addEventListener('aiterminal-broadcast-command', onBroadcast);
+    window.addEventListener('aiterminal-insert-command', onInsert);
+    return () => {
+      window.removeEventListener('aiterminal-broadcast-command', onBroadcast);
+      window.removeEventListener('aiterminal-insert-command', onInsert);
+    };
+  }, [session.id]);
+
   const handleManualReconnect = () => {
     if (!termRef.current) return;
     termRef.current.clear();
@@ -558,9 +593,12 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       {/* Terminal Viewport */}
       <div
         ref={hostRef}
-        className="w-full h-full flex-1 overflow-hidden px-2 py-1"
+        className="w-full flex-1 min-h-0 overflow-hidden px-2 py-1"
         onClick={() => termRef.current?.focus()}
       />
+
+      {/* Pinned quick-command bar (single-pane mode) */}
+      {!isSplitMode && <PinnedSnippetsBar targetSessionId={session.id} />}
 
       {/* Floating ZMODEM Transfer Status Card */}
       {zmodemState && (

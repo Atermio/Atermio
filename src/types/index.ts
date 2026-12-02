@@ -277,6 +277,7 @@ export interface AiChatResponse {
 
 export interface AiConfig {
   enabled: boolean;
+  providerId?: string; // Selected provider channel preset ID (e.g. 'deepseek', 'qwen', 'openai', 'custom')
   apiKey: string;
   baseUrl: string;
   model: string;

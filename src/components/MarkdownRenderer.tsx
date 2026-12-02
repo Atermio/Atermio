@@ -14,8 +14,9 @@ type AlignType = 'left' | 'center' | 'right';
  * Renders inline GitHub-Flavored Markdown tokens (inline code, bold, italic, strikethrough, links)
  * into pure React elements (100% XSS-safe, never uses dangerouslySetInnerHTML).
  */
-export function renderInlineMarkdown(text: string, keyPrefix = 'in'): React.ReactNode[] {
+export function renderInlineMarkdown(text: string, keyPrefix = 'in', depth = 0): React.ReactNode[] {
   if (!text) return [];
+  if (depth >= 6) return [text];
   const nodes: React.ReactNode[] = [];
   // Combined inline GFM tokenizer:
   // 1: `inline code`
@@ -59,7 +60,7 @@ export function renderInlineMarkdown(text: string, keyPrefix = 'in'): React.Reac
           rel="noopener noreferrer"
           className="inline-flex items-center gap-0.5 text-sky-400 hover:text-sky-300 underline underline-offset-2 break-all"
         >
-          <span>{renderInlineMarkdown(match[2], `${k}-lbl`)}</span>
+          <span>{renderInlineMarkdown(match[2], `${k}-lbl`, depth + 1)}</span>
           <ExternalLink className="w-2.5 h-2.5 inline shrink-0" />
         </a>
       );
@@ -67,7 +68,7 @@ export function renderInlineMarkdown(text: string, keyPrefix = 'in'): React.Reac
       // ***bold italic***
       nodes.push(
         <strong key={k} className="font-semibold italic text-white">
-          {renderInlineMarkdown(match[4].trim(), `${k}-bi`)}
+          {renderInlineMarkdown(match[4].trim(), `${k}-bi`, depth + 1)}
         </strong>
       );
     } else if (match[5] !== undefined || match[6] !== undefined) {
@@ -75,21 +76,21 @@ export function renderInlineMarkdown(text: string, keyPrefix = 'in'): React.Reac
       const inner = (match[5] ?? match[6] ?? '').trim();
       nodes.push(
         <strong key={k} className="font-semibold text-white">
-          {renderInlineMarkdown(inner, `${k}-b`)}
+          {renderInlineMarkdown(inner, `${k}-b`, depth + 1)}
         </strong>
       );
     } else if (match[7] !== undefined) {
       // ~~strikethrough~~
       nodes.push(
         <del key={k} className="text-slate-500 line-through">
-          {renderInlineMarkdown(match[7], `${k}-s`)}
+          {renderInlineMarkdown(match[7], `${k}-s`, depth + 1)}
         </del>
       );
     } else if (match[8] !== undefined) {
       // *italic*
       nodes.push(
         <em key={k} className="italic text-slate-200">
-          {renderInlineMarkdown(match[8], `${k}-i`)}
+          {renderInlineMarkdown(match[8], `${k}-i`, depth + 1)}
         </em>
       );
     }
@@ -161,6 +162,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   let codeBlockIdx = 0;
 
   while (i < lines.length) {
+    const loopStartIdx = i;
     const line = lines[i];
     const trimmed = line.trim();
 
@@ -416,7 +418,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
           }
           break;
         }
-        if (curTrim.startsWith('```') || curTrim.startsWith('#') || isHorizontalRule(curTrim)) {
+        if (curTrim.startsWith('```') || /^#{1,6}\s+.+/.test(curTrim) || isHorizontalRule(curTrim)) {
           break;
         }
         const u = curLine.match(/^(\s*)[-*+]\s+(.*)$/);
@@ -488,7 +490,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       if (
         !pt ||
         pt.startsWith('```') ||
-        pt.startsWith('#') ||
+        /^#{1,6}\s+.+/.test(pt) ||
         pt.startsWith('>') ||
         isHorizontalRule(pt) ||
         /^(\s*)[-*+]\s+/.test(pl) ||
@@ -498,6 +500,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         break;
       }
       paraLines.push(pt);
+      i++;
+    }
+
+    // Ironclad forward-progress guard: never allow an infinite loop on partial/unusual streaming lines
+    if (i === loopStartIdx) {
+      paraLines.push(trimmed);
       i++;
     }
 

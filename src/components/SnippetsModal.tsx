@@ -27,8 +27,21 @@ import {
   Loader2,
   CheckCircle2,
   AlertCircle,
+  Pin,
+  PinOff,
+  Pencil,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
+import {
+  DEFAULT_SNIPPETS,
+  getAllSnippets,
+  localizeSnippet,
+  getPinnedSnippetIds,
+  togglePinnedSnippet,
+  unpinSnippet,
+  renameSnippet,
+  PINNED_SNIPPETS_UPDATED_EVENT,
+} from '../utils/pinnedSnippets';
 import {
   BUILTIN_LINUX_TEMPLATE_COUNT,
   BUILTIN_SWITCH_TEMPLATE_COUNT,
@@ -59,166 +72,6 @@ interface SnippetsModalProps {
 }
 
 const BUILTIN_CATEGORIES = ['系统监控', '磁盘文件', '网络排查', '容器服务', '系统管理', '安全审计', '自定义'];
-
-const DEFAULT_SNIPPETS: Snippet[] = [
-  {
-    id: 'sys-cpu-top',
-    title: 'CPU 占用 Top 10 进程',
-    category: '系统监控',
-    command: 'ps aux --sort=-%cpu | head -n 11',
-    description: '按 CPU 占用降序排列显示最消耗 CPU 的进程及 PID',
-  },
-  {
-    id: 'sys-mem-top',
-    title: '内存占用 Top 10 进程',
-    category: '系统监控',
-    command: 'ps aux --sort=-%mem | head -n 11',
-    description: '按物理内存占用降序排列查看高内存消耗进程',
-  },
-  {
-    id: 'sys-mem-free',
-    title: '内存与缓存空间分布',
-    category: '系统监控',
-    command: 'free -h',
-    description: '以易读的单位展示物理内存与 Swap 分区空闲率',
-  },
-  {
-    id: 'disk-df',
-    title: '磁盘分区剩余空间',
-    category: '磁盘文件',
-    command: 'df -h',
-    description: '查看所有挂载磁盘卷的容量与百分比使用率',
-  },
-  {
-    id: 'disk-large-files',
-    title: '扫描当前目录 >100MB 大文件',
-    category: '磁盘文件',
-    command: 'find . -type f -size +100M -exec ls -lh {} + 2>/dev/null',
-    description: '排查当前目录及其子目录下占用超过 100M 的文件',
-  },
-  {
-    id: 'disk-dir-size',
-    title: '当前目录文件夹大小排行',
-    category: '磁盘文件',
-    command: 'du -sh * 2>/dev/null | sort -hr | head -n 10',
-    description: '查看当前目录下各个子文件夹占用的空间大小',
-  },
-  {
-    id: 'net-ports',
-    title: '监听中的端口与进程',
-    category: '网络排查',
-    command: 'ss -tulpn',
-    description: '查看当前服务器正在监听的所有 TCP/UDP 端口及对应进程',
-  },
-  {
-    id: 'net-tcp-states',
-    title: 'TCP 网络连接状态统计',
-    category: '网络排查',
-    command: "netstat -ant 2>/dev/null | awk '{print $6}' | sort | uniq -c | sort -n",
-    description: '汇总 ESTABLISHED, TIME_WAIT, LISTEN 等连接分布',
-  },
-  {
-    id: 'docker-ps',
-    title: 'Docker 容器状态一览',
-    category: '容器服务',
-    command: 'docker ps -a',
-    description: '列出所有已创建的 Docker 容器及其退出状态',
-  },
-  {
-    id: 'docker-stats',
-    title: 'Docker 容器实时资源统计',
-    category: '容器服务',
-    command: 'docker stats --no-stream',
-    description: '获取当前所有运行中容器的 CPU、内存、网络 IO 快照',
-  },
-  {
-    id: 'service-failed',
-    title: '查看启动失败的系统服务',
-    category: '系统管理',
-    command: 'systemctl --failed',
-    description: '列出 systemd 中处于 failed 状态的后台服务',
-  },
-  {
-    id: 'service-error-log',
-    title: '内核与系统错误日志跟踪',
-    category: '系统管理',
-    command: 'journalctl -p 3 -xb',
-    description: '查看本次开机启动周期内所有 Error 级别以上的系统日志',
-  },
-  {
-    id: 'sec-failed-login',
-    title: 'SSH 失败登录 IP 统计排行',
-    category: '安全审计',
-    command: "grep 'Failed password' /var/log/auth.log 2>/dev/null | awk '{print $(NF-3)}' | sort | uniq -c | sort -nr | head -n 10",
-    description: '排查暴力破解攻击源 IP 频次及近期恶意尝试',
-  },
-  {
-    id: 'sec-logged-users',
-    title: '当前在线登录用户会话',
-    category: '安全审计',
-    command: 'w',
-    description: '查看当前登录系统的所有用户、来源 IP 与执行命令',
-  },
-];
-
-const SNIPPET_I18N: Record<string, { title: { en: string; zh: string }; desc: { en: string; zh: string } }> = {
-  'sys-cpu-top': {
-    title: { zh: 'CPU 占用 Top 10 进程', en: 'Top 10 CPU Consuming Processes' },
-    desc: { zh: '按 CPU 占用降序排列显示最消耗 CPU 的进程及 PID', en: 'Sort processes by CPU usage descending' },
-  },
-  'sys-mem-top': {
-    title: { zh: '内存占用 Top 10 进程', en: 'Top 10 Memory Consuming Processes' },
-    desc: { zh: '按物理内存占用降序排列查看高内存消耗进程', en: 'Sort processes by memory usage descending' },
-  },
-  'sys-mem-free': {
-    title: { zh: '内存与缓存空间分布', en: 'Memory & Swap Distribution' },
-    desc: { zh: '以易读的单位展示物理内存与 Swap 分区空闲率', en: 'Display RAM and Swap usage in human-readable units' },
-  },
-  'disk-df': {
-    title: { zh: '磁盘分区剩余空间', en: 'Disk Partition Usage' },
-    desc: { zh: '查看所有挂载磁盘卷的容量与百分比使用率', en: 'Display all mounted filesystems and free space' },
-  },
-  'disk-large-files': {
-    title: { zh: '扫描当前目录 >100MB 大文件', en: 'Find Files >100MB in Current Dir' },
-    desc: { zh: '排查当前目录及其子目录下占用超过 100M 的文件', en: 'Search files larger than 100MB in current tree' },
-  },
-  'disk-dir-size': {
-    title: { zh: '当前目录文件夹大小排行', en: 'Directory Size Ranking' },
-    desc: { zh: '查看当前目录下各个子文件夹占用的空间大小', en: 'Top 10 largest subdirectories in current path' },
-  },
-  'net-ports': {
-    title: { zh: '监听中的端口与进程', en: 'Listening Ports & Processes' },
-    desc: { zh: '查看当前服务器正在监听的所有 TCP/UDP 端口及对应进程', en: 'List all listening TCP/UDP ports and sockets' },
-  },
-  'net-tcp-states': {
-    title: { zh: 'TCP 网络连接状态统计', en: 'TCP Connection States Summary' },
-    desc: { zh: '汇总 ESTABLISHED, TIME_WAIT, LISTEN 等连接分布', en: 'Count network connections grouped by state' },
-  },
-  'docker-ps': {
-    title: { zh: 'Docker 容器状态一览', en: 'Docker Containers Status' },
-    desc: { zh: '列出所有已创建的 Docker 容器及其退出状态', en: 'List all Docker containers including stopped ones' },
-  },
-  'docker-stats': {
-    title: { zh: 'Docker 容器实时资源统计', en: 'Docker Container Resource Stats' },
-    desc: { zh: '获取当前所有运行中容器的 CPU、内存、网络 IO 快照', en: 'One-off snapshot of CPU and memory usage of containers' },
-  },
-  'service-failed': {
-    title: { zh: '查看启动失败的系统服务', en: 'Failed Systemd Services' },
-    desc: { zh: '列出 systemd 中处于 failed 状态的后台服务', en: 'Show all units in failed state' },
-  },
-  'service-error-log': {
-    title: { zh: '内核与系统错误日志跟踪', en: 'Kernel & System Error Logs' },
-    desc: { zh: '查看本次开机启动周期内所有 Error 级别以上的系统日志', en: 'Inspect system journal for error-level logs since boot' },
-  },
-  'sec-failed-login': {
-    title: { zh: 'SSH 失败登录 IP 统计排行', en: 'Failed SSH Login IP Ranking' },
-    desc: { zh: '排查暴力破解攻击源 IP 频次及近期恶意尝试', en: 'Top brute-force attacking IPs from auth logs' },
-  },
-  'sec-logged-users': {
-    title: { zh: '当前在线登录用户会话', en: 'Active Logged-in User Sessions' },
-    desc: { zh: '查看当前登录系统的所有用户、来源 IP 与执行命令', en: 'Display users currently on the machine and their processes' },
-  },
-};
 
 const getCategoryIcon = (cat: string) => {
   switch (cat) {
@@ -277,6 +130,10 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<string>('全部');
   const [searchTerm, setSearchTerm] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => getPinnedSnippetIds());
+  const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
+  const [editingTitleValue, setEditingTitleValue] = useState('');
+  const [, setTitleSyncTick] = useState(0);
 
   // Custom snippet form state
   const [isAddingCustom, setIsAddingCustom] = useState(false);
@@ -305,9 +162,22 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    setSnippets(getAllSnippets());
     setGhostPacks(getGhostCommandPacks());
     setSharedHistoryCount(getSharedGhostHistory(false).length + getSharedGhostHistory(true).length);
+    setPinnedIds(getPinnedSnippetIds());
+    setEditingTitleId(null);
   }, [isOpen]);
+
+  useEffect(() => {
+    const syncPinned = () => {
+      setSnippets(getAllSnippets());
+      setPinnedIds(getPinnedSnippetIds());
+      setTitleSyncTick((n) => n + 1);
+    };
+    window.addEventListener(PINNED_SNIPPETS_UPDATED_EVENT, syncPinned);
+    return () => window.removeEventListener(PINNED_SNIPPETS_UPDATED_EVENT, syncPinned);
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -339,16 +209,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     }
   };
 
-  const localizedSnippet = (s: Snippet) => {
-    const meta = SNIPPET_I18N[s.id];
-    if (!meta) return s;
-    const isEn = lang === 'en-US';
-    return {
-      ...s,
-      title: isEn ? meta.title.en : meta.title.zh,
-      description: isEn ? meta.desc.en : meta.desc.zh,
-    };
-  };
+  const localizedSnippet = (s: Snippet) => localizeSnippet(s, lang);
 
   const handleAddCategory = () => {
     const trimmed = newCategoryInput.trim();
@@ -426,11 +287,29 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     setIsAddingCustom(false);
   };
 
+  const handleTogglePin = (id: string) => {
+    const { pinnedIds: next } = togglePinnedSnippet(id);
+    setPinnedIds(next);
+  };
+
+  const handleStartRename = (item: Snippet) => {
+    setEditingTitleId(item.id);
+    setEditingTitleValue(localizedSnippet(item).title);
+  };
+
+  const handleCommitRename = (id: string) => {
+    renameSnippet(id, editingTitleValue);
+    setSnippets(getAllSnippets());
+    setEditingTitleId(null);
+    setTitleSyncTick((n) => n + 1);
+  };
+
   const handleDeleteCustom = (id: string) => {
     const updated = snippets.filter((s) => s.id !== id);
     setSnippets(updated);
     const customOnly = updated.filter((s) => s.id.startsWith('custom-'));
     localStorage.setItem('aiterminal_snippets', JSON.stringify(customOnly));
+    setPinnedIds(unpinSnippet(id));
     window.dispatchEvent(new CustomEvent(GHOST_SOURCES_UPDATED_EVENT));
   };
 
@@ -1202,9 +1081,61 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-semibold text-slate-200 text-xs">
-                            {localizedSnippet(item).title}
-                          </span>
+                          {editingTitleId === item.id ? (
+                            <div className="flex items-center gap-1 flex-1 min-w-[160px] max-w-xs">
+                              <input
+                                type="text"
+                                value={editingTitleValue}
+                                onChange={(e) => setEditingTitleValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    handleCommitRename(item.id);
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    setEditingTitleId(null);
+                                  }
+                                }}
+                                placeholder={t('pinned_rename_placeholder')}
+                                autoFocus
+                                className="flex-1 min-w-0 bg-[#080d1a] border border-indigo-500/70 rounded px-2 py-0.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleCommitRename(item.id)}
+                                className="p-1 rounded text-emerald-400 hover:bg-emerald-950/60 cursor-pointer"
+                                title={t('snippets_rename_save')}
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingTitleId(null)}
+                                className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer"
+                                title={t('snippets_rename_cancel')}
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <span
+                                className="font-semibold text-slate-200 text-xs cursor-text"
+                                onDoubleClick={() => handleStartRename(item)}
+                                title={t('snippets_rename_tip')}
+                              >
+                                {localizedSnippet(item).title}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleStartRename(item)}
+                                className="p-0.5 rounded text-slate-500 hover:text-indigo-300 hover:bg-slate-800/80 opacity-60 group-hover:opacity-100 transition-opacity cursor-pointer"
+                                title={t('snippets_rename_tip')}
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
                           <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-800/90 text-indigo-300 border border-indigo-500/25 font-medium">
                             {categoryLabel(item.category)}
                           </span>
@@ -1218,6 +1149,28 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
 
                       {/* Action buttons */}
                       <div className="flex items-center gap-1.5 flex-shrink-0">
+                        {(() => {
+                          const isPinned = pinnedIds.includes(item.id);
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => handleTogglePin(item.id)}
+                              className={`flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer border ${
+                                isPinned
+                                  ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/50 hover:bg-rose-950/50 hover:text-rose-300 hover:border-rose-500/40'
+                                  : 'bg-slate-800/70 text-slate-400 border-slate-700/70 hover:text-indigo-300 hover:border-indigo-500/40 hover:bg-indigo-950/40'
+                              }`}
+                              title={isPinned ? t('snippets_unpin_tip') : t('snippets_pin_tip')}
+                            >
+                              {isPinned ? (
+                                <PinOff className="w-3 h-3" />
+                              ) : (
+                                <Pin className="w-3 h-3" />
+                              )}
+                              <span>{isPinned ? t('snippets_pinned') : t('snippets_pin')}</span>
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => handleCopyCommand(item.id, item.command)}
@@ -1281,11 +1234,17 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
 
         {/* Footer */}
         <div className="flex items-center justify-between px-6 py-3.5 border-t border-slate-800 flex-shrink-0 bg-[#070b14]/50 select-none">
-          <span className="text-xs text-slate-400 font-medium">
-            {lang === 'zh-CN'
-              ? `共 ${filteredSnippets.length} 个代码片段`
-              : `Total ${filteredSnippets.length} snippets`}
-          </span>
+          <div className="flex items-center gap-2.5">
+            <span className="text-xs text-slate-400 font-medium">
+              {t('snippets_total_prefix')} {filteredSnippets.length}
+            </span>
+            {pinnedIds.length > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/35 text-indigo-300 text-[11px] font-medium">
+                <Pin className="w-2.5 h-2.5" />
+                {t('snippets_pinned_count').replace('{count}', String(pinnedIds.length))}
+              </span>
+            )}
+          </div>
           <button
             onClick={onClose}
             className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors shadow-xs cursor-pointer"

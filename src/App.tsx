@@ -1,7 +1,7 @@
 import { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, SshConfigUpdatedEvent, ExternalLaunchRequest } from './types';
+import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, SshConfigUpdatedEvent, ExternalLaunchRequest, Snippet } from './types';
 import { Sidebar } from './components/Sidebar';
 import { TerminalView } from './components/TerminalView';
 import { UnifiedCommandBar } from './components/UnifiedCommandBar';
@@ -15,6 +15,7 @@ import { ImportModal } from './components/ImportModal';
 import { CloudSyncModal } from './components/CloudSyncModal';
 import { SessionLogsModal } from './components/SessionLogsModal';
 import { SnippetsModal } from './components/SnippetsModal';
+import { PinnedSnippetsBar } from './components/PinnedSnippetsBar';
 import { ToolboxModal } from './components/ToolboxModal';
 import { TotpVaultModal } from './components/TotpVaultModal';
 import { BastionModal } from './components/BastionModal';
@@ -58,6 +59,7 @@ import {
   Shield,
   Store,
   Video,
+  Pin,
 } from 'lucide-react';
 import {
   getSavedGroups,
@@ -73,7 +75,17 @@ import {
 } from './utils/sessionStorage';
 import { useI18n } from './utils/i18n';
 import { useTheme } from './utils/theme';
+import {
+  getPinnedSnippets,
+  isPinnedBarCollapsed,
+  setPinnedBarCollapsed,
+  unpinSnippet,
+  PINNED_SNIPPETS_UPDATED_EVENT,
+  OPEN_SNIPPETS_MODAL_EVENT,
+} from './utils/pinnedSnippets';
+import { GHOST_SOURCES_UPDATED_EVENT } from './utils/ghostTemplates';
 import { getInboundMcpConfig, getApprovalMode, getKbConfig } from './utils/aiEcosystem';
+import { upsertProviderProfile, resolveProviderId } from './utils/aiProviders';
 import { isPrivacyMaskingEnabled } from './utils/privacyMasker';
 import {
   applySshConfigHostsSync,
@@ -228,8 +240,19 @@ export function App() {
     };
   }, [handleExternalBastionLaunch]);
 
+  // Keep native system tray menu language synchronized with frontend UI language
+  useEffect(() => {
+    invoke('set_tray_language', { language: lang }).catch(() => {});
+  }, [lang]);
+
   // Sync Toolbox active server count on startup and live whenever AI or UI starts/stops a server
   useEffect(() => {
+    try {
+      const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
+      if (savedCloseToTray !== null) {
+        invoke('set_close_to_tray', { enabled: savedCloseToTray !== 'false' }).catch(() => {});
+      }
+    } catch {}
     let disposed = false;
     let unlisten: (() => void) | null = null;
     invoke<{ total_active: number }>('toolbox_get_summary')
@@ -257,6 +280,123 @@ export function App() {
       unlisten?.();
     };
   }, []);
+
+  // Pinned quick-command snippets bar state
+  const [pinnedSnippets, setPinnedSnippets] = useState<Snippet[]>(() => getPinnedSnippets());
+  const [pinnedBarCollapsed, setPinnedBarCollapsedState] = useState<boolean>(() => isPinnedBarCollapsed());
+
+  useEffect(() => {
+    const syncPinned = () => {
+      setPinnedSnippets(getPinnedSnippets());
+      setPinnedBarCollapsedState(isPinnedBarCollapsed());
+    };
+    const openSnippets = () => setIsSnippetsOpen(true);
+    window.addEventListener(PINNED_SNIPPETS_UPDATED_EVENT, syncPinned);
+    window.addEventListener(GHOST_SOURCES_UPDATED_EVENT, syncPinned);
+    window.addEventListener(OPEN_SNIPPETS_MODAL_EVENT, openSnippets);
+    window.addEventListener('storage', syncPinned);
+    return () => {
+      window.removeEventListener(PINNED_SNIPPETS_UPDATED_EVENT, syncPinned);
+      window.removeEventListener(GHOST_SOURCES_UPDATED_EVENT, syncPinned);
+      window.removeEventListener(OPEN_SNIPPETS_MODAL_EVENT, openSnippets);
+      window.removeEventListener('storage', syncPinned);
+    };
+  }, []);
+
+  // Global keyboard shortcuts for pinned quick commands:
+  // Alt + 1..9 -> run immediately on active terminal; Alt + Shift + 1..9 -> insert into input
+  useEffect(() => {
+    if (pinnedSnippets.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      if (!/^Digit[1-9]$/.test(e.code)) return;
+
+      const anyModalOpen =
+        isSnippetsOpen ||
+        isSettingsOpen ||
+        isNewSessionOpen ||
+        isShortcutsOpen ||
+        isAboutOpen ||
+        isUpdateOpen ||
+        isBackupOpen ||
+        isImportOpen ||
+        isCloudSyncOpen ||
+        isToolboxOpen ||
+        isTotpVaultOpen ||
+        isBastionOpen ||
+        isHubOpen ||
+        sessionLogsState.isOpen ||
+        diffModalState.isOpen;
+      if (anyModalOpen) return;
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName;
+        const isFormControl =
+          tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable;
+        const isTerminalControl =
+          activeEl.dataset.terminalInput === 'true' ||
+          activeEl.classList.contains('xterm-helper-textarea');
+        if (isFormControl && !isTerminalControl) return;
+      }
+
+      const slotIdx = parseInt(e.code.charAt(5), 10) - 1;
+      const snippet = pinnedSnippets[slotIdx];
+      if (!snippet || !activeSessionId) return;
+
+      const currentSession = activeSessions.find((s) => s.id === activeSessionId);
+      if (
+        !currentSession ||
+        currentSession.type === 'rdp' ||
+        currentSession.type === 'vnc' ||
+        currentSession.type === 'spice' ||
+        currentSession.type === 'x11'
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.shiftKey) {
+        window.dispatchEvent(
+          new CustomEvent('aiterminal-insert-command', {
+            detail: { command: snippet.command, targetSessionId: activeSessionId },
+          })
+        );
+      } else {
+        window.dispatchEvent(
+          new CustomEvent('aiterminal-broadcast-command', {
+            detail: {
+              commandsBySessionId: { [activeSessionId]: snippet.command },
+            },
+          })
+        );
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [
+    pinnedSnippets,
+    activeSessionId,
+    activeSessions,
+    isSnippetsOpen,
+    isSettingsOpen,
+    isNewSessionOpen,
+    isShortcutsOpen,
+    isAboutOpen,
+    isUpdateOpen,
+    isBackupOpen,
+    isImportOpen,
+    isCloudSyncOpen,
+    isToolboxOpen,
+    isTotpVaultOpen,
+    isBastionOpen,
+    isHubOpen,
+    sessionLogsState.isOpen,
+    diffModalState.isOpen,
+  ]);
 
   // File Manager state (Requirement 1 & 2: left sidebar default, bottom dock when showLocalFiles is true)
   const [isFileManagerOpen, setIsFileManagerOpen] = useState(false);
@@ -1168,12 +1308,20 @@ export function App() {
   });
 
   const handleSaveAiConfig = (newConfig: AiConfig) => {
-    setAiConfig(newConfig);
+    const resolvedPid = resolveProviderId(newConfig);
+    const enriched: AiConfig = { ...newConfig, providerId: resolvedPid };
+    setAiConfig(enriched);
     try {
-      localStorage.setItem('aiterminal_ai_config', JSON.stringify(newConfig));
+      localStorage.setItem('aiterminal_ai_config', JSON.stringify(enriched));
     } catch {
       // ignore
     }
+    upsertProviderProfile({
+      providerId: resolvedPid,
+      apiKey: enriched.apiKey,
+      baseUrl: enriched.baseUrl,
+      model: enriched.model,
+    });
   };
 
   // Open saved session as active tab (supports multi-open / multiple simultaneous connections)
@@ -2301,13 +2449,13 @@ export function App() {
           </div>
         </div>
 
-        {/* Right: X11 Server, Snippets, Toolbox, Split dropdown, Broadcast, and AI Copilot */}
-        <div className="flex items-center gap-2">
+        {/* Right: X11 Server, Snippets, Toolbox | Split dropdown, Broadcast | AI Copilot */}
+        <div className="flex items-center gap-1.5">
           {/* X11 (X Server) Display Workbench quick-launch button */}
           <button
             type="button"
             onClick={handleOpenX11Workbench}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] border transition-all cursor-pointer shadow-xs ${
+            className={`h-6 flex items-center gap-1.5 px-2.5 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer shadow-xs ${
               activeSessions.some((s) => s.type === 'x11' && s.id === activeSessionId)
                 ? 'bg-sky-600/25 text-sky-200 border-sky-500/55 font-medium'
                 : theme.isLight
@@ -2316,36 +2464,63 @@ export function App() {
             }`}
             title={t('x11_topbar_tip')}
           >
-            <AppWindow className="w-3.5 h-3.5 text-sky-400" />
+            <AppWindow className="w-3 h-3 text-sky-400 shrink-0" />
             <span className="font-medium">{t('x11_topbar_btn')}</span>
           </button>
 
-          {/* Ops Snippets button */}
-          <button
-            type="button"
-            onClick={() => setIsSnippetsOpen(true)}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] border transition-all cursor-pointer shadow-xs ${
+          {/* Unified Ops Snippets split button + Pinned quick-bar toggle */}
+          <div
+            className={`h-6 inline-flex items-stretch rounded border overflow-hidden shadow-xs transition-all shrink-0 ${
               theme.isLight
-                ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 hover:text-indigo-900'
-                : 'bg-indigo-950/40 text-indigo-300 border-indigo-700/50 hover:bg-indigo-900/60 hover:text-white'
+                ? 'bg-indigo-50 border-indigo-200'
+                : 'bg-indigo-950/40 border-indigo-700/50'
             }`}
-            title={t('snippets')}
           >
-            <FileCode className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="font-medium">{t('snippets')}</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setIsSnippetsOpen(true)}
+              className={`flex items-center gap-1.5 px-2.5 text-[11px] leading-none transition-colors cursor-pointer ${
+                theme.isLight
+                  ? 'text-indigo-700 hover:bg-indigo-100 hover:text-indigo-900'
+                  : 'text-indigo-300 hover:bg-indigo-900/60 hover:text-white'
+              }`}
+              title={t('snippets')}
+            >
+              <FileCode className="w-3 h-3 text-indigo-400 shrink-0" />
+              <span className="font-medium whitespace-nowrap">{t('snippets')}</span>
+            </button>
+            {pinnedSnippets.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setPinnedBarCollapsed(!pinnedBarCollapsed)}
+                className={`flex items-center gap-1 px-1.5 text-[11px] leading-none border-l transition-colors cursor-pointer ${
+                  theme.isLight
+                    ? !pinnedBarCollapsed
+                      ? 'border-indigo-200 bg-indigo-500/15 text-indigo-800 hover:bg-indigo-500/25'
+                      : 'border-indigo-200 text-indigo-500/70 hover:bg-indigo-100 hover:text-indigo-800'
+                    : !pinnedBarCollapsed
+                    ? 'border-indigo-700/50 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30'
+                    : 'border-indigo-700/50 text-indigo-400/60 hover:bg-indigo-900/60 hover:text-indigo-200'
+                }`}
+                title={t('pinned_bar_toggle_tip').replace('{count}', String(pinnedSnippets.length))}
+              >
+                <Pin className="w-2.5 h-2.5 shrink-0" />
+                <span className="font-mono text-[10px] leading-none">{pinnedSnippets.length}</span>
+              </button>
+            )}
+          </div>
 
           <button
             type="button"
             onClick={() => setIsToolboxOpen(true)}
-            className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
+            className={`h-6 flex items-center gap-1.5 px-2 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
               isToolboxOpen || toolboxActiveCount > 0
                 ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/50 font-medium shadow-xs'
                 : 'bg-[#0b0f19] text-cyan-300 border-cyan-500/35 hover:bg-cyan-500/15'
             }`}
             title={t('toolbox_btn_tip')}
           >
-            <Wrench className="w-3 h-3" />
+            <Wrench className="w-3 h-3 shrink-0" />
             <span>{t('toolbox_btn')}</span>
             {toolboxActiveCount > 0 && (
               <span className="inline-flex items-center gap-1 px-1 rounded-full bg-emerald-500/25 text-emerald-300 font-mono text-[10px]">
@@ -2355,12 +2530,18 @@ export function App() {
             )}
           </button>
 
+          <span
+            className={`w-px h-3.5 mx-0.5 shrink-0 ${
+              theme.isLight ? 'bg-slate-200' : 'bg-slate-800'
+            }`}
+          />
+
           {/* Split layout dropdown */}
           <div className="relative" ref={splitDropdownRef}>
             <button
               type="button"
               onClick={() => setIsSplitDropdownOpen((prev) => !prev)}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] border transition-all cursor-pointer ${
+              className={`h-6 flex items-center gap-1.5 px-2.5 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
                 splitLayout !== 'single'
                   ? 'bg-indigo-600/20 text-indigo-300 border-indigo-500/50 hover:bg-indigo-600/30 shadow-xs'
                   : 'bg-[#0b0f19] text-slate-300 border-slate-800 hover:text-white hover:bg-slate-800/70'
@@ -2476,28 +2657,34 @@ export function App() {
           <button
             type="button"
             onClick={() => setIsUnifiedCommandOpen((prev) => !prev)}
-            className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] border transition-all cursor-pointer ${
+            className={`h-6 flex items-center gap-1.5 px-2 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
               isUnifiedCommandOpen
                 ? 'bg-indigo-600 text-white border-indigo-500 font-medium shadow-xs'
                 : 'bg-[#0b0f19] text-indigo-300 border-indigo-500/40 hover:bg-indigo-500/15'
             }`}
             title={t('unified_bar')}
           >
-            <Layers className="w-3 h-3" />
+            <Layers className="w-3 h-3 shrink-0" />
             <span>{t('unified_bar')}</span>
           </button>
+
+          <span
+            className={`w-px h-3.5 mx-0.5 shrink-0 ${
+              theme.isLight ? 'bg-slate-200' : 'bg-slate-800'
+            }`}
+          />
 
           <button
             type="button"
             onClick={() => setIsCopilotOpen((prev) => !prev)}
-            className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded text-[11px] border transition-all cursor-pointer ${
+            className={`h-6 flex items-center gap-1.5 px-2.5 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
               isCopilotOpen
                 ? 'bg-gradient-to-r from-indigo-600 to-sky-600 text-white border-indigo-400 font-medium shadow-xs'
                 : 'bg-[#0b0f19] text-sky-300 border-sky-500/40 hover:bg-sky-500/15'
             }`}
             title={t('copilot_toggle_tip')}
           >
-            <Bot className="w-3.5 h-3.5" />
+            <Bot className="w-3.5 h-3.5 shrink-0" />
             <span>{t('copilot_toggle_btn')}</span>
           </button>
         </div>
@@ -3149,6 +3336,38 @@ export function App() {
               </>
             )}
           </div>
+
+          {/* Split-screen mode global single-row pinned snippets quick-command bar */}
+          {splitLayout !== 'single' && (
+            <PinnedSnippetsBar
+              targetSessionId={activeSessionId}
+              snippets={pinnedSnippets}
+              collapsed={pinnedBarCollapsed}
+              onExecuteCommand={(cmd) => {
+                if (!activeSessionId) return;
+                window.dispatchEvent(
+                  new CustomEvent('aiterminal-broadcast-command', {
+                    detail: {
+                      commandsBySessionId: { [activeSessionId]: cmd },
+                    },
+                  })
+                );
+              }}
+              onInsertCommand={(cmd) => {
+                if (!activeSessionId) return;
+                window.dispatchEvent(
+                  new CustomEvent('aiterminal-insert-command', {
+                    detail: { command: cmd, targetSessionId: activeSessionId },
+                  })
+                );
+              }}
+              onUnpin={(id) => {
+                unpinSnippet(id);
+              }}
+              onOpenSnippets={() => setIsSnippetsOpen(true)}
+              onCollapse={() => setPinnedBarCollapsed(true)}
+            />
+          )}
         </div>
 
         {/* Right-side Collapsible AI Ops Copilot Drawer */}
@@ -3158,6 +3377,7 @@ export function App() {
           activeSession={activeSessions.find((s) => s.id === activeSessionId) || activeSessions[0] || null}
           visiblePaneSnapshots={visiblePaneSnapshots}
           aiConfig={aiConfig}
+          onUpdateAiConfig={handleSaveAiConfig}
           onExecuteInTerminal={(cmd) => {
             window.dispatchEvent(
               new CustomEvent('aiterminal-broadcast-command', {

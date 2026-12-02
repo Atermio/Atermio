@@ -363,6 +363,15 @@ input[type="password"]::-ms-clear {
   box-shadow: 0 0 12px rgba(99, 102, 241, 0.85);
 }
 
+/* Hide scrollbars cleanly for compact single-row strips (e.g. pinned quick commands bar) */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 
 
 

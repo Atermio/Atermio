@@ -7,9 +7,10 @@ import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent, detectSubCliKind, detectSubCliEnvironmentLabel } from '../utils/aiIntent';
 import {
   suggestCommandFix,
-  computeGhostSuggestion,
+  computeGhostSuggestions,
   computeInlineTypoHint,
   CommandFixSuggestion,
+  GhostCandidate,
 } from '../utils/commandCorrector';
 import {
   getSharedGhostHistory,
@@ -26,10 +27,12 @@ import { InteractiveTerminal } from './InteractiveTerminal';
 import { TerminalFlowBlock } from './TerminalFlowBlock';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play, Paperclip, Wrench, Zap, X, BookOpen } from 'lucide-react';
+import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play, Paperclip, Wrench, Zap, X, BookOpen, History, Code2, Package, Eye, EyeOff } from 'lucide-react';
 import { RemoteStatusBar } from './RemoteStatusBar';
+import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
+import { extractPartialJsonString, extractPartialJsonStringArray } from '../utils/partialJsonStream';
 import { getSavedAiSkills, isAiToolsEnabled, setAiToolsEnabled, resolveSlashSkillFromInput, getLocalizedSkillText } from '../utils/aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
@@ -265,6 +268,7 @@ interface AgentStreamViewProps {
   session: Session;
   aiConfig: AiConfig;
   isActive?: boolean;
+  isViewSelected?: boolean;
   isAgentActive?: boolean;
   onSwitchToNativeMode?: () => void;
   onToggleAgent?: () => void;
@@ -282,6 +286,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   session,
   aiConfig,
   isActive = true,
+  isViewSelected = true,
   isAgentActive = true,
   onSwitchToNativeMode,
   onToggleAgent,
@@ -300,6 +305,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const [input, setInput] = useState<string>('');
   const [isAiThinking, setIsAiThinking] = useState<boolean>(false);
+  const [livePlanPreview, setLivePlanPreview] = useState<{
+    command: string;
+    explanation: string;
+  } | null>(null);
+  const [liveReviewPreview, setLiveReviewPreview] = useState<{
+    summary: string;
+    analysis: string[];
+    recommendation: string;
+  } | null>(null);
   const [liveAgentToolSteps, setLiveAgentToolSteps] = useState<
     Array<AgentToolStepSummary & { step_id: string }>
   >([]);
@@ -318,6 +332,34 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [kbEnabled, setKbEnabledState] = useState<boolean>(() => getKbConfig().enabled);
   const [savedSkills, setSavedSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
   const [skillsPopoverOpen, setSkillsPopoverOpen] = useState<boolean>(false);
+  const [slashPaletteDismissed, setSlashPaletteDismissed] = useState<boolean>(false);
+  const [slashMenuIdx, setSlashMenuIdx] = useState<number>(0);
+  const [slashPopoverPos, setSlashPopoverPos] = useState<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    width: number;
+  } | null>(null);
+  // Multi-source Ghost Autocomplete Candidate List state (strictly non-intrusive, zero history conflict)
+  const [ghostListAutoShow, setGhostListAutoShow] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('aiterminal_ghost_list_auto') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [ghostListDismissed, setGhostListDismissed] = useState<boolean>(false);
+  const [ghostListManualOpen, setGhostListManualOpen] = useState<boolean>(false);
+  const [ghostListIdx, setGhostListIdx] = useState<number>(-1);
+  const [isHistoryBrowsing, setIsHistoryBrowsing] = useState<boolean>(false);
+  const [isImeComposing, setIsImeComposing] = useState<boolean>(false);
+  const [ghostPopoverPos, setGhostPopoverPos] = useState<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    width: number;
+  } | null>(null);
+  const ghostListContainerRef = useRef<HTMLDivElement>(null);
   const skillsPopoverRef = useRef<HTMLDivElement>(null);
   const skillsBtnRef = useRef<HTMLButtonElement>(null);
   const attachFileInputRef = useRef<HTMLInputElement>(null);
@@ -815,6 +857,29 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     setLoginPromptStage('idle');
     loadNativeCommandHistory(null);
+
+    // Immediately hydrate real local shell CWD, username, and hostname so the initial prompt
+    // displays the actual working directory from frame 1 instead of a stale `~` placeholder.
+    let localCancelled = false;
+    invoke<{ cwd: string; user: string; hostname: string; home: string }>('get_local_shell_context')
+      .then((ctx) => {
+        if (localCancelled || !ctx) return;
+        if (ctx.cwd) {
+          currentCwdRef.current = ctx.cwd;
+          setCurrentCwd(ctx.cwd);
+        }
+        if (ctx.user) {
+          setRuntimeUser((prev) => prev || ctx.user);
+        }
+        if (ctx.hostname) {
+          setRemoteHostname((prev) => prev || ctx.hostname);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      localCancelled = true;
+    };
   }, [session.id, session.connectNonce]);
 
   // Global keyboard listener：
@@ -1115,7 +1180,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     const dirRaw = cwdOverride ?? currentCwd ?? '~';
-    const user = runtimeUser || session.user || (session.type === 'ssh' ? 'root' : 'baiyong');
+    const user = runtimeUser || session.user || (session.type === 'ssh' ? 'root' : 'user');
 
     if (session.type === 'ssh') {
       const rawHn = (hostOverride || remoteHostname || '').trim();
@@ -1223,6 +1288,47 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     })()
   );
 
+  // Detect interactive shell `read` statements (bare `read`, `read x`, `read -s x`, `read -p ...`)
+  // so bare/promptless `read` commands immediately unlock interactive stdin instead of deadlocking.
+  const detectInlineShellRead = useCallback((cmd?: string): {
+    isRead: boolean;
+    isSecret: boolean;
+    hasPromptFlag: boolean;
+  } => {
+    const raw = (cmd || '').trim();
+    if (!raw) return { isRead: false, isSecret: false, hasPromptFlag: false };
+    const segments = raw.split(/(?:[;\n]|&&|\|\|)/);
+    for (const seg of segments) {
+      const s = seg.trim();
+      if (!s || s.startsWith('#') || s.includes('|') || s.includes('<<<') || /\s</.test(s)) {
+        continue;
+      }
+      const tokens = s.split(/\s+/);
+      let i = 0;
+      while (i < tokens.length && (tokens[i] === 'builtin' || tokens[i] === 'command' || (/^[A-Za-z_]\w*=/.test(tokens[i])))) {
+        i++;
+      }
+      if (tokens[i] !== 'read') continue;
+      let isSecret = false;
+      let hasPromptFlag = false;
+      let hasZeroTimeout = false;
+      for (let j = i + 1; j < tokens.length; j++) {
+        const tok = tokens[j];
+        if (tok === '--') break;
+        if (!tok.startsWith('-') || tok.length < 2) break;
+        const flags = tok.slice(1);
+        if (flags.includes('s')) isSecret = true;
+        if (flags.includes('p')) hasPromptFlag = true;
+        if (flags.endsWith('t') && tokens[j + 1] === '0') hasZeroTimeout = true;
+        if (/[padinNtu]$/.test(flags)) j++;
+      }
+      if (!hasZeroTimeout) {
+        return { isRead: true, isSecret, hasPromptFlag };
+      }
+    }
+    return { isRead: false, isSecret: false, hasPromptFlag: false };
+  }, []);
+
   // Real-time detection of switch / command interactive confirmation or credential prompt
   // e.g. switch save -> [Y/N]:, vncpasswd -> Password: / Verify: / (y/n)?, ssh-keygen -> Enter file...:
   // Subshells manage their own dedicated prompt states (`isSubshellPasswordPrompt` / `subshellConfirmPrompt`),
@@ -1232,11 +1338,28 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const runningBlock = blocks.slice().reverse().find((b) => b.type === 'command_output' && b.data.status === 'running');
     if (!runningBlock || runningBlock.type !== 'command_output') return null;
     const rawOut = runningBlock.data.output || '';
-    // If output ends with '\n', user has already submitted their response and we are awaiting the next prompt/output
-    if (!rawOut || rawOut.endsWith('\n')) return null;
+    const readInfo =
+      session.type === 'ssh' && !isSwitch
+        ? detectInlineShellRead(runningBlock.data.command)
+        : { isRead: false, isSecret: false, hasPromptFlag: false };
+
+    // If output is empty or ends with '\n':
+    // - For bare/promptless `read` (e.g. `read`, `read x`, `read -s pwd`) or `echo "Enter:"; read x`,
+    //   immediately unlock interactive stdin so the command never deadlocks with a disabled input bar!
+    // - For regular commands, ending with '\n' means awaiting next output/prompt.
+    if (!rawOut || rawOut.endsWith('\n')) {
+      if (readInfo.isRead && (!readInfo.hasPromptFlag || rawOut.endsWith('\n'))) {
+        return { type: readInfo.isSecret ? ('password' as const) : ('text' as const), prompt: '' };
+      }
+      return null;
+    }
     const out = rawOut.trimEnd();
     const lastLine = out.split('\n').pop()?.trim() || '';
     const lower = lastLine.toLowerCase();
+
+    if (readInfo.isRead && readInfo.isSecret && lastLine && !lastLine.startsWith('%')) {
+      return { type: 'password' as const, prompt: lastLine };
+    }
 
     if (
       lower.includes('[y/n]') ||
@@ -1348,7 +1471,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     return null;
-  }, [isExecuting, activeSubshell, blocks]);
+  }, [isExecuting, activeSubshell, blocks, session.type, isSwitch, detectInlineShellRead]);
 
   const isInteractivePromptWaiting = Boolean(interactivePromptInfo);
 
@@ -1632,26 +1755,82 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     [isSwitch, ghostSourcesVersion]
   );
 
-  const ghostSuggestion = useMemo(() => {
+  // Sync Ghost Candidate List auto-show preference across split panes
+  useEffect(() => {
+    const syncPref = () => {
+      try {
+        setGhostListAutoShow(localStorage.getItem('aiterminal_ghost_list_auto') !== 'false');
+      } catch {
+        setGhostListAutoShow(true);
+      }
+    };
+    window.addEventListener('aiterminal_ghost_list_auto_changed', syncPref);
+    window.addEventListener('storage', syncPref);
+    return () => {
+      window.removeEventListener('aiterminal_ghost_list_auto_changed', syncPref);
+      window.removeEventListener('storage', syncPref);
+    };
+  }, []);
+
+  const toggleGhostListAutoShow = useCallback(() => {
+    setGhostListAutoShow((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('aiterminal_ghost_list_auto', next ? 'true' : 'false');
+        window.dispatchEvent(new CustomEvent('aiterminal_ghost_list_auto_changed'));
+      } catch {
+        // Ignore storage quota errors
+      }
+      if (!next) {
+        setGhostListManualOpen(false);
+        setGhostListIdx(-1);
+      }
+      return next;
+    });
+  }, []);
+
+  const activeSubCliKind = useMemo(
+    () =>
+      activeSubshell
+        ? detectSubCliKind(activeSubshell.command || '', activeSubshell.prompt || '')
+        : null,
+    [activeSubshell]
+  );
+
+  const ghostCandidates = useMemo<GhostCandidate[]>(() => {
     if (
       liveWillUseAi ||
+      isBusy ||
       isInputDisabled ||
+      isRemoteNotConnected ||
+      Boolean(activeInteractiveSession) ||
+      Boolean(activeSubCliKind) ||
+      isImeComposing ||
+      isHistoryBrowsing ||
       activeTabCandidates.length > 0 ||
       loginPromptStage !== 'idle' ||
+      isInteractivePasswordPrompt ||
       isSubshellPasswordPrompt ||
       Boolean(subshellConfirmPrompt) ||
       isInteractivePromptWaiting ||
       isPagerActive
     ) {
-      return null;
+      return [];
     }
-    return computeGhostSuggestion(input, historyRef.current, isSwitch, ghostExtraSources);
+    return computeGhostSuggestions(input, historyRef.current, isSwitch, ghostExtraSources, 12);
   }, [
     input,
     liveWillUseAi,
+    isBusy,
     isInputDisabled,
+    isRemoteNotConnected,
+    activeInteractiveSession,
+    activeSubCliKind,
+    isImeComposing,
+    isHistoryBrowsing,
     activeTabCandidates.length,
     loginPromptStage,
+    isInteractivePasswordPrompt,
     isSubshellPasswordPrompt,
     subshellConfirmPrompt,
     isInteractivePromptWaiting,
@@ -1661,12 +1840,27 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     blocks.length,
   ]);
 
+  const ghostSuggestion = useMemo<GhostCandidate | null>(() => {
+    if (ghostCandidates.length === 0) return null;
+    if (ghostListIdx >= 0 && ghostListIdx < ghostCandidates.length) {
+      const active = ghostCandidates[ghostListIdx];
+      return active.matchKind === 'prefix' ? active : null;
+    }
+    return ghostCandidates.find((c) => c.matchKind === 'prefix') || null;
+  }, [ghostCandidates, ghostListIdx]);
+
   const inlineTypoHint = useMemo(() => {
     if (
       liveWillUseAi ||
       ghostSuggestion ||
+      isBusy ||
       isInputDisabled ||
+      isRemoteNotConnected ||
+      Boolean(activeInteractiveSession) ||
+      Boolean(activeSubCliKind) ||
+      isImeComposing ||
       loginPromptStage !== 'idle' ||
+      isInteractivePasswordPrompt ||
       isSubshellPasswordPrompt ||
       Boolean(subshellConfirmPrompt) ||
       isInteractivePromptWaiting ||
@@ -1679,8 +1873,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     input,
     liveWillUseAi,
     ghostSuggestion,
+    isBusy,
     isInputDisabled,
+    isRemoteNotConnected,
+    activeInteractiveSession,
+    activeSubCliKind,
+    isImeComposing,
     loginPromptStage,
+    isInteractivePasswordPrompt,
     isSubshellPasswordPrompt,
     subshellConfirmPrompt,
     isInteractivePromptWaiting,
@@ -1875,6 +2075,257 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     }
   }, [selectedCandidateIndex, activeTabCandidates]);
+
+  // Smart `/` inline directive & AI skill palette (Agent mode only; zero conflict with `/ai` or Linux `/usr/...` paths)
+  const slashMenuItems = useMemo(() => {
+    if (
+      !isAgentActive ||
+      isInputDisabled ||
+      isBusy ||
+      loginPromptStage !== 'idle' ||
+      slashPaletteDismissed ||
+      activeTabCandidates.length > 0
+    ) {
+      return [];
+    }
+    // Only trigger when input begins with `/` and has no whitespace and no second `/` (so `/etc/...` never triggers)
+    if (!input.startsWith('/') || /\s/.test(input) || input.indexOf('/', 1) !== -1) {
+      return [];
+    }
+    const query = input.slice(1).toLowerCase();
+    const list: Array<{
+      id: string;
+      slash: string;
+      name: string;
+      desc: string;
+      scope?: string;
+      isBuiltinAi: boolean;
+    }> = [
+      {
+        id: '__builtin_ai__',
+        slash: '/ai',
+        name: 'AI Agent',
+        desc: t('slash_ai_desc'),
+        isBuiltinAi: true,
+      },
+      ...savedSkills
+        .filter((s) => s.enabled && s.slashCommand?.startsWith('/'))
+        .map((s) => {
+          const loc = getLocalizedSkillText(s, lang);
+          return {
+            id: s.id,
+            slash: s.slashCommand,
+            name: loc.name,
+            desc: loc.description,
+            scope: s.scope,
+            isBuiltinAi: false,
+          };
+        }),
+    ];
+
+    if (!query) return list;
+    return list.filter(
+      (item) =>
+        item.slash.slice(1).toLowerCase().includes(query) ||
+        item.name.toLowerCase().includes(query)
+    );
+  }, [
+    isAgentActive,
+    isInputDisabled,
+    isBusy,
+    loginPromptStage,
+    slashPaletteDismissed,
+    activeTabCandidates.length,
+    input,
+    savedSkills,
+    lang,
+    t,
+  ]);
+
+  useEffect(() => {
+    if (slashMenuItems.length === 0) {
+      setSlashMenuIdx(0);
+      setSlashPopoverPos(null);
+      return;
+    }
+    if (slashMenuIdx >= slashMenuItems.length) {
+      setSlashMenuIdx(0);
+    }
+
+    const updatePosition = () => {
+      const el = inputRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const popoverW = Math.min(460, window.innerWidth - 24);
+      const estimatedH = Math.min(244, 38 + slashMenuItems.length * 32);
+      const bottomSafeMargin = 62; // reserve space for pinned bar & status toolbar
+      const spaceBelow = window.innerHeight - rect.bottom - bottomSafeMargin;
+      const flipAbove = spaceBelow < estimatedH && rect.top > estimatedH + 40;
+      const left = Math.min(Math.max(12, rect.left), Math.max(12, window.innerWidth - popoverW - 12));
+      setSlashPopoverPos(
+        flipAbove
+          ? { left, bottom: Math.max(12, window.innerHeight - rect.top + 6), width: popoverW }
+          : { left, top: rect.bottom + 6, width: popoverW }
+      );
+    };
+
+    updatePosition();
+    const scrollEl = scrollContainerRef.current;
+    scrollEl?.addEventListener('scroll', updatePosition, { passive: true });
+    window.addEventListener('resize', updatePosition);
+    return () => {
+      scrollEl?.removeEventListener('scroll', updatePosition);
+      window.removeEventListener('resize', updatePosition);
+    };
+  }, [slashMenuItems.length, slashMenuIdx]);
+
+  const applySlashPaletteItem = useCallback((slashCmd: string) => {
+    const nextVal = `${slashCmd} `;
+    setInput(nextVal);
+    setSlashPaletteDismissed(false);
+    setSlashMenuIdx(0);
+    setTimeout(() => {
+      if (inputRef.current) {
+        inputRef.current.focus({ preventScroll: true });
+        inputRef.current.setSelectionRange(nextVal.length, nextVal.length);
+        setIsInputFocused(true);
+      }
+    }, 0);
+  }, []);
+
+  // Multi-source Ghost Candidate Popover visibility, floating coordinates, and acceptance
+  const showGhostList = useMemo(() => {
+    if (
+      !isInputFocused ||
+      isBusy ||
+      isInputDisabled ||
+      isRemoteNotConnected ||
+      Boolean(activeInteractiveSession) ||
+      Boolean(activeSubCliKind) ||
+      isImeComposing ||
+      Boolean(contextMenu) ||
+      isHistoryBrowsing ||
+      ghostListDismissed ||
+      loginPromptStage !== 'idle' ||
+      isInteractivePasswordPrompt ||
+      isSubshellPasswordPrompt ||
+      Boolean(subshellConfirmPrompt) ||
+      isInteractivePromptWaiting ||
+      isPagerActive ||
+      slashMenuItems.length > 0 ||
+      skillsPopoverOpen ||
+      activeTabCandidates.length > 0
+    ) {
+      return false;
+    }
+    if (ghostListManualOpen) {
+      return ghostCandidates.length >= 1;
+    }
+    return ghostListAutoShow && ghostCandidates.length >= 2;
+  }, [
+    isInputFocused,
+    isBusy,
+    isInputDisabled,
+    isRemoteNotConnected,
+    activeInteractiveSession,
+    activeSubCliKind,
+    isImeComposing,
+    contextMenu,
+    isHistoryBrowsing,
+    ghostListDismissed,
+    loginPromptStage,
+    isInteractivePasswordPrompt,
+    isSubshellPasswordPrompt,
+    subshellConfirmPrompt,
+    isInteractivePromptWaiting,
+    isPagerActive,
+    slashMenuItems.length,
+    skillsPopoverOpen,
+    activeTabCandidates.length,
+    ghostListManualOpen,
+    ghostListAutoShow,
+    ghostCandidates.length,
+  ]);
+
+  // Clamp or reset active keyboard selection when candidate count shrinks or popover closes
+  useEffect(() => {
+    if (!showGhostList) {
+      setGhostListIdx(-1);
+      setGhostPopoverPos(null);
+      return;
+    }
+    if (ghostListIdx >= ghostCandidates.length) {
+      setGhostListIdx(ghostCandidates.length - 1);
+    }
+
+    const updatePosition = () => {
+      const el = inputRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const popoverW = Math.min(540, window.innerWidth - 24);
+      const visibleRows = Math.min(ghostCandidates.length, 6.5);
+      const estimatedH = Math.min(228, 28 + Math.ceil(visibleRows * 28));
+      const bottomSafeMargin = 62; // reserve space for pinned bar & status toolbar
+      const spaceBelow = window.innerHeight - rect.bottom - bottomSafeMargin;
+      const flipAbove = spaceBelow < estimatedH && rect.top > estimatedH + 40;
+      const left = Math.min(Math.max(12, rect.left), Math.max(12, window.innerWidth - popoverW - 12));
+      setGhostPopoverPos(
+        flipAbove
+          ? { left, bottom: Math.max(12, window.innerHeight - rect.top + 5), width: popoverW }
+          : { left, top: rect.bottom + 5, width: popoverW }
+      );
+    };
+
+    updatePosition();
+    const scrollEl = scrollContainerRef.current;
+    scrollEl?.addEventListener('scroll', updatePosition, { passive: true });
+    window.addEventListener('resize', updatePosition);
+    return () => {
+      scrollEl?.removeEventListener('scroll', updatePosition);
+      window.removeEventListener('resize', updatePosition);
+    };
+  }, [showGhostList, ghostCandidates.length, ghostListIdx]);
+
+  // Keep keyboard-selected ghost candidate scrolled into view
+  useEffect(() => {
+    if (showGhostList && ghostListIdx >= 0 && ghostListContainerRef.current) {
+      const activeEl = ghostListContainerRef.current.querySelector(
+        `[data-ghost-idx="${ghostListIdx}"]`
+      ) as HTMLElement | null;
+      activeEl?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [showGhostList, ghostListIdx]);
+
+  // Fill a chosen Ghost candidate into input without blind-executing; auto-selects first `<placeholder>` if present
+  const applyGhostCandidate = useCallback((candidate: GhostCandidate) => {
+    const nextVal = candidate.fullText;
+    setInput(nextVal);
+    setGhostListIdx(-1);
+    setGhostListDismissed(true);
+    setGhostListManualOpen(false);
+    setIsHistoryBrowsing(false);
+    historyIndexRef.current = historyRef.current.length;
+    setTimeout(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      setIsInputFocused(true);
+      const placeholderMatch = nextVal.match(/<[a-zA-Z0-9_.\-\/|]+>/);
+      if (placeholderMatch && placeholderMatch.index !== undefined) {
+        el.setSelectionRange(
+          placeholderMatch.index,
+          placeholderMatch.index + placeholderMatch[0].length
+        );
+      } else {
+        const len = nextVal.length;
+        el.setSelectionRange(len, len);
+      }
+      if (el.tagName === 'TEXTAREA') {
+        el.style.height = 'auto';
+        el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
+      }
+    }, 0);
+  }, []);
 
   // Ensure viewport scrolls to bottom and input is focused when execution or AI thinking finishes
   useEffect(() => {
@@ -3362,11 +3813,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     };
   }, [session.id, session.type, t]);
 
-  // Unified trigger for AI execution review
+  // Unified trigger for AI execution review (with incremental SSE streaming preview)
   const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string) => {
     setIsAiReviewing(true);
+    setLiveReviewPreview(null);
     const reviewToken = ++aiOperationTokenRef.current;
+    const reviewReqId = `rev-${session.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     scrollToBottom(true);
+
+    let unlistenDelta: (() => void) | null = null;
+    let streamRafId: number | null = null;
     try {
       const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
       const goalToSend = masker ? masker.mask(goal || cmd) : (goal || cmd);
@@ -3375,7 +3831,37 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const terminalContext = buildTerminalContextForAi();
       const contextToSend = masker ? masker.mask(terminalContext) : terminalContext;
 
+      let rawBuf = '';
+      unlistenDelta = await listen<{ request_id?: string; delta?: string; reset?: boolean }>(
+        'ai-chat-stream-delta',
+        (ev) => {
+          const payload = ev.payload;
+          if (!payload || payload.request_id !== reviewReqId) return;
+          if (reviewToken !== aiOperationTokenRef.current) return;
+          if (payload.reset) rawBuf = '';
+          if (payload.delta) rawBuf += payload.delta;
+          if (streamRafId === null) {
+            streamRafId = requestAnimationFrame(() => {
+              streamRafId = null;
+              if (reviewToken !== aiOperationTokenRef.current) return;
+              const rawSummary = extractPartialJsonString(rawBuf, 'summary');
+              const rawAnalysis = extractPartialJsonStringArray(rawBuf, 'analysis');
+              const rawRec = extractPartialJsonString(rawBuf, 'recommendation');
+              if (rawSummary || rawAnalysis.length > 0 || rawRec) {
+                setLiveReviewPreview({
+                  summary: masker ? masker.restore(rawSummary) : rawSummary,
+                  analysis: masker ? rawAnalysis.map((a) => masker.restore(a)) : rawAnalysis,
+                  recommendation: masker ? masker.restore(rawRec) : rawRec,
+                });
+                scrollToBottom(true);
+              }
+            });
+          }
+        }
+      );
+
       const rawRev: ExecutionReview = await invoke('review_command_execution', {
+        requestId: reviewReqId,
         goal: goalToSend,
         command: cmdToSend,
         output: outToSend,
@@ -3415,7 +3901,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     } catch (revErr) {
       if (reviewToken === aiOperationTokenRef.current) console.error('Review error:', revErr);
     } finally {
-      if (reviewToken === aiOperationTokenRef.current) setIsAiReviewing(false);
+      if (streamRafId !== null) cancelAnimationFrame(streamRafId);
+      unlistenDelta?.();
+      if (reviewToken === aiOperationTokenRef.current) {
+        setLiveReviewPreview(null);
+        setIsAiReviewing(false);
+      }
       scrollToBottom(true);
     }
   };
@@ -4086,6 +4577,26 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             onComplete: resolve,
           };
           invoke('write_pty', { id: sub.id, data: `${actualCmd}\r` }).catch(() => resolve());
+        }
+
+        // For bare/promptless `read` inside an active subshell (no `-p` prompt emitted),
+        // proactively unlock interactive subshell input if the command is still awaiting stdin after 200ms.
+        if (hasInteractiveRead) {
+          const readMeta = detectInlineShellRead(actualCmd);
+          if (readMeta.isRead && !readMeta.hasPromptFlag) {
+            setTimeout(() => {
+              if (currentSubshellCmdRef.current?.id === outputBlockId) {
+                if (readMeta.isSecret) {
+                  setIsSubshellPasswordPrompt(true);
+                  setSubshellPasswordPromptLabel('');
+                } else {
+                  setSubshellConfirmPrompt('> ');
+                }
+                setIsExecuting(false);
+                setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 20);
+              }
+            }, 200);
+          }
         }
 
         // For exit/logout: proactively safeguard against hanging subshells by scheduling an exit check
@@ -5592,9 +6103,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const aiPromptLog = `[${new Date().toLocaleTimeString()}] [AI PROMPT]\n${promptToProcess}\n`;
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, aiPromptLog).catch(() => {});
       }
-      // Trigger LLM reasoning and command planning
+      // Trigger LLM reasoning and command planning (with incremental SSE streaming preview)
       setIsAiThinking(true);
+      setLivePlanPreview(null);
       const thinkingToken = ++aiOperationTokenRef.current;
+      const planReqId = `plan-${session.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      let unlistenPlanDelta: (() => void) | null = null;
+      let planRafId: number | null = null;
       try {
         const masker = isPrivacyMaskingEnabled() ? new PrivacyMasker(session) : null;
         const promptToSend = masker ? masker.mask(promptToProcess) : promptToProcess;
@@ -5637,8 +6152,36 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               }
             : null;
 
+        let planRawBuf = '';
+        unlistenPlanDelta = await listen<{ request_id?: string; delta?: string; reset?: boolean }>(
+          'ai-chat-stream-delta',
+          (ev) => {
+            const payload = ev.payload;
+            if (!payload || payload.request_id !== planReqId) return;
+            if (thinkingToken !== aiOperationTokenRef.current) return;
+            if (payload.reset) planRawBuf = '';
+            if (payload.delta) planRawBuf += payload.delta;
+            if (planRafId === null) {
+              planRafId = requestAnimationFrame(() => {
+                planRafId = null;
+                if (thinkingToken !== aiOperationTokenRef.current) return;
+                const rawCmd = extractPartialJsonString(planRawBuf, 'command');
+                const rawExp = extractPartialJsonString(planRawBuf, 'explanation');
+                if (rawCmd || rawExp) {
+                  setLivePlanPreview({
+                    command: masker ? masker.restore(rawCmd) : rawCmd,
+                    explanation: masker ? masker.restore(rawExp) : rawExp,
+                  });
+                  scrollToBottom(true);
+                }
+              });
+            }
+          }
+        );
+
         const kbCfg = getKbConfig();
         const rawSug: AiSuggestion = await invoke('ask_ai', {
+          requestId: planReqId,
           prompt: promptToSend,
           context: contextToSend,
           apiKey: aiConfig.apiKey ? aiConfig.apiKey.trim() : null,
@@ -5698,7 +6241,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         ]);
         scrollToBottom(true);
       } finally {
-        if (thinkingToken === aiOperationTokenRef.current) setIsAiThinking(false);
+        if (planRafId !== null) cancelAnimationFrame(planRafId);
+        unlistenPlanDelta?.();
+        if (thinkingToken === aiOperationTokenRef.current) {
+          setLivePlanPreview(null);
+          setIsAiThinking(false);
+        }
       }
     } else {
       // Standard shell command (dir, ls, ping, git, etc.) -> execute directly without AI cards
@@ -5741,8 +6289,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     executeCommand(trimmed, trimmed, false);
   };
 
+  const isViewSelectedRef = useRef(isViewSelected);
+  isViewSelectedRef.current = isViewSelected;
+
   useEffect(() => {
     const onBroadcast = (e: Event) => {
+      if (!isViewSelectedRef.current) return;
       const customEv = e as CustomEvent<{ commandsBySessionId?: Record<string, string> }>;
       const cmdForThisSession = customEv.detail?.commandsBySessionId?.[session.id];
       if (cmdForThisSession !== undefined) {
@@ -5750,6 +6302,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     };
     const onInsert = (e: Event) => {
+      if (!isViewSelectedRef.current) return;
       const customEv = e as CustomEvent<{ targetSessionId?: string; command?: string }>;
       if (customEv.detail?.command !== undefined) {
         if (!customEv.detail.targetSessionId || customEv.detail.targetSessionId === session.id) {
@@ -6299,6 +6852,113 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     }
 
+    // Smart `/` directive & AI skill palette keyboard navigation
+    if (slashMenuItems.length > 0 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashMenuIdx((prev) => (prev + 1) % slashMenuItems.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashMenuIdx((prev) => (prev - 1 + slashMenuItems.length) % slashMenuItems.length);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashPaletteDismissed(true);
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const picked = slashMenuItems[Math.min(slashMenuIdx, slashMenuItems.length - 1)];
+        if (picked) applySlashPaletteItem(picked.slash);
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        const picked = slashMenuItems[Math.min(slashMenuIdx, slashMenuItems.length - 1)];
+        if (picked) {
+          // If user typed an exact skill slash command (not `/ai`), allow Enter to execute directly;
+          // otherwise fill `/cmd ` so user can continue typing arguments/prompt without accidental submit.
+          if (picked.isBuiltinAi || input.toLowerCase() !== picked.slash.toLowerCase()) {
+            e.preventDefault();
+            applySlashPaletteItem(picked.slash);
+            return;
+          }
+        }
+      }
+    }
+
+    // Multi-source Ghost Candidate List navigation (active selection vs passive non-intrusive mode)
+    if (
+      activeTabCandidates.length === 0 &&
+      slashMenuItems.length === 0 &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey
+    ) {
+      // Active selection state (user explicitly entered candidate list via ArrowDown)
+      if (showGhostList && ghostListIdx >= 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setGhostListIdx((prev) => (prev + 1) % ghostCandidates.length);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (ghostListIdx === 0) {
+            // Exit active selection cleanly so a subsequent ArrowUp recalls shell history
+            setGhostListIdx(-1);
+          } else {
+            setGhostListIdx((prev) => prev - 1);
+          }
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setGhostListIdx(-1);
+          setGhostListDismissed(true);
+          setGhostListManualOpen(false);
+          return;
+        }
+        if (
+          e.key === 'Tab' ||
+          e.key === 'ArrowRight' ||
+          (e.key === 'Enter' && !e.shiftKey)
+        ) {
+          const picked = ghostCandidates[ghostListIdx];
+          if (picked) {
+            e.preventDefault();
+            applyGhostCandidate(picked);
+            return;
+          }
+        }
+      } else if (!isHistoryBrowsing) {
+        // Passive preview state: Enter, ArrowUp, and Tab remain 100% unhijacked.
+        // Only ArrowDown (normally a no-op on fresh input) enters the candidate list.
+        if (
+          e.key === 'ArrowDown' &&
+          !e.shiftKey &&
+          ghostCandidates.length >= 1 &&
+          historyIndexRef.current >= historyRef.current.length &&
+          (showGhostList || ghostCandidates.length >= 2 || !ghostListAutoShow || ghostListDismissed)
+        ) {
+          e.preventDefault();
+          setGhostListDismissed(false);
+          setGhostListManualOpen(true);
+          setGhostListIdx(0);
+          return;
+        }
+        if (e.key === 'Escape' && showGhostList) {
+          e.preventDefault();
+          setGhostListDismissed(true);
+          setGhostListManualOpen(false);
+          setGhostListIdx(-1);
+          return;
+        }
+      }
+    }
+
     // Accept Fish/Zsh-style Ghost-Text inline autocomplete when pressing ArrowRight at end of input
     if (
       e.key === 'ArrowRight' &&
@@ -6314,16 +6974,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const selEnd = target.selectionEnd ?? input.length;
       if (selStart === input.length && selEnd === input.length) {
         e.preventDefault();
-        setInput(ghostSuggestion.fullText);
-        setTimeout(() => {
-          if (inputRef.current) {
-            const len = ghostSuggestion.fullText.length;
-            inputRef.current.selectionStart = len;
-            inputRef.current.selectionEnd = len;
-            inputRef.current.style.height = 'auto';
-            inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 192)}px`;
-          }
-        }, 0);
+        applyGhostCandidate(ghostSuggestion);
         return;
       }
     }
@@ -6359,6 +7010,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const end = target.selectionEnd ?? input.length;
         const nextVal = input.slice(0, start) + '\n' + input.slice(end);
         setInput(nextVal);
+        setIsHistoryBrowsing(false);
+        setGhostListIdx(-1);
+        setGhostListManualOpen(false);
         setTimeout(() => {
           if (inputRef.current) {
             inputRef.current.selectionStart = start + 1;
@@ -6373,6 +7027,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
       setActiveTabCandidates([]);
+      setGhostListIdx(-1);
+      setGhostListDismissed(false);
+      setGhostListManualOpen(false);
+      setIsHistoryBrowsing(false);
       handleSubmit();
       return;
     } else if (e.key === 'ArrowUp') {
@@ -6380,6 +7038,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setActiveTabCandidates([]);
       const total = historyRef.current.length;
       if (total === 0) return;
+      setIsHistoryBrowsing(true);
+      setGhostListIdx(-1);
+      setGhostListManualOpen(false);
       if (historyIndexRef.current < 0 || historyIndexRef.current > total) {
         historyIndexRef.current = total;
       }
@@ -6417,7 +7078,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
           }
         }, 0);
-      } else {
+      } else if (isHistoryBrowsing && historyIndexRef.current < total) {
         historyIndexRef.current = total;
         const restored = draftInputRef.current || '';
         setInput(restored);
@@ -6437,6 +7098,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       lastTabTimeRef.current = 0;
       lastTabCandidatesRef.current = [];
       setActiveTabCandidates([]);
+      setGhostListIdx(-1);
+      setGhostListDismissed(false);
+      setGhostListManualOpen(false);
+      setIsHistoryBrowsing(false);
       if (loginPromptStage === 'need_user' || loginPromptStage === 'need_password' || loginPromptStage === 'need_setup_input') {
         e.preventDefault();
         e.stopPropagation();
@@ -6826,20 +7491,48 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 className="absolute inset-0 pointer-events-none select-none font-mono text-xs leading-relaxed whitespace-pre-wrap break-all overflow-hidden"
               >
                 <span className="invisible">{input}</span>
-                <span className="text-slate-500/75">{ghostSuggestion.suffix}</span>
-                <span className="ml-1.5 inline-flex items-center px-1 py-0 rounded bg-slate-800/70 border border-slate-700/60 text-[9px] text-slate-400 font-sans align-middle">
+                <span className={theme.isLight ? 'text-slate-400' : 'text-slate-500/75'}>
+                  {ghostSuggestion.suffix}
+                </span>
+                <span
+                  className={`ml-1.5 inline-flex items-center px-1 py-0 rounded border text-[9px] font-sans align-middle ${
+                    theme.isLight
+                      ? 'bg-slate-100 border-slate-300/80 text-slate-500'
+                      : 'bg-slate-800/70 border-slate-700/60 text-slate-400'
+                  }`}
+                >
                   →
                 </span>
+                {!showGhostList && ghostCandidates.length >= 2 && (
+                  <span
+                    className={`ml-1 inline-flex items-center px-1 py-0 rounded border text-[9px] font-sans align-middle ${
+                      theme.isLight
+                        ? 'bg-slate-100 border-slate-300/80 text-slate-400'
+                        : 'bg-slate-800/50 border-slate-700/50 text-slate-500'
+                    }`}
+                    title={t('ghost_list_expand_tip')}
+                  >
+                    ↓ {ghostCandidates.length}
+                  </span>
+                )}
               </div>
             )}
             <textarea
               ref={inputRef as React.RefObject<HTMLTextAreaElement>}
+              data-terminal-input="true"
               rows={1}
               value={input}
               disabled={isInputDisabled}
               readOnly={isInputDisabled}
               onFocus={() => setIsInputFocused(true)}
-              onBlur={() => setIsInputFocused(false)}
+              onBlur={() => {
+                setIsInputFocused(false);
+                setIsImeComposing(false);
+                setGhostListIdx(-1);
+                setGhostListManualOpen(false);
+              }}
+              onCompositionStart={() => setIsImeComposing(true)}
+              onCompositionEnd={() => setIsImeComposing(false)}
               onPaste={(e) => {
                 if (!isAgentActive || isInputDisabled) return;
                 const items = e.clipboardData?.items;
@@ -6858,6 +7551,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               onChange={(e) => {
                 if (isInputDisabled) return;
                 setInput(e.target.value);
+                setSlashPaletteDismissed(false);
+                setSlashMenuIdx(0);
+                setIsHistoryBrowsing(false);
+                historyIndexRef.current = historyRef.current.length;
+                setGhostListDismissed(false);
+                setGhostListManualOpen(false);
+                setGhostListIdx(-1);
                 e.target.style.height = 'auto';
                 e.target.style.height = `${Math.min(e.target.scrollHeight, 192)}px`;
                 lastTabTimeRef.current = 0;
@@ -7364,13 +8064,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           });
         })()}
 
-        {/* Display thinking badge & real-time AI tool execution trace during AI reasoning */}
+        {/* Display thinking badge, real-time AI tool trace & streaming plan preview */}
         {isAiThinking && (
           <div className="py-1.5 space-y-1.5 select-none">
             <div className="flex items-center gap-2 text-cyan-400 text-xs">
               <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
               <span className="font-mono text-slate-300">
-                {t('ai_thinking_prompt')}
+                {livePlanPreview ? t('rec_ai_streaming') : t('ai_thinking_prompt')}
               </span>
             </div>
             {liveAgentToolSteps.length > 0 && (
@@ -7417,19 +8117,313 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 })}
               </div>
             )}
+            {livePlanPreview && (livePlanPreview.command || livePlanPreview.explanation) && (
+              <div className="ml-5 max-w-3xl rounded-lg bg-[#0b1324]/95 border border-indigo-500/40 px-3 py-2 space-y-1.5 text-xs select-text shadow-md">
+                {livePlanPreview.command && (
+                  <div className="space-y-0.5">
+                    <div className="text-[10px] text-indigo-300/80 font-medium">
+                      {t('ai_stream_planned_cmd')}
+                    </div>
+                    <div className="font-mono text-xs text-emerald-300 bg-[#060a14] border border-slate-800/80 rounded px-2.5 py-1.5 whitespace-pre-wrap break-all">
+                      $ {livePlanPreview.command}
+                    </div>
+                  </div>
+                )}
+                {livePlanPreview.explanation && (
+                  <div className="text-[11px] text-slate-300 leading-relaxed whitespace-pre-wrap">
+                    <span className="text-slate-400 mr-1.5">{t('ai_stream_explanation')}:</span>
+                    {livePlanPreview.explanation}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
-        {/* Post-execution AI review and diagnostic panel */}
+        {/* Post-execution AI review and diagnostic panel (with incremental SSE streaming preview) */}
         {isAiReviewing && (
-          <div className="flex items-center justify-between py-1.5 px-3 my-1.5 rounded bg-[#10192e] border border-cyan-800/60 shadow-lg text-xs font-mono select-none">
-            <div className="flex items-center gap-2 text-cyan-400">
-              <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
-              <span className="text-cyan-300 font-semibold">
-                {t('ai_reviewing_prompt')}
+          <div className="py-2 px-3 my-1.5 rounded-lg bg-[#10192e] border border-cyan-800/60 shadow-lg text-xs space-y-2">
+            <div className="flex items-center justify-between font-mono select-none">
+              <div className="flex items-center gap-2 text-cyan-400">
+                <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+                <span className="text-cyan-300 font-semibold">
+                  {t('ai_reviewing_prompt')}
+                </span>
+              </div>
+              <span className="text-slate-400 text-[11px]">
+                {liveReviewPreview ? t('rec_ai_streaming') : t('ai_waiting_prompt')}
               </span>
             </div>
-            <span className="text-slate-400 text-[11px]">{t('ai_waiting_prompt')}</span>
+            {liveReviewPreview && (
+              <div className="space-y-1.5 pt-1 border-t border-slate-800/80 text-[11px] select-text">
+                {liveReviewPreview.summary && (
+                  <div className="text-slate-100 leading-relaxed">
+                    <span className="text-cyan-400 font-semibold mr-1.5">
+                      {t('ai_stream_summary')}:
+                    </span>
+                    {liveReviewPreview.summary}
+                  </div>
+                )}
+                {liveReviewPreview.analysis.length > 0 && (
+                  <ul className="space-y-0.5 pl-4 list-disc text-slate-300 leading-relaxed">
+                    {liveReviewPreview.analysis.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                )}
+                {liveReviewPreview.recommendation && (
+                  <div className="text-emerald-300/95 leading-relaxed">
+                    <span className="text-emerald-400 font-semibold mr-1.5">
+                      {t('ai_stream_recommendation')}:
+                    </span>
+                    {liveReviewPreview.recommendation}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Smart `/` Quick Directives & AI Skills floating popover (fixed layer: zero page jump, below input by default, auto-flips above near screen bottom) */}
+        {slashMenuItems.length > 0 && slashPopoverPos && (
+          <div
+            onMouseDown={(e) => e.preventDefault()}
+            style={{
+              left: `${slashPopoverPos.left}px`,
+              top: slashPopoverPos.top !== undefined ? `${slashPopoverPos.top}px` : undefined,
+              bottom: slashPopoverPos.bottom !== undefined ? `${slashPopoverPos.bottom}px` : undefined,
+              width: `${slashPopoverPos.width}px`,
+            }}
+            className="fixed z-50 flex flex-col py-1.5 px-2 bg-[#09101d]/98 border border-indigo-500/45 rounded-xl text-xs select-none shadow-2xl backdrop-blur-md"
+          >
+            <div className="flex items-center justify-between px-1.5 pb-1.5 mb-1 border-b border-slate-800/80">
+              <span className="text-indigo-300 font-semibold text-[11px] flex items-center gap-1.5">
+                <Zap className="w-3 h-3 text-amber-400" />
+                <span>{t('slash_palette_header')}</span>
+              </span>
+              <span className="text-[10px] text-slate-500 hidden sm:inline">
+                {t('slash_palette_hint')}
+              </span>
+            </div>
+            <div className="max-h-48 overflow-y-auto space-y-0.5 custom-scrollbar">
+              {slashMenuItems.map((item, idx) => {
+                const isSelected = idx === slashMenuIdx;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onMouseEnter={() => setSlashMenuIdx(idx)}
+                    onClick={() => applySlashPaletteItem(item.slash)}
+                    className={`w-full px-2 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-indigo-600/30 border border-indigo-500/50 text-white'
+                        : 'border border-transparent hover:bg-slate-800/70 text-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {item.isBuiltinAi ? (
+                        <Sparkles className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      ) : (
+                        <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      )}
+                      <code className="font-mono text-[11px] font-semibold text-indigo-300 shrink-0">
+                        {item.slash}
+                      </code>
+                      <span className="text-[11px] text-slate-200 truncate">{item.name}</span>
+                    </div>
+                    <span className="text-[10px] text-slate-400 truncate max-w-[200px] hidden sm:inline">
+                      {item.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Multi-source Ghost Autocomplete floating candidate list (Ghost-First minimalist styling, zero page jump) */}
+        {showGhostList && ghostPopoverPos && ghostCandidates.length > 0 && (
+          <div
+            onMouseDown={(e) => e.preventDefault()}
+            style={{
+              left: `${ghostPopoverPos.left}px`,
+              top: ghostPopoverPos.top !== undefined ? `${ghostPopoverPos.top}px` : undefined,
+              bottom: ghostPopoverPos.bottom !== undefined ? `${ghostPopoverPos.bottom}px` : undefined,
+              width: `${ghostPopoverPos.width}px`,
+            }}
+            className={`fixed z-50 flex flex-col py-1 px-1.5 rounded-lg text-xs select-none backdrop-blur-sm ${
+              theme.isLight
+                ? 'bg-white/95 border border-slate-200/90 shadow-md'
+                : 'bg-[#0a101d]/92 border border-slate-800/80 shadow-lg'
+            }`}
+          >
+            <div
+              ref={ghostListContainerRef}
+              className="max-h-[192px] overflow-y-auto space-y-0.5 custom-scrollbar"
+            >
+              {ghostCandidates.map((cand, idx) => {
+                const isSelected = idx === ghostListIdx;
+                const sourceLabel =
+                  cand.source === 'history' || cand.source === 'shared_history'
+                    ? t('ghost_list_source_history')
+                    : cand.source === 'snippet'
+                    ? t('ghost_list_source_snippet')
+                    : cand.source === 'pack'
+                    ? t('ghost_list_source_pack')
+                    : t('ghost_list_source_template');
+
+                const sourceColorClass =
+                  cand.source === 'history' || cand.source === 'shared_history'
+                    ? theme.isLight
+                      ? 'text-slate-400'
+                      : 'text-slate-500/80'
+                    : cand.source === 'snippet'
+                    ? theme.isLight
+                      ? 'text-indigo-500/75'
+                      : 'text-indigo-400/70'
+                    : cand.source === 'pack'
+                    ? theme.isLight
+                      ? 'text-emerald-600/75'
+                      : 'text-emerald-400/70'
+                    : theme.isLight
+                    ? 'text-sky-600/75'
+                    : 'text-cyan-400/65';
+
+                // Split command text into matched / ghost segments using cand.matchRanges
+                const segments: React.ReactNode[] = [];
+                let cursor = 0;
+                for (let r = 0; r < cand.matchRanges.length; r++) {
+                  const [start, end] = cand.matchRanges[r];
+                  if (start > cursor) {
+                    segments.push(
+                      <span
+                        key={`u-${r}`}
+                        className={
+                          isSelected
+                            ? theme.isLight
+                              ? 'text-slate-700'
+                              : 'text-slate-200'
+                            : theme.isLight
+                            ? 'text-slate-400'
+                            : 'text-slate-500/90'
+                        }
+                      >
+                        {cand.fullText.slice(cursor, start)}
+                      </span>
+                    );
+                  }
+                  segments.push(
+                    <span
+                      key={`m-${r}`}
+                      className={
+                        isSelected
+                          ? theme.isLight
+                            ? 'text-indigo-700 font-semibold'
+                            : 'text-cyan-200 font-semibold'
+                          : theme.isLight
+                          ? 'text-slate-700 font-medium'
+                          : 'text-slate-200/90 font-medium'
+                      }
+                    >
+                      {cand.fullText.slice(start, end)}
+                    </span>
+                  );
+                  cursor = end;
+                }
+                if (cursor < cand.fullText.length) {
+                  segments.push(
+                    <span
+                      key="tail"
+                      className={
+                        isSelected
+                          ? theme.isLight
+                            ? 'text-slate-700'
+                            : 'text-slate-200'
+                          : theme.isLight
+                          ? 'text-slate-400'
+                          : 'text-slate-500/90'
+                      }
+                    >
+                      {cand.fullText.slice(cursor)}
+                    </span>
+                  );
+                }
+
+                return (
+                  <button
+                    key={`${cand.source}-${cand.fullText}-${idx}`}
+                    data-ghost-idx={idx}
+                    type="button"
+                    onClick={() => applyGhostCandidate(cand)}
+                    className={`w-full px-2 py-1 rounded-md text-left flex items-center justify-between gap-2.5 transition-colors cursor-pointer ${
+                      isSelected
+                        ? theme.isLight
+                          ? 'bg-indigo-50 border border-indigo-200/90'
+                          : 'bg-indigo-500/18 border border-indigo-400/35'
+                        : theme.isLight
+                        ? 'border border-transparent hover:bg-slate-100/85'
+                        : 'border border-transparent hover:bg-slate-800/45'
+                    }`}
+                  >
+                    <code className="font-mono text-[11px] leading-snug truncate min-w-0">
+                      {segments}
+                    </code>
+                    <span
+                      className={`shrink-0 inline-flex items-center gap-1 text-[10px] font-sans ${sourceColorClass}`}
+                    >
+                      {cand.source === 'history' || cand.source === 'shared_history' ? (
+                        <History className="w-2.5 h-2.5 opacity-80" />
+                      ) : cand.source === 'snippet' ? (
+                        <Code2 className="w-2.5 h-2.5 opacity-80" />
+                      ) : cand.source === 'pack' ? (
+                        <Package className="w-2.5 h-2.5 opacity-80" />
+                      ) : (
+                        <Terminal className="w-2.5 h-2.5 opacity-80" />
+                      )}
+                      <span>{sourceLabel}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <div
+              className={`mt-1 pt-1 px-1.5 flex items-center justify-between gap-2 border-t text-[10px] font-sans ${
+                theme.isLight
+                  ? 'border-slate-200/80 text-slate-400'
+                  : 'border-slate-800/75 text-slate-500/85'
+              }`}
+            >
+              <span className="truncate">
+                {ghostListIdx >= 0 ? t('ghost_list_hint_active') : t('ghost_list_hint_passive')}
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="tabular-nums opacity-80">
+                  {ghostListIdx >= 0
+                    ? `${ghostListIdx + 1}/${ghostCandidates.length}`
+                    : ghostCandidates.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={toggleGhostListAutoShow}
+                  title={
+                    ghostListAutoShow
+                      ? t('ghost_list_mode_auto_tip')
+                      : t('ghost_list_mode_manual_tip')
+                  }
+                  className={`p-0.5 rounded transition-colors cursor-pointer ${
+                    theme.isLight
+                      ? 'hover:bg-slate-200/70 text-slate-400 hover:text-slate-600'
+                      : 'hover:bg-slate-800/80 text-slate-500 hover:text-slate-300'
+                  }`}
+                >
+                  {ghostListAutoShow ? (
+                    <Eye className="w-3 h-3" />
+                  ) : (
+                    <EyeOff className="w-3 h-3" />
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
@@ -7638,6 +8632,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         />
       )}
 
+      {/* Pinned quick-command bar (single-pane mode: sits right below terminal prompt, above status & control bars) */}
+      {!isSplitMode && <PinnedSnippetsBar targetSessionId={session.id} />}
+
       {/* Remote Linux / local system metrics status bar (MobaXterm style) - disabled for network switches (telnet/serial/switch SSH) and only active when authenticated & connected */}
       {!isSwitch && session.connectionStatus === 'connected' && loginPromptStage === 'idle' && !disconnectReason && (
         <RemoteStatusBar
@@ -7733,7 +8730,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2.5 whitespace-nowrap flex-shrink-0">
+        <div className="flex items-center gap-1.5 whitespace-nowrap flex-shrink-0">
           {/* Approval mode switcher pills */}
           {isAgentActive && (
             <div
@@ -7742,7 +8739,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               }`}
             >
               <span
-                className={`inline-flex items-center gap-1 px-1.5 text-[10px] font-semibold whitespace-nowrap flex-shrink-0 ${
+                className={`inline-flex items-center gap-1 pl-1.5 pr-0.5 text-[10px] font-semibold whitespace-nowrap flex-shrink-0 ${
                   theme.isLight ? 'text-indigo-700' : 'text-indigo-300'
                 }`}
               >
@@ -7919,6 +8916,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 </span>
               )}
             </button>
+          )}
+
+          {isAgentActive && (
+            <span
+              className={`w-px h-3 mx-0.5 flex-shrink-0 ${
+                theme.isLight ? 'bg-slate-300' : 'bg-slate-800'
+              }`}
+            />
           )}
 
           {(() => {

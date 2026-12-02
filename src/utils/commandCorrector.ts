@@ -27,6 +27,14 @@ export interface GhostSuggestion {
   source: 'history' | 'shared_history' | 'snippet' | 'pack' | 'template';
 }
 
+export type GhostMatchKind = 'prefix' | 'token_prefix';
+
+export interface GhostCandidate extends GhostSuggestion {
+  matchKind: GhostMatchKind;
+  /** Matched character ranges `[start, end)` within `fullText` for subtle highlighting */
+  matchRanges: Array<[number, number]>;
+}
+
 export interface GhostExtraSources {
   sharedHistory?: string[];
   snippetCommands?: string[];
@@ -1232,6 +1240,20 @@ export function suggestCommandFix(
 }
 
 /**
+ * Returns true if the current CLI input looks like the user is typing an inline credential,
+ * password, API key, or bearer token, so Ghost Autocomplete stays strictly silent.
+ */
+function looksLikeInlineCredentialInput(input: string): boolean {
+  return (
+    /(?:^|\s)(?:--password|--passwd|--pass|--token|--secret|--api-?key)(?:=|\s|$)/i.test(input) ||
+    /(?:^|\s)sshpass\s+-p(?:\s|$|\S)/i.test(input) ||
+    /(?:^|\s)(?:mysql|mariadb|mysqldump)\b.*\s-p\S*/i.test(input) ||
+    /\b(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)\s*=/i.test(input) ||
+    /\bAuthorization\s*:\s*Bearer\s/i.test(input)
+  );
+}
+
+/**
  * Computes an inline Fish/Zsh-style Ghost-Text autocomplete suggestion for the active CLI input.
  * Caller MUST invoke this only when live route is CLI Direct (never when AI Parse is active).
  */
@@ -1244,8 +1266,13 @@ export function computeGhostSuggestion(
   if (!input || input.includes('\n') || input.length < 2) {
     return null;
   }
-  // Never suggest ghost text for explicit AI prefixes or leading spaces
-  if (/^\s/.test(input) || /^[@\/]ai(?:\s|$)/i.test(input) || input.startsWith('? ')) {
+  // Never suggest ghost text for explicit AI prefixes, leading spaces, or inline credential entry
+  if (
+    /^\s/.test(input) ||
+    /^[@\/]ai(?:\s|$)/i.test(input) ||
+    input.startsWith('? ') ||
+    looksLikeInlineCredentialInput(input)
+  ) {
     return null;
   }
 
@@ -1320,6 +1347,214 @@ export function computeGhostSuggestion(
   }
 
   return null;
+}
+
+/**
+ * Matches multi-word abbreviated inputs against candidate commands sequentially by token prefix
+ * (e.g. `dis int` -> `display interface brief`, `sys st` -> `systemctl status `).
+ * Returns highlighted `[start, end)` ranges within `candidate`, or null if no match.
+ */
+function matchGhostTokenPrefix(
+  inputTokens: string[],
+  trailingSpace: boolean,
+  candidate: string
+): Array<[number, number]> | null {
+  if (inputTokens.length < 2) return null;
+  const candTokens: Array<{ lower: string; start: number; end: number }> = [];
+  const tokenRe = /\S+/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(candidate)) !== null) {
+    candTokens.push({
+      lower: m[0].toLowerCase(),
+      start: m.index,
+      end: m.index + m[0].length,
+    });
+    if (candTokens.length > inputTokens.length + 1) break;
+  }
+
+  if (candTokens.length < inputTokens.length) return null;
+  if (trailingSpace && candTokens.length <= inputTokens.length && !candidate.endsWith(' ')) {
+    return null;
+  }
+
+  const ranges: Array<[number, number]> = [];
+  for (let i = 0; i < inputTokens.length; i++) {
+    const tok = inputTokens[i];
+    const ct = candTokens[i];
+    if (!ct.lower.startsWith(tok)) return null;
+    ranges.push([ct.start, ct.start + tok.length]);
+  }
+  return ranges;
+}
+
+/**
+ * Computes a multi-source, diversity-balanced list of Ghost Autocomplete candidates.
+ *
+ * Prevents recent command history from monopolizing all suggestion slots while preserving
+ * strict-prefix inline Ghost-Text priority at index 0.
+ * Caller MUST invoke this only when live route is CLI Direct (never when AI Parse is active).
+ */
+export function computeGhostSuggestions(
+  input: string,
+  history: string[],
+  isSwitch: boolean,
+  extraSources: GhostExtraSources = {},
+  maxTotal: number = 12
+): GhostCandidate[] {
+  if (!input || input.includes('\n') || input.length < 2) {
+    return [];
+  }
+  // Never suggest ghost text for explicit AI prefixes, leading spaces, or inline credential entry
+  if (
+    /^\s/.test(input) ||
+    /^[@\/]ai(?:\s|$)/i.test(input) ||
+    input.startsWith('? ') ||
+    looksLikeInlineCredentialInput(input)
+  ) {
+    return [];
+  }
+
+  const inputLower = input.toLowerCase();
+  const hasWhitespace = /\s/.test(input);
+  const trailingSpace = /\s$/.test(input);
+  const inputTokens = hasWhitespace ? inputLower.trim().split(/\s+/).filter(Boolean) : [];
+  const canTokenMatch = inputTokens.length >= 2;
+
+  const seen = new Set<string>();
+  const normalizeKey = (cmd: string) => cmd.replace(/\s+/g, ' ').trim().toLowerCase();
+
+  const tryMatch = (
+    raw: string,
+    source: GhostSuggestion['source'],
+    caseSensitivePrefix: boolean
+  ): GhostCandidate | null => {
+    if (!raw || raw.includes('\n')) return null;
+    if (raw.length <= input.length) return null;
+
+    const isPrefix = caseSensitivePrefix
+      ? raw.startsWith(input)
+      : raw.toLowerCase().startsWith(inputLower);
+
+    if (isPrefix) {
+      const key = normalizeKey(raw);
+      if (seen.has(key)) return null;
+      seen.add(key);
+      const fullText = caseSensitivePrefix ? raw : input + raw.slice(input.length);
+      return {
+        fullText,
+        suffix: raw.slice(input.length),
+        source,
+        matchKind: 'prefix',
+        matchRanges: [[0, input.length]],
+      };
+    }
+
+    if (canTokenMatch) {
+      const ranges = matchGhostTokenPrefix(inputTokens, trailingSpace, raw);
+      if (ranges) {
+        const key = normalizeKey(raw);
+        if (seen.has(key)) return null;
+        seen.add(key);
+        return {
+          fullText: raw,
+          suffix: '',
+          source,
+          matchKind: 'token_prefix',
+          matchRanges: ranges,
+        };
+      }
+    }
+
+    return null;
+  };
+
+  // Collect bounded per-source buckets so no single source can starve the others
+  const historyBucket: GhostCandidate[] = [];
+  const snippetBucket: GhostCandidate[] = [];
+  const packBucket: GhostCandidate[] = [];
+  const templateBucket: GhostCandidate[] = [];
+
+  const collectFromList = (
+    items: string[] | undefined,
+    source: GhostSuggestion['source'],
+    bucket: GhostCandidate[],
+    bucketCap: number,
+    reverse: boolean,
+    caseSensitivePrefix: boolean
+  ) => {
+    if (!items || items.length === 0 || bucket.length >= bucketCap) return;
+    if (reverse) {
+      for (let i = items.length - 1; i >= 0 && bucket.length < bucketCap; i--) {
+        const matched = tryMatch(items[i], source, caseSensitivePrefix);
+        if (matched) bucket.push(matched);
+      }
+    } else {
+      for (let i = 0; i < items.length && bucket.length < bucketCap; i++) {
+        const matched = tryMatch(items[i], source, caseSensitivePrefix);
+        if (matched) bucket.push(matched);
+      }
+    }
+  };
+
+  // Prioritize strict prefix matches first inside each bucket so inline ghost text stays accurate
+  const sortBucketPrefixFirst = (bucket: GhostCandidate[]) => {
+    bucket.sort((a, b) => {
+      if (a.matchKind === b.matchKind) return 0;
+      return a.matchKind === 'prefix' ? -1 : 1;
+    });
+  };
+
+  // 1. Session + cross-session history (most-recent first)
+  collectFromList(history, 'history', historyBucket, 4, true, true);
+  collectFromList(extraSources.sharedHistory, 'shared_history', historyBucket, 4, true, true);
+  sortBucketPrefixFirst(historyBucket);
+
+  // 2. User & built-in ops snippets
+  collectFromList(extraSources.snippetCommands, 'snippet', snippetBucket, 6, false, false);
+  sortBucketPrefixFirst(snippetBucket);
+
+  // 3. Imported / online community packs (`tldr`, `cheat`, `.cheat`, `.txt`, `.json`)
+  collectFromList(extraSources.packCommands, 'pack', packBucket, 8, false, false);
+  sortBucketPrefixFirst(packBucket);
+
+  // 4. Curated built-in Linux / Network Switch templates
+  const templates = isSwitch ? SWITCH_GHOST_TEMPLATES : LINUX_GHOST_TEMPLATES;
+  collectFromList(templates, 'template', templateBucket, 10, false, false);
+  sortBucketPrefixFirst(templateBucket);
+
+  // Assemble with balanced quotas: history <= 2 in the primary slice so snippets/packs/templates surface immediately
+  const result: GhostCandidate[] = [];
+  const takeFrom = (bucket: GhostCandidate[], count: number) => {
+    let taken = 0;
+    while (taken < count && bucket.length > 0 && result.length < maxTotal) {
+      const next = bucket.shift();
+      if (next) {
+        result.push(next);
+        taken++;
+      }
+    }
+  };
+
+  // Pass 1: Core diverse top slice
+  takeFrom(historyBucket, 2);
+  takeFrom(snippetBucket, 2);
+  takeFrom(packBucket, 3);
+  takeFrom(templateBucket, 4);
+
+  // Pass 2: Backfill remaining capacity up to maxTotal
+  takeFrom(templateBucket, maxTotal);
+  takeFrom(packBucket, maxTotal);
+  takeFrom(snippetBucket, maxTotal);
+  takeFrom(historyBucket, maxTotal);
+
+  // Ensure index 0 is always a strict prefix match if any exists (preserving inline ghost consistency)
+  const firstPrefixIdx = result.findIndex((c) => c.matchKind === 'prefix');
+  if (firstPrefixIdx > 0) {
+    const [picked] = result.splice(firstPrefixIdx, 1);
+    result.unshift(picked);
+  }
+
+  return result;
 }
 
 /**

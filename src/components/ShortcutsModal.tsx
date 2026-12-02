@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Keyboard, Search, Terminal, Maximize, Clock, LayoutGrid } from 'lucide-react';
+import { X, Keyboard, Search, Terminal, Maximize, Clock, LayoutGrid, Pin } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 
 interface ShortcutsModalProps {
@@ -7,33 +7,45 @@ interface ShortcutsModalProps {
   onClose: () => void;
 }
 
+type ShortcutCategoryId = 'terminal' | 'snippets' | 'history' | 'fullscreen' | 'panes';
+
+interface ShortcutItem {
+  category: ShortcutCategoryId;
+  keys: string[];
+  desc: string;
+}
+
 export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose }) => {
   const { t } = useI18n();
   const [search, setSearch] = useState('');
-  const [activeCat, setActiveCat] = useState<'all' | 'terminal' | 'fullscreen' | 'history' | 'panes'>('all');
+  const [activeCat, setActiveCat] = useState<'all' | ShortcutCategoryId>('all');
 
   if (!isOpen) return null;
 
-  const categories = [
-    { id: 'all', name: t('shortcuts_all'), icon: Keyboard },
+  const contentCategories: { id: ShortcutCategoryId; name: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'terminal', name: t('cat_terminal_edit'), icon: Terminal },
-    { id: 'fullscreen', name: t('cat_fullscreen'), icon: Maximize },
+    { id: 'snippets', name: t('cat_pinned_snippets'), icon: Pin },
     { id: 'history', name: t('cat_history_complete'), icon: Clock },
+    { id: 'fullscreen', name: t('cat_fullscreen'), icon: Maximize },
     { id: 'panes', name: t('cat_panes_tabs'), icon: LayoutGrid },
   ];
 
-  const shortcutsList = [
+  const categories = [
+    { id: 'all' as const, name: t('shortcuts_all'), icon: Keyboard },
+    ...contentCategories,
+  ];
+
+  const shortcutsList: ShortcutItem[] = [
+    // Terminal Operations & Selection
     {
       category: 'terminal',
       keys: ['Shift', t('key_mouse_left')],
       desc: t('desc_shift_click'),
-      highlight: true,
     },
     {
       category: 'terminal',
       keys: ['Ctrl', 'E'],
       desc: t('desc_ctrl_e'),
-      highlight: true,
     },
     {
       category: 'terminal',
@@ -61,27 +73,48 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
       desc: t('desc_ctrl_l'),
     },
     {
+      category: 'terminal',
+      keys: ['Alt', 'Enter'],
+      desc: t('desc_alt_enter_route'),
+    },
+
+    // Quick Commands & Pinned Snippets
+    {
+      category: 'snippets',
+      keys: ['Alt', '1 ~ 9'],
+      desc: t('pinned_shortcut_run_desc'),
+    },
+    {
+      category: 'snippets',
+      keys: ['Alt', 'Shift', '1 ~ 9'],
+      desc: t('pinned_shortcut_insert_desc'),
+    },
+    {
+      category: 'snippets',
+      keys: ['Shift', t('key_mouse_left')],
+      desc: t('pinned_shortcut_shift_click_desc'),
+    },
+    {
+      category: 'snippets',
+      keys: [t('key_pinned_right_click')],
+      desc: t('pinned_shortcut_right_click_desc'),
+    },
+
+    // History & Smart Completion
+    {
       category: 'history',
       keys: ['Tab'],
       desc: t('desc_tab'),
-      highlight: true,
     },
     {
       category: 'history',
       keys: ['→'],
       desc: t('desc_ghost_accept'),
-      highlight: true,
     },
     {
       category: 'history',
       keys: ['fix / fuck'],
       desc: t('desc_fix_command'),
-      highlight: true,
-    },
-    {
-      category: 'terminal',
-      keys: ['Alt', 'Enter'],
-      desc: t('desc_alt_enter_route'),
     },
     {
       category: 'history',
@@ -93,6 +126,8 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
       keys: ['Esc'],
       desc: t('desc_esc'),
     },
+
+    // Fullscreen TUI
     {
       category: 'fullscreen',
       keys: ['PageUp', 'PageDown'],
@@ -103,6 +138,8 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
       keys: ['q'],
       desc: t('desc_q_fullscreen'),
     },
+
+    // Panes & Window Management
     {
       category: 'panes',
       keys: ['Ctrl', 'Shift', 'I'],
@@ -110,18 +147,57 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
     },
   ];
 
+  const matchSearch = (item: ShortcutItem) =>
+    !search.trim() ||
+    item.desc.toLowerCase().includes(search.toLowerCase()) ||
+    item.keys.some((k) => k.toLowerCase().includes(search.toLowerCase()));
+
   const filtered = shortcutsList.filter((item) => {
     const matchCat = activeCat === 'all' || item.category === activeCat;
-    const matchSearch =
-      !search.trim() ||
-      item.desc.toLowerCase().includes(search.toLowerCase()) ||
-      item.keys.some((k) => k.toLowerCase().includes(search.toLowerCase()));
-    return matchCat && matchSearch;
+    return matchCat && matchSearch(item);
   });
 
+  const getCategoryCount = (catId: 'all' | ShortcutCategoryId) => {
+    if (catId === 'all') return shortcutsList.length;
+    return shortcutsList.filter((item) => item.category === catId).length;
+  };
+
+  const renderCard = (item: ShortcutItem, key: string) => (
+    <div
+      key={key}
+      className="flex items-center justify-between p-3.5 rounded-xl border bg-[#0c1322] border-slate-800/80 hover:border-indigo-500/40 transition-colors"
+    >
+      <div className="flex-1 pr-4">
+        <p className="text-xs text-slate-200 font-medium leading-relaxed">{item.desc}</p>
+      </div>
+      <div className="flex items-center gap-1.5 flex-shrink-0">
+        {item.keys.map((k, kIdx) => (
+          <React.Fragment key={kIdx}>
+            <kbd className="px-2 py-1 rounded bg-[#070b14] border border-slate-700/90 text-[11px] font-mono font-semibold text-indigo-300 shadow-sm">
+              {k}
+            </kbd>
+            {kIdx < item.keys.length - 1 && (
+              <span className="text-slate-600 text-xs font-semibold">+</span>
+            )}
+          </React.Fragment>
+        ))}
+      </div>
+    </div>
+  );
+
+  const groupedSections =
+    activeCat === 'all'
+      ? contentCategories
+          .map((cat) => ({
+            ...cat,
+            items: filtered.filter((item) => item.category === cat.id),
+          }))
+          .filter((sec) => sec.items.length > 0)
+      : [];
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm animate-in fade-in duration-150">
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden text-slate-100 h-[600px] max-h-[90vh] flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md animate-in fade-in duration-150">
+      <div className="bg-slate-900 border border-slate-800/90 rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden text-slate-100 h-[600px] max-h-[90vh] flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 flex-shrink-0 bg-[#070b14]/50 select-none">
           <div className="flex items-center gap-2.5">
@@ -144,22 +220,36 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
         {/* Modal Body: Left vertical navigation + Right shortcuts content */}
         <div className="flex flex-1 overflow-hidden">
           {/* Left vertical category navigation */}
-          <div className="w-48 bg-[#070b14] border-r border-slate-800 p-2.5 space-y-1 flex flex-col overflow-y-auto flex-shrink-0 select-none">
+          <div className="w-56 bg-[#070b14] border-r border-slate-800 p-2.5 space-y-1 flex flex-col overflow-y-auto flex-shrink-0 select-none">
             {categories.map((c) => {
               const Icon = c.icon;
+              const count = getCategoryCount(c.id);
+              const isSelected = activeCat === c.id;
               return (
                 <button
                   key={c.id}
                   type="button"
-                  onClick={() => setActiveCat(c.id as any)}
-                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
-                    activeCat === c.id
+                  onClick={() => setActiveCat(c.id)}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                    isSelected
                       ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
                       : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
                   }`}
+                  title={c.name}
                 >
-                  <Icon className="w-4 h-4 flex-shrink-0" />
-                  <span className="truncate">{c.name}</span>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 flex-shrink-0" />
+                    <span className="truncate">{c.name}</span>
+                  </span>
+                  <span
+                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded-full flex-shrink-0 ${
+                      isSelected
+                        ? 'bg-indigo-500/25 text-indigo-200'
+                        : 'bg-slate-800/80 text-slate-500'
+                    }`}
+                  >
+                    {count}
+                  </span>
                 </button>
               );
             })}
@@ -180,38 +270,36 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
             </div>
 
             {/* Shortcut cards list */}
-            <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+            <div className="flex-1 overflow-y-auto space-y-4 pr-1 custom-scrollbar">
               {filtered.length === 0 ? (
                 <div className="text-center py-16 text-slate-500 text-xs select-none">
                   {t('shortcuts_no_results')}
                 </div>
+              ) : activeCat === 'all' ? (
+                groupedSections.map((sec) => {
+                  const SecIcon = sec.icon;
+                  return (
+                    <div key={sec.id} className="space-y-2">
+                      <div className="flex items-center gap-2 px-1 pt-0.5 select-none">
+                        <SecIcon className="w-3.5 h-3.5 text-indigo-400/90" />
+                        <span className="text-[11px] font-semibold text-slate-300 tracking-wide">
+                          {sec.name}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-500">
+                          ({sec.items.length})
+                        </span>
+                        <div className="flex-1 h-px bg-slate-800/80 ml-1" />
+                      </div>
+                      <div className="space-y-2">
+                        {sec.items.map((item, idx) => renderCard(item, `${sec.id}-${idx}`))}
+                      </div>
+                    </div>
+                  );
+                })
               ) : (
-                filtered.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className={`flex items-center justify-between p-3.5 rounded-xl border transition-all ${
-                      item.highlight
-                        ? 'bg-indigo-950/25 border-indigo-500/35 hover:border-indigo-500/50'
-                        : 'bg-[#0c1322] border-slate-800/80 hover:border-slate-700/80'
-                    }`}
-                  >
-                    <div className="flex-1 pr-4">
-                      <p className="text-xs text-slate-200 font-medium leading-relaxed">{item.desc}</p>
-                    </div>
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
-                      {item.keys.map((k, kIdx) => (
-                        <React.Fragment key={kIdx}>
-                          <kbd className="px-2 py-1 rounded bg-[#070b14] border border-slate-700/90 text-[11px] font-mono font-semibold text-indigo-300 shadow-sm">
-                            {k}
-                          </kbd>
-                          {kIdx < item.keys.length - 1 && (
-                            <span className="text-slate-600 text-xs font-semibold">+</span>
-                          )}
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  </div>
-                ))
+                <div className="space-y-2">
+                  {filtered.map((item, idx) => renderCard(item, `${item.category}-${idx}`))}
+                </div>
               )}
             </div>
           </div>

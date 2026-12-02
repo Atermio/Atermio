@@ -1044,6 +1044,175 @@ impl AiEngine {
         Ok((status, text))
     }
 
+    /// Sends a Chat Completions request with SSE token streaming when `app` and `request_id`
+    /// are provided on OpenAI-compatible endpoints, emitting `ai-chat-stream-delta` events
+    /// incrementally while returning the exact normalized OpenAI Chat Completions JSON shape.
+    async fn send_compat_chat_request_streaming(
+        client: &reqwest::Client,
+        url: &str,
+        api_key: &str,
+        mut body_map: serde_json::Map<String, serde_json::Value>,
+        app: Option<&tauri::AppHandle>,
+        request_id: Option<&str>,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        let (Some(app_handle), Some(req_id)) = (app, request_id) else {
+            return Self::send_compat_chat_request(client, url, api_key, body_map).await;
+        };
+        if Self::is_anthropic_endpoint(url) {
+            return Self::send_compat_chat_request(client, url, api_key, body_map).await;
+        }
+
+        body_map.insert("stream".to_string(), serde_json::Value::Bool(true));
+
+        let mut resp = client
+            .post(url)
+            .header("Authorization", format!("Bearer {}", api_key.trim()))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json")
+            .json(&serde_json::Value::Object(body_map))
+            .send()
+            .await
+            .map_err(|e| format!("Request to {} failed: {}", url, e))?;
+
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+
+        // If error status or server returned plain JSON instead of SSE, read full body directly
+        if !status.is_success() || content_type.contains("application/json") {
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed to read response from {}: {}", url, e))?;
+            return Ok((status, text));
+        }
+
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut full_content = String::new();
+        let mut tool_calls_map: std::collections::BTreeMap<usize, (String, String, String)> =
+            std::collections::BTreeMap::new();
+        let mut saw_sse_data = false;
+
+        let mut process_line = |line_str: &str| {
+            let trimmed = line_str.trim();
+            if trimmed.is_empty() || trimmed.starts_with(':') {
+                return;
+            }
+            let payload = match trimmed.strip_prefix("data:") {
+                Some(rest) => rest.trim(),
+                None => return,
+            };
+            if payload.is_empty() || payload == "[DONE]" {
+                return;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+                return;
+            };
+            saw_sse_data = true;
+
+            let Some(choice) = val.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else {
+                return;
+            };
+            let delta_obj = choice.get("delta").or_else(|| choice.get("message"));
+            let Some(delta_obj) = delta_obj else {
+                return;
+            };
+
+            if let Some(content_delta) = delta_obj.get("content").and_then(|c| c.as_str()) {
+                if !content_delta.is_empty() {
+                    full_content.push_str(content_delta);
+                    let _ = app_handle.emit(
+                        "ai-chat-stream-delta",
+                        serde_json::json!({
+                            "request_id": req_id,
+                            "delta": content_delta,
+                            "reset": false
+                        }),
+                    );
+                }
+            }
+
+            if let Some(tcs) = delta_obj.get("tool_calls").and_then(|t| t.as_array()) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    let entry = tool_calls_map
+                        .entry(idx)
+                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                        if !id.is_empty() {
+                            entry.0 = id.to_string();
+                        }
+                    }
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                            entry.1.push_str(name);
+                        }
+                        if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                            entry.2.push_str(args);
+                        }
+                    }
+                }
+            }
+        };
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Failed reading stream chunk from {}: {}", url, e))?
+        {
+            raw_buf.extend_from_slice(&chunk);
+            while let Some(nl_pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = raw_buf.drain(..=nl_pos).collect();
+                let line_str = String::from_utf8_lossy(&line_bytes);
+                process_line(&line_str);
+            }
+        }
+
+        if !raw_buf.is_empty() {
+            let tail_str = String::from_utf8_lossy(&raw_buf).to_string();
+            process_line(&tail_str);
+            drop(process_line);
+            if !saw_sse_data && tail_str.trim_start().starts_with('{') {
+                // Upstream returned non-SSE JSON without application/json content-type header
+                return Ok((status, tail_str));
+            }
+        }
+
+        let mut msg_obj = serde_json::Map::new();
+        msg_obj.insert("role".to_string(), serde_json::Value::String("assistant".to_string()));
+        msg_obj.insert("content".to_string(), serde_json::Value::String(full_content));
+        if !tool_calls_map.is_empty() {
+            let tool_calls: Vec<serde_json::Value> = tool_calls_map
+                .into_iter()
+                .map(|(idx, (id, name, args))| {
+                    let call_id = if id.is_empty() {
+                        format!("call_{}", idx)
+                    } else {
+                        id
+                    };
+                    serde_json::json!({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args
+                        }
+                    })
+                })
+                .collect();
+            msg_obj.insert("tool_calls".to_string(), serde_json::Value::Array(tool_calls));
+        }
+
+        let normalized = serde_json::json!({
+            "choices": [{ "message": serde_json::Value::Object(msg_obj) }]
+        });
+        Ok((status, normalized.to_string()))
+    }
+
     /// Fetches available model IDs from an OpenAI-compatible, Anthropic, or Ollama endpoint.
     pub async fn fetch_models(
         api_key: &str,
@@ -2386,6 +2555,7 @@ impl AiEngine {
     pub async fn generate_suggestion(
         app: Option<tauri::AppHandle>,
         toolbox: Option<crate::toolbox::ToolboxManager>,
+        request_id: Option<String>,
         prompt: &str,
         context: &str,
         api_key: Option<String>,
@@ -2443,6 +2613,7 @@ impl AiEngine {
         let mut sug = Self::call_llm(
             app,
             toolbox,
+            request_id,
             clean_prompt,
             context,
             &effective_key,
@@ -2468,6 +2639,7 @@ impl AiEngine {
     async fn call_llm(
         app: Option<tauri::AppHandle>,
         toolbox: Option<crate::toolbox::ToolboxManager>,
+        request_id: Option<String>,
         prompt: &str,
         context: &str,
         api_key: &str,
@@ -2699,12 +2871,26 @@ Important guidelines:
             let mut kb_hits_list = initial_kb_hits.clone();
             let mut dummy_edits: Vec<ProposedFileEdit> = Vec::new();
             let mut endpoint_failed = false;
+            let mut stream_enabled = app.is_some() && request_id.is_some();
             let sess_id_for_ev = session_context
                 .as_ref()
                 .map(|s| s.id.clone())
                 .unwrap_or_default();
 
-            for _round in 0..5 {
+            for round in 0..5 {
+                if round > 0 && stream_enabled {
+                    if let (Some(app_handle), Some(req_id)) = (app.as_ref(), request_id.as_deref()) {
+                        let _ = app_handle.emit(
+                            "ai-chat-stream-delta",
+                            serde_json::json!({
+                                "request_id": req_id,
+                                "delta": "",
+                                "reset": true
+                            }),
+                        );
+                    }
+                }
+
                 let mut body_map = serde_json::Map::new();
                 body_map.insert("model".to_string(), serde_json::Value::String(model_name.clone()));
                 body_map.insert("messages".to_string(), serde_json::Value::Array(messages.clone()));
@@ -2714,7 +2900,21 @@ Important guidelines:
                     body_map.insert("tools".to_string(), tools_schema.clone());
                 }
 
-                let (status, text) = match Self::send_compat_chat_request(&client, url, api_key, body_map).await {
+                let req_result = if stream_enabled {
+                    Self::send_compat_chat_request_streaming(
+                        &client,
+                        url,
+                        api_key,
+                        body_map,
+                        app.as_ref(),
+                        request_id.as_deref(),
+                    )
+                    .await
+                } else {
+                    Self::send_compat_chat_request(&client, url, api_key, body_map).await
+                };
+
+                let (status, text) = match req_result {
                     Ok(pair) => pair,
                     Err(e) => {
                         last_error = e;
@@ -2736,12 +2936,16 @@ Important guidelines:
                     break;
                 }
 
-                // Graceful fallback if gateway/model rejects `tools` or `image_url` payload
+                // Graceful fallback if gateway/model rejects `tools`, `image_url`, or `stream` payload
                 if (status == reqwest::StatusCode::BAD_REQUEST
                     || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
-                    && (active_tools || !image_attachments.is_empty())
+                    && (active_tools || !image_attachments.is_empty() || stream_enabled)
                     && used_tools_list.is_empty()
                 {
+                    if stream_enabled && !active_tools && image_attachments.is_empty() {
+                        stream_enabled = false;
+                        continue;
+                    }
                     active_tools = false;
                     let fallback_note = if !image_attachments.is_empty() {
                         let names: Vec<String> = image_attachments.iter().map(|i| i.name.clone()).collect();
@@ -3232,20 +3436,79 @@ Important guidelines:
         let (kb_context_block, initial_kb_hits) =
             Self::build_auto_kb_context(last_user_query, kb_on, &kb_srcs).await;
 
-        let custom_block = custom_system_prompt
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| format!("\n\nAdditional Skill / Operator Instructions:\n{}", s.trim()))
+        let trimmed_custom_prompt = custom_system_prompt
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+
+        let custom_block = trimmed_custom_prompt
+            .map(|s| format!("\n\nAdditional Skill / Operator Instructions:\n{}", s))
             .unwrap_or_default();
 
-        let can_exec_commands = match session_context.as_ref() {
-            None => true,
-            Some(s) => matches!(
-                s.session_type.as_str(),
-                "local" | "ssh" | "telnet" | "serial" | ""
-            ),
-        };
+        let can_exec_commands = tools_on
+            && match session_context.as_ref() {
+                None => true,
+                Some(s) => matches!(
+                    s.session_type.as_str(),
+                    "local" | "ssh" | "telnet" | "serial" | ""
+                ),
+            };
 
-        let system_prompt = if is_en {
+        let system_prompt = if !tools_on && trimmed_custom_prompt.is_some() && terminal_context.trim().is_empty() {
+            // Pure offline analysis / document generation mode (e.g. session replay postmortem or SKILL distillation)
+            if is_en {
+                format!(
+                    "{}\n\nImportant: Tool calling is disabled in this offline mode. Do NOT invoke any tools, do NOT attempt to execute live commands, and NEVER output XML/DSML/tool-call tags. Produce the final Markdown output directly based strictly on the provided content.",
+                    trimmed_custom_prompt.unwrap()
+                )
+            } else {
+                format!(
+                    "{}\n\n重要约束：当前处于离线分析模式，所有工具调用均已关闭。严禁尝试调用任何工具或执行实时终端核验命令，严禁输出任何 XML/DSML/函数调用标签，请严格基于用户提供的文本直接输出完整的最终 Markdown 内容。",
+                    trimmed_custom_prompt.unwrap()
+                )
+            }
+        } else if !tools_on {
+            // Read-only Copilot chat when user has disabled AI tools
+            if is_en {
+                format!(
+                    r#"You are AITerminal Copilot, an expert DevOps, Network Engineering, and Systems Architecture assistant.
+Active session environment: {}.{}
+
+Operating Rules:
+1. Respond clearly in English using structured GitHub-flavored Markdown.
+2. Tool calling is currently disabled. Do NOT attempt to invoke tools or output any XML/DSML/function-call blocks.
+3. Place any recommended or follow-up commands inside dedicated fenced code blocks (e.g. ```bash, ```powershell, or ```cli) for the operator to review.
+
+Live Terminal / Session Context:
+```
+{}
+```{}"#,
+                    shell_name,
+                    custom_block,
+                    terminal_context.chars().take(14_000).collect::<String>(),
+                    kb_context_block
+                )
+            } else {
+                format!(
+                    r#"你是 AITerminal 智能运维副驾驶（AI Copilot），资深系统运维、网络工程与架构专家。
+当前活跃会话环境: {}。{}
+
+回复规范：
+1. 请使用清晰的中文与结构化 Markdown 进行分析解答。
+2. 当前已关闭工具调用，严禁尝试调用任何工具或输出 XML/DSML/函数调用标签。
+3. 如需提供排查或修复命令，请放入独立代码块（如 ```bash、```powershell 或 ```cli），方便运维人员审阅执行。
+
+当前实时终端 / 多窗格上下文快照：
+```
+{}
+```{}"#,
+                    shell_name,
+                    custom_block,
+                    terminal_context.chars().take(14_000).collect::<String>(),
+                    kb_context_block
+                )
+            }
+        } else if is_en {
             format!(
                 r#"You are AITerminal Copilot, an expert DevOps, Network Engineering, and Systems Architecture assistant embedded alongside live SSH, Local Shell, Serial, Telnet, VNC, RDP, SPICE, and X11 sessions.
 Active session environment: {}.{}
@@ -3348,7 +3611,7 @@ Live Terminal / Session Context:
         }
 
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(45))
+            .timeout(std::time::Duration::from_secs(90))
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
@@ -3363,9 +3626,23 @@ Live Terminal / Session Context:
             let mut kb_hits_list = initial_kb_hits.clone();
             let mut proposed_edits: Vec<ProposedFileEdit> = Vec::new();
             let mut stripped_multimodal = false;
+            let mut stream_enabled = app.is_some() && !req_id.is_empty();
             let mut endpoint_failed = false;
 
-            for _round in 0..6 {
+            for round in 0..6 {
+                if round > 0 && stream_enabled {
+                    if let Some(app_handle) = app.as_ref() {
+                        let _ = app_handle.emit(
+                            "ai-chat-stream-delta",
+                            serde_json::json!({
+                                "request_id": req_id.as_str(),
+                                "delta": "",
+                                "reset": true
+                            }),
+                        );
+                    }
+                }
+
                 let mut body_map = serde_json::Map::new();
                 body_map.insert("model".to_string(), serde_json::Value::String(model_name.clone()));
                 body_map.insert("messages".to_string(), serde_json::Value::Array(messages.clone()));
@@ -3375,15 +3652,28 @@ Live Terminal / Session Context:
                     body_map.insert("tools".to_string(), tools_schema.clone());
                 }
 
-                let (status, text) =
-                    match Self::send_compat_chat_request(&client, url, &effective_key, body_map).await {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            last_error = e;
-                            endpoint_failed = true;
-                            break;
-                        }
-                    };
+                let req_result = if stream_enabled {
+                    Self::send_compat_chat_request_streaming(
+                        &client,
+                        url,
+                        &effective_key,
+                        body_map,
+                        app.as_ref(),
+                        Some(req_id.as_str()),
+                    )
+                    .await
+                } else {
+                    Self::send_compat_chat_request(&client, url, &effective_key, body_map).await
+                };
+
+                let (status, text) = match req_result {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        last_error = e;
+                        endpoint_failed = true;
+                        break;
+                    }
+                };
 
                 let clean_text = text.trim_start_matches('\u{feff}').trim();
                 if clean_text.starts_with("<!doctype") || clean_text.starts_with("<html") {
@@ -3397,12 +3687,16 @@ Live Terminal / Session Context:
                     break;
                 }
 
-                // Graceful fallback if non-vision or non-tool model rejects request schema
+                // Graceful fallback if non-vision, non-tool, or non-stream model rejects request schema
                 if (status == reqwest::StatusCode::BAD_REQUEST
                     || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
-                    && (active_tools || (has_images && !stripped_multimodal))
+                    && (active_tools || (has_images && !stripped_multimodal) || stream_enabled)
                     && used_tools_list.is_empty()
                 {
+                    if stream_enabled && !active_tools && !(has_images && !stripped_multimodal) {
+                        stream_enabled = false;
+                        continue;
+                    }
                     active_tools = false;
                     stripped_multimodal = true;
                     messages = messages
@@ -3451,7 +3745,7 @@ Live Terminal / Session Context:
                             let fn_args =
                                 fn_obj.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
 
-                            let step_id = format!("{}-step-{}-{}", req_id, _round, tc_idx);
+                            let step_id = format!("{}-step-{}-{}", req_id, round, tc_idx);
 
                             // =========================================================================
                             // Primary Gate: Terminal Command Approval & Execution (`execute_terminal_command`)
@@ -3835,7 +4129,10 @@ Live Terminal / Session Context:
     }
 
     /// Review and analyze executed command and terminal output (diagnostic workbench)
+    #[allow(clippy::too_many_arguments)]
     pub async fn review_execution(
+        app: Option<tauri::AppHandle>,
+        request_id: Option<String>,
         goal: &str,
         command: &str,
         output: &str,
@@ -3858,7 +4155,22 @@ Live Terminal / Session Context:
             }
         };
 
-        match Self::call_llm_for_review(goal, command, output, context, &effective_key, base_url, model, custom_system_prompt, environment.as_deref(), language.as_deref()).await {
+        match Self::call_llm_for_review(
+            app,
+            request_id,
+            goal,
+            command,
+            output,
+            context,
+            &effective_key,
+            base_url,
+            model,
+            custom_system_prompt,
+            environment.as_deref(),
+            language.as_deref(),
+        )
+        .await
+        {
             Ok(rev) => Ok(rev),
             Err(err) => {
                 eprintln!("[AI Review LLM Error] {}. Falling back to heuristic review.", err);
@@ -3875,7 +4187,10 @@ Live Terminal / Session Context:
     }
 
     /// Call LLM to review and diagnose terminal output
+    #[allow(clippy::too_many_arguments)]
     async fn call_llm_for_review(
+        app: Option<tauri::AppHandle>,
+        request_id: Option<String>,
         goal: &str,
         command: &str,
         output: &str,
@@ -4078,7 +4393,7 @@ Example when goal is NOT met (Genuine error requiring next step):
         };
 
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(45))
+            .timeout(std::time::Duration::from_secs(90))
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
@@ -4097,7 +4412,30 @@ Example when goal is NOT met (Genuine error requiring next step):
             );
             body_map.insert("stream".to_string(), serde_json::Value::Bool(false));
 
-            let (status, text) = match Self::send_compat_chat_request(&client, url, api_key, body_map).await {
+            let req_result = if app.is_some() && request_id.is_some() {
+                let first = Self::send_compat_chat_request_streaming(
+                    &client,
+                    url,
+                    api_key,
+                    body_map.clone(),
+                    app.as_ref(),
+                    request_id.as_deref(),
+                )
+                .await;
+                match first {
+                    Ok((st, _))
+                        if st == reqwest::StatusCode::BAD_REQUEST
+                            || st == reqwest::StatusCode::UNPROCESSABLE_ENTITY =>
+                    {
+                        Self::send_compat_chat_request(&client, url, api_key, body_map).await
+                    }
+                    other => other,
+                }
+            } else {
+                Self::send_compat_chat_request(&client, url, api_key, body_map).await
+            };
+
+            let (status, text) = match req_result {
                 Ok(pair) => pair,
                 Err(e) => {
                     if primary_api_error.is_none() {

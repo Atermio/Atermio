@@ -387,6 +387,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               <NativeTerminal
                 session={session.type === 'serial' ? { ...session, connectNonce: (session.connectNonce || 0) + serialHandoffNonce } : session}
                 isActive={isActive && activeMode === 'native'}
+                isViewSelected={activeMode === 'native'}
                 onUpdateSessionStatus={(status) => {
                   if (activeMode === 'native') {
                     onUpdateSessionStatus?.(status);
@@ -406,6 +407,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                 session={session.type === 'serial' ? { ...session, connectNonce: (session.connectNonce || 0) + serialHandoffNonce } : session}
                 aiConfig={aiConfig}
                 isActive={isActive && activeMode !== 'native'}
+                isViewSelected={activeMode !== 'native'}
                 isAgentActive={activeMode === 'agent'}
                 onSwitchToNativeMode={() => handleModeChange('native')}
                 onToggleAgent={() => handleModeChange(activeMode === 'agent' ? 'shell' : 'agent')}

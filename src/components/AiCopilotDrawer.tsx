@@ -28,6 +28,9 @@ import {
   XCircle,
   ChevronDown,
   ChevronUp,
+  Cpu,
+  RefreshCw,
+  Settings,
 } from 'lucide-react';
 import {
   Session,
@@ -65,6 +68,16 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 import { highlightCode, highlightShellCommand } from '../utils/codeHighlighter';
 import { AttachmentChip, ImageLightboxModal } from './AttachmentChip';
 import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
+import {
+  AI_PROVIDER_PRESETS,
+  AiProviderProfile,
+  getSavedProviderProfiles,
+  upsertProviderProfile,
+  resolveProviderId,
+  isLocalKeylessUrl,
+  isProviderProfileConfigured,
+  AI_PROVIDER_PROFILES_UPDATED_EVENT,
+} from '../utils/aiProviders';
 
 export interface PaneContextSnapshot {
   sessionId: string;
@@ -84,6 +97,7 @@ export interface AiCopilotDrawerProps {
   onInsertInTerminal: (command: string) => void;
   onOpenFileDiff: (edit: { path?: string; content: string; description?: string }) => void;
   onOpenSettingsTab?: (tab: string) => void;
+  onUpdateAiConfig?: (next: AiConfig) => void;
 }
 
 interface CmdExecTracker {
@@ -450,6 +464,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   onInsertInTerminal,
   onOpenFileDiff,
   onOpenSettingsTab,
+  onUpdateAiConfig,
 }) => {
   const { t, lang } = useI18n();
   const [messages, setMessages] = useState<CopilotChatMessage[]>([]);
@@ -458,6 +473,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const [isThinking, setIsThinking] = useState(false);
   const [liveToolSteps, setLiveToolSteps] = useState<CopilotToolStep[]>([]);
   const [liveCmdSteps, setLiveCmdSteps] = useState<CopilotCommandStep[]>([]);
+  const [liveStreamReply, setLiveStreamReply] = useState<string>('');
   const [expandedCmdStepIds, setExpandedCmdStepIds] = useState<Record<string, boolean>>({});
   const [contextScope, setContextScope] = useState<'active' | 'all_panes'>('active');
   const [approvalMode, setApprovalModeState] = useState<ApprovalMode>(() => getApprovalMode());
@@ -469,6 +485,158 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const [selectedSkillIdx, setSelectedSkillIdx] = useState(0);
   const skillsMenuRef = useRef<HTMLDivElement>(null);
   const skillsBtnRef = useRef<HTMLButtonElement>(null);
+
+  // Quick Model & Provider Switcher state
+  const [showModelMenu, setShowModelMenu] = useState(false);
+  const [modelSearch, setModelSearch] = useState('');
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [providerProfiles, setProviderProfiles] = useState<Record<string, AiProviderProfile>>(() =>
+    getSavedProviderProfiles()
+  );
+  const modelMenuRef = useRef<HTMLDivElement>(null);
+  const modelBtnRef = useRef<HTMLButtonElement>(null);
+
+  const activeProviderId = useMemo(() => resolveProviderId(aiConfig), [aiConfig]);
+
+  useEffect(() => {
+    const syncProfiles = () => setProviderProfiles(getSavedProviderProfiles());
+    window.addEventListener(AI_PROVIDER_PROFILES_UPDATED_EVENT, syncProfiles);
+    window.addEventListener('storage', syncProfiles);
+    return () => {
+      window.removeEventListener(AI_PROVIDER_PROFILES_UPDATED_EVENT, syncProfiles);
+      window.removeEventListener('storage', syncProfiles);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showModelMenu) return;
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (modelMenuRef.current?.contains(target) || modelBtnRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setShowModelMenu(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowModelMenu(false);
+    };
+    document.addEventListener('mousedown', onOutside, true);
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('mousedown', onOutside, true);
+      document.removeEventListener('keydown', onKey, true);
+    };
+  }, [showModelMenu]);
+
+  const modelSwitcherGroups = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    const orderedIds: string[] = [activeProviderId];
+    for (const preset of AI_PROVIDER_PRESETS) {
+      if (preset.id === activeProviderId) continue;
+      if (isProviderProfileConfigured(preset.id, providerProfiles[preset.id])) {
+        orderedIds.push(preset.id);
+      }
+    }
+    return orderedIds
+      .map((pid) => {
+        const preset = AI_PROVIDER_PRESETS.find((p) => p.id === pid);
+        const saved = providerProfiles[pid];
+        const isActive = pid === activeProviderId;
+        const label = preset ? t(preset.nameKey as any) : pid;
+        const rawModels: string[] = [];
+        const pushUnique = (m?: string) => {
+          const clean = (m || '').trim();
+          if (clean && !rawModels.includes(clean)) rawModels.push(clean);
+        };
+        if (isActive) pushUnique(aiConfig.model);
+        pushUnique(saved?.model);
+        if (saved?.models && saved.models.length > 0) {
+          for (const m of saved.models) pushUnique(m);
+        } else if (
+          preset &&
+          preset.suggestedModels.length > 0 &&
+          Boolean((isActive ? aiConfig.apiKey : saved?.apiKey)?.trim())
+        ) {
+          for (const m of preset.suggestedModels) pushUnique(m);
+        }
+        const filtered = q
+          ? rawModels.filter(
+              (m) => m.toLowerCase().includes(q) || label.toLowerCase().includes(q)
+            )
+          : rawModels;
+        return {
+          providerId: pid,
+          label,
+          isActive,
+          baseUrl: isActive ? aiConfig.baseUrl : saved?.baseUrl || preset?.baseUrl || '',
+          apiKey: isActive ? aiConfig.apiKey : saved?.apiKey || '',
+          models: filtered.slice(0, 60),
+        };
+      })
+      .filter((g) => g.models.length > 0);
+  }, [activeProviderId, aiConfig.baseUrl, aiConfig.apiKey, aiConfig.model, modelSearch, providerProfiles, t]);
+
+  const handleSelectCopilotModel = (providerId: string, modelName: string) => {
+    const cleanModel = modelName.trim();
+    if (!cleanModel) return;
+    const preset = AI_PROVIDER_PRESETS.find((p) => p.id === providerId);
+    const saved = providerProfiles[providerId];
+    const isSame = providerId === activeProviderId;
+    const nextBaseUrl = isSame ? aiConfig.baseUrl : saved?.baseUrl || preset?.baseUrl || aiConfig.baseUrl;
+    const nextApiKey = isSame ? aiConfig.apiKey : saved?.apiKey ?? '';
+
+    const nextConfig: AiConfig = {
+      ...aiConfig,
+      providerId,
+      baseUrl: nextBaseUrl,
+      apiKey: nextApiKey,
+      model: cleanModel,
+    };
+    const updatedProfiles = upsertProviderProfile({
+      providerId,
+      baseUrl: nextBaseUrl,
+      apiKey: nextApiKey,
+      model: cleanModel,
+      models: saved?.models,
+    });
+    setProviderProfiles(updatedProfiles);
+    onUpdateAiConfig?.(nextConfig);
+    setShowModelMenu(false);
+    setModelSearch('');
+    showToast(`${t('copilot_model_switched')}: ${cleanModel}`);
+  };
+
+  const handleRefreshCopilotModels = async () => {
+    if (fetchingModels) return;
+    if (!aiConfig.apiKey && !isLocalKeylessUrl(aiConfig.baseUrl)) {
+      showToast(t('api_test_need_key'));
+      return;
+    }
+    setFetchingModels(true);
+    try {
+      const list = await invoke<string[]>('fetch_ai_models', {
+        apiKey: aiConfig.apiKey || '',
+        baseUrl: aiConfig.baseUrl || null,
+      });
+      if (list && list.length > 0) {
+        const updated = upsertProviderProfile({
+          providerId: activeProviderId,
+          apiKey: aiConfig.apiKey,
+          baseUrl: aiConfig.baseUrl,
+          model: aiConfig.model,
+          models: list,
+        });
+        setProviderProfiles(updated);
+      }
+    } catch (err: any) {
+      showToast(String(err));
+    } finally {
+      setFetchingModels(false);
+    }
+  };
 
   // Detect live `/` slash prefix in Copilot input (e.g. `/`, `/net`, `/k8s`)
   const slashInputMatch = !slashDismissed && /^\/[a-zA-Z0-9_-]*$/.test(input);
@@ -617,9 +785,23 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   };
 
   const activeReqIdRef = useRef<string | null>(null);
+  const activeStreamRawRef = useRef<string>('');
+  const activeMaskerRef = useRef<{ masker: PrivacyMasker; enabled: boolean } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Auto-grow Copilot composer textarea smoothly with content up to 180px, then scroll internally
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const minH = 44;
+    const maxH = 180;
+    const nextH = Math.min(Math.max(el.scrollHeight, minH), maxH);
+    el.style.height = `${nextH}px`;
+    el.style.overflowY = el.scrollHeight > maxH ? 'auto' : 'hidden';
+  }, [input, isOpen]);
 
   // Sync skills, KB, tools, and global approval mode
   useEffect(() => {
@@ -644,11 +826,12 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     };
   }, []);
 
-  // Listen to backend live Copilot tool & command approval / execution progress events
+  // Listen to backend live Copilot tool, command approval, and SSE stream delta events
   useEffect(() => {
     let disposed = false;
     let unlistenTool: (() => void) | null = null;
     let unlistenCmd: (() => void) | null = null;
+    let unlistenStream: (() => void) | null = null;
 
     listen<CopilotToolStep>('copilot-tool-step', (ev) => {
       if (disposed) return;
@@ -696,10 +879,45 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       })
       .catch(() => {});
 
+    let streamRafId: number | null = null;
+    listen<{ request_id?: string; delta?: string; reset?: boolean }>('ai-chat-stream-delta', (ev) => {
+      if (disposed) return;
+      const payload = ev.payload;
+      if (!payload || payload.request_id !== activeReqIdRef.current) return;
+      if (payload.reset) {
+        activeStreamRawRef.current = '';
+      }
+      if (payload.delta) {
+        activeStreamRawRef.current += payload.delta;
+      }
+      if (streamRafId === null) {
+        streamRafId = requestAnimationFrame(() => {
+          streamRafId = null;
+          if (disposed) return;
+          const m = activeMaskerRef.current;
+          const display =
+            m && m.enabled ? m.masker.restore(activeStreamRawRef.current) : activeStreamRawRef.current;
+          setLiveStreamReply(display);
+        });
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenStream = fn;
+        }
+      })
+      .catch(() => {});
+
     return () => {
       disposed = true;
+      if (streamRafId !== null) {
+        cancelAnimationFrame(streamRafId);
+      }
       unlistenTool?.();
       unlistenCmd?.();
+      unlistenStream?.();
     };
   }, []);
 
@@ -744,7 +962,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages, isThinking, liveToolSteps, liveCmdSteps, isOpen]);
+  }, [messages, isThinking, liveToolSteps, liveCmdSteps, liveStreamReply, isOpen]);
 
   const showToast = (msg: string) => {
     setToastText(msg);
@@ -969,8 +1187,10 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
 
       const reqId = `cop-req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       activeReqIdRef.current = reqId;
+      activeStreamRawRef.current = '';
       setLiveToolSteps([]);
       setLiveCmdSteps([]);
+      setLiveStreamReply('');
 
       const nextHistory = [...messages, userMsg];
       setMessages(nextHistory);
@@ -980,6 +1200,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
 
       const privacyEnabled = isPrivacyMaskingEnabled();
       const masker = new PrivacyMasker(activeSession, aiConfig.apiKey ? [aiConfig.apiKey] : []);
+      activeMaskerRef.current = { masker, enabled: privacyEnabled };
       const rawCtx = buildTerminalContextText();
       const safeCtx = privacyEnabled ? masker.mask(rawCtx) : rawCtx;
 
@@ -1150,8 +1371,11 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         ]);
       } finally {
         activeReqIdRef.current = null;
+        activeStreamRawRef.current = '';
+        activeMaskerRef.current = null;
         setLiveToolSteps([]);
         setLiveCmdSteps([]);
+        setLiveStreamReply('');
         setIsThinking(false);
       }
     },
@@ -2018,14 +2242,19 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           ))
         )}
 
-        {/* Live Thinking & Real-Time Command / Tool Approval Card */}
+        {/* Live Thinking, Streaming Markdown & Real-Time Command / Tool Approval Card */}
         {isThinking && (
           <div className="rounded-2xl p-3 bg-slate-900/65 border border-slate-800/90 text-xs space-y-2">
             {liveCmdSteps.length > 0 && renderCommandStepsPanel(liveCmdSteps, true)}
             {liveToolSteps.length > 0 && renderToolStepsTimeline(liveToolSteps, true)}
+            {liveStreamReply && (
+              <div className="select-text">
+                <MarkdownRenderer content={liveStreamReply} />
+              </div>
+            )}
             <div className="text-slate-400 flex items-center gap-2">
-              <Loader2 className="w-4 h-4 animate-spin text-indigo-400 shrink-0" />
-              <span>{t('copilot_thinking')}</span>
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
+              <span>{liveStreamReply ? t('rec_ai_streaming') : t('copilot_thinking')}</span>
             </div>
           </div>
         )}
@@ -2095,98 +2324,211 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           />
         )}
 
-        <textarea
-          ref={textareaRef}
-          value={input}
-          onChange={(e) => {
-            setInput(e.target.value);
-            setSlashDismissed(false);
-          }}
-          onPaste={handlePaste}
-          onKeyDown={(e) => {
-            if (isSkillsPopupVisible) {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setSelectedSkillIdx((prev) => (prev + 1) % visibleSkills.length);
-                return;
-              }
-              if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setSelectedSkillIdx((prev) => (prev - 1 + visibleSkills.length) % visibleSkills.length);
-                return;
-              }
-              if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && slashInputMatch)) {
-                e.preventDefault();
-                const picked = visibleSkills[selectedSkillIdx] || visibleSkills[0];
-                if (picked) applyCopilotSkill(picked);
-                return;
-              }
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                setShowSkillsMenu(false);
-                setSlashDismissed(true);
-                return;
-              }
-            }
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              sendCopilotTurn();
-            }
-          }}
-          rows={3}
-          placeholder={t('copilot_input_placeholder')}
-          className="w-full px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800 focus:border-indigo-500/60 focus:outline-none text-xs text-slate-100 placeholder-slate-500 resize-none"
-        />
+        {/* Unified Composer Box (textarea + embedded compact toolbar & adaptive model switcher) */}
+        <div className="relative rounded-xl bg-slate-900/90 border border-slate-800 focus-within:border-indigo-500/60 transition-colors">
+          {showModelMenu && (
+            <div
+              ref={modelMenuRef}
+              onClick={(e) => e.stopPropagation()}
+              className="absolute bottom-full left-0 right-0 mb-2 rounded-xl border border-slate-700/90 bg-[#0b1120]/98 shadow-2xl z-50 overflow-hidden backdrop-blur-md flex flex-col max-h-72"
+            >
+              <div className="p-2 border-b border-slate-800/90 flex items-center gap-1.5 bg-slate-950/70">
+                <input
+                  type="text"
+                  value={modelSearch}
+                  onChange={(e) => setModelSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && modelSearch.trim()) {
+                      e.preventDefault();
+                      handleSelectCopilotModel(activeProviderId, modelSearch.trim());
+                    }
+                  }}
+                  placeholder={t('copilot_model_search_placeholder')}
+                  autoFocus
+                  className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700/80 text-[11px] font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="button"
+                  disabled={fetchingModels}
+                  onClick={() => void handleRefreshCopilotModels()}
+                  className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-sky-300 disabled:opacity-45 cursor-pointer shrink-0"
+                  title={t('copilot_model_refresh_tip')}
+                >
+                  <RefreshCw className={`w-3 h-3 ${fetchingModels ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+              <div className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-2 custom-scrollbar">
+                {modelSwitcherGroups.map((group) => (
+                  <div key={group.providerId} className="space-y-0.5">
+                    <div className="px-2 py-0.5 flex items-center justify-between text-[10px] font-semibold text-slate-400">
+                      <span className="truncate">{group.label}</span>
+                      {group.isActive && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                      )}
+                    </div>
+                    {group.models.map((m) => {
+                      const isCurrent = group.isActive && aiConfig.model === m;
+                      return (
+                        <button
+                          key={`${group.providerId}:${m}`}
+                          type="button"
+                          onClick={() => handleSelectCopilotModel(group.providerId, m)}
+                          className={`w-full px-2 py-1 rounded-lg text-left text-[11px] font-mono flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            isCurrent
+                              ? 'bg-indigo-600/25 border border-indigo-500/50 text-indigo-200 font-semibold'
+                              : 'border border-transparent text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                          }`}
+                        >
+                          <span className="truncate">{m}</span>
+                          {isCurrent && <Check className="w-3 h-3 text-indigo-300 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+                {modelSearch.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectCopilotModel(activeProviderId, modelSearch.trim())}
+                    className="w-full px-2 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-left text-[11px] text-indigo-200 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Cpu className="w-3 h-3 shrink-0" />
+                    <span className="truncate">
+                      {t('copilot_model_use_custom')}: <code className="font-mono">{modelSearch.trim()}</code>
+                    </span>
+                  </button>
+                )}
+              </div>
+              {onOpenSettingsTab && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowModelMenu(false);
+                    onOpenSettingsTab('provider');
+                  }}
+                  className="px-3 py-1.5 border-t border-slate-800/90 bg-slate-950/70 hover:bg-slate-900 text-[11px] text-slate-400 hover:text-indigo-300 flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Settings className="w-3 h-3" />
+                  <span>{t('copilot_model_manage_providers')}</span>
+                </button>
+              )}
+            </div>
+          )}
 
-        <div className="flex items-center justify-between mt-2">
-          <div className="flex items-center gap-1.5">
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              accept=".log,.txt,.md,.json,.yaml,.yml,.toml,.conf,.cfg,.ini,.sh,.ps1,.py,.csv,image/*"
-              onChange={handleFileChange}
-              className="hidden"
-            />
+          <textarea
+            ref={textareaRef}
+            value={input}
+            onChange={(e) => {
+              setInput(e.target.value);
+              setSlashDismissed(false);
+            }}
+            onPaste={handlePaste}
+            onKeyDown={(e) => {
+              if (isSkillsPopupVisible) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setSelectedSkillIdx((prev) => (prev + 1) % visibleSkills.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setSelectedSkillIdx((prev) => (prev - 1 + visibleSkills.length) % visibleSkills.length);
+                  return;
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && slashInputMatch)) {
+                  e.preventDefault();
+                  const picked = visibleSkills[selectedSkillIdx] || visibleSkills[0];
+                  if (picked) applyCopilotSkill(picked);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setShowSkillsMenu(false);
+                  setSlashDismissed(true);
+                  return;
+                }
+              }
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendCopilotTurn();
+              }
+            }}
+            rows={1}
+            placeholder={t('copilot_input_placeholder')}
+            className="w-full px-3 pt-2.5 pb-1.5 bg-transparent focus:outline-none text-xs leading-relaxed text-slate-100 placeholder-slate-500 resize-none block custom-scrollbar"
+          />
+
+          <div className="px-2 pb-1.5 pt-1 border-t border-slate-800/60 flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1 min-w-0 flex-1">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept=".log,.txt,.md,.json,.yaml,.yml,.toml,.conf,.cfg,.ini,.sh,.ps1,.py,.csv,image/*"
+                onChange={handleFileChange}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="p-1.5 rounded-lg hover:bg-slate-800/80 text-sky-400 hover:text-sky-300 transition-colors cursor-pointer shrink-0"
+                title={`${t('ai_attach_btn')} · ${t('ai_attach_tip')}`}
+                aria-label={t('ai_attach_btn')}
+              >
+                <Paperclip className="w-3.5 h-3.5" />
+              </button>
+              <button
+                ref={skillsBtnRef}
+                type="button"
+                onClick={() => {
+                  setShowModelMenu(false);
+                  setSlashDismissed(false);
+                  setShowSkillsMenu((v) => !v);
+                }}
+                className={`p-1.5 rounded-lg transition-colors cursor-pointer shrink-0 ${
+                  isSkillsPopupVisible
+                    ? 'bg-indigo-600 text-white'
+                    : 'hover:bg-slate-800/80 text-violet-400 hover:text-violet-300'
+                }`}
+                title={`${t('ai_skills_btn')} · ${t('ai_skills_tip')}`}
+                aria-label={t('ai_skills_btn')}
+              >
+                <Zap className="w-3.5 h-3.5" />
+              </button>
+              <button
+                ref={modelBtnRef}
+                type="button"
+                onClick={() => {
+                  setShowSkillsMenu(false);
+                  setShowModelMenu((v) => !v);
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition-colors cursor-pointer min-w-0 max-w-full ${
+                  showModelMenu
+                    ? 'bg-indigo-600/25 text-indigo-200'
+                    : 'hover:bg-slate-800/80 text-slate-300 hover:text-white'
+                }`}
+                title={`${t('copilot_model_switcher_tip')}${aiConfig.model ? ` (${aiConfig.model})` : ''}`}
+              >
+                <Cpu className="w-3 h-3 text-indigo-400 shrink-0" />
+                <span className="font-mono text-[11px] truncate">{aiConfig.model || 'Model'}</span>
+                <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+              </button>
+            </div>
+
             <button
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 transition-colors cursor-pointer"
-              title={t('ai_attach_tip')}
-            >
-              <Paperclip className="w-3.5 h-3.5 text-sky-400" />
-              {t('ai_attach_btn')}
-            </button>
-            <button
-              ref={skillsBtnRef}
               type="button"
-              onClick={() => {
-                setSlashDismissed(false);
-                setShowSkillsMenu((v) => !v);
-              }}
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${
-                isSkillsPopupVisible
-                  ? 'bg-indigo-600 text-white border-indigo-500'
-                  : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
-              }`}
-              title={t('ai_skills_tip')}
+              onClick={() => sendCopilotTurn()}
+              disabled={isThinking || (!input.trim() && attachments.length === 0)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-500 to-sky-500 hover:from-indigo-400 hover:to-sky-400 disabled:opacity-45 text-white text-[11px] font-semibold shadow-sm shadow-indigo-500/20 transition-all cursor-pointer shrink-0 whitespace-nowrap"
             >
-              <Zap className="w-3.5 h-3.5 text-violet-400" />
-              {t('ai_skills_btn')}
+              {isThinking ? (
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              ) : (
+                <Send className="w-3 h-3 shrink-0" />
+              )}
+              <span>{t('copilot_send_btn')}</span>
             </button>
           </div>
-
-          <button
-            onClick={() => sendCopilotTurn()}
-            disabled={isThinking || (!input.trim() && attachments.length === 0)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 hover:from-indigo-400 hover:to-sky-400 disabled:opacity-45 text-white text-xs font-semibold shadow-md shadow-indigo-500/20 transition-all cursor-pointer"
-          >
-            {isThinking ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Send className="w-3.5 h-3.5" />
-            )}
-            {t('copilot_send_btn')}
-          </button>
         </div>
       </div>
     </aside>

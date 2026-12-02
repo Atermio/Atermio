@@ -6,6 +6,7 @@ import { Replayer } from 'rrweb';
 import type { eventWithTime } from 'rrweb';
 import 'rrweb/dist/style.css';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
   Play,
   Pause,
@@ -35,7 +36,9 @@ import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { stripAnsi } from '../utils/logging';
 import { getSavedAiSkills, parseSkillMarkdown, saveAiSkills } from '../utils/aiSkills';
+import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { buildOfflineRrwebHtml, formatDurationHms } from '../utils/domRecorder';
+import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface SessionReplayPlayerProps {
   recording: RecordingMeta;
@@ -86,8 +89,13 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
   // AI distillation state
   const [aiBusy, setAiBusy] = useState<'report' | 'skill' | null>(null);
   const [aiResult, setAiResult] = useState<{ mode: 'report' | 'skill'; text: string } | null>(null);
+  const [aiViewMode, setAiViewMode] = useState<'preview' | 'raw'>('preview');
+  const [kbFilename, setKbFilename] = useState<string>('');
+  const [skillNameInput, setSkillNameInput] = useState<string>('');
+  const [skillSlashInput, setSkillSlashInput] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [copiedAi, setCopiedAi] = useState(false);
+  const aiScrollRef = useRef<HTMLDivElement>(null);
 
   const curEventIdxRef = useRef<number>(0);
   const curTimeRef = useRef<number>(0);
@@ -606,46 +614,114 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
   };
 
   const handleAiDistill = async (mode: 'report' | 'skill') => {
-    if (!aiConfig?.apiKey) {
+    const isLocalEndpoint =
+      !!aiConfig?.baseUrl &&
+      /(?:localhost|127\.0\.0\.1|0\.0\.0\.0)/i.test(aiConfig.baseUrl);
+    if (!aiConfig?.apiKey && !isLocalEndpoint) {
       setStatusMsg(t('rec_ai_config_missing'));
       return;
     }
+    const reqId = `rec-ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setAiBusy(mode);
+    setAiViewMode(mode === 'report' ? 'preview' : 'raw');
+    setAiResult({ mode, text: '' });
     setStatusMsg(null);
+
+    let unlistenDelta: (() => void) | null = null;
     try {
-      const transcript = await invoke<string>('extract_recording_transcript', {
+      const rawTranscript = await invoke<string>('extract_recording_transcript', {
         castPath: recording.path,
         maxChars: 16000,
       });
+      const privacyEnabled = isPrivacyMaskingEnabled();
+      const masker = new PrivacyMasker();
+      const safeTranscript = privacyEnabled ? masker.mask(rawTranscript) : rawTranscript;
+
       const prompt =
         mode === 'report'
           ? lang.startsWith('en')
-            ? `Analyze this terminal session recording transcript and write a concise, structured Markdown Ops Postmortem / Runbook report (Background, Key Commands Executed, Issues Found, Root Cause & Resolution, Reusable Verification Commands):\n\n${transcript}`
-            : `请根据以下终端录屏轨迹，生成一份结构化的 Markdown 运维复盘与排障报告（包含：背景与目标、关键执行命令链、发现的问题与根因、解决步骤、可复用的验证命令）：\n\n${transcript}`
+            ? `Analyze this terminal session recording transcript and write a concise, structured Markdown Ops Postmortem / Runbook report (Background, Key Commands Executed, Issues Found, Root Cause & Resolution, Reusable Verification Commands):\n\n${safeTranscript}`
+            : `请根据以下终端录屏轨迹，生成一份结构化的 Markdown 运维复盘与排障报告（包含：背景与目标、关键执行命令链、发现的问题与根因、解决步骤、可复用的验证命令）：\n\n${safeTranscript}`
           : lang.startsWith('en')
-          ? `Distill the effective troubleshooting workflow from this terminal recording into a clean YAML-frontmatter SKILL.md document (fields: name, slash_command, scope, description, followed by clear reusable step-by-step instructions). Output ONLY the SKILL.md markdown:\n\n${transcript}`
-          : `请从以下终端录屏记录中去除试错噪音，提炼出一份标准 YAML Frontmatter 格式的 SKILL.md 技能文档（包含 name、slash_command、scope、description 及清晰可复用的分步排查指令）。请直接输出 SKILL.md 内容：\n\n${transcript}`;
+          ? `Distill the effective troubleshooting workflow from this terminal recording into a clean YAML-frontmatter SKILL.md document (fields: name, slash_command, scope, description, followed by clear reusable step-by-step instructions). Output ONLY the SKILL.md markdown:\n\n${safeTranscript}`
+          : `请从以下终端录屏记录中去除试错噪音，提炼出一份标准 YAML Frontmatter 格式的 SKILL.md 技能文档（包含 name、slash_command、scope、description 及清晰可复用的分步排查指令）。请直接输出 SKILL.md 内容：\n\n${safeTranscript}`;
 
+      const systemPrompt =
+        mode === 'report'
+          ? lang.startsWith('en')
+            ? 'You are a senior SRE / DevOps postmortem analyst reviewing an offline historical terminal session recording. Summarize strictly from the provided transcript into a clean, well-structured Markdown Ops Postmortem / Runbook report. Never attempt to inspect a live host or invoke any tools.'
+            : '你是资深 SRE / 运维复盘专家，正在离线审阅一份历史终端录屏文字轨迹。请严格基于提供的录屏记录直接输出清晰、结构化的 Markdown 运维复盘与排障报告，不要尝试连接或核验实时主机，不要调用任何工具。'
+          : lang.startsWith('en')
+          ? 'You are a DevOps automation architect distilling an offline historical terminal recording into a reusable AITerminal SKILL.md document with YAML frontmatter (name, slash_command, scope, description) followed by clear step-by-step instructions. Output ONLY the clean SKILL.md markdown without tool calls.'
+          : '你是运维自动化架构师，正在从历史终端录屏中离线提炼一份可复用的 AITerminal SKILL.md 技能文档（含标准 YAML Frontmatter：name、slash_command、scope、description，以及去噪后的分步排查与操作指令）。请直接输出纯净的 SKILL.md 内容，不要调用任何工具。';
+
+      let streamedRaw = '';
+      let streamRafId: number | null = null;
+      unlistenDelta = await listen<{ request_id?: string; delta?: string; reset?: boolean }>(
+        'ai-chat-stream-delta',
+        (ev) => {
+          const payload = ev.payload;
+          if (!payload || payload.request_id !== reqId) return;
+          if (payload.reset) {
+            streamedRaw = '';
+          }
+          if (payload.delta) {
+            streamedRaw += payload.delta;
+          }
+          if (streamRafId === null) {
+            streamRafId = requestAnimationFrame(() => {
+              streamRafId = null;
+              const display = privacyEnabled ? masker.restore(streamedRaw) : streamedRaw;
+              setAiResult({ mode, text: display });
+              if (aiScrollRef.current) {
+                aiScrollRef.current.scrollTop = aiScrollRef.current.scrollHeight;
+              }
+            });
+          }
+        }
+      );
+
+      const envLabel = [cast?.protocol?.toUpperCase(), cast?.host].filter(Boolean).join(' · ') || null;
       const res = await invoke<{ reply: string }>('ask_ai_chat', {
-        config: {
-          api_key: aiConfig.apiKey,
-          base_url: aiConfig.baseUrl,
-          model: aiConfig.model,
-          system_prompt: null,
-        },
-        messages: [{ role: 'user', content: prompt }],
-        context: '',
-        language: lang,
-        session: null,
-        toolsEnabled: false,
-        kbSources: [],
-        mcpServers: [],
+        requestId: reqId,
         approvalMode: 'manual',
+        history: [{ role: 'user', content: prompt }],
+        terminalContext: '',
+        apiKey: aiConfig.apiKey || null,
+        baseUrl: aiConfig.baseUrl || null,
+        model: aiConfig.model || null,
+        systemPrompt,
+        environment: envLabel,
+        language: lang,
+        toolsEnabled: false,
+        sessionContext: null,
+        kbSources: [],
+        kbEnabled: false,
+        mcpServers: [],
       });
-      setAiResult({ mode, text: res.reply || '' });
+      if (streamRafId !== null) {
+        cancelAnimationFrame(streamRafId);
+        streamRafId = null;
+      }
+      const finalReply = privacyEnabled ? masker.restore(res.reply || '') : (res.reply || '');
+      setAiResult({ mode, text: finalReply });
+      if (mode === 'report') {
+        const safeBase = recording.filename.replace(/\.cast$/i, '');
+        setKbFilename(`postmortem_${safeBase}.md`);
+      } else {
+        const cleaned = finalReply
+          .replace(/^```(?:markdown|md)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const parsed = parseSkillMarkdown(cleaned, recording.title || 'distilled-skill');
+        setSkillNameInput(parsed.name || recording.title || 'Distilled Skill');
+        setSkillSlashInput(parsed.slashCommand || '/distilled-skill');
+      }
     } catch (err: any) {
       setStatusMsg(String(err));
+      setAiResult((prev) => (prev && !prev.text ? null : prev));
     } finally {
+      unlistenDelta?.();
       setAiBusy(null);
     }
   };
@@ -654,11 +730,13 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
     if (!aiResult?.text) return;
     try {
       const safeTitle = recording.filename.replace(/\.cast$/i, '');
+      const rawName = kbFilename.trim() || `postmortem_${safeTitle}.md`;
+      const finalFilename = /\.md$/i.test(rawName) || /\.txt$/i.test(rawName) ? rawName : `${rawName}.md`;
       await invoke('save_managed_kb_note', {
-        filename: `postmortem_${safeTitle}.md`,
+        filename: finalFilename,
         content: aiResult.text,
       });
-      setStatusMsg(t('rec_saved_to_kb_ok'));
+      setStatusMsg(`${t('rec_saved_to_kb_ok')} (${finalFilename})`);
     } catch (err: any) {
       setStatusMsg(String(err));
     }
@@ -671,15 +749,23 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
       .replace(/\s*```$/i, '')
       .trim();
     const parsed = parseSkillMarkdown(cleaned, recording.title || 'distilled-skill');
+    const customName = skillNameInput.trim() || parsed.name;
+    const rawSlash = (skillSlashInput.trim() || parsed.slashCommand || '/distilled-skill')
+      .replace(/\s+/g, '-')
+      .replace(/^\/+/, '');
+    const customSlash = `/${rawSlash || 'distilled-skill'}`;
     const existing = getSavedAiSkills();
     saveAiSkills([
       ...existing,
       {
         ...parsed,
         id: `skill-rec-${Date.now()}`,
+        name: customName,
+        nameZh: lang.startsWith('zh') ? customName : parsed.nameZh,
+        slashCommand: customSlash,
       },
     ]);
-    setStatusMsg(`${t('rec_saved_to_skill_ok')} (${parsed.slashCommand})`);
+    setStatusMsg(`${t('rec_saved_to_skill_ok')} (${customSlash})`);
   };
 
   if (loading) {
@@ -865,24 +951,61 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
             <div ref={termContainerRef} className="flex-1 min-h-0 p-2 overflow-hidden bg-[#060a14]" />
           )}
 
-          {/* AI Result Drawer (inline collapsible) */}
+          {/* AI Result Drawer (inline collapsible with live streaming & Markdown rendering) */}
           {aiResult && (
-            <div className="max-h-52 border-t border-indigo-500/40 bg-[#0b1222] flex flex-col">
-              <div className="px-3 py-1.5 border-b border-slate-800 flex items-center justify-between text-xs">
-                <span className="font-semibold text-indigo-300 flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  {aiResult.mode === 'report' ? t('rec_ai_postmortem') : t('rec_ai_distill_skill')}
-                </span>
-                <div className="flex items-center gap-1.5">
+            <div className="max-h-80 min-h-[160px] border-t border-indigo-500/40 bg-[#0b1222] flex flex-col">
+              <div className="px-3 py-1.5 border-b border-slate-800 flex items-center justify-between gap-2 text-xs flex-shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-semibold text-indigo-300 flex items-center gap-1.5 whitespace-nowrap">
+                    {aiBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    {aiResult.mode === 'report' ? t('rec_ai_postmortem') : t('rec_ai_distill_skill')}
+                  </span>
+                  {aiBusy && (
+                    <span className="text-[10px] text-indigo-300/80 animate-pulse whitespace-nowrap">
+                      {t('rec_ai_streaming')}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 flex-shrink-0">
+                  {/* Rendered Markdown / Raw source toggle */}
+                  <div className="inline-flex items-center rounded border border-slate-700/80 bg-[#070b14] p-0.5 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setAiViewMode('preview')}
+                      className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+                        aiViewMode === 'preview'
+                          ? 'bg-indigo-600/80 text-white font-medium'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {t('rec_ai_view_preview')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAiViewMode('raw')}
+                      className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+                        aiViewMode === 'raw'
+                          ? 'bg-indigo-600/80 text-white font-medium'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {t('rec_ai_view_raw')}
+                    </button>
+                  </div>
                   <button
                     type="button"
+                    disabled={!aiResult.text}
                     onClick={() => {
                       navigator.clipboard.writeText(aiResult.text).then(() => {
                         setCopiedAi(true);
                         setTimeout(() => setCopiedAi(false), 1800);
                       });
                     }}
-                    className="px-2 py-0.5 rounded bg-slate-800 text-[11px] text-slate-200 flex items-center gap-1 cursor-pointer"
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 flex items-center gap-1 cursor-pointer disabled:opacity-40"
                   >
                     {copiedAi ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                     {t('copy')}
@@ -890,8 +1013,9 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
                   {aiResult.mode === 'report' ? (
                     <button
                       type="button"
+                      disabled={aiBusy !== null || !aiResult.text}
                       onClick={() => void handleSaveAiToKb()}
-                      className="px-2 py-0.5 rounded bg-emerald-600/20 border border-emerald-500/40 text-[11px] text-emerald-300 flex items-center gap-1 cursor-pointer"
+                      className="px-2 py-0.5 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-[11px] text-emerald-300 flex items-center gap-1 cursor-pointer disabled:opacity-40"
                     >
                       <BookOpen className="w-3 h-3" />
                       {t('rec_save_to_kb')}
@@ -899,8 +1023,9 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
                   ) : (
                     <button
                       type="button"
+                      disabled={aiBusy !== null || !aiResult.text}
                       onClick={handleInstallAiSkill}
-                      className="px-2 py-0.5 rounded bg-indigo-600 text-[11px] text-white flex items-center gap-1 cursor-pointer"
+                      className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-[11px] text-white flex items-center gap-1 cursor-pointer disabled:opacity-40"
                     >
                       <Wrench className="w-3 h-3" />
                       {t('rec_install_skill')}
@@ -915,9 +1040,67 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
                   </button>
                 </div>
               </div>
-              <pre className="flex-1 overflow-auto p-3 text-[11px] font-mono text-slate-200 whitespace-pre-wrap select-text">
-                {aiResult.text}
-              </pre>
+              {/* Editable target filename (KB report) or Skill name + slash command before saving */}
+              {!aiBusy && aiResult.text && (
+                <div className="px-3 py-1.5 border-b border-slate-800/80 bg-[#080d18] flex flex-wrap items-center gap-2 text-[11px] flex-shrink-0">
+                  {aiResult.mode === 'report' ? (
+                    <label className="flex items-center gap-1.5 flex-1 min-w-[200px]">
+                      <span className="text-slate-400 whitespace-nowrap">
+                        {t('rec_kb_filename_label')}:
+                      </span>
+                      <input
+                        type="text"
+                        value={kbFilename}
+                        onChange={(e) => setKbFilename(e.target.value)}
+                        placeholder={t('rec_kb_filename_placeholder')}
+                        className="flex-1 min-w-0 bg-[#060a14] border border-slate-700/80 rounded px-2 py-0.5 text-[11px] font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                      />
+                    </label>
+                  ) : (
+                    <>
+                      <label className="flex items-center gap-1.5 flex-1 min-w-[160px]">
+                        <span className="text-slate-400 whitespace-nowrap">
+                          {t('rec_skill_name_label')}:
+                        </span>
+                        <input
+                          type="text"
+                          value={skillNameInput}
+                          onChange={(e) => setSkillNameInput(e.target.value)}
+                          className="flex-1 min-w-0 bg-[#060a14] border border-slate-700/80 rounded px-2 py-0.5 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-500"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1.5 w-44">
+                        <span className="text-slate-400 whitespace-nowrap">
+                          {t('rec_skill_slash_label')}:
+                        </span>
+                        <input
+                          type="text"
+                          value={skillSlashInput}
+                          onChange={(e) => setSkillSlashInput(e.target.value)}
+                          className="flex-1 min-w-0 bg-[#060a14] border border-slate-700/80 rounded px-2 py-0.5 text-[11px] font-mono text-indigo-300 focus:outline-none focus:border-indigo-500"
+                        />
+                      </label>
+                    </>
+                  )}
+                </div>
+              )}
+              <div
+                ref={aiScrollRef}
+                className="flex-1 overflow-auto p-3.5 text-xs select-text custom-scrollbar"
+              >
+                {!aiResult.text && aiBusy ? (
+                  <div className="flex items-center gap-2 text-slate-400 py-4">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                    <span>{t('rec_ai_streaming')}</span>
+                  </div>
+                ) : aiViewMode === 'preview' ? (
+                  <MarkdownRenderer content={aiResult.text} />
+                ) : (
+                  <pre className="text-[11px] font-mono text-slate-200 whitespace-pre-wrap leading-relaxed">
+                    {aiResult.text}
+                  </pre>
+                )}
+              </div>
             </div>
           )}
         </div>

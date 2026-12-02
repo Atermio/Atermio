@@ -82,6 +82,14 @@ import {
   pickLogDirectory,
   openLogFolder,
 } from '../utils/logging';
+import {
+  AiProviderProfile,
+  getSavedProviderProfiles,
+  saveAllProviderProfiles,
+  resolveProviderId,
+  isLocalKeylessUrl as isLocalKeylessProviderUrl,
+  isProviderProfileConfigured,
+} from '../utils/aiProviders';
 
 interface SettingsModalProps {
   config: AiConfig;
@@ -112,6 +120,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const { theme, setTheme, allThemes } = useTheme();
 
   const [formData, setFormData] = useState<AiConfig>({ ...config });
+  const [activeProviderId, setActiveProviderId] = useState<string>(() => resolveProviderId(config));
+  const [providerProfiles, setProviderProfiles] = useState<Record<string, AiProviderProfile>>(() =>
+    getSavedProviderProfiles()
+  );
+  const touchedProvidersRef = useRef<Set<string>>(new Set());
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
   const [testResult, setTestResult] = useState<string>('');
   const [presetCategory, setPresetCategory] = useState<'all' | 'cn' | 'global' | 'local'>('all');
@@ -121,6 +134,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [modelFilter, setModelFilter] = useState<string>('');
   const [showPromptDetails, setShowPromptDetails] = useState(false);
   const [rightClickAction, setRightClickAction] = useState<'smart' | 'paste' | 'menu'>('smart');
+  const [closeToTray, setCloseToTray] = useState<boolean>(true);
 
   // Session logging configuration state
   const [autoLog, setAutoLogState] = useState<boolean>(true);
@@ -238,8 +252,52 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (initialTab) {
         setActiveTab(initialTab as SettingsTab);
       }
+      const resolvedProvId = resolveProviderId(config);
+      const rawProfiles = getSavedProviderProfiles();
+      // Purge any legacy accidental entries created by merely browsing keyless presets without saving
+      const cleanedProfiles: Record<string, AiProviderProfile> = {};
+      for (const [pid, prof] of Object.entries(rawProfiles)) {
+        if (!prof) continue;
+        const hasKey = Boolean(prof.apiKey?.trim());
+        const isConfirmed = prof.configured === true || hasKey || (prof.models && prof.models.length > 0);
+        if (isConfirmed || pid === resolvedProvId) {
+          cleanedProfiles[pid] = prof;
+        }
+      }
+      const existingForActive = cleanedProfiles[resolvedProvId];
+      const activeUrl = config.baseUrl ?? existingForActive?.baseUrl ?? '';
+      const activeModel = config.model ?? existingForActive?.model ?? '';
+      const activeKey = config.apiKey ?? existingForActive?.apiKey ?? '';
+      const activeComplete =
+        Boolean(activeUrl.trim()) &&
+        Boolean(activeModel.trim()) &&
+        (Boolean(activeKey.trim()) || isLocalKeylessProviderUrl(activeUrl));
+
+      const mergedProfiles: Record<string, AiProviderProfile> = {
+        ...cleanedProfiles,
+        [resolvedProvId]: {
+          ...existingForActive,
+          providerId: resolvedProvId,
+          apiKey: activeKey,
+          baseUrl: activeUrl,
+          model: activeModel,
+          models: existingForActive?.models,
+          configured: activeComplete ? true : existingForActive?.configured,
+          updatedAt: existingForActive?.updatedAt || Date.now(),
+        },
+      };
+      if (Object.keys(cleanedProfiles).length !== Object.keys(rawProfiles).length) {
+        saveAllProviderProfiles(mergedProfiles);
+      }
+      touchedProvidersRef.current = new Set();
+      setActiveProviderId(resolvedProvId);
+      setProviderProfiles(mergedProfiles);
+      setFetchedModels(existingForActive?.models || []);
+      setFetchModelsError(null);
+      setModelFilter('');
       setFormData({
         ...config,
+        providerId: resolvedProvId,
         autoReviewResult: config.autoReviewResult ?? true,
         agentMode: config.agentMode ?? true,
         maxAgentSteps: config.maxAgentSteps || 8,
@@ -273,6 +331,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTestResult('');
       const savedAction = (localStorage.getItem('aiterminal_right_click_action') as any) || 'smart';
       setRightClickAction(savedAction);
+      const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
+      setCloseToTray(savedCloseToTray === null ? true : savedCloseToTray !== 'false');
+      invoke<boolean>('get_close_to_tray')
+        .then((val) => setCloseToTray(Boolean(val)))
+        .catch(() => {});
 
       setAutoLogState(isAutoLogEnabled());
       setAutoLogAiState(isAutoLogAiEnabled());
@@ -458,20 +521,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       ? presets
       : presets.filter((p) => p.category === presetCategory);
 
+  const updateCurrentProviderField = (
+    patch: Partial<Pick<AiConfig, 'baseUrl' | 'model' | 'apiKey'>>
+  ) => {
+    touchedProvidersRef.current.add(activeProviderId);
+    setFormData((prev) => {
+      const next = { ...prev, ...patch };
+      setProviderProfiles((prevMap) => ({
+        ...prevMap,
+        [activeProviderId]: {
+          ...prevMap[activeProviderId],
+          providerId: activeProviderId,
+          apiKey: next.apiKey,
+          baseUrl: next.baseUrl,
+          model: next.model,
+          models:
+            fetchedModels.length > 0 ? fetchedModels : prevMap[activeProviderId]?.models,
+          configured: prevMap[activeProviderId]?.configured,
+          updatedAt: Date.now(),
+        },
+      }));
+      return next;
+    });
+    setTestStatus('idle');
+  };
+
   const applyPreset = (preset: (typeof presets)[0]) => {
+    if (preset.id === activeProviderId) return;
+    // Only persist the outgoing channel if the user actually modified it or it was already saved;
+    // never auto-save untouched preset defaults just from clicking cards to browse.
+    const shouldPersistOutgoing =
+      touchedProvidersRef.current.has(activeProviderId) ||
+      Boolean(providerProfiles[activeProviderId]);
+
+    let nextProfiles = providerProfiles;
+    if (shouldPersistOutgoing) {
+      const outgoingProfile: AiProviderProfile = {
+        ...providerProfiles[activeProviderId],
+        providerId: activeProviderId,
+        apiKey: formData.apiKey,
+        baseUrl: formData.baseUrl,
+        model: formData.model,
+        models:
+          fetchedModels.length > 0 ? fetchedModels : providerProfiles[activeProviderId]?.models,
+        configured: providerProfiles[activeProviderId]?.configured,
+        updatedAt: Date.now(),
+      };
+      nextProfiles = {
+        ...providerProfiles,
+        [activeProviderId]: outgoingProfile,
+      };
+      setProviderProfiles(nextProfiles);
+      saveAllProviderProfiles(nextProfiles);
+    }
+
+    const targetSaved = nextProfiles[preset.id];
+    setActiveProviderId(preset.id);
     setFormData((prev) => ({
       ...prev,
-      baseUrl: preset.baseUrl,
-      model: preset.model,
+      providerId: preset.id,
+      baseUrl: targetSaved ? targetSaved.baseUrl : preset.baseUrl,
+      model: targetSaved ? targetSaved.model : preset.model,
+      apiKey: targetSaved ? targetSaved.apiKey : '',
     }));
     setTestStatus('idle');
-    setFetchedModels([]);
+    setFetchedModels(targetSaved?.models || []);
     setFetchModelsError(null);
     setModelFilter('');
   };
 
   const handleFetchModels = async () => {
-    if (!formData.apiKey && !isLocalKeylessUrl(formData.baseUrl)) {
+    if (!formData.apiKey && !isLocalKeylessProviderUrl(formData.baseUrl)) {
       setFetchModelsError(t('api_test_need_key'));
       return;
     }
@@ -482,8 +602,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         apiKey: formData.apiKey || '',
         baseUrl: formData.baseUrl || null,
       });
-      setFetchedModels(list || []);
+      const cleanedList = list || [];
+      setFetchedModels(cleanedList);
       setModelFilter('');
+      touchedProvidersRef.current.add(activeProviderId);
+      setProviderProfiles((prevMap) => {
+        const nextMap: Record<string, AiProviderProfile> = {
+          ...prevMap,
+          [activeProviderId]: {
+            ...prevMap[activeProviderId],
+            providerId: activeProviderId,
+            apiKey: formData.apiKey,
+            baseUrl: formData.baseUrl,
+            model: formData.model,
+            models: cleanedList,
+            configured: true,
+            updatedAt: Date.now(),
+          },
+        };
+        saveAllProviderProfiles(nextMap);
+        return nextMap;
+      });
     } catch (err: unknown) {
       setFetchedModels([]);
       setFetchModelsError(String(err));
@@ -510,6 +649,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       });
       setTestStatus('success');
       setTestResult(res);
+      touchedProvidersRef.current.add(activeProviderId);
+      setProviderProfiles((prevMap) => {
+        const nextMap: Record<string, AiProviderProfile> = {
+          ...prevMap,
+          [activeProviderId]: {
+            ...prevMap[activeProviderId],
+            providerId: activeProviderId,
+            apiKey: formData.apiKey,
+            baseUrl: formData.baseUrl,
+            model: formData.model,
+            models:
+              fetchedModels.length > 0 ? fetchedModels : prevMap[activeProviderId]?.models,
+            configured: true,
+            updatedAt: Date.now(),
+          },
+        };
+        saveAllProviderProfiles(nextMap);
+        return nextMap;
+      });
     } catch (err: unknown) {
       setTestStatus('error');
       setTestResult(String(err));
@@ -519,6 +677,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     localStorage.setItem('aiterminal_right_click_action', rightClickAction);
+    localStorage.setItem('aiterminal_close_to_tray', closeToTray ? 'true' : 'false');
+    invoke('set_close_to_tray', { enabled: closeToTray }).catch(() => {});
     setAutoLogEnabled(autoLog);
     setAutoLogAiEnabled(autoLogAi);
     setCustomLogDir(logDir);
@@ -527,7 +687,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     saveAiSkills(skills);
     saveKbConfig(kbConfig);
     saveMcpServers(mcpServers);
-    onSave({ ...formData, toolsEnabled });
+    const activeComplete =
+      Boolean(formData.baseUrl?.trim()) &&
+      Boolean(formData.model?.trim()) &&
+      (Boolean(formData.apiKey?.trim()) || isLocalKeylessProviderUrl(formData.baseUrl));
+    const finalProfiles: Record<string, AiProviderProfile> = {
+      ...providerProfiles,
+      [activeProviderId]: {
+        ...providerProfiles[activeProviderId],
+        providerId: activeProviderId,
+        apiKey: formData.apiKey,
+        baseUrl: formData.baseUrl,
+        model: formData.model,
+        models:
+          fetchedModels.length > 0 ? fetchedModels : providerProfiles[activeProviderId]?.models,
+        configured: activeComplete ? true : providerProfiles[activeProviderId]?.configured,
+        updatedAt: Date.now(),
+      },
+    };
+    saveAllProviderProfiles(finalProfiles);
+    onSave({ ...formData, providerId: activeProviderId, toolsEnabled });
     onClose();
   };
 
@@ -887,13 +1066,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 <div className="grid grid-cols-3 gap-1.5 max-h-48 overflow-y-auto pr-1 custom-scrollbar">
                   {visiblePresets.map((preset) => {
-                    const normalizedCurrent = formData.baseUrl.trim().replace(/\/+$/, '');
-                    const isSelected =
-                      (preset.baseUrl && normalizedCurrent === preset.baseUrl.replace(/\/+$/, '')) ||
-                      (preset.id === 'custom' &&
-                        !presets
-                          .filter((p) => p.id !== 'custom')
-                          .some((p) => p.baseUrl.replace(/\/+$/, '') === normalizedCurrent));
+                    const isSelected = activeProviderId === preset.id;
+                    const isConfigured = isProviderProfileConfigured(
+                      preset.id,
+                      providerProfiles[preset.id]
+                    );
                     return (
                       <button
                         type="button"
@@ -905,7 +1082,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             : 'bg-slate-800/80 hover:bg-slate-800 border-slate-700 text-slate-300'
                         }`}
                       >
-                        <span className="font-semibold text-slate-200 truncate">{preset.name}</span>
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="font-semibold text-slate-200 truncate">{preset.name}</span>
+                          {isConfigured && (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
+                              title={t('ai_provider_configured')}
+                            />
+                          )}
+                        </div>
                         <span className="text-[10px] text-slate-400 mt-0.5 truncate">{preset.desc}</span>
                       </button>
                     );
@@ -922,10 +1107,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <input
                   type="text"
                   value={formData.baseUrl}
-                  onChange={(e) => {
-                    setFormData({ ...formData, baseUrl: e.target.value });
-                    setTestStatus('idle');
-                  }}
+                  onChange={(e) => updateCurrentProviderField({ baseUrl: e.target.value })}
                   placeholder="https://api.openai.com/v1"
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
@@ -958,10 +1140,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <input
                   type="text"
                   value={formData.model}
-                  onChange={(e) => {
-                    setFormData({ ...formData, model: e.target.value });
-                    setTestStatus('idle');
-                  }}
+                  onChange={(e) => updateCurrentProviderField({ model: e.target.value })}
                   placeholder="gpt-4o-mini / deepseek-chat / claude-sonnet-4-5 / glm-4-plus"
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
@@ -994,10 +1173,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <button
                             key={m}
                             type="button"
-                            onClick={() => {
-                              setFormData((prev) => ({ ...prev, model: m }));
-                              setTestStatus('idle');
-                            }}
+                            onClick={() => updateCurrentProviderField({ model: m })}
                             className={`px-2 py-0.5 rounded-md font-mono text-[10px] border transition-colors cursor-pointer ${
                               formData.model === m
                                 ? 'bg-indigo-600 text-white border-indigo-500'
@@ -1021,10 +1197,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <input
                   type="password"
                   value={formData.apiKey}
-                  onChange={(e) => {
-                    setFormData({ ...formData, apiKey: e.target.value });
-                    setTestStatus('idle');
-                  }}
+                  onChange={(e) => updateCurrentProviderField({ apiKey: e.target.value })}
                   placeholder="sk-..."
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
@@ -2340,6 +2513,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <p className="text-[10px] text-slate-500 mt-2">
                   {t('right_click_tip')}
                 </p>
+              </div>
+
+              {/* Main window close button behavior (Minimize to Tray vs Exit) */}
+              <div className="border border-slate-800 rounded-lg p-3 bg-slate-950/40">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-2">
+                  <TerminalIcon className="w-3.5 h-3.5 text-sky-400" />
+                  {t('window_close_behavior_title')}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCloseToTray(true)}
+                    className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                      closeToTray
+                        ? 'bg-indigo-600/20 border-indigo-500/60 text-indigo-200 shadow-xs'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-slate-200 flex items-center justify-between gap-1">
+                      <span>{t('window_close_to_tray')}</span>
+                      {closeToTray && <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-1 leading-normal">
+                      {t('window_close_to_tray_desc')}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCloseToTray(false)}
+                    className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                      !closeToTray
+                        ? 'bg-indigo-600/20 border-indigo-500/60 text-indigo-200 shadow-xs'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-slate-200 flex items-center justify-between gap-1">
+                      <span>{t('window_close_exit')}</span>
+                      {!closeToTray && <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-1 leading-normal">
+                      {t('window_close_exit_desc')}
+                    </div>
+                  </button>
+                </div>
               </div>
 
               {/* Terminal auto-wrap info card */}

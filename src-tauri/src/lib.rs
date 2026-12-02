@@ -642,6 +642,7 @@ fn check_ai_intent(input: String) -> bool {
 async fn ask_ai(
     app: AppHandle,
     toolbox: tauri::State<'_, toolbox::ToolboxManager>,
+    request_id: Option<String>,
     prompt: String,
     context: String,
     api_key: Option<String>,
@@ -661,6 +662,7 @@ async fn ask_ai(
     AiEngine::generate_suggestion(
         Some(app),
         Some(toolbox.inner().clone()),
+        request_id,
         &prompt,
         &context,
         api_key,
@@ -733,8 +735,11 @@ fn resolve_copilot_cmd_approval(step_id: String, approved: bool) -> Result<bool,
     Ok(ai::resolve_tool_approval_waiter(&step_id, approved))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn review_command_execution(
+    app: AppHandle,
+    request_id: Option<String>,
     goal: String,
     command: String,
     output: String,
@@ -746,7 +751,21 @@ async fn review_command_execution(
     environment: Option<String>,
     language: Option<String>,
 ) -> Result<ExecutionReview, String> {
-    AiEngine::review_execution(&goal, &command, &output, context.as_deref(), api_key, base_url, model, system_prompt, environment, language).await
+    AiEngine::review_execution(
+        Some(app),
+        request_id,
+        &goal,
+        &command,
+        &output,
+        context.as_deref(),
+        api_key,
+        base_url,
+        model,
+        system_prompt,
+        environment,
+        language,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -772,7 +791,186 @@ async fn fetch_ai_models(
 }
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SavedWindowState {
+    width: u32,
+    height: u32,
+    x: Option<i32>,
+    y: Option<i32>,
+    maximized: bool,
+    #[serde(default = "default_close_to_tray")]
+    close_to_tray: bool,
+    #[serde(default = "default_tray_language")]
+    language: String,
+}
+
+fn default_close_to_tray() -> bool {
+    true
+}
+
+fn default_tray_language() -> String {
+    "zh-CN".to_string()
+}
+
+impl Default for SavedWindowState {
+    fn default() -> Self {
+        Self {
+            width: 1100,
+            height: 720,
+            x: None,
+            y: None,
+            maximized: false,
+            close_to_tray: true,
+            language: default_tray_language(),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn build_tray_menu(app: &tauri::AppHandle, language: &str) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder};
+    let is_en = language.trim().to_lowercase().starts_with("en");
+    let show_label = if is_en { "Show AITerminal" } else { "显示主窗口" };
+    let quit_label = if is_en { "Quit AITerminal" } else { "退出 AITerminal" };
+    let show_item = MenuItemBuilder::with_id("tray_show", show_label).build(app)?;
+    let quit_item = MenuItemBuilder::with_id("tray_quit", quit_label).build(app)?;
+    MenuBuilder::new(app)
+        .item(&show_item)
+        .separator()
+        .item(&quit_item)
+        .build()
+}
+
+struct WindowBehaviorState {
+    saved: Mutex<SavedWindowState>,
+    has_saved_position: AtomicBool,
+    close_to_tray: AtomicBool,
+    quitting: AtomicBool,
+    initial_shown: AtomicBool,
+}
+
+impl WindowBehaviorState {
+    fn state_file_path(app: &tauri::AppHandle) -> std::path::PathBuf {
+        use tauri::Manager;
+        let dir = app
+            .path()
+            .app_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("aiterminal"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("window_state.json")
+    }
+
+    fn load_from_disk(app: &tauri::AppHandle) -> (SavedWindowState, bool) {
+        let path = Self::state_file_path(app);
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(mut parsed) = serde_json::from_str::<SavedWindowState>(&raw) {
+                parsed.width = parsed.width.clamp(800, 7680);
+                parsed.height = parsed.height.clamp(500, 4320);
+                return (parsed, true);
+            }
+        }
+        (SavedWindowState::default(), false)
+    }
+
+    fn persist_to_disk(&self, app: &tauri::AppHandle) {
+        let snapshot = {
+            let mut guard = self.saved.lock().unwrap();
+            guard.close_to_tray = self.close_to_tray.load(Ordering::Relaxed);
+            guard.clone()
+        };
+        let path = Self::state_file_path(app);
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    fn capture_from_window(&self, window: &tauri::Window) {
+        if window.label() != "main" {
+            return;
+        }
+        if window.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let is_max = window.is_maximized().unwrap_or(false);
+        let mut guard = self.saved.lock().unwrap();
+        guard.maximized = is_max;
+        if !is_max {
+            if let Ok(size) = window.inner_size() {
+                if size.width >= 800 && size.height >= 500 {
+                    guard.width = size.width;
+                    guard.height = size.height;
+                }
+            }
+            if let Ok(pos) = window.outer_position() {
+                // Guard against Windows minimized off-screen sentinel coordinates (-32000)
+                if pos.x > -10000 && pos.y > -10000 {
+                    guard.x = Some(pos.x);
+                    guard.y = Some(pos.y);
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn set_close_to_tray(
+    app: AppHandle,
+    state: tauri::State<'_, WindowBehaviorState>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.close_to_tray.store(enabled, Ordering::Relaxed);
+    state.persist_to_disk(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_close_to_tray(state: tauri::State<'_, WindowBehaviorState>) -> bool {
+    state.close_to_tray.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn set_tray_language(
+    app: AppHandle,
+    state: tauri::State<'_, WindowBehaviorState>,
+    language: String,
+) -> Result<(), String> {
+    {
+        let mut guard = state.saved.lock().unwrap();
+        guard.language = language.clone();
+    }
+    state.persist_to_disk(&app);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            let menu = build_tray_menu(&app, &language).map_err(|e| e.to_string())?;
+            tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle, state: tauri::State<'_, WindowBehaviorState>) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("main") {
+        let win = w.as_ref().window();
+        state.capture_from_window(&win);
+        if let Some(rdp_mgr) = app.try_state::<rdp_embed::EmbeddedRdpManager>() {
+            rdp_mgr.close_all_on_window(&win);
+        }
+    }
+    state.persist_to_disk(&app);
+    if let Some(tb_mgr) = app.try_state::<toolbox::ToolboxManager>() {
+        tb_mgr.stop_all();
+    }
+    state.quitting.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
 
 #[derive(Default, Clone)]
 pub struct CommandManager {
@@ -913,6 +1111,52 @@ async fn execute_system_command(
         cwd: res.cwd,
         hostname: res.hostname,
     })
+}
+
+#[derive(Serialize)]
+struct LocalShellContext {
+    cwd: String,
+    user: String,
+    hostname: String,
+    home: String,
+}
+
+#[tauri::command]
+fn get_local_shell_context() -> LocalShellContext {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .map(|s| {
+            // Strip Windows verbatim path prefix if present
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if !home.is_empty() {
+                home.clone()
+            } else {
+                "~".to_string()
+            }
+        });
+
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_default();
+
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+
+    LocalShellContext {
+        cwd,
+        user,
+        hostname,
+        home,
+    }
 }
 
 #[tauri::command]
@@ -2057,15 +2301,46 @@ pub fn run() {
         .on_window_event(|window, event| {
             use tauri::Manager;
             match event {
-                tauri::WindowEvent::Moved(_)
-                | tauri::WindowEvent::Resized(_)
-                | tauri::WindowEvent::ScaleFactorChanged { .. }
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                    if window.label() == "main" {
+                        if let Some(wb) = window.try_state::<WindowBehaviorState>() {
+                            if wb.initial_shown.load(Ordering::Relaxed) {
+                                wb.capture_from_window(window);
+                            }
+                        }
+                    }
+                    if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
+                        rdp_mgr.sync_owner_window_geometry(window);
+                    }
+                }
+                tauri::WindowEvent::ScaleFactorChanged { .. }
                 | tauri::WindowEvent::Focused(true) => {
                     if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
                         rdp_mgr.sync_owner_window_geometry(window);
                     }
                 }
-                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if window.label() == "main" {
+                        if let Some(wb) = window.try_state::<WindowBehaviorState>() {
+                            wb.capture_from_window(window);
+                            wb.persist_to_disk(window.app_handle());
+                            let should_hide = wb.close_to_tray.load(Ordering::Relaxed)
+                                && !wb.quitting.load(Ordering::SeqCst);
+                            if should_hide {
+                                api.prevent_close();
+                                let _ = window.hide();
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
+                        rdp_mgr.close_all_on_window(window);
+                    }
+                    if let Some(tb_mgr) = window.try_state::<toolbox::ToolboxManager>() {
+                        tb_mgr.stop_all();
+                    }
+                }
+                tauri::WindowEvent::Destroyed => {
                     if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
                         rdp_mgr.close_all_on_window(window);
                     }
@@ -2077,11 +2352,31 @@ pub fn run() {
             }
         })
         .on_page_load(|webview, payload| {
+            use tauri::Manager;
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
                 let window = webview.window();
-                let _ = window.center();
-                let _ = window.show();
-                let _ = window.set_focus();
+                let should_show = if let Some(wb) = window.try_state::<WindowBehaviorState>() {
+                    !wb.initial_shown.swap(true, Ordering::SeqCst)
+                } else {
+                    true
+                };
+                if should_show {
+                    let (has_pos, is_max) = window
+                        .try_state::<WindowBehaviorState>()
+                        .map(|wb| {
+                            let max = wb.saved.lock().map(|g| g.maximized).unwrap_or(false);
+                            (wb.has_saved_position.load(Ordering::Relaxed), max)
+                        })
+                        .unwrap_or((false, false));
+                    if !has_pos {
+                        let _ = window.center();
+                    }
+                    let _ = window.show();
+                    if is_max {
+                        let _ = window.maximize();
+                    }
+                    let _ = window.set_focus();
+                }
             }
         })
         .setup(|app| {
@@ -2095,6 +2390,46 @@ pub fn run() {
                     let startup_args: Vec<String> = std::env::args().collect();
                     bastion_state.handle_incoming_argv(app.handle(), &startup_args, false);
                 }
+
+                // Restore persisted main window size, position, and close-to-tray preference
+                let (saved_state, has_file) = WindowBehaviorState::load_from_disk(app.handle());
+                let wb_state = WindowBehaviorState {
+                    saved: Mutex::new(saved_state.clone()),
+                    has_saved_position: AtomicBool::new(false),
+                    close_to_tray: AtomicBool::new(saved_state.close_to_tray),
+                    quitting: AtomicBool::new(false),
+                    initial_shown: AtomicBool::new(false),
+                };
+
+                if has_file {
+                    if let Some(main_win) = app.get_webview_window("main") {
+                        let _ = main_win.set_size(tauri::PhysicalSize::new(
+                            saved_state.width,
+                            saved_state.height,
+                        ));
+                        if let (Some(px), Some(py)) = (saved_state.x, saved_state.y) {
+                            // Ensure saved position lands on a currently connected monitor
+                            let visible_on_monitor = main_win
+                                .available_monitors()
+                                .ok()
+                                .map(|monitors| {
+                                    monitors.iter().any(|m| {
+                                        let mp = m.position();
+                                        let ms = m.size();
+                                        let right = mp.x + ms.width as i32;
+                                        let bottom = mp.y + ms.height as i32;
+                                        px + 80 > mp.x && px < right - 80 && py + 60 > mp.y && py < bottom - 60
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if visible_on_monitor {
+                                let _ = main_win.set_position(tauri::PhysicalPosition::new(px, py));
+                                wb_state.has_saved_position.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                app.manage(wb_state);
             }
             // Explicitly set native window and taskbar icons (WM_SETICON) for release builds
             let icon_opt = app
@@ -2107,11 +2442,84 @@ pub fn run() {
                     tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")).ok()
                 });
 
-            if let Some(icon) = icon_opt {
+            if let Some(icon) = icon_opt.clone() {
                 use tauri::Manager;
                 for window in app.webview_windows().values() {
                     let _ = window.set_icon(icon.clone());
                 }
+            }
+
+            // Build system tray icon (left-click restores main window; right-click shows localized Show / Quit menu)
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+                use tauri::Manager;
+
+                let initial_lang = app
+                    .try_state::<WindowBehaviorState>()
+                    .and_then(|wb| wb.saved.lock().ok().map(|g| g.language.clone()))
+                    .unwrap_or_else(default_tray_language);
+                let tray_menu = build_tray_menu(app.handle(), &initial_lang)?;
+
+                let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                    .tooltip("AITerminal")
+                    .menu(&tray_menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                        "tray_show" => {
+                            if let Some(w) = app_handle.get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "tray_quit" => {
+                            if let Some(wb) = app_handle.try_state::<WindowBehaviorState>() {
+                                if let Some(w) = app_handle.get_webview_window("main") {
+                                    let win = w.as_ref().window();
+                                    wb.capture_from_window(&win);
+                                    if let Some(rdp_mgr) =
+                                        app_handle.try_state::<rdp_embed::EmbeddedRdpManager>()
+                                    {
+                                        rdp_mgr.close_all_on_window(&win);
+                                    }
+                                }
+                                wb.persist_to_disk(app_handle);
+                                wb.quitting.store(true, Ordering::SeqCst);
+                            }
+                            if let Some(tb_mgr) =
+                                app_handle.try_state::<toolbox::ToolboxManager>()
+                            {
+                                tb_mgr.stop_all();
+                            }
+                            app_handle.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                        | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } = event
+                        {
+                            let app_handle = tray.app_handle();
+                            if let Some(w) = app_handle.get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    });
+
+                if let Some(icon) = icon_opt {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                let _ = tray_builder.build(app);
             }
 
             // Log startup info and fallback display logic
@@ -2126,8 +2534,19 @@ pub fn run() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2000));
                 if let Some(w) = handle.get_webview_window("main") {
-                    if !w.is_visible().unwrap_or(true) {
+                    let already_shown = handle
+                        .try_state::<WindowBehaviorState>()
+                        .map(|wb| wb.initial_shown.swap(true, Ordering::SeqCst))
+                        .unwrap_or(false);
+                    if !already_shown && !w.is_visible().unwrap_or(true) {
+                        let is_max = handle
+                            .try_state::<WindowBehaviorState>()
+                            .map(|wb| wb.saved.lock().map(|g| g.maximized).unwrap_or(false))
+                            .unwrap_or(false);
                         let _ = w.show();
+                        if is_max {
+                            let _ = w.maximize();
+                        }
                         let _ = w.set_focus();
                     }
                 }
@@ -2150,6 +2569,10 @@ pub fn run() {
         .manage(bastion::BastionState::new())
         .invoke_handler(tauri::generate_handler![
             log_debug,
+            set_close_to_tray,
+            get_close_to_tray,
+            set_tray_language,
+            quit_app,
             spawn_pty,
             write_pty,
             write_pty_raw,
@@ -2194,6 +2617,7 @@ pub fn run() {
             reap_ssh_background_jobs,
             check_host_port_reachable,
             get_session_command_history,
+            get_local_shell_context,
             spawn_interactive_command,
             prewarm_interactive_session,
             show_main_window,

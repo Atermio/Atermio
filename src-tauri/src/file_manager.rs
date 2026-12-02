@@ -155,6 +155,8 @@ pub fn spawn_sftp_ssh_cmd(
         "-o".into(),
         "ConnectTimeout=10".into(),
         "-o".into(),
+        "CanonicalizeHostname=no".into(),
+        "-o".into(),
         "NumberOfPasswordPrompts=1".into(),
         "-o".into(),
         "BatchMode=no".into(),
@@ -173,8 +175,19 @@ pub fn spawn_sftp_ssh_cmd(
     if let Some(jump) = sess.jump_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["-J", jump]);
     }
-    if let Some(key) = sess.key_path.as_deref().filter(|s| !s.is_empty()) {
-        cmd.args(["-i", key]);
+    let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
+    if let Some(key) = sess.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded_key = crate::vault::expand_portable_key_path(key);
+        cmd.args(["-i", &expanded_key, "-o", "IdentitiesOnly=yes"]);
+    } else if has_pass {
+        // Match terminal SSH auth order so ~/.ssh keys or ssh-agent do not exhaust MaxAuthTries
+        // before SSH_ASKPASS supplies the password (avoids spurious "Permission denied").
+        cmd.args([
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+        ]);
     }
 
     let mut temp_askpass: Option<PathBuf> = None;
@@ -215,53 +228,99 @@ pub fn spawn_sftp_ssh_cmd(
     Ok((child, temp_askpass))
 }
 
+fn is_transient_sftp_ssh_error(err: &str, exit_code: Option<i32>) -> bool {
+    let lower = err.to_lowercase();
+    if lower.contains("kex_exchange_identification")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed by")
+        || lower.contains("closed by remote host")
+        || lower.contains("broken pipe")
+        || lower.contains("maxstartups")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("resource temporarily unavailable")
+        || lower.contains("banner exchange")
+    {
+        return true;
+    }
+    // Exit code 255 with empty/generic stderr is often an sshd MaxStartups / burst drop
+    exit_code == Some(255) && !lower.contains("permission denied") && !lower.contains("authentication failed")
+}
+
 pub fn run_sftp_ssh_cmd(sess: &RemoteSessionConfig, command: &str, timeout_secs: u64) -> Result<String, String> {
-    let (child, temp_askpass) = spawn_sftp_ssh_cmd(sess, command, false)?;
-    let child_pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let (child, temp_askpass) = spawn_sftp_ssh_cmd(sess, command, false)?;
+        let child_pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
 
-    std::thread::spawn(move || {
-        let res = child.wait_with_output();
-        let _ = tx.send(res);
-    });
+        std::thread::spawn(move || {
+            let res = child.wait_with_output();
+            let _ = tx.send(res);
+        });
 
-    let timeout = Duration::from_secs(timeout_secs.max(5));
-    let output = match rx.recv_timeout(timeout) {
-        Ok(res) => res.map_err(|e| format!("Failed to read command output: {}", e))?,
-        Err(_) => {
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &child_pid.to_string()])
-                    .creation_flags(0x08000000)
-                    .output();
+        let timeout = Duration::from_secs(timeout_secs.max(5));
+        let output = match rx.recv_timeout(timeout) {
+            Ok(res) => res.map_err(|e| format!("Failed to read command output: {}", e))?,
+            Err(_) => {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                        .creation_flags(0x08000000)
+                        .output();
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", &child_pid.to_string()])
+                        .output();
+                }
+                if let Some(ref p) = temp_askpass {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+                return Err(format!("Command timed out (exceeded {}s)", timeout.as_secs()));
             }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = std::process::Command::new("kill")
-                    .args(["-9", &child_pid.to_string()])
-                    .output();
-            }
-            if let Some(ref p) = temp_askpass {
-                let _ = std::fs::remove_dir_all(p);
-            }
-            return Err(format!("Command timed out (exceeded {}s)", timeout.as_secs()));
+        };
+
+        if let Some(ref p) = temp_askpass {
+            let _ = std::fs::remove_dir_all(p);
         }
-    };
 
-    if let Some(ref p) = temp_askpass {
-        let _ = std::fs::remove_dir_all(p);
+        let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+        if !output.status.success() {
+            let exit_code = output.status.code();
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let effective_err = if !err_msg.is_empty() {
+                err_msg
+            } else {
+                format!(
+                    "SSH command failed (exit code {})",
+                    exit_code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
+                )
+            };
+
+            if attempt == 0 && is_transient_sftp_ssh_error(&effective_err, exit_code) {
+                last_err = effective_err;
+                std::thread::sleep(Duration::from_millis(450));
+                continue;
+            }
+            // If stdout has valid structured output despite a non-zero exit (e.g. partial ls permission warning),
+            // preserve it only when exit code is NOT 255 (SSH transport/auth failure).
+            if exit_code != Some(255) && !stdout_str.trim().is_empty() {
+                return Ok(stdout_str);
+            }
+            return Err(effective_err);
+        }
+
+        return Ok(stdout_str);
     }
 
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if !err_msg.is_empty() {
-            return Err(err_msg);
-        }
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Err(if last_err.is_empty() {
+        "SFTP SSH command failed".to_string()
+    } else {
+        last_err
+    })
 }
 
 /// Validates that a token is a genuine POSIX `ls -la` permission mode string (e.g. `-rw-r--r--`, `drwxr-xr-x+`).
@@ -531,8 +590,17 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
     if let Some(jump) = sess.jump_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["-J", jump]);
     }
-    if let Some(key) = sess.key_path.as_deref().filter(|s| !s.is_empty()) {
-        cmd.args(["-i", key]);
+    let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
+    if let Some(key) = sess.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded_key = crate::vault::expand_portable_key_path(key);
+        cmd.args(["-i", &expanded_key, "-o", "IdentitiesOnly=yes"]);
+    } else if has_pass {
+        cmd.args([
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+        ]);
     }
 
     let mut temp_askpass: Option<PathBuf> = None;
@@ -783,9 +851,10 @@ pub fn list_sftp_directory(sess: &RemoteSessionConfig, path: &str, force: bool) 
 
     let escaped = clean_path.replace('\'', "'\\''");
 
-    // Clean probe command using base64-encoded Python script with reliable POSIX sh fallback
+    // Clean probe command using base64-encoded Python script with reliable POSIX sh fallback.
+    // Do not silence `cd` / `ls` stderr on the final fallback so real permission/not-found errors surface cleanly.
     let probe_cmd = format!(
-        r#"python3 -c "import base64; exec(base64.b64decode('{}').decode('utf-8'))" "{}" 2>/dev/null || (p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && cd "$p" 2>/dev/null && pwd && (LC_ALL=C ls -la --full-time 2>/dev/null || LC_ALL=C ls -la))"#,
+        r#"python3 -c "import base64; exec(base64.b64decode('{}').decode('utf-8'))" "{}" 2>/dev/null || (p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && cd "$p" && pwd && (LC_ALL=C ls -la --full-time 2>/dev/null || LC_ALL=C ls -la))"#,
         PYTHON_DIR_LIST_B64, escaped, escaped
     );
 
@@ -856,7 +925,7 @@ pub fn list_sftp_directory(sess: &RemoteSessionConfig, path: &str, force: bool) 
         current_path: resolved_path,
         items,
     };
-    {
+    if !output.trim().is_empty() {
         let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(std::collections::HashMap::new);
         map.insert(cache_key, (final_res.clone(), Instant::now()));

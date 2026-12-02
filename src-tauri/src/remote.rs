@@ -458,6 +458,8 @@ pub fn get_ssh_algorithm_args(mode: Option<&str>) -> Vec<String> {
 /// When `otp_code` is provided, the askpass script inspects OpenSSH's prompt argument
 /// and returns the OTP code for 2FA/MFA/Verification/OTP challenges while returning
 /// the regular password for standard password prompts.
+static ASKPASS_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub fn create_ssh_askpass_dir_with_otp(
     pass: &str,
     otp_code: Option<&str>,
@@ -468,7 +470,8 @@ pub fn create_ssh_askpass_dir_with_otp(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let auth_dir = temp_dir.join(format!("aiterminal_auth_{}_{}_{}", tag, std::process::id(), ts));
+    let seq = ASKPASS_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let auth_dir = temp_dir.join(format!("aiterminal_auth_{}_{}_{}_{}", tag, std::process::id(), ts, seq));
     if std::fs::create_dir_all(&auth_dir).is_err() {
         return None;
     }
@@ -3563,6 +3566,40 @@ fn has_interactive_shell_read(cmd: &str) -> bool {
     false
 }
 
+/// Returns true if a shell `read` invocation requires a real PTY (`script -qefc`) — specifically
+/// when `-p` (bash suppresses `-p` prompt unless `[ -t 0 ]`), `-s` (no-echo secret), or `-n`/`-N` is used.
+/// Plain `read` / `read var` / `read -r a b` reads directly from FIFO fd 3 via `bash` with zero PTY overhead.
+fn shell_read_needs_tty(cmd: &str) -> bool {
+    let raw = cmd.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    for seg in raw.split(&[';', '\n'][..]) {
+        let s = seg.trim();
+        let mut parts = s.split_whitespace().peekable();
+        while let Some(tok) = parts.next() {
+            if matches!(tok, "&&" | "||" | "builtin" | "command") || (tok.contains('=') && !tok.starts_with('-')) {
+                continue;
+            }
+            if tok == "read" {
+                for opt in parts {
+                    if opt == "--" {
+                        break;
+                    }
+                    if !opt.starts_with('-') || opt.len() < 2 {
+                        break;
+                    }
+                    if opt[1..].chars().any(|c| matches!(c, 'p' | 's' | 'n' | 'N')) {
+                        return true;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    false
+}
+
 /// Extracts target shell variable names from a single-line `read` command
 /// (e.g. `read -rsp 'API Key: ' KEY; echo` -> `["KEY"]`) so values read inside an
 /// inline PTY subshell can be synced back into the parent persistent SSH shell.
@@ -4603,6 +4640,7 @@ where
                 ""
             };
             let has_shell_read = has_interactive_shell_read(trimmed_cmd);
+            let read_requires_pty = has_shell_read && shell_read_needs_tty(trimmed_cmd);
             let read_sync_vars = if has_shell_read && !trimmed_cmd.contains('\n') {
                 extract_read_var_names(trimmed_cmd)
             } else {
@@ -4622,12 +4660,13 @@ where
                     || is_inline_progress_command(trimmed_cmd)
                     || needs_inline_tty_prompt(trimmed_cmd)
                     || is_interactive_file_op(trimmed_cmd)
-                    || has_shell_read);
-            let exec_body = if use_inline_pty {
+                    || read_requires_pty);
+            let exec_body = if use_inline_pty || has_shell_read {
                 if trimmed_cmd.contains('\n') || has_shell_read {
-                    // Use a Base64-decoded temp bash script inside `script -qefc` so multi-line scripts,
-                    // nested quotes, CJK literals, `read -rsp`, background jobs (`&`), and `wait` execute
-                    // in ONE real bash PTY with zero quoting/dash pitfalls.
+                    // Use a Base64-decoded temp bash script so multi-line scripts, nested quotes,
+                    // CJK literals, `read`, background jobs (`&`), and `wait` execute cleanly.
+                    // Only wrap inside `script -qefc` when a real TTY is actually required (e.g. `read -p` / `read -s`
+                    // or interactive progress/TTY tools); bare `read` / `read var` runs directly on FIFO fd 3 via `bash`.
                     // For single-line `read ... VAR`, persist read variables back into the parent SSH shell via a 0600 file.
                     use base64::Engine as _;
                     let script_src = if !read_sync_vars.is_empty() {
@@ -4645,10 +4684,17 @@ where
                     } else {
                         String::new()
                     };
-                    format!(
-                        "{}__aiterm_sf=\"/tmp/.aiterm_sc_${{$}}_{}.sh\"\n  printf '%s' '{}' | base64 -d > \"$__aiterm_sf\"\n  if command -v script >/dev/null 2>&1 && script --version 2>&1 | grep -qi util-linux; then\n    script -qefc 'stty -echo cols '\"${{COLUMNS:-100}}\"' 2>/dev/null; bash \"'\"$__aiterm_sf\"'\"' /dev/null\n  else\n    bash \"$__aiterm_sf\"\n  fi\n  __aiterm_sc_ec=$?\n  rm -f \"$__aiterm_sf\" 2>/dev/null\n  (exit $__aiterm_sc_ec)",
-                        rv_env, pass_tag, b64
-                    )
+                    if use_inline_pty {
+                        format!(
+                            "{}__aiterm_sf=\"/tmp/.aiterm_sc_${{$}}_{}.sh\"\n  printf '%s' '{}' | base64 -d > \"$__aiterm_sf\"\n  if command -v script >/dev/null 2>&1 && script --version 2>&1 | grep -qi util-linux; then\n    script -qefc 'stty -echo cols '\"${{COLUMNS:-100}}\"' 2>/dev/null; bash \"'\"$__aiterm_sf\"'\"' /dev/null\n  else\n    bash \"$__aiterm_sf\"\n  fi\n  __aiterm_sc_ec=$?\n  rm -f \"$__aiterm_sf\" 2>/dev/null\n  (exit $__aiterm_sc_ec)",
+                            rv_env, pass_tag, b64
+                        )
+                    } else {
+                        format!(
+                            "{}__aiterm_sf=\"/tmp/.aiterm_sc_${{$}}_{}.sh\"\n  printf '%s' '{}' | base64 -d > \"$__aiterm_sf\"\n  bash \"$__aiterm_sf\"\n  __aiterm_sc_ec=$?\n  rm -f \"$__aiterm_sf\" 2>/dev/null\n  (exit $__aiterm_sc_ec)",
+                            rv_env, pass_tag, b64
+                        )
+                    }
                 } else {
                     let escaped_script_cmd = trimmed_cmd.replace('\'', "'\\''");
                     format!(
@@ -4681,7 +4727,7 @@ where
             // 3. Enable set -m + `trap ':' CHLD` so `SIGCHLD` interrupts `read -t` immediately when the subshell exits,
             //    and emit SUBDONE only if `$PWD` actually changed inside the subshell to avoid 2-packet Nagle stalls!
             format!(
-                "{{\n{}{}{}__aiterm_orig_pwd=\"$PWD\"\nexport PYTHONUNBUFFERED=1 2>/dev/null\ntrap ':' CHLD 2>/dev/null\nset -m 2>/dev/null\n(\n  trap - CHLD 2>/dev/null\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {}\n  __aiterm_sub_ec=$?\n  if [ \"$PWD\" != \"$__aiterm_orig_pwd\" ]; then printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$PWD\"; fi\n  exit $__aiterm_sub_ec\n) {} &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\n__aiterm_w=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  __aiterm_t=0.025; if [ $__aiterm_w -lt 4 ]; then __aiterm_t=0.005; __aiterm_w=$((__aiterm_w + 1)); fi\n  if IFS= LC_NUMERIC=C read -r -t $__aiterm_t __aiterm_ctrl 2>/dev/null; then\n    case \"$__aiterm_ctrl\" in\n{}      *__AITERM_SIGINT__*)\n        __aiterm_cancelled=1\n        printf \"^C\"\n{}        kill -INT -$__aiterm_subpid 2>/dev/null || pkill -INT -P $__aiterm_subpid 2>/dev/null || kill -INT $__aiterm_subpid 2>/dev/null\n        ;;\n      *__AITERM_SIGKILL__*)\n        __aiterm_cancelled=1\n        kill -KILL -$__aiterm_subpid 2>/dev/null || pkill -KILL -P $__aiterm_subpid 2>/dev/null || kill -KILL $__aiterm_subpid 2>/dev/null\n        break\n        ;;\n    esac\n  fi\ndone\ntrap - CHLD 2>/dev/null\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\n{}{}if [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$PWD\" \"$HOME\" \"${{HOSTNAME%%.*}}\"\n{}}}\n",
+                "{{\n{}{}{}__aiterm_orig_pwd=\"$PWD\"\nexport PYTHONUNBUFFERED=1 2>/dev/null\ntrap ':' CHLD 2>/dev/null\nset -m 2>/dev/null\n(\n  trap - CHLD 2>/dev/null\n  trap ':' INT QUIT 2>/dev/null\n  export PYTHONUNBUFFERED=1 2>/dev/null\n  {}\n  __aiterm_sub_ec=$?\n  if [ \"$PWD\" != \"$__aiterm_orig_pwd\" ]; then printf \"{}\\t%d\\t%s\\n\" \"$__aiterm_sub_ec\" \"$PWD\"; fi\n  exit $__aiterm_sub_ec\n) {} &\n__aiterm_subpid=$!\nset +m 2>/dev/null\n__aiterm_cancelled=0\n__aiterm_w=0\nwhile kill -0 $__aiterm_subpid 2>/dev/null; do\n  __aiterm_t=0.025; if [ $__aiterm_w -lt 4 ]; then __aiterm_t=0.005; __aiterm_w=$((__aiterm_w + 1)); fi\n  if IFS= LC_NUMERIC=C read -r -t $__aiterm_t __aiterm_ctrl 2>/dev/null; then\n    case \"$__aiterm_ctrl\" in\n{}      *__AITERM_SIGINT__*)\n        __aiterm_cancelled=1\n        printf \"^C\"\n{}        pkill -INT -P $__aiterm_subpid 2>/dev/null; kill -INT -$__aiterm_subpid $__aiterm_subpid 2>/dev/null\n        ;;\n      *__AITERM_SIGKILL__*)\n        __aiterm_cancelled=1\n        exec 3>&- 2>/dev/null; pkill -KILL -P $__aiterm_subpid 2>/dev/null; kill -KILL -$__aiterm_subpid $__aiterm_subpid 2>/dev/null\n        break\n        ;;\n    esac\n  fi\ndone\ntrap - CHLD 2>/dev/null\nwait $__aiterm_subpid 2>/dev/null\n__aiterm_ec=$?\n{}{}if [ \"$__aiterm_cancelled\" = \"1\" ]; then __aiterm_ec=130; fi\nprintf \"{}\\t%d\\t%s\\t%s\\t%s\\n\" \"$__aiterm_ec\" \"$PWD\" \"$HOME\" \"${{HOSTNAME%%.*}}\"\n{}}}\n",
                 cd_prefix,
                 reap_stmt,
                 fifo_open,
