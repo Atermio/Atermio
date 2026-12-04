@@ -588,10 +588,14 @@ export function App() {
     const onSnapshot = (e: Event) => {
       const detail = (e as CustomEvent).detail as { sessionId?: string; recentText?: string };
       if (detail?.sessionId) {
-        setPaneTextMap((prev) => ({
-          ...prev,
-          [detail.sessionId!]: detail.recentText || '',
-        }));
+        const nextText = detail.recentText || '';
+        setPaneTextMap((prev) => {
+          if (prev[detail.sessionId!] === nextText) return prev;
+          return {
+            ...prev,
+            [detail.sessionId!]: nextText,
+          };
+        });
       }
     };
     const onCopilotAsk = () => {

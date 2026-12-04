@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
@@ -81,6 +81,13 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   // Terminal cwd & File Manager state
   const [terminalCwd, setTerminalCwd] = useState<string>('~');
   const hasAutoOpenedRef = useRef<number | null>(null);
+  const handleStreamCwdChange = useCallback(
+    (cwd: string) => {
+      setTerminalCwd(cwd);
+      onCwdChange?.(cwd);
+    },
+    [onCwdChange]
+  );
 
   // Vector terminal recording state (.cast)
   const [isRecording, setIsRecording] = useState<boolean>(false);
@@ -422,10 +429,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                 isSplitMode={isSplitMode}
                 onCloseSplit={onCloseSplit}
                 onCloseSession={onCloseSession}
-                onCwdChange={(cwd) => {
-                  setTerminalCwd(cwd);
-                  onCwdChange?.(cwd);
-                }}
+                onCwdChange={handleStreamCwdChange}
               />
             </div>
           )}

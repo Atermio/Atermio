@@ -11,6 +11,7 @@ import { useI18n } from '../utils/i18n';
 import { Upload, Download, X, Sparkles, Send, Play, CornerDownLeft, Loader2 } from 'lucide-react';
 import { AiConfig, AiSuggestion } from '../types';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
+import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
 
 interface InteractiveTerminalProps {
   /** PTY session ID */
@@ -237,9 +238,11 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         ...activeTerminalTheme,
         background: activeTerminalTheme.background || '#0c1220',
       },
+      linkHandler: createXtermLinkHandler(),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    const linkProviderDisp = registerXtermUrlLinkProvider(term);
     term.open(host);
     termRef.current = term;
     fitRef.current = fit;
@@ -594,6 +597,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       if (!exited) {
         invoke('close_pty', { id }).catch(() => {});
       }
+      linkProviderDisp.dispose();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;

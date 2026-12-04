@@ -29,7 +29,9 @@ use tauri::State;
 
 pub const ENC_V2_PREFIX: &str = "enc:v2:";
 pub const ENC_V1_PREFIX: &str = "enc:v1:";
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 const KEYRING_SERVICE: &str = "com.baiyong.aiterminal.vault";
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 const KEYRING_USER: &str = "master_dek_v1";
 const PBKDF2_ITERATIONS: u32 = 120_000;
 
@@ -193,7 +195,7 @@ pub fn restrict_ssh_key_permissions(path: &std::path::Path) {
     restrict_file_permissions(path);
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 fn keyring_get_dek() -> Result<Option<[u8; 32]>, String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|e| format!("Keyring init failed: {}", e))?;
@@ -214,12 +216,12 @@ fn keyring_get_dek() -> Result<Option<[u8; 32]>, String> {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn keyring_get_dek() -> Result<Option<[u8; 32]>, String> {
-    Err("Desktop keyring unavailable on mobile target".to_string())
+    Err("OS keyring disabled in unit tests / mobile target".to_string())
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 fn keyring_set_dek(dek: &[u8; 32]) -> Result<(), String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|e| format!("Keyring init failed: {}", e))?;
@@ -228,19 +230,19 @@ fn keyring_set_dek(dek: &[u8; 32]) -> Result<(), String> {
         .map_err(|e| format!("Keyring write failed: {}", e))
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn keyring_set_dek(_dek: &[u8; 32]) -> Result<(), String> {
-    Err("Desktop keyring unavailable on mobile target".to_string())
+    Err("OS keyring disabled in unit tests / mobile target".to_string())
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 fn keyring_delete_dek() {
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
         let _ = entry.delete_credential();
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn keyring_delete_dek() {}
 
 fn generate_random_key() -> [u8; 32] {
@@ -595,20 +597,26 @@ impl VaultManager {
             }
         }
         let dek = if need_dek { Some(self.require_dek()?) } else { None };
-        values
+        Ok(values
             .into_iter()
             .map(|v| {
                 if v.is_empty() {
-                    Ok(String::new())
+                    String::new()
                 } else if let Some(rest) = v.strip_prefix(ENC_V1_PREFIX) {
-                    decode_legacy_v1(rest)
+                    decode_legacy_v1(rest).unwrap_or_default()
                 } else if v.starts_with(ENC_V2_PREFIX) {
-                    decrypt_with_key(dek.as_ref().unwrap(), &v)
+                    match decrypt_with_key(dek.as_ref().unwrap(), &v) {
+                        Ok(plain) => plain,
+                        Err(err) => {
+                            eprintln!("[Vault] Skipping unreadable enc:v2 secret in batch: {}", err);
+                            String::new()
+                        }
+                    }
                 } else {
-                    Ok(v)
+                    v
                 }
             })
-            .collect()
+            .collect())
     }
 
     pub fn unlock_with_master_password(&self, password: &str) -> Result<VaultStatus, String> {
@@ -686,6 +694,7 @@ impl VaultManager {
         let wrapped = aes_gcm_encrypt_bytes(&kek, &dek)?;
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let was_os_keyring = guard.meta.mode == VaultMode::OsKeyring;
         guard.meta.mode = VaultMode::MasterPassword;
         guard.meta.kdf_salt_b64 = Some(BASE64.encode(salt));
         guard.meta.kdf_iterations = PBKDF2_ITERATIONS;
@@ -693,8 +702,10 @@ impl VaultManager {
         guard.meta.auto_lock_minutes = auto_lock_minutes;
         save_meta(&guard.dir, &guard.meta)?;
 
-        // Remove plaintext DEK from OS keyring & local keyfile so unlock strictly requires master password
-        keyring_delete_dek();
+        // Remove plaintext DEK from OS keyring (only when previously stored there) & local keyfile
+        if was_os_keyring {
+            keyring_delete_dek();
+        }
         remove_local_keyfile(&guard.dir);
         guard.last_activity = Instant::now();
 
@@ -1193,6 +1204,12 @@ mod tests {
         let exported = vm.export_managed_keys_portable().unwrap();
         assert_eq!(exported.len(), 1);
         assert_eq!(exported[0].passphrase.as_deref(), Some("keypass"));
+
+        // Disable master password in isolated test mode (never touches host OS keyring)
+        let st_disabled = vm.disable_master_password().unwrap();
+        assert!(st_disabled.unlocked);
+        assert_eq!(st_disabled.mode, VaultMode::LocalKey);
+        assert_eq!(vm.decrypt_secret(&enc).unwrap(), "my-db-pass");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1,13 +1,187 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::Emitter;
 
 static COPILOT_APPROVAL_WAITERS: OnceLock<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>> =
     OnceLock::new();
 
+static COPILOT_CANCEL_REGISTRY: OnceLock<
+    Mutex<HashMap<String, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+> = OnceLock::new();
+
 fn approval_waiters() -> &'static Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>> {
     COPILOT_APPROVAL_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cancel_registry(
+) -> &'static Mutex<HashMap<String, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>> {
+    COPILOT_CANCEL_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct CopilotCancelGuard {
+    req_id: String,
+}
+
+impl Drop for CopilotCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = cancel_registry().lock() {
+            map.remove(&self.req_id);
+        }
+    }
+}
+
+fn register_copilot_cancel(
+    req_id: &str,
+) -> (Arc<AtomicBool>, Arc<tokio::sync::Notify>, CopilotCancelGuard) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    if let Ok(mut map) = cancel_registry().lock() {
+        map.insert(req_id.to_string(), (Arc::clone(&flag), Arc::clone(&notify)));
+    }
+    (
+        flag,
+        notify,
+        CopilotCancelGuard {
+            req_id: req_id.to_string(),
+        },
+    )
+}
+
+pub fn cancel_copilot_request(
+    app: Option<&tauri::AppHandle>,
+    request_id: &str,
+    session_id: Option<&str>,
+) -> bool {
+    use tauri::Manager;
+    let mut cancelled = false;
+    if let Ok(map) = cancel_registry().lock() {
+        if let Some((flag, notify)) = map.get(request_id) {
+            flag.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
+            cancelled = true;
+        }
+    }
+    // Reject any pending command or tool approval waiters belonging to this Copilot request
+    let step_prefix = format!("{}-step-", request_id);
+    if let Ok(mut waiters) = approval_waiters().lock() {
+        let keys: Vec<String> = waiters
+            .keys()
+            .filter(|k| k.starts_with(&step_prefix))
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(tx) = waiters.remove(&k) {
+                let _ = tx.send(false);
+                cancelled = true;
+            }
+        }
+    }
+    // If Copilot launched a shell command on the Unified PTY, send SIGINT ONLY to that command
+    if let (Some(app_handle), Some(sid)) = (app, session_id) {
+        if let Some(upty_mgr) = app_handle.try_state::<crate::pty_shell::UnifiedPtyManager>() {
+            if upty_mgr.interrupt_if_exec_id_prefix(sid, "copilot-cmd-") {
+                cancelled = true;
+            }
+        }
+    }
+    cancelled
+}
+
+/// Heuristic safety router: returns true if a command looks like a Linux/OS host shell probe
+/// rather than a SQL / interactive database REPL statement, so `target="auto"` automatically
+/// runs host diagnostics out-of-band instead of sending bash syntax into `mysql>` / `SQL>`.
+fn looks_like_host_shell_command_for_db_repl(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Explicit SQL / DB / REPL meta-commands ALWAYS stay in the foreground REPL
+    if lower.starts_with("select ")
+        || lower.starts_with("show ")
+        || lower.starts_with("desc ")
+        || lower.starts_with("describe ")
+        || lower.starts_with("explain ")
+        || lower.starts_with("use ")
+        || lower.starts_with("with ")
+        || lower.starts_with("set ")
+        || lower.starts_with("create ")
+        || lower.starts_with("alter ")
+        || lower.starts_with("insert ")
+        || lower.starts_with("update ")
+        || lower.starts_with("delete ")
+        || lower.starts_with("drop ")
+        || lower.starts_with("truncate ")
+        || lower.starts_with("grant ")
+        || lower.starts_with("revoke ")
+        || lower.starts_with("status")
+        || lower.starts_with("help")
+        || lower.starts_with("\\")
+        || lower.starts_with(".")
+    {
+        return false;
+    }
+    let first = lower.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "echo"
+            | "id"
+            | "pwd"
+            | "ls"
+            | "ll"
+            | "cat"
+            | "head"
+            | "tail"
+            | "grep"
+            | "egrep"
+            | "awk"
+            | "sed"
+            | "find"
+            | "df"
+            | "du"
+            | "free"
+            | "ps"
+            | "top"
+            | "ss"
+            | "netstat"
+            | "ip"
+            | "ifconfig"
+            | "ping"
+            | "curl"
+            | "wget"
+            | "systemctl"
+            | "service"
+            | "journalctl"
+            | "docker"
+            | "podman"
+            | "kubectl"
+            | "uname"
+            | "whoami"
+            | "hostname"
+            | "uptime"
+            | "lsblk"
+            | "lscpu"
+            | "dmesg"
+            | "env"
+            | "export"
+            | "if"
+            | "for"
+            | "while"
+            | "which"
+            | "stat"
+            | "wc"
+            | "tar"
+            | "rpm"
+            | "yum"
+            | "dnf"
+            | "apt"
+            | "dpkg"
+    ) || lower.contains(" /proc/")
+        || lower.contains(" /etc/")
+        || lower.contains(" /var/log/")
+        || lower.contains("2>/dev/null")
 }
 
 pub fn resolve_tool_approval_waiter(step_id: &str, approved: bool) -> bool {
@@ -613,6 +787,11 @@ impl AiEngine {
             ("delete /unreserved", "Permanently deleting flash file without recycle bin recovery"),
             (":(){ :|:& };:", "Fork bomb will exhaust process table and crash the system"),
             ("> /dev/sda", "Overwriting primary disk block device"),
+            ("drop database", "Dropping an entire database permanently destroys all data"),
+            ("drop schema", "Dropping a database schema permanently destroys all objects"),
+            ("drop table", "Dropping a database table permanently destroys its data"),
+            ("truncate table", "Truncating a table permanently removes all rows"),
+            ("drop user", "Dropping a database user removes credentials and privileges"),
         ];
 
         for (pattern, reason) in critical_patterns {
@@ -646,6 +825,12 @@ impl AiEngine {
             ("yum remove", "Removing system packages"),
             ("dnf install", "Installing system packages"),
             ("dnf remove", "Removing system packages"),
+            ("delete from", "Deleting rows from a database table modifies persisted data"),
+            ("alter table", "Altering database table schema"),
+            ("insert into", "Inserting rows modifies persisted database data"),
+            ("grant ", "Modifying database user privileges"),
+            ("revoke ", "Revoking database user privileges"),
+            ("flush privileges", "Reloading database privilege tables"),
             ("apt install", "Installing system packages"),
             ("apt remove", "Removing system packages"),
             ("apt-get install", "Installing system packages"),
@@ -1515,17 +1700,22 @@ impl AiEngine {
                 "type": "function",
                 "function": {
                     "name": "execute_terminal_command",
-                    "description": "Execute a shell or network CLI command on the active terminal session through the operator's Command Approval Policy (Manual / Safe Auto / Full Auto) and return its real stdout/stderr and exit code.",
+                    "description": "Execute a shell, database REPL (SQL), or network switch CLI command through the operator's Command Approval Policy (Manual / Safe Auto / Full Auto) and return its real stdout/stderr and exit code.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "command": {
                                 "type": "string",
-                                "description": "Single concise shell or CLI command matching the active OS/device (e.g. 'free -h && swapon --show', 'ps aux --sort=-%mem | head -n 10', 'df -hT', 'display memory-usage')."
+                                "description": "Single concise command matching the active execution target (e.g. 'SHOW DATABASES;' or 'SELECT instance_name, status FROM v$instance;' inside a database REPL; 'free -h && df -hT' on Linux host; 'display memory-usage' on a switch)."
                             },
                             "explanation": {
                                 "type": "string",
                                 "description": "Concise human-readable reason for executing this command."
+                            },
+                            "target": {
+                                "type": "string",
+                                "enum": ["auto", "foreground", "host_shell"],
+                                "description": "Where to execute when the active terminal is currently inside an interactive foreground process (e.g. mysql>, SQL>, psql, python3, vim). Use 'foreground' to send SQL/REPL commands directly into the live database/REPL without exiting it; use 'host_shell' to run Linux/OS host commands out-of-band without disrupting the active database/TUI session; 'auto' selects intelligently."
                             }
                         },
                         "required": ["command", "explanation"]
@@ -3145,26 +3335,113 @@ Important guidelines:
     }
 
     /// Executes an approved terminal command on the active session for AI Copilot or Inbound MCP Server.
-    /// - If the target session currently has an active foreground sub-CLI/subshell PTY (`docker exec -it`,
-    ///   `mysql>`, `psql`, `redis-cli`, `su`, nested `ssh`), taps directly into that live PTY!
-    /// - Routes Serial and Telnet commands through the active `DeviceSessionManager` / `RawSerialManager`
-    ///   actor so exclusive OS serial-port handles (`COMx`) and authenticated switch sessions are shared cleanly.
     pub async fn execute_copilot_terminal_command(
         app: Option<&tauri::AppHandle>,
         session_context: Option<&crate::remote::RemoteSessionConfig>,
         command: &str,
     ) -> Result<crate::remote::CommandOutputResult, String> {
+        Self::execute_copilot_terminal_command_ext(app, session_context, command, "auto", None)
+            .await
+            .map(|(res, _)| res)
+    }
+
+    /// Extended executor supporting `target` (`"auto"` | `"foreground"` | `"host_shell"`) and real-time
+    /// cancellation. Returns `(CommandOutputResult, ran_in_foreground_repl)`:
+    /// - When the Unified Real PTY is busy inside an interactive REPL (`mysql>`, `SQL>`, `psql`, `python3`, etc.):
+    ///   - `foreground` (or `auto` with SQL/REPL syntax) writes directly to the live PTY stdin without
+    ///     deadlocking on `cmd_exec_lock` and returns the clean delta output.
+    ///   - `host_shell` (or `auto` with Linux host diagnostics / Alt-Screen `vim`) executes out-of-band
+    ///     on a background SSH/local host channel, leaving the user's active DB/TUI session untouched!
+    pub async fn execute_copilot_terminal_command_ext(
+        app: Option<&tauri::AppHandle>,
+        session_context: Option<&crate::remote::RemoteSessionConfig>,
+        command: &str,
+        target: &str,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<(crate::remote::CommandOutputResult, bool), String> {
         use tauri::Manager;
         let exec_id = format!("copilot-cmd-{}", uuid::Uuid::new_v4());
         let cmd_owned = command.to_string();
+        let target_norm = target.trim().to_ascii_lowercase();
+
+        if let Some(ref cf) = cancel_flag {
+            if cf.load(Ordering::SeqCst) {
+                return Err("Cancelled by user".to_string());
+            }
+        }
 
         if let Some(sess) = session_context {
-            // Check if the operator is currently inside a foreground sub-CLI / subshell PTY
+            // 1. Check if the operator is currently inside a foreground sub-CLI / Unified Real PTY
             if matches!(sess.session_type.as_str(), "ssh" | "local" | "") {
                 if let Some(app_handle) = app {
-                    if let Some(pty_mgr) = app_handle.try_state::<crate::pty::PtyManager>() {
-                        if let Some(fg_pty_id) = pty_mgr.resolve_foreground_pty_id(&sess.id) {
-                            return pty_mgr.execute_command_tap(&fg_pty_id, &cmd_owned).await;
+                    if target_norm != "host_shell" {
+                        if let Some(pty_mgr) = app_handle.try_state::<crate::pty::PtyManager>() {
+                            if let Some(fg_pty_id) = pty_mgr.resolve_foreground_pty_id(&sess.id) {
+                                let res = pty_mgr.execute_command_tap(&fg_pty_id, &cmd_owned).await?;
+                                return Ok((res, true));
+                            }
+                        }
+                    }
+
+                    // 2. Unified Real PTY smart routing (idle shell vs busy foreground REPL vs out-of-band host_shell)
+                    if let Some(upty_mgr) = app_handle.try_state::<crate::pty_shell::UnifiedPtyManager>() {
+                        if upty_mgr.has_session(&sess.id) && target_norm != "host_shell" {
+                            let live_snap = upty_mgr.get_live_snapshot(&sess.id);
+                            let is_fg_busy = live_snap.as_ref().map(|s| s.is_busy).unwrap_or(false);
+                            let is_alt_tui = live_snap.as_ref().map(|s| s.in_alt_screen).unwrap_or(false);
+
+                            if is_fg_busy {
+                                let route_out_of_band = target_norm == "auto"
+                                    && (is_alt_tui || looks_like_host_shell_command_for_db_repl(&cmd_owned));
+                                if !route_out_of_band {
+                                    // Write directly into the live foreground REPL (`mysql>`, `SQL>`, `python3`, etc.)
+                                    // without acquiring `cmd_exec_lock` (zero deadlock!).
+                                    let sid = sess.id.clone();
+                                    let cmd_c = cmd_owned.clone();
+                                    let mgr_c = upty_mgr.inner().clone();
+                                    let cf_c = cancel_flag.clone();
+                                    let ures = tokio::task::spawn_blocking(move || {
+                                        mgr_c.execute_in_foreground_repl(&sid, &cmd_c, cf_c.as_deref())
+                                    })
+                                    .await
+                                    .map_err(|e| format!("Unified PTY foreground REPL join error: {}", e))??;
+                                    return Ok((
+                                        crate::remote::CommandOutputResult {
+                                            stdout: ures.stdout,
+                                            stderr: ures.stderr,
+                                            exit_code: ures.exit_code,
+                                            duration_ms: ures.duration_ms,
+                                            cwd: ures.cwd,
+                                            hostname: ures.hostname,
+                                        },
+                                        true,
+                                    ));
+                                }
+                                // Otherwise fall through to out-of-band host SSH / Local execution!
+                            } else {
+                                // Idle shell prompt: execute directly on Unified Real PTY (preserving CWD & nesting stack)
+                                let app_c = app_handle.clone();
+                                let sid = sess.id.clone();
+                                let eid = exec_id.clone();
+                                let cmd_c = cmd_owned.clone();
+                                let mgr_c = upty_mgr.inner().clone();
+                                let ures = tokio::task::spawn_blocking(move || {
+                                    mgr_c.run_command(app_c, &sid, &eid, &cmd_c, None, None)
+                                })
+                                .await
+                                .map_err(|e| format!("Unified PTY command join error: {}", e))??;
+                                return Ok((
+                                    crate::remote::CommandOutputResult {
+                                        stdout: ures.stdout,
+                                        stderr: ures.stderr,
+                                        exit_code: ures.exit_code,
+                                        duration_ms: ures.duration_ms,
+                                        cwd: ures.cwd,
+                                        hostname: ures.hostname,
+                                    },
+                                    false,
+                                ));
+                            }
                         }
                     }
                 }
@@ -3173,7 +3450,8 @@ Important guidelines:
             match sess.session_type.as_str() {
                 "ssh" => {
                     let s_owned = sess.clone();
-                    return tokio::task::spawn_blocking(move || {
+                    let cf_c = cancel_flag.clone();
+                    let res = tokio::task::spawn_blocking(move || {
                         crate::remote::run_ssh_command_streaming(
                             &s_owned,
                             &exec_id,
@@ -3181,62 +3459,83 @@ Important guidelines:
                             None,
                             None,
                             |_| {},
-                            || false,
+                            || cf_c.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false),
                         )
                     })
                     .await
-                    .map_err(|e| format!("SSH command task join error: {}", e))?;
+                    .map_err(|e| format!("SSH command task join error: {}", e))??;
+                    return Ok((res, false));
                 }
                 "telnet" => {
+                    if target_norm == "host_shell" {
+                        return Err("Active session is a Telnet network device with no Linux host shell. Use vendor switch CLI commands or switch to a Linux SSH tab.".to_string());
+                    }
                     let dm = crate::device::DeviceSessionManager::new();
                     let host = sess.host.as_deref().unwrap_or("127.0.0.1");
                     let port = sess.port.unwrap_or(23);
                     if let Some(active_sid) = dm.resolve_telnet_session_id(&sess.id, host, port) {
+                        let cf_1 = cancel_flag.clone();
                         let out = dm
-                            .execute_command(&active_sid, &exec_id, &cmd_owned, true, || false)
+                            .execute_command(&active_sid, &exec_id, &cmd_owned, true, move || {
+                                cf_1.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
+                            })
                             .await?;
-                        return Ok(crate::remote::CommandOutputResult {
-                            stdout: out.stdout,
-                            stderr: out.stderr,
-                            exit_code: out.exit_code,
-                            duration_ms: out.duration_ms,
-                            cwd: out.cwd,
-                            hostname: out.hostname,
-                        });
-                    }
-                    if let Some(app_handle) = app {
-                        if dm.connect_telnet(app_handle.clone(), sess, None).await.is_ok()
-                            && dm.has_session(&sess.id)
-                        {
-                            let out = dm
-                                .execute_command(&sess.id, &exec_id, &cmd_owned, true, || false)
-                                .await?;
-                            return Ok(crate::remote::CommandOutputResult {
+                        return Ok((
+                            crate::remote::CommandOutputResult {
                                 stdout: out.stdout,
                                 stderr: out.stderr,
                                 exit_code: out.exit_code,
                                 duration_ms: out.duration_ms,
                                 cwd: out.cwd,
                                 hostname: out.hostname,
-                            });
+                            },
+                            false,
+                        ));
+                    }
+                    if let Some(app_handle) = app {
+                        if dm.connect_telnet(app_handle.clone(), sess, None).await.is_ok()
+                            && dm.has_session(&sess.id)
+                        {
+                            let cf_2 = cancel_flag.clone();
+                            let out = dm
+                                .execute_command(&sess.id, &exec_id, &cmd_owned, true, move || {
+                                    cf_2.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
+                                })
+                                .await?;
+                            return Ok((
+                                crate::remote::CommandOutputResult {
+                                    stdout: out.stdout,
+                                    stderr: out.stderr,
+                                    exit_code: out.exit_code,
+                                    duration_ms: out.duration_ms,
+                                    cwd: out.cwd,
+                                    hostname: out.hostname,
+                                },
+                                false,
+                            ));
                         }
                     }
 
                     let s_owned = sess.clone();
-                    return tokio::task::spawn_blocking(move || {
+                    let cf_c2 = cancel_flag.clone();
+                    let res = tokio::task::spawn_blocking(move || {
                         crate::remote::run_telnet_command_streaming(
                             &s_owned,
                             &exec_id,
                             &cmd_owned,
                             |_| {},
-                            || false,
+                            || cf_c2.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false),
                             true,
                         )
                     })
                     .await
-                    .map_err(|e| format!("Telnet command task join error: {}", e))?;
+                    .map_err(|e| format!("Telnet command task join error: {}", e))??;
+                    return Ok((res, false));
                 }
                 "serial" => {
+                    if target_norm == "host_shell" {
+                        return Err("Active session is a Serial Console device with no Linux host shell. Use device CLI commands or switch to a Linux SSH / Local tab.".to_string());
+                    }
                     let port_name = sess
                         .serial_port
                         .clone()
@@ -3246,17 +3545,23 @@ Important guidelines:
 
                     // 1. Reuse already-open DeviceSessionManager serial handle (Modern / Agent Stream View)
                     if let Some(active_sid) = dm.resolve_serial_session_id(&sess.id, &port_name) {
+                        let cf_1 = cancel_flag.clone();
                         let out = dm
-                            .execute_command(&active_sid, &exec_id, &cmd_owned, true, || false)
+                            .execute_command(&active_sid, &exec_id, &cmd_owned, true, move || {
+                                cf_1.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
+                            })
                             .await?;
-                        return Ok(crate::remote::CommandOutputResult {
-                            stdout: out.stdout,
-                            stderr: out.stderr,
-                            exit_code: out.exit_code,
-                            duration_ms: out.duration_ms,
-                            cwd: out.cwd,
-                            hostname: out.hostname,
-                        });
+                        return Ok((
+                            crate::remote::CommandOutputResult {
+                                stdout: out.stdout,
+                                stderr: out.stderr,
+                                exit_code: out.exit_code,
+                                duration_ms: out.duration_ms,
+                                cwd: out.cwd,
+                                hostname: out.hostname,
+                            },
+                            false,
+                        ));
                     }
 
                     // 2. Reuse already-open RawSerialManager handle if tab is in Native PTY Serial mode
@@ -3269,14 +3574,17 @@ Important guidelines:
                                 raw_mgr.resolve_open_port_id(&native_id, &port_name)
                             {
                                 let out = raw_mgr.execute_command_tap(&open_id, &cmd_owned).await?;
-                                return Ok(crate::remote::CommandOutputResult {
-                                    stdout: out.stdout,
-                                    stderr: out.stderr,
-                                    exit_code: out.exit_code,
-                                    duration_ms: out.duration_ms,
-                                    cwd: out.cwd,
-                                    hostname: out.hostname,
-                                });
+                                return Ok((
+                                    crate::remote::CommandOutputResult {
+                                        stdout: out.stdout,
+                                        stderr: out.stderr,
+                                        exit_code: out.exit_code,
+                                        duration_ms: out.duration_ms,
+                                        cwd: out.cwd,
+                                        hostname: out.hostname,
+                                    },
+                                    false,
+                                ));
                             }
                         }
 
@@ -3284,17 +3592,23 @@ Important guidelines:
                         if dm.connect_serial(app_handle.clone(), sess, None).await.is_ok()
                             && dm.has_session(&sess.id)
                         {
+                            let cf_2 = cancel_flag.clone();
                             let out = dm
-                                .execute_command(&sess.id, &exec_id, &cmd_owned, true, || false)
+                                .execute_command(&sess.id, &exec_id, &cmd_owned, true, move || {
+                                    cf_2.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
+                                })
                                 .await?;
-                            return Ok(crate::remote::CommandOutputResult {
-                                stdout: out.stdout,
-                                stderr: out.stderr,
-                                exit_code: out.exit_code,
-                                duration_ms: out.duration_ms,
-                                cwd: out.cwd,
-                                hostname: out.hostname,
-                            });
+                            return Ok((
+                                crate::remote::CommandOutputResult {
+                                    stdout: out.stdout,
+                                    stderr: out.stderr,
+                                    exit_code: out.exit_code,
+                                    duration_ms: out.duration_ms,
+                                    cwd: out.cwd,
+                                    hostname: out.hostname,
+                                },
+                                false,
+                            ));
                         }
                     }
 
@@ -3307,7 +3621,7 @@ Important guidelines:
                         .flow_control
                         .clone()
                         .unwrap_or_else(|| "none".to_string());
-                    return tokio::task::spawn_blocking(move || {
+                    let res = tokio::task::spawn_blocking(move || {
                         crate::remote::run_serial_command(
                             &port_name,
                             baud,
@@ -3320,17 +3634,26 @@ Important guidelines:
                         )
                     })
                     .await
-                    .map_err(|e| format!("Serial command task join error: {}", e))?;
+                    .map_err(|e| format!("Serial command task join error: {}", e))??;
+                    return Ok((res, false));
                 }
                 _ => {}
             }
         }
 
-        tokio::task::spawn_blocking(move || {
-            crate::remote::run_local_command_streaming(&exec_id, &cmd_owned, None, |_| {}, || false)
+        let cf_c = cancel_flag.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::remote::run_local_command_streaming(
+                &exec_id,
+                &cmd_owned,
+                None,
+                |_| {},
+                || cf_c.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false),
+            )
         })
         .await
-        .map_err(|e| format!("Local command task join error: {}", e))?
+        .map_err(|e| format!("Local command task join error: {}", e))??;
+        Ok((res, false))
     }
 
     /// Classifies tool execution risk to enforce Unified Approval Rules (Manual / Safe / Full)
@@ -3371,6 +3694,7 @@ Important guidelines:
         mcp_servers: Option<Vec<crate::mcp::McpServerConfig>>,
     ) -> Result<AiChatResponse, String> {
         let req_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let (cancel_flag, cancel_notify, _cancel_guard) = register_copilot_cancel(&req_id);
         let active_approval_mode = match approval_mode.as_deref() {
             Some("safe") => "safe".to_string(),
             Some("full") => "full".to_string(),
@@ -3454,6 +3778,101 @@ Important guidelines:
                 ),
             };
 
+        // Inspect real-time Unified Real PTY state (foreground REPL `mysql>` / `SQL>` / `psql` / `python3`,
+        // Alt-Screen TUI `vim` / `top`, nested `su`/`docker exec` chain, live screen tail) so the LLM
+        // ALWAYS knows the exact live foreground environment instead of assuming an idle Linux Bash prompt!
+        let live_pty_context_block = {
+            use tauri::Manager;
+            let mut block = String::new();
+            if let (Some(app_handle), Some(sess)) = (app.as_ref(), session_context.as_ref()) {
+                if let Some(upty_mgr) = app_handle.try_state::<crate::pty_shell::UnifiedPtyManager>() {
+                    if let Some(snap) = upty_mgr.get_live_snapshot(&sess.id) {
+                        let live_tail_src = if !snap.live_output.trim().is_empty() {
+                            snap.live_output.as_str()
+                        } else {
+                            snap.recent_screen.as_str()
+                        };
+                        let clean_tail = crate::strip_ansi_and_control_chars(live_tail_src);
+                        let tail_chars: String = clean_tail
+                            .chars()
+                            .rev()
+                            .take(3_600)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        if snap.is_busy {
+                            if is_en {
+                                block = format!(
+                                    "\n\n[CRITICAL LIVE FOREGROUND PTY STATE]\n\
+                                    - Host Shell Stack: {}\n\
+                                    - Current Phase: {} (in_native_canvas={}, in_alt_screen={})\n\
+                                    - Active Foreground Process: `{}`\n\
+                                    - Current Active Prompt Line: `{}`\n\
+                                    - IMPORTANT EXECUTION RULES:\n\
+                                      1. The terminal is CURRENTLY INSIDE `{}` (prompt `{}`), NOT at an idle Linux Bash / PowerShell prompt!\n\
+                                      2. To query or operate inside this database / interactive REPL (e.g. MySQL, Oracle SQL*Plus, PostgreSQL, SQLite, Redis, Python), call `execute_terminal_command(command=\"<valid SQL/REPL statement>\", target=\"foreground\", explanation=\"...\")`. NEVER send Linux bash commands (`id`, `echo`, `df -h`, `cat /proc/...`) to a database prompt!\n\
+                                      3. If you NEED to run a Linux/OS host command (e.g. `df -h`, `free -h`, `docker ps`, checking `/var/log/...`, host configs) WITHOUT disrupting or exiting the user's active database/TUI session, call `execute_terminal_command(command=\"<host OS command>\", target=\"host_shell\", explanation=\"...\")` — AITerminal will execute it out-of-band on the underlying host shell!\n\
+                                    - Live Foreground Screen Output:\n```\n{}\n```",
+                                    snap.state.session_chain,
+                                    snap.state.phase,
+                                    snap.in_native_canvas,
+                                    snap.in_alt_screen,
+                                    snap.active_command,
+                                    snap.active_line,
+                                    snap.active_command,
+                                    snap.active_line,
+                                    tail_chars
+                                );
+                            } else {
+                                block = format!(
+                                    "\n\n【重要：当前实时前台 PTY 环境状态】\n\
+                                    - 宿主机/嵌套 Shell 链路：{}\n\
+                                    - 当前运行态：{}（in_native_canvas={}, in_alt_screen={}）\n\
+                                    - 当前正在运行的前台交互程序：`{}`\n\
+                                    - 当前前台活跃提示符：`{}`\n\
+                                    - 强制执行规范：\n\
+                                      1. 终端**当前正处于 `{}` 交互环境内**（提示符 `{}`），**不是**空闲的 Linux Bash / PowerShell 命令行！\n\
+                                      2. 当任务应在当前数据库或交互式 REPL（如 MySQL、Oracle SQL*Plus、PostgreSQL、SQLite、Redis、Python 等）内完成时，请直接调用 `execute_terminal_command(command=\"<合法的 SQL 或 REPL 指令，SQL 注意以分号结尾>\", target=\"foreground\", explanation=\"...\")`，系统会直接写入当前交互环境并返回真实查询结果，严禁把 `id`/`echo`/`df -h`/`cat /proc/...` 等 Linux 命令发到数据库提示符里！\n\
+                                      3. 如果在排查数据库/交互程序时**必须执行 Linux 宿主机命令**（如查看 `/var/log` 日志、`df -h`、`free -h`、`docker ps`、`ss -tlnp`、主机配置）才能继续工作，请调用 `execute_terminal_command(command=\"<Linux 宿主机命令>\", target=\"host_shell\", explanation=\"...\")` —— 系统会通过独立的后台宿主机通道执行，不会中断或退出用户当前的数据库会话！\n\
+                                    - 当前前台交互屏幕实时内容：\n```\n{}\n```",
+                                    snap.state.session_chain,
+                                    snap.state.phase,
+                                    snap.in_native_canvas,
+                                    snap.in_alt_screen,
+                                    snap.active_command,
+                                    snap.active_line,
+                                    snap.active_command,
+                                    snap.active_line,
+                                    tail_chars
+                                );
+                            }
+                        } else if !snap.state.session_chain.is_empty() {
+                            if is_en {
+                                block = format!(
+                                    "\n\n[Live Shell Stack]: {} (phase: idle, ready for shell commands)",
+                                    snap.state.session_chain
+                                );
+                            } else {
+                                block = format!(
+                                    "\n\n【实时 Shell 链路】：{}（当前处于空闲命令提示符，可直接执行 Shell 命令）",
+                                    snap.state.session_chain
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if block.is_empty() && is_network_device {
+                block = if is_en {
+                    "\n\n[Network Device Context]: The active session is a Network Switch / Router (no Linux Bash shell exists on this device). Run vendor CLI commands (`display ...` / `show ...`) on the switch; use built-in workstation Toolbox tools (`get_local_network_ips`, `probe_tcp_port`, `manage_tftp_server`, etc.) for local diagnostics, or advise switching to a Linux SSH tab if remote Linux commands are required.".to_string()
+                } else {
+                    "\n\n【网络设备环境约束】：当前会话为网络交换机/路由器（设备本身没有 Linux Bash）。请在设备上执行对应厂商 CLI（如 `display ...` / `show ...`）；如需本机网络/文件配合（查局域网 IP、测端口、启停 TFTP/FTP），请调用内置工具箱工具；若需要远程 Linux 主机配合，请明确提示运维人员切换到 Linux SSH 会话或开启多窗格上下文。".to_string()
+                };
+            }
+            block
+        };
+
         let system_prompt = if !tools_on && trimmed_custom_prompt.is_some() && terminal_context.trim().is_empty() {
             // Pure offline analysis / document generation mode (e.g. session replay postmortem or SKILL distillation)
             if is_en {
@@ -3486,7 +3905,7 @@ Live Terminal / Session Context:
                     shell_name,
                     custom_block,
                     terminal_context.chars().take(14_000).collect::<String>(),
-                    kb_context_block
+                    format!("{}{}", live_pty_context_block, kb_context_block)
                 )
             } else {
                 format!(
@@ -3496,7 +3915,7 @@ Live Terminal / Session Context:
 回复规范：
 1. 请使用清晰的中文与结构化 Markdown 进行分析解答。
 2. 当前已关闭工具调用，严禁尝试调用任何工具或输出 XML/DSML/函数调用标签。
-3. 如需提供排查或修复命令，请放入独立代码块（如 ```bash、```powershell 或 ```cli），方便运维人员审阅执行。
+3. 如需提供排查或修复命令，请放入独立代码块（如 ```bash、```powershell、```sql 或 ```cli），方便运维人员审阅执行。
 
 当前实时终端 / 多窗格上下文快照：
 ```
@@ -3505,7 +3924,7 @@ Live Terminal / Session Context:
                     shell_name,
                     custom_block,
                     terminal_context.chars().take(14_000).collect::<String>(),
-                    kb_context_block
+                    format!("{}{}", live_pty_context_block, kb_context_block)
                 )
             }
         } else if is_en {
@@ -3528,7 +3947,7 @@ Live Terminal / Session Context:
                 shell_name,
                 custom_block,
                 terminal_context.chars().take(14_000).collect::<String>(),
-                kb_context_block
+                format!("{}{}", live_pty_context_block, kb_context_block)
             )
         } else {
             format!(
@@ -3537,8 +3956,8 @@ Live Terminal / Session Context:
 
 核心能力与安全规范：
 1. 请使用清晰的中文与结构化 Markdown 进行分析解答。
-2. 当处于实时终端会话且需要核实实时指标/Swap/进程/端口/日志/配置（如 `free -h`、`swapon --show`、`ps aux`、`df -h`、`ss -tulpn`、`journalctl` 或交换机 `display ...`）或执行用户请求的运维操作时，请主动调用 `execute_terminal_command(command, explanation)`！平台内置的【三级命令审批引擎】会根据当前审批策略自动执行安全命令（安全自动/全自动模式）或挂起等待运维人员一键批准（人工审批模式或变更类命令），并将真实终端回显返回给你进行精准分析，避免仅凭猜测留白。
-3. 如需额外提供可选的后续排查命令，请放入独立代码块（如 ```bash、```powershell 或 ```cli），方便运维人员审阅执行。
+2. 当处于实时终端会话且需要核实实时指标/Swap/进程/端口/日志/配置（如 `free -h`、`swapon --show`、`ps aux`、`df -h`、`ss -tulpn`、`journalctl` 或交换机 `display ...`）或执行用户请求的运维操作时，请主动调用 `execute_terminal_command(command, explanation, target?)`！平台内置的【三级命令审批引擎】会根据当前审批策略自动执行安全命令（安全自动/全自动模式）或挂起等待运维人员一键批准（人工审批模式或变更类命令），并将真实终端回显返回给你进行精准分析，避免仅凭猜测留白。
+3. 如需额外提供可选的后续排查命令，请放入独立代码块（如 ```bash、```powershell、```sql 或 ```cli），方便运维人员审阅执行。
 4. 你可以使用辅助诊断工具（`get_system_metrics`、`list_directory`、`read_file_snippet`、`probe_tcp_port`、`list_serial_ports`）、内置网工工具箱服务工具（`get_local_network_ips`、`manage_tftp_server`、`manage_ftp_server`、`manage_http_server`）、本地运维知识库工具（`search_knowledge_base`、`read_knowledge_doc`）以及外部 MCP 工具。当问题涉及内部环境架构、设备地址、VLAN 规划、排障手册或运维 SOP 时，请主动调用 `search_knowledge_base` / `read_knowledge_doc` 查阅本地文档。
 5. 当用户要求导出/备份交换机或路由器配置（或与网络设备收发文件）时，请主动编排调用内置工具箱完成闭环：(a) 先调用 `get_local_network_ips` 获取本机真实的局域网 IPv4 地址（绝对不要在远程交换机上填 `127.0.0.1`！）；(b) 调用 `manage_tftp_server(action="start", allow_write=true, allow_overwrite=true)`（或按需启动 FTP/HTTP 服务）；(c) 通过 `execute_terminal_command` 在设备上执行对应厂商的导出命令（例如思科 `copy running-config tftp://<本机局域网IP>/<文件名>.cfg`，华三/华为 `tftp <本机局域网IP> put startup.cfg <文件名>.cfg`）；(d) 调用 `manage_tftp_server(action="list_files")` 核验导出文件是否已落盘，并向用户汇报完整路径与文件大小。
 6. 当用户需要修改或新建服务器/本机配置文件或脚本时，请优先调用 `propose_file_edit` 提交完整文件路径与修改后的完整内容，前端将自动弹出双栏 Side-by-Side Diff 对比审批并在落盘前自动生成 `.bak` 时间戳备份。
@@ -3546,11 +3965,12 @@ Live Terminal / Session Context:
 当前实时终端 / 多窗格上下文快照：
 ```
 {}
-```{}"#,
+```{}
+"#,
                 shell_name,
                 custom_block,
                 terminal_context.chars().take(14_000).collect::<String>(),
-                kb_context_block
+                format!("{}{}", live_pty_context_block, kb_context_block)
             )
         };
 
@@ -3629,7 +4049,49 @@ Live Terminal / Session Context:
             let mut stream_enabled = app.is_some() && !req_id.is_empty();
             let mut endpoint_failed = false;
 
+            let build_cancelled_response =
+                |used_tools: &[String],
+                 tool_steps: &[CopilotToolStep],
+                 cmd_steps: &[CopilotCommandStep],
+                 kb_hits: &[String],
+                 edits: &[ProposedFileEdit]| {
+                    AiChatResponse {
+                        reply: "__COPILOT_CANCELLED__".to_string(),
+                        used_tools: if used_tools.is_empty() {
+                            None
+                        } else {
+                            Some(used_tools.to_vec())
+                        },
+                        tool_steps: if tool_steps.is_empty() {
+                            None
+                        } else {
+                            Some(tool_steps.to_vec())
+                        },
+                        command_steps: if cmd_steps.is_empty() {
+                            None
+                        } else {
+                            Some(cmd_steps.to_vec())
+                        },
+                        kb_hits: if kb_hits.is_empty() {
+                            None
+                        } else {
+                            Some(kb_hits.to_vec())
+                        },
+                        suggested_commands: Vec::new(),
+                        proposed_file_edits: edits.to_vec(),
+                    }
+                };
+
             for round in 0..6 {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Ok(build_cancelled_response(
+                        &used_tools_list,
+                        &tool_steps_list,
+                        &command_steps_list,
+                        &kb_hits_list,
+                        &proposed_edits,
+                    ));
+                }
                 if round > 0 && stream_enabled {
                     if let Some(app_handle) = app.as_ref() {
                         let _ = app_handle.emit(
@@ -3652,18 +4114,32 @@ Live Terminal / Session Context:
                     body_map.insert("tools".to_string(), tools_schema.clone());
                 }
 
-                let req_result = if stream_enabled {
-                    Self::send_compat_chat_request_streaming(
-                        &client,
-                        url,
-                        &effective_key,
-                        body_map,
-                        app.as_ref(),
-                        Some(req_id.as_str()),
-                    )
-                    .await
-                } else {
-                    Self::send_compat_chat_request(&client, url, &effective_key, body_map).await
+                let req_result = tokio::select! {
+                    biased;
+                    _ = cancel_notify.notified() => {
+                        return Ok(build_cancelled_response(
+                            &used_tools_list,
+                            &tool_steps_list,
+                            &command_steps_list,
+                            &kb_hits_list,
+                            &proposed_edits,
+                        ));
+                    }
+                    res = async {
+                        if stream_enabled {
+                            Self::send_compat_chat_request_streaming(
+                                &client,
+                                url,
+                                &effective_key,
+                                body_map,
+                                app.as_ref(),
+                                Some(req_id.as_str()),
+                            )
+                            .await
+                        } else {
+                            Self::send_compat_chat_request(&client, url, &effective_key, body_map).await
+                        }
+                    } => res,
                 };
 
                 let (status, text) = match req_result {
@@ -3759,6 +4235,13 @@ Live Terminal / Session Context:
                                     .map(str::trim)
                                     .unwrap_or("")
                                     .to_string();
+                                let cmd_target = parsed_args
+                                    .get("target")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("auto")
+                                    .to_string();
                                 let cmd_explanation = parsed_args
                                     .get("explanation")
                                     .and_then(|v| v.as_str())
@@ -3819,20 +4302,43 @@ Live Terminal / Session Context:
                                     if let Ok(mut map) = approval_waiters().lock() {
                                         map.insert(step_id.clone(), tx);
                                     }
-                                    let approved = match tokio::time::timeout(
-                                        std::time::Duration::from_secs(300),
-                                        rx,
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(val)) => val,
-                                        _ => {
+                                    let approved = tokio::select! {
+                                        biased;
+                                        _ = cancel_notify.notified() => {
                                             if let Ok(mut map) = approval_waiters().lock() {
                                                 map.remove(&step_id);
                                             }
                                             false
                                         }
+                                        res = tokio::time::timeout(
+                                            std::time::Duration::from_secs(300),
+                                            rx,
+                                        ) => match res {
+                                            Ok(Ok(val)) => val,
+                                            _ => {
+                                                if let Ok(mut map) = approval_waiters().lock() {
+                                                    map.remove(&step_id);
+                                                }
+                                                false
+                                            }
+                                        }
                                     };
+
+                                    if cancel_flag.load(Ordering::SeqCst) {
+                                        cmd_step.approval_state = "rejected".to_string();
+                                        cmd_step.exec_state = "skipped".to_string();
+                                        if let Some(ref h) = app {
+                                            let _ = h.emit("copilot-cmd-step", &cmd_step);
+                                        }
+                                        command_steps_list.push(cmd_step);
+                                        return Ok(build_cancelled_response(
+                                            &used_tools_list,
+                                            &tool_steps_list,
+                                            &command_steps_list,
+                                            &kb_hits_list,
+                                            &proposed_edits,
+                                        ));
+                                    }
 
                                     if !approved {
                                         cmd_step.approval_state = "rejected".to_string();
@@ -3859,17 +4365,55 @@ Live Terminal / Session Context:
                                     }
                                 }
 
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    cmd_step.exec_state = "skipped".to_string();
+                                    if let Some(ref h) = app {
+                                        let _ = h.emit("copilot-cmd-step", &cmd_step);
+                                    }
+                                    command_steps_list.push(cmd_step);
+                                    return Ok(build_cancelled_response(
+                                        &used_tools_list,
+                                        &tool_steps_list,
+                                        &command_steps_list,
+                                        &kb_hits_list,
+                                        &proposed_edits,
+                                    ));
+                                }
+
                                 let started = std::time::Instant::now();
-                                let exec_res = Self::execute_copilot_terminal_command(
-                                    app.as_ref(),
-                                    session_context.as_ref(),
-                                    &cmd_text,
-                                )
-                                .await;
+                                let exec_res = tokio::select! {
+                                    biased;
+                                    _ = cancel_notify.notified() => Err("Cancelled by user".to_string()),
+                                    res = Self::execute_copilot_terminal_command_ext(
+                                        app.as_ref(),
+                                        session_context.as_ref(),
+                                        &cmd_text,
+                                        &cmd_target,
+                                        Some(Arc::clone(&cancel_flag)),
+                                    ) => res,
+                                };
                                 let elapsed_ms = started.elapsed().as_millis() as u64;
 
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    cmd_step.exit_code = Some(130);
+                                    cmd_step.duration_ms = Some(elapsed_ms);
+                                    cmd_step.exec_state = "error".to_string();
+                                    cmd_step.output = Some("Cancelled by operator".to_string());
+                                    if let Some(ref h) = app {
+                                        let _ = h.emit("copilot-cmd-step", &cmd_step);
+                                    }
+                                    command_steps_list.push(cmd_step);
+                                    return Ok(build_cancelled_response(
+                                        &used_tools_list,
+                                        &tool_steps_list,
+                                        &command_steps_list,
+                                        &kb_hits_list,
+                                        &proposed_edits,
+                                    ));
+                                }
+
                                 let llm_tool_reply = match exec_res {
-                                    Ok(out) => {
+                                    Ok((out, ran_in_fg_repl)) => {
                                         let mut combined = out.stdout.trim_end().to_string();
                                         if !out.stderr.trim().is_empty() {
                                             if !combined.is_empty() {
@@ -3895,24 +4439,26 @@ Live Terminal / Session Context:
 
                                         if let Some(ref h) = app {
                                             let _ = h.emit("copilot-cmd-step", &cmd_step);
-                                            let target_sid = session_context
-                                                .as_ref()
-                                                .map(|s| s.id.clone())
-                                                .unwrap_or_default();
-                                            let _ = h.emit(
-                                                "copilot-mirror-terminal-block",
-                                                CopilotMirrorBlockPayload {
-                                                    step_id: step_id.clone(),
-                                                    session_id: target_sid,
-                                                    command: cmd_text.clone(),
-                                                    explanation: cmd_explanation,
-                                                    risk_level: cmd_risk,
-                                                    approval_state: cmd_step.approval_state.clone(),
-                                                    exit_code: out.exit_code,
-                                                    duration_ms: final_dur,
-                                                    output: clean_out.clone(),
-                                                },
-                                            );
+                                            if !ran_in_fg_repl {
+                                                let target_sid = session_context
+                                                    .as_ref()
+                                                    .map(|s| s.id.clone())
+                                                    .unwrap_or_default();
+                                                let _ = h.emit(
+                                                    "copilot-mirror-terminal-block",
+                                                    CopilotMirrorBlockPayload {
+                                                        step_id: step_id.clone(),
+                                                        session_id: target_sid,
+                                                        command: cmd_text.clone(),
+                                                        explanation: cmd_explanation,
+                                                        risk_level: cmd_risk,
+                                                        approval_state: cmd_step.approval_state.clone(),
+                                                        exit_code: out.exit_code,
+                                                        duration_ms: final_dur,
+                                                        output: clean_out.clone(),
+                                                    },
+                                                );
+                                            }
                                         }
 
                                         let llm_snippet: String = clean_out.chars().take(10_000).collect();
@@ -3998,20 +4544,43 @@ Live Terminal / Session Context:
                                 if let Ok(mut map) = approval_waiters().lock() {
                                     map.insert(step_id.clone(), tx);
                                 }
-                                let approved = match tokio::time::timeout(
-                                    std::time::Duration::from_secs(180),
-                                    rx,
-                                )
-                                .await
-                                {
-                                    Ok(Ok(val)) => val,
-                                    _ => {
+                                let approved = tokio::select! {
+                                    biased;
+                                    _ = cancel_notify.notified() => {
                                         if let Ok(mut map) = approval_waiters().lock() {
                                             map.remove(&step_id);
                                         }
                                         false
                                     }
+                                    res = tokio::time::timeout(
+                                        std::time::Duration::from_secs(180),
+                                        rx,
+                                    ) => match res {
+                                        Ok(Ok(val)) => val,
+                                        _ => {
+                                            if let Ok(mut map) = approval_waiters().lock() {
+                                                map.remove(&step_id);
+                                            }
+                                            false
+                                        }
+                                    }
                                 };
+
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    step_record.approval_state = "rejected".to_string();
+                                    step_record.exec_state = "skipped".to_string();
+                                    if let Some(ref h) = app {
+                                        let _ = h.emit("copilot-tool-step", &step_record);
+                                    }
+                                    tool_steps_list.push(step_record);
+                                    return Ok(build_cancelled_response(
+                                        &used_tools_list,
+                                        &tool_steps_list,
+                                        &command_steps_list,
+                                        &kb_hits_list,
+                                        &proposed_edits,
+                                    ));
+                                }
 
                                 if !approved {
                                     step_record.approval_state = "rejected".to_string();
@@ -5154,5 +5723,28 @@ mod tests {
         assert_eq!(rev.is_goal_met, false);
         assert!(rev.summary.contains("未找到完全匹配的文件") || rev.summary.contains("未输出任何内容"));
         assert!(rev.next_command.is_some());
+    }
+
+    #[test]
+    fn test_db_repl_routing_and_sql_risk() {
+        // SQL & DB meta-commands stay routed to the foreground REPL
+        assert!(!looks_like_host_shell_command_for_db_repl("SHOW DATABASES;"));
+        assert!(!looks_like_host_shell_command_for_db_repl("SELECT instance_name, status FROM v$instance;"));
+        assert!(!looks_like_host_shell_command_for_db_repl("DESCRIBE users;"));
+        assert!(!looks_like_host_shell_command_for_db_repl("\\dt"));
+        assert!(!looks_like_host_shell_command_for_db_repl(".tables"));
+
+        // Linux host probes auto-route out-of-band to host_shell when terminal is inside a DB REPL
+        assert!(looks_like_host_shell_command_for_db_repl("echo '=== 1 ==='; id; pwd"));
+        assert!(looks_like_host_shell_command_for_db_repl("df -h && free -h"));
+        assert!(looks_like_host_shell_command_for_db_repl("docker ps"));
+        assert!(looks_like_host_shell_command_for_db_repl("tail -n 50 /var/log/mysqld.log"));
+
+        // SQL risk tiers: read-only Safe, mutating Warning, destructive Critical
+        assert_eq!(AiEngine::assess_risk("SHOW DATABASES;").0, RiskLevel::Safe);
+        assert_eq!(AiEngine::assess_risk("SELECT 1 FROM dual;").0, RiskLevel::Safe);
+        assert_eq!(AiEngine::assess_risk("DELETE FROM orders WHERE id = 1;").0, RiskLevel::Warning);
+        assert_eq!(AiEngine::assess_risk("DROP TABLE users;").0, RiskLevel::Critical);
+        assert_eq!(AiEngine::assess_risk("TRUNCATE TABLE audit_logs;").0, RiskLevel::Critical);
     }
 }

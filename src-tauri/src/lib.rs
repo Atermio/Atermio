@@ -9,6 +9,7 @@ pub mod hub;
 pub mod kb;
 pub mod mcp;
 pub mod pty;
+pub mod pty_shell;
 pub mod rdp_embed;
 pub mod recorder;
 pub mod remote;
@@ -26,6 +27,7 @@ use ai::{
 use device::{DeviceSessionManager, RawSerialManager, SerialOpenConfig};
 use graphical::GraphicalSessionManager;
 use pty::{PtyManager, SpawnPtyOptions};
+use pty_shell::{UnifiedPtyManager, UnifiedSessionInfo};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use x11::X11ServerManager;
@@ -735,6 +737,19 @@ fn resolve_copilot_cmd_approval(step_id: String, approved: bool) -> Result<bool,
     Ok(ai::resolve_tool_approval_waiter(&step_id, approved))
 }
 
+#[tauri::command]
+fn cancel_copilot_chat(
+    app: AppHandle,
+    request_id: String,
+    session_id: Option<String>,
+) -> Result<bool, String> {
+    Ok(ai::cancel_copilot_request(
+        Some(&app),
+        &request_id,
+        session_id.as_deref(),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn review_command_execution(
@@ -967,6 +982,9 @@ fn quit_app(app: AppHandle, state: tauri::State<'_, WindowBehaviorState>) {
     state.persist_to_disk(&app);
     if let Some(tb_mgr) = app.try_state::<toolbox::ToolboxManager>() {
         tb_mgr.stop_all();
+    }
+    if let Some(upty_mgr) = app.try_state::<UnifiedPtyManager>() {
+        upty_mgr.close_all();
     }
     state.quitting.store(true, Ordering::SeqCst);
     app.exit(0);
@@ -1562,14 +1580,185 @@ async fn get_session_system_metrics(
 }
 
 #[tauri::command]
+async fn unified_pty_open_local(
+    app: AppHandle,
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+    cwd: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<UnifiedSessionInfo, String> {
+    let mgr = state.inner().clone();
+    let c = cols.unwrap_or(110);
+    let r = rows.unwrap_or(32);
+    tokio::task::spawn_blocking(move || mgr.open_local(app, session_id, cwd, c, r))
+        .await
+        .map_err(|e| format!("Unified local PTY spawn task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn unified_pty_open_ssh(
+    app: AppHandle,
+    state: State<'_, UnifiedPtyManager>,
+    x11_state: State<'_, X11ServerManager>,
+    session: remote::RemoteSessionConfig,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<UnifiedSessionInfo, String> {
+    if session.x11_forwarding == Some(true) {
+        let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
+    }
+    let mgr = state.inner().clone();
+    let c = cols.unwrap_or(110);
+    let r = rows.unwrap_or(32);
+    tokio::task::spawn_blocking(move || mgr.open_ssh(app, session, c, r))
+        .await
+        .map_err(|e| format!("Unified SSH PTY spawn task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn unified_pty_run_command(
+    app: AppHandle,
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+    execution_id: String,
+    command: String,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<pty_shell::UnifiedCommandResult, String> {
+    let mgr = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        mgr.run_command(app, &session_id, &execution_id, &command, cols, rows)
+    })
+    .await
+    .map_err(|e| format!("Unified PTY command task failed: {}", e))?
+}
+
+#[tauri::command]
+fn unified_pty_write_stdin(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    state.write_stdin(&session_id, &data)
+}
+
+#[tauri::command]
+async fn unified_pty_exec_foreground_repl(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+    command: String,
+) -> Result<pty_shell::UnifiedCommandResult, String> {
+    let mgr = state.inner().clone();
+    tokio::task::spawn_blocking(move || mgr.execute_in_foreground_repl(&session_id, &command, None))
+        .await
+        .map_err(|e| format!("Unified PTY foreground REPL task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn unified_pty_paste_multiline(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+    text: String,
+) -> Result<(), String> {
+    let mgr = state.inner().clone();
+    tokio::task::spawn_blocking(move || mgr.paste_paced(&session_id, &text))
+        .await
+        .map_err(|e| format!("Unified PTY paced paste task failed: {}", e))?
+}
+
+#[tauri::command]
+fn unified_pty_interrupt(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Result<(), String> {
+    state.interrupt(&session_id)
+}
+
+#[tauri::command]
+fn unified_pty_resize(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    state.resize(&session_id, cols, rows)
+}
+
+#[tauri::command]
+fn unified_pty_get_alt_buffer(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Result<pty_shell::UnifiedAltDataChunk, String> {
+    Ok(state.get_alt_buffer(&session_id))
+}
+
+#[tauri::command]
+fn unified_pty_has_session(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> bool {
+    state.has_session(&session_id)
+}
+
+#[tauri::command]
+fn unified_pty_close(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Result<(), String> {
+    state.close_session(&session_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn unified_pty_enter_native_canvas(
+    app: AppHandle,
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Result<(), String> {
+    state.enter_native_canvas(app, &session_id)
+}
+
+#[tauri::command]
+fn unified_pty_leave_native_canvas(
+    app: AppHandle,
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Result<(), String> {
+    state.leave_native_canvas(app, &session_id)
+}
+
+#[tauri::command]
+fn unified_pty_inject_hook(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Result<(), String> {
+    state.inject_hook_into_native(&session_id)
+}
+
+#[tauri::command]
+async fn unified_pty_read_host_history(
+    app: AppHandle,
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Result<Vec<String>, String> {
+    let mgr = state.inner().clone();
+    tokio::task::spawn_blocking(move || mgr.read_host_history(app, &session_id))
+        .await
+        .map_err(|e| format!("Unified PTY history read task failed: {}", e))?
+}
+
+#[tauri::command]
 async fn stop_session_monitor(
     pty_state: State<'_, PtyManager>,
+    unified_pty_state: State<'_, UnifiedPtyManager>,
     device_state: State<'_, DeviceSessionManager>,
     serial_state: State<'_, RawSerialManager>,
     graphical_state: State<'_, GraphicalSessionManager>,
     session_id: String,
 ) -> Result<(), String> {
     remote::stop_session_monitor(&session_id);
+    unified_pty_state.close_session(&session_id);
     pty_state.close_standby(&session_id);
     let _ = pty_state.close(&format!("native-pty-{}", session_id));
     serial_state.close(&format!("native-pty-{}", session_id));
@@ -1848,6 +2037,20 @@ fn get_default_log_dir() -> Result<String, String> {
 
 /// Strips ANSI escape sequences (CSI, OSC, 2-char escapes) and control characters
 /// from terminal output while preserving standard whitespace, tabs, newlines and UTF-8 characters.
+/// Returns true when `[` at `bracket_idx` is immediately preceded by a literal escape notation
+/// in source code / Python repr / shell commands (e.g. `\x1b[`, `\033[`, `\e[`, `\u001b[`, `^[`),
+/// so orphaned-CSI cleanup never corrupts printable escape-string literals.
+fn is_literal_escape_notation_before(bytes: &[u8], bracket_idx: usize) -> bool {
+    let prefix = &bytes[..bracket_idx];
+    prefix.ends_with(b"\\x1b")
+        || prefix.ends_with(b"\\x1B")
+        || prefix.ends_with(b"\\033")
+        || prefix.ends_with(b"\\e")
+        || prefix.ends_with(b"\\u001b")
+        || prefix.ends_with(b"\\u001B")
+        || prefix.ends_with(b"^[")
+}
+
 pub fn strip_ansi_and_control_chars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -1920,7 +2123,7 @@ pub fn strip_ansi_and_control_chars(input: &str) -> String {
         }
 
         // 2.1 Corrupted CSI sequence where ESC became '0' (e.g. 0[0m, 0[1m, 0[01;34m, 0[K, 0[H, 0[2J, 0[?25h, 0[?2004l)
-        if b == b'0' && i + 1 < len && bytes[i + 1] == b'[' {
+        if b == b'0' && i + 1 < len && bytes[i + 1] == b'[' && !is_literal_escape_notation_before(bytes, i + 1) {
             let mut j = i + 2;
             if j < len && bytes[j] == b'?' {
                 j += 1;
@@ -1928,14 +2131,17 @@ pub fn strip_ansi_and_control_chars(input: &str) -> String {
             while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
                 j += 1;
             }
-            if j < len && ((0x40..=0x7E).contains(&bytes[j]) || bytes[j] == b'=') {
+            if j < len
+                && ((0x40..=0x7E).contains(&bytes[j]) || bytes[j] == b'=')
+                && !(j + 1 < len && bytes[j + 1] == b']')
+            {
                 i = j + 1;
                 continue;
             }
         }
 
         // 2.2 Orphaned unescaped CSI sequences (e.g. [0m, [1m, [01;34m, [K, [H, [2J)
-        if b == b'[' {
+        if b == b'[' && !is_literal_escape_notation_before(bytes, i) {
             let mut j = i + 1;
             if j < len && bytes[j] == b'?' {
                 j += 1;
@@ -1943,7 +2149,10 @@ pub fn strip_ansi_and_control_chars(input: &str) -> String {
             while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
                 j += 1;
             }
-            if j < len && (bytes[j] == b'm' || bytes[j] == b'K' || bytes[j] == b'H' || bytes[j] == b'J' || bytes[j] == b'=') {
+            if j < len
+                && (bytes[j] == b'm' || bytes[j] == b'K' || bytes[j] == b'H' || bytes[j] == b'J' || bytes[j] == b'=')
+                && !(j + 1 < len && bytes[j + 1] == b']')
+            {
                 i = j + 1;
                 continue;
             }
@@ -1981,19 +2190,21 @@ pub fn strip_ansi_and_control_chars(input: &str) -> String {
     let out_len = out_bytes.len();
     let mut j = 0;
     while j < out_len {
-        if out_bytes[j] == b'[' {
+        if out_bytes[j] == b'[' && !is_literal_escape_notation_before(out_bytes, j) {
             let mut k = j + 1;
-            if k < out_len && out_bytes[k] == b'?' {
+            let has_q = k < out_len && out_bytes[k] == b'?';
+            if has_q {
                 k += 1;
             }
             while k < out_len && (out_bytes[k].is_ascii_digit() || out_bytes[k] == b';') {
                 k += 1;
             }
-            if k < out_len && (
+            let followed_by_close_bracket = k + 1 < out_len && out_bytes[k + 1] == b']';
+            if k < out_len && !followed_by_close_bracket && (
                 (out_bytes[k] == b'm' && (k > j + 1 || k + 1 == out_len || !out_bytes[k + 1].is_ascii_alphanumeric()))
                 || ((out_bytes[k] == b'K' || out_bytes[k] == b'H' || out_bytes[k] == b'J')
                     && (k > j + 1 || k + 1 == out_len || !out_bytes[k + 1].is_ascii_alphanumeric()))
-                || ((out_bytes[k] == b'h' || out_bytes[k] == b'l' || out_bytes[k] == b'=') && k > j + 1)
+                || (has_q && (out_bytes[k] == b'h' || out_bytes[k] == b'l' || out_bytes[k] == b'=') && k > j + 2)
             ) {
                 // Consume the terminating sequence byte (`m`/`K`/`H`/`J`/`h`/`l`/`=`)
                 j = k + 1;
@@ -2554,6 +2765,7 @@ pub fn run() {
             Ok(())
         })
         .manage(pty_manager)
+        .manage(UnifiedPtyManager::new())
         .manage(command_manager)
         .manage(device_manager)
         .manage(serial_manager)
@@ -2576,6 +2788,21 @@ pub fn run() {
             spawn_pty,
             write_pty,
             write_pty_raw,
+            unified_pty_open_local,
+            unified_pty_open_ssh,
+            unified_pty_run_command,
+            unified_pty_write_stdin,
+            unified_pty_exec_foreground_repl,
+            unified_pty_paste_multiline,
+            unified_pty_interrupt,
+            unified_pty_resize,
+            unified_pty_get_alt_buffer,
+            unified_pty_has_session,
+            unified_pty_close,
+            unified_pty_enter_native_canvas,
+            unified_pty_leave_native_canvas,
+            unified_pty_inject_hook,
+            unified_pty_read_host_history,
             send_serial_break,
             set_serial_dtr_rts,
             resize_pty,
@@ -2585,6 +2812,7 @@ pub fn run() {
             ask_ai_chat,
             resolve_copilot_tool_approval,
             resolve_copilot_cmd_approval,
+            cancel_copilot_chat,
             review_command_execution,
             assess_command_risk,
             test_ai_connection,
@@ -2813,6 +3041,17 @@ mod lib_tests {
         // Repeated pass (append_session_log + read_session_log_content) must stay identical
         let twice = strip_ansi_and_control_chars(&once);
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn test_strip_ansi_preserves_literal_escape_text_and_brackets() {
+        let sample = r"HEAD= b'\x1b[?1h\x1b=\x1b[?25l\x1b[H\x1b[2J\x1b[0m'
+printf '\033[38;5;82m%s\033[0m\n' 'OK'
+[10m] task completed in [5h] with [2l] retries";
+        let out = strip_ansi_and_control_chars(sample);
+        assert!(out.contains(r"\x1b[?1h\x1b=\x1b[?25l\x1b[H\x1b[2J\x1b[0m"), "out={}", out);
+        assert!(out.contains(r"\033[38;5;82m%s\033[0m"), "out={}", out);
+        assert!(out.contains("[10m] task completed in [5h] with [2l] retries"), "out={}", out);
     }
 }
 

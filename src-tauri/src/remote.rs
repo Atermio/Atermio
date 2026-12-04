@@ -931,6 +931,9 @@ pub fn clean_telnet_pager_markers(line: &str) -> String {
 
     // 3. Strip switch pager erasure spaces (>= 15 leading spaces) left on lines
     let lead_spaces = result.chars().take_while(|c| *c == ' ').count();
+    if lead_spaces >= 8 && result.trim().is_empty() {
+        return String::new();
+    }
     if lead_spaces >= 15 {
         let remainder = &result[15..];
         if remainder.starts_with(' ') {
@@ -2856,6 +2859,11 @@ fn spawn_persistent_ssh_shell(
                 if !buf.is_empty() {
                     let l = String::from_utf8_lossy(&buf).to_string();
                     buf.clear();
+                    // H3C/Huawei/Cisco switches erase `---- More ----` with `\r                \r`
+                    // (or backspace-space-backspace runs). Never emit pure-erasure CR chunks as blank lines.
+                    if b == b'\r' && apply_backspaces(&l).trim().is_empty() {
+                        continue;
+                    }
                     if sw_tx_out.send(l).is_err() {
                         break;
                     }
@@ -4287,6 +4295,7 @@ where
             let mut has_seen_command_echo = false;
             let mut has_seen_any_output = false;
             let mut auto_page = false;
+            let mut after_pager_erase = false;
             let mut disconnected_eof = false;
             let mut pending_inline_prompt = false;
             let mut pending_echo_answer: Option<String> = None;
@@ -4378,6 +4387,7 @@ where
 
                         // Paging for switch
                         if trimmed == "---- More ----" || trimmed == "--More--" || (trimmed.starts_with("---- More") && trimmed.ends_with("----")) {
+                            after_pager_erase = true;
                             if auto_page {
                                 let _ = shell.stdin.write_all(b" ").and_then(|_| shell.stdin.flush());
                                 continue;
@@ -4421,6 +4431,12 @@ where
                         has_seen_any_output = true;
                         let line_final = clean_telnet_pager_markers(&clean_line);
                         let line_final_trim = line_final.trim();
+                        if after_pager_erase {
+                            if line_final_trim.is_empty() {
+                                continue;
+                            }
+                            after_pager_erase = false;
+                        }
 
                         // If the previous line was an inline interactive prompt (`login:`, `Username:`, `[Y/N]:`)
                         // and the switch just echoed back the user's answer (e.g. `admin` or `y`),

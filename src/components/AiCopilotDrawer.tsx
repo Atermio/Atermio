@@ -5,6 +5,7 @@ import {
   Bot,
   X,
   Send,
+  Square,
   Paperclip,
   Wrench,
   BookOpen,
@@ -787,6 +788,21 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const activeReqIdRef = useRef<string | null>(null);
   const activeStreamRawRef = useRef<string>('');
   const activeMaskerRef = useRef<{ masker: PrivacyMasker; enabled: boolean } | null>(null);
+  const [isStopping, setIsStopping] = useState(false);
+
+  const handleStopCopilot = useCallback(async () => {
+    const reqId = activeReqIdRef.current;
+    if (!reqId) return;
+    setIsStopping(true);
+    try {
+      await invoke('cancel_copilot_chat', {
+        requestId: reqId,
+        sessionId: activeSession?.id || null,
+      });
+    } catch {
+      // Ignore if backend request already completed
+    }
+  }, [activeSession?.id]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -1258,10 +1274,24 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           mcpServers,
         });
 
-        const restoredReply = privacyEnabled ? masker.restore(resp.reply) : resp.reply;
-        const restoredCmds = (resp.suggested_commands || []).map((c) =>
-          privacyEnabled ? masker.restore(c) : c
-        );
+        const wasCancelled = resp.reply === '__COPILOT_CANCELLED__';
+        const partialStream = activeStreamRawRef.current
+          ? privacyEnabled
+            ? masker.restore(activeStreamRawRef.current)
+            : activeStreamRawRef.current
+          : '';
+        const restoredReply = wasCancelled
+          ? partialStream.trim()
+            ? `${partialStream.trim()}\n\n> ${t('copilot_stopped_notice')}`
+            : `> ${t('copilot_stopped_notice')}`
+          : privacyEnabled
+          ? masker.restore(resp.reply)
+          : resp.reply;
+        const restoredCmds = wasCancelled
+          ? []
+          : (resp.suggested_commands || []).map((c) =>
+              privacyEnabled ? masker.restore(c) : c
+            );
         const restoredCommandSteps: CopilotCommandStep[] | undefined = resp.command_steps?.map(
           (cs) => ({
             ...cs,
@@ -1376,6 +1406,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         setLiveToolSteps([]);
         setLiveCmdSteps([]);
         setLiveStreamReply('');
+        setIsStopping(false);
         setIsThinking(false);
       }
     },
@@ -2515,19 +2546,32 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => sendCopilotTurn()}
-              disabled={isThinking || (!input.trim() && attachments.length === 0)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-500 to-sky-500 hover:from-indigo-400 hover:to-sky-400 disabled:opacity-45 text-white text-[11px] font-semibold shadow-sm shadow-indigo-500/20 transition-all cursor-pointer shrink-0 whitespace-nowrap"
-            >
-              {isThinking ? (
-                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-              ) : (
+            {isThinking ? (
+              <button
+                type="button"
+                onClick={() => void handleStopCopilot()}
+                disabled={isStopping}
+                title={t('copilot_stop_tip')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white text-[11px] font-semibold shadow-sm shadow-rose-600/25 transition-all cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                {isStopping ? (
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                ) : (
+                  <Square className="w-2.5 h-2.5 fill-current shrink-0" />
+                )}
+                <span>{t('copilot_stop_btn')}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => sendCopilotTurn()}
+                disabled={!input.trim() && attachments.length === 0}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-500 to-sky-500 hover:from-indigo-400 hover:to-sky-400 disabled:opacity-45 text-white text-[11px] font-semibold shadow-sm shadow-indigo-500/20 transition-all cursor-pointer shrink-0 whitespace-nowrap"
+              >
                 <Send className="w-3 h-3 shrink-0" />
-              )}
-              <span>{t('copilot_send_btn')}</span>
-            </button>
+                <span>{t('copilot_send_btn')}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

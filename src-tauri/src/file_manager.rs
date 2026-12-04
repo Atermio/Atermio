@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::remote::{self, RemoteSessionConfig};
 
@@ -157,6 +157,8 @@ pub fn spawn_sftp_ssh_cmd(
         "-o".into(),
         "CanonicalizeHostname=no".into(),
         "-o".into(),
+        "GSSAPIAuthentication=no".into(),
+        "-o".into(),
         "NumberOfPasswordPrompts=1".into(),
         "-o".into(),
         "BatchMode=no".into(),
@@ -174,6 +176,9 @@ pub fn spawn_sftp_ssh_cmd(
 
     if let Some(jump) = sess.jump_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["-J", jump]);
+    }
+    if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
     }
     let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
     if let Some(key) = sess.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -248,7 +253,7 @@ fn is_transient_sftp_ssh_error(err: &str, exit_code: Option<i32>) -> bool {
 
 pub fn run_sftp_ssh_cmd(sess: &RemoteSessionConfig, command: &str, timeout_secs: u64) -> Result<String, String> {
     let mut last_err = String::new();
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         let (child, temp_askpass) = spawn_sftp_ssh_cmd(sess, command, false)?;
         let child_pid = child.id();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -300,14 +305,22 @@ pub fn run_sftp_ssh_cmd(sess: &RemoteSessionConfig, command: &str, timeout_secs:
                 )
             };
 
-            if attempt == 0 && is_transient_sftp_ssh_error(&effective_err, exit_code) {
+            if attempt < 2 && is_transient_sftp_ssh_error(&effective_err, exit_code) {
                 last_err = effective_err;
-                std::thread::sleep(Duration::from_millis(450));
+                std::thread::sleep(Duration::from_millis(if attempt == 0 { 350 } else { 800 }));
                 continue;
             }
-            // If stdout has valid structured output despite a non-zero exit (e.g. partial ls permission warning),
-            // preserve it only when exit code is NOT 255 (SSH transport/auth failure).
-            if exit_code != Some(255) && !stdout_str.trim().is_empty() {
+            // Only preserve partial stdout on non-zero exit when it actually carries valid
+            // structured directory JSON or genuine POSIX `ls -la` entries (never swallow a
+            // real `Permission denied` error just because MOTD/banner printed text to stdout).
+            let has_valid_listing_payload = stdout_str.contains("__JSON_START__")
+                || stdout_str.lines().any(|l| {
+                    l.split_whitespace()
+                        .next()
+                        .map(is_valid_posix_mode)
+                        .unwrap_or(false)
+                });
+            if exit_code != Some(255) && has_valid_listing_payload {
                 return Ok(stdout_str);
             }
             return Err(effective_err);
@@ -590,6 +603,9 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
     if let Some(jump) = sess.jump_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["-J", jump]);
     }
+    if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
+    }
     let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
     if let Some(key) = sess.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let expanded_key = crate::vault::expand_portable_key_path(key);
@@ -854,83 +870,113 @@ pub fn list_sftp_directory(sess: &RemoteSessionConfig, path: &str, force: bool) 
     // Clean probe command using base64-encoded Python script with reliable POSIX sh fallback.
     // Do not silence `cd` / `ls` stderr on the final fallback so real permission/not-found errors surface cleanly.
     let probe_cmd = format!(
-        r#"python3 -c "import base64; exec(base64.b64decode('{}').decode('utf-8'))" "{}" 2>/dev/null || (p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && cd "$p" && pwd && (LC_ALL=C ls -la --full-time 2>/dev/null || LC_ALL=C ls -la))"#,
+        r#"python3 -c "import base64; exec(base64.b64decode('{}').decode('utf-8'))" "{}" 2>/dev/null || (LC_ALL=C; export LC_ALL; p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && cd "$p" && pwd && (ls -la --full-time 2>/dev/null || ls -la))"#,
         PYTHON_DIR_LIST_B64, escaped, escaped
     );
 
-    let output = match run_sftp_ssh_cmd(sess, &probe_cmd, 15) {
-        Ok(out) => out,
-        Err(e) => {
-            if is_switch_session(sess) {
-                let dir_res = list_switch_directory(sess, clean_path)?;
+    for probe_attempt in 0..2 {
+        let output = match run_sftp_ssh_cmd(sess, &probe_cmd, 15) {
+            Ok(out) => out,
+            Err(e) => {
+                if is_switch_session(sess) {
+                    let dir_res = list_switch_directory(sess, clean_path)?;
+                    let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .get_or_insert_with(std::collections::HashMap::new)
+                        .insert(cache_key, (dir_res.clone(), Instant::now()));
+                    return Ok(dir_res);
+                }
+                return Err(e);
+            }
+        };
+
+        if let Some(start) = output.find("__JSON_START__") {
+            if let Some(end) = output.find("__JSON_END__") {
+                let json_str = &output[start + "__JSON_START__".len()..end];
+                if let Ok(mut dir_res) = serde_json::from_str::<RemoteDirectoryResult>(json_str) {
+                    dir_res.items.sort_by(|a, b| {
+                        if a.is_dir && !b.is_dir {
+                            std::cmp::Ordering::Less
+                        } else if !a.is_dir && b.is_dir {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                        }
+                    });
+                    {
+                        let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+                        map.insert(cache_key, (dir_res.clone(), Instant::now()));
+                    }
+                    return Ok(dir_res);
+                }
+            }
+        }
+
+        let mut resolved_path = clean_path.to_string();
+        let mut ls_slice = output.as_str();
+
+        // Scan for the `pwd` line (even if remote MOTD/.bashrc printed banner lines before `pwd`)
+        let mut offset = 0usize;
+        for line in output.split_inclusive('\n') {
+            let tr = line.trim();
+            if tr.starts_with('/') && !tr.contains(' ') && !tr.starts_with("total") {
+                resolved_path = tr.to_string();
+                ls_slice = &output[offset + line.len()..];
+                break;
+            }
+            offset += line.len();
+        }
+
+        let items = parse_ls_output(ls_slice, &resolved_path);
+        // Distinguish a genuinely empty directory (`ls -la` still prints `total 0` and `.` / `..` mode lines)
+        // from an empty/garbled/interrupted SSH stdout response.
+        let has_valid_ls_output = !items.is_empty()
+            || ls_slice.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with("total ")
+                    || t.split_whitespace()
+                        .next()
+                        .map(is_valid_posix_mode)
+                        .unwrap_or(false)
+            });
+
+        // Fallback detection: if POSIX listing yielded zero valid entries and response resembles a switch banner,
+        // route cleanly to switch CLI `dir` instead of rendering empty/garbage entries.
+        if items.is_empty() && (is_switch_session(sess) || looks_like_switch_banner(&output)) {
+            if let Ok(dir_res) = list_switch_directory(sess, clean_path) {
                 let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
                 guard
                     .get_or_insert_with(std::collections::HashMap::new)
                     .insert(cache_key, (dir_res.clone(), Instant::now()));
                 return Ok(dir_res);
             }
-            return Err(e);
         }
-    };
 
-    if let Some(start) = output.find("__JSON_START__") {
-        if let Some(end) = output.find("__JSON_END__") {
-            let json_str = &output[start + "__JSON_START__".len()..end];
-            if let Ok(mut dir_res) = serde_json::from_str::<RemoteDirectoryResult>(json_str) {
-                dir_res.items.sort_by(|a, b| {
-                    if a.is_dir && !b.is_dir {
-                        std::cmp::Ordering::Less
-                    } else if !a.is_dir && b.is_dir {
-                        std::cmp::Ordering::Greater
-                    } else {
-                        a.name.to_lowercase().cmp(&b.name.to_lowercase())
-                    }
-                });
-                {
-                    let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                    let map = guard.get_or_insert_with(std::collections::HashMap::new);
-                    map.insert(cache_key, (dir_res.clone(), Instant::now()));
-                }
-                return Ok(dir_res);
+        if !has_valid_ls_output {
+            if probe_attempt == 0 {
+                std::thread::sleep(Duration::from_millis(450));
+                continue;
             }
+            return Err(
+                "Failed to read remote directory listing (empty or interrupted SSH response; please retry)"
+                    .to_string(),
+            );
         }
-    }
 
-    let mut resolved_path = clean_path.to_string();
-    let mut ls_slice = output.as_str();
-
-    // If clean_path was "~" or relative, see if pwd output was printed on the first line
-    if let Some(first_line) = output.lines().next() {
-        let tr = first_line.trim();
-        if tr.starts_with('/') && !tr.contains(' ') && !tr.starts_with("total") {
-            resolved_path = tr.to_string();
-            ls_slice = &output[first_line.len()..];
-        }
-    }
-
-    let items = parse_ls_output(ls_slice, &resolved_path);
-    // Fallback detection: if POSIX listing yielded zero valid entries and response resembles a switch banner,
-    // route cleanly to switch CLI `dir` instead of rendering empty/garbage entries.
-    if items.is_empty() && (is_switch_session(sess) || looks_like_switch_banner(&output)) {
-        if let Ok(dir_res) = list_switch_directory(sess, clean_path) {
+        let final_res = RemoteDirectoryResult {
+            current_path: resolved_path,
+            items,
+        };
+        {
             let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .get_or_insert_with(std::collections::HashMap::new)
-                .insert(cache_key, (dir_res.clone(), Instant::now()));
-            return Ok(dir_res);
+            let map = guard.get_or_insert_with(std::collections::HashMap::new);
+            map.insert(cache_key, (final_res.clone(), Instant::now()));
         }
+        return Ok(final_res);
     }
 
-    let final_res = RemoteDirectoryResult {
-        current_path: resolved_path,
-        items,
-    };
-    if !output.trim().is_empty() {
-        let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let map = guard.get_or_insert_with(std::collections::HashMap::new);
-        map.insert(cache_key, (final_res.clone(), Instant::now()));
-    }
-    Ok(final_res)
+    Err("Failed to read remote directory listing".to_string())
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -2160,8 +2206,34 @@ pub fn upload_sftp_file(
 // Tauri Command Handlers
 // ---------------------------------------------------------------------------
 
+fn resolve_sftp_session_with_vault(app: &AppHandle, sess: &RemoteSessionConfig) -> RemoteSessionConfig {
+    let mut resolved = sess.clone();
+    if resolved.key_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Some(mk_id) = resolved
+            .managed_key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+        {
+            if let Some(vm) = app.try_state::<crate::vault::VaultManager>() {
+                if let Ok((key_path, key_pass)) = vm.materialize_managed_key_path(&mk_id) {
+                    resolved.key_path = Some(key_path.to_string_lossy().to_string());
+                    if resolved.password.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                        if let Some(kp) = key_pass {
+                            resolved.password = Some(kp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    resolved
+}
+
 #[tauri::command]
 pub async fn list_remote_directory(
+    app: AppHandle,
     session: Option<RemoteSessionConfig>,
     ftp_config: Option<FtpConfig>,
     path: String,
@@ -2181,7 +2253,8 @@ pub async fn list_remote_directory(
         .map_err(|e| format!("FTP task failure: {}", e))?
     } else {
         let sess = session.ok_or("SSH Session configuration required for SFTP protocol")?;
-        tokio::task::spawn_blocking(move || list_sftp_directory(&sess, &path, is_forced))
+        let resolved_sess = resolve_sftp_session_with_vault(&app, &sess);
+        tokio::task::spawn_blocking(move || list_sftp_directory(&resolved_sess, &path, is_forced))
             .await
             .map_err(|e| format!("SFTP task failure: {}", e))?
     }

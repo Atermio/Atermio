@@ -15,6 +15,11 @@ export const ENC_V2_PREFIX = 'enc:v2:';
 // In-memory decrypted secret cache (wiped immediately when vault locks)
 const decryptedCache = new Map<string, string>();
 const reverseCipherCache = new Map<string, string>();
+let vaultHydrated = false;
+
+export function isVaultHydrated(): boolean {
+  return vaultHydrated;
+}
 
 let cachedVaultStatus: VaultStatus = {
   mode: 'os_keyring',
@@ -31,6 +36,7 @@ export function getCachedVaultStatus(): VaultStatus {
 export function clearVaultMemoryCache(): void {
   decryptedCache.clear();
   reverseCipherCache.clear();
+  vaultHydrated = false;
 }
 
 export function getCachedDecryptedSecret(cipher: string): string | undefined {
@@ -161,9 +167,13 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
       const cipherList = Array.from(toDecrypt);
       const plainList = await invoke<string[]>('vault_decrypt_batch', { values: cipherList });
       for (let i = 0; i < cipherList.length; i++) {
-        rememberVaultPair(cipherList[i], plainList[i]);
+        if (plainList[i]) {
+          rememberVaultPair(cipherList[i], plainList[i]);
+        }
       }
     }
+
+    vaultHydrated = true;
 
     // Transparently upgrade any legacy enc:v1: secrets in saved sessions to enc:v2:
     const rawSessions = localStorage.getItem('aiterminal_saved_sessions');

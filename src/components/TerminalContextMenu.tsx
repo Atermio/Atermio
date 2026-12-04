@@ -12,6 +12,8 @@ import {
   Maximize2,
   Eye,
   EyeOff,
+  FoldVertical,
+  UnfoldVertical,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 
@@ -29,6 +31,11 @@ interface TerminalContextMenuProps {
   onAskAiWithSelection?: () => void;
   showAiProcess: boolean;
   onToggleAiProcess: () => void;
+  hasCollapsibleOutputs?: boolean;
+  allOutputsCollapsed?: boolean;
+  hasCollapsedOutputs?: boolean;
+  onCollapseAllOutputs?: () => void;
+  onExpandAllOutputs?: () => void;
   onClose: () => void;
 }
 
@@ -46,6 +53,11 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
   onAskAiWithSelection,
   showAiProcess,
   onToggleAiProcess,
+  hasCollapsibleOutputs = false,
+  allOutputsCollapsed = false,
+  hasCollapsedOutputs = false,
+  onCollapseAllOutputs,
+  onExpandAllOutputs,
   onClose,
 }) => {
   const { t } = useI18n();
@@ -74,7 +86,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
 
   // Adjust position so it doesn't overflow screen bounds
   const adjustedX = Math.min(x, window.innerWidth - 210);
-  const adjustedY = Math.min(y, window.innerHeight - 340);
+  const adjustedY = Math.min(y, window.innerHeight - 380);
 
   return (
     <div
@@ -148,6 +160,38 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
         {showAiProcess ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
         <span>{showAiProcess ? t('terminal_hide_ai_process') : t('terminal_show_ai_process')}</span>
       </button>
+
+      {/* Collapse / Expand all command outputs (Modern / AI Block Stream mode) */}
+      {hasCollapsibleOutputs && onCollapseAllOutputs && onExpandAllOutputs && (
+        <>
+          {!allOutputsCollapsed && (
+            <button
+              type="button"
+              onClick={() => {
+                onCollapseAllOutputs();
+                onClose();
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-indigo-600 hover:text-white text-slate-200 transition-colors cursor-pointer"
+            >
+              <FoldVertical className="w-3.5 h-3.5 text-indigo-400" />
+              <span>{t('terminal_collapse_all_outputs')}</span>
+            </button>
+          )}
+          {hasCollapsedOutputs && (
+            <button
+              type="button"
+              onClick={() => {
+                onExpandAllOutputs();
+                onClose();
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-indigo-600 hover:text-white text-slate-200 transition-colors cursor-pointer"
+            >
+              <UnfoldVertical className="w-3.5 h-3.5 text-sky-400" />
+              <span>{t('terminal_expand_all_outputs')}</span>
+            </button>
+          )}
+        </>
+      )}
 
       {/* Split screen options */}
       {onSplitScreen && (

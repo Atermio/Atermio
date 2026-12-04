@@ -1,5 +1,6 @@
 import React from 'react';
 import { getActiveTheme, ThemeConfig } from './theme';
+import { parseStrictProgressBarLine, ParsedProgressBarLine } from './terminalProgressBar';
 
 /**
  * Get terminal highlight styling based on filename extension or name
@@ -939,8 +940,94 @@ interface ColorizeContext {
   isDiffOutput: boolean;
   isPlainLsCommand: boolean;
   isJsonOutput: boolean;
+  modernProgressBars: boolean;
+  command: string;
   ansiState: AnsiState;
   theme: ThemeConfig;
+}
+
+function renderModernProgressBar(
+  parsed: ParsedProgressBarLine,
+  index: number,
+  isLight: boolean
+): React.ReactNode {
+  const fillGradient =
+    parsed.tone === 'emerald'
+      ? 'bg-gradient-to-r from-emerald-500 to-teal-400'
+      : parsed.tone === 'indigo'
+        ? 'bg-gradient-to-r from-indigo-500 to-sky-400'
+        : parsed.tone === 'amber'
+          ? 'bg-gradient-to-r from-amber-500 to-yellow-400'
+          : 'bg-gradient-to-r from-indigo-500 via-sky-500 to-cyan-400';
+
+  const pctColor =
+    parsed.tone === 'emerald'
+      ? isLight
+        ? 'text-emerald-600'
+        : 'text-emerald-400'
+      : parsed.tone === 'indigo'
+        ? isLight
+          ? 'text-indigo-600'
+          : 'text-indigo-300'
+        : isLight
+          ? 'text-sky-600'
+          : 'text-cyan-300';
+
+  const pctDisplay =
+    parsed.percent === null
+      ? null
+      : Number.isInteger(parsed.percent)
+        ? `${parsed.percent}%`
+        : `${parsed.percent.toFixed(1)}%`;
+
+  return (
+    <div
+      key={index}
+      className="my-0.5 flex items-center gap-2.5 font-mono text-xs leading-snug max-w-[720px] select-text"
+    >
+      {parsed.label && (
+        <span
+          className={`truncate max-w-[260px] flex-shrink-0 font-medium ${
+            isLight ? 'text-slate-700' : 'text-slate-200'
+          }`}
+          title={parsed.label}
+        >
+          {parsed.label}
+        </span>
+      )}
+      <div
+        className={`relative flex-1 min-w-[120px] h-2 rounded-full overflow-hidden border ${
+          isLight
+            ? 'bg-slate-200/90 border-slate-300/80'
+            : 'bg-slate-800/90 border-slate-700/80'
+        }`}
+      >
+        {parsed.indeterminate ? (
+          <div className="h-full w-2/5 rounded-full bg-gradient-to-r from-indigo-500 via-sky-400 to-cyan-400 animate-pulse" />
+        ) : (
+          <div
+            className={`h-full rounded-full transition-all duration-150 ${fillGradient}`}
+            style={{ width: `${Math.max(0, Math.min(100, parsed.percent ?? 0))}%` }}
+          />
+        )}
+      </div>
+      {pctDisplay !== null && (
+        <span className={`w-12 text-right font-semibold tabular-nums flex-shrink-0 ${pctColor}`}>
+          {pctDisplay}
+        </span>
+      )}
+      {parsed.meta && (
+        <span
+          className={`text-[11px] tabular-nums truncate flex-shrink-0 max-w-[260px] ${
+            isLight ? 'text-slate-500' : 'text-slate-400'
+          }`}
+          title={parsed.meta}
+        >
+          {parsed.meta}
+        </span>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -988,6 +1075,24 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
         </span>
       </div>
     );
+  }
+
+  // 0.05 Strict modern graphical progress bar rendering (preserves ANSI SGR state for subsequent lines)
+  if (ctx.modernProgressBars && !ctx.isSwitch) {
+    const plainForProgress = stripTerminalEscapes(rawLine, false);
+    const parsedBar = parseStrictProgressBarLine(plainForProgress, ctx.command);
+    if (parsedBar) {
+      // Advance cross-line ANSI SGR state if the raw progress line contained escape codes
+      const withEsc = stripTerminalEscapes(rawLine, true);
+      if (withEsc.includes('\x1b[')) {
+        const scanRegex = /\x1b\[([0-9;:]*)m/g;
+        let m: RegExpExecArray | null;
+        while ((m = scanRegex.exec(withEsc)) !== null) {
+          applySgrSequence(m[1], ctx.ansiState, ctx.theme);
+        }
+      }
+      return renderModernProgressBar(parsedBar, index, Boolean(ctx.theme.isLight));
+    }
   }
 
   // 0.1 Native ANSI escape sequence parsing (supports 16/256/TrueColor, bg, bold, inverse, cross-line state)
@@ -1616,7 +1721,8 @@ export function renderTerminalColorizedOutput(
   isSwitch?: boolean,
   promptPrefix?: string,
   command?: string,
-  activeTheme?: ThemeConfig
+  activeTheme?: ThemeConfig,
+  modernProgressBars: boolean = false
 ): React.ReactNode {
   if (!output) return null;
   try {
@@ -1711,6 +1817,8 @@ export function renderTerminalColorizedOutput(
       isDiffOutput: hasDiffHeaders,
       isPlainLsCommand,
       isJsonOutput,
+      modernProgressBars: Boolean(modernProgressBars),
+      command: cmdTrim,
       ansiState: createInitialAnsiState(),
       theme: activeTheme || getActiveTheme(),
     };

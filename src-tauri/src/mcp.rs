@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -801,6 +801,88 @@ fn inbound_tools_catalog() -> serde_json::Value {
             }
         },
         {
+            "name": "get_terminal_state",
+            "description": "Inspect the live Unified Real PTY engine state for a session: active phase (idle/running/native_canvas/alt_screen), nested shell stack (user@host, cwd, os_name, shell_kind), password prompt hint, and live output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID, host IP/hostname, or session name from list_terminal_sessions. Omit for active session."
+                    }
+                }
+            }
+        },
+        {
+            "name": "start_interactive_command",
+            "description": "Start a command on an open Unified Real PTY session and wait up to `wait_ms` (default 2500ms). If it finishes early, returns the completed result; if it enters an interactive prompt, REPL (mysql/psql/redis-cli/python), Alt-Screen (vim/less/htop), NativeCanvas (telnet), or streaming output (ping), returns live state immediately so you can drive it via `write_session_stdin` and `interrupt_session`. Governed by the 3-Tier Command Approval Engine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID, host IP/hostname, or session name. Omit for active session."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Command to start on the live Unified Real PTY."
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "description": "Milliseconds to wait for completion before returning live interactive state (default 2500, range 200-30000)."
+                    },
+                    "explanation": {
+                        "type": "string",
+                        "description": "Concise operational purpose shown in the approval & audit card."
+                    }
+                },
+                "required": ["command"]
+            }
+        },
+        {
+            "name": "write_session_stdin",
+            "description": "Write raw interactive input or keystrokes (e.g. prompt answers, REPL queries, Vim `:q!`, Ctrl+D `\\u0004`, ESC `\\u001b`) to a currently running interactive command on a Unified Real PTY session, wait briefly for output, and return the updated live state. Only permitted while a command/TUI/REPL is actively running.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID, host IP/hostname, or session name. Omit for active session."
+                    },
+                    "data": {
+                        "type": "string",
+                        "description": "Raw text or control sequence to send to stdin."
+                    },
+                    "append_newline": {
+                        "type": "boolean",
+                        "description": "If true, appends `\\r` after `data` (convenient for line prompts and REPL queries)."
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "description": "Milliseconds to wait for output or command completion before returning snapshot (default 600, max 10000)."
+                    }
+                },
+                "required": ["data"]
+            }
+        },
+        {
+            "name": "interrupt_session",
+            "description": "Send Ctrl+C (SIGINT / `\\x03`) to abort a running command on an active Unified Real PTY session and return the updated live terminal state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID, host IP/hostname, or session name. Omit for active session."
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "description": "Milliseconds to wait for the command to stop (default 800, max 5000)."
+                    }
+                }
+            }
+        },
+        {
             "name": "probe_switch_cli_help",
             "description": "Query real-time context-sensitive '?' CLI help on an active Serial or Telnet network switch/router without submitting a newline.",
             "inputSchema": {
@@ -861,6 +943,78 @@ fn inbound_tools_catalog() -> serde_json::Value {
     ])
 }
 
+fn resolve_mcp_session_id(
+    ws: &McpWorkspaceSyncPayload,
+    args: &serde_json::Value,
+) -> Result<(String, Option<crate::remote::RemoteSessionConfig>), String> {
+    let target_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| ws.active_session_id.clone());
+
+    let sess_cfg = if let Some(ref sid) = target_id {
+        ws.sessions
+            .iter()
+            .find(|s| &s.id == sid)
+            .or_else(|| {
+                let sid_lower = sid.to_lowercase();
+                ws.sessions.iter().find(|s| {
+                    s.host
+                        .as_deref()
+                        .map(|h| h.trim().eq_ignore_ascii_case(&sid_lower))
+                        .unwrap_or(false)
+                        || s.name.trim().eq_ignore_ascii_case(&sid_lower)
+                })
+            })
+            .cloned()
+    } else {
+        None
+    };
+
+    if target_id.is_some() && sess_cfg.is_none() {
+        return Err(format!(
+            "Session '{}' not found in AITerminal workspace. Call list_terminal_sessions first.",
+            target_id.unwrap_or_default()
+        ));
+    }
+    let resolved_sid = sess_cfg
+        .as_ref()
+        .map(|s| s.id.clone())
+        .or(target_id)
+        .unwrap_or_else(|| "local".to_string());
+    Ok((resolved_sid, sess_cfg))
+}
+
+fn sanitize_live_snapshot_json(
+    mut snap: crate::pty_shell::UnifiedLiveSnapshot,
+    privacy_masking: bool,
+) -> serde_json::Value {
+    if privacy_masking {
+        snap.live_output = mask_sensitive_text(&snap.live_output);
+        snap.active_line = mask_sensitive_text(&snap.active_line);
+        snap.recent_screen = mask_sensitive_text(&snap.recent_screen);
+    }
+    serde_json::json!({
+        "unified_pty_active": true,
+        "phase": snap.state.phase,
+        "is_busy": snap.is_busy,
+        "active_depth": snap.state.active_depth,
+        "session_chain": snap.state.session_chain,
+        "stack": snap.state.stack,
+        "active_command": snap.active_command,
+        "is_password_hint": snap.is_password_hint,
+        "in_alt_screen": snap.in_alt_screen,
+        "in_native_canvas": snap.in_native_canvas,
+        "pending_native_canvas": snap.pending_native_canvas,
+        "active_line": snap.active_line,
+        "live_output": snap.live_output,
+        "recent_screen": snap.recent_screen,
+    })
+}
+
 async fn execute_inbound_mcp_tool(
     mgr: &InboundMcpServerManager,
     app: &AppHandle,
@@ -873,12 +1027,17 @@ async fn execute_inbound_mcp_tool(
     match tool_name {
         "list_terminal_sessions" => {
             let active_id = ws_snapshot.active_session_id.as_deref().unwrap_or("");
+            let upty_mgr = app.try_state::<crate::pty_shell::UnifiedPtyManager>();
             let sanitized: Vec<serde_json::Value> = ws_snapshot
                 .sessions
                 .iter()
                 .map(|s| {
                     let is_open = ws_snapshot.open_session_ids.is_empty()
                         || ws_snapshot.open_session_ids.iter().any(|id| id == &s.id);
+                    let upty_active = upty_mgr
+                        .as_ref()
+                        .map(|m| m.has_session(&s.id))
+                        .unwrap_or(false);
                     serde_json::json!({
                         "id": s.id,
                         "name": s.name,
@@ -890,6 +1049,7 @@ async fn execute_inbound_mcp_tool(
                         "device_type": s.device_type,
                         "is_open_tab": is_open,
                         "is_active_tab": s.id == active_id,
+                        "unified_pty_active": upty_active,
                         "has_live_snapshot": ws_snapshot.pane_snapshots.contains_key(&s.id),
                     })
                 })
@@ -897,25 +1057,38 @@ async fn execute_inbound_mcp_tool(
             serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())
         }
         "read_terminal_context" => {
-            let target_id = args
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| ws_snapshot.active_session_id.clone())
-                .ok_or_else(|| "No active session selected; pass `session_id` from list_terminal_sessions.".to_string())?;
+            let (target_id, _) = resolve_mcp_session_id(&ws_snapshot, args)?;
             let max_chars = args
                 .get("max_chars")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(8000)
                 .min(24_000) as usize;
 
-            let raw_ctx = ws_snapshot
+            let mut raw_ctx = ws_snapshot
                 .pane_snapshots
                 .get(&target_id)
                 .cloned()
-                .unwrap_or_else(|| "(No terminal output captured yet on this session)".to_string());
+                .unwrap_or_default();
+            if let Some(upty_mgr) = app.try_state::<crate::pty_shell::UnifiedPtyManager>() {
+                if let Some(snap) = upty_mgr.get_live_snapshot(&target_id) {
+                    if raw_ctx.trim().is_empty() || snap.is_busy {
+                        let live_part = if !snap.live_output.trim().is_empty() {
+                            snap.live_output
+                        } else {
+                            snap.recent_screen
+                        };
+                        if !live_part.trim().is_empty() {
+                            if !raw_ctx.is_empty() {
+                                raw_ctx.push_str("\n--- [Live PTY] ---\n");
+                            }
+                            raw_ctx.push_str(&live_part);
+                        }
+                    }
+                }
+            }
+            if raw_ctx.trim().is_empty() {
+                raw_ctx = "(No terminal output captured yet on this session)".to_string();
+            }
             let clean = crate::strip_ansi_and_control_chars(&raw_ctx);
             let final_text = if ws_snapshot.privacy_masking {
                 mask_sensitive_text(&clean)
@@ -929,6 +1102,274 @@ async fn execute_inbound_mcp_tool(
                 final_text
             };
             Ok(tail)
+        }
+        "get_terminal_state" => {
+            let (resolved_sid, _) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let upty_mgr = app
+                .try_state::<crate::pty_shell::UnifiedPtyManager>()
+                .ok_or_else(|| "Unified PTY manager unavailable".to_string())?;
+            if let Some(snap) = upty_mgr.get_live_snapshot(&resolved_sid) {
+                let json_val = sanitize_live_snapshot_json(snap, ws_snapshot.privacy_masking);
+                serde_json::to_string_pretty(&json_val).map_err(|e| e.to_string())
+            } else {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "session_id": resolved_sid,
+                    "unified_pty_active": false,
+                    "phase": "closed_or_device_engine",
+                }))
+                .map_err(|e| e.to_string())
+            }
+        }
+        "start_interactive_command" => {
+            let command = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Parameter `command` is required".to_string())?
+                .to_string();
+            let wait_ms = args
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2500)
+                .clamp(200, 30_000);
+            let explanation = args
+                .get("explanation")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("External MCP interactive command")
+                .to_string();
+
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let session_label = sess_cfg
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Local Host Shell".to_string());
+
+            let upty_mgr = app
+                .try_state::<crate::pty_shell::UnifiedPtyManager>()
+                .ok_or_else(|| "Unified PTY manager unavailable".to_string())?
+                .inner()
+                .clone();
+            if !upty_mgr.has_session(&resolved_sid) {
+                return Err(format!(
+                    "Session '{}' does not have an open Unified Real PTY. Open the tab in AITerminal first.",
+                    session_label
+                ));
+            }
+            if upty_mgr.is_session_busy(&resolved_sid) {
+                return Err(format!(
+                    "Session '{}' already has a running interactive command. Use `write_session_stdin`, `get_terminal_state`, or `interrupt_session`.",
+                    session_label
+                ));
+            }
+
+            let (risk_level, risk_reason) = crate::ai::AiEngine::assess_risk(&command);
+            let approval_mode = ws_snapshot
+                .approval_mode
+                .as_deref()
+                .unwrap_or("manual")
+                .to_string();
+            let needs_approval = approval_mode == "manual"
+                || (approval_mode == "safe" && risk_level != crate::ai::RiskLevel::Safe)
+                || risk_level == crate::ai::RiskLevel::Critical;
+
+            let req_id = format!("mcp-int-{}", uuid::Uuid::new_v4());
+            let approval_state = if needs_approval {
+                let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+                {
+                    let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
+                    map.insert(req_id.clone(), tx);
+                }
+                let _ = app.emit(
+                    "mcp-inbound-approval-req",
+                    McpInboundApprovalRequest {
+                        request_id: req_id.clone(),
+                        session_id: resolved_sid.clone(),
+                        session_name: session_label.clone(),
+                        command: command.clone(),
+                        explanation: explanation.clone(),
+                        risk_level: risk_level.clone(),
+                        risk_reason: risk_reason.clone(),
+                        client_hint: client_hint.to_string(),
+                    },
+                );
+                let approved = match tokio::time::timeout(Duration::from_secs(180), rx).await {
+                    Ok(Ok(val)) => val,
+                    _ => {
+                        let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
+                        map.remove(&req_id);
+                        false
+                    }
+                };
+                if !approved {
+                    return Err(format!(
+                        "Operator rejected or timed out Inbound MCP interactive command approval on '{}' for: {}",
+                        session_label, command
+                    ));
+                }
+                "manual_approved".to_string()
+            } else if approval_mode == "full" {
+                "auto_approved_full".to_string()
+            } else {
+                "auto_approved_safe".to_string()
+            };
+
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<crate::pty_shell::UnifiedCommandResult, String>>();
+            let mgr_bg = upty_mgr.clone();
+            let app_bg = app.clone();
+            let sid_bg = resolved_sid.clone();
+            let eid_bg = req_id.clone();
+            let cmd_bg = command.clone();
+            let exp_bg = explanation.clone();
+            let client_bg = client_hint.to_string();
+            let risk_bg = risk_level.clone();
+            let appr_bg = approval_state.clone();
+            std::thread::spawn(move || {
+                let res = mgr_bg.run_command(app_bg.clone(), &sid_bg, &eid_bg, &cmd_bg, None, None);
+                if let Ok(ref ures) = res {
+                    let mut combined = ures.stdout.trim_end().to_string();
+                    if !ures.stderr.trim().is_empty() {
+                        if !combined.is_empty() {
+                            combined.push('\n');
+                        }
+                        combined.push_str(ures.stderr.trim_end());
+                    }
+                    let clean_out = crate::strip_ansi_and_control_chars(&combined);
+                    let _ = app_bg.emit(
+                        "copilot-mirror-terminal-block",
+                        crate::ai::CopilotMirrorBlockPayload {
+                            step_id: eid_bg,
+                            session_id: sid_bg,
+                            command: cmd_bg,
+                            explanation: format!("[MCP: {}] {}", client_bg, exp_bg),
+                            risk_level: risk_bg,
+                            approval_state: appr_bg,
+                            exit_code: ures.exit_code,
+                            duration_ms: ures.duration_ms,
+                            output: clean_out,
+                        },
+                    );
+                }
+                let _ = done_tx.send(res);
+            });
+
+            match tokio::time::timeout(Duration::from_millis(wait_ms), done_rx).await {
+                Ok(Ok(Ok(ures))) => {
+                    let mut out_text = crate::strip_ansi_and_control_chars(&ures.stdout);
+                    if ws_snapshot.privacy_masking {
+                        out_text = mask_sensitive_text(&out_text);
+                    }
+                    let state_json = upty_mgr
+                        .get_live_snapshot(&resolved_sid)
+                        .map(|s| sanitize_live_snapshot_json(s, ws_snapshot.privacy_masking));
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "completed",
+                        "exit_code": ures.exit_code,
+                        "duration_ms": ures.duration_ms,
+                        "cwd": ures.cwd,
+                        "hostname": ures.hostname,
+                        "user": ures.user,
+                        "os_name": ures.os_name,
+                        "host_key": ures.host_key,
+                        "nesting_depth": ures.nesting_depth,
+                        "output": out_text,
+                        "state": state_json,
+                    }))
+                    .map_err(|e| e.to_string())
+                }
+                Ok(Ok(Err(e))) => Err(e),
+                Ok(Err(_)) => Err("Interactive command runner terminated unexpectedly".to_string()),
+                Err(_) => {
+                    // Still running interactively (prompt, REPL, Alt-Screen, NativeCanvas, or streaming)
+                    let snap_json = upty_mgr
+                        .get_live_snapshot(&resolved_sid)
+                        .map(|s| sanitize_live_snapshot_json(s, ws_snapshot.privacy_masking))
+                        .unwrap_or_else(|| serde_json::json!({ "unified_pty_active": false }));
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "running",
+                        "note": "Command is still running interactively. Use `write_session_stdin`, `get_terminal_state`, or `interrupt_session`.",
+                        "state": snap_json,
+                    }))
+                    .map_err(|e| e.to_string())
+                }
+            }
+        }
+        "write_session_stdin" => {
+            let (resolved_sid, _) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let raw_data = args
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Parameter `data` is required".to_string())?;
+            let append_nl = args
+                .get("append_newline")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let wait_ms = args
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(600)
+                .min(10_000);
+
+            let upty_mgr = app
+                .try_state::<crate::pty_shell::UnifiedPtyManager>()
+                .ok_or_else(|| "Unified PTY manager unavailable".to_string())?
+                .inner()
+                .clone();
+            if !upty_mgr.is_session_busy(&resolved_sid) {
+                return Err(
+                    "Session is currently idle; `write_session_stdin` is only allowed while an interactive command is running. Use `execute_session_command` or `start_interactive_command` instead."
+                        .to_string(),
+                );
+            }
+
+            let payload = if append_nl && !raw_data.ends_with('\r') && !raw_data.ends_with('\n') {
+                format!("{}\r", raw_data)
+            } else {
+                raw_data.to_string()
+            };
+            upty_mgr.write_stdin(&resolved_sid, &payload)?;
+
+            let mgr_w = upty_mgr.clone();
+            let sid_w = resolved_sid.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                mgr_w.wait_until_idle_or_timeout(&sid_w, Duration::from_millis(wait_ms));
+            })
+            .await;
+
+            let snap_json = upty_mgr
+                .get_live_snapshot(&resolved_sid)
+                .map(|s| sanitize_live_snapshot_json(s, ws_snapshot.privacy_masking))
+                .unwrap_or_else(|| serde_json::json!({ "unified_pty_active": false }));
+            serde_json::to_string_pretty(&snap_json).map_err(|e| e.to_string())
+        }
+        "interrupt_session" => {
+            let (resolved_sid, _) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let wait_ms = args
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(800)
+                .min(5_000);
+            let upty_mgr = app
+                .try_state::<crate::pty_shell::UnifiedPtyManager>()
+                .ok_or_else(|| "Unified PTY manager unavailable".to_string())?
+                .inner()
+                .clone();
+            upty_mgr.interrupt(&resolved_sid)?;
+
+            let mgr_w = upty_mgr.clone();
+            let sid_w = resolved_sid.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                mgr_w.wait_until_idle_or_timeout(&sid_w, Duration::from_millis(wait_ms));
+            })
+            .await;
+
+            let snap_json = upty_mgr
+                .get_live_snapshot(&resolved_sid)
+                .map(|s| sanitize_live_snapshot_json(s, ws_snapshot.privacy_masking))
+                .unwrap_or_else(|| serde_json::json!({ "unified_pty_active": false }));
+            serde_json::to_string_pretty(&snap_json).map_err(|e| e.to_string())
         }
         "execute_session_command" => {
             let command = args

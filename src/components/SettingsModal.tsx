@@ -83,6 +83,10 @@ import {
   openLogFolder,
 } from '../utils/logging';
 import {
+  isModernProgressBarEnabled,
+  setModernProgressBarEnabled,
+} from '../utils/terminalProgressBar';
+import {
   AiProviderProfile,
   getSavedProviderProfiles,
   saveAllProviderProfiles,
@@ -135,6 +139,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showPromptDetails, setShowPromptDetails] = useState(false);
   const [rightClickAction, setRightClickAction] = useState<'smart' | 'paste' | 'menu'>('smart');
   const [closeToTray, setCloseToTray] = useState<boolean>(true);
+  const [modernProgressBar, setModernProgressBarState] = useState<boolean>(true);
 
   // Session logging configuration state
   const [autoLog, setAutoLogState] = useState<boolean>(true);
@@ -333,6 +338,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setRightClickAction(savedAction);
       const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
       setCloseToTray(savedCloseToTray === null ? true : savedCloseToTray !== 'false');
+      setModernProgressBarState(isModernProgressBarEnabled());
       invoke<boolean>('get_close_to_tray')
         .then((val) => setCloseToTray(Boolean(val)))
         .catch(() => {});
@@ -678,6 +684,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     e.preventDefault();
     localStorage.setItem('aiterminal_right_click_action', rightClickAction);
     localStorage.setItem('aiterminal_close_to_tray', closeToTray ? 'true' : 'false');
+    setModernProgressBarEnabled(modernProgressBar);
     invoke('set_close_to_tray', { enabled: closeToTray }).catch(() => {});
     setAutoLogEnabled(autoLog);
     setAutoLogAiEnabled(autoLogAi);
@@ -2556,6 +2563,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {t('window_close_exit_desc')}
                     </div>
                   </button>
+                </div>
+              </div>
+
+              {/* Modern graphical progress bar toggle card */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                      <Sliders className="w-3.5 h-3.5 text-cyan-400" />
+                      <span>{t('modern_progress_bar_title')}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      {t('modern_progress_bar_desc')}
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={modernProgressBar}
+                      onChange={(e) => setModernProgressBarState(e.target.checked)}
+                      className="sr-only peer"
+                    />
+                    <div className="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
                 </div>
               </div>
 

@@ -1,0 +1,498 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
+import { invoke } from '@tauri-apps/api/core';
+import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { Terminal as TerminalIcon, Minimize2, Layers } from 'lucide-react';
+import { useTheme } from '../utils/theme';
+import { useI18n } from '../utils/i18n';
+import { UnifiedAltDataChunk } from '../utils/unifiedPty';
+import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
+import { TerminalContextMenu } from './TerminalContextMenu';
+
+interface UnifiedAltScreenCanvasProps {
+  sessionId: string;
+  mode?: 'alt_screen' | 'native';
+  initialData?: string;
+  initialHistory?: string;
+  isActive?: boolean;
+  onMeasuredSize?: (cols: number, rows: number) => void;
+  onEnableBlockStream?: () => void;
+  onForceFold?: () => void;
+}
+
+/**
+ * Embedded xterm.js canvas bound directly to an active Unified Real PTY session for:
+ * 1. Alternate Screen Buffer (`CSI ?1049h`, e.g. `vim`, `htop`, `top`, `less`, `k9s`, `nmtui`).
+ * 2. Character-level unhookable interactive CLIs (`telnet`, `mysql`, `psql`, `redis-cli`, `python`,
+ *    bastion menus, or user-toggled native view).
+ * Shares the EXACT same PTY channel with zero second SSH connection and folds back automatically
+ * once the program exits (`CSI ?1049l` or outer shell `D` frame).
+ */
+export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
+  sessionId,
+  mode = 'alt_screen',
+  initialData,
+  initialHistory,
+  isActive = true,
+  onMeasuredSize,
+  onEnableBlockStream,
+  onForceFold,
+}) => {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const onMeasuredSizeRef = useRef(onMeasuredSize);
+  onMeasuredSizeRef.current = onMeasuredSize;
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
+  const { theme } = useTheme();
+  const { t } = useI18n();
+
+  const pasteToTerminal = (text: string) => {
+    const term = termRef.current;
+    if (!text || !term) return;
+    // In line-oriented NativeCanvas REPLs (`sqlplus`, `mysql`, `psql`, `telnet`) without active
+    // Bracketed Paste (`?2004h`), pace multi-line pastes statement-by-statement on the backend so
+    // TTY echo never interleaves queries or emits phantom `SQL> SQL>` double prompts.
+    const isMultiLine = /[\r\n]/.test(text);
+    if (mode === 'native' && isMultiLine && !term.modes.bracketedPasteMode) {
+      invoke('unified_pty_paste_multiline', { sessionId, text }).catch(() => {
+        term.paste(text);
+      });
+      term.focus();
+      return;
+    }
+    // `term.paste()` normalizes CRLF/LF -> CR and automatically wraps in Bracketed Paste
+    // sequences ONLY when the running CLI opted into mode ?2004h (safe for both sqlplus and vim).
+    term.paste(text);
+    term.focus();
+  };
+  const pasteToTerminalRef = useRef(pasteToTerminal);
+  pasteToTerminalRef.current = pasteToTerminal;
+
+  useEffect(() => {
+    const container = hostRef.current;
+    if (!container) return;
+
+    const term = new Terminal({
+      cursorBlink: true,
+      scrollback: mode === 'native' ? 5000 : 0,
+      fontSize: 12,
+      lineHeight: 1.2,
+      fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace",
+      theme: {
+        background: theme.terminal.background,
+        foreground: theme.terminal.foreground,
+        cursor: theme.terminal.cursor,
+        selectionBackground: theme.terminal.selectionBackground,
+        black: theme.terminal.black,
+        red: theme.terminal.red,
+        green: theme.terminal.green,
+        yellow: theme.terminal.yellow,
+        blue: theme.terminal.blue,
+        magenta: theme.terminal.magenta,
+        cyan: theme.terminal.cyan,
+        white: theme.terminal.white,
+        brightBlack: theme.terminal.brightBlack,
+        brightRed: theme.terminal.brightRed,
+        brightGreen: theme.terminal.brightGreen,
+        brightYellow: theme.terminal.brightYellow,
+        brightBlue: theme.terminal.brightBlue,
+        brightMagenta: theme.terminal.brightMagenta,
+        brightCyan: theme.terminal.brightCyan,
+        brightWhite: theme.terminal.brightWhite,
+      },
+      allowProposedApi: true,
+      linkHandler: createXtermLinkHandler(),
+    });
+
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    const linkProviderDisp = registerXtermUrlLinkProvider(term);
+    term.open(container);
+    try {
+      fit.fit();
+      term.focus();
+    } catch {
+      // Ignore transient layout measurements before mount settles
+    }
+    termRef.current = term;
+    fitRef.current = fit;
+
+    let lastSyncedCols = term.cols;
+    let lastSyncedRows = term.rows;
+    const isLineOrientedReplSeed =
+      mode === 'native' &&
+      !Boolean(
+        initialData &&
+          (initialData.includes('\x1b[2J') ||
+            initialData.includes('\x1b[H') ||
+            initialData.includes('\x1b[1;1H'))
+      );
+
+    const syncResize = (force: boolean = false) => {
+      try {
+        const buf = term.buffer.active;
+        const wasAtBottom = buf.viewportY >= Math.max(0, buf.baseY - 2);
+        fit.fit();
+        if (mode === 'native' && wasAtBottom) {
+          term.scrollToBottom();
+        }
+        if (term.cols >= 20 && term.rows >= 5) {
+          onMeasuredSizeRef.current?.(term.cols, term.rows);
+          if (!force && term.cols === lastSyncedCols && term.rows === lastSyncedRows) {
+            return;
+          }
+          lastSyncedCols = term.cols;
+          lastSyncedRows = term.rows;
+          invoke('unified_pty_resize', {
+            sessionId,
+            cols: term.cols,
+            rows: term.rows,
+          }).catch(() => {});
+        }
+      } catch {
+        // Ignore transient layout measurements
+      }
+    };
+
+    // Standard terminal clipboard shortcuts inside Alt-Screen / NativeCanvas (Ctrl+C copy when
+    // text is selected, otherwise pass SIGINT; Ctrl+Shift+C copy; Ctrl+V / Shift+Insert paste).
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== 'keydown') return true;
+      const key = ev.key.toLowerCase();
+      if ((ev.ctrlKey || ev.metaKey) && key === 'c' && term.hasSelection()) {
+        navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        term.clearSelection();
+        return false;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && key === 'c') {
+        if (term.hasSelection()) {
+          navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        }
+        return false;
+      }
+      if (((ev.ctrlKey || ev.metaKey) && key === 'v') || (ev.shiftKey && key === 'insert')) {
+        navigator.clipboard
+          ?.readText()
+          .then((text) => {
+            if (text) {
+              pasteToTerminalRef.current(text);
+            }
+          })
+          .catch(() => {});
+        return false;
+      }
+      return true;
+    });
+
+    const dataDisp = term.onData((data) => {
+      invoke('unified_pty_write_stdin', { sessionId, data }).catch(() => {});
+    });
+
+    let unlisten: UnlistenFn | null = null;
+    let disposed = false;
+    let hydrated = false;
+    let lastAppliedSeq = 0;
+    const queuedChunks: UnifiedAltDataChunk[] = [];
+
+    const preserveHistoryScrollback = mode === 'native' && Boolean(initialHistory);
+    const sanitizeForScrollback = (raw: string): string =>
+      preserveHistoryScrollback ? raw.replace(/\x1b\[3J/g, '') : raw;
+
+    const writeInitialPayload = (rawSeed: string) => {
+      const seed = sanitizeForScrollback(rawSeed);
+      if (preserveHistoryScrollback && initialHistory) {
+        const formattedHistory = initialHistory
+          .replace(/\r?\n/g, '\r\n')
+          .replace(/(\r\n)+$/, '');
+        if (formattedHistory) {
+          const isFullScreenFrame =
+            seed.includes('\x1b[2J') ||
+            seed.includes('\x1b[H') ||
+            seed.includes('\x1b[1;1H');
+          if (isFullScreenFrame) {
+            // Scroll every history line cleanly above row 0 (zero blank gap) before painting the TUI frame
+            term.write(formattedHistory + '\r\n'.repeat(Math.max(1, term.rows)) + '\x1b[H');
+          } else {
+            term.write(formattedHistory + '\r\n');
+          }
+        }
+      }
+      if (seed) {
+        term.write(seed);
+      }
+    };
+
+    // Register live listener FIRST so zero frames are lost during mount, then hydrate from Rust's
+    // rolling alt_screen_buf using monotonic sequence numbers to guarantee zero duplicates or drops.
+    listen<UnifiedAltDataChunk | string>(`unified-pty-alt-data-${sessionId}`, (ev) => {
+      if (disposed || !ev.payload) return;
+      const chunk: UnifiedAltDataChunk =
+        typeof ev.payload === 'string'
+          ? { data: ev.payload, seq: lastAppliedSeq + 1 }
+          : ev.payload;
+      if (!chunk.data) return;
+      if (!hydrated) {
+        queuedChunks.push(chunk);
+      } else if (chunk.seq > lastAppliedSeq) {
+        lastAppliedSeq = chunk.seq;
+        term.write(sanitizeForScrollback(chunk.data));
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+        return invoke<UnifiedAltDataChunk>('unified_pty_get_alt_buffer', { sessionId })
+          .then((snap) => {
+            if (disposed || termRef.current !== term) return;
+            const seed = snap?.data || initialData || '';
+            lastAppliedSeq = snap?.seq || 0;
+            writeInitialPayload(seed);
+            hydrated = true;
+            // Only replay live chunks strictly newer than the hydrated buffer snapshot
+            for (const c of queuedChunks) {
+              if (c.seq > lastAppliedSeq) {
+                lastAppliedSeq = c.seq;
+                term.write(sanitizeForScrollback(c.data));
+              }
+            }
+            queuedChunks.length = 0;
+          })
+          .catch(() => {
+            if (disposed || termRef.current !== term) return;
+            writeInitialPayload(initialData || '');
+            hydrated = true;
+            for (const c of queuedChunks) {
+              if (c.seq > lastAppliedSeq) {
+                lastAppliedSeq = c.seq;
+                term.write(sanitizeForScrollback(c.data));
+              }
+            }
+            queuedChunks.length = 0;
+          });
+      })
+      .catch(() => {
+        if (!disposed && !hydrated) {
+          writeInitialPayload(initialData || '');
+          hydrated = true;
+        }
+      });
+
+    // Trigger SIGWINCH after mount for full-screen TUIs (`vim`, `top`, `claude`, `codex`) so they
+    // redraw cleanly at exact viewport size. Skip forced post-mount PTY resize for line-oriented REPLs
+    // (`sqlplus`, `mysql`, `psql`, `python`) so Windows ConPTY never repaints stale scrollback history.
+    const resizeTimer = setTimeout(() => {
+      if (!disposed) {
+        if (isLineOrientedReplSeed) {
+          try {
+            fit.fit();
+            term.scrollToBottom();
+            lastSyncedCols = term.cols;
+            lastSyncedRows = term.rows;
+          } catch {
+            // Ignore transient layout measurements
+          }
+        } else {
+          syncResize(true);
+        }
+        term.focus();
+      }
+    }, 30);
+
+    let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const observer = new ResizeObserver(() => {
+      if (disposed) return;
+      if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
+      resizeDebounceTimer = setTimeout(() => {
+        resizeDebounceTimer = null;
+        if (!disposed) syncResize(false);
+      }, 65);
+    });
+    observer.observe(container);
+
+    return () => {
+      disposed = true;
+      clearTimeout(resizeTimer);
+      if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
+      observer.disconnect();
+      linkProviderDisp.dispose();
+      dataDisp.dispose();
+      unlisten?.();
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+    };
+  }, [sessionId]);
+
+  // Keep theme synced dynamically
+  useEffect(() => {
+    if (!termRef.current) return;
+    termRef.current.options.theme = {
+      background: theme.terminal.background,
+      foreground: theme.terminal.foreground,
+      cursor: theme.terminal.cursor,
+      selectionBackground: theme.terminal.selectionBackground,
+      black: theme.terminal.black,
+      red: theme.terminal.red,
+      green: theme.terminal.green,
+      yellow: theme.terminal.yellow,
+      blue: theme.terminal.blue,
+      magenta: theme.terminal.magenta,
+      cyan: theme.terminal.cyan,
+      white: theme.terminal.white,
+      brightBlack: theme.terminal.brightBlack,
+      brightRed: theme.terminal.brightRed,
+      brightGreen: theme.terminal.brightGreen,
+      brightYellow: theme.terminal.brightYellow,
+      brightBlue: theme.terminal.brightBlue,
+      brightMagenta: theme.terminal.brightMagenta,
+      brightCyan: theme.terminal.brightCyan,
+      brightWhite: theme.terminal.brightWhite,
+    };
+  }, [theme]);
+
+  // Re-focus & re-fit when switching back to this tab
+  useEffect(() => {
+    if (isActive && termRef.current && fitRef.current) {
+      try {
+        fitRef.current.fit();
+        termRef.current.focus();
+      } catch {
+        // Ignore
+      }
+    }
+  }, [isActive]);
+
+  const handleContextMenu = async (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const hasSelection = Boolean(termRef.current?.hasSelection());
+    const action = localStorage.getItem('aiterminal_right_click_action') || 'smart';
+
+    if (e.shiftKey) {
+      setContextMenu({ x: e.clientX, y: e.clientY, hasSelection });
+      return;
+    }
+
+    const shouldPasteDirectly = action === 'paste' || (action === 'smart' && !hasSelection);
+    if (shouldPasteDirectly) {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          pasteToTerminal(text);
+          return;
+        }
+      } catch {
+        // Fallback to context menu if clipboard permission is unavailable
+      }
+    }
+
+    setContextMenu({ x: e.clientX, y: e.clientY, hasSelection });
+  };
+
+  return (
+    <div
+      className="relative flex-1 min-h-0 flex flex-col overflow-hidden"
+      style={{ backgroundColor: theme.terminal.background }}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (contextMenu) setContextMenu(null);
+      }}
+      onContextMenu={handleContextMenu}
+    >
+      <div
+        className={`h-7 px-3 flex items-center justify-between gap-2 border-b text-[11px] font-sans select-none flex-shrink-0 ${
+          theme.isLight
+            ? 'bg-slate-100/95 border-slate-200 text-slate-600'
+            : 'bg-[#0b1220]/95 border-slate-800/80 text-slate-400'
+        }`}
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          <TerminalIcon className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+          <span className="truncate">
+            {mode === 'native' ? t('native_canvas_return_hint') : t('alt_screen_return_hint')}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {mode === 'native' && onEnableBlockStream && (
+            <button
+              type="button"
+              onClick={onEnableBlockStream}
+              title={t('native_canvas_enable_blocks_tip')}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer shrink-0 ${
+                theme.isLight
+                  ? 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+                  : 'bg-indigo-950/60 border-indigo-500/40 text-indigo-300 hover:bg-indigo-900/60 hover:text-white'
+              }`}
+            >
+              <Layers className="w-2.5 h-2.5" />
+              <span>{t('native_canvas_enable_blocks')}</span>
+            </button>
+          )}
+          {onForceFold && (
+            <button
+              type="button"
+              onClick={onForceFold}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer shrink-0 ${
+                theme.isLight
+                  ? 'bg-white border-slate-300 text-slate-600 hover:bg-slate-200/70'
+                  : 'bg-slate-900 border-slate-700/80 text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              <Minimize2 className="w-2.5 h-2.5" />
+              <span>{t('alt_screen_force_fold')}</span>
+            </button>
+          )}
+        </div>
+      </div>
+      {/* Outer padding wrapper; inner hostRef MUST have zero padding so @xterm/addon-fit never over-counts rows and clips the bottom line */}
+      <div
+        className="flex-1 min-h-0 w-full px-1.5 py-1 overflow-hidden"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (contextMenu) setContextMenu(null);
+          termRef.current?.focus();
+        }}
+      >
+        <div ref={hostRef} className="w-full h-full overflow-hidden" />
+      </div>
+      {contextMenu && (
+        <TerminalContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          hasSelection={contextMenu.hasSelection}
+          showAiProcess={false}
+          onToggleAiProcess={() => {}}
+          onCopy={() => {
+            if (termRef.current?.hasSelection()) {
+              navigator.clipboard.writeText(termRef.current.getSelection()).catch(() => {});
+              termRef.current.clearSelection();
+            }
+          }}
+          onPaste={async () => {
+            try {
+              const text = await navigator.clipboard.readText();
+              if (text) {
+                pasteToTerminal(text);
+              }
+            } catch {
+              // Ignore clipboard read failure
+            }
+          }}
+          onSelectAll={() => {
+            termRef.current?.selectAll();
+          }}
+          onClear={() => {
+            termRef.current?.clear();
+          }}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
+    </div>
+  );
+};

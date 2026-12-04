@@ -13,6 +13,7 @@ export interface AiApprovalBlockProps {
   isAgentMode?: boolean;
   autoApprove?: boolean;
   approvalMode?: ApprovalMode;
+  targetHostBadge?: string;
   onApprove: (command: string) => void;
   onFillIn?: (command: string) => void;
   onCancel?: () => void;
@@ -24,6 +25,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
   status = 'pending',
   autoApprove = false,
   approvalMode = 'manual',
+  targetHostBadge,
   onApprove,
   onFillIn,
   onCancel,
@@ -96,6 +98,18 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
               ? ` (${t('status_rejected_badge')})`
               : ` (${t('status_waiting_badge')})`}
           </span>
+          {targetHostBadge && (
+            <span
+              className={`px-1.5 py-0.2 rounded border font-mono text-[10px] truncate max-w-[200px] ${
+                theme.isLight
+                  ? 'bg-cyan-50 border-cyan-200 text-cyan-700'
+                  : 'bg-cyan-950/60 border-cyan-500/35 text-cyan-300'
+              }`}
+              title={t('approval_target_host_tip')}
+            >
+              {targetHostBadge}
+            </span>
+          )}
         </div>
 
         {/* Status Badge */}

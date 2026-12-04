@@ -3,6 +3,7 @@ import {
   ENC_V2_PREFIX,
   getCachedCipherForPlaintext,
   getCachedDecryptedSecret,
+  isVaultHydrated,
   vaultEncryptSecret,
 } from './vault';
 
@@ -178,10 +179,14 @@ export function deleteGroup(id: string): void {
   const remaining = groups.filter((g) => !toDelete.has(g.id));
   saveGroups(remaining);
 
-  // Relocate sessions in deleted groups to default group
-  const sessions = getSavedSessions();
-  const updated = sessions.map((s) => (s.groupId && toDelete.has(s.groupId) ? { ...s, groupId: 'default' } : s));
-  saveAllSessions(updated);
+  // Relocate sessions in deleted groups to default group (preserve raw encrypted secrets untouched)
+  const rawSessions = readRawStoredSessions();
+  const updated = rawSessions.map((s) => (s.groupId && toDelete.has(s.groupId) ? { ...s, groupId: 'default' } : s));
+  try {
+    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(updated));
+  } catch (err) {
+    console.error('Failed to persist sessions:', err);
+  }
 }
 
 /**
@@ -202,21 +207,29 @@ export function getGroupFullPath(groupId: string, allGroups: SessionGroup[]): st
   return names.join(' / ') || 'Default Group';
 }
 
-export function getSavedSessions(): SavedSession[] {
+function readRawStoredSessions(): SavedSession[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_SESSIONS);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.map((s: SavedSession) => ({
-          ...s,
-          password: s.password ? decryptSecret(s.password) : undefined,
-          jumpHostPassword: s.jumpHostPassword ? decryptSecret(s.jumpHostPassword) : undefined,
-        }));
+        return parsed;
       }
     }
   } catch (err) {
-    console.error('Failed to load saved sessions:', err);
+    console.error('Failed to read raw saved sessions:', err);
+  }
+  return [];
+}
+
+export function getSavedSessions(): SavedSession[] {
+  const rawList = readRawStoredSessions();
+  if (rawList.length > 0) {
+    return rawList.map((s: SavedSession) => ({
+      ...s,
+      password: s.password ? decryptSecret(s.password) : undefined,
+      jumpHostPassword: s.jumpHostPassword ? decryptSecret(s.jumpHostPassword) : undefined,
+    }));
   }
   saveAllSessions(DEFAULT_SAVED_SESSIONS);
   return DEFAULT_SAVED_SESSIONS;
@@ -224,11 +237,31 @@ export function getSavedSessions(): SavedSession[] {
 
 export function saveAllSessions(sessions: SavedSession[]): void {
   try {
-    const secured = sessions.map((s) => ({
-      ...s,
-      password: s.password ? encryptSecret(s.password) : undefined,
-      jumpHostPassword: s.jumpHostPassword ? encryptSecret(s.jumpHostPassword) : undefined,
-    }));
+    // Guard against wiping un-hydrated `enc:v2:` secrets if a write occurs before startup vault hydration finishes.
+    const rawById = new Map<string, SavedSession>();
+    if (!isVaultHydrated()) {
+      for (const existing of readRawStoredSessions()) {
+        rawById.set(existing.id, existing);
+      }
+    }
+    const secured = sessions.map((s) => {
+      const prevRaw = rawById.get(s.id);
+      const nextPwd = s.password
+        ? encryptSecret(s.password)
+        : prevRaw?.password && prevRaw.password.startsWith(ENC_V2_PREFIX)
+        ? prevRaw.password
+        : undefined;
+      const nextJumpPwd = s.jumpHostPassword
+        ? encryptSecret(s.jumpHostPassword)
+        : prevRaw?.jumpHostPassword && prevRaw.jumpHostPassword.startsWith(ENC_V2_PREFIX)
+        ? prevRaw.jumpHostPassword
+        : undefined;
+      return {
+        ...s,
+        password: nextPwd,
+        jumpHostPassword: nextJumpPwd,
+      };
+    });
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(secured));
   } catch (err) {
     console.error('Failed to persist sessions:', err);
@@ -236,27 +269,60 @@ export function saveAllSessions(sessions: SavedSession[]): void {
 }
 
 export function addSavedSession(session: Omit<SavedSession, 'id' | 'savedAt'>): SavedSession {
-  const sessions = getSavedSessions();
+  const rawSessions = readRawStoredSessions();
+  const base = rawSessions.length > 0 ? rawSessions : DEFAULT_SAVED_SESSIONS;
   const newSession: SavedSession = {
     ...session,
     id: `saved-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     savedAt: Date.now(),
   };
-  sessions.push(newSession);
-  saveAllSessions(sessions);
+  const securedNew: SavedSession = {
+    ...newSession,
+    password: newSession.password ? encryptSecret(newSession.password) : undefined,
+    jumpHostPassword: newSession.jumpHostPassword ? encryptSecret(newSession.jumpHostPassword) : undefined,
+  };
+  try {
+    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify([...base, securedNew]));
+  } catch (err) {
+    console.error('Failed to persist added session:', err);
+  }
   return newSession;
 }
 
 export function updateSavedSession(session: SavedSession): void {
-  const sessions = getSavedSessions();
-  const idx = sessions.findIndex((s) => s.id === session.id);
+  const rawSessions = readRawStoredSessions();
+  const idx = rawSessions.findIndex((s) => s.id === session.id);
   if (idx !== -1) {
-    sessions[idx] = { ...session, savedAt: Date.now() };
-    saveAllSessions(sessions);
+    const prevRaw = rawSessions[idx];
+    const nextPwd = session.password
+      ? encryptSecret(session.password)
+      : !isVaultHydrated() && prevRaw.password?.startsWith(ENC_V2_PREFIX)
+      ? prevRaw.password
+      : undefined;
+    const nextJumpPwd = session.jumpHostPassword
+      ? encryptSecret(session.jumpHostPassword)
+      : !isVaultHydrated() && prevRaw.jumpHostPassword?.startsWith(ENC_V2_PREFIX)
+      ? prevRaw.jumpHostPassword
+      : undefined;
+    rawSessions[idx] = {
+      ...session,
+      password: nextPwd,
+      jumpHostPassword: nextJumpPwd,
+      savedAt: Date.now(),
+    };
+    try {
+      localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(rawSessions));
+    } catch (err) {
+      console.error('Failed to persist updated session:', err);
+    }
   }
 }
 
 export function deleteSavedSession(id: string): void {
-  const sessions = getSavedSessions().filter((s) => s.id !== id);
-  saveAllSessions(sessions);
+  const remaining = readRawStoredSessions().filter((s) => s.id !== id);
+  try {
+    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(remaining));
+  } catch (err) {
+    console.error('Failed to persist deleted session:', err);
+  }
 }

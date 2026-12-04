@@ -812,6 +812,7 @@ export interface SuggestFixOptions {
   sessionType?: string;
   history?: string[];
   extraBinaries?: string[];
+  currentUser?: string;
 }
 
 /**
@@ -1103,7 +1104,17 @@ export function suggestCommandFix(
   }
 
   // 4. Permission denied / root privileges required -> prepend `sudo` (Linux/SSH)
+  // Never suggest `sudo` when already running as `root`, or on remote SSH/SCP/SFTP authentication
+  // failures (`Permission denied (publickey,password)`).
+  const isRemoteSshAuthError =
+    /^(?:ssh|scp|sftp)\b/i.test(rawCmd) &&
+    /permission denied\s*\((?:publickey|password|keyboard-interactive|gssapi)|too many authentication failures|authentication failed/i.test(
+      rawOut
+    );
+  const isAlreadyRoot = (options.currentUser || '').trim().toLowerCase() === 'root';
   const isPermissionError =
+    !isRemoteSshAuthError &&
+    !isAlreadyRoot &&
     /permission denied|operation not permitted|must be root|you need to be root|are you root|superuser privileges|could not open lock file|eacces/i.test(
       rawOut
     );
@@ -1349,31 +1360,83 @@ export function computeGhostSuggestion(
   return null;
 }
 
-/**
- * Matches multi-word abbreviated inputs against candidate commands sequentially by token prefix
- * (e.g. `dis int` -> `display interface brief`, `sys st` -> `systemctl status `).
- * Returns highlighted `[start, end)` ranges within `candidate`, or null if no match.
- */
-function matchGhostTokenPrefix(
-  inputTokens: string[],
-  trailingSpace: boolean,
-  candidate: string
-): Array<[number, number]> | null {
-  if (inputTokens.length < 2) return null;
-  const candTokens: Array<{ lower: string; start: number; end: number }> = [];
-  const tokenRe = /\S+/g;
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(candidate)) !== null) {
-    candTokens.push({
-      lower: m[0].toLowerCase(),
-      start: m.index,
-      end: m.index + m[0].length,
-    });
-    if (candTokens.length > inputTokens.length + 1) break;
+interface PrecomputedGhostToken {
+  lower: string;
+  start: number;
+}
+
+interface PrecomputedGhostEntry {
+  raw: string;
+  lower: string;
+  normKey: string;
+  endsWithSpace: boolean;
+  tokens: PrecomputedGhostToken[];
+}
+
+interface CachedGhostList {
+  length: number;
+  lastRaw: string;
+  entries: PrecomputedGhostEntry[];
+}
+
+const ghostListCache = new WeakMap<string[], CachedGhostList>();
+
+function tokenizeGhostCandidate(lower: string): PrecomputedGhostToken[] {
+  const tokens: PrecomputedGhostToken[] = [];
+  const len = lower.length;
+  let i = 0;
+  while (i < len && tokens.length < 8) {
+    while (i < len && lower.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    const start = i;
+    while (i < len && lower.charCodeAt(i) > 32) i++;
+    tokens.push({ lower: lower.slice(start, i), start });
+  }
+  return tokens;
+}
+
+function getPrecomputedGhostEntries(items: string[] | undefined): PrecomputedGhostEntry[] {
+  if (!items || items.length === 0) return [];
+  const lastRaw = items[items.length - 1] || '';
+  const cached = ghostListCache.get(items);
+  if (cached && cached.length === items.length && cached.lastRaw === lastRaw) {
+    return cached.entries;
   }
 
+  const entries: PrecomputedGhostEntry[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const raw = items[i];
+    if (!raw || raw.includes('\n')) continue;
+    const lower = raw.toLowerCase();
+    const tokens = tokenizeGhostCandidate(lower);
+    const normKey = tokens.map((t) => t.lower).join(' ');
+    entries.push({
+      raw,
+      lower,
+      normKey,
+      endsWithSpace: raw.charCodeAt(raw.length - 1) === 32,
+      tokens,
+    });
+  }
+
+  ghostListCache.set(items, { length: items.length, lastRaw, entries });
+  return entries;
+}
+
+/**
+ * Matches multi-word abbreviated inputs against pre-tokenized candidate commands sequentially by token prefix
+ * (e.g. `dis int` -> `display interface brief`, `sys st` -> `systemctl status `).
+ * Zero RegExp / zero per-keystroke allocation hot path.
+ */
+function matchGhostTokenPrefixFast(
+  inputTokens: string[],
+  trailingSpace: boolean,
+  entry: PrecomputedGhostEntry
+): Array<[number, number]> | null {
+  if (inputTokens.length < 2) return null;
+  const candTokens = entry.tokens;
   if (candTokens.length < inputTokens.length) return null;
-  if (trailingSpace && candTokens.length <= inputTokens.length && !candidate.endsWith(' ')) {
+  if (trailingSpace && candTokens.length <= inputTokens.length && !entry.endsWithSpace) {
     return null;
   }
 
@@ -1421,24 +1484,22 @@ export function computeGhostSuggestions(
   const canTokenMatch = inputTokens.length >= 2;
 
   const seen = new Set<string>();
-  const normalizeKey = (cmd: string) => cmd.replace(/\s+/g, ' ').trim().toLowerCase();
 
   const tryMatch = (
-    raw: string,
+    entry: PrecomputedGhostEntry,
     source: GhostSuggestion['source'],
     caseSensitivePrefix: boolean
   ): GhostCandidate | null => {
-    if (!raw || raw.includes('\n')) return null;
+    const raw = entry.raw;
     if (raw.length <= input.length) return null;
 
     const isPrefix = caseSensitivePrefix
       ? raw.startsWith(input)
-      : raw.toLowerCase().startsWith(inputLower);
+      : entry.lower.startsWith(inputLower);
 
     if (isPrefix) {
-      const key = normalizeKey(raw);
-      if (seen.has(key)) return null;
-      seen.add(key);
+      if (seen.has(entry.normKey)) return null;
+      seen.add(entry.normKey);
       const fullText = caseSensitivePrefix ? raw : input + raw.slice(input.length);
       return {
         fullText,
@@ -1450,11 +1511,10 @@ export function computeGhostSuggestions(
     }
 
     if (canTokenMatch) {
-      const ranges = matchGhostTokenPrefix(inputTokens, trailingSpace, raw);
+      const ranges = matchGhostTokenPrefixFast(inputTokens, trailingSpace, entry);
       if (ranges) {
-        const key = normalizeKey(raw);
-        if (seen.has(key)) return null;
-        seen.add(key);
+        if (seen.has(entry.normKey)) return null;
+        seen.add(entry.normKey);
         return {
           fullText: raw,
           suffix: '',
@@ -1483,14 +1543,15 @@ export function computeGhostSuggestions(
     caseSensitivePrefix: boolean
   ) => {
     if (!items || items.length === 0 || bucket.length >= bucketCap) return;
+    const entries = getPrecomputedGhostEntries(items);
     if (reverse) {
-      for (let i = items.length - 1; i >= 0 && bucket.length < bucketCap; i--) {
-        const matched = tryMatch(items[i], source, caseSensitivePrefix);
+      for (let i = entries.length - 1; i >= 0 && bucket.length < bucketCap; i--) {
+        const matched = tryMatch(entries[i], source, caseSensitivePrefix);
         if (matched) bucket.push(matched);
       }
     } else {
-      for (let i = 0; i < items.length && bucket.length < bucketCap; i++) {
-        const matched = tryMatch(items[i], source, caseSensitivePrefix);
+      for (let i = 0; i < entries.length && bucket.length < bucketCap; i++) {
+        const matched = tryMatch(entries[i], source, caseSensitivePrefix);
         if (matched) bucket.push(matched);
       }
     }

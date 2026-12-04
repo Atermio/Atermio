@@ -88,8 +88,9 @@ Before submitting any code changes, the following checks must succeed with zero 
 
 ---
 
-## 5. Code Standards
+## 7. Code Standards
 1. Before modifying any code, strictly verify that the changes will not break existing functionality. If you are unsure, you must investigate the code and examine the relevant functions and function calls.
+2. When fixing or resolving an issue, do not rely on patchwork solutions. Identify the root cause and address it at its source, while also considering the dependencies and potential impact of related changes.
 
 ---
 

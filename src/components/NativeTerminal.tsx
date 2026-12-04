@@ -12,6 +12,7 @@ import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
 import { detectTotpChallenge } from '../utils/totpDetector';
 import { generateSingleTotpCode, listTotpEntries } from '../utils/vault';
+import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
 import { Upload, Download, X, KeyRound, Send } from 'lucide-react';
 
 interface NativeTerminalProps {
@@ -170,13 +171,23 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
     window.addEventListener('resize', handleResize);
 
     let resizeObserver: ResizeObserver | null = null;
+    let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
     if (hostRef.current && typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => safeFit());
+      resizeObserver = new ResizeObserver(() => {
+        if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
+        resizeDebounceTimer = setTimeout(() => {
+          resizeDebounceTimer = null;
+          safeFit();
+        }, 50);
+      });
       resizeObserver.observe(hostRef.current);
     }
 
     return () => {
       window.removeEventListener('resize', handleResize);
+      if (resizeDebounceTimer) {
+        clearTimeout(resizeDebounceTimer);
+      }
       if (resizeObserver) {
         resizeObserver.disconnect();
       }
@@ -222,10 +233,12 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         ...activeTerminalTheme,
         background: activeTerminalTheme.background || '#0c1220',
       },
+      linkHandler: createXtermLinkHandler(),
     });
 
     const fit = new FitAddon();
     term.loadAddon(fit);
+    const linkProviderDisp = registerXtermUrlLinkProvider(term);
     term.open(host);
     termRef.current = term;
     fitRef.current = fit;
@@ -521,6 +534,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       unlisteners.forEach((u) => u());
       sessionUnlisteners.forEach((u) => u());
       try {
+        linkProviderDisp.dispose();
         term.dispose();
       } catch {}
       termRef.current = null;
@@ -590,12 +604,13 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         });
       }}
     >
-      {/* Terminal Viewport */}
+      {/* Terminal Viewport: outer padding wrapper keeps hostRef padding at 0 so @xterm/addon-fit never clips the bottom row */}
       <div
-        ref={hostRef}
         className="w-full flex-1 min-h-0 overflow-hidden px-2 py-1"
         onClick={() => termRef.current?.focus()}
-      />
+      >
+        <div ref={hostRef} className="w-full h-full overflow-hidden" />
+      </div>
 
       {/* Pinned quick-command bar (single-pane mode) */}
       {!isSplitMode && <PinnedSnippetsBar targetSessionId={session.id} />}

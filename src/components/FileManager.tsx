@@ -748,6 +748,9 @@ export const FileManager: React.FC<FileManagerProps> = ({
         key_path: session.keyPath || null,
         jump_host: session.jumpHost || null,
         ssh_algorithms: session.sshAlgorithms || 'legacy',
+        proxy_command: session.proxyCommand || null,
+        managed_key_id: session.managedKeyId || null,
+        totp_entry_id: session.totpEntryId || null,
       };
     },
     [session, sftpConfig]
@@ -763,6 +766,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       override?: {
         protocol?: 'sftp' | 'ftp';
         ftpConfig?: FtpConfig;
+        silentOnAccessError?: boolean;
         sftpConfig?: {
           host: string;
           port: number;
@@ -786,6 +790,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
 
       // Defer automatic SFTP probing while the parent SSH session is still handshaking / prompting for credentials
       // so we never race ahead with incomplete credentials or hit sshd MaxStartups rate limits.
+      // Keep `loading = true` so the panel shows a connecting spinner instead of falsely claiming `empty_directory`.
       if (
         !force &&
         activeProtocol === 'sftp' &&
@@ -793,6 +798,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
         session?.type === 'ssh' &&
         session.connectionStatus === 'connecting'
       ) {
+        setLoading(true);
+        setErrorMessage(null);
         return;
       }
 
@@ -843,10 +850,23 @@ export const FileManager: React.FC<FileManagerProps> = ({
       } catch (err: any) {
         if (reqId !== remoteLoadReqIdRef.current) return;
         const msg = typeof err === 'string' ? err : err?.message || String(err);
+        const lowerMsg = msg.toLowerCase();
         const isPermissionOrNotFound =
-          msg.toLowerCase().includes('permission denied') ||
-          msg.toLowerCase().includes('no such file') ||
-          msg.toLowerCase().includes('cannot find the path');
+          lowerMsg.includes('permission denied') ||
+          lowerMsg.includes('no such file') ||
+          lowerMsg.includes('cannot find the path') ||
+          lowerMsg.includes('not a directory') ||
+          msg.includes('权限不够') ||
+          msg.includes('权限不足') ||
+          msg.includes('拒绝访问') ||
+          msg.includes('没有那个文件或目录') ||
+          msg.includes('不是目录');
+        if (override?.silentOnAccessError && isPermissionOrNotFound) {
+          // Terminal CWD auto-follow landed on a path inaccessible to the outer SFTP account
+          // (e.g. `/root` after `su` or a container path after `docker exec`): silently keep
+          // the current SFTP directory instead of replacing the file list with an error box.
+          return;
+        }
         if (dirPath !== '~' && isPermissionOrNotFound) {
           // Auto fallback to home directory "~"
           activeRemoteLoadingRef.current = null;
@@ -917,8 +937,12 @@ export const FileManager: React.FC<FileManagerProps> = ({
       const targetPath = sessionPathsRef.current[session.id] || '~';
       setCurrentPath(targetPath);
       setPathInput(targetPath);
+      setFiles([]);
       setSelectedRemoteFiles([]);
       setErrorMessage(null);
+      if (session.type === 'ssh' && session.connectionStatus === 'connecting') {
+        setLoading(true);
+      }
 
       if (isOpen) {
         loadRemoteDirectory(targetPath);
@@ -947,7 +971,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
   useEffect(() => {
     if (!isOpen || protocol !== 'sftp' || !session || session.type !== 'ssh') return;
     if (session.connectionStatus !== 'connected') return;
-    const sig = `${session.id}|${session.connectionStatus}|${session.user || ''}|${session.password ? '1' : '0'}|${session.keyPath || ''}`;
+    const sig = `${session.id}|${session.connectionStatus}|${session.user || ''}|${session.password ? '1' : '0'}|${session.keyPath || ''}|${session.managedKeyId || ''}|${session.proxyCommand || ''}`;
     if (prevConnSignatureRef.current !== sig) {
       prevConnSignatureRef.current = sig;
       activeRemoteLoadingRef.current = null;
@@ -962,6 +986,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
     session?.user,
     session?.password,
     session?.keyPath,
+    session?.managedKeyId,
+    session?.proxyCommand,
     loadRemoteDirectory,
   ]);
 
@@ -971,7 +997,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
     if (/^[a-zA-Z0-9#_-]+:/.test(currentPathRef.current || '')) return;
     if (terminalCwd !== lastFollowedCwdRef.current) {
       lastFollowedCwdRef.current = terminalCwd;
-      loadRemoteDirectory(terminalCwd);
+      loadRemoteDirectory(terminalCwd, false, { silentOnAccessError: true });
     }
   }, [isOpen, followTerminalDir, terminalCwd, loadRemoteDirectory]);
 
@@ -3545,6 +3571,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
               >
                 <FolderOpen className="w-7 h-7 text-slate-600" />
                 <span className="text-xs">{t('empty_directory')}</span>
+                <button
+                  type="button"
+                  onClick={() => loadRemoteDirectory(currentPath || '~', true)}
+                  className="mt-1 inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700/80 bg-slate-900/70 hover:bg-slate-800 text-slate-300 hover:text-white text-[11px] transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>{t('refresh')}</span>
+                </button>
               </div>
             )}
 
