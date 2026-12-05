@@ -6,6 +6,7 @@ export interface SessionGroup {
   isDefault?: boolean;
   collapsed?: boolean;
   parentId?: string | null; // Multi-level session groups: supports tree-like parent-child nesting
+  color?: string; // Optional custom hex color for the group's left folder icon
 }
 
 export interface SerialPortDetail {
@@ -337,6 +338,7 @@ export interface InboundMcpConfig {
   port: number;
   bearer_token: string;
   require_auth: boolean;
+  skip_approval?: boolean;
 }
 
 export interface InboundMcpStatus {
@@ -344,6 +346,7 @@ export interface InboundMcpStatus {
   endpoint_url: string;
   port: number;
   require_auth: boolean;
+  skip_approval?: boolean;
   total_requests: number;
   last_error?: string | null;
 }

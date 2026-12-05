@@ -37,7 +37,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
 
   // Auto-dispatch based on approval mode ('full' | 'safe' | 'manual')
   useEffect(() => {
-    if (status !== 'pending') return;
+    if (status !== 'pending' || !suggestion.command.trim()) return;
 
     // 1. Full auto: auto-approve unless critical risk
     const isFullAuto = (approvalMode === 'full' || (autoApprove && approvalMode === 'manual')) && suggestion.risk_level !== 'critical';

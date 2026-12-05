@@ -46,6 +46,7 @@ import {
   Files,
   FolderUp,
   SlidersHorizontal,
+  Palette,
 } from 'lucide-react';
 import { openPath } from '@tauri-apps/plugin-opener';
 import { startDrag } from '@crabnebula/tauri-plugin-drag';
@@ -53,6 +54,11 @@ import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { Session } from '../types';
 import { RemoteFileInfo, RemoteDirectoryResult, FtpConfig, TransferTask } from '../types/fileManager';
+import {
+  detectLanguageFromFilename,
+  getLanguageBadgeLabel,
+  highlightEditorCode,
+} from '../utils/codeHighlighter';
 
 interface FileManagerProps {
   session?: Session | null;
@@ -640,10 +646,26 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const [editorCurrentMatchIdx, setEditorCurrentMatchIdx] = useState(0);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const editorLineNumbersRef = useRef<HTMLDivElement | null>(null);
+  const editorHighlightRef = useRef<HTMLPreElement | null>(null);
+  const [editorSyntaxEnabled, setEditorSyntaxEnabled] = useState(true);
 
   const fileLines = useMemo(() => {
     return (editingFile?.content ?? '').split('\n');
   }, [editingFile?.content]);
+
+  const editorDetectedLang = useMemo(() => {
+    return detectLanguageFromFilename(editingFile?.name || editingFile?.path || '');
+  }, [editingFile?.name, editingFile?.path]);
+
+  const editorHighlightedContent = useMemo(() => {
+    if (!editingFile || !editorSyntaxEnabled) return null;
+    return highlightEditorCode(
+      editingFile.content,
+      editorDetectedLang,
+      isEditorSearchOpen ? editorSearchQuery : undefined,
+      editorMatchCase
+    );
+  }, [editingFile, editorSyntaxEnabled, editorDetectedLang, isEditorSearchOpen, editorSearchQuery, editorMatchCase]);
 
   const editorMatches = useMemo(() => {
     if (!editingFile || !editorSearchQuery) return [];
@@ -673,6 +695,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
       editorTextareaRef.current.scrollTop = targetScroll;
       if (editorLineNumbersRef.current) {
         editorLineNumbersRef.current.scrollTop = targetScroll;
+      }
+      if (editorHighlightRef.current) {
+        editorHighlightRef.current.scrollTop = targetScroll;
+        editorHighlightRef.current.scrollLeft = editorTextareaRef.current.scrollLeft;
       }
     }
   }, [editorMatches]);
@@ -3742,16 +3768,18 @@ export const FileManager: React.FC<FileManagerProps> = ({
         </div>
       </div>
 
-      {/* Context Menu */}
-      {contextMenu && (
-        <div
-          className="fixed z-50 py-1.5 rounded-xl bg-slate-900/98 border border-slate-700/80 shadow-2xl backdrop-blur-md text-xs text-slate-200 min-w-[170px] animate-fade-in"
-          style={{
-            top: Math.min(contextMenu.y, window.innerHeight - 280),
-            left: Math.min(contextMenu.x, window.innerWidth - 190),
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
+      {/* Context Menu (Portaled to document.body at z-[99999] so never clipped by sidebar overflow or split dividers) */}
+      {contextMenu &&
+        createPortal(
+          <div
+            className="fixed z-[99999] py-1.5 rounded-xl bg-slate-900/98 border border-slate-700/80 shadow-2xl backdrop-blur-md text-xs text-slate-200 min-w-[180px] max-h-[80vh] overflow-y-auto animate-fade-in"
+            style={{
+              top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 360)),
+              left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 205)),
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+          >
           {!contextMenu.file ? (
             <>
               {/* Background Context Menu: Refresh */}
@@ -4117,7 +4145,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
               </button>
             </>
           )}
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Transfer Queue Drawer */}
@@ -4323,6 +4352,11 @@ export const FileManager: React.FC<FileManagerProps> = ({
               if (e.ctrlKey && (e.key === 'f' || e.key === 'F')) {
                 e.preventDefault();
                 setIsEditorSearchOpen((prev) => !prev);
+              } else if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+                e.preventDefault();
+                if (!editingFile.saving && editingFile.content !== editingFile.originalContent) {
+                  handleSaveFileEditor();
+                }
               } else if (e.key === 'Escape') {
                 if (isEditorSearchOpen) {
                   e.preventDefault();
@@ -4344,8 +4378,11 @@ export const FileManager: React.FC<FileManagerProps> = ({
                   <FileCode className="w-4 h-4 text-indigo-400 flex-shrink-0" />
                   <span className="font-semibold text-slate-200 text-sm truncate">{editingFile.name}</span>
                   <span className="text-xs text-slate-500 font-mono truncate">({editingFile.path})</span>
-                  <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-400 font-mono">
+                  <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-400 font-mono flex-shrink-0">
                     {fileLines.length} {t('line_number')}
+                  </span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono font-semibold flex-shrink-0">
+                    {getLanguageBadgeLabel(editorDetectedLang)}
                   </span>
                 </div>
 
@@ -4356,6 +4393,19 @@ export const FileManager: React.FC<FileManagerProps> = ({
                       <span>{t('saved')}</span>
                     </span>
                   )}
+                  {/* Syntax highlight toggle */}
+                  <button
+                    type="button"
+                    onClick={() => setEditorSyntaxEnabled((prev) => !prev)}
+                    className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                      editorSyntaxEnabled
+                        ? 'bg-indigo-600/25 text-indigo-300 border border-indigo-500/40'
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800 border border-transparent'
+                    }`}
+                    title={t('editor_syntax_highlight')}
+                  >
+                    <Palette className="w-3.5 h-3.5" />
+                  </button>
                   {/* Search toggle button */}
                   <button
                     type="button"
@@ -4492,22 +4542,70 @@ export const FileManager: React.FC<FileManagerProps> = ({
                   ))}
                 </div>
 
-                {/* Textarea container */}
+                {/* Syntax-highlighted code backdrop + pixel-aligned transparent textarea overlay */}
                 <div className="flex-1 relative h-full overflow-hidden">
+                  {editorSyntaxEnabled && (
+                    <pre
+                      ref={editorHighlightRef}
+                      aria-hidden="true"
+                      className="absolute inset-0 m-0 p-3 font-mono text-xs leading-[18px] whitespace-pre overflow-hidden pointer-events-none select-none text-slate-200"
+                      style={{
+                        lineHeight: '18px',
+                        tabSize: 4,
+                        fontVariantLigatures: 'none',
+                      }}
+                    >
+                      {editorHighlightedContent}
+                      {'\n '}
+                    </pre>
+                  )}
                   <textarea
                     ref={editorTextareaRef}
                     value={editingFile.content}
                     onChange={(e) =>
                       setEditingFile((prev) => (prev ? { ...prev, content: e.target.value } : null))
                     }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Tab') {
+                        e.preventDefault();
+                        const ta = e.currentTarget;
+                        const start = ta.selectionStart;
+                        const end = ta.selectionEnd;
+                        const nextVal =
+                          editingFile.content.slice(0, start) +
+                          '  ' +
+                          editingFile.content.slice(end);
+                        setEditingFile((prev) => (prev ? { ...prev, content: nextVal } : null));
+                        requestAnimationFrame(() => {
+                          if (editorTextareaRef.current) {
+                            editorTextareaRef.current.selectionStart = start + 2;
+                            editorTextareaRef.current.selectionEnd = start + 2;
+                          }
+                        });
+                      }
+                    }}
                     onScroll={(e) => {
+                      const top = e.currentTarget.scrollTop;
+                      const left = e.currentTarget.scrollLeft;
                       if (editorLineNumbersRef.current) {
-                        editorLineNumbersRef.current.scrollTop = e.currentTarget.scrollTop;
+                        editorLineNumbersRef.current.scrollTop = top;
+                      }
+                      if (editorHighlightRef.current) {
+                        editorHighlightRef.current.scrollTop = top;
+                        editorHighlightRef.current.scrollLeft = left;
                       }
                     }}
                     spellCheck={false}
-                    className="w-full h-full p-3 bg-transparent text-slate-200 font-mono text-xs leading-[18px] resize-none outline-none focus:ring-0 select-text whitespace-pre overflow-auto"
-                    style={{ lineHeight: '18px' }}
+                    className={`relative z-10 w-full h-full p-3 bg-transparent font-mono text-xs leading-[18px] resize-none outline-none focus:ring-0 select-text whitespace-pre overflow-auto ${
+                      editorSyntaxEnabled
+                        ? 'text-transparent caret-indigo-400 selection:bg-indigo-500/35'
+                        : 'text-slate-200 caret-indigo-400'
+                    }`}
+                    style={{
+                      lineHeight: '18px',
+                      tabSize: 4,
+                      fontVariantLigatures: 'none',
+                    }}
                   />
                 </div>
               </div>

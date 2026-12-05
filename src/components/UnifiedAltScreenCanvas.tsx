@@ -17,9 +17,14 @@ interface UnifiedAltScreenCanvasProps {
   initialData?: string;
   initialHistory?: string;
   isActive?: boolean;
-  onMeasuredSize?: (cols: number, rows: number) => void;
+  onMeasuredSize?: (cols: number, rows: number, widthPx?: number, heightPx?: number) => void;
   onEnableBlockStream?: () => void;
+  enablingBlocks?: boolean;
   onForceFold?: () => void;
+  /** Smart REPL in canvas view: user-initiated switch back to statement-level blocks */
+  onSwitchToBlocks?: () => void;
+  /** Receives the last visible frame (plain text) right before the canvas unmounts (TUI exit summary) */
+  onFinalSnapshot?: (text: string) => void;
 }
 
 /**
@@ -38,13 +43,19 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
   isActive = true,
   onMeasuredSize,
   onEnableBlockStream,
+  enablingBlocks = false,
   onForceFold,
+  onSwitchToBlocks,
+  onFinalSnapshot,
 }) => {
+  const rootRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const onMeasuredSizeRef = useRef(onMeasuredSize);
   onMeasuredSizeRef.current = onMeasuredSize;
+  const onFinalSnapshotRef = useRef(onFinalSnapshot);
+  onFinalSnapshotRef.current = onFinalSnapshot;
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
   const { theme } = useTheme();
   const { t } = useI18n();
@@ -122,14 +133,6 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
 
     let lastSyncedCols = term.cols;
     let lastSyncedRows = term.rows;
-    const isLineOrientedReplSeed =
-      mode === 'native' &&
-      !Boolean(
-        initialData &&
-          (initialData.includes('\x1b[2J') ||
-            initialData.includes('\x1b[H') ||
-            initialData.includes('\x1b[1;1H'))
-      );
 
     const syncResize = (force: boolean = false) => {
       try {
@@ -140,7 +143,9 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
           term.scrollToBottom();
         }
         if (term.cols >= 20 && term.rows >= 5) {
-          onMeasuredSizeRef.current?.(term.cols, term.rows);
+          const rw = rootRef.current?.clientWidth || container.clientWidth || 0;
+          const rh = rootRef.current?.clientHeight || 0;
+          onMeasuredSizeRef.current?.(term.cols, term.rows, rw, rh);
           if (!force && term.cols === lastSyncedCols && term.rows === lastSyncedRows) {
             return;
           }
@@ -161,6 +166,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
     // text is selected, otherwise pass SIGINT; Ctrl+Shift+C copy; Ctrl+V / Shift+Insert paste).
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== 'keydown') return true;
+      if (ev.isComposing || ev.keyCode === 229) return true;
       const key = ev.key.toLowerCase();
       if ((ev.ctrlKey || ev.metaKey) && key === 'c' && term.hasSelection()) {
         navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
@@ -250,6 +256,11 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
         return invoke<UnifiedAltDataChunk>('unified_pty_get_alt_buffer', { sessionId })
           .then((snap) => {
             if (disposed || termRef.current !== term) return;
+            try {
+              fit.fit();
+            } catch {
+              // Ignore transient layout measurements
+            }
             const seed = snap?.data || initialData || '';
             lastAppliedSeq = snap?.seq || 0;
             writeInitialPayload(seed);
@@ -283,23 +294,11 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
         }
       });
 
-    // Trigger SIGWINCH after mount for full-screen TUIs (`vim`, `top`, `claude`, `codex`) so they
-    // redraw cleanly at exact viewport size. Skip forced post-mount PTY resize for line-oriented REPLs
-    // (`sqlplus`, `mysql`, `psql`, `python`) so Windows ConPTY never repaints stale scrollback history.
+    // Always sync measured FitAddon cols/rows to the backend PTY right after mount so xterm.js and
+    // Windows ConPTY / remote sshd agree on exact column width from frame 1 (Rust is a no-op if unchanged).
     const resizeTimer = setTimeout(() => {
       if (!disposed) {
-        if (isLineOrientedReplSeed) {
-          try {
-            fit.fit();
-            term.scrollToBottom();
-            lastSyncedCols = term.cols;
-            lastSyncedRows = term.rows;
-          } catch {
-            // Ignore transient layout measurements
-          }
-        } else {
-          syncResize(true);
-        }
+        syncResize(true);
         term.focus();
       }
     }, 30);
@@ -317,6 +316,20 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
 
     return () => {
       disposed = true;
+      // Hand the last visible frame to the parent (TUI exit summary card) before disposing xterm
+      try {
+        const buf = term.buffer.active;
+        const lines: string[] = [];
+        const start = buf.viewportY;
+        for (let i = start; i < start + term.rows; i++) {
+          const line = buf.getLine(i);
+          lines.push(line ? line.translateToString(true) : '');
+        }
+        while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+        onFinalSnapshotRef.current?.(lines.join('\n'));
+      } catch {
+        // Ignore buffer read failures during teardown
+      }
       clearTimeout(resizeTimer);
       if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
       observer.disconnect();
@@ -356,17 +369,25 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
     };
   }, [theme]);
 
-  // Re-focus & re-fit when switching back to this tab
+  // Re-focus & re-fit (and sync PTY size if the window resized while hidden) when switching back to this tab
   useEffect(() => {
     if (isActive && termRef.current && fitRef.current) {
       try {
         fitRef.current.fit();
+        const cols = termRef.current.cols;
+        const rows = termRef.current.rows;
+        if (cols >= 20 && rows >= 5) {
+          const rw = rootRef.current?.clientWidth || 0;
+          const rh = rootRef.current?.clientHeight || 0;
+          onMeasuredSizeRef.current?.(cols, rows, rw, rh);
+          invoke('unified_pty_resize', { sessionId, cols, rows }).catch(() => {});
+        }
         termRef.current.focus();
       } catch {
         // Ignore
       }
     }
-  }, [isActive]);
+  }, [isActive, sessionId]);
 
   const handleContextMenu = async (e: React.MouseEvent) => {
     e.preventDefault();
@@ -397,6 +418,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
 
   return (
     <div
+      ref={rootRef}
       className="relative flex-1 min-h-0 flex flex-col overflow-hidden"
       style={{ backgroundColor: theme.terminal.background }}
       onClick={(e) => {
@@ -419,11 +441,11 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
           </span>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          {mode === 'native' && onEnableBlockStream && (
+          {onSwitchToBlocks && (
             <button
               type="button"
-              onClick={onEnableBlockStream}
-              title={t('native_canvas_enable_blocks_tip')}
+              onClick={onSwitchToBlocks}
+              title={t('repl_switch_blocks_tip')}
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer shrink-0 ${
                 theme.isLight
                   ? 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
@@ -431,7 +453,25 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
               }`}
             >
               <Layers className="w-2.5 h-2.5" />
-              <span>{t('native_canvas_enable_blocks')}</span>
+              <span>{t('repl_switch_blocks')}</span>
+            </button>
+          )}
+          {mode === 'native' && onEnableBlockStream && (
+            <button
+              type="button"
+              disabled={enablingBlocks}
+              onClick={onEnableBlockStream}
+              title={t('native_canvas_enable_blocks_tip')}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors shrink-0 ${
+                enablingBlocks ? 'opacity-60 cursor-wait' : 'cursor-pointer'
+              } ${
+                theme.isLight
+                  ? 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+                  : 'bg-indigo-950/60 border-indigo-500/40 text-indigo-300 hover:bg-indigo-900/60 hover:text-white'
+              }`}
+            >
+              <Layers className="w-2.5 h-2.5" />
+              <span>{enablingBlocks ? t('native_canvas_enabling_blocks') : t('native_canvas_enable_blocks')}</span>
             </button>
           )}
           {onForceFold && (
@@ -450,9 +490,9 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
           )}
         </div>
       </div>
-      {/* Outer padding wrapper; inner hostRef MUST have zero padding so @xterm/addon-fit never over-counts rows and clips the bottom line */}
+      {/* Outer padding wrapper (`px-4` matches Block Stream's `px-4` so cols and left margin align 1:1); inner hostRef MUST have zero padding so @xterm/addon-fit never over-counts rows and clips the bottom line */}
       <div
-        className="flex-1 min-h-0 w-full px-1.5 py-1 overflow-hidden"
+        className="flex-1 min-h-0 w-full px-4 py-1 overflow-hidden"
         onClick={(e) => {
           e.stopPropagation();
           if (contextMenu) setContextMenu(null);

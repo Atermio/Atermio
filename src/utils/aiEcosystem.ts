@@ -180,6 +180,7 @@ export function getInboundMcpConfig(): InboundMcpConfig {
               : 17380,
           bearer_token: token,
           require_auth: typeof parsed.require_auth === 'boolean' ? parsed.require_auth : true,
+          skip_approval: typeof parsed.skip_approval === 'boolean' ? parsed.skip_approval : false,
         };
       }
     }
@@ -191,6 +192,7 @@ export function getInboundMcpConfig(): InboundMcpConfig {
     port: 17380,
     bearer_token: generateInboundMcpToken(),
     require_auth: true,
+    skip_approval: false,
   };
   saveInboundMcpConfig(initial);
   return initial;

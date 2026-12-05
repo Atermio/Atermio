@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { Session, SessionGroup, SavedSession } from '../types';
 import {
   Terminal,
@@ -24,7 +25,23 @@ import {
   AppWindow,
   Download,
   Cloud,
+  Palette,
+  RotateCcw,
+  Maximize2,
 } from 'lucide-react';
+
+const GROUP_COLOR_PRESETS = [
+  '#818cf8', // Indigo (default)
+  '#38bdf8', // Sky
+  '#22d3ee', // Cyan
+  '#34d399', // Emerald
+  '#a3e635', // Lime
+  '#fbbf24', // Amber
+  '#fb923c', // Orange
+  '#fb7185', // Rose
+  '#f472b6', // Pink
+  '#c084fc', // Purple
+];
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { FileManager } from './FileManager';
@@ -49,12 +66,14 @@ interface SidebarProps {
   onMoveSessionToGroup?: (sessionId: string, targetGroupId: string) => void;
   onAddGroup: (name: string, parentId?: string | null) => void;
   onRenameGroup: (id: string, newName: string) => void;
+  onUpdateGroupColor?: (id: string, color?: string) => void;
   onDeleteGroup: (id: string) => void;
   onToggleGroupCollapse: (id: string) => void;
 
   onOpenSettings?: () => void;
   onOpenImport?: () => void;
   onOpenCloudSync?: () => void;
+  onOpenFullscreenManager?: () => void;
   onViewSessionLogs?: (session: SavedSession) => void;
   isAiEnabled: boolean;
 
@@ -86,11 +105,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onMoveSessionToGroup,
   onAddGroup,
   onRenameGroup,
+  onUpdateGroupColor,
   onDeleteGroup,
   onToggleGroupCollapse,
   onOpenSettings: _onOpenSettings,
   onOpenImport,
   onOpenCloudSync,
+  onOpenFullscreenManager,
   onViewSessionLogs,
   isAiEnabled: _isAiEnabled,
   isFileManagerOpen = false,
@@ -159,6 +180,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editGroupName, setEditGroupName] = useState('');
+  const [colorPickerPopover, setColorPickerPopover] = useState<{
+    groupId: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [draggedSavedSession, setDraggedSavedSession] = useState<SavedSession | null>(null);
   const [dragCursorPos, setDragCursorPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [hoveredGroupId, setHoveredGroupId] = useState<string | null>(null);
@@ -282,18 +308,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       e.preventDefault();
       const target = matchedSessions[selectedIndex];
       if (target) {
-        const matchingActive = activeSessions.find(
-          (s) =>
-            s.savedId === target.id ||
-            s.id === target.id ||
-            (
-              s.name === target.name &&
-              s.type === target.type &&
-              s.host === target.host &&
-              s.port === target.port &&
-              s.serialPort === target.serialPort
-            )
-        );
+        const matchingActive = activeSessions.find((s) => matchesSavedSession(s, target));
         if (matchingActive) {
           onSelectActiveSession(matchingActive.id);
         } else {
@@ -365,11 +380,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     } catch {}
   }, [sidebarWidth]);
 
-  // Close context menu on global click or ESC
+  // Close context menu and group color picker on global click or ESC
   useEffect(() => {
-    const handleCloseMenu = () => setContextMenu(null);
+    const handleCloseMenu = () => {
+      setContextMenu(null);
+      setColorPickerPopover(null);
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setContextMenu(null);
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+        setColorPickerPopover(null);
+      }
     };
     window.addEventListener('click', handleCloseMenu);
     window.addEventListener('keydown', handleKeyDown);
@@ -420,36 +441,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // Get currently active session focused in main workspace
   const currentActiveSession = activeSessions.find((s) => s.id === activeSessionId);
 
+  // Strict active-tab-to-saved-session matching:
+  // When an active tab carries `savedId`, compare strictly by ID so two saved entries sharing the
+  // same host/name but different usernames (e.g. `root@192.0.2.10` vs `ops@192.0.2.10`) never
+  // alias each other's connection status. Legacy tabs without `savedId` also require `user` equality.
+  const matchesSavedSession = (active: Session, saved: SavedSession): boolean => {
+    if (active.savedId) {
+      return active.savedId === saved.id;
+    }
+    if (active.id === saved.id) {
+      return true;
+    }
+    return Boolean(
+      active.name === saved.name &&
+      active.type === saved.type &&
+      (active.host || '') === (saved.host || '') &&
+      (active.port || 0) === (saved.port || 0) &&
+      (active.user || '') === (saved.user || '') &&
+      (active.serialPort || '') === (saved.serialPort || '')
+    );
+  };
+
   // Check if saved session is the currently active session
   const checkIsSessionActive = (saved: SavedSession) => {
     if (!currentActiveSession) return false;
-    return Boolean(
-      currentActiveSession.savedId === saved.id ||
-      currentActiveSession.id === saved.id ||
-      (
-        currentActiveSession.name === saved.name &&
-        currentActiveSession.type === saved.type &&
-        currentActiveSession.host === saved.host &&
-        currentActiveSession.port === saved.port &&
-        currentActiveSession.serialPort === saved.serialPort
-      )
-    );
+    return matchesSavedSession(currentActiveSession, saved);
   };
 
   // Check if saved session is already open in a tab
   const checkIsSessionOpen = (saved: SavedSession) => {
-    return activeSessions.some(
-      (s) =>
-        s.savedId === saved.id ||
-        s.id === saved.id ||
-        (
-          s.name === saved.name &&
-          s.type === saved.type &&
-          s.host === saved.host &&
-          s.port === saved.port &&
-          s.serialPort === saved.serialPort
-        )
-    );
+    return activeSessions.some((s) => matchesSavedSession(s, saved));
   };
 
   // Recursive subgroup helper methods
@@ -549,9 +570,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <ChevronDown className="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
               )}
               {isCollapsed ? (
-                <Folder className="w-3.5 h-3.5 text-indigo-400/80 flex-shrink-0" />
+                <Folder
+                  className={`w-3.5 h-3.5 flex-shrink-0 ${group.color ? '' : 'text-indigo-400/80'}`}
+                  style={group.color ? { color: group.color } : undefined}
+                />
               ) : (
-                <FolderOpen className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+                <FolderOpen
+                  className={`w-3.5 h-3.5 flex-shrink-0 ${group.color ? '' : 'text-indigo-400'}`}
+                  style={group.color ? { color: group.color } : undefined}
+                />
               )}
               <span className="text-xs font-medium text-slate-300 truncate min-w-0">{getGroupDisplayName(group)}</span>
               {groupSessions.length > 0 && (
@@ -592,6 +619,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <FolderPlus className="w-3 h-3" />
             </button>
+            {onUpdateGroupColor && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setContextMenu(null);
+                  setColorPickerPopover((prev) =>
+                    prev?.groupId === group.id
+                      ? null
+                      : { groupId: group.id, x: rect.left, y: rect.bottom + 6 }
+                  );
+                }}
+                className="p-1 text-slate-400 hover:text-sky-300 rounded hover:bg-slate-750 cursor-pointer"
+                title={t('group_icon_color')}
+              >
+                <Palette
+                  className="w-3 h-3"
+                  style={group.color ? { color: group.color } : undefined}
+                />
+              </button>
+            )}
             {!group.isDefault && (
               <>
                 <button
@@ -629,18 +678,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {groupSessions.map((session) => {
               const isCurrentActive = checkIsSessionActive(session);
               const isOpen = checkIsSessionOpen(session);
-              const matchingActive = activeSessions.find(
-                (s) =>
-                  s.savedId === session.id ||
-                  s.id === session.id ||
-                  (
-                    s.name === session.name &&
-                    s.type === session.type &&
-                    s.host === session.host &&
-                    s.port === session.port &&
-                    s.serialPort === session.serialPort
-                  )
-              );
+              const matchingActive =
+                (currentActiveSession && matchesSavedSession(currentActiveSession, session)
+                  ? currentActiveSession
+                  : activeSessions.find((s) => matchesSavedSession(s, session))) || undefined;
               const status = matchingActive?.connectionStatus || (isOpen ? 'connected' : null);
 
               return (
@@ -841,6 +882,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="font-semibold text-xs tracking-wide">{t('sessions')}</span>
           </div>
           <div className="flex items-center gap-1">
+            {onOpenFullscreenManager && (
+              <button
+                onClick={onOpenFullscreenManager}
+                className="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                title={t('session_manager_fullscreen')}
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+              </button>
+            )}
             {onOpenImport && (
               <button
                 onClick={onOpenImport}
@@ -979,18 +1029,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       data-search-idx={idx}
                       onClick={() => {
                         setSelectedIndex(idx);
-                        const matchingActive = activeSessions.find(
-                          (s) =>
-                            s.savedId === session.id ||
-                            s.id === session.id ||
-                            (
-                              s.name === session.name &&
-                              s.type === session.type &&
-                              s.host === session.host &&
-                              s.port === session.port &&
-                              s.serialPort === session.serialPort
-                            )
-                        );
+                        const matchingActive = activeSessions.find((s) => matchesSavedSession(s, session));
                         if (matchingActive) {
                           onSelectActiveSession(matchingActive.id);
                         }
@@ -1152,94 +1191,158 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </div>
 
-      {/* Dedicated Context Menu */}
-      {contextMenu && (
-        <>
-          <div
-            className="fixed inset-0 z-40 bg-black/10"
-            onClick={() => setContextMenu(null)}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setContextMenu(null);
-            }}
-          />
-          <div
-            className="fixed z-50 min-w-[180px] bg-[#0c1220]/95 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl py-1.5 px-1 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100"
-            style={{
-              left: Math.min(contextMenu.x, window.innerWidth - 190),
-              top: Math.min(contextMenu.y, window.innerHeight - 230),
-            }}
-          >
-            {/* Group context menu items */}
-            {contextMenu.type === 'group' && contextMenu.group && (
-              <>
-                <div className="px-2.5 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-800/80 mb-1 flex items-center gap-1.5">
-                  <Folder className="w-3 h-3 text-indigo-400" />
-                  <span className="truncate">{getGroupDisplayName(contextMenu.group)}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onNewSessionInGroup(contextMenu.group!.id);
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600/30 hover:text-indigo-200 text-left text-xs transition-colors cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>{t('new_session')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleOpenNewSubgroup(contextMenu.group!.id);
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
-                >
-                  <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>{t('new_subgroup')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleOpenAllInSubtree(contextMenu.group!.id);
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{t('open_all_in_group')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingGroupId(contextMenu.group!.id);
-                    setEditGroupName(contextMenu.group!.name);
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
-                >
-                  <Edit2 className="w-3.5 h-3.5 text-amber-400" />
-                  <span>{t('rename_group')}</span>
-                </button>
-                {!contextMenu.group.isDefault && (
-                  <>
-                    <div className="h-px bg-slate-800 my-1" />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onDeleteGroup(contextMenu.group!.id);
-                        setContextMenu(null);
-                      }}
-                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-rose-500/20 text-rose-300 text-left text-xs transition-colors cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5 text-rose-400" />
-                      <span>{t('delete_group')}</span>
-                    </button>
-                  </>
-                )}
-              </>
-            )}
+      {/* Dedicated Context Menu (Portaled to document.body at z-[99999] so never occluded by split dividers) */}
+      {contextMenu &&
+        createPortal(
+          <>
+            <div
+              className="fixed inset-0 z-[99998] bg-black/10"
+              onClick={() => setContextMenu(null)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setContextMenu(null);
+              }}
+            />
+            <div
+              className="fixed z-[99999] min-w-[190px] bg-[#0c1220]/95 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl py-1.5 px-1 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100"
+              style={{
+                left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 210)),
+                top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 290)),
+              }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Group context menu items */}
+              {contextMenu.type === 'group' && contextMenu.group && (
+                <>
+                  <div className="px-2.5 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-800/80 mb-1 flex items-center gap-1.5">
+                    <Folder
+                      className={`w-3 h-3 ${contextMenu.group.color ? '' : 'text-indigo-400'}`}
+                      style={contextMenu.group.color ? { color: contextMenu.group.color } : undefined}
+                    />
+                    <span className="truncate">{getGroupDisplayName(contextMenu.group)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onNewSessionInGroup(contextMenu.group!.id);
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-indigo-600/30 hover:text-indigo-200 text-left text-xs transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>{t('new_session')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleOpenNewSubgroup(contextMenu.group!.id);
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>{t('new_subgroup')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleOpenAllInSubtree(contextMenu.group!.id);
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{t('open_all_in_group')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingGroupId(contextMenu.group!.id);
+                      setEditGroupName(contextMenu.group!.name);
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
+                  >
+                    <Edit2 className="w-3.5 h-3.5 text-amber-400" />
+                    <span>{t('rename_group')}</span>
+                  </button>
+                  {onUpdateGroupColor && (
+                    <div className="px-2.5 py-1.5 border-t border-slate-800/80 mt-1">
+                      <div className="flex items-center justify-between text-[10px] text-slate-400 mb-1.5">
+                        <span className="flex items-center gap-1">
+                          <Palette className="w-3 h-3 text-sky-400" />
+                          <span>{t('group_icon_color')}</span>
+                        </span>
+                        {contextMenu.group.color && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUpdateGroupColor(contextMenu.group!.id, undefined);
+                              setContextMenu(null);
+                            }}
+                            className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-0.5 cursor-pointer"
+                            title={t('group_color_reset')}
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center flex-wrap gap-1.5">
+                        {GROUP_COLOR_PRESETS.map((hex) => {
+                          const selected =
+                            (contextMenu.group!.color || '').toLowerCase() === hex.toLowerCase();
+                          return (
+                            <button
+                              key={hex}
+                              type="button"
+                              onClick={() => {
+                                onUpdateGroupColor(contextMenu.group!.id, hex);
+                                setContextMenu(null);
+                              }}
+                              className={`w-4 h-4 rounded-full transition-transform hover:scale-115 cursor-pointer ${
+                                selected ? 'ring-2 ring-white ring-offset-1 ring-offset-slate-900' : ''
+                              }`}
+                              style={{ backgroundColor: hex }}
+                              title={hex}
+                            />
+                          );
+                        })}
+                        <label
+                          className="w-4 h-4 rounded-full border border-dashed border-slate-500 hover:border-slate-300 flex items-center justify-center cursor-pointer overflow-hidden relative"
+                          title={t('group_color_custom')}
+                        >
+                          <Plus className="w-2.5 h-2.5 text-slate-300 pointer-events-none" />
+                          <input
+                            type="color"
+                            value={contextMenu.group.color || '#818cf8'}
+                            onChange={(e) => {
+                              onUpdateGroupColor(contextMenu.group!.id, e.target.value);
+                            }}
+                            className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                  {!contextMenu.group.isDefault && (
+                    <>
+                      <div className="h-px bg-slate-800 my-1" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteGroup(contextMenu.group!.id);
+                          setContextMenu(null);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-rose-500/20 text-rose-300 text-left text-xs transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                        <span>{t('delete_group')}</span>
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
 
             {/* Session context menu items */}
             {contextMenu.type === 'session' && contextMenu.session && (
@@ -1352,8 +1455,89 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </>
             )}
           </div>
-        </>
-      )}
+          </>
+        , document.body)}
+
+      {/* Group Icon Color Picker Popover (Portaled above split bars & sidebar overflow) */}
+      {colorPickerPopover &&
+        onUpdateGroupColor &&
+        (() => {
+          const targetGroup = groups.find((g) => g.id === colorPickerPopover.groupId);
+          if (!targetGroup) return null;
+          return createPortal(
+            <>
+              <div
+                className="fixed inset-0 z-[99998]"
+                onClick={() => setColorPickerPopover(null)}
+              />
+              <div
+                className="fixed z-[99999] w-[206px] bg-[#0c1220]/95 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl p-2.5 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100"
+                style={{
+                  left: Math.max(8, Math.min(colorPickerPopover.x, window.innerWidth - 220)),
+                  top: Math.max(8, Math.min(colorPickerPopover.y, window.innerHeight - 130)),
+                }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between mb-2 pb-1 border-b border-slate-800/80">
+                  <span className="text-[11px] font-medium text-slate-300 flex items-center gap-1.5 truncate">
+                    <Folder
+                      className={`w-3.5 h-3.5 flex-shrink-0 ${targetGroup.color ? '' : 'text-indigo-400'}`}
+                      style={targetGroup.color ? { color: targetGroup.color } : undefined}
+                    />
+                    <span className="truncate">{t('group_icon_color')}</span>
+                  </span>
+                  {targetGroup.color && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateGroupColor(targetGroup.id, undefined);
+                        setColorPickerPopover(null);
+                      }}
+                      className="text-[10px] text-slate-400 hover:text-slate-100 flex items-center gap-0.5 px-1 py-0.5 rounded hover:bg-slate-800 cursor-pointer flex-shrink-0"
+                      title={t('group_color_reset')}
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-6 gap-2 items-center justify-items-center">
+                  {GROUP_COLOR_PRESETS.map((hex) => {
+                    const selected = (targetGroup.color || '').toLowerCase() === hex.toLowerCase();
+                    return (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() => {
+                          onUpdateGroupColor(targetGroup.id, hex);
+                          setColorPickerPopover(null);
+                        }}
+                        className={`w-5 h-5 rounded-full transition-transform hover:scale-115 cursor-pointer ${
+                          selected ? 'ring-2 ring-white ring-offset-2 ring-offset-slate-950' : ''
+                        }`}
+                        style={{ backgroundColor: hex }}
+                        title={hex}
+                      />
+                    );
+                  })}
+                  <label
+                    className="w-5 h-5 rounded-full border border-dashed border-slate-500 hover:border-slate-300 flex items-center justify-center cursor-pointer overflow-hidden relative"
+                    title={t('group_color_custom')}
+                  >
+                    <Plus className="w-3 h-3 text-slate-300 pointer-events-none" />
+                    <input
+                      type="color"
+                      value={targetGroup.color || '#818cf8'}
+                      onChange={(e) => onUpdateGroupColor(targetGroup.id, e.target.value)}
+                      className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
+                    />
+                  </label>
+                </div>
+              </div>
+            </>,
+            document.body
+          );
+        })()}
 
       {/* Ghost indicator for dragging session into group */}
       {draggedSavedSession && (

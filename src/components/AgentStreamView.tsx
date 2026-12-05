@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { Session, AiConfig, AiSuggestion, AgentToolStepSummary, AiAttachment, AiSkill, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult } from '../types';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
@@ -21,14 +21,14 @@ import {
 } from '../utils/ghostTemplates';
 import { colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine, stripTerminalEscapes, isPagerMarker } from '../utils/terminalColorizer';
 import { SubshellVtEmulator } from '../utils/subshellVt';
-import { highlightShellCommand } from '../utils/codeHighlighter';
+import { highlightShellCommand, highlightReplStatement } from '../utils/codeHighlighter';
 import { isSubshellCommand, isFullscreenTuiCommand, isInteractiveCommand, rememberInteractiveCommand, splitMultilineShellCommands } from '../utils/interactiveCommands';
 import { InteractiveTerminal } from './InteractiveTerminal';
 import { UnifiedAltScreenCanvas } from './UnifiedAltScreenCanvas';
 import { TerminalFlowBlock } from './TerminalFlowBlock';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play, Paperclip, Wrench, Zap, X, BookOpen, History, Code2, Package, Eye, EyeOff, Lock, Unlock, ChevronDown, ChevronRight } from 'lucide-react';
+import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play, Paperclip, Wrench, Zap, X, BookOpen, History, Code2, Package, Eye, EyeOff, Lock, Unlock, ChevronDown, ChevronRight, Database } from 'lucide-react';
 import {
   UnifiedSessionInfo,
   UnifiedCommandResult,
@@ -37,7 +37,21 @@ import {
   UnifiedStreamUpdate,
   UnifiedAltScreenEvent,
   UnifiedSessionExitEvent,
+  UnifiedReplEvent,
+  UnifiedReplStmtEvent,
+  UnifiedShellOfferEvent,
+  UnifiedAsyncOutputEvent,
+  ReplStatementResult,
+  getReplCanvasPrograms,
+  setReplCanvasPreference,
+  buildHostViewPrefKey,
+  getHostViewPreference,
+  setHostViewPreference,
+  replDialectToSubCli,
+  replDialectLabel,
 } from '../utils/unifiedPty';
+import { loadReplHistory, recordReplHistory, replCompletionCandidates } from '../utils/replSession';
+import { CanvasAiDock } from './CanvasAiDock';
 import { RemoteStatusBar } from './RemoteStatusBar';
 import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
@@ -374,8 +388,55 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     active: false,
     openId: 0,
   });
+  const [isEnablingBlocks, setIsEnablingBlocks] = useState<boolean>(false);
   const unifiedAltScreenRef = useRef<boolean>(false);
   unifiedAltScreenRef.current = unifiedAltScreen.active;
+  // Smart REPL Blocks session (mysql / psql / sqlplus / redis-cli / python ...) layered on the running launcher
+  const [replSession, setReplSession] = useState<{
+    dialect: string;
+    prompt: string;
+    launchCommand: string;
+    programKey: string;
+    mode: 'blocks' | 'canvas';
+    bannerVersion?: string | null;
+    outerExecId: string;
+    isShellFallback: boolean;
+    inContinuation: boolean;
+    /** Prompt currently shown by the REPL (primary prompt or continuation prompt such as `->`) */
+    activePrompt: string;
+    runningExecId: string | null;
+  } | null>(null);
+  const replSessionRef = useRef<typeof replSession>(null);
+  replSessionRef.current = replSession;
+  const replHistoryRef = useRef<string[]>([]);
+  const replHistoryIndexRef = useRef<number>(-1);
+  // Unverified POSIX shell prompt detected (e.g. after telnet login): offer one-click smart blocks
+  const [shellOfferPrompt, setShellOfferPrompt] = useState<string | null>(null);
+  // Last visible frame of the raw canvas (TUI exit summary card) and canvas-time notices for the AI Dock
+  const lastCanvasFrameRef = useRef<string>('');
+  const pendingAiOuterExecRef = useRef<{
+    execId: string;
+    command: string;
+    goal: string;
+    reviewedOnReplEntry: boolean;
+  } | null>(null);
+  const triggerAiReviewRef = useRef<
+    (cleanOutput: string, cmd: string, goal?: string, dialect?: string) => Promise<void>
+  >(async () => {});
+  // Tracks finalized Unified PTY execution IDs so a queued `requestAnimationFrame`
+  // `unified-pty-stream` snapshot can NEVER overwrite a completed command's full output
+  // (e.g. fast commands like `docker ps` whose final rows arrive before the next rAF tick).
+  const finalizedUnifiedExecIdsRef = useRef<Set<string>>(new Set());
+  const markUnifiedExecFinalized = useCallback((execId: string) => {
+    if (!execId) return;
+    const set = finalizedUnifiedExecIdsRef.current;
+    set.add(execId);
+    if (set.size > 64) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  }, []);
+  const [canvasNotice, setCanvasNotice] = useState<string | null>(null);
   const [unifiedPasswordHint, setUnifiedPasswordHint] = useState<boolean>(false);
   const [unifiedWaitingForInput, setUnifiedWaitingForInput] = useState<boolean>(false);
   const [manualPasswordMask, setManualPasswordMask] = useState<boolean>(false);
@@ -580,6 +641,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [isInteractivePasswordPrompt, setIsInteractivePasswordPrompt] = useState<boolean>(false);
 
   const userScrolledUpRef = useRef<boolean>(false);
+  const lastScrollTopRef = useRef<number>(0);
+  const programmaticScrollUntilRef = useRef<number>(0);
+  const lastUserScrollUpAtRef = useRef<number>(0);
 
   // Remote terminal login / setup stage ('idle': normal execution; 'need_user': waiting for username; 'need_password': waiting for password; 'need_setup_input': device setup wizard / confirm dialog; 'authenticating': authenticating)
   type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'need_setup_input' | 'authenticating';
@@ -745,6 +809,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [remoteHostname, setRemoteHostname] = useState<string>('');
   const remoteHostnameRef = useRef<string>('');
   remoteHostnameRef.current = remoteHostname;
+  const [unifiedPrompt, setUnifiedPrompt] = useState<string>('');
+  const unifiedPromptRef = useRef<string>('');
+  unifiedPromptRef.current = unifiedPrompt;
   const [isRemoteSwitch, setIsRemoteSwitch] = useState<boolean>(false);
   const [disconnectReason, setDisconnectReason] = useState<string | null>(null);
   const [isReconnecting, setIsReconnecting] = useState<boolean>(false);
@@ -851,6 +918,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
     setCurrentCwd('~');
     setRemoteHostname('');
+    unifiedPromptRef.current = '';
+    setUnifiedPrompt('');
     setIsRemoteSwitch(false);
     setDisconnectReason(null);
     setIsReconnecting(false);
@@ -1102,6 +1171,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (info.os_name) {
           setUnifiedOsName(info.os_name);
         }
+        if (typeof info.prompt === 'string') {
+          const nextP = info.prompt.trim();
+          unifiedPromptRef.current = nextP;
+          setUnifiedPrompt(nextP);
+        }
       })
       .catch((err) => {
         console.error('Unified local PTY initialization failed:', err);
@@ -1125,11 +1199,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const upd = pendingUpdate;
       pendingUpdate = null;
       if (!mounted || !upd) return;
+      if (finalizedUnifiedExecIdsRef.current.has(upd.execution_id)) return;
       setUnifiedPasswordHint(Boolean(upd.is_password_hint));
       setUnifiedWaitingForInput(Boolean(upd.waiting_for_input));
       setBlocks((prev) =>
         prev.map((b) =>
-          b.id === upd.execution_id && b.type === 'command_output'
+          b.id === upd.execution_id &&
+          b.type === 'command_output' &&
+          b.data.status === 'running' &&
+          !b.data.replHeader
             ? {
                 ...b,
                 data: {
@@ -1140,11 +1218,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             : b
         )
       );
-      scrollToBottom();
     };
 
     listen<UnifiedStreamUpdate>('unified-pty-stream', (ev) => {
       if (!mounted || ev.payload?.session_id !== session.id) return;
+      if (finalizedUnifiedExecIdsRef.current.has(ev.payload.execution_id)) return;
       pendingUpdate = ev.payload;
       if (rafId === null) {
         rafId = requestAnimationFrame(flushUnifiedStream);
@@ -1170,6 +1248,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
         if (top.hostname) setRemoteHostname(top.hostname);
         if (top.user) setRuntimeUser(top.user);
+        if (typeof top.prompt === 'string') {
+          const nextP = top.prompt.trim();
+          unifiedPromptRef.current = nextP;
+          setUnifiedPrompt(nextP);
+        }
         if (st.phase === 'idle' && top.host_key) {
           switchActiveHostHistory(top.host_key, st.active_depth || 0);
         }
@@ -1212,6 +1295,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           openId: (prev.openId || 0) + 1,
         }));
       } else {
+        setIsEnablingBlocks(false);
         setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
         setTimeout(() => {
           inputRef.current?.focus({ preventScroll: true });
@@ -1223,10 +1307,309 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       else fn();
     });
 
+    // Smart REPL session lifecycle (entered / exited / view mode switched / canvas transcript archived)
+    listen<UnifiedReplEvent>('unified-pty-repl', (ev) => {
+      if (!mounted || ev.payload?.session_id !== session.id) return;
+      const p = ev.payload;
+      if (!p.active) {
+        setReplSession(null);
+        return;
+      }
+      const isEntry = !replSessionRef.current;
+      if (isEntry) {
+        replHistoryRef.current = loadReplHistory(p.dialect);
+        replHistoryIndexRef.current = replHistoryRef.current.length;
+      }
+      setShellOfferPrompt(null);
+      setUnifiedWaitingForInput(false);
+      const nextReplState = {
+        dialect: p.dialect,
+        prompt: p.prompt || replSessionRef.current?.prompt || '',
+        activePrompt: p.prompt || replSessionRef.current?.activePrompt || '',
+        launchCommand: p.launch_command,
+        programKey: p.program_key,
+        mode: p.mode,
+        bannerVersion: p.banner_version,
+        outerExecId: p.outer_exec_id,
+        isShellFallback: p.is_shell_fallback,
+        inContinuation: replSessionRef.current?.inContinuation ?? false,
+        runningExecId: replSessionRef.current?.runningExecId ?? null,
+      };
+      replSessionRef.current = nextReplState;
+      setReplSession(nextReplState);
+      if (isEntry && p.outer_exec_id) {
+        markUnifiedExecFinalized(p.outer_exec_id);
+        // The launcher block keeps only the connection banner and becomes the REPL session header.
+        // If the REPL was launched externally (e.g. MCP `start_interactive_command`) without a
+        // frontend block yet, synthesize the launcher header block so banner & canvas history stay 1:1.
+        setBlocks((prev) => {
+          const hasOuter = prev.some(
+            (b) => b.id === p.outer_exec_id && b.type === 'command_output'
+          );
+          if (hasOuter) {
+            return prev.map((b) =>
+              b.id === p.outer_exec_id && b.type === 'command_output'
+                ? {
+                    ...b,
+                    data: {
+                      ...b.data,
+                      output: p.banner || '',
+                      replHeader: {
+                        dialect: p.dialect,
+                        version: p.banner_version || null,
+                        program: p.program_key,
+                      },
+                    },
+                  }
+                : b
+            );
+          }
+          const added: typeof prev = [];
+          if (p.launch_command) {
+            added.push({
+              id: `${p.outer_exec_id}-prompt`,
+              type: 'user_prompt',
+              timestamp: Date.now(),
+              data: {
+                promptText: p.launch_command,
+                promptPrefix: getFormattedPrompt(),
+                isAiIntent: false,
+              },
+            });
+          }
+          added.push({
+            id: p.outer_exec_id,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              command: p.launch_command || p.program_key,
+              output: p.banner || '',
+              status: 'running',
+              replHeader: {
+                dialect: p.dialect,
+                version: p.banner_version || null,
+                program: p.program_key,
+              },
+            },
+          });
+          return [...prev, ...added];
+        });
+
+        // If an AI-triggered command's launcher just entered a live Smart REPL (e.g. `docker exec -it ... mysql`),
+        // evaluate goal achievement immediately instead of waiting until the user manually exits the REPL!
+        const pendingAi = pendingAiOuterExecRef.current;
+        if (pendingAi && pendingAi.execId === p.outer_exec_id && !pendingAi.reviewedOnReplEntry) {
+          pendingAi.reviewedOnReplEntry = true;
+          const bannerClean = stripTerminalEscapes(p.banner || '', false).trim();
+          const replEntryOut = [
+            bannerClean,
+            p.prompt ? `[Active Interactive REPL: ${p.dialect} | Prompt: ${p.prompt}]` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+          if (activeCopilotExecReqRef.current) {
+            const reqId = activeCopilotExecReqRef.current;
+            activeCopilotExecReqRef.current = null;
+            window.dispatchEvent(
+              new CustomEvent('aiterminal-copilot-exec-state', {
+                detail: {
+                  executionReqId: reqId,
+                  phase: 'completed',
+                  exitCode: 0,
+                  durationMs: 0,
+                  outputPreview: replEntryOut.slice(0, 800),
+                },
+              })
+            );
+          }
+
+          triggerAiReviewRef.current(
+            replEntryOut || `Entered ${p.dialect} interactive REPL (${p.prompt || '>'})`,
+            pendingAi.command,
+            pendingAi.goal,
+            p.dialect
+          );
+        }
+      }
+      if (p.archived_transcript) {
+        setBlocks((prev) => [
+          ...prev,
+          {
+            id: `repl-canvas-archive-${Date.now()}`,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              output: p.archived_transcript,
+              status: 'info',
+              replArchive: true,
+              replDialect: p.dialect,
+            },
+          },
+        ]);
+      }
+      if (p.mode === 'blocks') {
+        setTimeout(() => {
+          inputRef.current?.focus({ preventScroll: true });
+          setIsInputFocused(true);
+        }, 30);
+      }
+      scrollToBottom(true);
+    }).then((fn) => {
+      if (mounted) unlisteners.push(fn);
+      else fn();
+    });
+
+    // Smart REPL statement lifecycle: mirrors Copilot / MCP statements as blocks and finalizes every block
+    listen<UnifiedReplStmtEvent>('unified-pty-repl-stmt', (ev) => {
+      if (!mounted || ev.payload?.session_id !== session.id) return;
+      const p = ev.payload;
+      if (p.phase === 'started') {
+        setReplSession((prev) => (prev ? { ...prev, runningExecId: p.exec_id } : prev));
+        if (p.origin !== 'user' && p.origin !== 'ai') {
+          setBlocks((prev) => {
+            if (prev.some((b) => b.id === p.exec_id)) return prev;
+            return [
+              ...prev,
+              {
+                id: `${p.exec_id}-prompt`,
+                type: 'user_prompt',
+                timestamp: Date.now(),
+                data: {
+                  promptText: p.statement,
+                  promptPrefix: p.prompt,
+                  isAiIntent: false,
+                  isAiExecutedCmd: true,
+                  replStatement: true,
+                  replDialect: replSessionRef.current?.dialect,
+                  replOrigin: p.origin,
+                },
+              },
+              {
+                id: p.exec_id,
+                type: 'command_output',
+                timestamp: Date.now(),
+                data: {
+                  output: '',
+                  status: 'running',
+                  command: p.statement,
+                  replStatement: true,
+                },
+              },
+            ];
+          });
+          scrollToBottom(true);
+        }
+        return;
+      }
+      const r = p.result;
+      markUnifiedExecFinalized(p.exec_id);
+      setReplSession((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          runningExecId: prev.runningExecId === p.exec_id ? null : prev.runningExecId,
+          inContinuation: Boolean(r?.continuation),
+          activePrompt: r?.prompt_after || prev.activePrompt,
+          prompt: r && !r.continuation && r.prompt_after ? r.prompt_after : prev.prompt,
+        };
+      });
+      if (r) {
+        if (p.origin !== 'user' && p.origin !== 'ai' && isAutoLogEnabled()) {
+          const originTag = p.origin === 'mcp' ? '[MCP]' : '[Copilot]';
+          const statusNote = r.cancelled ? ' (Cancelled)' : r.error_line ? ' (Error)' : '';
+          const promptPrefix = (p.prompt || '').trim();
+          const logText = `[${new Date().toLocaleTimeString()}] ${originTag} ${promptPrefix ? `${promptPrefix} ` : ''}${p.statement}${statusNote} (${r.duration_ms}ms)\n${r.stdout_plain || ''}\n`;
+          appendSessionLog(
+            session.id,
+            session.name || session.host || session.type,
+            session.host,
+            logText
+          ).catch(() => {});
+        }
+        setBlocks((prev) =>
+          prev.map((b) =>
+            b.id === p.exec_id && b.type === 'command_output'
+              ? {
+                  ...b,
+                  data: {
+                    ...b.data,
+                    output: r.stdout,
+                    status: r.cancelled ? 'cancelled' : r.error_line ? 'error' : 'success',
+                    executionTimeMs: r.duration_ms,
+                    replMeta: {
+                      rows: r.rows ?? null,
+                      elapsed: r.elapsed ?? null,
+                      errorLine: r.error_line ?? null,
+                      pagerPartial: r.pager_partial,
+                      continuation: r.continuation,
+                      dialect: r.dialect,
+                    },
+                  },
+                }
+              : b
+          )
+        );
+      }
+    }).then((fn) => {
+      if (mounted) unlisteners.push(fn);
+      else fn();
+    });
+
+    // Unverified POSIX shell prompt (e.g. after `telnet` login): offer one-click smart blocks
+    listen<UnifiedShellOfferEvent>('unified-pty-shell-offer', (ev) => {
+      if (!mounted || ev.payload?.session_id !== session.id) return;
+      setShellOfferPrompt(ev.payload.prompt || '');
+    }).then((fn) => {
+      if (mounted) unlisteners.push(fn);
+      else fn();
+    });
+
+    // Unsolicited background/detached PTY output while idle (e.g. GUI timeout errors, `&` jobs)
+    // or archived raw-shell transcript upon returning from raw terminal mode.
+    listen<UnifiedAsyncOutputEvent>('unified-pty-async-output', (ev) => {
+      if (!mounted || ev.payload?.session_id !== session.id) return;
+      const { block_id, output, is_archive } = ev.payload;
+      if (!block_id || !output || !output.trim()) return;
+      setBlocks((prev) => {
+        const idx = prev.findIndex((b) => b && b.id === block_id);
+        if (idx >= 0) {
+          const updated = [...prev];
+          updated[idx] = {
+            ...updated[idx],
+            data: {
+              ...updated[idx].data,
+              output,
+            },
+          };
+          return updated;
+        }
+        return [
+          ...prev,
+          {
+            id: block_id,
+            type: 'command_output',
+            timestamp: Date.now(),
+            data: {
+              output,
+              status: 'info',
+              isAsyncOutput: !is_archive,
+              rawShellArchive: Boolean(is_archive),
+            },
+          },
+        ];
+      });
+    }).then((fn) => {
+      if (mounted) unlisteners.push(fn);
+      else fn();
+    });
+
     listen<UnifiedSessionExitEvent>('unified-pty-exit', (ev) => {
       if (!mounted || ev.payload?.session_id !== session.id) return;
       setUnifiedActive(false);
       setUnifiedAltScreen({ active: false });
+      setReplSession(null);
+      setShellOfferPrompt(null);
       setUnifiedPasswordHint(false);
       setUnifiedWaitingForInput(false);
       setManualPasswordMask(false);
@@ -1278,7 +1661,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   // 2. Ctrl+E / Shift+End: Extend text selection to end of buffer
   useEffect(() => {
     const onGlobalKeyDown = (ev: KeyboardEvent) => {
-      if ((ev.ctrlKey || ev.metaKey) && (ev.key === 'c' || ev.key === 'C')) {
+      const isCtrlC =
+        (ev.ctrlKey || ev.metaKey) &&
+        !ev.altKey &&
+        (ev.key === 'c' || ev.key === 'C' || ev.code === 'KeyC');
+      if (isCtrlC) {
         const sel = window.getSelection()?.toString() || '';
         if (!sel && (aiBusyRef.current || hasPendingApprovalRef.current)) {
           ev.preventDefault();
@@ -1294,6 +1681,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 : block
             )
           );
+          return;
+        }
+        // Smart REPL: Ctrl+C targets the running statement only (handled before the launcher SIGINT path)
+        if (!sel && !unifiedAltScreenRef.current && replSessionRef.current) {
+          ev.preventDefault();
+          handleReplCtrlC();
           return;
         }
         // Pass Ctrl+C as SIGINT when no text is selected (skip when inside same-PTY Alt-Screen xterm, which forwards Ctrl+C natively)
@@ -1514,6 +1907,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Format standard terminal prompt (e.g. [root@v8-nginx ~]# or login prompt)
   const getFormattedPrompt = (cwdOverride?: string, hostOverride?: string): string => {
+    // Smart REPL in Blocks view: the live prompt is the REPL's own prompt (`mysql>`, `postgres=#`, `->`)
+    const replNow = replSessionRef.current;
+    if (replNow && replNow.mode === 'blocks') {
+      const p = (replNow.activePrompt || replNow.prompt || '>').trim();
+      return `${p} `;
+    }
     if (activeSubshellRef.current?.prompt) {
       const p = activeSubshellRef.current.prompt.trim();
       return p.endsWith(' ') ? p : `${p} `;
@@ -1573,6 +1972,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     const dirRaw = cwdOverride ?? currentCwd ?? '~';
     const user = runtimeUserRef.current || runtimeUser || session.user || (session.type === 'ssh' ? 'root' : 'user');
+
+    // Prefer the live native shell prompt captured from PS1/PROMPT (e.g. `<toptst:/u1/toptst>`,
+    // `[root@ks ~]`, `ubuntu@web:~$`, `(venv) ...`) so Smart Mode matches Native Terminal 1:1.
+    const nativePrompt = unifiedPromptRef.current || unifiedPrompt;
+    if (!cwdOverride && !hostOverride && nativePrompt) {
+      return `${nativePrompt.trim()} `;
+    }
 
     if (session.type === 'ssh' || unifiedNestingDepthRef.current > 0 || unifiedNestingDepth > 0) {
       const rawHn = (hostOverride || remoteHostnameRef.current || remoteHostname || '').trim();
@@ -2016,7 +2422,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (!isPagerActive || isInteractivePromptWaiting) return;
     const handlePagerKey = (e: KeyboardEvent) => {
       // Ctrl+C, single Q, or single C terminates switch pagination immediately
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'c' || e.key === 'C' || e.code === 'KeyC')) {
         const winSel = window.getSelection()?.toString() || '';
         if (winSel) {
           return;
@@ -2102,7 +2508,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     unifiedPtyActive &&
     !unifiedAltScreen.active &&
     !activeInteractiveSession &&
-    !activeSubshell;
+    !activeSubshell &&
+    // Smart REPL idle at its prompt: the input bar submits statements (blocks), not raw stdin
+    !(replSession && replSession.mode === 'blocks' && !replSession.runningExecId);
+  // Smart REPL idle at its prompt in Blocks view: statement entry, AI intent routing, history and approvals stay live
+  const isReplIdle = Boolean(
+    replSession && replSession.mode === 'blocks' && !replSession.runningExecId && !unifiedAltScreen.active
+  );
   const isUnifiedSecretInput =
     isUnifiedStdinPassthrough &&
     (unifiedPasswordHint ||
@@ -2114,12 +2526,69 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     (activeInteractiveSession || unifiedAltScreen.active
       ? true
       : isBusy &&
+        !isReplIdle &&
         !isSubshellPasswordPrompt &&
         !isInteractivePromptWaiting &&
         !isUnifiedStdinPassthrough &&
         !isPagerActive) ||
     loginPromptStage === 'authenticating' ||
     (isRemoteNotConnected && !isLoginPrompt);
+  const isInputDisabledRef = useRef<boolean>(false);
+  isInputDisabledRef.current = isInputDisabled;
+
+  // Push the user's explicit REPL view preferences (raw canvas programs) to the backend once
+  useEffect(() => {
+    invoke('unified_pty_set_repl_prefs', { canvasPrograms: getReplCanvasPrograms() }).catch(() => {});
+  }, []);
+
+  const hostViewPrefKey = useMemo(
+    () =>
+      buildHostViewPrefKey({
+        type: session.type,
+        user: runtimeUser || session.user,
+        host: session.host,
+        port: session.port,
+        id: session.id,
+      }),
+    [session.type, runtimeUser, session.user, session.host, session.port, session.id]
+  );
+
+  // User-initiated POSIX hook injection from Raw Terminal (e.g. after interactive login menu selection)
+  const handleEnableBlockStreamFromCanvas = useCallback(async () => {
+    if (isEnablingBlocks) return;
+    setIsEnablingBlocks(true);
+    setCanvasNotice(null);
+    try {
+      await invoke('unified_pty_inject_hook', { sessionId: session.id });
+      setHostViewPreference(hostViewPrefKey, 'blocks');
+    } catch (err) {
+      const msg = String(err || '');
+      if (msg.includes('LOGIN_MENU_ACTIVE')) {
+        setCanvasNotice(t('native_canvas_login_menu_pending'));
+      }
+    } finally {
+      setIsEnablingBlocks(false);
+    }
+  }, [hostViewPrefKey, isEnablingBlocks, session.id, t]);
+
+  // User-initiated Smart REPL view switch (the only place the per-program preference is written)
+  const switchReplView = useCallback(
+    (mode: 'blocks' | 'canvas') => {
+      const replNow = replSessionRef.current;
+      if (!replNow) return;
+      const next = setReplCanvasPreference(replNow.programKey, mode === 'canvas');
+      invoke('unified_pty_set_repl_prefs', { canvasPrograms: next }).catch(() => {});
+      invoke('unified_pty_repl_set_mode', { sessionId: session.id, mode }).catch(() => {});
+      if (mode === 'blocks') {
+        setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
+        setTimeout(() => {
+          inputRef.current?.focus({ preventScroll: true });
+          setIsInputFocused(true);
+        }, 30);
+      }
+    },
+    [session.id]
+  );
 
 
   const [activeTabCandidates, setActiveTabCandidates] = useState<string[]>([]);
@@ -2129,10 +2598,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const liveWillUseAi = useMemo(() => {
     const trimmedLive = input.trim();
     if (!isAgentActive || !trimmedLive) return false;
-    const activeSubCliLive = detectSubCliKind(
-      activeSubshellRef.current?.command || '',
-      activeSubshellRef.current?.prompt || ''
-    );
+    const activeSubCliLive = replSession
+      ? replDialectToSubCli(replSession.dialect)
+      : detectSubCliKind(
+          activeSubshellRef.current?.command || '',
+          activeSubshellRef.current?.prompt || ''
+        );
     const { skill: liveSkill } = resolveSlashSkillFromInput(trimmedLive, savedSkills);
     const explicitAiLive =
       /^[@\/]ai(?:\s|$)/i.test(trimmedLive) ||
@@ -2143,7 +2614,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (intentRouteOverride === 'force_ai') return true;
     if (intentRouteOverride === 'force_cli') return false;
     return isAiIntent(trimmedLive, session.type, isSwitch, activeSubCliLive);
-  }, [input, isAgentActive, savedSkills, pendingAttachments.length, intentRouteOverride, session.type, isSwitch]);
+  }, [input, isAgentActive, savedSkills, pendingAttachments.length, intentRouteOverride, session.type, isSwitch, replSession]);
 
   // Subscribe to Ghost Autocomplete source updates (shared history, custom snippets, imported packs)
   const [ghostSourcesVersion, setGhostSourcesVersion] = useState(0);
@@ -2238,6 +2709,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       isRemoteNotConnected ||
       Boolean(activeInteractiveSession) ||
       Boolean(activeSubCliKind) ||
+      Boolean(replSession) ||
       isImeComposing ||
       isHistoryBrowsing ||
       activeTabCandidates.length > 0 ||
@@ -2259,6 +2731,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     isRemoteNotConnected,
     activeInteractiveSession,
     activeSubCliKind,
+    replSession,
     isImeComposing,
     isHistoryBrowsing,
     activeTabCandidates.length,
@@ -2307,6 +2780,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       isRemoteNotConnected ||
       Boolean(activeInteractiveSession) ||
       Boolean(activeSubCliKind) ||
+      Boolean(replSession) ||
       isImeComposing ||
       loginPromptStage !== 'idle' ||
       isInteractivePasswordPrompt ||
@@ -2328,6 +2802,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     isRemoteNotConnected,
     activeInteractiveSession,
     activeSubCliKind,
+    replSession,
     isImeComposing,
     loginPromptStage,
     isInteractivePasswordPrompt,
@@ -2413,6 +2888,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return 'Linux / macOS (Bash/Zsh)';
     })();
 
+    // Smart REPL in the foreground: the AI must generate statements for that client, not host shell commands
+    if (replSession) {
+      const top = unifiedShellStack.length > 0 ? unifiedShellStack[unifiedShellStack.length - 1] : null;
+      const hostNote = top
+        ? `${top.user || runtimeUser || 'root'}@${top.hostname || remoteHostname || 'host'}`
+        : baseEnv;
+      const versionNote = replSession.bannerVersion ? `, Version: ${replSession.bannerVersion}` : '';
+      return `${replDialectLabel(replSession.dialect)} Interactive Session (Prompt: ${replSession.prompt || '>'}${versionNote}, dialect:${replSession.dialect}, Launched by: ${replSession.launchCommand}, Host: ${hostNote})`;
+    }
+
     // When nested inside another POSIX host/container via Unified Real PTY, report exact top-of-stack host & full chain
     if (unifiedNestingDepth > 0 && unifiedShellStack.length > 0) {
       const top = unifiedShellStack[unifiedShellStack.length - 1];
@@ -2454,51 +2939,67 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     } else {
       userScrolledUpRef.current = false;
     }
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
-    }
+    const snapToBottom = () => {
+      const el = scrollContainerRef.current;
+      if (!el || (!force && userScrolledUpRef.current)) return;
+      programmaticScrollUntilRef.current = performance.now() + 80;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    };
+    snapToBottom();
     requestAnimationFrame(() => {
-      if (scrollContainerRef.current && (!userScrolledUpRef.current || force)) {
-        scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
-      }
+      snapToBottom();
     });
     if (force) {
       setTimeout(() => {
-        if (scrollContainerRef.current) {
-          scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
-        }
+        snapToBottom();
       }, 35);
     }
   };
 
   // Auto-scroll when blocks change or content refreshes
   useEffect(() => {
-    scrollToBottom();
+    if (!userScrolledUpRef.current) {
+      scrollToBottom();
+    }
   }, [blocks]);
 
-  // Wheel listener: set userScrolledUpRef to true only when explicitly scrolling up
-  // Prevent DOM height expansion from falsely triggering scroll lock during high-frequency streaming
+  // Wheel listener: immediately lock auto-scroll on any upward scroll notch so high-frequency
+  // progress bars (`\r` updates) never fight or yank the viewport back to the bottom.
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY < 0) {
       userScrolledUpRef.current = true;
+      lastUserScrollUpAtRef.current = performance.now();
     } else if (e.deltaY > 0) {
-      if (scrollContainerRef.current) {
-        const { scrollTop, scrollHeight, clientHeight } = scrollContainerRef.current;
-        if (scrollHeight - (scrollTop + clientHeight) <= 60) {
+      const el = scrollContainerRef.current;
+      if (el) {
+        const distanceFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight);
+        if (distanceFromBottom <= 8) {
           userScrolledUpRef.current = false;
         }
       }
     }
   };
 
-  // Scroll listener: reset to false when scrolled near bottom (<=60px) to resume following latest line
+  // Scroll listener: catches scrollbar thumb drag / PageUp / touchpad upward scroll as well as
+  // wheel scrolling, and only resumes auto-follow once truly back at the bottom (<= 8px).
   const handleScroll = () => {
-    if (!scrollContainerRef.current) return;
-    const { scrollTop, scrollHeight, clientHeight } = scrollContainerRef.current;
-    const distanceFromBottom = scrollHeight - (scrollTop + clientHeight);
-    if (distanceFromBottom <= 60) {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const now = performance.now();
+    const curTop = el.scrollTop;
+    if (now < programmaticScrollUntilRef.current) {
+      lastScrollTopRef.current = curTop;
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - (curTop + el.clientHeight);
+    if (curTop < lastScrollTopRef.current - 1) {
+      userScrolledUpRef.current = true;
+      lastUserScrollUpAtRef.current = now;
+    } else if (distanceFromBottom <= 8 && now - lastUserScrollUpAtRef.current > 250) {
       userScrolledUpRef.current = false;
     }
+    lastScrollTopRef.current = curTop;
   };
 
   // Auto-scroll terminal to bottom when Tab completion popover opens to prevent occlusion
@@ -2976,7 +3477,25 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   // Manually cancel running command via SIGINT so processes output summary before exit
+  // Smart REPL Ctrl+C: cancel only the running statement / unfinished continuation buffer; at an idle
+  // REPL prompt it merely clears the local input (never kills `redis-cli` / `sqlite3` by accident).
+  const handleReplCtrlC = (): boolean => {
+    const repl = replSessionRef.current;
+    if (!repl) return false;
+    if (repl.runningExecId || repl.inContinuation) {
+      invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(() => {});
+    } else {
+      setInput('');
+    }
+    return true;
+  };
+
   const handleCancelExecution = async (blockId: string) => {
+    // Stop buttons on Smart REPL statement blocks cancel that statement only
+    if (replSessionRef.current && blockId && blockId !== replSessionRef.current.outerExecId) {
+      invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(() => {});
+      return;
+    }
     batchAbortRef.current = true;
     setIsSubshellPasswordPrompt(false);
     setSubshellPasswordPromptLabel('');
@@ -3396,10 +3915,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         let res: any = null;
 
         if (!isSwitch) {
+          const connectPrefKey = buildHostViewPrefKey({
+            type: 'ssh',
+            user: remoteSession.user || session.user,
+            host: remoteSession.host || session.host,
+            port: remoteSession.port || session.port,
+            id: session.id,
+          });
+          const savedHostPref = getHostViewPreference(connectPrefKey);
           const uInfo = await invoke<UnifiedSessionInfo>('unified_pty_open_ssh', {
             session: remoteSession,
             cols: calculateTermCols(),
             rows: calculateTermRows(),
+            preferBlockStreamAfterMenu: savedHostPref === 'blocks',
           });
           if (!uInfo.is_switch) {
             usedUnifiedSsh = true;
@@ -3413,6 +3941,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
             if (uInfo.os_name) {
               setUnifiedOsName(uInfo.os_name);
+            }
+            if (typeof uInfo.prompt === 'string') {
+              const nextP = uInfo.prompt.trim();
+              unifiedPromptRef.current = nextP;
+              setUnifiedPrompt(nextP);
             }
             res = {
               hostname: uInfo.hostname,
@@ -3749,10 +4282,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         let res: any = null;
 
         if (!isSwitch) {
+          const connectPrefKey = buildHostViewPrefKey({
+            type: 'ssh',
+            user: remoteSession.user || session.user,
+            host: remoteSession.host || session.host,
+            port: remoteSession.port || session.port,
+            id: session.id,
+          });
+          const savedHostPref = getHostViewPreference(connectPrefKey);
           const uInfo = await invoke<UnifiedSessionInfo>('unified_pty_open_ssh', {
             session: remoteSession,
             cols: calculateTermCols(),
             rows: calculateTermRows(),
+            preferBlockStreamAfterMenu: savedHostPref === 'blocks',
           });
           if (!uInfo.is_switch) {
             usedUnifiedSsh = true;
@@ -3766,6 +4308,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
             if (uInfo.os_name) {
               setUnifiedOsName(uInfo.os_name);
+            }
+            if (typeof uInfo.prompt === 'string') {
+              const nextP = uInfo.prompt.trim();
+              unifiedPromptRef.current = nextP;
+              setUnifiedPrompt(nextP);
             }
             res = {
               hostname: uInfo.hostname,
@@ -3919,15 +4466,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   // Cache the exact measured xterm.js canvas (cols, rows) for the current viewport size so
   // Block Mode and UnifiedAltScreenCanvas agree to the single cell (preventing ConPTY resize repaints).
   const measuredCanvasSizeRef = useRef<{ cols: number; rows: number; w: number; h: number } | null>(null);
-  const handleCanvasSizeMeasured = useCallback((cols: number, rows: number) => {
-    const el = scrollContainerRef.current;
-    const parent = el?.parentElement;
-    const w = (el && el.clientWidth > 0 ? el.clientWidth : parent?.clientWidth) || 0;
-    const h = (el && el.clientHeight > 0 ? el.clientHeight : parent?.clientHeight) || 0;
-    if (cols >= 20 && rows >= 5 && w > 120 && h > 80) {
-      measuredCanvasSizeRef.current = { cols, rows, w, h };
-    }
-  }, []);
+  const handleCanvasSizeMeasured = useCallback(
+    (cols: number, rows: number, widthPx?: number, heightPx?: number) => {
+      const el = scrollContainerRef.current;
+      const parent = el?.parentElement;
+      // When UnifiedAltScreenCanvas is active, `scrollContainerRef` is `hidden` (`clientHeight === 0`)
+      // and `parent` includes the 28px bottom status bar; prefer the exact `flex-1` canvas wrapper dimensions.
+      const w = widthPx && widthPx > 120 ? widthPx : (el && el.clientWidth > 0 ? el.clientWidth : parent?.clientWidth) || 0;
+      const h =
+        heightPx && heightPx > 80
+          ? heightPx
+          : (el && el.clientHeight > 0 ? el.clientHeight : parent?.clientHeight ? parent.clientHeight - 28 : 0) || 0;
+      if (cols >= 20 && rows >= 5 && w > 120 && h > 80) {
+        measuredCanvasSizeRef.current = { cols, rows, w, h };
+      }
+    },
+    []
+  );
 
   const calculateTermCols = (): number => {
     if (scrollContainerRef.current) {
@@ -3960,15 +4515,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (cached && ch > 0 && Math.abs(cw - cached.w) <= 18 && Math.abs(ch - cached.h) <= 18) {
         return cached.rows;
       }
-      const style = window.getComputedStyle(scrollContainerRef.current);
-      const padTop = parseFloat(style.paddingTop || '12') || 12;
-      const padBottom = parseFloat(style.paddingBottom || '12') || 12;
-      // Reserve UnifiedAltScreenCanvas header bar (28px) + 1 safety row so primary-buffer TUIs
-      // (e.g. `top`) never launch taller than the canvas viewport and overflow duplicate lines into scrollback.
-      const heightPx = ch - padTop - padBottom - 28;
+      // Match UnifiedAltScreenCanvas vertical padding (`h-7` 28px header + `py-1` 8px) so
+      // entering raw canvas agrees with FitAddon rows from frame 1 without a mount-time resize.
+      const heightPx = ch - 8 - 28;
       if (heightPx > 80) {
         const { lineH } = measureMonoGlyphMetrics();
-        const rows = Math.floor(heightPx / lineH) - 1;
+        const rows = Math.floor(heightPx / lineH);
         return Math.max(18, Math.min(100, rows));
       }
     }
@@ -4121,17 +4673,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     const effectivePrompt = activeSubshellRef.current?.prompt || remoteHostname;
     if (effectivePrompt) {
-      parts.push(`设备提示符 / 主机: ${effectivePrompt}`);
+      parts.push(`${t('ai_ctx_device_prompt')}: ${effectivePrompt}`);
     }
     if (currentCwd && currentCwd !== '~') {
-      parts.push(`当前工作目录: ${currentCwd}`);
+      parts.push(`${t('ai_ctx_cwd')}: ${currentCwd}`);
+    }
+    if (replSession) {
+      parts.push(
+        `${t('ai_ctx_repl_session')}: ${replDialectLabel(replSession.dialect)} (${replSession.activePrompt || replSession.prompt}) · ${replSession.launchCommand}`
+      );
     }
 
     if (bufferReaderRef.current) {
       try {
         const bufText = bufferReaderRef.current();
         if (bufText && bufText.trim()) {
-          parts.push(`[当前终端屏幕显示内容]:\n${bufText.trim()}`);
+          parts.push(`[${t('ai_ctx_screen')}]:\n${bufText.trim()}`);
         }
       } catch {}
     }
@@ -4143,10 +4700,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       .slice(-16);
 
     let pendingPrompt = '';
+    let pendingPrefix = '';
     for (const b of relevantBlocks) {
       if (b.type === 'user_prompt') {
         if (!b.data.isWelcome && !b.data.isAiIntent) {
           pendingPrompt = b.data.promptText || '';
+          pendingPrefix = b.data.replStatement ? (b.data.promptPrefix || '').trim() : '';
         }
       } else if (b.type === 'command_output') {
         const cmd = b.data.command || pendingPrompt;
@@ -4156,18 +4715,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           ? `${rawOut.slice(0, 600)}\n...[output truncated]...\n${rawOut.slice(-500)}`
           : rawOut;
         if (cmd || displayOut) {
-          recentHistory.push(`$ ${cmd}\n${displayOut || '(no output)'}`);
+          recentHistory.push(`${pendingPrefix || '$'} ${cmd}\n${displayOut || '(no output)'}`);
         }
         pendingPrompt = '';
+        pendingPrefix = '';
       }
     }
 
     if (recentHistory.length > 0) {
-      parts.push(`[近期终端执行的命令与输出记录]:\n${recentHistory.join('\n\n')}`);
+      parts.push(`[${t('ai_ctx_recent')}]:\n${recentHistory.join('\n\n')}`);
     }
 
     return parts.join('\n\n');
-  }, [remoteHostname, currentCwd, blocks]);
+  }, [remoteHostname, currentCwd, blocks, replSession, t]);
 
   // Publish live terminal context snapshot for the AI Copilot Drawer & multi-pane diffing (debounced to avoid 60fps parent re-renders)
   useEffect(() => {
@@ -4363,6 +4923,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         seenCopilotMirrorStepsRef.current.add(payload.step_id);
       }
 
+      const isMcpOrigin = Boolean(payload.explanation?.startsWith('[MCP:'));
+      if (isAutoLogEnabled()) {
+        const originTag = isMcpOrigin ? '[MCP]' : '[Copilot]';
+        const logText = `[${new Date().toLocaleTimeString()}] ${originTag} $ ${payload.command} (Exit: ${payload.exit_code}, ${payload.duration_ms}ms)\n${payload.output || ''}\n`;
+        appendSessionLog(
+          session.id,
+          session.name || session.host || session.type,
+          session.host,
+          logText
+        ).catch(() => {});
+      }
+
       const blockId = `copilot-mirror-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       setBlocks((prev) => [
         ...prev,
@@ -4372,7 +4944,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           timestamp: Date.now(),
           data: {
             promptText: payload.command,
-            promptPrefix: `[${t('copilot_cmd_mirror_tag')}] $ `,
+            promptPrefix: `[${isMcpOrigin ? t('repl_origin_mcp') : t('copilot_cmd_mirror_tag')}] $ `,
             isAiIntent: false,
           },
         },
@@ -4407,7 +4979,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   }, [session.id, session.type, t]);
 
   // Unified trigger for AI execution review (with incremental SSE streaming preview)
-  const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string) => {
+  const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string, dialect?: string) => {
     setIsAiReviewing(true);
     setLiveReviewPreview(null);
     const reviewToken = ++aiOperationTokenRef.current;
@@ -4465,6 +5037,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         systemPrompt: aiConfig.systemPrompt ? aiConfig.systemPrompt.trim() : null,
         environment: getEnvironmentDescription(),
         language: lang,
+        dialect: dialect || replSessionRef.current?.dialect || null,
       });
 
       if (reviewToken !== aiOperationTokenRef.current) return;
@@ -4503,6 +5076,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       scrollToBottom(true);
     }
   };
+  triggerAiReviewRef.current = triggerAiReview;
 
   // Subshell exit handler
   const handleSubshellExit = () => {
@@ -4622,6 +5196,126 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
    * @param goal Corresponding goal
    * @param isAiTriggered Whether triggered by AI (false for manual commands, skips review)
    */
+  // Executes one submission inside the active Smart REPL session as its own statement block.
+  // `origin` = 'user' (input bar / broadcast) or 'ai' (approved AI plan); Copilot / MCP statements arrive
+  // through `unified-pty-repl-stmt` and are mirrored by the event listener instead.
+  const executeReplStatement = async (
+    stmt: string,
+    goal: string,
+    isAiTriggered: boolean,
+    origin: 'user' | 'ai' = 'user'
+  ): Promise<ReplStatementResult | null> => {
+    const replNow = replSessionRef.current;
+    if (!replNow) return null;
+    const execId = `repl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const promptPrefix = (replNow.activePrompt || replNow.prompt || '>').trim();
+    setReplSession((prev) => (prev ? { ...prev, runningExecId: execId } : prev));
+    setBlocks((prev) => [
+      ...prev,
+      {
+        id: `${execId}-prompt`,
+        type: 'user_prompt',
+        timestamp: Date.now(),
+        data: {
+          promptText: stmt,
+          promptPrefix: `${promptPrefix} `,
+          isAiIntent: false,
+          isAiExecutedCmd: isAiTriggered,
+          replStatement: true,
+          replDialect: replNow.dialect,
+        },
+      },
+      {
+        id: execId,
+        type: 'command_output',
+        timestamp: Date.now(),
+        data: {
+          output: '',
+          status: 'running',
+          command: stmt,
+          replStatement: true,
+        },
+      },
+    ]);
+    if (stmt.trim()) {
+      replHistoryRef.current = recordReplHistory(replNow.dialect, stmt);
+      replHistoryIndexRef.current = replHistoryRef.current.length;
+    }
+    scrollToBottom(true);
+    try {
+      const res = await invoke<ReplStatementResult>('unified_pty_repl_execute', {
+        sessionId: session.id,
+        executionId: execId,
+        statement: stmt,
+        origin,
+      });
+      setBlocks((prev) =>
+        prev.map((b) =>
+          b.id === execId && b.type === 'command_output'
+            ? {
+                ...b,
+                data: {
+                  ...b.data,
+                  output: res.stdout,
+                  status: res.cancelled ? 'cancelled' : res.error_line ? 'error' : 'success',
+                  executionTimeMs: res.duration_ms,
+                  replMeta: {
+                    rows: res.rows ?? null,
+                    elapsed: res.elapsed ?? null,
+                    errorLine: res.error_line ?? null,
+                    pagerPartial: res.pager_partial,
+                    continuation: res.continuation,
+                    dialect: res.dialect,
+                  },
+                },
+              }
+            : b
+        )
+      );
+      setReplSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              runningExecId: prev.runningExecId === execId ? null : prev.runningExecId,
+              inContinuation: res.continuation,
+              activePrompt: res.prompt_after || prev.activePrompt,
+              prompt: !res.continuation && res.prompt_after ? res.prompt_after : prev.prompt,
+            }
+          : prev
+      );
+      if (isAutoLogEnabled()) {
+        const logText = `[${new Date().toLocaleTimeString()}] ${promptPrefix} ${stmt}\n${res.stdout_plain}\n`;
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+      }
+      if (
+        isAiTriggered &&
+        isAgentActive &&
+        (autoReview || aiConfig.agentMode) &&
+        !res.continuation &&
+        !res.cancelled
+      ) {
+        await triggerAiReview(res.stdout_plain, stmt, goal, replNow.dialect);
+      }
+      return res;
+    } catch (err) {
+      setBlocks((prev) =>
+        prev.map((b) =>
+          b.id === execId && b.type === 'command_output'
+            ? { ...b, data: { ...b.data, output: String(err), status: 'error' } }
+            : b
+        )
+      );
+      setReplSession((prev) => (prev ? { ...prev, runningExecId: null } : prev));
+      return null;
+    } finally {
+      requestAnimationFrame(() => {
+        scrollToBottom(true);
+        inputRef.current?.focus({ preventScroll: true });
+        setIsInputFocused(true);
+      });
+    }
+  };
+
   const executeCommand = async (
     command: string,
     goal: string,
@@ -4857,6 +5551,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (info.os_name) {
           setUnifiedOsName(info.os_name);
         }
+        if (typeof info.prompt === 'string') {
+          const nextP = info.prompt.trim();
+          unifiedPromptRef.current = nextP;
+          setUnifiedPrompt(nextP);
+        }
         useUnifiedPty = true;
       } catch {
         setUnifiedActive(false);
@@ -4908,6 +5607,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setUnifiedPasswordHint(false);
       setUnifiedWaitingForInput(false);
       setManualPasswordMask(false);
+      if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode)) {
+        pendingAiOuterExecRef.current = {
+          execId: outputBlockId,
+          command,
+          goal: goal || command,
+          reviewedOnReplEntry: false,
+        };
+      }
     }
     // Avoid flashing the waiting badge on quick commands; show only when execution takes >750ms
     const pendingTimer = setTimeout(() => {
@@ -4925,6 +5632,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         host_key?: string;
         nesting_depth?: number;
         used_interactive_canvas?: boolean;
+        prompt?: string;
       } = useUnifiedPty
         ? await invoke<UnifiedCommandResult>('unified_pty_run_command', {
             sessionId: session.id,
@@ -4941,6 +5649,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             termCols: calculateTermCols(),
             isAiTriggered: !!isAiTriggered,
           });
+      if (useUnifiedPty) {
+        markUnifiedExecFinalized(outputBlockId);
+      }
 
       // Sync updated working directory, remote hostname, active shell user, OS, nesting depth, and per-host history
       const resDepth = typeof res.nesting_depth === 'number' ? res.nesting_depth : unifiedNestingDepthRef.current;
@@ -4960,6 +5671,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       if (res.os_name) {
         setUnifiedOsName(res.os_name);
+      }
+      if (typeof res.prompt === 'string') {
+        const nextP = res.prompt.trim();
+        unifiedPromptRef.current = nextP;
+        setUnifiedPrompt(nextP);
       }
       if (typeof res.nesting_depth === 'number') {
         unifiedNestingDepthRef.current = res.nesting_depth;
@@ -5091,8 +5807,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
 
       // Suppress empty output blocks on commands with no stdout/stderr (e.g. cd, mkdir, grep/pgrep with 0 matches)
-      // while preserving legacy SSH disconnect notices (exit code 255).
-      const isSilentEmptyOutput = !cleanOutput.trim() && (useUnifiedPty || res.exit_code !== 255);
+      // while preserving legacy SSH disconnect notices (exit code 255) AND full-screen TUI exit summary cards (`top`/`vim`).
+      const hasTuiSummaryCard =
+        Boolean(res.used_interactive_canvas) && Boolean(lastCanvasFrameRef.current.trim());
+      const isSilentEmptyOutput =
+        !cleanOutput.trim() && !hasTuiSummaryCard && (useUnifiedPty || res.exit_code !== 255);
 
       if (isSilentEmptyOutput) {
         if (isAutoLogEnabled()) {
@@ -5164,10 +5883,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       });
 
       // Update command output result
+      const canvasLastFrame = lastCanvasFrameRef.current;
+      lastCanvasFrameRef.current = '';
       setBlocks((prev) =>
         prev.map((b) => {
           if (b.id !== outputBlockId) return b;
           if (b.data.status === 'cancelled') return b;
+          // Full-screen TUI exit summary card (program, duration, exit code, last visible frame)
+          const tuiSummary =
+            res.used_interactive_canvas && !b.data.replHeader && canvasLastFrame.trim()
+              ? {
+                  program: (command.trim().split(/\s+/)[0] || '').replace(/^.*[\\/]/, ''),
+                  durationMs: res.duration_ms,
+                  exitCode: effectiveExitCode,
+                  lastFrame: canvasLastFrame,
+                }
+              : undefined;
           return {
             ...b,
             data: {
@@ -5176,7 +5907,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               status: effectiveExitCode === 0 ? 'success' : 'error',
               exitCode: effectiveExitCode,
               durationMs: res.duration_ms,
-              quickFix,
+              quickFix: b.data.replHeader ? undefined : quickFix,
+              ...(tuiSummary ? { tuiSummary } : {}),
             },
           };
         })
@@ -5215,8 +5947,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
 
       // AI review triggered for AI tasks or automated troubleshooting
-      // Standard shell commands do not trigger AI review
-      if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode)) {
+      // Standard shell commands do not trigger AI review. Skip if already reviewed immediately upon entering Smart REPL.
+      const alreadyReviewedOnReplEntry =
+        pendingAiOuterExecRef.current?.execId === outputBlockId &&
+        pendingAiOuterExecRef.current.reviewedOnReplEntry;
+      if (pendingAiOuterExecRef.current?.execId === outputBlockId) {
+        pendingAiOuterExecRef.current = null;
+      }
+      if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode) && !alreadyReviewedOnReplEntry) {
         await triggerAiReview(cleanOutput, command, goal);
       }
     } catch (cmdErr) {
@@ -5282,6 +6020,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         );
       }
     } finally {
+      if (useUnifiedPty) {
+        markUnifiedExecFinalized(outputBlockId);
+      }
       clearTimeout(pendingTimer);
       setShowPendingBar(false);
       setIsExecuting(false);
@@ -5290,6 +6031,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setUnifiedWaitingForInput(false);
       setManualPasswordMask(false);
       setUnifiedAltScreen({ active: false });
+      setReplSession(null);
+      setShellOfferPrompt(null);
+      if (pendingAiOuterExecRef.current?.execId === outputBlockId) {
+        pendingAiOuterExecRef.current = null;
+      }
       runningExecutionIdRef.current = null;
       requestAnimationFrame(() => {
         scrollToBottom(true);
@@ -5302,6 +6048,41 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   // Submit input (supports custom text and force AI trigger)
   const handleSubmit = async (overrideText?: string, forceAi?: boolean) => {
     if (isInputDisabled) return;
+
+    // Smart REPL idle at its prompt: statements become their own blocks; natural language goes to the AI
+    // (which generates statements for this client); everything else is sent verbatim (never rewritten).
+    if (isReplIdle && replSessionRef.current) {
+      const replNow = replSessionRef.current;
+      const rawRepl = overrideText !== undefined ? overrideText : input;
+      const trimmedRepl = rawRepl.trim();
+      const { skill: replSkill } = resolveSlashSkillFromInput(trimmedRepl, savedSkills);
+      const explicitReplAi =
+        /^[@\/]ai(?:\s|$)/i.test(trimmedRepl) ||
+        /^\?\s+/i.test(trimmedRepl) ||
+        Boolean(replSkill) ||
+        (isAgentActive && pendingAttachments.length > 0);
+      const routeOverride = intentRouteOverride;
+      const wantsAi =
+        Boolean(trimmedRepl) &&
+        !replNow.inContinuation &&
+        (forceAi ||
+          explicitReplAi ||
+          (isAgentActive && routeOverride === 'force_ai') ||
+          (isAgentActive &&
+            routeOverride !== 'force_cli' &&
+            isAiIntent(trimmedRepl, session.type, isSwitch, replDialectToSubCli(replNow.dialect))));
+      if (!wantsAi) {
+        if (routeOverride !== 'auto') setIntentRouteOverride('auto');
+        setInput('');
+        if (inputRef.current && inputRef.current.tagName === 'TEXTAREA') {
+          inputRef.current.style.height = 'auto';
+        }
+        await executeReplStatement(rawRepl.replace(/\s+$/, ''), trimmedRepl, false, 'user');
+        return;
+      }
+      // AI intent: continue through the standard AI plan flow (environment is REPL-aware)
+      forceAi = true;
+    }
 
     // Unified Real PTY live Stdin Passthrough: forward input straight to the running PTY process
     // (real PTY handles echo on/off natively so passwords stay secret and read/scripts never deadlock!)
@@ -6190,10 +6971,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     );
 
     // Support @ai /ai, ?, /slash-skills, pending multimodal attachments, and deterministic route override
-    const activeSubCliKind = detectSubCliKind(
-      activeSubshellRef.current?.command || '',
-      activeSubshellRef.current?.prompt || ''
-    );
+    const activeSubCliKind = replSessionRef.current
+      ? replDialectToSubCli(replSessionRef.current.dialect)
+      : detectSubCliKind(
+          activeSubshellRef.current?.command || '',
+          activeSubshellRef.current?.prompt || ''
+        );
     const isExplicitAi = /^[@\/]ai(?:\s|$)/i.test(raw) || /^\?\s+/i.test(raw) || Boolean(matchedSkill) || (isAgentActive && pendingAttachments.length > 0);
     const isNaturalQuestion = isAgentActive && isAiIntent(raw, session.type, isSwitch, activeSubCliKind);
     const isAi =
@@ -6571,8 +7354,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             type: 'command_output',
             timestamp: Date.now(),
             data: {
-              command: 'AI Interaction Failed',
-              output: `LLM Call Error: ${err}. Please check your API configuration in settings.`,
+              command: t('ai_interaction_failed'),
+              output: t('ai_interaction_failed_detail').replace('{error}', String(err)),
               status: 'error',
             },
           },
@@ -6600,7 +7383,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const broadcastHandlerRef = useRef<(cmdToRun: string) => void>(() => {});
   broadcastHandlerRef.current = (cmdToRun: string) => {
     const trimmed = cmdToRun.trim();
-    if (!trimmed || isInputDisabled) return;
+    if (!trimmed) return;
+    // Smart REPL idle: pinned snippets / broadcast commands run as REPL statements
+    if (replSessionRef.current && !replSessionRef.current.runningExecId) {
+      executeReplStatement(trimmed, trimmed, false, 'user');
+      return;
+    }
+    // Full-screen TUI active: never type commands blindly into it; tell the user in the Canvas AI Dock
+    if (unifiedAltScreenRef.current) {
+      setCanvasNotice(t('canvas_broadcast_blocked'));
+      return;
+    }
+    if (isInputDisabled) return;
 
     if (historyRef.current[historyRef.current.length - 1] !== trimmed) {
       historyRef.current.push(trimmed);
@@ -6644,7 +7438,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const customEv = e as CustomEvent<{ targetSessionId?: string; command?: string }>;
       if (customEv.detail?.command !== undefined) {
         if (!customEv.detail.targetSessionId || customEv.detail.targetSessionId === session.id) {
-          if (isInputDisabled) return;
+          // Read the live value through a ref (this listener is registered once per session)
+          if (isInputDisabledRef.current) return;
           setInput(customEv.detail.command);
           inputRef.current?.focus({ preventScroll: true });
     setIsInputFocused(true);
@@ -7071,7 +7866,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   // Keyboard shortcuts handling
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     if (isInputDisabled) {
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'c' || e.key === 'C' || e.code === 'KeyC')) {
         return;
       }
       e.preventDefault();
@@ -7330,6 +8125,27 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         e.preventDefault();
         return;
       }
+      if (isReplIdle && replSessionRef.current) {
+        // Smart REPL: dialect keyword / identifier completion (never host-shell file completion)
+        e.preventDefault();
+        const cands = replCompletionCandidates(input, replSessionRef.current.dialect, replHistoryRef.current);
+        if (cands.length > 0) {
+          const m = input.match(/([\\.\w$@-]*)$/);
+          const token = m ? m[1] : '';
+          let fill = cands[0];
+          if (cands.length > 1) {
+            let prefix = cands[0];
+            for (const c of cands) {
+              let i = 0;
+              while (i < prefix.length && i < c.length && prefix[i].toLowerCase() === c[i].toLowerCase()) i++;
+              prefix = prefix.slice(0, i);
+            }
+            fill = prefix.length > token.length ? prefix : token;
+          }
+          setInput(input.slice(0, input.length - token.length) + fill);
+        }
+        return;
+      }
       handleTabPress(e);
       return;
     }
@@ -7387,6 +8203,38 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (isUnifiedStdinPassthrough) {
         return;
       }
+      if (isReplIdle) {
+        // Smart REPL: per-dialect statement history (allow normal multiline cursor movement if not on first line)
+        const el = inputRef.current;
+        if (el && input.includes('\n')) {
+          const caret = el.selectionStart ?? 0;
+          if (input.slice(0, caret).includes('\n')) {
+            return;
+          }
+        }
+        e.preventDefault();
+        const hist = replHistoryRef.current;
+        if (hist.length === 0) return;
+        if (replHistoryIndexRef.current < 0 || replHistoryIndexRef.current > hist.length) {
+          replHistoryIndexRef.current = hist.length;
+        }
+        if (replHistoryIndexRef.current === hist.length) {
+          draftInputRef.current = input;
+        }
+        replHistoryIndexRef.current = Math.max(0, replHistoryIndexRef.current - 1);
+        const nextStmt = hist[replHistoryIndexRef.current] || '';
+        setInput(nextStmt);
+        setTimeout(() => {
+          if (inputRef.current) {
+            inputRef.current.setSelectionRange(nextStmt.length, nextStmt.length);
+            if (inputRef.current.tagName === 'TEXTAREA') {
+              inputRef.current.style.height = 'auto';
+              inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 192)}px`;
+            }
+          }
+        }, 0);
+        return;
+      }
       e.preventDefault();
       setActiveTabCandidates([]);
       const total = historyRef.current.length;
@@ -7417,6 +8265,36 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (isUnifiedStdinPassthrough) {
         return;
       }
+      if (isReplIdle) {
+        const el = inputRef.current;
+        if (el && input.includes('\n')) {
+          const caret = el.selectionEnd ?? input.length;
+          if (input.slice(caret).includes('\n')) {
+            return;
+          }
+        }
+        e.preventDefault();
+        const hist = replHistoryRef.current;
+        let nextStmt = '';
+        if (replHistoryIndexRef.current >= 0 && replHistoryIndexRef.current < hist.length - 1) {
+          replHistoryIndexRef.current += 1;
+          nextStmt = hist[replHistoryIndexRef.current] || '';
+        } else {
+          replHistoryIndexRef.current = hist.length;
+          nextStmt = draftInputRef.current || '';
+        }
+        setInput(nextStmt);
+        setTimeout(() => {
+          if (inputRef.current) {
+            inputRef.current.setSelectionRange(nextStmt.length, nextStmt.length);
+            if (inputRef.current.tagName === 'TEXTAREA') {
+              inputRef.current.style.height = 'auto';
+              inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 192)}px`;
+            }
+          }
+        }, 0);
+        return;
+      }
       e.preventDefault();
       setActiveTabCandidates([]);
       const total = historyRef.current.length;
@@ -7442,7 +8320,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           inputRef.current?.setSelectionRange(restored.length, restored.length);
         }, 0);
       }
-    } else if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
+    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'c' || e.key === 'C' || e.code === 'KeyC')) {
       // If there is any active text selection in terminal window or in input textarea,
       // allow native clipboard copy to take effect without sending SIGINT or clearing input!
       const winSel = window.getSelection()?.toString() || '';
@@ -7490,15 +8368,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         scrollToBottom(true);
         return;
       }
+      if (replSessionRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleReplCtrlC();
+        return;
+      }
       if (
         isExecuting ||
+        isUnifiedStdinPassthrough ||
         isSubshellPasswordPrompt ||
         Boolean(subshellConfirmPrompt) ||
         isInteractivePromptWaiting ||
         Boolean(currentSubshellCmdRef.current)
       ) {
         const cancelId = runningExecutionIdRef.current || activeSubshellRef.current?.id || '';
-        if (cancelId) {
+        if (cancelId || (isUnifiedStdinPassthrough && unifiedPtyActiveRef.current)) {
           e.preventDefault();
           e.stopPropagation();
           handleCancelExecution(cancelId);
@@ -7525,7 +8410,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         scrollToBottom(true);
       }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'd' || e.key === 'D')) {
-      if (!input && isUnifiedStdinPassthrough) {
+      if (!input && (isUnifiedStdinPassthrough || isReplIdle)) {
         e.preventDefault();
         e.stopPropagation();
         invoke('unified_pty_write_stdin', { sessionId: session.id, data: '\x04' }).catch(() => {});
@@ -7605,6 +8490,53 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       );
     }
 
+    // Smart REPL session in the foreground (Blocks or Canvas view): run the approved statement through the
+    // serialized REPL engine so it gets its own block, real output, AI review and result feedback.
+    if (unifiedPtyActiveRef.current && replSessionRef.current) {
+      const startedAt = Date.now();
+      executeReplStatement(cmd, goal, true, 'ai')
+        .then((res) => {
+          if (copilotMeta) {
+            activeCopilotExecReqRef.current = null;
+            window.dispatchEvent(
+              new CustomEvent('aiterminal-copilot-exec-state', {
+                detail: {
+                  executionReqId: copilotMeta.executionReqId,
+                  blockId,
+                  phase: 'completed',
+                  exitCode: !res ? 1 : res.cancelled ? 130 : res.error_line ? 1 : 0,
+                  durationMs: res?.duration_ms ?? Date.now() - startedAt,
+                },
+              })
+            );
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    // Full-screen TUI (vim / top / less ...) in the foreground: never type a command blindly into it.
+    // Host diagnostics should go through the Copilot `host_shell` target; key sequences via the Canvas AI Dock.
+    if (unifiedPtyActiveRef.current && unifiedAltScreenRef.current) {
+      setBlocks((prev) =>
+        prev.map((b) =>
+          b.id === blockId
+            ? { ...b, data: { ...b.data, status: 'rejected', blockedReason: t('ai_cmd_blocked_tui') } }
+            : b
+        )
+      );
+      setCanvasNotice(t('ai_cmd_blocked_tui'));
+      if (copilotMeta) {
+        activeCopilotExecReqRef.current = null;
+        window.dispatchEvent(
+          new CustomEvent('aiterminal-copilot-exec-state', {
+            detail: { executionReqId: copilotMeta.executionReqId, blockId, phase: 'rejected' },
+          })
+        );
+      }
+      return;
+    }
+
     // If the Unified Real PTY is currently inside a foreground interactive REPL/NativeCanvas
     // (`mysql>`, `SQL>`, `psql`, `python3`), execute sequentially via `unified_pty_exec_foreground_repl`
     // (paces multi-statement SQL cleanly without deadlocking on `cmd_exec_lock` or interleaving echo!).
@@ -7647,6 +8579,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   // Approval card: reject execution
+  // AI-generated follow-up commands (review "next", re-execute) run inside the Smart REPL when one is active
+  const runAiCommand = (cmd: string, goal: string) => {
+    if (replSessionRef.current) {
+      return executeReplStatement(cmd, goal, true, 'ai');
+    }
+    return executeCommand(cmd, goal, true);
+  };
+
   const handleCancelBlock = (blockId: string) => {
     setBlocks((prev) =>
       prev.map((b) =>
@@ -7689,7 +8629,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     handled?: boolean;
   }) => {
     if (!detail || detail.targetSessionId !== session.id || !isActiveViewRef.current) return;
-    if (isInputDisabled) return;
+    // While a raw canvas (TUI / REPL canvas) is shown, the approval card is surfaced in the Canvas AI Dock
+    // instead of being silently dropped; Smart REPL sessions route approved statements into the REPL.
+    if (isInputDisabled && !unifiedAltScreenRef.current && !replSessionRef.current) return;
 
     detail.handled = true;
     const approvalBlockId = `copilot-approval-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -7862,10 +8804,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     ? setupPromptLabel
     : '';
 
+  // Keep the command textarea height cleanly fitted to its content across typing, history recall,
+  // AI fill-in, snippet paste, and Smart REPL mode transitions so long commands are never clipped.
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (el && el.tagName === 'TEXTAREA') {
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
+    }
+  }, [input, replSession?.mode, isInputDisabled]);
+
   // Unified command line input component (reused in both default stream mode and interactive sessions)
   const renderCommandLineInput = () => (
     <div
-      className={`flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 pt-0.5 pb-6 min-w-0 ${
+      className={`flex flex-col pt-0.5 pb-6 min-w-0 ${
         isInputDisabled ? 'cursor-not-allowed opacity-60' : ''
       }`}
       onClick={(e) => {
@@ -7876,6 +8828,63 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }}
     >
+      {/* Dedicated slim Smart REPL status bar placed right above the input row (REPL mode only) */}
+      {replSession && replSession.mode === 'blocks' && (
+        <div className="flex flex-wrap items-center gap-1.5 mb-1.5 select-none">
+          <span
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-sans ${
+              theme.isLight
+                ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                : 'bg-indigo-950/50 border-indigo-500/40 text-indigo-300'
+            }`}
+            title={replSession.launchCommand}
+          >
+            <Database className="w-3 h-3" />
+            <span>
+              {replDialectLabel(replSession.dialect)}
+              {replSession.bannerVersion ? ` · ${replSession.bannerVersion}` : ''}
+            </span>
+          </span>
+          {replSession.inContinuation && !replSession.runningExecId && (
+            <button
+              type="button"
+              onMouseDown={(ev) => ev.preventDefault()}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(() => {});
+              }}
+              title={t('repl_cancel_buffer_tip')}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer ${
+                theme.isLight
+                  ? 'bg-amber-50 border-amber-300 text-amber-700 hover:bg-amber-100'
+                  : 'bg-amber-950/50 border-amber-500/40 text-amber-300 hover:bg-amber-900/60'
+              }`}
+            >
+              <XCircle className="w-3 h-3" />
+              <span>{t('repl_cancel_buffer')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onMouseDown={(ev) => ev.preventDefault()}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              switchReplView('canvas');
+            }}
+            title={t('repl_switch_canvas_tip')}
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer ${
+              theme.isLight
+                ? 'bg-slate-100 border-slate-300 text-slate-600 hover:text-indigo-700 hover:border-indigo-300'
+                : 'bg-slate-900/80 border-slate-700/70 text-slate-400 hover:text-cyan-300 hover:border-cyan-500/45'
+            }`}
+          >
+            <Terminal className="w-3 h-3" />
+            <span>{t('repl_switch_canvas')}</span>
+          </button>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
       <div className="flex items-center max-w-full font-mono text-xs select-none">
         <span
           className={`${
@@ -8056,6 +9065,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   ? t('pager_placeholder')
                   : isUnifiedStdinPassthrough
                   ? t('stdin_passthrough_placeholder')
+                  : isReplIdle
+                  ? replSession?.inContinuation
+                    ? t('repl_placeholder_continuation')
+                    : isAgentActive
+                    ? t('repl_placeholder_agent')
+                    : t('repl_placeholder')
                   : isExecuting
                   ? t('input_placeholder_executing')
                   : isAiReviewing
@@ -8102,6 +9117,28 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           <span>
             {inlineTypoHint.typoToken} → {inlineTypoHint.suggestedToken}
           </span>
+        </button>
+      )}
+
+      {/* Unverified POSIX shell prompt (e.g. after telnet login): one-click smart blocks (never auto-typed) */}
+      {shellOfferPrompt !== null && !replSession && isExecuting && (
+        <button
+          type="button"
+          onMouseDown={(ev) => ev.preventDefault()}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            setShellOfferPrompt(null);
+            invoke('unified_pty_inject_hook', { sessionId: session.id }).catch(() => {});
+          }}
+          title={t('shell_offer_tip')}
+          className={`flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-sans transition-colors cursor-pointer select-none ${
+            theme.isLight
+              ? 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+              : 'bg-indigo-950/60 border-indigo-500/40 text-indigo-300 hover:bg-indigo-900/60'
+          }`}
+        >
+          <Sparkles className="w-3 h-3" />
+          <span>{t('shell_offer_enable')}</span>
         </button>
       )}
 
@@ -8168,7 +9205,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       {/* Live Intent Route Preview Pill ([>_ CLI] / [✨ AI]) with 1-click & Alt+Enter override */}
       {isAgentActive &&
         input.trim().length > 0 &&
-        !isExecuting &&
+        (!isExecuting || isReplIdle) &&
         loginPromptStage === 'idle' &&
         !isSubshellPasswordPrompt &&
         !subshellConfirmPrompt &&
@@ -8208,6 +9245,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             </button>
           );
         })()}
+      </div>
     </div>
   );
 
@@ -8227,9 +9265,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           historyLines.push(colorizePromptToAnsi(prefix, b.data.promptText || ''));
         }
       } else if (b.type === 'command_output') {
-        // Skip the currently running command's partial output because `UnifiedAltScreenCanvas`
+        // Skip a non-REPL currently running command's partial output because `UnifiedAltScreenCanvas`
         // receives that exact command's output verbatim via `initialData` (avoiding duplicate banners).
-        if (b.data.status === 'running') continue;
+        // Smart REPL headers (`replHeader`) DO stay in `initialHistory` because the backend seeds
+        // strictly the active prompt row (`cur_abs`) for Smart REPL canvas entries — preventing
+        // duplicate banners, statements, and archived transcripts across Blocks <-> Canvas switches.
+        if (b.data.status === 'running' && !b.data.replHeader) continue;
         if (b.data.bannerInfo) {
           historyLines.push(colorizeBannerToAnsi(b.data.bannerInfo));
         } else if (b.data.output && b.data.output.trim()) {
@@ -8301,7 +9342,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               return (
                 <div
                   key={block.id}
-                  className="group/promptline relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all"
+                  className={`group/promptline relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all ${
+                    block.data.replStatement ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
+                  }`}
                 >
                   {pairedOutputBlock && (
                     <button
@@ -8332,8 +9375,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   <span className="text-slate-100 font-medium">
                     {block.data.isAiIntent
                       ? block.data.promptText
+                      : block.data.replStatement
+                      ? highlightReplStatement(block.data.promptText || '', block.data.replDialect, `repl-${block.id}`)
                       : highlightShellCommand(block.data.promptText || '')}
                   </span>
+                  {block.data.replOrigin && block.data.replOrigin !== 'user' && (
+                    <span className="ml-2 inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 text-[10px] font-sans align-middle select-none">
+                      <Bot className="w-2.5 h-2.5" />
+                      {block.data.replOrigin === 'mcp' ? t('repl_origin_mcp') : t('repl_origin_copilot')}
+                    </span>
+                  )}
                 </div>
               );
             }
@@ -8348,7 +9399,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     suggestion={block.data.suggestion}
                     goal={block.data.goal}
                     status={block.data.status}
-                    autoApprove={approvalMode === 'full' && isLatestActiveApproval}
+                    autoApprove={approvalMode === 'full' && isLatestActiveApproval && !unifiedAltScreen.active}
                     approvalMode={isLatestActiveApproval ? approvalMode : 'manual'}
                     targetHostBadge={block.data.targetHostBadge}
                     onApprove={(cmd) => handleApproveBlock(block.id, cmd, block.data.goal)}
@@ -8358,7 +9409,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setIsInputFocused(true);
                     }}
                     onCancel={() => handleCancelBlock(block.id)}
-                    onReExecute={(cmd) => executeCommand(cmd, block.data.goal, true)}
+                    onReExecute={(cmd) => runAiCommand(cmd, block.data.goal)}
                   />
                 </div>
               );
@@ -8379,8 +9430,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               const displayOutput = shouldDedupTrailingPrompt
                 ? stripTrailingDuplicatePromptLine(block.data.output || '', activeInlinePromptForDedup)
                 : (block.data.output || '');
+              const isReplHeader = Boolean(block.data.replHeader);
               const showRunningBadge =
                 block.data.status === 'running' &&
+                !isReplHeader &&
                 showPendingBar &&
                 !isSwitch &&
                 !isRemoteSwitch &&
@@ -8397,6 +9450,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 !unifiedWaitingForInput;
               const showWaitingInputHint =
                 block.data.status === 'running' &&
+                !isReplHeader &&
                 unifiedWaitingForInput &&
                 !isSwitch &&
                 !isRemoteSwitch &&
@@ -8404,11 +9458,88 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 session.type !== 'serial' &&
                 !isUnifiedSecretInput &&
                 !unifiedPasswordHint;
-              if (!block.data.bannerInfo && !displayOutput && !showRunningBadge && !showWaitingInputHint && (block.data.status !== 'running' || shouldDedupTrailingPrompt)) {
+              if (
+                !block.data.bannerInfo &&
+                !isReplHeader &&
+                !block.data.tuiSummary &&
+                !displayOutput &&
+                !showRunningBadge &&
+                !showWaitingInputHint &&
+                (block.data.status !== 'running' || shouldDedupTrailingPrompt)
+              ) {
                 return null;
               }
+              const replMeta = block.data.replMeta;
               return (
-                <div key={block.id} className="py-0.5 select-text">
+                <div
+                  key={block.id}
+                  className={`py-0.5 select-text ${
+                    block.data.replStatement || block.data.replArchive ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
+                  }`}
+                >
+                  {isReplHeader && (
+                    <div className="mb-0.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-indigo-500/35 bg-indigo-950/40 text-[10px] text-indigo-300 font-sans select-none">
+                      <Database className="w-3 h-3" />
+                      <span className="font-medium">{replDialectLabel(block.data.replHeader.dialect)}</span>
+                      {block.data.replHeader.version && (
+                        <span className="text-indigo-400/80">{block.data.replHeader.version}</span>
+                      )}
+                      <span className="text-slate-500">·</span>
+                      <span>
+                        {block.data.status === 'running' ? t('repl_session_active') : t('repl_session_ended')}
+                      </span>
+                    </div>
+                  )}
+                  {(block.data.replArchive || block.data.rawShellArchive) && (
+                    <div className="mb-0.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-slate-700/70 bg-slate-900/60 text-[10px] text-slate-400 font-sans select-none">
+                      <Terminal className="w-3 h-3" />
+                      <span>{t('repl_canvas_archive_label')}</span>
+                    </div>
+                  )}
+                  {block.data.isAsyncOutput && (
+                    <div className="mb-0.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-950/35 text-[10px] text-amber-300 font-sans select-none">
+                      <Terminal className="w-3 h-3" />
+                      <span>{t('async_output_label')}</span>
+                    </div>
+                  )}
+                  {block.data.tuiSummary && (
+                    <div className="my-0.5 inline-flex flex-col max-w-full rounded-md border border-slate-700/70 bg-slate-900/50 px-2.5 py-1.5 text-[11px] font-sans select-text">
+                      <div className="flex items-center gap-2 text-slate-300">
+                        <Terminal className="w-3.5 h-3.5 text-cyan-400" />
+                        <span className="font-medium">{t('tui_summary_title').replace('{program}', block.data.tuiSummary.program || '')}</span>
+                        <span className="text-slate-500">
+                          {t('tui_summary_meta')
+                            .replace('{duration}', String(Math.max(0, Math.round((block.data.tuiSummary.durationMs || 0) / 1000))))
+                            .replace('{code}', String(block.data.tuiSummary.exitCode ?? 0))}
+                        </span>
+                        {isAgentActive && block.data.tuiSummary.lastFrame && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSubmit(
+                                `@ai ${t('tui_summary_ask_ai_prompt').replace('{program}', block.data.tuiSummary.program || '')}\n${block.data.tuiSummary.lastFrame.slice(-3000)}`,
+                                true
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/60 cursor-pointer"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>{t('tui_summary_ask_ai')}</span>
+                          </button>
+                        )}
+                      </div>
+                      {block.data.tuiSummary.lastFrame && (
+                        <details className="mt-1">
+                          <summary className="cursor-pointer text-slate-500 hover:text-slate-300 select-none">
+                            {t('tui_summary_last_frame')}
+                          </summary>
+                          <pre className="mt-1 max-h-64 overflow-auto whitespace-pre font-mono text-[11px] text-slate-300">
+                            {block.data.tuiSummary.lastFrame}
+                          </pre>
+                        </details>
+                      )}
+                    </div>
+                  )}
                   {block.data.bannerInfo ? (
                     <div className="my-0.5 inline-flex flex-col min-w-[420px] max-w-full rounded border border-emerald-500/35 bg-[#0c1322] px-3 py-1.5 font-mono text-xs shadow-sm select-text">
                       <div className="flex items-center justify-between gap-4 leading-snug">
@@ -8484,6 +9615,49 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                         isCollapsed={Boolean(collapsedOutputBlocks[block.id])}
                         onToggleCollapse={() => toggleBlockCollapse(block.id)}
                       />
+                      {replMeta && (
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] font-sans select-none">
+                          {typeof replMeta.rows === 'number' && (
+                            <span className="px-1.5 py-0 rounded border border-slate-700/70 bg-slate-900/60 text-slate-400">
+                              {t('repl_rows_badge').replace('{rows}', String(replMeta.rows))}
+                            </span>
+                          )}
+                          {replMeta.elapsed && (
+                            <span className="px-1.5 py-0 rounded border border-slate-700/70 bg-slate-900/60 text-slate-400">
+                              {replMeta.elapsed}
+                            </span>
+                          )}
+                          {replMeta.pagerPartial && (
+                            <span
+                              className="px-1.5 py-0 rounded border border-amber-500/40 bg-amber-950/40 text-amber-300"
+                              title={t('repl_pager_partial_tip')}
+                            >
+                              {t('repl_pager_partial')}
+                            </span>
+                          )}
+                          {replMeta.continuation && (
+                            <span className="px-1.5 py-0 rounded border border-amber-500/40 bg-amber-950/40 text-amber-300">
+                              {t('repl_statement_incomplete')}
+                            </span>
+                          )}
+                          {replMeta.errorLine && isAgentActive && (
+                            <button
+                              type="button"
+                              disabled={!isReplIdle}
+                              onClick={() =>
+                                handleSubmit(
+                                  `@ai ${t('repl_ai_fix_prompt')}\n${block.data.command || ''}\n${replMeta.errorLine}`,
+                                  true
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/60 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Sparkles className="w-3 h-3" />
+                              <span>{t('repl_ai_fix')}</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                       {block.data.quickFix && (() => {
                         const fix: CommandFixSuggestion = block.data.quickFix;
                         const isRisky = fix.riskLevel === 'warning' || fix.riskLevel === 'critical';
@@ -8644,13 +9818,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     isAgentMode={isAgentActive}
                     agentStep={block.data.agentStep}
                     maxAgentSteps={aiConfig.maxAgentSteps || 8}
-                    autoApprove={approvalMode === 'full'}
+                    autoApprove={approvalMode === 'full' && !unifiedAltScreen.active}
                     approvalMode={approvalMode}
                     isLatest={isLatestActiveReview}
-                    onReExecute={(cmd) => executeCommand(cmd, block.data.goal, true)}
+                    onReExecute={(cmd) => runAiCommand(cmd, block.data.goal)}
                     onApproveNext={(cmd) => {
                       setAgentStep((prev) => prev + 1);
-                      executeCommand(cmd, block.data.goal, true);
+                      runAiCommand(cmd, block.data.goal);
                     }}
                     onFillInNext={(cmd) => {
                       setInput(cmd);
@@ -9158,6 +10332,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       {/* Same-PTY Alt-Screen TUI / Native Interactive Canvas (`CSI ?1049h` or `telnet`/`mysql`/`redis-cli`/manual toggle) */}
       {unifiedAltScreen.active && !activeInteractiveSession && (
+        <div className="relative flex-1 min-h-0 flex flex-col">
         <UnifiedAltScreenCanvas
           key={`${session.id}-${unifiedAltScreen.openId || 0}`}
           sessionId={session.id}
@@ -9166,22 +10341,51 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           initialHistory={unifiedAltScreen.mode === 'native' ? nativeCanvasHistorySeed : undefined}
           isActive={isActive}
           onMeasuredSize={handleCanvasSizeMeasured}
-          onEnableBlockStream={
-            unifiedAltScreen.mode === 'native' && unifiedAltScreen.allowHookInject
-              ? () => {
-                  invoke('unified_pty_inject_hook', { sessionId: session.id }).catch(() => {});
-                }
+          onFinalSnapshot={(text) => {
+            lastCanvasFrameRef.current = text;
+          }}
+          onSwitchToBlocks={
+            replSession && unifiedAltScreen.mode === 'native'
+              ? () => switchReplView('blocks')
               : undefined
           }
-          onForceFold={() => {
-            invoke('unified_pty_leave_native_canvas', { sessionId: session.id }).catch(() => {});
-            setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
-            setTimeout(() => {
-              inputRef.current?.focus({ preventScroll: true });
-              setIsInputFocused(true);
-            }, 30);
-          }}
+          onEnableBlockStream={
+            unifiedAltScreen.mode === 'native' && unifiedAltScreen.allowHookInject
+              ? handleEnableBlockStreamFromCanvas
+              : undefined
+          }
+          enablingBlocks={isEnablingBlocks}
+          onForceFold={
+            (replSession && unifiedAltScreen.mode === 'native') ||
+            (unifiedAltScreen.mode === 'native' &&
+              unifiedAltScreen.allowHookInject &&
+              unifiedOsName === 'Interactive Login SSH')
+              ? undefined
+              : () => {
+                  invoke('unified_pty_leave_native_canvas', { sessionId: session.id }).catch(() => {});
+                  setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
+                  setTimeout(() => {
+                    inputRef.current?.focus({ preventScroll: true });
+                    setIsInputFocused(true);
+                  }, 30);
+                }
+          }
         />
+        <CanvasAiDock
+          session={session}
+          aiConfig={aiConfig}
+          isAgentActive={isAgentActive}
+          approvalMode={approvalMode}
+          pendingApprovals={blocks.filter(
+            (b) => b && b.type === 'ai_approval' && b.data && b.data.status === 'pending'
+          )}
+          environment={getEnvironmentDescription()}
+          notice={canvasNotice}
+          onDismissNotice={() => setCanvasNotice(null)}
+          onApprove={(blockId, cmd, goal) => handleApproveBlock(blockId, cmd, goal)}
+          onReject={(blockId) => handleCancelBlock(blockId)}
+        />
+        </div>
       )}
 
       {/* Full-screen interactive PTY viewport */}

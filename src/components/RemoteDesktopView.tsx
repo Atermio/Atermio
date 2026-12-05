@@ -1687,6 +1687,16 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   // Render 1: Built-in Interactive VNC Canvas Desktop
   // ==========================================================================
   if (session.type === 'vnc') {
+    const isNarrowVnc = isSplitMode || (vncViewportSize.w > 0 && vncViewportSize.w < 860);
+    const isCompactVnc = vncViewportSize.w > 0 && vncViewportSize.w < 540;
+    const isUltraCompactVnc = vncViewportSize.w > 0 && vncViewportSize.w < 380;
+    const vncMetaFull = `${session.host || '127.0.0.1'}:${session.port || 5900}${
+      vncInfo ? ` · ${vncInfo.width}×${vncInfo.height} · ${vncInfo.protocol_version}` : ''
+    }`;
+    const vncMetaShort = `${session.host || '127.0.0.1'}:${session.port || 5900}${
+      vncInfo ? ` · ${vncInfo.width}×${vncInfo.height}` : ''
+    }`;
+
     return (
       <div
         ref={vncContainerRef}
@@ -1694,23 +1704,31 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         style={{ backgroundColor: theme.terminal.background || '#0c1220' }}
       >
         {/* VNC Control Bar */}
-        <div className="h-9 px-3 border-b border-slate-800/90 bg-[#0a0f1c] flex items-center justify-between gap-2 text-xs flex-shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="h-9 px-2.5 border-b border-slate-800/90 bg-[#0a0f1c] flex items-center justify-between gap-2 text-xs flex-shrink-0 overflow-hidden">
+          <div
+            className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden"
+            title={`${vncInfo?.desktop_name || session.name} (${vncMetaFull})`}
+          >
             <Monitor className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0" />
-            <span className="font-semibold text-slate-200 truncate">
+            <span className="font-semibold text-slate-200 truncate min-w-0">
               {vncInfo?.desktop_name || session.name}
             </span>
-            <span className="text-[11px] font-mono text-slate-400">
-              ({session.host || '127.0.0.1'}:{session.port || 5900}
-              {vncInfo ? ` · ${vncInfo.width}×${vncInfo.height} · ${vncInfo.protocol_version}` : ''})
-            </span>
-            {vncInfo?.via_tunnel && (
-              <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-[10px]">
-                {t('graphical_tunnel_active')}
+            {!isUltraCompactVnc && (
+              <span className="text-[11px] font-mono text-slate-400 truncate whitespace-nowrap min-w-0">
+                ({isCompactVnc ? vncMetaShort : vncMetaFull})
               </span>
             )}
-            {clipboardBanner && (
-              <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px]">
+            {vncInfo?.via_tunnel && (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-[10px] whitespace-nowrap flex-shrink-0"
+                title={t('graphical_tunnel_active')}
+              >
+                <ShieldCheck className="w-3 h-3 flex-shrink-0" />
+                {!isCompactVnc && <span>{t('graphical_tunnel_active')}</span>}
+              </span>
+            )}
+            {clipboardBanner && !isCompactVnc && (
+              <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] whitespace-nowrap flex-shrink-0">
                 {clipboardBanner}
               </span>
             )}
@@ -1720,7 +1738,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             <button
               type="button"
               onClick={() => setVncViewOnly((v) => !v)}
-              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1 ${isNarrowVnc ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer transition-colors whitespace-nowrap ${
                 vncViewOnly
                   ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
                   : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
@@ -1733,55 +1751,55 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             <button
               type="button"
               onClick={() => setVncScaleMode((m) => (m === 'fit' ? 'actual' : 'fit'))}
-              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              className={`flex items-center gap-1 ${isNarrowVnc ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
               title={vncScaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}
             >
               {vncScaleMode === 'fit' ? <Maximize2 className="w-3 h-3" /> : <Minimize2 className="w-3 h-3" />}
-              {!isSplitMode && <span>{vncScaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}</span>}
+              {!isNarrowVnc && <span>{vncScaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}</span>}
             </button>
 
             <button
               type="button"
               onClick={handleSendCtrlAltDel}
               disabled={!vncConnected || vncViewOnly}
-              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-rose-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              className={`flex items-center gap-1 ${isNarrowVnc ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-rose-300 text-[11px] cursor-pointer whitespace-nowrap`}
               title={t('vnc_send_cad')}
             >
               <Keyboard className="w-3 h-3" />
-              {!isSplitMode && <span>{t('vnc_send_cad')}</span>}
+              {!isNarrowVnc && <span>{t('vnc_send_cad')}</span>}
             </button>
 
             <button
               type="button"
               onClick={handleSyncClipboardToRemote}
               disabled={!vncConnected || vncViewOnly}
-              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              className={`flex items-center gap-1 ${isNarrowVnc ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
               title={t('vnc_clipboard_sync')}
             >
               <Clipboard className="w-3 h-3" />
-              {!isSplitMode && <span>{t('vnc_clipboard_sync')}</span>}
+              {!isNarrowVnc && <span>{t('vnc_clipboard_sync')}</span>}
             </button>
 
             <button
               type="button"
               onClick={handleSaveScreenshot}
               disabled={!vncConnected}
-              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              className={`flex items-center gap-1 ${isNarrowVnc ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
               title={t('vnc_screenshot')}
             >
               <Camera className="w-3 h-3" />
-              {!isSplitMode && <span>{t('vnc_screenshot')}</span>}
+              {!isNarrowVnc && <span>{t('vnc_screenshot')}</span>}
             </button>
 
             <button
               type="button"
               onClick={handleAskAiWithScreen}
               disabled={!vncConnected}
-              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-gradient-to-r from-indigo-600/30 to-sky-600/30 hover:from-indigo-600/50 hover:to-sky-600/50 disabled:opacity-40 border border-indigo-500/50 text-indigo-200 text-[11px] font-medium cursor-pointer whitespace-nowrap`}
+              className={`flex items-center gap-1 ${isNarrowVnc ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-gradient-to-r from-indigo-600/30 to-sky-600/30 hover:from-indigo-600/50 hover:to-sky-600/50 disabled:opacity-40 border border-indigo-500/50 text-indigo-200 text-[11px] font-medium cursor-pointer whitespace-nowrap`}
               title={t('vnc_ask_ai_screen_tip')}
             >
               <Bot className="w-3.5 h-3.5 text-sky-300" />
-              {!isSplitMode && <span>{t('vnc_ask_ai_screen')}</span>}
+              {!isNarrowVnc && <span>{t('vnc_ask_ai_screen')}</span>}
             </button>
 
             <button

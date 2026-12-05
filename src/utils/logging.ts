@@ -51,12 +51,13 @@ export function stripAnsi(text: string): string {
   if (!text) return '';
   // 1. Comprehensive terminal escape code removal (OSC, DEC, CSI, and control characters)
   let res = stripTerminalEscapes(text, false);
-  // 2. Extra safety pass for orphaned or corrupted CSI sequences (e.g. 0[0m, 0[1m, 0[01;34m, 0[K, 0[H, 0[2J, 0[?25h, 0[?2004l, 0[?1h=, [0m, [K)
+  // 2. Extra safety pass for orphaned or corrupted CSI sequences (e.g. 0[0m, 0[1m, 0[01;34m, 0[K, 0[H, 0[2J, 0[?25h, 0[?2004l, [0m, [1;32m)
+  // Carefully preserve normal bracketed text such as `[MCP]`, `10[MCP]`, `[AI PROMPT]`, `[MSC v.1929]`, `[INFO]`, `[==== 100%]`.
   res = res
-    .replace(/(?:\x00|0)?\[\??\d*(?:;\d+)*[a-zA-Z=]/g, '')
-    .replace(/(?:\x00|0)?\[K/g, '')
-    .replace(/(?:\x00|0)?\[H/g, '')
-    .replace(/(?:\x00|0)?\[2J/g, '')
+    .replace(/(?:\x00|0)?\[\?\d+(?:;\d+)*[hl]/g, '')
+    .replace(/(?:\x00|0)?\[\d+(?:;\d+)*[mKHJABCDfsu](?!\])/g, '')
+    .replace(/(?:\x00|0)\[[mKHJ](?![a-zA-Z0-9_\]])/g, '')
+    .replace(/\[[KHJ](?![a-zA-Z0-9_\]])/g, '')
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
   return res;
 }

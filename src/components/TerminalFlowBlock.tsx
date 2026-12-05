@@ -1,6 +1,10 @@
 import React, { useState, useCallback, useMemo, useEffect } from 'react';
-import { Copy, Check, ChevronDown, ChevronRight } from 'lucide-react';
-import { renderTerminalColorizedOutput, stripTerminalEscapes } from '../utils/terminalColorizer';
+import { Copy, Check, ChevronDown, ChevronRight, WrapText } from 'lucide-react';
+import {
+  detectTabularOutput,
+  renderTerminalColorizedOutput,
+  stripTerminalEscapes,
+} from '../utils/terminalColorizer';
 import {
   isModernProgressBarEnabled,
   TERMINAL_PREFS_UPDATED_EVENT,
@@ -19,6 +23,11 @@ interface TerminalFlowBlockProps {
   /** Controlled collapsed state from parent (enables right-click Collapse/Expand All) */
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
+  /**
+   * Line wrapping policy: 'wrap' soft-wraps long lines, 'nowrap' keeps column alignment with
+   * horizontal scrolling, 'auto' (default) picks nowrap for tabular output.
+   */
+  wrapMode?: 'wrap' | 'nowrap' | 'auto';
 }
 
 export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
@@ -31,6 +40,7 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
   promptPrefix,
   isCollapsed: controlledCollapsed,
   onToggleCollapse,
+  wrapMode = 'auto',
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
@@ -75,6 +85,28 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
 
   const canCollapse = status !== 'running' && lineCount > 0;
 
+  // User override of the wrap policy (null = follow the prop / auto detection)
+  const [wrapOverride, setWrapOverride] = useState<'wrap' | 'nowrap' | null>(null);
+  useEffect(() => {
+    setWrapOverride(null);
+  }, [wrapMode]);
+
+  const autoIsTabular = useMemo(
+    () => (wrapMode === 'auto' && wrapOverride === null && !isCollapsed ? detectTabularOutput(output) : false),
+    [wrapMode, wrapOverride, isCollapsed, output]
+  );
+
+  const effectiveWrapMode: 'wrap' | 'nowrap' =
+    wrapOverride ?? (wrapMode === 'auto' ? (autoIsTabular ? 'nowrap' : 'wrap') : wrapMode);
+
+  const toggleWrapMode = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      setWrapOverride(effectiveWrapMode === 'wrap' ? 'nowrap' : 'wrap');
+    },
+    [effectiveWrapMode]
+  );
+
   const renderedOutput = useMemo(
     () =>
       isCollapsed
@@ -85,9 +117,10 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
             promptPrefix,
             command,
             theme,
-            modernProgressBars
+            modernProgressBars,
+            effectiveWrapMode
           ),
-    [isCollapsed, output, isSwitch, promptPrefix, command, theme, modernProgressBars]
+    [isCollapsed, output, isSwitch, promptPrefix, command, theme, modernProgressBars, effectiveWrapMode]
   );
 
   const handleCopy = useCallback(async (e: React.MouseEvent) => {
@@ -130,6 +163,25 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
         >
           {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
         </button>
+        {lineCount > 0 && !isCollapsed && (
+          <button
+            type="button"
+            onClick={toggleWrapMode}
+            title={effectiveWrapMode === 'wrap' ? t('terminal_no_wrap_lines') : t('terminal_wrap_lines')}
+            aria-pressed={effectiveWrapMode === 'wrap'}
+            className={`p-1 rounded transition-colors cursor-pointer ${
+              effectiveWrapMode === 'wrap'
+                ? theme.isLight
+                  ? 'text-indigo-600 hover:bg-slate-100'
+                  : 'text-indigo-400 hover:bg-slate-800'
+                : theme.isLight
+                  ? 'hover:bg-slate-100 text-slate-500 hover:text-slate-900'
+                  : 'hover:bg-slate-800 text-slate-400 hover:text-white'
+            }`}
+          >
+            <WrapText className="w-3 h-3" />
+          </button>
+        )}
         {canCollapse && (
           <button
             type="button"

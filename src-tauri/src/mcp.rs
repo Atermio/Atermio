@@ -499,6 +499,8 @@ pub struct InboundMcpConfig {
     pub bearer_token: String,
     #[serde(default = "default_true")]
     pub require_auth: bool,
+    #[serde(default)]
+    pub skip_approval: bool,
 }
 
 fn default_true() -> bool {
@@ -512,6 +514,7 @@ impl Default for InboundMcpConfig {
             port: 17380,
             bearer_token: String::new(),
             require_auth: true,
+            skip_approval: false,
         }
     }
 }
@@ -522,6 +525,7 @@ pub struct InboundMcpStatus {
     pub endpoint_url: String,
     pub port: u16,
     pub require_auth: bool,
+    pub skip_approval: bool,
     pub total_requests: u64,
     pub last_error: Option<String>,
 }
@@ -596,17 +600,73 @@ pub fn mask_sensitive_text(input: &str) -> String {
             "authorization: bearer ",
             "bearer ",
         ] {
-            let lower = masked_line.to_lowercase();
-            if let Some(pos) = lower.find(key) {
-                let val_start = pos + key.len();
+            let mut k_scan = 0usize;
+            loop {
+                let lower = masked_line.to_lowercase();
+                if k_scan >= lower.len() {
+                    break;
+                }
+                let Some(rel) = lower[k_scan..].find(key) else {
+                    break;
+                };
+                let val_start = k_scan + rel + key.len();
                 let tail = &masked_line[val_start..];
                 let val_len = tail
                     .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',' | '&'))
                     .unwrap_or(tail.len());
-                if val_len > 0 {
+                if val_len > 0 && !tail.starts_with("***MASKED***") {
                     masked_line.replace_range(val_start..val_start + val_len, "***MASKED***");
+                    k_scan = val_start + "***MASKED***".len();
+                } else {
+                    k_scan = val_start + val_len.max(1);
                 }
             }
+        }
+        // Mask URL embedded credentials (`scheme://user:pass@`)
+        let mut url_scan = 0usize;
+        while let Some(rel) = masked_line[url_scan..].find("://") {
+            let scheme_end = url_scan + rel;
+            let auth_start = scheme_end + 3;
+            let auth_end = masked_line[auth_start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | ';'))
+                .map(|p| auth_start + p)
+                .unwrap_or(masked_line.len());
+            if let Some(at_rel) = masked_line[auth_start..auth_end].find('@') {
+                if let Some(colon_rel) = masked_line[auth_start..auth_start + at_rel].find(':') {
+                    let pass_start = auth_start + colon_rel + 1;
+                    let pass_end = auth_start + at_rel;
+                    if pass_start < pass_end && &masked_line[pass_start..pass_end] != "***MASKED***" {
+                        masked_line.replace_range(pass_start..pass_end, "***MASKED***");
+                        url_scan = pass_start + "***MASKED***".len() + 1;
+                        continue;
+                    }
+                }
+            }
+            url_scan = auth_start;
+        }
+        // Mask short MySQL-style `-pSecret` flags (3+ chars)
+        let mut p_scan = 0usize;
+        while let Some(rel) = masked_line[p_scan..].find("-p") {
+            let pos = p_scan + rel;
+            let ok_before = pos == 0
+                || masked_line[..pos]
+                    .chars()
+                    .next_back()
+                    .map(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|'))
+                    .unwrap_or(true);
+            let val_start = pos + 2;
+            if ok_before && val_start < masked_line.len() {
+                let tail = &masked_line[val_start..];
+                let val_len = tail
+                    .find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '\'' | '"'))
+                    .unwrap_or(tail.len());
+                if val_len >= 3 && !tail.starts_with("***MASKED***") && !tail.starts_with('-') {
+                    masked_line.replace_range(val_start..val_start + val_len, "***MASKED***");
+                    p_scan = val_start + "***MASKED***".len();
+                    continue;
+                }
+            }
+            p_scan = val_start;
         }
         // Mask sk-..., ghp_..., xoxb-... tokens even when attached after `=` or `:` (e.g. OPENAI=sk-...)
         let tokens: Vec<String> = masked_line
@@ -667,6 +727,7 @@ impl InboundMcpServerManager {
             endpoint_url: format!("http://127.0.0.1:{}/mcp", port),
             port,
             require_auth: rt.config.require_auth && !rt.config.bearer_token.trim().is_empty(),
+            skip_approval: rt.config.skip_approval,
             total_requests: rt
                 .total_requests
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -993,6 +1054,7 @@ fn sanitize_live_snapshot_json(
     privacy_masking: bool,
 ) -> serde_json::Value {
     if privacy_masking {
+        snap.active_command = mask_sensitive_text(&snap.active_command);
         snap.live_output = mask_sensitive_text(&snap.live_output);
         snap.active_line = mask_sensitive_text(&snap.active_line);
         snap.recent_screen = mask_sensitive_text(&snap.recent_screen);
@@ -1012,7 +1074,82 @@ fn sanitize_live_snapshot_json(
         "active_line": snap.active_line,
         "live_output": snap.live_output,
         "recent_screen": snap.recent_screen,
+        "repl_active": snap.repl_active,
+        "repl_dialect": snap.repl_dialect,
+        "repl_prompt": snap.repl_prompt,
+        "repl_view_mode": snap.repl_view_mode,
+        "repl_in_continuation": snap.repl_in_continuation,
     })
+}
+
+/// Evaluates risk for an interactive stdin payload before forwarding to a busy session.
+/// Only payloads that submit a line (`\r` or `\n`) are assessed; plain answers
+/// (empty Enter, password prompts, `y`/`n`/`yes`/`no`) remain `Safe`.
+fn assess_stdin_payload_risk(
+    payload: &str,
+    snap: Option<&crate::pty_shell::UnifiedLiveSnapshot>,
+) -> (crate::ai::RiskLevel, Option<String>) {
+    if !payload.contains('\r') && !payload.contains('\n') {
+        return (crate::ai::RiskLevel::Safe, None);
+    }
+    let stripped = payload.trim_end_matches(['\r', '\n']);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty()
+        || snap.map(|s| s.is_password_hint).unwrap_or(false)
+        || matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "n" | "yes" | "no")
+    {
+        return (crate::ai::RiskLevel::Safe, None);
+    }
+    if let Some(s) = snap {
+        if !s.in_alt_screen {
+            let dialect = crate::repl_dialect::infer_dialect(&s.active_command, &s.active_line, "");
+            if dialect.is_repl() {
+                return crate::repl_dialect::assess_statement_risk(dialect, stripped);
+            }
+        }
+    }
+    crate::ai::AiEngine::assess_risk(stripped)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn await_inbound_mcp_approval(
+    mgr: &InboundMcpServerManager,
+    app: &AppHandle,
+    req_id: &str,
+    session_id: &str,
+    session_name: &str,
+    command: &str,
+    explanation: &str,
+    risk_level: &crate::ai::RiskLevel,
+    risk_reason: Option<&str>,
+    client_hint: &str,
+) -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+    {
+        let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(req_id.to_string(), tx);
+    }
+    let _ = app.emit(
+        "mcp-inbound-approval-req",
+        McpInboundApprovalRequest {
+            request_id: req_id.to_string(),
+            session_id: session_id.to_string(),
+            session_name: session_name.to_string(),
+            command: command.to_string(),
+            explanation: explanation.to_string(),
+            risk_level: risk_level.clone(),
+            risk_reason: risk_reason.map(str::to_string),
+            client_hint: client_hint.to_string(),
+        },
+    );
+    match tokio::time::timeout(Duration::from_secs(180), rx).await {
+        Ok(Ok(val)) => val,
+        _ => {
+            let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(req_id);
+            false
+        }
+    }
 }
 
 async fn execute_inbound_mcp_tool(
@@ -1023,6 +1160,12 @@ async fn execute_inbound_mcp_tool(
     args: &serde_json::Value,
 ) -> Result<String, String> {
     let ws_snapshot = mgr.workspace.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mcp_skip_approval = mgr
+        .runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .skip_approval;
 
     match tool_name {
         "list_terminal_sessions" => {
@@ -1171,38 +1314,26 @@ async fn execute_inbound_mcp_tool(
                 .as_deref()
                 .unwrap_or("manual")
                 .to_string();
-            let needs_approval = approval_mode == "manual"
-                || (approval_mode == "safe" && risk_level != crate::ai::RiskLevel::Safe)
-                || risk_level == crate::ai::RiskLevel::Critical;
+            let needs_approval = !mcp_skip_approval
+                && (approval_mode == "manual"
+                    || (approval_mode == "safe" && risk_level != crate::ai::RiskLevel::Safe)
+                    || risk_level == crate::ai::RiskLevel::Critical);
 
             let req_id = format!("mcp-int-{}", uuid::Uuid::new_v4());
             let approval_state = if needs_approval {
-                let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-                {
-                    let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
-                    map.insert(req_id.clone(), tx);
-                }
-                let _ = app.emit(
-                    "mcp-inbound-approval-req",
-                    McpInboundApprovalRequest {
-                        request_id: req_id.clone(),
-                        session_id: resolved_sid.clone(),
-                        session_name: session_label.clone(),
-                        command: command.clone(),
-                        explanation: explanation.clone(),
-                        risk_level: risk_level.clone(),
-                        risk_reason: risk_reason.clone(),
-                        client_hint: client_hint.to_string(),
-                    },
-                );
-                let approved = match tokio::time::timeout(Duration::from_secs(180), rx).await {
-                    Ok(Ok(val)) => val,
-                    _ => {
-                        let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
-                        map.remove(&req_id);
-                        false
-                    }
-                };
+                let approved = await_inbound_mcp_approval(
+                    mgr,
+                    app,
+                    &req_id,
+                    &resolved_sid,
+                    &session_label,
+                    &command,
+                    &explanation,
+                    &risk_level,
+                    risk_reason.as_deref(),
+                    client_hint,
+                )
+                .await;
                 if !approved {
                     return Err(format!(
                         "Operator rejected or timed out Inbound MCP interactive command approval on '{}' for: {}",
@@ -1210,6 +1341,8 @@ async fn execute_inbound_mcp_tool(
                     ));
                 }
                 "manual_approved".to_string()
+            } else if mcp_skip_approval {
+                "auto_approved_mcp_bypass".to_string()
             } else if approval_mode == "full" {
                 "auto_approved_full".to_string()
             } else {
@@ -1297,7 +1430,11 @@ async fn execute_inbound_mcp_tool(
             }
         }
         "write_session_stdin" => {
-            let (resolved_sid, _) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let session_label = sess_cfg
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Local Host Shell".to_string());
             let raw_data = args
                 .get("data")
                 .and_then(|v| v.as_str())
@@ -1329,6 +1466,43 @@ async fn execute_inbound_mcp_tool(
             } else {
                 raw_data.to_string()
             };
+
+            if !mcp_skip_approval && (payload.contains('\r') || payload.contains('\n')) {
+                let live_snap = upty_mgr.get_live_snapshot(&resolved_sid);
+                let (risk_level, risk_reason) =
+                    assess_stdin_payload_risk(&payload, live_snap.as_ref());
+                if risk_level >= crate::ai::RiskLevel::Warning {
+                    let stripped = payload.trim_end_matches(['\r', '\n']);
+                    let req_id = format!("mcp-stdin-{}", uuid::Uuid::new_v4());
+                    let explanation = args
+                        .get("explanation")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("External MCP interactive stdin submission")
+                        .to_string();
+                    let approved = await_inbound_mcp_approval(
+                        mgr,
+                        app,
+                        &req_id,
+                        &resolved_sid,
+                        &session_label,
+                        stripped,
+                        &explanation,
+                        &risk_level,
+                        risk_reason.as_deref(),
+                        client_hint,
+                    )
+                    .await;
+                    if !approved {
+                        return Err(format!(
+                            "Operator rejected or timed out Inbound MCP stdin approval on '{}' for: {}",
+                            session_label, stripped
+                        ));
+                    }
+                }
+            }
+
             upty_mgr.write_stdin(&resolved_sid, &payload)?;
 
             let mgr_w = upty_mgr.clone();
@@ -1356,14 +1530,15 @@ async fn execute_inbound_mcp_tool(
                 .ok_or_else(|| "Unified PTY manager unavailable".to_string())?
                 .inner()
                 .clone();
-            upty_mgr.interrupt(&resolved_sid)?;
-
             let mgr_w = upty_mgr.clone();
             let sid_w = resolved_sid.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                mgr_w.interrupt(&sid_w)?;
                 mgr_w.wait_until_idle_or_timeout(&sid_w, Duration::from_millis(wait_ms));
+                Ok(())
             })
-            .await;
+            .await
+            .map_err(|e| format!("Interrupt task failed: {}", e))??;
 
             let snap_json = upty_mgr
                 .get_live_snapshot(&resolved_sid)
@@ -1436,39 +1611,26 @@ async fn execute_inbound_mcp_tool(
                 .as_deref()
                 .unwrap_or("manual")
                 .to_string();
-            let needs_approval = approval_mode == "manual"
-                || (approval_mode == "safe" && risk_level != crate::ai::RiskLevel::Safe)
-                || risk_level == crate::ai::RiskLevel::Critical;
+            let needs_approval = !mcp_skip_approval
+                && (approval_mode == "manual"
+                    || (approval_mode == "safe" && risk_level != crate::ai::RiskLevel::Safe)
+                    || risk_level == crate::ai::RiskLevel::Critical);
 
             let req_id = format!("mcp-in-{}", uuid::Uuid::new_v4());
             let approval_state = if needs_approval {
-                let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-                {
-                    let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
-                    map.insert(req_id.clone(), tx);
-                }
-                let _ = app.emit(
-                    "mcp-inbound-approval-req",
-                    McpInboundApprovalRequest {
-                        request_id: req_id.clone(),
-                        session_id: resolved_sid.clone(),
-                        session_name: session_label.clone(),
-                        command: command.clone(),
-                        explanation: explanation.clone(),
-                        risk_level: risk_level.clone(),
-                        risk_reason: risk_reason.clone(),
-                        client_hint: client_hint.to_string(),
-                    },
-                );
-
-                let approved = match tokio::time::timeout(Duration::from_secs(180), rx).await {
-                    Ok(Ok(val)) => val,
-                    _ => {
-                        let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
-                        map.remove(&req_id);
-                        false
-                    }
-                };
+                let approved = await_inbound_mcp_approval(
+                    mgr,
+                    app,
+                    &req_id,
+                    &resolved_sid,
+                    &session_label,
+                    &command,
+                    &explanation,
+                    &risk_level,
+                    risk_reason.as_deref(),
+                    client_hint,
+                )
+                .await;
                 if !approved {
                     return Err(format!(
                         "Operator rejected or timed out Inbound MCP command approval on '{}' for command: {}",
@@ -1476,16 +1638,21 @@ async fn execute_inbound_mcp_tool(
                     ));
                 }
                 "manual_approved".to_string()
+            } else if mcp_skip_approval {
+                "auto_approved_mcp_bypass".to_string()
             } else if approval_mode == "full" {
                 "auto_approved_full".to_string()
             } else {
                 "auto_approved_safe".to_string()
             };
 
-            let out = crate::ai::AiEngine::execute_copilot_terminal_command(
+            let (out, ran_in_fg_repl) = crate::ai::AiEngine::execute_copilot_terminal_command_with_origin(
                 Some(app),
                 sess_cfg.as_ref(),
                 &command,
+                "auto",
+                None,
+                "mcp",
             )
             .await?;
 
@@ -1498,21 +1665,25 @@ async fn execute_inbound_mcp_tool(
             }
             let clean_out = crate::strip_ansi_and_control_chars(&combined);
 
-            // Mirror Inbound MCP command execution into the target terminal stream & audit log
-            let _ = app.emit(
-                "copilot-mirror-terminal-block",
-                crate::ai::CopilotMirrorBlockPayload {
-                    step_id: req_id,
-                    session_id: resolved_sid.clone(),
-                    command: command.clone(),
-                    explanation: format!("[MCP: {}] {}", client_hint, explanation),
-                    risk_level,
-                    approval_state,
-                    exit_code: out.exit_code,
-                    duration_ms: out.duration_ms,
-                    output: clean_out.clone(),
-                },
-            );
+            // Mirror Inbound MCP command execution into the target terminal stream & audit log.
+            // When executed inside an active Smart REPL, `repl_execute` already emitted
+            // `unified-pty-repl-stmt` to create the REPL statement block; avoid creating a duplicate `$` block.
+            if !ran_in_fg_repl {
+                let _ = app.emit(
+                    "copilot-mirror-terminal-block",
+                    crate::ai::CopilotMirrorBlockPayload {
+                        step_id: req_id,
+                        session_id: resolved_sid.clone(),
+                        command: command.clone(),
+                        explanation: format!("[MCP: {}] {}", client_hint, explanation),
+                        risk_level,
+                        approval_state,
+                        exit_code: out.exit_code,
+                        duration_ms: out.duration_ms,
+                        output: clean_out.clone(),
+                    },
+                );
+            }
 
             let external_out = if ws_snapshot.privacy_masking {
                 mask_sensitive_text(&clean_out)
@@ -1949,11 +2120,93 @@ mod tests {
 
     #[test]
     fn test_mask_sensitive_text() {
-        let raw = "export API_KEY=secret12345\ncurl -H \"Authorization: Bearer my-super-token\" https://api.internal\nOPENAI=sk-proj1234567890abcdef";
+        let raw = "export API_KEY=secret12345\ncurl -H \"Authorization: Bearer my-super-token\" https://api.internal\nOPENAI=sk-proj1234567890abcdef\nPGPASSWORD=firstpass psql; PGPASSWORD=secondpass psql";
         let masked = mask_sensitive_text(raw);
         assert!(!masked.contains("secret12345"));
         assert!(!masked.contains("my-super-token"));
         assert!(!masked.contains("sk-proj1234567890abcdef"));
+        assert!(!masked.contains("firstpass"));
+        assert!(!masked.contains("secondpass"));
         assert!(masked.contains("***MASKED***"));
+    }
+
+    fn make_test_snapshot(
+        active_command: &str,
+        active_line: &str,
+        in_alt_screen: bool,
+        is_password_hint: bool,
+    ) -> crate::pty_shell::UnifiedLiveSnapshot {
+        crate::pty_shell::UnifiedLiveSnapshot {
+            state: crate::pty_shell::UnifiedSessionStateEvent {
+                session_id: "s1".to_string(),
+                phase: "running".to_string(),
+                stack: Vec::new(),
+                active_depth: 0,
+                session_chain: "root@db:~".to_string(),
+            },
+            is_busy: true,
+            active_command: active_command.to_string(),
+            is_password_hint,
+            in_alt_screen,
+            in_native_canvas: false,
+            pending_native_canvas: false,
+            active_line: active_line.to_string(),
+            live_output: String::new(),
+            recent_screen: String::new(),
+            repl_active: false,
+            repl_dialect: None,
+            repl_prompt: None,
+            repl_view_mode: None,
+            repl_in_continuation: false,
+        }
+    }
+
+    #[test]
+    fn test_sanitize_live_snapshot_masks_active_command() {
+        let mut snap = make_test_snapshot(
+            "mysql -h 10.0.0.5 -u root -pMySecret99!",
+            "mysql> ",
+            false,
+            false,
+        );
+        snap.live_output = "API_KEY=abcd12345".to_string();
+        let val = sanitize_live_snapshot_json(snap, true);
+        let cmd_str = val["active_command"].as_str().unwrap_or("");
+        assert!(!cmd_str.contains("MySecret99!"));
+        assert!(cmd_str.contains("***MASKED***"));
+    }
+
+    #[test]
+    fn test_assess_stdin_payload_risk_for_repl_and_plain_answers() {
+        use crate::ai::RiskLevel;
+
+        let mysql_snap = make_test_snapshot("mysql -uroot", "mysql> ", false, false);
+        let pwd_snap = make_test_snapshot("mysql -uroot -p", "Enter password: ", false, true);
+        let vim_snap = make_test_snapshot("vim foo.txt", "~", true, false);
+        let bash_snap = make_test_snapshot("sudo su -", "# ", false, false);
+
+        // Plain answers stay Safe
+        assert_eq!(assess_stdin_payload_risk("\r", Some(&mysql_snap)).0, RiskLevel::Safe);
+        assert_eq!(assess_stdin_payload_risk("y\n", Some(&mysql_snap)).0, RiskLevel::Safe);
+        assert_eq!(assess_stdin_payload_risk("no\r", Some(&mysql_snap)).0, RiskLevel::Safe);
+        assert_eq!(assess_stdin_payload_risk("MyP@ss123\r", Some(&pwd_snap)).0, RiskLevel::Safe);
+        // Without newline, typing is not submitted yet
+        assert_eq!(assess_stdin_payload_risk("DROP TABLE users;", Some(&mysql_snap)).0, RiskLevel::Safe);
+
+        // REPL SQL risk assessment
+        assert_eq!(assess_stdin_payload_risk("SELECT 1;\r", Some(&mysql_snap)).0, RiskLevel::Safe);
+        assert_eq!(
+            assess_stdin_payload_risk("DELETE FROM orders WHERE id = 1;\n", Some(&mysql_snap)).0,
+            RiskLevel::Warning
+        );
+        assert_eq!(
+            assess_stdin_payload_risk("DROP TABLE users;\r", Some(&mysql_snap)).0,
+            RiskLevel::Critical
+        );
+
+        // Alt-screen and shell fall back to AiEngine::assess_risk
+        assert_eq!(assess_stdin_payload_risk(":q!\r", Some(&vim_snap)).0, RiskLevel::Safe);
+        assert_eq!(assess_stdin_payload_risk("ls -la\n", Some(&bash_snap)).0, RiskLevel::Safe);
+        assert_eq!(assess_stdin_payload_risk("rm -rf /\n", Some(&bash_snap)).0, RiskLevel::Critical);
     }
 }

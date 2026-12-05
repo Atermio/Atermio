@@ -152,6 +152,20 @@ export function renameGroup(id: string, newName: string): void {
   }
 }
 
+export function updateGroupColor(id: string, color?: string): void {
+  const groups = getSavedGroups();
+  const idx = groups.findIndex((g) => g.id === id);
+  if (idx !== -1) {
+    const trimmed = (color || '').trim();
+    if (trimmed) {
+      groups[idx].color = trimmed;
+    } else {
+      delete groups[idx].color;
+    }
+    saveGroups(groups);
+  }
+}
+
 export function toggleGroupCollapse(id: string): void {
   const groups = getSavedGroups();
   const idx = groups.findIndex((g) => g.id === id);
@@ -324,5 +338,29 @@ export function deleteSavedSession(id: string): void {
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(remaining));
   } catch (err) {
     console.error('Failed to persist deleted session:', err);
+  }
+}
+
+export function batchDeleteSavedSessions(ids: string[]): void {
+  if (ids.length === 0) return;
+  const idSet = new Set(ids);
+  const remaining = readRawStoredSessions().filter((s) => !idSet.has(s.id));
+  try {
+    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(remaining));
+  } catch (err) {
+    console.error('Failed to persist batch deleted sessions:', err);
+  }
+}
+
+export function batchMoveSessionsToGroup(ids: string[], targetGroupId: string): void {
+  if (ids.length === 0 || !targetGroupId) return;
+  const idSet = new Set(ids);
+  const updated = readRawStoredSessions().map((s) =>
+    idSet.has(s.id) ? { ...s, groupId: targetGroupId } : s
+  );
+  try {
+    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(updated));
+  } catch (err) {
+    console.error('Failed to persist batch moved sessions:', err);
   }
 }

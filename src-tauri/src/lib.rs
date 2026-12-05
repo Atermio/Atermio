@@ -8,11 +8,13 @@ pub mod graphical;
 pub mod hub;
 pub mod kb;
 pub mod mcp;
+pub mod privacy;
 pub mod pty;
 pub mod pty_shell;
 pub mod rdp_embed;
 pub mod recorder;
 pub mod remote;
+pub mod repl_dialect;
 pub mod session_import;
 pub mod ssh_config;
 pub mod toolbox;
@@ -704,6 +706,7 @@ async fn ask_ai_chat(
     kb_sources: Option<Vec<String>>,
     kb_enabled: Option<bool>,
     mcp_servers: Option<Vec<mcp::McpServerConfig>>,
+    privacy_masking: Option<bool>,
 ) -> Result<AiChatResponse, String> {
     AiEngine::chat_copilot(
         Some(app),
@@ -723,6 +726,7 @@ async fn ask_ai_chat(
         kb_sources,
         kb_enabled,
         mcp_servers,
+        privacy_masking,
     )
     .await
 }
@@ -765,6 +769,7 @@ async fn review_command_execution(
     system_prompt: Option<String>,
     environment: Option<String>,
     language: Option<String>,
+    dialect: Option<String>,
 ) -> Result<ExecutionReview, String> {
     AiEngine::review_execution(
         Some(app),
@@ -779,12 +784,20 @@ async fn review_command_execution(
         system_prompt,
         environment,
         language,
+        dialect,
     )
     .await
 }
 
 #[tauri::command]
-fn assess_command_risk(command: String) -> (RiskLevel, Option<String>) {
+fn assess_command_risk(command: String, dialect: Option<String>) -> (RiskLevel, Option<String>) {
+    if let Some(d_str) = dialect.as_deref() {
+        if let Some(d) = repl_dialect::ReplDialect::from_str(d_str) {
+            if d.is_repl() {
+                return repl_dialect::assess_statement_risk(d, &command);
+            }
+        }
+    }
     AiEngine::assess_risk(&command)
 }
 
@@ -1604,6 +1617,7 @@ async fn unified_pty_open_ssh(
     session: remote::RemoteSessionConfig,
     cols: Option<u16>,
     rows: Option<u16>,
+    prefer_block_stream_after_menu: Option<bool>,
 ) -> Result<UnifiedSessionInfo, String> {
     if session.x11_forwarding == Some(true) {
         let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
@@ -1611,7 +1625,8 @@ async fn unified_pty_open_ssh(
     let mgr = state.inner().clone();
     let c = cols.unwrap_or(110);
     let r = rows.unwrap_or(32);
-    tokio::task::spawn_blocking(move || mgr.open_ssh(app, session, c, r))
+    let auto_blocks = prefer_block_stream_after_menu.unwrap_or(false);
+    tokio::task::spawn_blocking(move || mgr.open_ssh(app, session, c, r, auto_blocks))
         .await
         .map_err(|e| format!("Unified SSH PTY spawn task failed: {}", e))?
 }
@@ -1655,6 +1670,82 @@ async fn unified_pty_exec_foreground_repl(
         .map_err(|e| format!("Unified PTY foreground REPL task failed: {}", e))?
 }
 
+/// Executes one submission inside the active Smart REPL session (statement-level block).
+#[tauri::command]
+async fn unified_pty_repl_execute(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+    execution_id: String,
+    statement: String,
+    origin: Option<String>,
+) -> Result<pty_shell::ReplStatementResult, String> {
+    let mgr = state.inner().clone();
+    let origin = origin.unwrap_or_else(|| "user".to_string());
+    tokio::task::spawn_blocking(move || {
+        mgr.repl_execute(&session_id, &execution_id, &statement, &origin, None)
+    })
+    .await
+    .map_err(|e| format!("Unified PTY REPL statement task failed: {}", e))?
+}
+
+/// Cancels the statement currently running inside the Smart REPL (sends Ctrl+C to the REPL only).
+#[tauri::command]
+fn unified_pty_repl_cancel(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Result<bool, String> {
+    state.repl_cancel(&session_id)
+}
+
+/// Switches the active Smart REPL between `blocks` and `canvas` view.
+#[tauri::command]
+async fn unified_pty_repl_set_mode(
+    app: AppHandle,
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+    mode: String,
+) -> Result<(), String> {
+    let mgr = state.inner().clone();
+    tokio::task::spawn_blocking(move || mgr.repl_set_mode(app, &session_id, &mode))
+        .await
+        .map_err(|e| format!("Unified PTY REPL mode switch task failed: {}", e))?
+}
+
+/// Updates the REPL programs (`mysql`, `psql`, ...) the user explicitly prefers to view as raw canvas.
+#[tauri::command]
+fn unified_pty_set_repl_prefs(
+    state: State<'_, UnifiedPtyManager>,
+    canvas_programs: Vec<String>,
+) -> Result<(), String> {
+    state.set_repl_canvas_prefs(canvas_programs);
+    Ok(())
+}
+
+/// Returns a rendered live snapshot of the session (foreground screen for TUIs / REPLs) or null.
+#[tauri::command]
+fn unified_pty_live_snapshot(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Option<pty_shell::UnifiedLiveSnapshot> {
+    state.get_live_snapshot(&session_id)
+}
+
+/// Returns the active Smart REPL status `{dialect, prompt, inContinuation, isRunning}` or null.
+#[tauri::command]
+fn unified_pty_repl_status(
+    state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> Option<serde_json::Value> {
+    state.repl_status(&session_id).map(|(dialect, prompt, in_continuation, is_running)| {
+        serde_json::json!({
+            "dialect": dialect,
+            "prompt": prompt,
+            "inContinuation": in_continuation,
+            "isRunning": is_running,
+        })
+    })
+}
+
 #[tauri::command]
 async fn unified_pty_paste_multiline(
     state: State<'_, UnifiedPtyManager>,
@@ -1668,11 +1759,14 @@ async fn unified_pty_paste_multiline(
 }
 
 #[tauri::command]
-fn unified_pty_interrupt(
+async fn unified_pty_interrupt(
     state: State<'_, UnifiedPtyManager>,
     session_id: String,
 ) -> Result<(), String> {
-    state.interrupt(&session_id)
+    let mgr = state.inner().clone();
+    tokio::task::spawn_blocking(move || mgr.interrupt(&session_id))
+        .await
+        .map_err(|e| format!("Unified PTY interrupt task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -1711,29 +1805,38 @@ fn unified_pty_close(
 }
 
 #[tauri::command]
-fn unified_pty_enter_native_canvas(
+async fn unified_pty_enter_native_canvas(
     app: AppHandle,
     state: State<'_, UnifiedPtyManager>,
     session_id: String,
 ) -> Result<(), String> {
-    state.enter_native_canvas(app, &session_id)
+    let mgr = state.inner().clone();
+    tokio::task::spawn_blocking(move || mgr.enter_native_canvas(app, &session_id))
+        .await
+        .map_err(|e| format!("Unified PTY enter native canvas task failed: {}", e))?
 }
 
 #[tauri::command]
-fn unified_pty_leave_native_canvas(
+async fn unified_pty_leave_native_canvas(
     app: AppHandle,
     state: State<'_, UnifiedPtyManager>,
     session_id: String,
 ) -> Result<(), String> {
-    state.leave_native_canvas(app, &session_id)
+    let mgr = state.inner().clone();
+    tokio::task::spawn_blocking(move || mgr.leave_native_canvas(app, &session_id))
+        .await
+        .map_err(|e| format!("Unified PTY leave native canvas task failed: {}", e))?
 }
 
 #[tauri::command]
-fn unified_pty_inject_hook(
+async fn unified_pty_inject_hook(
     state: State<'_, UnifiedPtyManager>,
     session_id: String,
 ) -> Result<(), String> {
-    state.inject_hook_into_native(&session_id)
+    let mgr = state.inner().clone();
+    tokio::task::spawn_blocking(move || mgr.inject_hook_into_native(&session_id))
+        .await
+        .map_err(|e| format!("Unified PTY inject hook task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -2123,16 +2226,27 @@ pub fn strip_ansi_and_control_chars(input: &str) -> String {
         }
 
         // 2.1 Corrupted CSI sequence where ESC became '0' (e.g. 0[0m, 0[1m, 0[01;34m, 0[K, 0[H, 0[2J, 0[?25h, 0[?2004l)
+        // Guard against stripping normal indexed expressions or tags like `10[MCP]` or `arr0[foo]`.
         if b == b'0' && i + 1 < len && bytes[i + 1] == b'[' && !is_literal_escape_notation_before(bytes, i + 1) {
             let mut j = i + 2;
-            if j < len && bytes[j] == b'?' {
+            let has_q = j < len && bytes[j] == b'?';
+            if has_q {
                 j += 1;
             }
+            let digit_start = j;
             while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
                 j += 1;
             }
+            let has_digits = j > digit_start;
+            let followed_by_word_or_close = j + 1 < len
+                && (bytes[j + 1].is_ascii_alphanumeric() || bytes[j + 1] == b'_' || bytes[j + 1] == b']');
             if j < len
-                && ((0x40..=0x7E).contains(&bytes[j]) || bytes[j] == b'=')
+                && ((has_digits && (0x40..=0x7E).contains(&bytes[j]))
+                    || (has_q && has_digits && (matches!(bytes[j], b'h' | b'l') || bytes[j] == b'='))
+                    || (!has_q
+                        && !has_digits
+                        && matches!(bytes[j], b'm' | b'K' | b'H' | b'J')
+                        && !followed_by_word_or_close))
                 && !(j + 1 < len && bytes[j + 1] == b']')
             {
                 i = j + 1;
@@ -2140,17 +2254,28 @@ pub fn strip_ansi_and_control_chars(input: &str) -> String {
             }
         }
 
-        // 2.2 Orphaned unescaped CSI sequences (e.g. [0m, [1m, [01;34m, [K, [H, [2J)
+        // 2.2 Orphaned unescaped CSI sequences (e.g. [0m, [1m, [01;34m, [2J, bare [K/[H)
+        // Preserve normal bracketed tags (`[MCP]`, `[AI PROMPT]`, `[Hello]`, `[mysql]`, `[==== 100%]`).
         if b == b'[' && !is_literal_escape_notation_before(bytes, i) {
             let mut j = i + 1;
-            if j < len && bytes[j] == b'?' {
+            let has_q = j < len && bytes[j] == b'?';
+            if has_q {
                 j += 1;
             }
+            let digit_start = j;
             while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
                 j += 1;
             }
+            let has_digits = j > digit_start;
+            let followed_by_word_or_close = j + 1 < len
+                && (bytes[j + 1].is_ascii_alphanumeric() || bytes[j + 1] == b']');
             if j < len
-                && (bytes[j] == b'm' || bytes[j] == b'K' || bytes[j] == b'H' || bytes[j] == b'J' || bytes[j] == b'=')
+                && ((has_digits && matches!(bytes[j], b'm' | b'K' | b'H' | b'J'))
+                    || (has_q && has_digits && matches!(bytes[j], b'h' | b'l'))
+                    || (!has_q
+                        && !has_digits
+                        && matches!(bytes[j], b'K' | b'H' | b'J')
+                        && !followed_by_word_or_close))
                 && !(j + 1 < len && bytes[j + 1] == b']')
             {
                 i = j + 1;
@@ -2793,6 +2918,12 @@ pub fn run() {
             unified_pty_run_command,
             unified_pty_write_stdin,
             unified_pty_exec_foreground_repl,
+            unified_pty_repl_execute,
+            unified_pty_repl_cancel,
+            unified_pty_repl_set_mode,
+            unified_pty_set_repl_prefs,
+            unified_pty_repl_status,
+            unified_pty_live_snapshot,
             unified_pty_paste_multiline,
             unified_pty_interrupt,
             unified_pty_resize,
@@ -3052,6 +3183,17 @@ printf '\033[38;5;82m%s\033[0m\n' 'OK'
         assert!(out.contains(r"\x1b[?1h\x1b=\x1b[?25l\x1b[H\x1b[2J\x1b[0m"), "out={}", out);
         assert!(out.contains(r"\033[38;5;82m%s\033[0m"), "out={}", out);
         assert!(out.contains("[10m] task completed in [5h] with [2l] retries"), "out={}", out);
+    }
+
+    #[test]
+    fn test_strip_ansi_preserves_mcp_tags_and_brackets() {
+        let sample = "[21:43:20] [MCP] $ Write-Output \"test\" (Exit: 0, 24ms)\nPython 3.10.11 (Apr  5 2023, 00:38:17) [MSC v.1929 64 bit (AMD64)] on win32\n10[MCP] arr0[foo] [AAA] [zzz] [==== 100%] [AI PROMPT]\n0[0mhello0[1;32m world0[?25h[01;34mtext[0m0[K [H";
+        let out = strip_ansi_and_control_chars(sample);
+        assert!(out.contains("[21:43:20] [MCP] $ Write-Output \"test\""), "out={}", out);
+        assert!(out.contains("[MSC v.1929 64 bit (AMD64)] on win32"), "out={}", out);
+        assert!(out.contains("10[MCP] arr0[foo] [AAA] [zzz] [==== 100%] [AI PROMPT]"), "out={}", out);
+        assert!(out.contains("hello worldtext"), "out={}", out);
+        assert!(!out.contains("0[0m") && !out.contains("0[?25h") && !out.contains("[01;34m"), "out={}", out);
     }
 }
 

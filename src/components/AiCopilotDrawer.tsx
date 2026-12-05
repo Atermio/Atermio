@@ -211,7 +211,10 @@ const CopilotCodeBlockCard: React.FC<CopilotCodeCardProps> = ({
     if (!canExecuteAsCommand) return;
     let cancelled = false;
     const runnable = extractRunnableCommandText(codeBody);
-    invoke<[RiskLevel, string | null]>('assess_command_risk', { command: runnable })
+    invoke<[RiskLevel, string | null]>('assess_command_risk', {
+      command: runnable,
+      dialect: langTag || null,
+    })
       .then((res) => {
         if (!cancelled && Array.isArray(res)) {
           setRiskInfo({ level: res[0] || 'safe', reason: res[1] || undefined });
@@ -1272,6 +1275,14 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           kbSources: kbCfg.sources,
           kbEnabled: kbOn,
           mcpServers,
+          privacyMasking: (() => {
+            try {
+              const v = localStorage.getItem('aiterminal_privacy_masking_enabled');
+              return v === null ? true : v === 'true';
+            } catch {
+              return true;
+            }
+          })(),
         });
 
         const wasCancelled = resp.reply === '__COPILOT_CANCELLED__';
@@ -1366,7 +1377,10 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
             const firstBlock = matchedBlock;
             const runnable = extractRunnableCommandText(firstBlock.code);
             if (runnable && !runnable.includes('<')) {
-              invoke<[RiskLevel, string | null]>('assess_command_risk', { command: runnable })
+              invoke<[RiskLevel, string | null]>('assess_command_risk', {
+                command: runnable,
+                dialect: null,
+              })
                 .then((riskRes) => {
                   const rLevel: RiskLevel = Array.isArray(riskRes) ? riskRes[0] || 'safe' : 'safe';
                   const rReason = Array.isArray(riskRes) ? riskRes[1] || undefined : undefined;

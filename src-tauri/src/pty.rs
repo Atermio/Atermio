@@ -13,6 +13,35 @@ fn safe_remove_path(p: std::path::PathBuf) {
     }
 }
 
+/// Returns the length of the longest prefix of `bytes` that does not end with an
+/// incomplete (truncated) UTF-8 sequence. Invalid bytes in the middle are left in the
+/// prefix (they are decoded lossily by the caller); only a trailing partial sequence
+/// of at most 3 bytes is held back so it can be completed by the next read.
+fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    // Inspect at most the last 3 bytes for the start of a truncated sequence
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = bytes[i];
+        if b & 0xC0 == 0x80 {
+            // Continuation byte: keep looking backwards for the lead byte
+            continue;
+        }
+        let expected = if b & 0xE0 == 0xC0 {
+            2
+        } else if b & 0xF0 == 0xE0 {
+            3
+        } else if b & 0xF8 == 0xF0 {
+            4
+        } else {
+            // ASCII or invalid lead byte: nothing to carry
+            return len;
+        };
+        return if len - i < expected { i } else { len };
+    }
+    len
+}
+
 /// Sweeps stale temporary SSH askpass directories older than 10 minutes on startup
 pub fn cleanup_stale_auth_dirs() {
     let temp_dir = std::env::temp_dir();
@@ -135,19 +164,36 @@ impl PtyManager {
         std::thread::spawn(move || {
             use tauri::Manager;
             let mut buf = [0u8; 4096];
+            // Carry incomplete trailing UTF-8 sequences across reads so multi-byte
+            // characters (e.g. CJK) split between two reads are not decoded as U+FFFD.
+            let mut carry: Vec<u8> = Vec::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break, // EOF
                     Ok(n) => {
-                        let data = String::from_utf8_lossy(&buf[..n]).to_string();
-                        if let Some(rec) = app.try_state::<crate::recorder::SessionRecorderManager>() {
-                            rec.record_output(&rec_session_id, &data);
+                        carry.extend_from_slice(&buf[..n]);
+                        let valid_up_to = utf8_complete_prefix_len(&carry);
+                        if valid_up_to > 0 {
+                            let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
+                            let data = String::from_utf8_lossy(&chunk).to_string();
+                            if let Some(rec) = app.try_state::<crate::recorder::SessionRecorderManager>() {
+                                rec.record_output(&rec_session_id, &data);
+                            }
+                            let _ = broadcast_tx_reader.send(data.clone());
+                            let _ = app.emit(&event_name, data);
                         }
-                        let _ = broadcast_tx_reader.send(data.clone());
-                        let _ = app.emit(&event_name, data);
                     }
                     Err(_) => break,
                 }
+            }
+            // Flush any remaining (incomplete) bytes lossily at EOF
+            if !carry.is_empty() {
+                let tail = String::from_utf8_lossy(&carry).to_string();
+                if let Some(rec) = app.try_state::<crate::recorder::SessionRecorderManager>() {
+                    rec.record_output(&rec_session_id, &tail);
+                }
+                let _ = broadcast_tx_reader.send(tail.clone());
+                let _ = app.emit(&event_name, tail);
             }
         });
 
@@ -869,7 +915,22 @@ fn normalize_conpty_soft_wraps(raw: &str) -> String {
 
 #[cfg(test)]
 mod pty_tests {
-    use super::normalize_conpty_soft_wraps;
+    use super::{normalize_conpty_soft_wraps, utf8_complete_prefix_len};
+
+    #[test]
+    fn test_utf8_complete_prefix_len_holds_back_partial_sequences() {
+        let zh = "中文".as_bytes(); // 6 bytes, two 3-byte chars
+        assert_eq!(utf8_complete_prefix_len(zh), 6);
+        assert_eq!(utf8_complete_prefix_len(&zh[..4]), 3);
+        assert_eq!(utf8_complete_prefix_len(&zh[..5]), 3);
+        assert_eq!(utf8_complete_prefix_len(b"abc"), 3);
+        assert_eq!(utf8_complete_prefix_len(&[]), 0);
+        // Truncated 4-byte emoji after ASCII
+        let emoji = "a\u{1F600}".as_bytes();
+        assert_eq!(utf8_complete_prefix_len(&emoji[..4]), 1);
+        // Invalid lone continuation bytes are not carried (decoded lossily)
+        assert_eq!(utf8_complete_prefix_len(&[0x61, 0x80, 0x80, 0x80, 0x80]), 5);
+    }
 
     #[test]
     fn test_normalize_conpty_soft_wraps_dedups_and_joins() {

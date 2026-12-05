@@ -92,12 +92,25 @@ pub fn cancel_copilot_request(
 /// Heuristic safety router: returns true if a command looks like a Linux/OS host shell probe
 /// rather than a SQL / interactive database REPL statement, so `target="auto"` automatically
 /// runs host diagnostics out-of-band instead of sending bash syntax into `mysql>` / `SQL>`.
-fn looks_like_host_shell_command_for_db_repl(cmd: &str) -> bool {
+fn looks_like_host_shell_command_for_db_repl(cmd: &str, dialect_name: Option<&str>) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return false;
     }
+    // Unhookable shell-as-REPL fallback (`N-09`): ALL commands are shell commands meant for the
+    // foreground container/remote shell, never out-of-band on the outermost host.
+    if dialect_name
+        .map(|d| d.trim().eq_ignore_ascii_case("shell"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let dialect = dialect_name.and_then(crate::repl_dialect::ReplDialect::from_str);
     let lower = trimmed.to_ascii_lowercase();
+    let has_shell_path_or_redir = lower.contains(" /proc/")
+        || lower.contains(" /etc/")
+        || lower.contains(" /var/log/")
+        || lower.contains("2>/dev/null");
     // Explicit SQL / DB / REPL meta-commands ALWAYS stay in the foreground REPL
     if lower.starts_with("select ")
         || lower.starts_with("show ")
@@ -123,7 +136,33 @@ fn looks_like_host_shell_command_for_db_repl(cmd: &str) -> bool {
     {
         return false;
     }
-    let first = lower.split_whitespace().next().unwrap_or("");
+    let mut parts = lower.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+
+    // Redis native commands (`PING`, `ECHO <msg>`, `INFO`, `TIME`, etc.) stay inside `redis-cli`
+    // unless invoked with clear OS shell flags/paths (e.g. `ping -c 1 10.0.0.1`, `echo $PATH`).
+    if dialect == Some(crate::repl_dialect::ReplDialect::Redis) && !has_shell_path_or_redir {
+        if first == "ping" {
+            return second.map_or(false, |arg| arg.starts_with('-') || arg.contains('.'));
+        }
+        if first == "echo" {
+            return lower.contains('$') || lower.contains(';') || lower.contains('|');
+        }
+    }
+    // Bare `ping` with no target host/flag is never a valid OS shell command.
+    if first == "ping" && second.is_none() {
+        return false;
+    }
+    // Python/Node expressions like `id(x)`, `for x in ...:`, `if x:` stay inside the language REPL.
+    if matches!(
+        dialect,
+        Some(crate::repl_dialect::ReplDialect::Python | crate::repl_dialect::ReplDialect::Node)
+    ) && matches!(first, "id" | "for" | "if" | "while" | "echo")
+        && !has_shell_path_or_redir
+    {
+        return false;
+    }
     matches!(
         first,
         "echo"
@@ -178,10 +217,86 @@ fn looks_like_host_shell_command_for_db_repl(cmd: &str) -> bool {
             | "dnf"
             | "apt"
             | "dpkg"
-    ) || lower.contains(" /proc/")
-        || lower.contains(" /etc/")
-        || lower.contains(" /var/log/")
-        || lower.contains("2>/dev/null")
+    ) || has_shell_path_or_redir
+}
+
+/// Extracts an explicit `dialect:<name>` token from an environment description string.
+fn extract_dialect_token(env: &str) -> Option<crate::repl_dialect::ReplDialect> {
+    let lower = env.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("dialect:") {
+        let pos = from + rel;
+        let ok_before = pos == 0
+            || !lower[..pos]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false);
+        let after = pos + "dialect:".len();
+        if ok_before {
+            let name: String = lower[after..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '*'))
+                .collect();
+            if !name.is_empty() {
+                if let Some(d) = crate::repl_dialect::ReplDialect::from_str(&name) {
+                    if d.is_repl() {
+                        return Some(d);
+                    }
+                }
+            }
+        }
+        from = after;
+    }
+    None
+}
+
+fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let mut from = 0usize;
+    while let Some(rel) = haystack_lower[from..].find(word) {
+        let pos = from + rel;
+        let end = pos + word.len();
+        let ok_before = pos == 0
+            || !haystack_lower[..pos]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false);
+        let ok_after = end >= haystack_lower.len()
+            || !haystack_lower[end..]
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false);
+        if ok_before && ok_after {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Recursively restores `RequestSanitizer` runtime placeholders inside JSON string values.
+fn restore_json_strings(
+    val: &serde_json::Value,
+    sanitizer: &crate::privacy::RequestSanitizer,
+) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) => serde_json::Value::String(sanitizer.restore(s)),
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|item| restore_json_strings(item, sanitizer))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), restore_json_strings(v, sanitizer));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 pub fn resolve_tool_approval_waiter(step_id: &str, approved: bool) -> bool {
@@ -194,7 +309,7 @@ pub fn resolve_tool_approval_waiter(step_id: &str, approved: bool) -> bool {
     false
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum RiskLevel {
     Safe,
@@ -859,6 +974,220 @@ impl AiEngine {
         (RiskLevel::Safe, None)
     }
 
+    /// Resolves an active REPL dialect from an optional explicit `dialect` parameter
+    /// (such as `"postgres"`, `"dialect:oracle"`, `"shell"`) and/or `environment` label.
+    fn detect_repl_dialect_from_env(
+        env: &str,
+        explicit_dialect: Option<&str>,
+    ) -> Option<crate::repl_dialect::ReplDialect> {
+        use crate::repl_dialect::ReplDialect;
+
+        if let Some(raw) = explicit_dialect.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.eq_ignore_ascii_case("shell") {
+                return None;
+            }
+            return ReplDialect::from_str(raw).filter(ReplDialect::is_repl);
+        }
+
+        if let Some(d) = extract_dialect_token(env) {
+            return Some(d);
+        }
+
+        let lower = env.to_lowercase();
+        let is_net = lower.contains("network")
+            || lower.contains("switch")
+            || lower.contains("router")
+            || lower.contains("telnet")
+            || lower.contains("serial")
+            || lower.contains("comware")
+            || lower.contains("cisco");
+
+        if !is_net
+            && (env.contains("SQL>")
+                || lower.contains("sql>")
+                || lower.contains("oracle")
+                || lower.contains("sql*plus")
+                || lower.contains("sqlplus")
+                || lower.contains("disql")
+                || lower.contains("dameng")
+                || lower.contains("dmsql"))
+        {
+            return Some(ReplDialect::Oracle);
+        }
+        if lower.contains("sql server")
+            || lower.contains("sqlserver")
+            || lower.contains("sqlcmd")
+            || lower.contains("mssql")
+            || lower.contains("t-sql")
+        {
+            return Some(ReplDialect::SqlServer);
+        }
+        if lower.contains("clickhouse") {
+            return Some(ReplDialect::ClickHouse);
+        }
+        if lower.contains("duckdb") {
+            return Some(ReplDialect::DuckDb);
+        }
+        if lower.contains("sqlite") {
+            return Some(ReplDialect::Sqlite);
+        }
+        if lower.contains("postgresql")
+            || lower.contains("postgres")
+            || lower.contains("psql")
+            || lower.contains("gsql")
+            || lower.contains("opengauss")
+            || lower.contains("kingbase")
+        {
+            return Some(ReplDialect::Postgres);
+        }
+        if lower.contains("mysql")
+            || lower.contains("mariadb")
+            || lower.contains("obclient")
+            || lower.contains("tidb")
+        {
+            return Some(ReplDialect::MySql);
+        }
+        if lower.contains("redis") || lower.contains("valkey") {
+            return Some(ReplDialect::Redis);
+        }
+        if lower.contains("mongodb") || lower.contains("mongosh") {
+            return Some(ReplDialect::Mongo);
+        }
+        let has_host_shell = lower.contains("bash") || lower.contains("powershell");
+        let explicit_repl_hint = lower.contains("repl") || lower.contains("interactive");
+        if lower.contains("ipython")
+            || env.contains(">>>")
+            || ((lower.contains("python") || contains_ascii_word(&lower, "py"))
+                && (!has_host_shell || explicit_repl_hint))
+        {
+            return Some(ReplDialect::Python);
+        }
+        if lower.contains("node.js")
+            || lower.contains("nodejs")
+            || lower.contains("node repl")
+            || ((contains_ascii_word(&lower, "node")
+                || contains_ascii_word(&lower, "deno")
+                || contains_ascii_word(&lower, "bun"))
+                && (!has_host_shell || explicit_repl_hint))
+        {
+            return Some(ReplDialect::Node);
+        }
+        None
+    }
+
+    /// Builds bilingual environment constraints for command generation (`ask_ai`) inside a REPL.
+    fn repl_suggestion_env_rule(dialect: crate::repl_dialect::ReplDialect, is_en: bool) -> String {
+        use crate::repl_dialect::ReplDialect;
+        match (dialect, is_en) {
+            (ReplDialect::MySql, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside an interactive MySQL / MariaDB client (`mysql>`). Generate ONLY valid MySQL SQL statements (ending with `;`) or mysql client meta-commands (e.g., `SHOW FULL PROCESSLIST;`, `SELECT ...;`, `\\s`). NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::MySql, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于交互式 MySQL / MariaDB 客户端（`mysql>`）内部！你必须且只能生成可直接在该客户端执行的合法 SQL 语句（以 `;` 结尾）或 mysql 元命令（如 `SHOW FULL PROCESSLIST;`、`SELECT ...;`、`\\s`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+            (ReplDialect::Postgres, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside PostgreSQL `psql`! Generate ONLY valid PostgreSQL SQL statements (ending with `;`) or `psql` backslash commands (e.g., `\\dt`, `\\d+ table`, `SELECT ...;`). NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::Postgres, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 PostgreSQL `psql` 交互终端内部！你必须且只能生成合法的 PostgreSQL SQL 语句（以 `;` 结尾）或 `psql` 反斜杠元命令（如 `\\dt`、`\\d+ 表名`、`SELECT ...;`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+            (ReplDialect::Oracle, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside Oracle SQL*Plus / DM `disql` (`SQL>`)! Generate ONLY valid Oracle/DM SQL statements (ending with `;`), PL/SQL blocks (terminated with `/` on a new line), or SQL*Plus commands (e.g., `SELECT instance_name, status FROM v$instance;`, `DESC table_name`). NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::Oracle, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 Oracle SQL*Plus / 达梦 `disql`（`SQL>`）交互客户端内部！你必须且只能生成合法的 Oracle/DM SQL 语句（以 `;` 结尾）、PL/SQL 块（单独一行 `/` 结束）或 SQL*Plus 指令（如 `SELECT instance_name, status FROM v$instance;`、`DESC 表名`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+            (ReplDialect::SqlServer, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside SQL Server `sqlcmd` (`1>`)! Generate ONLY valid T-SQL statements and `sqlcmd` batches — include the `GO` batch separator to execute buffered statements (e.g., `SELECT @@VERSION;\\nGO`) or `:help`/`:List` commands. NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::SqlServer, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 SQL Server `sqlcmd`（`1>`）交互终端内部！你必须且只能生成合法的 T-SQL 语句或 `sqlcmd` 命令 —— 注意 `sqlcmd` 需要使用 `GO` 批处理分隔符提交执行（例如 `SELECT @@VERSION;\\nGO`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+            (ReplDialect::ClickHouse, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside ClickHouse client! Generate ONLY valid ClickHouse SQL statements (ending with `;`, e.g., `SHOW DATABASES;`, `SELECT * FROM system.processes;`). NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::ClickHouse, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 ClickHouse 交互客户端内部！你必须且只能生成合法的 ClickHouse SQL 语句（以 `;` 结尾，如 `SHOW DATABASES;`、`SELECT * FROM system.processes;`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+            (ReplDialect::Sqlite, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `sqlite3`! Generate ONLY valid SQLite SQL statements (ending with `;`) or SQLite dot-commands (such as `.tables`, `.schema`, `.headers on`, `.mode column`). NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::Sqlite, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 `sqlite3` 交互客户端内部！你必须且只能生成合法的 SQLite SQL 语句（以 `;` 结尾）或 SQLite 点命令（如 `.tables`、`.schema`、`.headers on`、`.mode column`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+            (ReplDialect::DuckDb, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside DuckDB CLI! Generate ONLY valid DuckDB SQL statements (ending with `;`, e.g., `SHOW TABLES;`, `SUMMARIZE tbl;`) or DuckDB dot-commands (e.g., `.tables`, `.mode box`). NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::DuckDb, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 DuckDB CLI 交互终端内部！你必须且只能生成合法的 DuckDB SQL 语句（以 `;` 结尾，如 `SHOW TABLES;`、`SUMMARIZE tbl;`）或点命令（如 `.tables`、`.mode box`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+            (ReplDialect::Redis, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `redis-cli`! Generate ONLY valid Redis commands (such as `INFO memory`, `CLIENT LIST`, `SLOWLOG GET 10`, `DBSIZE`, `SCAN 0 MATCH * COUNT 20`). NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::Redis, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 `redis-cli` 交互终端内部！你必须且只能生成原生 Redis 指令（如 `INFO memory`、`CLIENT LIST`、`SLOWLOG GET 10`、`SCAN 0 MATCH * COUNT 20`），绝对严禁生成操作系统 Shell 命令！".to_string()
+            }
+            (ReplDialect::Mongo, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `mongosh` / MongoDB Shell! Generate ONLY valid MongoDB shell expressions or helpers (such as `db.stats()`, `show dbs`, `db.currentOp()`). NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::Mongo, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 `mongosh` / MongoDB 交互 Shell 内部！你必须且只能生成合法的 MongoDB Shell 表达式（如 `db.stats()`、`show dbs`、`db.currentOp()`），绝对严禁生成操作系统 Shell 命令！".to_string()
+            }
+            (ReplDialect::Python, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside a Python / IPython REPL (`>>>`)! Generate ONLY valid Python expressions or statements for the REPL. NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::Python, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 Python / IPython 交互式 REPL（`>>>`）内部！你必须且只能生成可直接在该 REPL 中执行的合法 Python 语句或表达式，绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+            (ReplDialect::Node, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside a Node.js REPL (`>`)! Generate ONLY valid JavaScript/Node.js expressions or REPL dot-commands (e.g., `.help`, `process.version`). NEVER generate Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::Node, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于 Node.js 交互式 REPL（`>`）内部！你必须且只能生成可直接在该 REPL 中执行的合法 JavaScript/Node.js 语句或点命令（如 `.help`、`process.version`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+            (ReplDialect::Generic, true) => {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside an interactive REPL client! Generate ONLY valid input for this interactive client, never Linux shell or PowerShell commands!".to_string()
+            }
+            (ReplDialect::Generic, false) => {
+                "【极端重要子终端环境限制】：用户当前正处于交互式 REPL 客户端内部！你必须且只能生成适用于当前交互客户端的合法输入，绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
+            }
+        }
+    }
+
+    /// Builds bilingual environment constraints for execution review (`review_command_execution`) inside a REPL.
+    fn repl_review_env_rule(dialect: crate::repl_dialect::ReplDialect, is_en: bool) -> String {
+        let name = dialect.display_name();
+        if is_en {
+            let sql_hint = if dialect == crate::repl_dialect::ReplDialect::SqlServer {
+                "Any suggested `next_command` MUST be a valid statement for SQL Server sqlcmd (end batches with `GO` where needed)"
+            } else if dialect == crate::repl_dialect::ReplDialect::Oracle {
+                "Any suggested `next_command` MUST be a valid Oracle SQL*Plus / DM disql statement (SQL statements must end with `;`, PL/SQL blocks with `/`)"
+            } else if dialect.is_sql() {
+                "Any suggested `next_command` MUST be a valid statement for the same client (SQL statements ending with `;`, or client meta/dot commands where applicable)"
+            } else {
+                "Any suggested `next_command` MUST be a valid statement or expression for the same interactive client"
+            };
+            format!(
+                "【CRITICAL REPL ENVIRONMENT CONSTRAINT】: The executed command ran INSIDE the interactive `{}` client, NOT in an OS shell! Diagnose and explain any error messages using `{}` syntax, error codes, and semantics. {}. NEVER suggest Linux Bash or Windows PowerShell commands in `next_command`!",
+                name, name, sql_hint
+            )
+        } else {
+            let sql_hint = if dialect == crate::repl_dialect::ReplDialect::SqlServer {
+                "如需给出 `next_command`，必须且只能是合法的 SQL Server sqlcmd 语句（按需附带 `GO` 批处理分隔符）"
+            } else if dialect == crate::repl_dialect::ReplDialect::Oracle {
+                "如需给出 `next_command`，必须且只能是合法的 Oracle SQL*Plus / 达梦 disql 语句（SQL 语句须以 `;` 结尾，PL/SQL 块以单独 `/` 结尾）"
+            } else if dialect.is_sql() {
+                "如需给出 `next_command`，必须且只能是同一数据库客户端的合法指令（SQL 语句须以 `;` 结尾，或使用该客户端支持的元命令/点命令）"
+            } else {
+                "如需给出 `next_command`，必须且只能是同一交互式客户端内的合法语句或指令"
+            };
+            format!(
+                "【极端重要交互式 REPL 环境限制】：刚刚执行的命令是在 `{}` 交互客户端**内部**运行的，而非操作系统 Shell！请严格依据 `{}` 的语法、错误码与语义解释报错原因；{}，绝对严禁在 `next_command` 中建议 Linux Bash 或 Windows PowerShell 命令！",
+                name, name, sql_hint
+            )
+        }
+    }
+
     /// Returns true if the endpoint points to a local keyless inference server
     /// (Ollama, LM Studio, vLLM, LocalAI, etc.).
     pub fn is_local_keyless_endpoint(endpoint: &str) -> bool {
@@ -1511,6 +1840,79 @@ impl AiEngine {
         })
     }
 
+    /// Resiliently extracts a JSON string (or `null` -> empty string) value for `key` from slightly
+    /// malformed LLM JSON (e.g. duplicate trailing `"}`, raw unescaped newline inside a string, or
+    /// unescaped quotes inside a prose explanation), preventing raw JSON wrappers from ever leaking
+    /// into `command`.
+    fn extract_json_string_field_loose(raw: &str, key: &str) -> Option<String> {
+        let needle = format!("\"{}\"", key);
+        let mut search_from = 0usize;
+        while let Some(rel) = raw[search_from..].find(&needle) {
+            let pos = search_from + rel + needle.len();
+            let after = raw[pos..].trim_start();
+            let Some(after_colon) = after.strip_prefix(':') else {
+                search_from = pos;
+                continue;
+            };
+            let val = after_colon.trim_start();
+            if val.starts_with("null") {
+                return Some(String::new());
+            }
+            let Some(rest) = val.strip_prefix('"') else {
+                search_from = pos;
+                continue;
+            };
+            let mut out = String::new();
+            let mut chars = rest.char_indices().peekable();
+            while let Some((idx, ch)) = chars.next() {
+                if ch == '\\' {
+                    if let Some((_, esc)) = chars.next() {
+                        match esc {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            'b' => out.push('\x08'),
+                            'f' => out.push('\x0c'),
+                            'u' => {
+                                let mut hex = String::with_capacity(4);
+                                for _ in 0..4 {
+                                    if let Some((_, h)) = chars.next() {
+                                        hex.push(h);
+                                    }
+                                }
+                                if let Ok(cp) = u32::from_str_radix(&hex, 16) {
+                                    if let Some(c) = char::from_u32(cp) {
+                                        out.push(c);
+                                    }
+                                }
+                            }
+                            other => out.push(other),
+                        }
+                    }
+                    continue;
+                }
+                if ch == '"' {
+                    let tail = rest[idx + 1..].trim_start();
+                    if tail.is_empty()
+                        || tail.starts_with(',')
+                        || tail.starts_with('}')
+                        || tail.starts_with("```")
+                    {
+                        return Some(out);
+                    }
+                    out.push('"');
+                    continue;
+                }
+                out.push(ch);
+            }
+            return Some(out);
+        }
+        None
+    }
+
     /// Extracts executable command and explanation from LLM response text
     pub fn extract_command_and_explanation(raw: &str, prompt: &str) -> (String, String) {
         let trimmed = raw.trim();
@@ -1521,20 +1923,52 @@ impl AiEngine {
             explanation: Option<String>,
         }
 
+        let resolve_parsed = |parsed: LlmJson| -> Option<(String, String)> {
+            let cmd = parsed.command.unwrap_or_default().trim().to_string();
+            let exp = parsed.explanation.unwrap_or_default().trim().to_string();
+            if !cmd.is_empty() {
+                return Some((
+                    cmd,
+                    if !exp.is_empty() {
+                        exp
+                    } else {
+                        format!("Goal: {}", prompt)
+                    },
+                ));
+            }
+            // Valid JSON with intentionally empty/null `command` and a real `explanation`
+            // (e.g. Canvas AI Dock pure Q&A where no keystrokes or commands are needed).
+            if !exp.is_empty() {
+                return Some((String::new(), exp));
+            }
+            None
+        };
+
+        let parse_json_candidate = |json_str: &str| -> Option<(String, String)> {
+            if let Ok(parsed) = serde_json::from_str::<LlmJson>(json_str) {
+                if let Some(res) = resolve_parsed(parsed) {
+                    return Some(res);
+                }
+            }
+            // Fallback for slightly malformed JSON (duplicate trailing `"}`, raw newline in string, etc.)
+            let loose_cmd = Self::extract_json_string_field_loose(json_str, "command");
+            let loose_exp = Self::extract_json_string_field_loose(json_str, "explanation");
+            if loose_cmd.is_some() || loose_exp.is_some() {
+                return resolve_parsed(LlmJson {
+                    command: loose_cmd,
+                    explanation: loose_exp,
+                });
+            }
+            None
+        };
+
         // 1. Try extracting from ```json ... ``` code block
         if let Some(start) = trimmed.find("```json") {
             let after_start = &trimmed[start + 7..];
             if let Some(end) = after_start.find("```") {
                 let json_str = after_start[..end].trim();
-                if let Ok(parsed) = serde_json::from_str::<LlmJson>(json_str) {
-                    if let Some(cmd) = parsed.command {
-                        if !cmd.trim().is_empty() {
-                            return (
-                                cmd.trim().to_string(),
-                                parsed.explanation.unwrap_or_else(|| format!("Goal: {}", prompt)),
-                            );
-                        }
-                    }
+                if let Some(res) = parse_json_candidate(json_str) {
+                    return res;
                 }
             }
         }
@@ -1544,16 +1978,13 @@ impl AiEngine {
             if let Some(end) = trimmed.rfind('}') {
                 if end > start {
                     let json_str = &trimmed[start..=end];
-                    if let Ok(parsed) = serde_json::from_str::<LlmJson>(json_str) {
-                        if let Some(cmd) = parsed.command {
-                            if !cmd.trim().is_empty() {
-                                return (
-                                    cmd.trim().to_string(),
-                                    parsed.explanation.unwrap_or_else(|| format!("Goal: {}", prompt)),
-                                );
-                            }
-                        }
+                    if let Some(res) = parse_json_candidate(json_str) {
+                        return res;
                     }
+                }
+            } else if trimmed[start..].contains("\"command\"") || trimmed[start..].contains("\"explanation\"") {
+                if let Some(res) = parse_json_candidate(&trimmed[start..]) {
+                    return res;
                 }
             }
         }
@@ -1565,7 +1996,7 @@ impl AiEngine {
                 let after_start = &trimmed[start + tag.len()..];
                 if let Some(end) = after_start.find("```") {
                     let cmd_str = after_start[..end].trim();
-                    if !cmd_str.is_empty() {
+                    if !cmd_str.is_empty() && !cmd_str.starts_with('{') {
                         return (
                             cmd_str.to_string(),
                             format!("Execute command for goal: {}", prompt),
@@ -1575,7 +2006,17 @@ impl AiEngine {
             }
         }
 
-        // 4. Fallback cleanup: strip conversational preamble phrases
+        // 4. Fallback cleanup: strip conversational preamble phrases and never treat
+        // bare JSON/markdown delimiters (`{`, `}`, `[`, `]`, ```) or raw JSON objects as commands.
+        let looks_like_json_wrapper = |s: &str| -> bool {
+            let t = s.trim();
+            matches!(t, "{" | "}" | "[" | "]")
+                || t.starts_with("```")
+                || t.starts_with("\"command\"")
+                || t.starts_with("\"explanation\"")
+                || (t.starts_with('{') && (t.contains("\"command\"") || t.contains("\"explanation\"")))
+        };
+
         let lines: Vec<&str> = trimmed.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
         let mut chosen_cmd = String::new();
         for line in lines {
@@ -1588,6 +2029,7 @@ impl AiEngine {
                 || lower.starts_with("here is")
                 || lower.starts_with("sure")
                 || line.starts_with('#')
+                || looks_like_json_wrapper(line)
             {
                 continue;
             }
@@ -1596,7 +2038,11 @@ impl AiEngine {
         }
 
         if chosen_cmd.is_empty() {
-            chosen_cmd = trimmed.lines().next().unwrap_or(trimmed).to_string();
+            let first = trimmed.lines().next().unwrap_or(trimmed).trim();
+            if looks_like_json_wrapper(first) {
+                return (String::new(), trimmed.to_string());
+            }
+            chosen_cmd = first.to_string();
         }
 
         (chosen_cmd, format!("Goal: {}", prompt))
@@ -2856,24 +3302,20 @@ impl AiEngine {
             }
         };
         let shell_lower = shell_name.to_lowercase();
-        let is_network_device = shell_lower.contains("network")
-            || shell_lower.contains("switch")
-            || shell_lower.contains("router")
-            || shell_lower.contains("telnet")
-            || shell_lower.contains("serial")
-            || shell_lower.contains("comware")
-            || shell_lower.contains("cisco");
-        let is_sql_repl = shell_lower.contains("mysql")
-            || shell_lower.contains("postgresql")
-            || shell_lower.contains("psql")
-            || shell_lower.contains("sqlite")
-            || shell_lower.contains("sql interactive");
-        let is_redis_repl = shell_lower.contains("redis");
-        let is_mongo_repl = shell_lower.contains("mongodb") || shell_lower.contains("mongosh");
+        let repl_dialect = Self::detect_repl_dialect_from_env(&shell_name, None);
+        let is_generic_sql_repl = repl_dialect.is_none() && shell_lower.contains("sql interactive");
+        let is_network_device = repl_dialect.is_none()
+            && !is_generic_sql_repl
+            && (shell_lower.contains("network")
+                || shell_lower.contains("switch")
+                || shell_lower.contains("router")
+                || shell_lower.contains("telnet")
+                || shell_lower.contains("serial")
+                || shell_lower.contains("comware")
+                || shell_lower.contains("cisco"));
         let is_target_linux = !is_network_device
-            && !is_sql_repl
-            && !is_redis_repl
-            && !is_mongo_repl
+            && repl_dialect.is_none()
+            && !is_generic_sql_repl
             && (shell_lower.contains("linux")
                 || shell_lower.contains("bash")
                 || shell_lower.contains("container")
@@ -2881,35 +3323,46 @@ impl AiEngine {
 
         let is_en = language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
 
-        let env_rules = if is_en {
-            if is_sql_repl {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside an interactive SQL Database CLI (`mysql>` / `psql` / `sqlite3`)! You MUST generate a valid SQL statement or database CLI meta-command (such as `SHOW FULL PROCESSLIST;`, `SELECT ...;`, `\\dt`), NOT Linux Bash or PowerShell commands!"
-            } else if is_redis_repl {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `redis-cli`! You MUST generate a valid Redis command (such as `INFO memory`, `CLIENT LIST`, `SLOWLOG GET 10`, `DBSIZE`), NOT Linux Bash or PowerShell commands!"
-            } else if is_mongo_repl {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `mongosh` / MongoDB Shell! Generate a valid MongoDB shell expression (such as `db.stats()`, `show dbs`, `db.currentOp()`), NOT OS shell commands!"
+        let env_rules = if let Some(d) = repl_dialect {
+            Self::repl_suggestion_env_rule(d, is_en)
+        } else if is_en {
+            if is_generic_sql_repl {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside an interactive SQL Database CLI (`mysql>` / `psql` / `sqlite3`)! You MUST generate a valid SQL statement or database CLI meta-command (such as `SHOW FULL PROCESSLIST;`, `SELECT ...;`, `\\dt`), NOT Linux Bash or PowerShell commands!".to_string()
             } else if is_network_device {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Inspect the active Device Prompt in the environment/context to match the exact vendor syntax:\n  - Cisco IOS / Ruijie RGOS (`Switch#`, `Switch>`, `Router(config)#` — ends with `#` or `>` without `<...>`): Use Cisco syntax ONLY (`show running-config`, `show ip interface brief`, `configure terminal`, `copy running-config tftp://<LAN_IP>/running-config.cfg`, `write memory`). NEVER generate H3C/Huawei commands like `display ...`, `system-view`, or `tftp <ip> put`!\n  - H3C Comware / Huawei VRP (`<Switch>`, `[Switch]` — wrapped in `<...>` or `[...]`): Use Comware/VRP syntax (`display current-configuration`, `display interface brief`, `system-view`, `tftp <LAN_IP> put startup.cfg startup.cfg`, `save`).\n  - Built-in TFTP/FTP/HTTP Toolbox Rule: Whenever exporting/backing up switch configs, ALWAYS call `get_local_network_ips` AND `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` BEFORE returning the switch export command (and NEVER use `127.0.0.1`!). Strictly DO NOT generate Linux Bash or Windows PowerShell commands!"
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Inspect the active Device Prompt in the environment/context to match the exact vendor syntax:\n  - Cisco IOS / Ruijie RGOS (`Switch#`, `Switch>`, `Router(config)#` — ends with `#` or `>` without `<...>`): Use Cisco syntax ONLY (`show running-config`, `show ip interface brief`, `configure terminal`, `copy running-config tftp://<LAN_IP>/running-config.cfg`, `write memory`). NEVER generate H3C/Huawei commands like `display ...`, `system-view`, or `tftp <ip> put`!\n  - H3C Comware / Huawei VRP (`<Switch>`, `[Switch]` — wrapped in `<...>` or `[...]`): Use Comware/VRP syntax (`display current-configuration`, `display interface brief`, `system-view`, `tftp <LAN_IP> put startup.cfg startup.cfg`, `save`).\n  - Built-in TFTP/FTP/HTTP Toolbox Rule: Whenever exporting/backing up switch configs, ALWAYS call `get_local_network_ips` AND `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` BEFORE returning the switch export command (and NEVER use `127.0.0.1`!). Strictly DO NOT generate Linux Bash or Windows PowerShell commands!".to_string()
             } else if is_target_linux {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux (or Linux Container Shell)! You MUST generate standard Linux Bash/POSIX sh commands (e.g., `free -h`, `ps aux`, `df -h`). Strictly DO NOT generate any Windows PowerShell commands (such as Get-CimInstance, Get-Process, etc.)!"
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux (or Linux Container Shell)! You MUST generate standard Linux Bash/POSIX sh commands (e.g., `free -h`, `ps aux`, `df -h`). Strictly DO NOT generate any Windows PowerShell commands (such as Get-CimInstance, Get-Process, etc.)!".to_string()
             } else {
-                "【ENVIRONMENT NOTE】: Current execution environment is Windows. Prefer clean, native PowerShell commands."
+                "【ENVIRONMENT NOTE】: Current execution environment is Windows. Prefer clean, native PowerShell commands.".to_string()
             }
-        } else if is_sql_repl {
-            "【极端重要子终端环境限制】：用户当前正处于交互式 SQL 数据库命令行内部（如 `mysql>` / `psql` / `sqlite3`）！你必须且只能生成可直接在该数据库提示符下执行的标准 SQL 语句或数据库元命令（如 `SHOW FULL PROCESSLIST;`、`SELECT ...;`、`\\dt` 等），绝对严禁生成 Linux Bash 或 PowerShell 宿主系统命令！"
-        } else if is_redis_repl {
-            "【极端重要子终端环境限制】：用户当前正处于 `redis-cli` 交互终端内部！你必须且只能生成原生 Redis 指令（如 `INFO memory`、`CLIENT LIST`、`SLOWLOG GET 10`、`SCAN 0 MATCH * COUNT 20`），严禁生成操作系统 Shell 命令！"
-        } else if is_mongo_repl {
-            "【极端重要子终端环境限制】：用户当前正处于 `mongosh` / MongoDB 交互 Shell 内部！请仅生成合法的 MongoDB Shell 表达式（如 `db.stats()`、`show dbs`、`db.currentOp()`），严禁生成操作系统 Shell 命令！"
+        } else if is_generic_sql_repl {
+            "【极端重要子终端环境限制】：用户当前正处于交互式 SQL 数据库命令行内部（如 `mysql>` / `psql` / `sqlite3`）！你必须且只能生成可直接在该数据库提示符下执行的标准 SQL 语句或数据库元命令（如 `SHOW FULL PROCESSLIST;`、`SELECT ...;`、`\\dt` 等），绝对严禁生成 Linux Bash 或 PowerShell 宿主系统命令！".to_string()
         } else if is_network_device {
-            "【极端重要网络设备厂商语法限制】：当前执行环境为交换机/路由器命令行界面！你必须严格根据环境描述与终端上下文中的【设备提示符样式】精准区分厂商语法，严禁混用：\n  - 思科 Cisco IOS / 锐捷 RGOS（提示符如 `Switch#`、`Switch>`、`Switch(config)#`，以 `#` 或 `>` 结尾且无尖括号）：必须且只能使用思科系命令（查看配置 `show running-config`、查看接口 `show ip interface brief`、进入配置模式 `configure terminal`、导出配置 `copy running-config tftp://<本机局域网IP>/running-config.cfg`、保存配置 `write memory`），绝对严禁生成华三/华为的 `display ...`、`system-view` 或 `tftp <ip> put ...`！\n  - 华三 H3C Comware / 华为 VRP（提示符如 `<H3C>`、`[H3C]`、`<Huawei>`，带尖括号或方括号）：使用华三/华为命令（`display current-configuration`、`system-view`、`tftp <本机局域网IP> put startup.cfg startup.cfg`、`save`）。\n  - 【内置工具箱自动联动】：若用户要求用 TFTP/FTP/HTTP 导出配置或传文件，在返回交换机命令前，你必须先调用 `get_local_network_ips` 获取本机真实局域网 IP（绝不可用 `127.0.0.1`），并立即调用 `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` 先将本机内置 TFTP 服务启动起来！绝对严禁生成任何 Linux Bash 或 Windows PowerShell 命令！"
+            "【极端重要网络设备厂商语法限制】：当前执行环境为交换机/路由器命令行界面！你必须严格根据环境描述与终端上下文中的【设备提示符样式】精准区分厂商语法，严禁混用：\n  - 思科 Cisco IOS / 锐捷 RGOS（提示符如 `Switch#`、`Switch>`、`Switch(config)#`，以 `#` 或 `>` 结尾且无尖括号）：必须且只能使用思科系命令（查看配置 `show running-config`、查看接口 `show ip interface brief`、进入配置模式 `configure terminal`、导出配置 `copy running-config tftp://<本机局域网IP>/running-config.cfg`、保存配置 `write memory`），绝对严禁生成华三/华为的 `display ...`、`system-view` 或 `tftp <ip> put ...`！\n  - 华三 H3C Comware / 华为 VRP（提示符如 `<H3C>`、`[H3C]`、`<Huawei>`，带尖括号或方括号）：使用华三/华为命令（`display current-configuration`、`system-view`、`tftp <本机局域网IP> put startup.cfg startup.cfg`、`save`）。\n  - 【内置工具箱自动联动】：若用户要求用 TFTP/FTP/HTTP 导出配置或传文件，在返回交换机命令前，你必须先调用 `get_local_network_ips` 获取本机真实局域网 IP（绝不可用 `127.0.0.1`），并立即调用 `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` 先将本机内置 TFTP 服务启动起来！绝对严禁生成任何 Linux Bash 或 Windows PowerShell 命令！".to_string()
         } else if is_target_linux {
-            "【极端重要环境限制】：当前执行环境为 Linux 系统（或容器内部 Shell）！你必须且只能生成标准 Linux Bash / sh 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！"
+            "【极端重要环境限制】：当前执行环境为 Linux 系统（或容器内部 Shell）！你必须且只能生成标准 Linux Bash / sh 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！".to_string()
         } else {
-            "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。"
+            "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。".to_string()
         };
 
+        let is_fullscreen_canvas = shell_lower.contains("full-screen terminal program in foreground");
+
         let system_prompt = match custom_system_prompt {
+            Some(ref custom) if !custom.trim().is_empty() && is_fullscreen_canvas => {
+                if is_en {
+                    format!(
+                        "{}\n\nCurrent terminal context: {}.\n\nStrictly return a JSON object without markdown code blocks:\n{{\n  \"command\": \"key sequence ONLY if the user wants to press keys in the foreground program (e.g. :wq<Enter>), otherwise empty string \\\"\\\"\",\n  \"explanation\": \"clear, direct answer in English based on the visible screen\"\n}}",
+                        custom.trim(),
+                        shell_name
+                    )
+                } else {
+                    format!(
+                        "{}\n\n当前终端上下文: {}。\n\n必须严格返回 JSON 对象，不要使用 ```json markdown 标记包裹，格式如下：\n{{\n  \"command\": \"仅当需要向前台程序发送按键操作时填写按键序列（如 :wq<Enter>），纯问答或解释界面时必须为空字符串 \\\"\\\"\",\n  \"explanation\": \"结合当前屏幕内容用中文清晰直接作答\"\n}}",
+                        custom.trim(),
+                        shell_name
+                    )
+                }
+            }
             Some(ref custom) if !custom.trim().is_empty() => {
                 if is_en {
                     format!(
@@ -3295,7 +3748,11 @@ Important guidelines:
                 };
 
                 let (command, explanation) = Self::extract_command_and_explanation(raw_content, prompt);
-                let (risk_level, risk_reason) = Self::assess_risk(&command);
+                let (risk_level, risk_reason) = if let Some(d) = repl_dialect {
+                    crate::repl_dialect::assess_statement_risk(d, &command)
+                } else {
+                    Self::assess_risk(&command)
+                };
 
                 return Ok(AiSuggestion {
                     prompt: prompt.to_string(),
@@ -3359,8 +3816,28 @@ Important guidelines:
         target: &str,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<(crate::remote::CommandOutputResult, bool), String> {
+        Self::execute_copilot_terminal_command_with_origin(
+            app,
+            session_context,
+            command,
+            target,
+            cancel_flag,
+            "copilot",
+        )
+        .await
+    }
+
+    pub async fn execute_copilot_terminal_command_with_origin(
+        app: Option<&tauri::AppHandle>,
+        session_context: Option<&crate::remote::RemoteSessionConfig>,
+        command: &str,
+        target: &str,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        origin: &str,
+    ) -> Result<(crate::remote::CommandOutputResult, bool), String> {
         use tauri::Manager;
-        let exec_id = format!("copilot-cmd-{}", uuid::Uuid::new_v4());
+        let exec_id = format!("{}-cmd-{}", origin, uuid::Uuid::new_v4());
+        let origin_owned = origin.to_string();
         let cmd_owned = command.to_string();
         let target_norm = target.trim().to_ascii_lowercase();
 
@@ -3389,10 +3866,28 @@ Important guidelines:
                             let live_snap = upty_mgr.get_live_snapshot(&sess.id);
                             let is_fg_busy = live_snap.as_ref().map(|s| s.is_busy).unwrap_or(false);
                             let is_alt_tui = live_snap.as_ref().map(|s| s.in_alt_screen).unwrap_or(false);
+                            let is_non_repl_canvas = live_snap
+                                .as_ref()
+                                .map(|s| s.in_native_canvas && !s.repl_active)
+                                .unwrap_or(false);
+                            let is_tui = is_alt_tui || is_non_repl_canvas;
+                            let active_dialect_name = live_snap
+                                .as_ref()
+                                .and_then(|s| s.repl_dialect.as_deref());
 
                             if is_fg_busy {
+                                if is_tui && target_norm == "foreground" {
+                                    return Err(
+                                        "A full-screen TUI or non-REPL canvas is active; refusing to inject commands into its stdin."
+                                            .to_string(),
+                                    );
+                                }
                                 let route_out_of_band = target_norm == "auto"
-                                    && (is_alt_tui || looks_like_host_shell_command_for_db_repl(&cmd_owned));
+                                    && (is_tui
+                                        || looks_like_host_shell_command_for_db_repl(
+                                            &cmd_owned,
+                                            active_dialect_name,
+                                        ));
                                 if !route_out_of_band {
                                     // Write directly into the live foreground REPL (`mysql>`, `SQL>`, `python3`, etc.)
                                     // without acquiring `cmd_exec_lock` (zero deadlock!).
@@ -3400,8 +3895,14 @@ Important guidelines:
                                     let cmd_c = cmd_owned.clone();
                                     let mgr_c = upty_mgr.inner().clone();
                                     let cf_c = cancel_flag.clone();
+                                    let orig_c = origin_owned.clone();
                                     let ures = tokio::task::spawn_blocking(move || {
-                                        mgr_c.execute_in_foreground_repl(&sid, &cmd_c, cf_c.as_deref())
+                                        mgr_c.execute_in_foreground_repl_with_origin(
+                                            &sid,
+                                            &cmd_c,
+                                            cf_c.as_deref(),
+                                            &orig_c,
+                                        )
                                     })
                                     .await
                                     .map_err(|e| format!("Unified PTY foreground REPL join error: {}", e))??;
@@ -3692,6 +4193,7 @@ Important guidelines:
         kb_sources: Option<Vec<String>>,
         kb_enabled: Option<bool>,
         mcp_servers: Option<Vec<crate::mcp::McpServerConfig>>,
+        privacy_masking: Option<bool>,
     ) -> Result<AiChatResponse, String> {
         let req_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let (cancel_flag, cancel_notify, _cancel_guard) = register_copilot_cancel(&req_id);
@@ -3750,6 +4252,7 @@ Important guidelines:
         let kb_on = kb_enabled.unwrap_or(true);
         let kb_srcs = kb_sources.unwrap_or_default();
         let tools_on = tools_enabled.unwrap_or(true);
+        let mut sanitizer = crate::privacy::RequestSanitizer::new(privacy_masking.unwrap_or(true));
 
         let last_user_query = history
             .iter()
@@ -3801,62 +4304,89 @@ Important guidelines:
                             .chars()
                             .rev()
                             .collect();
+                        let inferred_dialect = crate::repl_dialect::infer_dialect(
+                            &snap.active_command,
+                            &snap.active_line,
+                            &clean_tail,
+                        );
+                        let masked_chain = sanitizer.mask(&snap.state.session_chain);
+                        let masked_active_cmd = sanitizer.mask(&snap.active_command);
+                        let masked_active_line = sanitizer.mask(&snap.active_line);
+                        let masked_tail = sanitizer.mask(&tail_chars);
                         if snap.is_busy {
                             if is_en {
                                 block = format!(
                                     "\n\n[CRITICAL LIVE FOREGROUND PTY STATE]\n\
                                     - Host Shell Stack: {}\n\
                                     - Current Phase: {} (in_native_canvas={}, in_alt_screen={})\n\
+                                    - Inferred Interactive Dialect: {} ({})\n\
                                     - Active Foreground Process: `{}`\n\
                                     - Current Active Prompt Line: `{}`\n\
                                     - IMPORTANT EXECUTION RULES:\n\
                                       1. The terminal is CURRENTLY INSIDE `{}` (prompt `{}`), NOT at an idle Linux Bash / PowerShell prompt!\n\
                                       2. To query or operate inside this database / interactive REPL (e.g. MySQL, Oracle SQL*Plus, PostgreSQL, SQLite, Redis, Python), call `execute_terminal_command(command=\"<valid SQL/REPL statement>\", target=\"foreground\", explanation=\"...\")`. NEVER send Linux bash commands (`id`, `echo`, `df -h`, `cat /proc/...`) to a database prompt!\n\
                                       3. If you NEED to run a Linux/OS host command (e.g. `df -h`, `free -h`, `docker ps`, checking `/var/log/...`, host configs) WITHOUT disrupting or exiting the user's active database/TUI session, call `execute_terminal_command(command=\"<host OS command>\", target=\"host_shell\", explanation=\"...\")` — AITerminal will execute it out-of-band on the underlying host shell!\n\
+                                      4. Note on `target=\"host_shell\"`: It executes on the OUTERMOST SSH/local host, NOT inside nested containers or `su` shells! For container-internal diagnostics, prefix the command with `docker exec <ctr> ...` or `kubectl exec <pod> -- ...` when the container/pod name is known.\n\
                                     - Live Foreground Screen Output:\n```\n{}\n```",
-                                    snap.state.session_chain,
+                                    masked_chain,
                                     snap.state.phase,
                                     snap.in_native_canvas,
                                     snap.in_alt_screen,
-                                    snap.active_command,
-                                    snap.active_line,
-                                    snap.active_command,
-                                    snap.active_line,
-                                    tail_chars
+                                    inferred_dialect.display_name(),
+                                    inferred_dialect.as_str(),
+                                    masked_active_cmd,
+                                    masked_active_line,
+                                    masked_active_cmd,
+                                    masked_active_line,
+                                    masked_tail
                                 );
                             } else {
                                 block = format!(
                                     "\n\n【重要：当前实时前台 PTY 环境状态】\n\
                                     - 宿主机/嵌套 Shell 链路：{}\n\
                                     - 当前运行态：{}（in_native_canvas={}, in_alt_screen={}）\n\
+                                    - 推断交互方言：{}（{}）\n\
                                     - 当前正在运行的前台交互程序：`{}`\n\
                                     - 当前前台活跃提示符：`{}`\n\
                                     - 强制执行规范：\n\
                                       1. 终端**当前正处于 `{}` 交互环境内**（提示符 `{}`），**不是**空闲的 Linux Bash / PowerShell 命令行！\n\
                                       2. 当任务应在当前数据库或交互式 REPL（如 MySQL、Oracle SQL*Plus、PostgreSQL、SQLite、Redis、Python 等）内完成时，请直接调用 `execute_terminal_command(command=\"<合法的 SQL 或 REPL 指令，SQL 注意以分号结尾>\", target=\"foreground\", explanation=\"...\")`，系统会直接写入当前交互环境并返回真实查询结果，严禁把 `id`/`echo`/`df -h`/`cat /proc/...` 等 Linux 命令发到数据库提示符里！\n\
                                       3. 如果在排查数据库/交互程序时**必须执行 Linux 宿主机命令**（如查看 `/var/log` 日志、`df -h`、`free -h`、`docker ps`、`ss -tlnp`、主机配置）才能继续工作，请调用 `execute_terminal_command(command=\"<Linux 宿主机命令>\", target=\"host_shell\", explanation=\"...\")` —— 系统会通过独立的后台宿主机通道执行，不会中断或退出用户当前的数据库会话！\n\
+                                      4. 注意：`target=\"host_shell\"` 在**最外层 SSH/本地宿主机**执行，**不会**进入嵌套容器或 `su` 子 Shell 内部；若需在容器/Pod 内部排查，已知名称时请显式加上 `docker exec <容器名> ...` 或 `kubectl exec <Pod名> -- ...` 前缀。\n\
                                     - 当前前台交互屏幕实时内容：\n```\n{}\n```",
-                                    snap.state.session_chain,
+                                    masked_chain,
                                     snap.state.phase,
                                     snap.in_native_canvas,
                                     snap.in_alt_screen,
-                                    snap.active_command,
-                                    snap.active_line,
-                                    snap.active_command,
-                                    snap.active_line,
-                                    tail_chars
+                                    inferred_dialect.display_name(),
+                                    inferred_dialect.as_str(),
+                                    masked_active_cmd,
+                                    masked_active_line,
+                                    masked_active_cmd,
+                                    masked_active_line,
+                                    masked_tail
                                 );
                             }
                         } else if !snap.state.session_chain.is_empty() {
                             if is_en {
+                                let nest_note = if snap.state.active_depth > 0 {
+                                    " Note: `target=\"host_shell\"` executes on the OUTERMOST SSH/local host, NOT inside nested containers or `su` shells; prefix with `docker exec <ctr>` / `kubectl exec <pod> --` when known for container-internal diagnostics."
+                                } else {
+                                    ""
+                                };
                                 block = format!(
-                                    "\n\n[Live Shell Stack]: {} (phase: idle, ready for shell commands)",
-                                    snap.state.session_chain
+                                    "\n\n[Live Shell Stack]: {} (phase: idle, ready for shell commands){}",
+                                    masked_chain, nest_note
                                 );
                             } else {
+                                let nest_note = if snap.state.active_depth > 0 {
+                                    " 注意：`target=\"host_shell\"` 在最外层 SSH/本地宿主机执行，不会进入嵌套容器或 `su` 子 Shell；容器内排查已知名称时请加 `docker exec <容器名>` / `kubectl exec <Pod名> --` 前缀。"
+                                } else {
+                                    ""
+                                };
                                 block = format!(
-                                    "\n\n【实时 Shell 链路】：{}（当前处于空闲命令提示符，可直接执行 Shell 命令）",
-                                    snap.state.session_chain
+                                    "\n\n【实时 Shell 链路】：{}（当前处于空闲命令提示符，可直接执行 Shell 命令）{}",
+                                    masked_chain, nest_note
                                 );
                             }
                         }
@@ -4229,12 +4759,13 @@ Live Terminal / Session Context:
                             if fn_name == "execute_terminal_command" {
                                 let parsed_args: serde_json::Value =
                                     serde_json::from_str(fn_args).unwrap_or_else(|_| serde_json::json!({}));
-                                let cmd_text = parsed_args
+                                let raw_cmd_text = parsed_args
                                     .get("command")
                                     .and_then(|v| v.as_str())
                                     .map(str::trim)
                                     .unwrap_or("")
                                     .to_string();
+                                let cmd_text = sanitizer.restore(&raw_cmd_text);
                                 let cmd_target = parsed_args
                                     .get("target")
                                     .and_then(|v| v.as_str())
@@ -4242,7 +4773,7 @@ Live Terminal / Session Context:
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or("auto")
                                     .to_string();
-                                let cmd_explanation = parsed_args
+                                let raw_cmd_explanation = parsed_args
                                     .get("explanation")
                                     .and_then(|v| v.as_str())
                                     .map(str::trim)
@@ -4253,6 +4784,7 @@ Live Terminal / Session Context:
                                         "终端诊断与运维执行命令"
                                     })
                                     .to_string();
+                                let cmd_explanation = sanitizer.restore(&raw_cmd_explanation);
 
                                 if cmd_text.is_empty() {
                                     messages.push(serde_json::json!({
@@ -4263,7 +4795,75 @@ Live Terminal / Session Context:
                                     continue;
                                 }
 
-                                let (cmd_risk, cmd_risk_reason) = Self::assess_risk(&cmd_text);
+                                if sanitizer.has_unresolved_placeholder(&cmd_text) {
+                                    let placeholder_err = if is_en {
+                                        "Error: Cannot execute command because it contains a redacted privacy placeholder (__REDACTED_...). The operator must supply the real value before execution."
+                                    } else {
+                                        "错误：无法执行命令，因为其中包含已脱敏占位符（__REDACTED_...）。必须由运维人员提供真实值后才能执行。"
+                                    };
+                                    messages.push(serde_json::json!({
+                                        "role": "tool",
+                                        "tool_call_id": tc_id,
+                                        "content": placeholder_err
+                                    }));
+                                    continue;
+                                }
+
+                                let target_norm = cmd_target.trim().to_ascii_lowercase();
+                                let (cmd_risk, cmd_risk_reason) = {
+                                    use tauri::Manager;
+                                    let mut fg_dialect: Option<crate::repl_dialect::ReplDialect> = None;
+                                    if target_norm != "host_shell" {
+                                        if let (Some(h), Some(sess)) =
+                                            (app.as_ref(), session_context.as_ref())
+                                        {
+                                            if matches!(sess.session_type.as_str(), "ssh" | "local" | "") {
+                                                let has_legacy_fg = h
+                                                    .try_state::<crate::pty::PtyManager>()
+                                                    .and_then(|m| m.resolve_foreground_pty_id(&sess.id))
+                                                    .is_some();
+                                                if !has_legacy_fg {
+                                                    if let Some(upty_mgr) = h.try_state::<crate::pty_shell::UnifiedPtyManager>() {
+                                                        if upty_mgr.has_session(&sess.id) {
+                                                            if let Some(snap) = upty_mgr.get_live_snapshot(&sess.id) {
+                                                                let snap_dialect_name = snap.repl_dialect.as_deref();
+                                                                let snap_dialect = snap_dialect_name
+                                                                    .and_then(crate::repl_dialect::ReplDialect::from_str);
+                                                                let is_tui = snap.in_alt_screen
+                                                                    || (snap.in_native_canvas && !snap.repl_active);
+                                                                let routed_oob = target_norm == "auto"
+                                                                    && (is_tui
+                                                                        || looks_like_host_shell_command_for_db_repl(
+                                                                            &cmd_text,
+                                                                            snap_dialect_name,
+                                                                        ));
+                                                                if snap.is_busy && !is_tui && !routed_oob {
+                                                                    fg_dialect = snap_dialect.or_else(|| {
+                                                                        let banner_src = if !snap.live_output.trim().is_empty() {
+                                                                            snap.live_output.as_str()
+                                                                        } else {
+                                                                            snap.recent_screen.as_str()
+                                                                        };
+                                                                        let clean_banner = crate::strip_ansi_and_control_chars(banner_src);
+                                                                        Some(crate::repl_dialect::infer_dialect(
+                                                                            &snap.active_command,
+                                                                            &snap.active_line,
+                                                                            &clean_banner,
+                                                                        ))
+                                                                    });
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    match fg_dialect {
+                                        Some(d) => crate::repl_dialect::assess_statement_risk(d, &cmd_text),
+                                        None => Self::assess_risk(&cmd_text),
+                                    }
+                                };
                                 let needs_cmd_approval = active_approval_mode == "manual"
                                     || (active_approval_mode == "safe" && cmd_risk != RiskLevel::Safe)
                                     || cmd_risk == RiskLevel::Critical;
@@ -4347,13 +4947,14 @@ Live Terminal / Session Context:
                                             let _ = h.emit("copilot-cmd-step", &cmd_step);
                                         }
                                         command_steps_list.push(cmd_step);
+                                        let masked_reject = sanitizer.mask(&format!(
+                                            "Operator rejected executing command `{}`. Do not retry the same command; answer using existing context and provide optional Markdown command blocks if helpful.",
+                                            cmd_text
+                                        ));
                                         messages.push(serde_json::json!({
                                             "role": "tool",
                                             "tool_call_id": tc_id,
-                                            "content": format!(
-                                                "Operator rejected executing command `{}`. Do not retry the same command; answer using existing context and provide optional Markdown command blocks if helpful.",
-                                                cmd_text
-                                            )
+                                            "content": masked_reject
                                         }));
                                         continue;
                                     }
@@ -4461,10 +5062,12 @@ Live Terminal / Session Context:
                                             }
                                         }
 
-                                        let llm_snippet: String = clean_out.chars().take(10_000).collect();
+                                        let masked_cmd = sanitizer.mask(&cmd_text);
+                                        let masked_out = sanitizer.mask(&clean_out);
+                                        let llm_snippet: String = masked_out.chars().take(10_000).collect();
                                         format!(
                                             "[Command: `{}` | Exit Code: {} | Duration: {}ms]\n{}",
-                                            cmd_text,
+                                            masked_cmd,
                                             out.exit_code,
                                             final_dur,
                                             if llm_snippet.trim().is_empty() {
@@ -4482,7 +5085,7 @@ Live Terminal / Session Context:
                                         if let Some(ref h) = app {
                                             let _ = h.emit("copilot-cmd-step", &cmd_step);
                                         }
-                                        format!("Command execution failed: {}", err)
+                                        sanitizer.mask(&format!("Command execution failed: {}", err))
                                     }
                                 };
 
@@ -4609,11 +5212,14 @@ Live Terminal / Session Context:
                             }
 
                             let started = std::time::Instant::now();
+                            let restored_tool_args = serde_json::from_str::<serde_json::Value>(fn_args)
+                                .map(|v| restore_json_strings(&v, &sanitizer).to_string())
+                                .unwrap_or_else(|_| fn_args.to_string());
                             let tool_output = Self::execute_agent_tool(
                                 app.as_ref(),
                                 toolbox.as_ref(),
                                 fn_name,
-                                fn_args,
+                                &restored_tool_args,
                                 session_context.as_ref(),
                                 &kb_srcs,
                                 &discovered_mcp,
@@ -4622,6 +5228,7 @@ Live Terminal / Session Context:
                             )
                             .await;
                             let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let masked_tool_output = sanitizer.mask(&tool_output);
 
                             step_record.exec_state = "completed".to_string();
                             step_record.duration_ms = Some(elapsed_ms);
@@ -4635,7 +5242,7 @@ Live Terminal / Session Context:
                             messages.push(serde_json::json!({
                                 "role": "tool",
                                 "tool_call_id": tc_id,
-                                "content": tool_output
+                                "content": masked_tool_output
                             }));
                         }
                         continue;
@@ -4646,18 +5253,27 @@ Live Terminal / Session Context:
                 let reasoning_opt = choice_msg["reasoning_content"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty());
-                let reply = content_opt
-                    .or(reasoning_opt)
-                    .unwrap_or(if proposed_edits.is_empty() {
-                        ""
-                    } else if is_en {
-                        "I have staged the configuration file changes below for your Side-by-Side Diff review."
-                    } else {
-                        "已为您准备好配置文件修改方案，请点击下方卡片进行双栏 Diff 对比审阅并确认落盘。"
-                    })
-                    .to_string();
+                let reply = sanitizer.restore(
+                    content_opt
+                        .or(reasoning_opt)
+                        .unwrap_or(if proposed_edits.is_empty() {
+                            ""
+                        } else if is_en {
+                            "I have staged the configuration file changes below for your Side-by-Side Diff review."
+                        } else {
+                            "已为您准备好配置文件修改方案，请点击下方卡片进行双栏 Diff 对比审阅并确认落盘。"
+                        }),
+                );
 
                 let suggested_commands = Self::extract_suggested_commands_from_markdown(&reply);
+                let restored_edits: Vec<ProposedFileEdit> = proposed_edits
+                    .into_iter()
+                    .map(|ed| ProposedFileEdit {
+                        path: sanitizer.restore(&ed.path),
+                        content: sanitizer.restore(&ed.content),
+                        description: sanitizer.restore(&ed.description),
+                    })
+                    .collect();
                 return Ok(AiChatResponse {
                     reply,
                     used_tools: if used_tools_list.is_empty() {
@@ -4681,7 +5297,7 @@ Live Terminal / Session Context:
                         Some(kb_hits_list)
                     },
                     suggested_commands,
-                    proposed_file_edits: proposed_edits,
+                    proposed_file_edits: restored_edits,
                 });
             }
 
@@ -4712,15 +5328,27 @@ Live Terminal / Session Context:
         custom_system_prompt: Option<String>,
         environment: Option<String>,
         language: Option<String>,
+        dialect: Option<String>,
     ) -> Result<ExecutionReview, String> {
         let endpoint = base_url.clone().unwrap_or_default();
         let is_local_ollama = Self::is_local_keyless_endpoint(&endpoint);
+        let resolved_dialect = Self::detect_repl_dialect_from_env(
+            environment.as_deref().unwrap_or(""),
+            dialect.as_deref(),
+        );
 
         let effective_key = match api_key {
             Some(ref k) if !k.trim().is_empty() => k.trim().to_string(),
             _ if is_local_ollama => "ollama".to_string(),
             _ => {
-                return Ok(Self::heuristic_review(goal, command, output, environment.as_deref(), language.as_deref()));
+                return Ok(Self::heuristic_review_with_dialect(
+                    goal,
+                    command,
+                    output,
+                    environment.as_deref(),
+                    language.as_deref(),
+                    resolved_dialect,
+                ));
             }
         };
 
@@ -4737,13 +5365,21 @@ Live Terminal / Session Context:
             custom_system_prompt,
             environment.as_deref(),
             language.as_deref(),
+            dialect.as_deref(),
         )
         .await
         {
             Ok(rev) => Ok(rev),
             Err(err) => {
                 eprintln!("[AI Review LLM Error] {}. Falling back to heuristic review.", err);
-                let mut fallback = Self::heuristic_review(goal, command, output, environment.as_deref(), language.as_deref());
+                let mut fallback = Self::heuristic_review_with_dialect(
+                    goal,
+                    command,
+                    output,
+                    environment.as_deref(),
+                    language.as_deref(),
+                    resolved_dialect,
+                );
                 let fallback_note = if language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false) {
                     format!("(Note: LLM live review limited: {}, showing local rule-based diagnostics)", err)
                 } else {
@@ -4770,6 +5406,7 @@ Live Terminal / Session Context:
         _custom_system_prompt: Option<String>,
         environment: Option<&str>,
         language: Option<&str>,
+        dialect: Option<&str>,
     ) -> Result<ExecutionReview, String> {
         let model_name = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let candidate_urls = Self::get_candidate_chat_urls(base_url);
@@ -4782,30 +5419,47 @@ Live Terminal / Session Context:
                 if is_win { "Windows PowerShell" } else { "Linux Bash" }.to_string()
             }
         };
-        let is_network_device = shell_name.to_lowercase().contains("network")
-            || shell_name.to_lowercase().contains("switch")
-            || shell_name.to_lowercase().contains("router")
-            || shell_name.to_lowercase().contains("telnet")
-            || shell_name.to_lowercase().contains("serial")
-            || shell_name.to_lowercase().contains("comware")
-            || shell_name.to_lowercase().contains("cisco");
-        let is_target_linux = !is_network_device && (shell_name.to_lowercase().contains("linux") || shell_name.to_lowercase().contains("bash"));
-        let env_rules = if is_en {
+        let repl_dialect = Self::detect_repl_dialect_from_env(&shell_name, dialect);
+        let is_network_device = repl_dialect.is_none()
+            && (shell_name.to_lowercase().contains("network")
+                || shell_name.to_lowercase().contains("switch")
+                || shell_name.to_lowercase().contains("router")
+                || shell_name.to_lowercase().contains("telnet")
+                || shell_name.to_lowercase().contains("serial")
+                || shell_name.to_lowercase().contains("comware")
+                || shell_name.to_lowercase().contains("cisco"));
+        let is_target_linux = !is_network_device
+            && repl_dialect.is_none()
+            && (shell_name.to_lowercase().contains("linux")
+                || shell_name.to_lowercase().contains("bash"));
+        let env_rules = if let Some(d) = repl_dialect {
+            Self::repl_review_env_rule(d, is_en)
+        } else if is_en {
             if is_network_device {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Match the exact vendor dialect shown by the Device Prompt (`Switch#`/`Switch>` = Cisco IOS/RGOS using `show ...` & `copy running-config tftp://<ip>/<file>`; `<Switch>`/`[Switch]` = H3C/Huawei using `display ...` & `tftp <ip> put ...`). Strictly DO NOT generate Linux or Windows commands!"
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Match the exact vendor dialect shown by the Device Prompt (`Switch#`/`Switch>` = Cisco IOS/RGOS using `show ...` & `copy running-config tftp://<ip>/<file>`; `<Switch>`/`[Switch]` = H3C/Huawei using `display ...` & `tftp <ip> put ...`). Strictly DO NOT generate Linux or Windows commands!".to_string()
             } else if is_target_linux {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux! next_command MUST be a standard Linux Bash command (e.g. ps aux, free -h). Strictly DO NOT generate any Windows PowerShell commands!"
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux! next_command MUST be a standard Linux Bash command (e.g. ps aux, free -h). Strictly DO NOT generate any Windows PowerShell commands!".to_string()
             } else {
-                "【ENVIRONMENT NOTE】: Current execution environment is Windows. next_command should use PowerShell native syntax."
+                "【ENVIRONMENT NOTE】: Current execution environment is Windows. next_command should use PowerShell native syntax.".to_string()
             }
+        } else if is_network_device {
+            "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面！next_command 必须严格匹配设备提示符所属厂商语法（`Switch#`/`Switch>` 为思科 Cisco IOS / 锐捷，使用 `show ...` 与 `copy running-config tftp://<本机IP>/<文件名>`；`<Switch>`/`[Switch]` 为华三/华为，使用 `display ...` 与 `tftp <本机IP> put ...`），绝对严禁混用厂商命令或生成 Linux/Windows 命令！".to_string()
+        } else if is_target_linux {
+            "【极端重要环境限制】：当前执行环境为 Linux 系统！next_command 必须且只能是标准 Linux Bash 命令（如 ps aux, free -h 等），绝对严禁生成任何 Windows PowerShell 命令！".to_string()
         } else {
-            if is_network_device {
-                "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面！next_command 必须严格匹配设备提示符所属厂商语法（`Switch#`/`Switch>` 为思科 Cisco IOS / 锐捷，使用 `show ...` 与 `copy running-config tftp://<本机IP>/<文件名>`；`<Switch>`/`[Switch]` 为华三/华为，使用 `display ...` 与 `tftp <本机IP> put ...`），绝对严禁混用厂商命令或生成 Linux/Windows 命令！"
-            } else if is_target_linux {
-                "【极端重要环境限制】：当前执行环境为 Linux 系统！next_command 必须且只能是标准 Linux Bash 命令（如 ps aux, free -h 等），绝对严禁生成任何 Windows PowerShell 命令！"
-            } else {
-                "【环境指示】：当前执行环境为 Windows 系统，next_command 使用 PowerShell 原生指令。"
-            }
+            "【环境指示】：当前执行环境为 Windows 系统，next_command 使用 PowerShell 原生指令。".to_string()
+        };
+        let syntax_target = repl_dialect
+            .map(|d| d.display_name().to_string())
+            .unwrap_or_else(|| shell_name.clone());
+        let example_next = match repl_dialect {
+            Some(d) if d.is_sql() => "SELECT ...;",
+            Some(crate::repl_dialect::ReplDialect::Redis) => "INFO",
+            Some(crate::repl_dialect::ReplDialect::Mongo) => "db.stats()",
+            Some(crate::repl_dialect::ReplDialect::Python) => "print(...)",
+            Some(crate::repl_dialect::ReplDialect::Node) => "console.log(...)",
+            _ if is_network_device => "display ...",
+            _ => "sudo ...",
         };
 
         let system_prompt = if is_en {
@@ -4860,10 +5514,10 @@ Example when goal is NOT met (Genuine error requiring next step):
     "Command failed due to missing administrative privileges"
   ],
   "recommendation": "Elevate permissions or use compatible parameters.",
-  "next_command": "sudo ...",
+  "next_command": "{}",
   "is_goal_met": false
 }}"#,
-                shell_name, env_rules, goal, command, shell_name
+                shell_name, env_rules, goal, command, syntax_target, example_next
             )
         } else {
             format!(
@@ -4916,10 +5570,10 @@ Example when goal is NOT met (Genuine error requiring next step):
     "输出包含明确的报错标识"
   ],
   "recommendation": "建议切换管理员权限重试",
-  "next_command": "sudo ...",
+  "next_command": "{}",
   "is_goal_met": false
 }}"#,
-                shell_name, env_rules, goal, command, shell_name
+                shell_name, env_rules, goal, command, syntax_target, example_next
             )
         };
 
@@ -5083,7 +5737,15 @@ Example when goal is NOT met (Genuine error requiring next step):
                 }
             };
 
-            return Self::extract_review_json(raw_content, goal, command, output, environment, language);
+            return Self::extract_review_json_with_dialect(
+                raw_content,
+                goal,
+                command,
+                output,
+                environment,
+                language,
+                repl_dialect,
+            );
         }
 
         Err(format!("LLM review call failed: all candidate endpoints failed. Last error: {}", last_error))
@@ -5091,6 +5753,19 @@ Example when goal is NOT met (Genuine error requiring next step):
 
     /// Extracts ExecutionReview JSON structure from LLM response text
     pub fn extract_review_json(raw: &str, goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> Result<ExecutionReview, String> {
+        let inferred = Self::detect_repl_dialect_from_env(environment.unwrap_or(""), None);
+        Self::extract_review_json_with_dialect(raw, goal, command, output, environment, language, inferred)
+    }
+
+    fn extract_review_json_with_dialect(
+        raw: &str,
+        goal: &str,
+        command: &str,
+        output: &str,
+        environment: Option<&str>,
+        language: Option<&str>,
+        repl_dialect: Option<crate::repl_dialect::ReplDialect>,
+    ) -> Result<ExecutionReview, String> {
         #[derive(Deserialize)]
         struct ReviewJson {
             summary: Option<String>,
@@ -5131,7 +5806,11 @@ Example when goal is NOT met (Genuine error requiring next step):
             // and the user's goal was asking about an error (e.g. "为什么报错"),
             // prevent the LLM from hallucinating an infinite troubleshooting loop!
             let lower_out = output.to_lowercase();
-            let has_out_err = lower_out.contains("% unrecognized")
+            let has_dialect_err = repl_dialect
+                .and_then(|d| crate::repl_dialect::detect_statement_error(d, output))
+                .is_some();
+            let has_out_err = has_dialect_err
+                || lower_out.contains("% unrecognized")
                 || lower_out.contains("% wrong")
                 || lower_out.contains("% invalid")
                 || lower_out.contains("% ambiguous")
@@ -5179,7 +5858,14 @@ Example when goal is NOT met (Genuine error requiring next step):
             });
         }
 
-        let mut fallback = Self::heuristic_review(goal, command, output, environment, language);
+        let mut fallback = Self::heuristic_review_with_dialect(
+            goal,
+            command,
+            output,
+            environment,
+            language,
+            repl_dialect,
+        );
         if let Some(first_line) = trimmed.lines().find(|l| !l.trim().is_empty()) {
             fallback.summary = first_line.trim().to_string();
         }
@@ -5210,6 +5896,84 @@ Example when goal is NOT met (Genuine error requiring next step):
 
     /// Local heuristic diagnostic review engine (zero-dependency offline fallback)
     pub fn heuristic_review(goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> ExecutionReview {
+        let inferred = Self::detect_repl_dialect_from_env(environment.unwrap_or(""), None);
+        Self::heuristic_review_with_dialect(goal, command, output, environment, language, inferred)
+    }
+
+    fn heuristic_review_with_dialect(
+        goal: &str,
+        command: &str,
+        output: &str,
+        environment: Option<&str>,
+        language: Option<&str>,
+        repl_dialect: Option<crate::repl_dialect::ReplDialect>,
+    ) -> ExecutionReview {
+        let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
+        let trimmed_output = output.trim();
+        if let Some(d) = repl_dialect {
+            let client_name = d.display_name();
+            if let Some(err_line) = crate::repl_dialect::detect_statement_error(d, trimmed_output) {
+                let summary = if is_en {
+                    format!("{} returned an error: {}", client_name, err_line)
+                } else {
+                    format!("{} 执行报错：{}", client_name, err_line)
+                };
+                let analysis = if is_en {
+                    vec![
+                        format!("Detected {} error output: {}", client_name, err_line),
+                        "Check syntax, object names, and permissions within this interactive client.".to_string(),
+                    ]
+                } else {
+                    vec![
+                        format!("检测到 {} 返回错误信息：{}", client_name, err_line),
+                        "请结合当前交互式客户端语法、对象名称及权限进行修正。".to_string(),
+                    ]
+                };
+                let recommendation = if is_en {
+                    Some(format!("Correct the statement using valid {} syntax.", client_name))
+                } else {
+                    Some(format!("请使用合法的 {} 语法修正并重新执行。", client_name))
+                };
+                return ExecutionReview {
+                    goal: goal.to_string(),
+                    executed_command: command.to_string(),
+                    summary,
+                    table_headers: None,
+                    table_rows: None,
+                    analysis,
+                    recommendation,
+                    next_command: None,
+                    is_goal_met: false,
+                };
+            }
+            let summary = if is_en {
+                format!("Statement executed inside {} with no error output.", client_name)
+            } else {
+                format!("语句已在 {} 内执行完成，未检测到报错回显。", client_name)
+            };
+            let analysis = if is_en {
+                vec![format!("Client {} produced {} line(s) of output without error markers.", client_name, trimmed_output.lines().count())]
+            } else {
+                vec![format!("{} 返回 {} 行输出，未触发报错匹配。", client_name, trimmed_output.lines().count())]
+            };
+            let recommendation = if is_en {
+                Some("Statement completed. Proceed with further queries in this client if needed.".to_string())
+            } else {
+                Some("执行完成，如需继续可在当前交互客户端内发送下一条指令。".to_string())
+            };
+            return ExecutionReview {
+                goal: goal.to_string(),
+                executed_command: command.to_string(),
+                summary,
+                table_headers: None,
+                table_rows: None,
+                analysis,
+                recommendation,
+                next_command: None,
+                is_goal_met: true,
+            };
+        }
+
         let env_lower = environment.unwrap_or("").to_lowercase();
         let is_network_device = env_lower.contains("network")
             || env_lower.contains("switch")
@@ -5228,8 +5992,6 @@ Example when goal is NOT met (Genuine error requiring next step):
             }
         };
         let is_win = !is_linux && !is_network_device;
-        let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
-        let trimmed_output = output.trim();
         let lower_cmd = command.to_lowercase();
         let lower_goal = goal.to_lowercase();
         let lower_out = trimmed_output.to_lowercase();
@@ -5619,6 +6381,42 @@ mod tests {
             "查看端口",
         );
         assert_eq!(cmd3, "netstat -ano");
+
+        // Pure Q&A JSON with intentionally empty command (Canvas AI Dock): preserve explanation, no `{` leak!
+        let (cmd4, exp4) = AiEngine::extract_command_and_explanation(
+            "{\n  \"command\": \"\",\n  \"explanation\": \"当前处于 Antigravity CLI 登录选择界面。\"\n}",
+            "这是什么环境",
+        );
+        assert_eq!(cmd4, "");
+        assert_eq!(exp4, "当前处于 Antigravity CLI 登录选择界面。");
+
+        // Fenced JSON with null command
+        let (cmd5, exp5) = AiEngine::extract_command_and_explanation(
+            "```json\n{\"command\": null, \"explanation\": \"Press q to exit top.\"}\n```",
+            "how to exit",
+        );
+        assert_eq!(cmd5, "");
+        assert_eq!(exp5, "Press q to exit top.");
+
+        // Truncated/malformed JSON must NEVER leak bare `{` as a command
+        let (cmd6, exp6) = AiEngine::extract_command_and_explanation(
+            "{\n  \"command\": \"\",\n  \"explanation\": \"truncated",
+            "这是什么环境",
+        );
+        assert_eq!(cmd6, "");
+        assert_eq!(exp6, "truncated");
+
+        // Malformed single-line JSON with duplicate trailing `"}` (observed in MySQL AI Dock)
+        // MUST extract clean SQL + explanation and NEVER send raw JSON to the terminal!
+        let (cmd7, exp7) = AiEngine::extract_command_and_explanation(
+            r#"{"command":"SELECT table_schema AS db, table_name AS tbl FROM information_schema.tables ORDER BY db, tbl;<Enter>","explanation":"当前处于 MySQL 8.0.46，执行该 SQL 查看所有表。"}"}"#,
+            "查看所有表",
+        );
+        assert_eq!(
+            cmd7,
+            "SELECT table_schema AS db, table_name AS tbl FROM information_schema.tables ORDER BY db, tbl;<Enter>"
+        );
+        assert_eq!(exp7, "当前处于 MySQL 8.0.46，执行该 SQL 查看所有表。");
     }
 
     #[test]
@@ -5728,17 +6526,23 @@ mod tests {
     #[test]
     fn test_db_repl_routing_and_sql_risk() {
         // SQL & DB meta-commands stay routed to the foreground REPL
-        assert!(!looks_like_host_shell_command_for_db_repl("SHOW DATABASES;"));
-        assert!(!looks_like_host_shell_command_for_db_repl("SELECT instance_name, status FROM v$instance;"));
-        assert!(!looks_like_host_shell_command_for_db_repl("DESCRIBE users;"));
-        assert!(!looks_like_host_shell_command_for_db_repl("\\dt"));
-        assert!(!looks_like_host_shell_command_for_db_repl(".tables"));
+        assert!(!looks_like_host_shell_command_for_db_repl("SHOW DATABASES;", None));
+        assert!(!looks_like_host_shell_command_for_db_repl("SELECT instance_name, status FROM v$instance;", None));
+        assert!(!looks_like_host_shell_command_for_db_repl("DESCRIBE users;", None));
+        assert!(!looks_like_host_shell_command_for_db_repl("\\dt", None));
+        assert!(!looks_like_host_shell_command_for_db_repl(".tables", None));
+        // Redis PING/ECHO and unhookable Shell-as-REPL commands stay in foreground REPL
+        assert!(!looks_like_host_shell_command_for_db_repl("PING", Some("redis")));
+        assert!(!looks_like_host_shell_command_for_db_repl("ECHO hello", Some("redis")));
+        assert!(looks_like_host_shell_command_for_db_repl("ping -c 1 10.0.0.1", Some("redis")));
+        assert!(!looks_like_host_shell_command_for_db_repl("echo N09_OK", Some("shell")));
+        assert!(!looks_like_host_shell_command_for_db_repl("df -h", Some("shell")));
 
         // Linux host probes auto-route out-of-band to host_shell when terminal is inside a DB REPL
-        assert!(looks_like_host_shell_command_for_db_repl("echo '=== 1 ==='; id; pwd"));
-        assert!(looks_like_host_shell_command_for_db_repl("df -h && free -h"));
-        assert!(looks_like_host_shell_command_for_db_repl("docker ps"));
-        assert!(looks_like_host_shell_command_for_db_repl("tail -n 50 /var/log/mysqld.log"));
+        assert!(looks_like_host_shell_command_for_db_repl("echo '=== 1 ==='; id; pwd", Some("mysql")));
+        assert!(looks_like_host_shell_command_for_db_repl("df -h && free -h", Some("postgres")));
+        assert!(looks_like_host_shell_command_for_db_repl("docker ps", Some("mysql")));
+        assert!(looks_like_host_shell_command_for_db_repl("tail -n 50 /var/log/mysqld.log", Some("mysql")));
 
         // SQL risk tiers: read-only Safe, mutating Warning, destructive Critical
         assert_eq!(AiEngine::assess_risk("SHOW DATABASES;").0, RiskLevel::Safe);
@@ -5746,5 +6550,92 @@ mod tests {
         assert_eq!(AiEngine::assess_risk("DELETE FROM orders WHERE id = 1;").0, RiskLevel::Warning);
         assert_eq!(AiEngine::assess_risk("DROP TABLE users;").0, RiskLevel::Critical);
         assert_eq!(AiEngine::assess_risk("TRUNCATE TABLE audit_logs;").0, RiskLevel::Critical);
+    }
+
+    #[test]
+    fn test_repl_dialect_detection_and_prompt_rules() {
+        use crate::repl_dialect::ReplDialect;
+
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("Linux Bash via SSH dialect:postgres", None),
+            Some(ReplDialect::Postgres)
+        );
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("Oracle SQL*Plus (SQL>)", None),
+            Some(ReplDialect::Oracle)
+        );
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("DM disql session", None),
+            Some(ReplDialect::Oracle)
+        );
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("SQL Server sqlcmd", None),
+            Some(ReplDialect::SqlServer)
+        );
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("ClickHouse client", None),
+            Some(ReplDialect::ClickHouse)
+        );
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("SQLite3 CLI", None),
+            Some(ReplDialect::Sqlite)
+        );
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("DuckDB CLI", None),
+            Some(ReplDialect::DuckDb)
+        );
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("Python REPL >>>", None),
+            Some(ReplDialect::Python)
+        );
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("Node.js REPL", None),
+            Some(ReplDialect::Node)
+        );
+        // Single-node Linux cluster must NOT trigger Node.js REPL
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("Single-node Linux (Bash/sh)", None),
+            None
+        );
+        // Explicit "shell" overrides environment hints
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env("dialect:postgres", Some("shell")),
+            None
+        );
+
+        let sqlcmd_en = AiEngine::repl_suggestion_env_rule(ReplDialect::SqlServer, true);
+        assert!(sqlcmd_en.contains("GO"));
+        let sqlite_zh = AiEngine::repl_suggestion_env_rule(ReplDialect::Sqlite, false);
+        assert!(sqlite_zh.contains(".tables"));
+        let rev_pg = AiEngine::repl_review_env_rule(ReplDialect::Postgres, true);
+        assert!(rev_pg.contains("PostgreSQL psql"));
+        assert!(rev_pg.contains(";"));
+        let rev_zh = AiEngine::repl_review_env_rule(ReplDialect::Oracle, false);
+        assert!(rev_zh.contains("Oracle"));
+        assert!(rev_zh.contains(";"));
+
+        // Heuristic review inside SQL REPL detects dialect errors and never emits OS shell commands
+        let mysql_err_rev = AiEngine::heuristic_review_with_dialect(
+            "fix sql",
+            "SELECT * FORM users;",
+            "ERROR 1064 (42000): You have an error in your SQL syntax",
+            Some("Linux Bash dialect:mysql"),
+            Some("en-US"),
+            Some(ReplDialect::MySql),
+        );
+        assert!(!mysql_err_rev.is_goal_met);
+        assert_eq!(mysql_err_rev.next_command, None);
+        assert!(mysql_err_rev.summary.contains("ERROR 1064"));
+
+        // JSON string restoration helper restores Rust runtime placeholders while preserving frontend ones
+        let mut san = crate::privacy::RequestSanitizer::new(true);
+        let masked_ip = san.mask("10.0.0.8");
+        let args = serde_json::json!({
+            "host": masked_ip,
+            "path": "/etc/app/__REDACTED_KEY_PATH_1__"
+        });
+        let restored = restore_json_strings(&args, &san);
+        assert_eq!(restored["host"], "10.0.0.8");
+        assert_eq!(restored["path"], "/etc/app/__REDACTED_KEY_PATH_1__");
     }
 }

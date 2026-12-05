@@ -1,8 +1,10 @@
 import { useState, useCallback, useMemo, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, SshConfigUpdatedEvent, ExternalLaunchRequest, Snippet } from './types';
 import { Sidebar } from './components/Sidebar';
+import { SessionManagerModal } from './components/SessionManagerModal';
 import { TerminalView } from './components/TerminalView';
 import { UnifiedCommandBar } from './components/UnifiedCommandBar';
 import { NewSessionModal } from './components/NewSessionModal';
@@ -60,17 +62,22 @@ import {
   Store,
   Video,
   Pin,
+  List,
+  Search,
 } from 'lucide-react';
 import {
   getSavedGroups,
   getSavedSessions,
   addGroup,
   renameGroup,
+  updateGroupColor,
   deleteGroup,
   toggleGroupCollapse,
   addSavedSession,
   updateSavedSession,
   deleteSavedSession,
+  batchDeleteSavedSessions,
+  batchMoveSessionsToGroup,
   saveAllSessions,
 } from './utils/sessionStorage';
 import { useI18n } from './utils/i18n';
@@ -85,6 +92,7 @@ import {
 } from './utils/pinnedSnippets';
 import { GHOST_SOURCES_UPDATED_EVENT } from './utils/ghostTemplates';
 import { getInboundMcpConfig, getApprovalMode, getKbConfig } from './utils/aiEcosystem';
+import { isAutoLogEnabled, appendSessionLog } from './utils/logging';
 import { upsertProviderProfile, resolveProviderId } from './utils/aiProviders';
 import { isPrivacyMaskingEnabled } from './utils/privacyMasker';
 import {
@@ -155,6 +163,13 @@ export function App() {
   const [openMenu, setOpenMenu] = useState<'session' | 'view' | 'settings' | 'help' | null>(null);
   const menuContainerRef = useRef<HTMLDivElement>(null);
 
+  // Far-left tab bar open-sessions overview dropdown & visual tracking flash
+  const [tabListPopover, setTabListPopover] = useState<{ x: number; y: number } | null>(null);
+  const [tabListFilter, setTabListFilter] = useState('');
+  const [trackedTabId, setTrackedTabId] = useState<string | null>(null);
+  const tabBarScrollRef = useRef<HTMLDivElement>(null);
+  const tabTrackTimerRef = useRef<number | null>(null);
+
   // Snippets & Built-in Ops Toolbox modal state
   const [isSnippetsOpen, setIsSnippetsOpen] = useState(false);
   const [isToolboxOpen, setIsToolboxOpen] = useState(false);
@@ -162,6 +177,7 @@ export function App() {
   const [isTotpVaultOpen, setIsTotpVaultOpen] = useState(false);
   const [isBastionOpen, setIsBastionOpen] = useState(false);
   const [isHubOpen, setIsHubOpen] = useState(false);
+  const [isSessionManagerFullscreen, setIsSessionManagerFullscreen] = useState(false);
   const [sessionLogsInitialView, setSessionLogsInitialView] = useState<'logs' | 'recordings'>('logs');
 
   // Hydrate AES-256-GCM Vault cache & transparently migrate legacy enc:v1: secrets on startup
@@ -325,6 +341,7 @@ export function App() {
         isTotpVaultOpen ||
         isBastionOpen ||
         isHubOpen ||
+        isSessionManagerFullscreen ||
         sessionLogsState.isOpen ||
         diffModalState.isOpen;
       if (anyModalOpen) return;
@@ -394,6 +411,7 @@ export function App() {
     isTotpVaultOpen,
     isBastionOpen,
     isHubOpen,
+    isSessionManagerFullscreen,
     sessionLogsState.isOpen,
     diffModalState.isOpen,
   ]);
@@ -618,6 +636,12 @@ export function App() {
   }, []);
 
   // Auto-start Built-In AITerminal Inbound MCP Server if enabled & listen for operator approval requests
+  const openAndSavedSessionsRef = useRef<{ active: Session[]; saved: SavedSession[] }>({
+    active: [],
+    saved: [],
+  });
+  openAndSavedSessionsRef.current = { active: activeSessions, saved: savedSessions };
+
   useEffect(() => {
     const cfg = getInboundMcpConfig();
     if (cfg.enabled) {
@@ -626,6 +650,8 @@ export function App() {
 
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    let unlistenMirrorLog: (() => void) | null = null;
+    const loggedClosedSteps = new Set<string>();
     listen<McpInboundApprovalRequest>('mcp-inbound-approval-req', (ev) => {
       if (disposed || !ev.payload) return;
       setMcpInboundApprovals((prev) =>
@@ -643,9 +669,50 @@ export function App() {
       })
       .catch(() => {});
 
+    // Ensure MCP / Copilot executions targeting an unopened saved session still write to its session log.
+    // Open tabs log inside their mounted `AgentStreamView` listener (avoiding duplicates).
+    listen<{
+      step_id?: string;
+      session_id: string;
+      command: string;
+      explanation?: string;
+      exit_code: number;
+      duration_ms: number;
+      output: string;
+    }>('copilot-mirror-terminal-block', (ev) => {
+      if (disposed || !ev.payload || !isAutoLogEnabled()) return;
+      const p = ev.payload;
+      if (!p.session_id) return;
+      if (p.step_id) {
+        if (loggedClosedSteps.has(p.step_id)) return;
+        loggedClosedSteps.add(p.step_id);
+      }
+      const { active, saved } = openAndSavedSessionsRef.current;
+      if (active.some((s) => s.id === p.session_id)) return;
+      const savedTarget = saved.find((s) => s.id === p.session_id);
+      if (!savedTarget) return;
+      const originTag = p.explanation?.startsWith('[MCP:') ? '[MCP]' : '[Copilot]';
+      const logText = `[${new Date().toLocaleTimeString()}] ${originTag} $ ${p.command} (Exit: ${p.exit_code}, ${p.duration_ms}ms)\n${p.output || ''}\n`;
+      appendSessionLog(
+        savedTarget.id,
+        savedTarget.name || savedTarget.host || savedTarget.type,
+        savedTarget.host,
+        logText
+      ).catch(() => {});
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenMirrorLog = fn;
+        }
+      })
+      .catch(() => {});
+
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenMirrorLog?.();
     };
   }, []);
 
@@ -1371,6 +1438,7 @@ export function App() {
       const newActiveId = `active-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const newActiveSession: Session = {
         ...saved,
+        savedId: saved.id,
         id: newActiveId,
         active: true,
         connectionStatus: saved.type === 'local' ? 'connected' : 'connecting',
@@ -1801,22 +1869,24 @@ export function App() {
       updateSavedSession(updated);
       setSavedSessions(getSavedSessions());
 
-      // Check if active tab already open (by id, savedId, or matching host)
-      const hasActive = activeSessions.some(
-        (s) =>
-          s.id === editingSession.id ||
-          s.savedId === editingSession.id ||
-          (s.host && s.host === editingSession.host && (s.name === editingSession.name || s.name === sessionData.name))
-      );
+      // Check if active tab already open (strictly by `savedId` when present, otherwise require user+host+name)
+      const matchesEdited = (s: Session) => {
+        if (s.savedId) return s.savedId === editingSession.id;
+        if (s.id === editingSession.id) return true;
+        return Boolean(
+          s.host &&
+          s.host === editingSession.host &&
+          (s.user || '') === (editingSession.user || '') &&
+          (s.name === editingSession.name || s.name === sessionData.name)
+        );
+      };
+      const hasActive = activeSessions.some(matchesEdited);
 
       if (hasActive) {
         let focusedId: string | null = null;
         setActiveSessions((prev) =>
           prev.map((s) => {
-            const isMatch =
-              s.id === editingSession.id ||
-              s.savedId === editingSession.id ||
-              (s.host && s.host === editingSession.host && (s.name === editingSession.name || s.name === sessionData.name));
+            const isMatch = matchesEdited(s);
             if (isMatch) {
               if (!focusedId) focusedId = s.id;
               return {
@@ -1916,6 +1986,30 @@ export function App() {
     setGroups(getSavedGroups());
   };
 
+  const handleUpdateGroupColor = (id: string, color?: string) => {
+    updateGroupColor(id, color);
+    setGroups(getSavedGroups());
+  };
+
+  const handleTrackAndFocusTab = (sessionId: string) => {
+    handleFocusOrAssignSession(sessionId);
+    setTabListPopover(null);
+    setTabListFilter('');
+    setTrackedTabId(sessionId);
+    if (tabTrackTimerRef.current !== null) {
+      window.clearTimeout(tabTrackTimerRef.current);
+    }
+    tabTrackTimerRef.current = window.setTimeout(() => {
+      setTrackedTabId(null);
+      tabTrackTimerRef.current = null;
+    }, 1100);
+    requestAnimationFrame(() => {
+      const container = tabBarScrollRef.current;
+      const tabEl = container?.querySelector(`[data-tab-id="${CSS.escape(sessionId)}"]`) as HTMLElement | null;
+      tabEl?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    });
+  };
+
   const handleDeleteGroup = (id: string) => {
     deleteGroup(id);
     setGroups(getSavedGroups());
@@ -1932,12 +2026,22 @@ export function App() {
     setSavedSessions(getSavedSessions());
   };
 
+  const handleBatchDeleteSavedSessions = (ids: string[]) => {
+    batchDeleteSavedSessions(ids);
+    setSavedSessions(getSavedSessions());
+  };
+
   const handleMoveSessionToGroup = (sessionId: string, targetGroupId: string) => {
     setSavedSessions((prev) => {
       const updated = prev.map((s) => (s.id === sessionId ? { ...s, groupId: targetGroupId } : s));
       saveAllSessions(updated);
       return updated;
     });
+  };
+
+  const handleBatchMoveSessionsToGroup = (ids: string[], targetGroupId: string) => {
+    batchMoveSessionsToGroup(ids, targetGroupId);
+    setSavedSessions(getSavedSessions());
   };
 
   const getSessionIcon = (type: Session['type']) => {
@@ -2722,11 +2826,13 @@ export function App() {
           onMoveSessionToGroup={handleMoveSessionToGroup}
           onAddGroup={handleAddGroup}
           onRenameGroup={handleRenameGroup}
+          onUpdateGroupColor={handleUpdateGroupColor}
           onDeleteGroup={handleDeleteGroup}
           onToggleGroupCollapse={handleToggleGroupCollapse}
           onOpenSettings={() => setIsSettingsOpen(true)}
           onOpenImport={() => setIsImportOpen(true)}
           onOpenCloudSync={() => setIsCloudSyncOpen(true)}
+          onOpenFullscreenManager={() => setIsSessionManagerFullscreen(true)}
           onViewSessionLogs={(sess) => setSessionLogsState({ isOpen: true, session: sess })}
           isAiEnabled={aiConfig.enabled}
           isFileManagerOpen={isFileManagerOpen}
@@ -2750,18 +2856,55 @@ export function App() {
 
         {/* Right main workspace */}
         <div className="flex-1 flex flex-col h-full overflow-hidden">
-          {/* Top tab bar: full-width display of all open session tabs */}
+          {/* Top tab bar: pinned far-left all-sessions switcher + scrollable open session tabs */}
           <div
             data-tab-bar="true"
             onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
-            className="h-9 border-b flex items-center px-2 gap-1 overflow-x-auto select-none flex-shrink-0"
+            className="h-9 border-b flex items-center select-none flex-shrink-0"
             style={{
               backgroundColor: theme.ui.sidebarBg,
               borderColor: theme.ui.borderColor,
             }}
           >
+            {/* Far-left pinned expand button to view & locate any open session tab */}
+            <div
+              className="flex items-center px-1.5 h-full border-r flex-shrink-0"
+              style={{ borderColor: theme.ui.borderColor }}
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setTabListFilter('');
+                  setTabListPopover((prev) =>
+                    prev ? null : { x: rect.left, y: rect.bottom + 4 }
+                  );
+                }}
+                className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-xs transition-colors cursor-pointer ${
+                  tabListPopover
+                    ? 'bg-indigo-600/25 text-indigo-300 border border-indigo-500/40'
+                    : theme.isLight
+                    ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/80 border border-transparent'
+                    : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 border border-transparent'
+                }`}
+                title={`${t('tab_list_open_sessions')} (${activeSessions.length})`}
+              >
+                <List className="w-3.5 h-3.5" />
+                <span className="text-[10px] font-mono font-semibold leading-none">
+                  {activeSessions.length}
+                </span>
+                <ChevronDown className={`w-3 h-3 transition-transform ${tabListPopover ? 'rotate-180' : ''}`} />
+              </button>
+            </div>
+
+            <div
+              ref={tabBarScrollRef}
+              className="flex-1 min-w-0 h-full flex items-center px-2 gap-1 overflow-x-auto"
+            >
             {activeSessions.map((session) => {
               const isActive = session.id === activeSessionId;
+              const isTracked = trackedTabId === session.id;
               const isInSplit = splitLayout !== 'single' && visibleSessionIds.includes(session.id);
               const isEditing = editingTabId === session.id;
 
@@ -2800,6 +2943,8 @@ export function App() {
                   className={`group relative flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-md text-xs cursor-pointer select-none border ${widthClass} ${
                     draggedTabId === session.id
                       ? 'z-50 shadow-2xl border-indigo-400 bg-indigo-600/40 text-white cursor-grabbing transition-none'
+                      : isTracked
+                      ? 'ring-2 ring-sky-400/90 shadow-md shadow-sky-500/20 font-medium transition-all duration-150'
                       : isActive
                       ? 'shadow-sm font-medium transition-colors duration-150'
                       : isInSplit
@@ -2931,7 +3076,154 @@ export function App() {
                 <span className="font-medium">{t('btn_add_remote')}</span>
               </button>
             </div>
+            </div>
           </div>
+
+          {/* Open Sessions Overview Popover (Portaled to document.body at z-[99999]) */}
+          {tabListPopover &&
+            createPortal(
+              <>
+                <div
+                  className="fixed inset-0 z-[99998]"
+                  onClick={() => {
+                    setTabListPopover(null);
+                    setTabListFilter('');
+                  }}
+                />
+                <div
+                  className="fixed z-[99999] w-[320px] max-w-[90vw] bg-[#0c1220]/96 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100"
+                  style={{
+                    left: Math.max(8, Math.min(tabListPopover.x, window.innerWidth - 332)),
+                    top: Math.max(8, Math.min(tabListPopover.y, window.innerHeight - 360)),
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="px-3 py-2 border-b border-slate-800/80 flex items-center justify-between">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-200">
+                      <List className="w-3.5 h-3.5 text-indigo-400" />
+                      <span>{t('active_sessions')}</span>
+                      <span className="text-[10px] font-mono text-slate-400 font-normal">
+                        ({activeSessions.length} {t('tab_list_count_suffix')})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTabListPopover(null);
+                        setTabListFilter('');
+                      }}
+                      className="p-0.5 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {activeSessions.length > 5 && (
+                    <div className="px-2.5 py-1.5 border-b border-slate-800/80 bg-slate-950/40">
+                      <div className="relative flex items-center">
+                        <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={tabListFilter}
+                          onChange={(e) => setTabListFilter(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setTabListPopover(null);
+                              setTabListFilter('');
+                            }
+                          }}
+                          autoFocus
+                          placeholder={t('tab_list_filter_placeholder')}
+                          className="w-full pl-7 pr-2 py-1 bg-slate-900 border border-slate-700/70 focus:border-indigo-500 rounded-md text-xs text-slate-200 placeholder-slate-500 outline-none font-mono"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="max-h-[340px] overflow-y-auto p-1.5 space-y-0.5 custom-scrollbar">
+                    {activeSessions
+                      .filter((s) => {
+                        const q = tabListFilter.trim().toLowerCase();
+                        if (!q) return true;
+                        const label = getSessionDisplayName(s.name, s.type).toLowerCase();
+                        const target = `${s.user || ''}@${s.host || ''}:${s.port || ''}`.toLowerCase();
+                        return label.includes(q) || target.includes(q) || s.type.toLowerCase().includes(q);
+                      })
+                      .map((sess) => {
+                        const isCur = sess.id === activeSessionId;
+                        const isSplitPane = splitLayout !== 'single' && visibleSessionIds.includes(sess.id);
+                        const subtitle =
+                          sess.type === 'local'
+                            ? t('local_console')
+                            : sess.type === 'serial'
+                            ? `${sess.serialPort || 'COM1'}:${sess.baudRate || 9600}`
+                            : `${sess.user ? `${sess.user}@` : ''}${sess.host || '127.0.0.1'}:${sess.port || 22}`;
+                        return (
+                          <div
+                            key={sess.id}
+                            onClick={() => handleTrackAndFocusTab(sess.id)}
+                            className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer transition-colors ${
+                              isCur
+                                ? 'bg-indigo-600/25 border border-indigo-500/45 text-white'
+                                : 'border border-transparent hover:bg-slate-800/80 text-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <span
+                                className={`w-2 h-2 rounded-full flex-shrink-0 ${
+                                  sess.type === 'local' || sess.connectionStatus === 'connected'
+                                    ? 'bg-emerald-400'
+                                    : sess.connectionStatus === 'connecting'
+                                    ? 'bg-amber-400 animate-pulse'
+                                    : sess.connectionStatus === 'error'
+                                    ? 'bg-rose-500'
+                                    : 'bg-slate-500'
+                                }`}
+                              />
+                              <span className="flex-shrink-0">{getSessionIcon(sess.type)}</span>
+                              <div className="min-w-0 flex-1 flex flex-col">
+                                <span className="truncate font-medium text-xs leading-tight">
+                                  {getSessionDisplayName(sess.name, sess.type)}
+                                </span>
+                                <span className="truncate text-[10px] font-mono text-slate-400 leading-tight mt-0.5">
+                                  {subtitle}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 flex-shrink-0">
+                              {isSplitPane && (
+                                <span className="text-[10px] px-1 py-0.2 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-mono">
+                                  #{visibleSessionIds.indexOf(sess.id) + 1}
+                                </span>
+                              )}
+                              {isCur && (
+                                <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                                  {t('tab_list_active_badge')}
+                                </span>
+                              )}
+                              {activeSessions.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleCloseActiveSession(sess.id);
+                                  }}
+                                  className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 transition-all cursor-pointer"
+                                  title={t('tab_menu_close')}
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              </>,
+              document.body
+            )}
 
           {/* Unified command broadcast bar */}
           <UnifiedCommandBar
@@ -3412,6 +3704,51 @@ export function App() {
           }}
         />
       </div>
+
+      {/* Modal: Fullscreen Session Manager (layered below NewSession / Import / CloudSync / Logs) */}
+      <SessionManagerModal
+        isOpen={isSessionManagerFullscreen}
+        onClose={() => setIsSessionManagerFullscreen(false)}
+        suppressEscape={
+          isNewSessionOpen || isImportOpen || isCloudSyncOpen || sessionLogsState.isOpen
+        }
+        activeSessions={activeSessions}
+        activeSessionId={activeSessionId}
+        groups={groups}
+        savedSessions={savedSessions}
+        onSelectActiveSession={handleFocusOrAssignSession}
+        onOpenSavedSession={handleOpenSavedSession}
+        onOpenSessionInNewTab={handleOpenSavedSessionInNewTab}
+        onOpenAllGroupSessions={handleOpenAllGroupSessions}
+        onDuplicateSession={handleDuplicateSession}
+        onNewSessionInGroup={(groupId) => {
+          setEditingSession(null);
+          setModalDefaultGroupId(groupId);
+          setIsNewSessionOpen(true);
+        }}
+        onEditSavedSession={(saved) => {
+          setEditingSession(saved);
+          setModalDefaultGroupId(saved.groupId || 'default');
+          setIsNewSessionOpen(true);
+        }}
+        onDeleteSavedSession={handleDeleteSavedSession}
+        onBatchDeleteSavedSessions={handleBatchDeleteSavedSessions}
+        onMoveSessionToGroup={handleMoveSessionToGroup}
+        onBatchMoveSessionsToGroup={handleBatchMoveSessionsToGroup}
+        onAddGroup={handleAddGroup}
+        onRenameGroup={handleRenameGroup}
+        onUpdateGroupColor={handleUpdateGroupColor}
+        onDeleteGroup={handleDeleteGroup}
+        onOpenImport={() => setIsImportOpen(true)}
+        onOpenCloudSync={() => setIsCloudSyncOpen(true)}
+        onViewSessionLogs={(saved) => {
+          setSessionLogsInitialView('logs');
+          setSessionLogsState({
+            isOpen: true,
+            session: { ...saved, active: false },
+          });
+        }}
+      />
 
       {/* Modal: New / Edit Session */}
       <NewSessionModal
