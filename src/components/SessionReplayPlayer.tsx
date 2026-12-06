@@ -39,6 +39,7 @@ import { getSavedAiSkills, parseSkillMarkdown, saveAiSkills } from '../utils/aiS
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { buildOfflineRrwebHtml, formatDurationHms } from '../utils/domRecorder';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { reportNonFatalError } from '../utils/errorHandling';
 
 interface SessionReplayPlayerProps {
   recording: RecordingMeta;
@@ -224,9 +225,10 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
     let initW = 1280;
     let initH = 800;
     for (const ev of domEvents) {
-      if (ev && ev.type === 4 && (ev as any).data?.width && (ev as any).data?.height) {
-        initW = Number((ev as any).data.width);
-        initH = Number((ev as any).data.height);
+      const meta = ev as { type?: number; data?: { width?: number; height?: number } };
+      if (meta && meta.type === 4 && meta.data?.width && meta.data?.height) {
+        initW = Number(meta.data.width);
+        initH = Number(meta.data.height);
         break;
       }
     }
@@ -265,14 +267,14 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
       setCurrentTime(totalSec);
       try {
         replayer.enableInteract();
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('SessionReplayPlayer', nonFatalErr); }
     });
 
     // Render initial frame at t=0 and allow selecting/copying text while paused
     replayer.pause(0);
     try {
       replayer.enableInteract();
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('SessionReplayPlayer', nonFatalErr); }
 
     requestAnimationFrame(updateUiStageScale);
     const tFit = setTimeout(updateUiStageScale, 80);
@@ -294,7 +296,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
       }
       try {
         replayer.destroy();
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('SessionReplayPlayer', nonFatalErr); }
       replayerRef.current = null;
       host.innerHTML = '';
     };
@@ -365,7 +367,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
         ) {
           fit.fit();
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('SessionReplayPlayer', nonFatalErr); }
     };
     requestAnimationFrame(doFit);
     setTimeout(doFit, 80);
@@ -413,7 +415,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
       replayerRef.current.pause(0);
       try {
         replayerRef.current.enableInteract();
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('SessionReplayPlayer', nonFatalErr); }
       setCurrentTime(0);
       return;
     }
@@ -431,7 +433,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
         replayerRef.current.pause(Math.round(clamped * 1000));
         try {
           replayerRef.current.enableInteract();
-        } catch {}
+        } catch (nonFatalErr) { reportNonFatalError('SessionReplayPlayer', nonFatalErr); }
         setCurrentTime(clamped);
         return;
       }
@@ -518,14 +520,14 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
         replayer.pause(Math.round(nowSec * 1000));
         try {
           replayer.enableInteract();
-        } catch {}
+        } catch (nonFatalErr) { reportNonFatalError('SessionReplayPlayer', nonFatalErr); }
         setCurrentTime(nowSec);
         setPlaying(false);
       } else {
         const startSec = currentTime >= uiDurationSecs - 0.08 ? 0 : currentTime;
         try {
           replayer.disableInteract();
-        } catch {}
+        } catch (nonFatalErr) { reportNonFatalError('SessionReplayPlayer', nonFatalErr); }
         replayer.play(Math.round(startSec * 1000));
         setCurrentTime(startSec);
         setPlaying(true);
@@ -599,7 +601,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
       }
       await invoke('save_local_text_file', { path: savePath, content: html });
       setStatusMsg(t('rec_exported_ok'));
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatusMsg(String(err));
     } finally {
       setExportingHtml(false);
@@ -618,7 +620,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
       if (!savePath) return;
       await invoke('save_local_text_file', { path: savePath, content: raw });
       setStatusMsg(t('rec_exported_ok'));
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatusMsg(String(err));
     }
   };
@@ -727,7 +729,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
         setSkillNameInput(parsed.name || recording.title || 'Distilled Skill');
         setSkillSlashInput(parsed.slashCommand || '/distilled-skill');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatusMsg(String(err));
       setAiResult((prev) => (prev && !prev.text ? null : prev));
     } finally {
@@ -747,7 +749,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
         content: aiResult.text,
       });
       setStatusMsg(`${t('rec_saved_to_kb_ok')} (${finalFilename})`);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatusMsg(String(err));
     }
   };

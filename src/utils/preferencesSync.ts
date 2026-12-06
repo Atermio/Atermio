@@ -6,6 +6,7 @@ import { setTheme, THEMES, type ThemeId } from './theme';
 import { STRUCTURED_CARD_PREFS_EVENT, STRUCTURED_CARD_PREFS_KEY } from './structuredOutput';
 import { TERMINAL_PREFS_UPDATED_EVENT } from './terminalProgressBar';
 import { UI_TIMINGS } from './timings';
+import { ignoreNonFatal, reportNonFatalError } from './errorHandling';
 
 export type SshHostKeyPolicy = 'accept-new' | 'yes' | 'no';
 
@@ -84,9 +85,7 @@ export function syncSshHostKeyPolicyToBackend(policy: SshHostKeyPolicy): void {
   if (typeof window === 'undefined') return;
   import('@tauri-apps/api/core')
     .then(({ invoke }) => invoke('set_ssh_host_key_policy', { policy }))
-    .catch(() => {
-      // Ignore outside Tauri runtime (e.g. browser preview or unit tests)
-    });
+    .catch(ignoreNonFatal('preferencesSync'));
 }
 
 export function setSshHostKeyPolicy(policy: SshHostKeyPolicy): void {
@@ -95,8 +94,8 @@ export function setSshHostKeyPolicy(policy: SshHostKeyPolicy): void {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(SSH_HOST_KEY_POLICY_KEY, normalized);
     }
-  } catch {
-    // Ignore storage write failure
+  } catch (nonFatalErr) {
+    reportNonFatalError('preferencesSync', nonFatalErr);
   }
   syncSshHostKeyPolicyToBackend(normalized);
   schedulePreferencesMirrorSync();
@@ -300,8 +299,8 @@ export function applyPortablePreferences(
   const safeSet = (key: string, value: string) => {
     try {
       localStorage.setItem(key, value);
-    } catch {
-      // Ignore storage quota errors
+    } catch (nonFatalErr) {
+      reportNonFatalError('preferencesSync', nonFatalErr);
     }
   };
 
@@ -560,8 +559,8 @@ export function applyPortableAiConfig(
         })
       );
       updated = true;
-    } catch {
-      // Ignore storage errors
+    } catch (nonFatalErr) {
+      reportNonFatalError('preferencesSync', nonFatalErr);
     }
   }
 
@@ -587,8 +586,8 @@ export function applyPortableAiConfig(
       }
       saveAllProviderProfiles(nextMap);
       updated = true;
-    } catch {
-      // Ignore storage errors
+    } catch (nonFatalErr) {
+      reportNonFatalError('preferencesSync', nonFatalErr);
     }
   }
 

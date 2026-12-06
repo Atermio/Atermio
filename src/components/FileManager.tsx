@@ -68,6 +68,7 @@ import {
 } from '../utils/fileManagerHelpers';
 import { FileManagerTransferDrawer } from './fileManager/FileManagerTransferDrawer';
 import { FtpSettingsModal, SftpSettingsModal } from './fileManager/FileManagerProtocolModals';
+import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 export { formatPermissions, formatFileTime };
 
@@ -255,7 +256,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     return DEFAULT_COLUMN_ORDER;
   });
 
@@ -268,7 +269,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
           return { ...DEFAULT_COLUMN_WIDTHS, ...parsed, actions: 78 };
         }
       }
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     return DEFAULT_COLUMN_WIDTHS;
   });
 
@@ -282,14 +283,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
     setColumnOrder(newOrder);
     try {
       localStorage.setItem('aiterminal_sftp_col_order_v2', JSON.stringify(newOrder));
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
   };
 
   const saveColumnWidths = (newWidths: Record<ColumnKey, number>) => {
     setColumnWidths(newWidths);
     try {
       localStorage.setItem('aiterminal_sftp_col_widths_v2', JSON.stringify(newWidths));
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
   };
 
   const handleResizeMouseDown = (e: React.MouseEvent, col: ColumnKey) => {
@@ -335,7 +336,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     return DEFAULT_COLUMN_ORDER;
   });
 
@@ -348,7 +349,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
           return { ...DEFAULT_COLUMN_WIDTHS, ...parsed, actions: 78 };
         }
       }
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     return DEFAULT_COLUMN_WIDTHS;
   });
 
@@ -362,14 +363,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
     setLocalColumnOrder(newOrder);
     try {
       localStorage.setItem('aiterminal_local_col_order_v2', JSON.stringify(newOrder));
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
   };
 
   const saveLocalColumnWidths = (newWidths: Record<ColumnKey, number>) => {
     setLocalColumnWidths(newWidths);
     try {
       localStorage.setItem('aiterminal_local_col_widths_v2', JSON.stringify(newWidths));
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
   };
 
   // Pointer-based column drag reordering (100% reliable across all webview environments)
@@ -808,7 +809,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       const next = !prev;
       try {
         localStorage.setItem('aiterminal_sftp_follow_cwd', String(next));
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
       return next;
     });
   };
@@ -948,9 +949,9 @@ export const FileManager: React.FC<FileManagerProps> = ({
         setFiles(res.items);
         setCurrentPath(res.current_path || dirPath);
         setPathInput(res.current_path || dirPath);
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (reqId !== remoteLoadReqIdRef.current) return;
-        const msg = typeof err === 'string' ? err : err?.message || String(err);
+        const msg = getErrorMessage(err);
         const lowerMsg = msg.toLowerCase();
         const isPermissionOrNotFound =
           lowerMsg.includes('permission denied') ||
@@ -1040,8 +1041,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
       setLocalFiles(res.items);
       setLocalCurrentPath(res.current_path);
       setLocalPathInput(res.current_path);
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       setLocalErrorMessage(msg);
     } finally {
       setLocalLoading(false);
@@ -1157,7 +1158,20 @@ export const FileManager: React.FC<FileManagerProps> = ({
   useEffect(() => {
     let disposed = false;
     let unlisten: UnlistenFn | null = null;
-    listen<any>('file-transfer-progress', (event) => {
+    listen<{
+      task_id: string;
+      session_id: string;
+      remote_path: string;
+      local_path: string;
+      direction: 'download' | 'upload';
+      protocol: 'sftp' | 'ftp';
+      transferred_bytes: number;
+      total_bytes: number;
+      speed_bps: number;
+      percentage: number;
+      status: TransferTask['status'];
+      error?: string;
+    }>('file-transfer-progress', (event) => {
       if (disposed) return;
       const payload = event.payload;
       if (!payload || !payload.task_id) return;
@@ -1369,8 +1383,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
       updateGlobalTransfers((prev) => [newTask, ...prev]);
       setIsTransferDrawerOpen(true);
       scheduleNextTransfers();
-    } catch (err: any) {
-      const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const errMsg = getErrorMessage(err);
       showToast(errMsg);
     }
   };
@@ -1431,8 +1445,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
       updateGlobalTransfers((prev) => [newTask, ...prev]);
       setIsTransferDrawerOpen(true);
       scheduleNextTransfers();
-    } catch (err: any) {
-      const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const errMsg = getErrorMessage(err);
       showToast(errMsg);
     }
   };
@@ -1479,13 +1493,13 @@ export const FileManager: React.FC<FileManagerProps> = ({
           loadLocalDirectoryRef.current(localCurrentPathRef.current, true);
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('FileManager'));
   };
 
   const handleCancelTask = (task: TransferTask) => {
     const wasRunning = task.status === 'transferring';
     pendingTransferMap.delete(task.taskId);
-    invoke('cancel_file_transfer', { taskId: task.taskId }).catch(() => {});
+    invoke('cancel_file_transfer', { taskId: task.taskId }).catch(ignoreNonFatal('FileManager'));
     updateGlobalTransfers((prev) =>
       prev.map((item) =>
         item.taskId === task.taskId
@@ -1503,7 +1517,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
 
   const handlePauseTask = (taskId: string) => {
     pendingTransferMap.delete(taskId);
-    invoke('pause_file_transfer', { taskId }).catch(() => {});
+    invoke('pause_file_transfer', { taskId }).catch(ignoreNonFatal('FileManager'));
     updateGlobalTransfers((prev) =>
       prev.map((t) => (t.taskId === taskId ? { ...t, status: 'paused', speedBps: 0 } : t))
     );
@@ -1513,7 +1527,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const handleRemoveTask = (task: TransferTask) => {
     pendingTransferMap.delete(task.taskId);
     if (task.status === 'transferring' || task.status === 'pending') {
-      invoke('cancel_file_transfer', { taskId: task.taskId }).catch(() => {});
+      invoke('cancel_file_transfer', { taskId: task.taskId }).catch(ignoreNonFatal('FileManager'));
     }
     // Removing a paused or failed record also cleans up any unfinished `.ait_part` temp file,
     // while removing a completed/cancelled record strictly removes the history entry only.
@@ -1726,7 +1740,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const handleOpenFileEditor = async (file: RemoteFileInfo) => {
     try {
       const sess = getBackendSession();
-      const res = await invoke<any>('read_remote_file', {
+      const res = await invoke<{ content: string; size?: number; truncated?: boolean }>('read_remote_file', {
         session: sess,
         path: file.path,
         maxBytes: 2 * 1024 * 1024,
@@ -1738,8 +1752,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
         originalContent: res.content,
         saving: false,
       });
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       showToast(`${t('failed')}: ${msg}`);
     }
   };
@@ -1759,8 +1773,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
       setEditorSavedSuccess(true);
       setTimeout(() => setEditorSavedSuccess(false), 2500);
       loadRemoteDirectory(currentPath, true);
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       showToast(`${t('failed')}: ${msg}`);
       setEditingFile((prev) => (prev ? { ...prev, saving: false } : null));
     }
@@ -1791,8 +1805,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
         await openPath(localTempPath);
       }
       showToast(t('open_with_local_app_success'));
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       showToast(`${t('failed')}: ${msg}`);
     }
   };
@@ -1805,8 +1819,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
       const dest = `${desktopDir}${sep}${file.name}`;
       startDownloadTask(file, dest);
       showToast(t('download_to_desktop_success'));
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       showToast(`${t('failed')}: ${msg}`);
     }
   };
@@ -1942,7 +1956,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             isFromLocal = true;
           }
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
     // 3. Check 'application/aiterminal-files'
@@ -1956,7 +1970,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             isFromLocal = true;
           }
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
     // 4. Check 'application/aiterminal-file'
@@ -1970,7 +1984,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             isFromLocal = true;
           }
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
     // 5. Check if 'text/plain' is raw path string
@@ -1998,7 +2012,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             isFromLocal = true;
           }
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
     if (isFromLocal && droppedFiles.length > 0) {
@@ -2018,7 +2032,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
     // 6. External drag from desktop / Windows Explorer
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       Array.from(e.dataTransfer.files).forEach((f) => {
-        const filePath = (f as any).path;
+        const filePath = (f as File & { path?: string }).path;
         if (filePath) {
           const mockFile: RemoteFileInfo = {
             name: f.name,
@@ -2070,7 +2084,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             isFromRemote = true;
           }
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
     // 3. Files dragged from remote pane via dataTransfer
@@ -2084,7 +2098,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             isFromRemote = true;
           }
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
     // 4. Single file via application/aiterminal-file
@@ -2098,7 +2112,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             isFromRemote = true;
           }
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
     if (isFromRemote && droppedFiles.length > 0) {
@@ -2370,7 +2384,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
                       remotePath: file.path,
                     }).then((staged) => {
                       stagedRemoteFilesRef.current.set(file.path, staged);
-                    }).catch(() => {});
+                    }).catch(ignoreNonFatal('FileManager'));
                   }
                 }}
                 onDragStart={(e) => handleNativeDragStart(e, file, false)}
@@ -3828,7 +3842,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
                               remotePath: file.path,
                             }).then((staged) => {
                               stagedRemoteFilesRef.current.set(file.path, staged);
-                            }).catch(() => {});
+                            }).catch(ignoreNonFatal('FileManager'));
                           }
                         }}
                         onPointerDown={(e) => handleFileRowPointerDown(e, file, 'remote')}

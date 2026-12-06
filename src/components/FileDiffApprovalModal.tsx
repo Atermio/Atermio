@@ -225,7 +225,7 @@ export const FileDiffApprovalModal: React.FC<FileDiffApprovalModalProps> = ({
       });
       setFileExists(res.exists);
       setOriginalContent(res.content || '');
-    } catch (err: any) {
+    } catch (err: unknown) {
       setFileExists(false);
       setOriginalContent('');
       setStatusMsg({ ok: false, text: String(err) });
@@ -275,7 +275,7 @@ export const FileDiffApprovalModal: React.FC<FileDiffApprovalModalProps> = ({
           ? t('diff_apply_success', { backup: res.backup_path })
           : t('diff_apply_success_nobak', { path: res.saved_path }),
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatusMsg({ ok: false, text: String(err) });
     } finally {
       setApplying(false);

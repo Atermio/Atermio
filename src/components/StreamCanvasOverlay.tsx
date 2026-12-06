@@ -1,5 +1,5 @@
 import React from 'react';
-import type { AiConfig, ApprovalMode, Session, StreamBlock } from '../types';
+import type { AiConfig, ApprovalMode, RemoteSessionPayload, Session, StreamBlock } from '../types';
 import { UnifiedAltScreenCanvas } from './UnifiedAltScreenCanvas';
 import { CanvasAiDock } from './CanvasAiDock';
 import { InteractiveTerminal } from './InteractiveTerminal';
@@ -16,7 +16,7 @@ export interface UnifiedAltScreenState {
 export interface LegacyInteractiveSessionState {
   id: string;
   command: string;
-  remoteSession: any | null;
+  remoteSession: RemoteSessionPayload | null;
   cwd: string | null;
   promptPrefix: string;
   initialHistory?: string;

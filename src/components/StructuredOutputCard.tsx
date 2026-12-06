@@ -40,6 +40,7 @@ import {
 } from '../utils/structuredOutput';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
+import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface StructuredOutputCardProps {
   data: StructuredOutputData;
@@ -181,7 +182,7 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
     const handleCopyCell = useCallback((cellKey: string, value: string) => {
       const cleaned = value.replace(/^[\s│├└─|`+-]+/, '').trim();
       if (!cleaned || cleaned === '—') return;
-      navigator.clipboard?.writeText(cleaned).catch(() => {});
+      navigator.clipboard?.writeText(cleaned).catch(ignoreNonFatal('StructuredOutputCard'));
       setCopiedCellKey(cellKey);
       if (cellCopyTimerRef.current) {
         clearTimeout(cellCopyTimerRef.current);
@@ -332,7 +333,7 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
         await navigator.clipboard.writeText(`${headerRow}\n${sepRow}\n${body}`);
         setCopiedMd(true);
         setTimeout(() => setCopiedMd(false), 1500);
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('StructuredOutputCard', nonFatalErr); }
     };
 
     const handleCopyCsv = async (e: React.MouseEvent) => {
@@ -341,7 +342,7 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
         await navigator.clipboard.writeText(formatStructuredAsCsv(data.headers, visibleRows));
         setCopiedCsv(true);
         setTimeout(() => setCopiedCsv(false), 1500);
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('StructuredOutputCard', nonFatalErr); }
     };
 
     const contextualAiLabel =

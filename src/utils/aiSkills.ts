@@ -1,5 +1,6 @@
 import { AiSkill } from '../types';
 import { BUILTIN_HUB_SKILLS } from '../data/builtinHubCatalog';
+import { reportNonFatalError } from './errorHandling';
 
 const STORAGE_KEY_SKILLS = 'aiterminal_ai_skills';
 const STORAGE_KEY_TOOLS_ENABLED = 'aiterminal_ai_tools_enabled';
@@ -109,8 +110,8 @@ export function getSavedAiSkills(): AiSkill[] {
         return merged;
       }
     }
-  } catch {
-    // Fallback to built-in skills on corrupt storage
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiSkills', nonFatalErr);
   }
   saveAiSkills(BUILTIN_AI_SKILLS);
   return BUILTIN_AI_SKILLS;
@@ -120,8 +121,8 @@ export function saveAiSkills(skills: AiSkill[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_SKILLS, JSON.stringify(skills));
     window.dispatchEvent(new CustomEvent('aiterminal_skills_updated'));
-  } catch {
-    // Ignore storage quota errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiSkills', nonFatalErr);
   }
 }
 
@@ -137,8 +138,8 @@ export function isAiToolsEnabled(): boolean {
 export function setAiToolsEnabled(enabled: boolean): void {
   try {
     localStorage.setItem(STORAGE_KEY_TOOLS_ENABLED, String(enabled));
-  } catch {
-    // Ignore
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiSkills', nonFatalErr);
   }
 }
 

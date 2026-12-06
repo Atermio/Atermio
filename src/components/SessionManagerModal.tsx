@@ -37,6 +37,7 @@ import { SavedSession, Session, SessionGroup, SessionType } from '../types';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { getGroupFullPath } from '../utils/sessionStorage';
+import { reportNonFatalError } from '../utils/errorHandling';
 
 const GROUP_COLOR_PRESETS = [
   '#818cf8',
@@ -184,8 +185,8 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
     try {
       const saved = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
       if (saved === 'table' || saved === 'grid') return saved;
-    } catch {
-      // ignore storage errors
+    } catch (nonFatalErr) {
+      reportNonFatalError('SessionManagerModal', nonFatalErr);
     }
     return 'table';
   });
@@ -214,8 +215,8 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
     setViewMode(next);
     try {
       localStorage.setItem(VIEW_MODE_STORAGE_KEY, next);
-    } catch {
-      // ignore storage errors
+    } catch (nonFatalErr) {
+      reportNonFatalError('SessionManagerModal', nonFatalErr);
     }
   };
 

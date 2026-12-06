@@ -46,6 +46,7 @@ import {
   applyThirdPartyImportSessions,
   DuplicateStrategy,
 } from '../utils/sessionImport';
+import { getErrorMessage } from '../utils/errorHandling';
 
 interface ImportModalProps {
   isOpen: boolean;
@@ -220,8 +221,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       setSshSelectedAliases(new Set(res.hosts.map((h) => h.alias)));
       const ws = await invoke<SshConfigWatchStatus>('get_ssh_config_watch_status');
       setSshWatchStatus(ws);
-    } catch (err: any) {
-      setSshError(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setSshError(getErrorMessage(err));
     } finally {
       setSshLoading(false);
     }
@@ -290,8 +291,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       });
       setSshWatchStatus(ws);
       onSshWatchConfigChange?.(nextSettings);
-    } catch (err: any) {
-      setSshError(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setSshError(getErrorMessage(err));
     }
   };
 
@@ -316,8 +317,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           setSshWatchStatus(ws);
         }
       }
-    } catch (err: any) {
-      setSshError(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setSshError(getErrorMessage(err));
     }
   };
 
@@ -363,8 +364,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       });
       setPreview(res);
       setSelectedDraftIds(new Set(res.drafts.filter((d) => d.importable).map((d) => d.id)));
-    } catch (err: any) {
-      setThirdPartyError(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setThirdPartyError(getErrorMessage(err));
     } finally {
       setPreviewLoading(false);
     }
@@ -386,8 +387,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         setSelectedPaths(merged);
         await runPreviewScan(activeClientMeta.id, merged);
       }
-    } catch (err: any) {
-      setThirdPartyError(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setThirdPartyError(getErrorMessage(err));
     }
   };
 
@@ -456,8 +457,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         })
       );
       onImportComplete();
-    } catch (err: any) {
-      setThirdPartyError(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setThirdPartyError(getErrorMessage(err));
     } finally {
       setApplyingImport(false);
     }

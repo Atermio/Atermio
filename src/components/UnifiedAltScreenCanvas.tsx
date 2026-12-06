@@ -16,6 +16,7 @@ import {
 import { UI_TIMINGS } from '../utils/timings';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
 import { TerminalContextMenu } from './TerminalContextMenu';
+import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface UnifiedAltScreenCanvasProps {
   sessionId: string;
@@ -161,8 +162,8 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
         fit.fit();
       }
       term.focus();
-    } catch {
-      // Ignore transient layout measurements before mount settles
+    } catch (nonFatalErr) {
+      reportNonFatalError('UnifiedAltScreenCanvas', nonFatalErr);
     }
     termRef.current = term;
     fitRef.current = fit;
@@ -204,9 +205,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
             }
             term.write(sanitizeForScrollback(frame));
           })
-          .catch(() => {
-            // Ignore transient IPC error during session teardown
-          })
+          .catch(ignoreNonFatal('UnifiedAltScreenCanvas'))
           .finally(() => {
             authoritativeResyncInFlight = false;
           });
@@ -251,7 +250,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
             sessionId,
             cols: term.cols,
             rows: term.rows,
-          }).catch(() => {});
+          }).catch(ignoreNonFatal('UnifiedAltScreenCanvas'));
           // After a real geometry change on a full-screen primary-buffer TUI (`top`, `watch`),
           // perform a single post-SIGWINCH authoritative grid resync so ConPTY diff updates never
           // leave missing static headers (`Tasks:`, `PID USER ...`) or shifted duplicate rows.
@@ -263,8 +262,8 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
             );
           }
         }
-      } catch {
-        // Ignore transient layout measurements
+      } catch (nonFatalErr) {
+        reportNonFatalError('UnifiedAltScreenCanvas', nonFatalErr);
       }
     };
     syncResizeRef.current = syncResize;
@@ -280,13 +279,13 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       if (ev.isComposing || ev.keyCode === 229) return true;
       const key = ev.key.toLowerCase();
       if ((ev.ctrlKey || ev.metaKey) && key === 'c' && term.hasSelection()) {
-        navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('UnifiedAltScreenCanvas'));
         term.clearSelection();
         return false;
       }
       if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && key === 'c') {
         if (term.hasSelection()) {
-          navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+          navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('UnifiedAltScreenCanvas'));
         }
         return false;
       }
@@ -298,14 +297,14 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
               pasteToTerminalRef.current(text);
             }
           })
-          .catch(() => {});
+          .catch(ignoreNonFatal('UnifiedAltScreenCanvas'));
         return false;
       }
       return true;
     });
 
     const dataDisp = term.onData((data) => {
-      invoke('unified_pty_write_stdin', { sessionId, data }).catch(() => {});
+      invoke('unified_pty_write_stdin', { sessionId, data }).catch(ignoreNonFatal('UnifiedAltScreenCanvas'));
     });
 
     let unlisten: UnlistenFn | null = null;
@@ -470,8 +469,8 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
         }
         while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
         onFinalSnapshotRef.current?.(lines.join('\n'));
-      } catch {
-        // Ignore buffer read failures during teardown
+      } catch (nonFatalErr) {
+        reportNonFatalError('UnifiedAltScreenCanvas', nonFatalErr);
       }
       clearTimeout(resizeTimer);
       if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
@@ -527,8 +526,8 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       }
       try {
         termRef.current.focus();
-      } catch {
-        // Ignore focus failure during transient tab swap
+      } catch (nonFatalErr) {
+        reportNonFatalError('UnifiedAltScreenCanvas', nonFatalErr);
       }
     });
     return () => {
@@ -556,8 +555,8 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
           pasteToTerminal(text);
           return;
         }
-      } catch {
-        // Fallback to context menu if clipboard permission is unavailable
+      } catch (nonFatalErr) {
+        reportNonFatalError('UnifiedAltScreenCanvas', nonFatalErr);
       }
     }
 
@@ -658,7 +657,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
           onToggleAiProcess={() => {}}
           onCopy={() => {
             if (termRef.current?.hasSelection()) {
-              navigator.clipboard.writeText(termRef.current.getSelection()).catch(() => {});
+              navigator.clipboard.writeText(termRef.current.getSelection()).catch(ignoreNonFatal('UnifiedAltScreenCanvas'));
               termRef.current.clearSelection();
             }
           }}
@@ -668,8 +667,8 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
               if (text) {
                 pasteToTerminal(text);
               }
-            } catch {
-              // Ignore clipboard read failure
+            } catch (nonFatalErr) {
+              reportNonFatalError('UnifiedAltScreenCanvas', nonFatalErr);
             }
           }}
           onSelectAll={() => {

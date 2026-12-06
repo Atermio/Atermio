@@ -9,6 +9,7 @@ import { useTheme } from '../utils/theme';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { UnifiedLiveSnapshot } from '../utils/unifiedPty';
 import { keyTokensToBytes } from '../utils/replSession';
+import { ignoreNonFatal } from '../utils/errorHandling';
 
 interface CanvasAiDockProps {
   session: Session;
@@ -131,7 +132,7 @@ export const CanvasAiDock: React.FC<CanvasAiDockProps> = ({
       }
       const bytes = keyTokensToBytes(trimmedSpec);
       if (!bytes) return;
-      invoke('unified_pty_write_stdin', { sessionId: session.id, data: bytes }).catch(() => {});
+      invoke('unified_pty_write_stdin', { sessionId: session.id, data: bytes }).catch(ignoreNonFatal('CanvasAiDock'));
       setAnswer(null);
     },
     [session.id]
@@ -200,20 +201,28 @@ export const CanvasAiDock: React.FC<CanvasAiDockProps> = ({
           </div>
         )}
 
-        {pendingApprovals.map((block) => (
-          <AiApprovalBlock
-            key={block.id}
-            id={block.id}
-            suggestion={block.data.suggestion}
-            goal={block.data.goal}
-            status={block.data.status}
-            autoApprove={approvalMode === 'full'}
-            approvalMode={approvalMode}
-            targetHostBadge={block.data.targetHostBadge}
-            onApprove={(cmd) => onApprove(block.id, cmd, block.data.goal)}
-            onCancel={() => onReject(block.id)}
-          />
-        ))}
+        {pendingApprovals.map((block) => {
+          if (!block.data.suggestion) return null;
+          const approvalStatus: 'pending' | 'approved' | 'rejected' =
+            block.data.status === 'approved' || block.data.status === 'rejected'
+              ? block.data.status
+              : 'pending';
+          const blockGoal = block.data.goal || '';
+          return (
+            <AiApprovalBlock
+              key={block.id}
+              id={block.id}
+              suggestion={block.data.suggestion}
+              goal={blockGoal}
+              status={approvalStatus}
+              autoApprove={approvalMode === 'full'}
+              approvalMode={approvalMode}
+              targetHostBadge={block.data.targetHostBadge}
+              onApprove={(cmd) => onApprove(block.id, cmd, blockGoal)}
+              onCancel={() => onReject(block.id)}
+            />
+          );
+        })}
 
         {isAgentActive ? (
           <>

@@ -9,15 +9,16 @@ import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
 import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
 import { useI18n } from '../utils/i18n';
 import { Upload, Download, X, Sparkles, Send, Play, CornerDownLeft, Loader2 } from 'lucide-react';
-import { AiConfig, AiSuggestion } from '../types';
+import { AiConfig, AiSuggestion, RemoteSessionPayload } from '../types';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
+import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface InteractiveTerminalProps {
   /** PTY session ID */
   id: string;
   /** Remote session config (null represents local) */
-  remoteSession: any | null;
+  remoteSession: RemoteSessionPayload | null;
   command: string;
   cwd: string | null;
   isActive?: boolean;
@@ -177,8 +178,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         mcpServers,
       });
       setAiResult(suggestion);
-    } catch (err: any) {
-      setAiError(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setAiError(getErrorMessage(err));
     } finally {
       setAiLoading(false);
     }
@@ -189,7 +190,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   const injectCommandIntoPty = (cmd: string, execute: boolean) => {
     const clean = cmd.replace(/\r?\n/g, ' ').trim();
     if (!clean) return;
-    invoke('write_pty', { id, data: execute ? `${clean}\r` : clean }).catch(() => {});
+    invoke('write_pty', { id, data: execute ? `${clean}\r` : clean }).catch(ignoreNonFatal('InteractiveTerminal'));
     setAiResult(null);
     setAiQueryText('');
     setAiBarOpen(false);
@@ -251,8 +252,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       if (!host.clientWidth || !host.clientHeight) return;
       try {
         fit.fit();
-      } catch {
-        /* Container not yet rendered */
+      } catch (nonFatalErr) {
+        reportNonFatalError('InteractiveTerminal', nonFatalErr);
       }
     };
     safeFit();
@@ -326,19 +327,19 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       if (ev.type !== 'keydown') return true;
       const key = ev.key.toLowerCase();
       if ((ev.ctrlKey || ev.metaKey) && key === 'c' && term.hasSelection()) {
-        navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('InteractiveTerminal'));
         term.clearSelection();
         return false;
       }
       if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && key === 'c') {
-        if (term.hasSelection()) navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        if (term.hasSelection()) navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('InteractiveTerminal'));
         return false;
       }
       if ((ev.ctrlKey || ev.metaKey) && key === 'v') {
         navigator.clipboard
           ?.readText()
           .then((t) => t && term.paste(t))
-          .catch(() => {});
+          .catch(ignoreNonFatal('InteractiveTerminal'));
         return false;
       }
       if (isTop && (key === 'pageup' || (ev.shiftKey && key === 'pageup'))) {
@@ -388,7 +389,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
 
           if (isExplicitAi || isNaturalLanguage) {
             // Erase the typed line cleanly with Ctrl+U (line-discard) without triggering ^C in shell
-            invoke('write_pty', { id, data: '\x15' }).catch(() => {});
+            invoke('write_pty', { id, data: '\x15' }).catch(ignoreNonFatal('InteractiveTerminal'));
             currentLineRef.current = '';
             const query = line.replace(/^(@ai|\/ai|\?)\s+/i, '').trim();
             if (query) {
@@ -429,12 +430,12 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       if (data === '\x03' && zmodemHandlerRef.current) {
         zmodemHandlerRef.current.abort();
       }
-      invoke('write_pty', { id, data }).catch(() => {});
+      invoke('write_pty', { id, data }).catch(ignoreNonFatal('InteractiveTerminal'));
     });
 
     const resizeSub = term.onResize(({ cols, rows }) => {
       if (exited) return;
-      invoke('resize_pty', { id, cols, rows }).catch(() => {});
+      invoke('resize_pty', { id, cols, rows }).catch(ignoreNonFatal('InteractiveTerminal'));
     });
 
     // PTY initialization & output listeners
@@ -542,7 +543,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       );
 
       unlisteners.push(
-        await listen<any>(`pty-exit-${id}`, (event) => {
+        await listen<number | { exit_code?: number }>(`pty-exit-${id}`, (event) => {
           const code = typeof event.payload === 'number' ? event.payload : (event.payload?.exit_code ?? 0);
           finish(code);
         })
@@ -563,8 +564,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
           cols: term.cols || 80,
           rows: term.rows || 24,
         });
-      } catch (err: any) {
-        const msg = typeof err === 'string' ? err : err?.message || String(err);
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err);
         term.write(`\r\n\x1b[31m[Error launching interactive session: ${msg}]\x1b[0m\r\n`);
         setTimeout(() => finish(-1), 2000);
       }
@@ -598,7 +599,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         zmodemHandlerRef.current = null;
       }
       if (!exited) {
-        invoke('close_pty', { id }).catch(() => {});
+        invoke('close_pty', { id }).catch(ignoreNonFatal('InteractiveTerminal'));
       }
       linkProviderDisp.dispose();
       term.dispose();
@@ -615,8 +616,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       if (!host || host.clientWidth < 80 || host.clientHeight < 60) return;
       try {
         fitRef.current?.fit();
-      } catch {
-        /* ignore */
+      } catch (nonFatalErr) {
+        reportNonFatalError('InteractiveTerminal', nonFatalErr);
       }
       termRef.current?.focus();
     }, 40);
@@ -645,13 +646,13 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         const term = termRef.current;
         if (!term) return;
         if (term.hasSelection()) {
-          navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+          navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('InteractiveTerminal'));
           term.clearSelection();
         } else {
           navigator.clipboard
             ?.readText()
             .then((t) => t && term.paste(t))
-            .catch(() => {});
+            .catch(ignoreNonFatal('InteractiveTerminal'));
         }
         term.focus();
       }}

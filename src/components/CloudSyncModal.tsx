@@ -27,7 +27,8 @@ import {
   CloudSyncConfig,
   CloudSyncHistoryEntry,
 } from '../types';
-import { useI18n } from '../utils/i18n';
+import { useI18n, type I18nKey } from '../utils/i18n';
+import { getErrorMessage } from '../utils/errorHandling';
 import {
   CLOUD_BACKEND_META,
   CloudSyncConflictPreview,
@@ -125,8 +126,8 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     return true;
   };
 
-  const formatError = (err: any): string => {
-    const raw = typeof err === 'string' ? err : err?.message || String(err);
+  const formatError = (err: unknown): string => {
+    const raw = getErrorMessage(err);
     if (raw === 'SYNC_PASSWORD_TOO_SHORT') return t('cloud_err_pwd_short');
     return raw;
   };
@@ -318,7 +319,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       {renderBackendIcon(b)}
-                      <span className="truncate">{t(meta.nameKey as any)}</span>
+                      <span className="truncate">{t(meta.nameKey as I18nKey)}</span>
                     </div>
                     <span
                       className={`text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0 ${
@@ -362,10 +363,10 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                   <div>
                     <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
                       {renderBackendIcon(activeTab)}
-                      <span>{t(activeMeta.nameKey as any)}</span>
+                      <span>{t(activeMeta.nameKey as I18nKey)}</span>
                     </h3>
                     <p className="text-[11px] text-slate-400 mt-1">
-                      {t(activeMeta.descKey as any)}
+                      {t(activeMeta.descKey as I18nKey)}
                     </p>
                   </div>
                   <div className="text-right text-[11px] text-slate-400 shrink-0 font-mono">
@@ -434,7 +435,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                           </label>
                           <select
                             value={config.authType}
-                            onChange={(e) => updateField('authType', e.target.value as any)}
+                            onChange={(e) => updateField('authType', e.target.value as 'basic' | 'bearer' | 'none')}
                             className="w-full bg-[#060a14] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                           >
                             <option value="basic">{t('cloud_auth_basic')}</option>
@@ -782,7 +783,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                           </label>
                           <select
                             value={config.authType}
-                            onChange={(e) => updateField('authType', e.target.value as any)}
+                            onChange={(e) => updateField('authType', e.target.value as 'basic' | 'bearer' | 'none')}
                             className="w-full bg-[#060a14] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                           >
                             <option value="bearer">{t('cloud_auth_bearer')}</option>

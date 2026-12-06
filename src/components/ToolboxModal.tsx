@@ -45,6 +45,7 @@ import {
   generateStrongPassword,
   computeNextCronRuns,
 } from '../utils/netopsCalc';
+import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 export interface ToolboxSummary {
   tftp_running: boolean;
@@ -371,7 +372,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
   const effectiveDisplayIp = (bindIp: string) => (bindIp === '0.0.0.0' ? primaryLanIp : bindIp);
 
   const copyText = useCallback((key: string, text: string) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
+    navigator.clipboard?.writeText(text).catch(ignoreNonFatal('ToolboxModal'));
     setCopiedKey(key);
     setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1400);
   }, []);
@@ -380,7 +381,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
     try {
       const s = await invoke<ToolboxSummary>('toolbox_get_summary');
       onSummaryChange?.(s);
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('ToolboxModal', nonFatalErr); }
   }, [onSummaryChange]);
 
   const refreshDirFiles = useCallback(
@@ -408,7 +409,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
           setDiagCidr((cur) => (cur === '192.168.1.0/24' ? `${octs[0]}.${octs[1]}.${octs[2]}.0/24` : cur));
         }
       }
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('ToolboxModal', nonFatalErr); }
   }, []);
 
   // Load initial statuses when modal opens
@@ -439,7 +440,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
         setHttpStatus(hSt);
         setFtpStatus(fSt);
         setSyslogStatus(sSt);
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('ToolboxModal', nonFatalErr); }
     })
       .then((fn) => {
         if (disposed) {
@@ -448,7 +449,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
           unlistenSummary = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('ToolboxModal'));
 
     (async () => {
       try {
@@ -491,9 +492,9 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
 
         setTunnels(tunList || []);
         syncSummary();
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (!disposed) {
-          setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
+          setErrorBanner(getErrorMessage(err));
         }
       }
     })();
@@ -523,7 +524,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
             setTftpStatus(st);
             refreshDirFiles(st.root_dir, setTftpFiles);
           }
-        }).catch(() => {});
+        }).catch(ignoreNonFatal('ToolboxModal'));
       });
       const u2 = await listen<ToolboxLogEntry>('toolbox-http-log', (e) => {
         if (!active) return;
@@ -537,7 +538,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
             setHttpStatus(st);
             refreshDirFiles(st.root_dir, setHttpFiles);
           }
-        }).catch(() => {});
+        }).catch(ignoreNonFatal('ToolboxModal'));
       });
       const u3 = await listen<ToolboxLogEntry>('toolbox-ftp-log', (e) => {
         if (!active) return;
@@ -551,7 +552,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
             setFtpStatus(st);
             refreshDirFiles(st.root_dir, setFtpFiles);
           }
-        }).catch(() => {});
+        }).catch(ignoreNonFatal('ToolboxModal'));
       });
       const u4 = await listen<SyslogEntry>('toolbox-syslog-entry', (e) => {
         if (!active || syslogPausedRef.current) return;
@@ -591,14 +592,14 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
       if (picked) {
         onPick(picked);
       }
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('ToolboxModal', nonFatalErr); }
   };
 
   const handleOpenFolder = async (dir: string) => {
     if (!dir) return;
     try {
       await invoke('open_path_in_os', { path: dir });
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('ToolboxModal', nonFatalErr); }
   };
 
   // Server toggle handlers
@@ -625,8 +626,8 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
         refreshDirFiles(st.root_dir, setTftpFiles);
       }
       await syncSummary();
-    } catch (err: any) {
-      setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setErrorBanner(getErrorMessage(err));
     } finally {
       setTftpBusy(false);
     }
@@ -656,8 +657,8 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
         refreshDirFiles(st.root_dir, setHttpFiles);
       }
       await syncSummary();
-    } catch (err: any) {
-      setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setErrorBanner(getErrorMessage(err));
     } finally {
       setHttpBusy(false);
     }
@@ -689,8 +690,8 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
         refreshDirFiles(st.root_dir, setFtpFiles);
       }
       await syncSummary();
-    } catch (err: any) {
-      setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setErrorBanner(getErrorMessage(err));
     } finally {
       setFtpBusy(false);
     }
@@ -715,8 +716,8 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
         setSyslogStatus(st);
       }
       await syncSummary();
-    } catch (err: any) {
-      setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setErrorBanner(getErrorMessage(err));
     } finally {
       setSyslogBusy(false);
     }
@@ -726,7 +727,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
     try {
       const st = await invoke<SyslogStatus>('toolbox_syslog_clear');
       setSyslogStatus(st);
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('ToolboxModal', nonFatalErr); }
   };
 
   const handleCreateTunnel = async (e: React.FormEvent) => {
@@ -756,8 +757,8 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
       });
       setTunnels((prev) => [info, ...prev.filter((t) => t.id !== info.id)]);
       await syncSummary();
-    } catch (err: any) {
-      setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setErrorBanner(getErrorMessage(err));
     } finally {
       setTunBusy(false);
     }
@@ -768,7 +769,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
       const list = await invoke<SshTunnelInfo[]>('toolbox_tunnel_stop', { id });
       setTunnels(list || []);
       await syncSummary();
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('ToolboxModal', nonFatalErr); }
   };
 
   const handleRunDiag = async () => {
@@ -813,8 +814,8 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
         });
         setDomainInfoResult(res);
       }
-    } catch (err: any) {
-      setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setErrorBanner(getErrorMessage(err));
     } finally {
       setDiagRunning(false);
     }
@@ -842,8 +843,8 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
         const parsed = JSON.parse(codecInput);
         setCodecOutput(direction === 'encode' ? JSON.stringify(parsed, null, 2) : JSON.stringify(parsed));
       }
-    } catch (err: any) {
-      setCodecErr(err?.message || String(err));
+    } catch (err: unknown) {
+      setCodecErr(getErrorMessage(err));
     }
   };
 

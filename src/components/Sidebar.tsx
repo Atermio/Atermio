@@ -29,6 +29,7 @@ import {
   RotateCcw,
   Maximize2,
 } from 'lucide-react';
+import { reportNonFatalError } from '../utils/errorHandling';
 
 const GROUP_COLOR_PRESETS = [
   '#818cf8', // Indigo (default)
@@ -347,7 +348,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         const val = parseInt(saved, 10);
         if (!isNaN(val) && val >= 180 && val <= 600) return val;
       }
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('Sidebar', nonFatalErr); }
     return 256;
   });
 
@@ -386,7 +387,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   useEffect(() => {
     try {
       localStorage.setItem('aiterminal_sidebar_width', String(sidebarWidth));
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('Sidebar', nonFatalErr); }
   }, [sidebarWidth]);
 
   // Close context menu and group color picker on global click or ESC

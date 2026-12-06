@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { FileText, X, Download, ZoomIn, Check } from 'lucide-react';
 import { AiAttachment } from '../types';
 import { useI18n } from '../utils/i18n';
+import { reportNonFatalError } from '../utils/errorHandling';
 
 interface AttachmentChipProps {
   attachment: AiAttachment;
@@ -51,8 +52,8 @@ export const ImageLightboxModal: React.FC<{
         setSavedPath(path);
         setTimeout(() => setSavedPath(null), 3000);
       }
-    } catch {
-      // Ignore save cancellation or write error
+    } catch (nonFatalErr) {
+      reportNonFatalError('AttachmentChip', nonFatalErr);
     }
   };
 

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { reportNonFatalError } from './errorHandling';
 
 export type GhostPackTarget = 'linux' | 'switch' | 'all';
 
@@ -46,8 +47,8 @@ export const GHOST_SOURCES_UPDATED_EVENT = 'aiterminal_ghost_sources_updated';
 function notifyGhostSourcesUpdated(): void {
   try {
     window.dispatchEvent(new CustomEvent(GHOST_SOURCES_UPDATED_EVENT));
-  } catch {
-    // Ignore non-browser environments
+  } catch (nonFatalErr) {
+    reportNonFatalError('ghostTemplates', nonFatalErr);
   }
 }
 
@@ -98,8 +99,8 @@ export function recordSharedGhostHistory(command: string, isSwitch: boolean): vo
       : existing;
     localStorage.setItem(key, JSON.stringify(trimmed));
     notifyGhostSourcesUpdated();
-  } catch {
-    // Ignore storage quota errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('ghostTemplates', nonFatalErr);
   }
 }
 
@@ -114,8 +115,8 @@ export function clearSharedGhostHistory(isSwitch?: boolean): void {
       );
     }
     notifyGhostSourcesUpdated();
-  } catch {
-    // Ignore
+  } catch (nonFatalErr) {
+    reportNonFatalError('ghostTemplates', nonFatalErr);
   }
 }
 
@@ -150,8 +151,8 @@ export function getSnippetGhostCommands(builtinSnippetCommands: string[] = []): 
         }
       }
     }
-  } catch {
-    // Ignore malformed storage
+  } catch (nonFatalErr) {
+    reportNonFatalError('ghostTemplates', nonFatalErr);
   }
 
   for (const cmd of builtinSnippetCommands) {
@@ -298,26 +299,29 @@ export function parseCommandPackText(
         }
         if (commands.length > 0) return commands;
       } else if (parsed && typeof parsed === 'object') {
-        const arr = Array.isArray((parsed as any).commands)
-          ? (parsed as any).commands
-          : Array.isArray((parsed as any).snippets)
-          ? (parsed as any).snippets
+        const parsedObj = parsed as { commands?: unknown; snippets?: unknown };
+        const arr = Array.isArray(parsedObj.commands)
+          ? parsedObj.commands
+          : Array.isArray(parsedObj.snippets)
+          ? parsedObj.snippets
           : null;
         if (arr) {
           for (const item of arr) {
             if (typeof item === 'string') push(item);
-            else if (item && typeof item.command === 'string') push(item.command);
+            else if (item && typeof item === 'object' && typeof (item as { command?: unknown }).command === 'string') {
+              push((item as { command: string }).command);
+            }
           }
           if (commands.length > 0) return commands;
         } else {
           // Detect dictionary schema `{ "7z": { "n": "7z", "p": "/7z", "d": "..." }, ... }`
-          const entries = Object.values(parsed as Record<string, any>);
+          const entries = Object.values(parsed as Record<string, { n?: unknown } | null>);
           const looksLikeLinuxCmdIndex =
             entries.length >= 10 &&
             entries.slice(0, 10).every((v) => v && typeof v === 'object' && typeof v.n === 'string');
           if (looksLikeLinuxCmdIndex) {
             for (const entry of entries) {
-              const name = String(entry.n || '').trim();
+              const name = String(entry?.n || '').trim();
               if (!name || name.length < 2 || LEGACY_NON_OPS_COMMANDS.has(name.toLowerCase())) {
                 continue;
               }
@@ -327,8 +331,8 @@ export function parseCommandPackText(
           }
         }
       }
-    } catch {
-      // Fall through to text/markdown parsers
+    } catch (nonFatalErr) {
+      reportNonFatalError('ghostTemplates', nonFatalErr);
     }
   }
 

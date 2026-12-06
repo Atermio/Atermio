@@ -7,11 +7,15 @@ import {
   CloudSyncHistoryEntry,
   CloudSyncScope,
   CloudSyncTestResult,
+  HubRegistrySource,
+  JumpServerConfig,
   KbConfig,
+  ManagedSshKeyPortable,
   McpServerConfig,
   SavedSession,
   SessionGroup,
   Snippet,
+  TotpEntryPortable,
 } from '../types';
 import {
   decryptSecret,
@@ -382,25 +386,25 @@ export function mergeCloudSnapshots(
   for (const m of remote.mcpServers || []) mcpMap.set(m.id, m);
   for (const m of local.mcpServers || []) mcpMap.set(m.id, m);
 
-  const totpMap = new Map<string, any>();
+  const totpMap = new Map<string, TotpEntryPortable>();
   for (const t of remote.totpEntries || []) totpMap.set(t.id, t);
   for (const t of local.totpEntries || []) {
     const ex = totpMap.get(t.id);
     if (!ex || (t.updatedAt || 0) >= (ex.updatedAt || 0)) totpMap.set(t.id, t);
   }
 
-  const keyMap = new Map<string, any>();
+  const keyMap = new Map<string, ManagedSshKeyPortable>();
   for (const k of remote.managedKeys || []) keyMap.set(k.id, k);
   for (const k of local.managedKeys || []) {
     const ex = keyMap.get(k.id);
     if (!ex || (k.updatedAt || 0) >= (ex.updatedAt || 0)) keyMap.set(k.id, k);
   }
 
-  const bastionMap = new Map<string, any>();
+  const bastionMap = new Map<string, JumpServerConfig>();
   for (const b of remote.bastionProviders || []) bastionMap.set(b.id, b);
   for (const b of local.bastionProviders || []) bastionMap.set(b.id, b);
 
-  const hubMap = new Map<string, any>();
+  const hubMap = new Map<string, HubRegistrySource>();
   for (const h of remote.hubSources || []) hubMap.set(h.id, h);
   for (const h of local.hubSources || []) hubMap.set(h.id, h);
 

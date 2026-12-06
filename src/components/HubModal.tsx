@@ -50,6 +50,7 @@ import {
 import { getSavedAiSkills, saveAiSkills } from '../utils/aiSkills';
 import { getKbConfig, getSavedMcpServers, saveKbConfig, saveMcpServers } from '../utils/aiEcosystem';
 import { DeployRunnerDrawer } from './DeployRunnerDrawer';
+import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 const OFFICIAL_HUB_REGISTRY_TEMPLATE = JSON.stringify(
   {
@@ -248,8 +249,8 @@ export const HubModal: React.FC<HubModalProps> = ({
           set.delete(`kb:${pack.id}`);
         }
       }
-    } catch {
-      // Fallback to localStorage records
+    } catch (nonFatalErr) {
+      reportNonFatalError('HubModal', nonFatalErr);
     }
     return set;
   };
@@ -265,7 +266,7 @@ export const HubModal: React.FC<HubModalProps> = ({
       ).then(setInstalledIds);
       invoke<LocalRuntimeInfo[]>('hub_check_local_runtimes')
         .then(setRuntimes)
-        .catch(() => {});
+        .catch(ignoreNonFatal('HubModal'));
     }
   }, [isOpen, initialSection, remoteSkills, remoteMcps, remoteKbs]);
 
@@ -281,7 +282,17 @@ export const HubModal: React.FC<HubModalProps> = ({
     setSyncingSources(true);
     try {
       const results = await invoke<
-        { sourceId: string; ok: boolean; error?: string; rawJson?: any }[]
+        {
+          sourceId: string;
+          ok: boolean;
+          error?: string;
+          rawJson?: {
+            skills?: HubSkillItem[];
+            mcps?: HubMcpItem[];
+            recipes?: HubDeployRecipe[];
+            kbPacks?: HubKbPack[];
+          };
+        }[]
       >('hub_fetch_registry_sources', { sources: external });
       const skills: HubSkillItem[] = [];
       const mcps: HubMcpItem[] = [];
@@ -299,7 +310,7 @@ export const HubModal: React.FC<HubModalProps> = ({
       setRemoteRecipes(recipes);
       setRemoteKbs(kbs);
       setBanner({ type: 'ok', msg: t('hub_sources_synced') });
-    } catch (err: any) {
+    } catch (err: unknown) {
       setBanner({ type: 'err', msg: String(err) });
     } finally {
       setSyncingSources(false);
@@ -455,7 +466,7 @@ export const HubModal: React.FC<HubModalProps> = ({
         type: 'ok',
         msg: `${t('hub_kb_installed_ok')}: ${pack.filename}`,
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
       setBanner({ type: 'err', msg: String(err) });
     }
   };
@@ -1083,7 +1094,7 @@ export const HubModal: React.FC<HubModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          navigator.clipboard.writeText(OFFICIAL_HUB_REGISTRY_TEMPLATE).catch(() => {});
+                          navigator.clipboard.writeText(OFFICIAL_HUB_REGISTRY_TEMPLATE).catch(ignoreNonFatal('HubModal'));
                           setCopiedTemplate(true);
                           setTimeout(() => setCopiedTemplate(false), 1800);
                         }}

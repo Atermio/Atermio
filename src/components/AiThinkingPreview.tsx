@@ -1,7 +1,7 @@
 import React from 'react';
 import { Loader2, AlertTriangle, ShieldCheck } from 'lucide-react';
 import type { AgentToolStepSummary } from '../types';
-import { useI18n } from '../utils/i18n';
+import { useI18n, type I18nKey } from '../utils/i18n';
 
 export interface LivePlanPreview {
   command: string;
@@ -50,7 +50,7 @@ export const AiThinkingPreview: React.FC<AiThinkingPreviewProps> = React.memo(({
           {liveAgentToolSteps.length > 0 && (
             <div className="ml-5 max-w-2xl rounded-lg bg-slate-950/80 border border-cyan-800/40 px-2.5 py-1.5 space-y-1">
               {liveAgentToolSteps.map((step) => {
-                const i18nKey = `ai_tool_name_${step.tool_name}` as any;
+                const i18nKey = `ai_tool_name_${step.tool_name}` as I18nKey;
                 const translated = t(i18nKey);
                 const label =
                   translated && translated !== i18nKey ? translated : step.tool_name;

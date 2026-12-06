@@ -2,6 +2,7 @@ import { Component, ErrorInfo, ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { AlertTriangle, RefreshCw, Copy, Check, RotateCcw } from 'lucide-react';
 import { t } from '../utils/i18n';
+import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface Props {
   children: ReactNode;
@@ -37,7 +38,7 @@ export class ErrorBoundary extends Component<Props, State> {
       : this.props.scope || 'app';
     const errorDetails = `[REACT UNCAUGHT ERROR (${scopeTag})] ${error.name}: ${error.message}\nStack: ${error.stack || 'no stack'}\nComponentStack: ${errorInfo.componentStack || 'no componentStack'}`;
     console.error(errorDetails);
-    invoke('log_debug', { msg: errorDetails }).catch(() => {});
+    invoke('log_debug', { msg: errorDetails }).catch(ignoreNonFatal('ErrorBoundary'));
   }
 
   private handleRecover = () => {
@@ -57,7 +58,7 @@ export class ErrorBoundary extends Component<Props, State> {
       this.setState({ copied: true });
       setTimeout(() => this.setState({ copied: false }), 2000);
     } catch (_e) {
-      // Ignore clipboard write errors
+      reportNonFatalError('ErrorBoundary', _e);
     }
   };
 

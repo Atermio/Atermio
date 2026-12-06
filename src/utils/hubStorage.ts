@@ -1,4 +1,5 @@
 import { HubRegistrySource } from '../types';
+import { reportNonFatalError } from './errorHandling';
 
 const STORAGE_KEY_HUB_SOURCES = 'aiterminal_hub_sources';
 const STORAGE_KEY_HUB_INSTALLED = 'aiterminal_hub_installed';
@@ -19,7 +20,9 @@ export function getHubSources(): HubRegistrySource[] {
     if (!raw) return DEFAULT_HUB_SOURCES;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length === 0) return DEFAULT_HUB_SOURCES;
-    const hasBuiltin = parsed.some((s: any) => s.id === 'builtin-official');
+    const hasBuiltin = parsed.some(
+      (s: unknown) => Boolean(s && typeof s === 'object' && (s as { id?: unknown }).id === 'builtin-official')
+    );
     return hasBuiltin ? parsed : [...DEFAULT_HUB_SOURCES, ...parsed];
   } catch {
     return DEFAULT_HUB_SOURCES;
@@ -63,8 +66,8 @@ export function markHubItemInstalled(
   try {
     localStorage.setItem(STORAGE_KEY_HUB_INSTALLED, JSON.stringify(list));
     window.dispatchEvent(new CustomEvent('aiterminal_hub_updated'));
-  } catch {
-    // Ignore storage quota errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('hubStorage', nonFatalErr);
   }
 }
 
@@ -73,7 +76,7 @@ export function unmarkHubItemInstalled(id: string, kind: HubInstalledRecord['kin
   try {
     localStorage.setItem(STORAGE_KEY_HUB_INSTALLED, JSON.stringify(list));
     window.dispatchEvent(new CustomEvent('aiterminal_hub_updated'));
-  } catch {
-    // Ignore
+  } catch (nonFatalErr) {
+    reportNonFatalError('hubStorage', nonFatalErr);
   }
 }

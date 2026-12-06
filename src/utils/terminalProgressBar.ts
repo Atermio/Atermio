@@ -1,3 +1,4 @@
+import { reportNonFatalError } from './errorHandling';
 const STORAGE_KEY_MODERN_PROGRESS_BAR = 'aiterminal_modern_progress_bar';
 export const TERMINAL_PREFS_UPDATED_EVENT = 'aiterminal_terminal_prefs_updated';
 
@@ -29,8 +30,8 @@ export function setModernProgressBarEnabled(enabled: boolean): void {
   try {
     localStorage.setItem(STORAGE_KEY_MODERN_PROGRESS_BAR, enabled ? 'true' : 'false');
     window.dispatchEvent(new Event(TERMINAL_PREFS_UPDATED_EVENT));
-  } catch {
-    // Ignore storage quota or sandbox errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('terminalProgressBar', nonFatalErr);
   }
 }
 

@@ -19,6 +19,7 @@ import {
   collectPortableAiConfig,
   collectPortablePreferences,
 } from './preferencesSync';
+import { getErrorMessage } from './errorHandling';
 import { getSavedSessions, saveAllSessions, getSavedGroups, saveGroups } from './sessionStorage';
 import { getSavedAiSkills, saveAiSkills } from './aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, saveMcpServers } from './aiEcosystem';
@@ -110,7 +111,7 @@ async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey>
   return await window.crypto.subtle.deriveKey(
     {
       name: 'PBKDF2',
-      salt: salt as any,
+      salt: salt as BufferSource,
       iterations: 100000,
       hash: 'SHA-256',
     },
@@ -211,7 +212,7 @@ export async function createBackupFile(
     const plainBuffer = encoder.encode(plainJson);
 
     const cipherBuffer = await window.crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: iv as any },
+      { name: 'AES-GCM', iv: iv as BufferSource },
       key,
       plainBuffer
     );
@@ -307,13 +308,13 @@ export async function exportBackupFile(
     });
 
     return { success: true, filePath: savedPath };
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.warn('Native save dialog failed or unavailable, falling back to browser download:', err);
     try {
       downloadBackupFile(content, isEncrypted, defaultFilename);
       return { success: true };
-    } catch (fallbackErr: any) {
-      return { success: false, error: String(fallbackErr?.message || fallbackErr) };
+    } catch (fallbackErr: unknown) {
+      return { success: false, error: getErrorMessage(fallbackErr) };
     }
   }
 }
@@ -321,9 +322,10 @@ export async function exportBackupFile(
 /**
  * Check if file is encrypted backup envelope
  */
-export function checkIsEncryptedBackup(parsedJson: any): boolean {
+export function checkIsEncryptedBackup(parsedJson: unknown): boolean {
   if (!parsedJson || typeof parsedJson !== 'object') return false;
-  return parsedJson.app === 'AITerminal' && parsedJson.encrypted === true;
+  const obj = parsedJson as { app?: unknown; encrypted?: unknown };
+  return obj.app === 'AITerminal' && obj.encrypted === true;
 }
 
 /**
@@ -333,9 +335,13 @@ export async function parseBackupFile(
   fileContent: string,
   password?: string
 ): Promise<BackupData> {
-  let parsed: any;
+  let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(fileContent);
+    const raw: unknown = JSON.parse(fileContent);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('Invalid JSON backup file format');
+    }
+    parsed = raw as Record<string, unknown>;
   } catch {
     throw new Error('Invalid JSON backup file format');
   }
@@ -345,7 +351,8 @@ export async function parseBackupFile(
   }
 
   if (parsed.encrypted === false) {
-    if (!parsed.data || !Array.isArray(parsed.data.sessions)) {
+    const plainData = parsed.data as { sessions?: unknown } | undefined;
+    if (!plainData || !Array.isArray(plainData.sessions)) {
       throw new Error('Corrupt backup file: missing session data');
     }
     return parsed.data as BackupData;
@@ -357,13 +364,15 @@ export async function parseBackupFile(
     }
 
     try {
-      const salt = new Uint8Array(base64ToArrayBuffer(parsed.kdf.salt));
-      const iv = new Uint8Array(base64ToArrayBuffer(parsed.cipher.iv));
-      const cipherData = base64ToArrayBuffer(parsed.cipher.data);
+      const kdf = parsed.kdf as { salt: string };
+      const cipher = parsed.cipher as { iv: string; data: string };
+      const salt = new Uint8Array(base64ToArrayBuffer(kdf.salt));
+      const iv = new Uint8Array(base64ToArrayBuffer(cipher.iv));
+      const cipherData = base64ToArrayBuffer(cipher.data);
 
       const key = await deriveKey(password, salt);
       const decryptedBuffer = await window.crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: iv as any },
+        { name: 'AES-GCM', iv: iv as BufferSource },
         key,
         cipherData
       );

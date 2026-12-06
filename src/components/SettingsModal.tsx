@@ -113,6 +113,7 @@ import {
   isLocalKeylessUrl as isLocalKeylessProviderUrl,
   isProviderProfileConfigured,
 } from '../utils/aiProviders';
+import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface SettingsModalProps {
   config: AiConfig;
@@ -247,8 +248,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         config: nextCfg,
       });
       setInboundMcpStatus(st);
-    } catch (err: any) {
-      setInboundMcpError(typeof err === 'string' ? err : err?.message || String(err));
+    } catch (err: unknown) {
+      setInboundMcpError(getErrorMessage(err));
     } finally {
       setInboundMcpBusy(false);
     }
@@ -346,7 +347,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setKbStatusMsg('');
       invoke<string>('get_managed_kb_folder')
         .then((dir) => setManagedKbDir(dir))
-        .catch(() => {});
+        .catch(ignoreNonFatal('SettingsModal'));
       refreshKbDocs(curKb.sources);
 
       setMcpServersState(getSavedMcpServers());
@@ -358,10 +359,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setInboundMcpCopied(false);
       invoke<InboundMcpStatus>('get_inbound_mcp_status')
         .then((st) => setInboundMcpStatus(st))
-        .catch(() => {});
+        .catch(ignoreNonFatal('SettingsModal'));
       setTestStatus('idle');
       setTestResult('');
-      const savedAction = (localStorage.getItem('aiterminal_right_click_action') as any) || 'smart';
+      const rawSavedAction = localStorage.getItem('aiterminal_right_click_action');
+      const savedAction: 'paste' | 'menu' | 'smart' =
+        rawSavedAction === 'paste' || rawSavedAction === 'menu' || rawSavedAction === 'smart'
+          ? rawSavedAction
+          : 'smart';
       setRightClickAction(savedAction);
       const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
       setCloseToTray(savedCloseToTray === null ? true : savedCloseToTray !== 'false');
@@ -381,15 +386,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             }
           }
         })
-        .catch(() => {});
+        .catch(ignoreNonFatal('SettingsModal'));
       getPortablePreferencesFilePath()
         .then((p) => {
           if (p) setPrefsMirrorPath(p);
         })
-        .catch(() => {});
+        .catch(ignoreNonFatal('SettingsModal'));
       invoke<boolean>('get_close_to_tray')
         .then((val) => setCloseToTray(Boolean(val)))
-        .catch(() => {});
+        .catch(ignoreNonFatal('SettingsModal'));
 
       setAutoLogState(isAutoLogEnabled());
       setAutoLogAiState(isAutoLogAiEnabled());
@@ -734,7 +739,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     localStorage.setItem('aiterminal_close_to_tray', closeToTray ? 'true' : 'false');
     setModernProgressBarEnabled(modernProgressBar);
     setSshHostKeyPolicy(sshHostKeyPolicy);
-    invoke('set_close_to_tray', { enabled: closeToTray }).catch(() => {});
+    invoke('set_close_to_tray', { enabled: closeToTray }).catch(ignoreNonFatal('SettingsModal'));
     setAutoLogEnabled(autoLog);
     setAutoLogAiEnabled(autoLogAi);
     setCustomLogDir(logDir);
@@ -810,7 +815,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setEditingNoteContent('');
       setKbStatusMsg(t('kb_note_saved'));
       refreshKbDocs(kbConfig.sources);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setKbStatusMsg(String(err));
     }
   };
@@ -845,8 +850,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setKbStatusMsg(
         `${t('kb_chm_imported_ok')}: ${doc.title} (${doc.page_count ?? 0} ${t('kb_chm_pages_unit')})`
       );
-    } catch (err: any) {
-      setKbStatusMsg(String(err?.message || err));
+    } catch (err: unknown) {
+      setKbStatusMsg(getErrorMessage(err));
     } finally {
       setKbImportingChm(false);
     }
@@ -861,8 +866,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setKbStatusMsg(
         `${t('kb_chm_indexed_ok')}: ${doc.title} (${doc.page_count ?? 0} ${t('kb_chm_pages_unit')})`
       );
-    } catch (err: any) {
-      setKbStatusMsg(String(err?.message || err));
+    } catch (err: unknown) {
+      setKbStatusMsg(getErrorMessage(err));
     } finally {
       setKbIndexingPath(null);
     }
@@ -873,7 +878,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const tools = await invoke<McpToolInfo[]>('test_mcp_server', { server: srv });
       setMcpTestResult((prev) => ({ ...prev, [srv.id]: { ok: true, tools } }));
-    } catch (err: any) {
+    } catch (err: unknown) {
       setMcpTestResult((prev) => ({
         ...prev,
         [srv.id]: { ok: false, error: String(err) },
@@ -2044,7 +2049,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                     setEditingNoteName(base);
                                     setEditingNoteContent(txt);
                                     setShowNoteEditor(true);
-                                  } catch {}
+                                  } catch (nonFatalErr) { reportNonFatalError('SettingsModal', nonFatalErr); }
                                 }}
                                 className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-indigo-300 cursor-pointer"
                                 title={t('edit')}
@@ -2058,7 +2063,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                   try {
                                     await invoke('delete_managed_kb_note', { path: doc.path });
                                     refreshKbDocs(kbConfig.sources);
-                                  } catch {}
+                                  } catch (nonFatalErr) { reportNonFatalError('SettingsModal', nonFatalErr); }
                                 }}
                                 className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-rose-400 cursor-pointer"
                                 title={t('delete')}
@@ -2247,7 +2252,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         null,
                         2
                       );
-                      navigator.clipboard?.writeText(snippet).catch(() => {});
+                      navigator.clipboard?.writeText(snippet).catch(ignoreNonFatal('SettingsModal'));
                       setInboundMcpCopied(true);
                       setTimeout(() => setInboundMcpCopied(false), 2200);
                     }}

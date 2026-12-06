@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
 import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow, Circle, Square, Bookmark } from 'lucide-react';
+import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 const NativeTerminal = lazy(() =>
   import('./NativeTerminal').then((m) => ({ default: m.NativeTerminal }))
@@ -78,7 +79,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     try {
       const saved = localStorage.getItem(`aiterminal_mode_${session.id}`);
       if (saved === 'native' || saved === 'shell' || saved === 'agent') return saved as TerminalWorkbenchMode;
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('TerminalView', nonFatalErr); }
     return 'agent';
   });
 
@@ -113,12 +114,12 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           startDomRecording(session.id);
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('TerminalView'));
     return () => {
       disposed = true;
       if (isDomRecordingSession(session.id)) {
         void stopDomRecording(session.id).finally(() => {
-          invoke('stop_session_recording', { sessionId: session.id }).catch(() => {});
+          invoke('stop_session_recording', { sessionId: session.id }).catch(ignoreNonFatal('TerminalView'));
         });
       }
     };
@@ -154,7 +155,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           text: `\x1b[36m[AITerminal Recording Started · ${session.name || session.id}]\x1b[0m\r\n`,
           markerKind: 'manual',
           markerLabel: 'Recording Started',
-        }).catch(() => {});
+        }).catch(ignoreNonFatal('TerminalView'));
         setIsRecording(true);
         setRecElapsed(0);
       }
@@ -170,7 +171,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       sessionId: session.id,
       kind: 'manual',
       label: label.trim(),
-    }).catch(() => {});
+    }).catch(ignoreNonFatal('TerminalView'));
   };
 
   const formatRecElapsed = (secs: number) => formatDurationHms(secs);
@@ -204,10 +205,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       const switchingToNative = mode === 'native' && prevMode !== 'native';
       const switchingFromNative = mode !== 'native' && prevMode === 'native';
       if (switchingToNative) {
-        await invoke('close_telnet_session', { sessionId: session.id }).catch(() => {});
+        await invoke('close_telnet_session', { sessionId: session.id }).catch(ignoreNonFatal('TerminalView'));
         setSerialHandoffNonce((n) => n + 1);
       } else if (switchingFromNative) {
-        await invoke('close_pty', { id: `native-pty-${session.id}` }).catch(() => {});
+        await invoke('close_pty', { id: `native-pty-${session.id}` }).catch(ignoreNonFatal('TerminalView'));
         setSerialHandoffNonce((n) => n + 1);
       }
     }
@@ -217,7 +218,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     if (mode !== 'native') setStreamActivated(true);
     try {
       localStorage.setItem(`aiterminal_mode_${session.id}`, mode);
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('TerminalView', nonFatalErr); }
   };
 
   // Global hotkey: Ctrl+Shift+I toggles Shell <-> Agent strictly on the active tab,

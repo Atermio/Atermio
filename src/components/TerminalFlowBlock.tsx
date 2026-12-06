@@ -17,6 +17,7 @@ import {
 } from '../utils/terminalProgressBar';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
+import { reportNonFatalError } from '../utils/errorHandling';
 
 interface TerminalFlowBlockProps {
   command?: string;
@@ -178,7 +179,7 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
       await navigator.clipboard.writeText(stripTerminalEscapes(output, false));
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('TerminalFlowBlock', nonFatalErr); }
   }, [output]);
 
   if (!output && status !== 'running') {

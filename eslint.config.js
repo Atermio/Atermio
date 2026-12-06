@@ -27,10 +27,10 @@ export default tseslint.config(
 
       // Keep existing TypeScript/terminal codebase pragmatic while blocking real bugs
       'no-control-regex': 'off',
-      'no-empty': ['warn', { allowEmptyCatch: true }],
+      'no-empty': ['error', { allowEmptyCatch: false }],
       'no-useless-escape': 'off',
       'prefer-const': 'warn',
-      '@typescript-eslint/no-explicit-any': 'off',
+      '@typescript-eslint/no-explicit-any': 'error',
       '@typescript-eslint/no-unused-vars': [
         'warn',
         { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' },

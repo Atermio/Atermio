@@ -23,6 +23,7 @@ import {
   applyBackupData,
   BackupData,
 } from '../utils/backup';
+import { getErrorMessage } from '../utils/errorHandling';
 
 interface BackupModalProps {
   isOpen: boolean;
@@ -102,8 +103,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({
         setExportedFilePath(res.filePath);
       }
       setExportSuccess(true);
-    } catch (e: any) {
-      setExportError(String(e?.message || e));
+    } catch (e: unknown) {
+      setExportError(getErrorMessage(e));
     } finally {
       setIsExporting(false);
     }
@@ -122,11 +123,11 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     try {
       const data = await parseBackupFile(text);
       setParsedBackup(data);
-    } catch (err: any) {
-      if (err.message === 'NEEDS_PASSWORD') {
+    } catch (err: unknown) {
+      if (getErrorMessage(err) === 'NEEDS_PASSWORD') {
         setNeedsPassword(true);
       } else {
-        setImportError(err.message || t('backup_parse_err'));
+        setImportError(getErrorMessage(err) || t('backup_parse_err'));
       }
     }
   };
@@ -173,8 +174,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({
       const data = await parseBackupFile(importFileContent, decryptPassword);
       setParsedBackup(data);
       setNeedsPassword(false);
-    } catch (err: any) {
-      setImportError(err.message || t('decrypt_failed'));
+    } catch (err: unknown) {
+      setImportError(getErrorMessage(err) || t('decrypt_failed'));
     }
   };
 
@@ -185,8 +186,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({
       applyBackupData(parsedBackup, importMode);
       setImportSuccess(true);
       onImportComplete?.();
-    } catch (err: any) {
-      setImportError(err.message || t('backup_import_err'));
+    } catch (err: unknown) {
+      setImportError(getErrorMessage(err) || t('backup_import_err'));
     }
   };
 

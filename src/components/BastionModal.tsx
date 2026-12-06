@@ -118,7 +118,7 @@ export const BastionModal: React.FC<BastionModalProps> = ({
           ? `${scheme}:// ${t('bastion_proto_unregistered')}`
           : `${scheme}:// ${t('bastion_proto_registered')}`,
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
       setBanner({ type: 'err', msg: String(err) });
     }
   };
@@ -132,7 +132,7 @@ export const BastionModal: React.FC<BastionModalProps> = ({
       });
       setParsedPreview(req);
       setBanner({ type: 'ok', msg: t('bastion_parse_success') });
-    } catch (err: any) {
+    } catch (err: unknown) {
       setParsedPreview(null);
       setBanner({ type: 'err', msg: String(err) });
     }
@@ -183,7 +183,7 @@ export const BastionModal: React.FC<BastionModalProps> = ({
         config: selectedJms,
       });
       setBanner({ type: 'ok', msg: res.message });
-    } catch (err: any) {
+    } catch (err: unknown) {
       setBanner({ type: 'err', msg: String(err) });
     } finally {
       setJmsBusy(false);
@@ -207,7 +207,7 @@ export const BastionModal: React.FC<BastionModalProps> = ({
         }
       }
       setSelectedAccounts((prev) => ({ ...defaults, ...prev }));
-    } catch (err: any) {
+    } catch (err: unknown) {
       setBanner({ type: 'err', msg: String(err) });
     } finally {
       setJmsBusy(false);
@@ -233,7 +233,7 @@ export const BastionModal: React.FC<BastionModalProps> = ({
       });
       onLaunchExternalRequest(req);
       onClose();
-    } catch (err: any) {
+    } catch (err: unknown) {
       setBanner({ type: 'err', msg: String(err) });
     } finally {
       setJmsBusy(false);

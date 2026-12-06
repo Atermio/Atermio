@@ -95,8 +95,9 @@ export async function checkForUpdates(
       notes = data.body || '';
       publishedAt = data.published_at || '';
       if (Array.isArray(data.assets) && data.assets.length > 0) {
-        const exeAsset = data.assets.find((a: any) => a.name?.endsWith('.exe'));
-        downloadUrl = exeAsset ? exeAsset.browser_download_url : data.assets[0].browser_download_url;
+        const assets = data.assets as Array<{ name?: string; browser_download_url?: string }>;
+        const exeAsset = assets.find((a) => a.name?.endsWith('.exe'));
+        downloadUrl = (exeAsset ? exeAsset.browser_download_url : assets[0]?.browser_download_url) || '';
       }
     } else if (data.version) {
       // Support custom REST API payload

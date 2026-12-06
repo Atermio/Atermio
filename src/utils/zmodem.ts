@@ -1,9 +1,18 @@
 import * as ZmodemModule from 'zmodem.js';
+import type {
+  ZmodemDetection,
+  ZmodemModuleShape,
+  ZmodemReceiveOffer,
+  ZmodemSentryInstance,
+  ZmodemSession,
+} from 'zmodem.js';
 import { invoke } from '@tauri-apps/api/core';
+import { ignoreNonFatal, reportNonFatalError } from './errorHandling';
 
-const Zmodem = (ZmodemModule as any).default || ZmodemModule;
+const Zmodem: ZmodemModuleShape =
+  (ZmodemModule as { default?: ZmodemModuleShape }).default || (ZmodemModule as unknown as ZmodemModuleShape);
 if (typeof window !== 'undefined') {
-  (window as any).Zmodem = Zmodem;
+  (window as Window & { Zmodem?: ZmodemModuleShape }).Zmodem = Zmodem;
 }
 
 export interface ZmodemTransferState {
@@ -19,8 +28,8 @@ export interface ZmodemTransferState {
 
 export class ZmodemHandler {
   private ptyId: string;
-  private sentry: any;
-  private activeZSession: any = null;
+  private sentry: ZmodemSentryInstance | null = null;
+  private activeZSession: ZmodemSession | null = null;
   private onTerminalData: (data: Uint8Array) => void;
   private onStateChange: (state: ZmodemTransferState | null) => void;
   private isAborted = false;
@@ -49,7 +58,7 @@ export class ZmodemHandler {
             console.error('[ZMODEM] Failed to write raw PTY:', err);
           });
         },
-        on_detect: (detection: any) => {
+        on_detect: (detection: ZmodemDetection) => {
           this.handleDetection(detection);
         },
         on_retract: () => {
@@ -95,7 +104,7 @@ export class ZmodemHandler {
     if (this.activeZSession) {
       try {
         this.activeZSession.abort();
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('zmodem', nonFatalErr); }
       this.activeZSession = null;
     }
     // Standard ZMODEM protocol cancellation sequence:
@@ -104,12 +113,12 @@ export class ZmodemHandler {
     invoke('write_pty_raw', {
       id: this.ptyId,
       data: canBytes,
-    }).catch(() => {});
+    }).catch(ignoreNonFatal('zmodem'));
     this.onStateChange(null);
   }
 
-  private handleDetection(detection: any) {
-    let zsession: any;
+  private handleDetection(detection: ZmodemDetection) {
+    let zsession: ZmodemSession;
     try {
       zsession = detection.confirm();
       this.activeZSession = zsession;
@@ -118,7 +127,7 @@ export class ZmodemHandler {
       console.error('[ZMODEM] Failed to confirm detection:', err);
       try {
         detection.deny();
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('zmodem', nonFatalErr); }
       return;
     }
 
@@ -233,7 +242,7 @@ export class ZmodemHandler {
       this.lastBytes = 0;
       this.lastTime = Date.now();
 
-      zsession.on('offer', async (xfer: any) => {
+      zsession.on('offer', async (xfer: ZmodemReceiveOffer) => {
         const details = xfer.get_details();
         const totalSize = details.size || 0;
         const fileName = details.name || 'downloaded_file';
@@ -249,7 +258,7 @@ export class ZmodemHandler {
             // User cancelled save dialog -> abort cleanly
             try {
               xfer.skip();
-            } catch {}
+            } catch (nonFatalErr) { reportNonFatalError('zmodem', nonFatalErr); }
             this.abort();
             return;
           }

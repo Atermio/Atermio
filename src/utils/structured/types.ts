@@ -1,3 +1,4 @@
+import { reportNonFatalError } from '../errorHandling';
 /**
  * Shared types and persisted per-kind display preferences for Smart Terminal structured cards.
  */
@@ -76,8 +77,8 @@ export function setStructuredCardPreference(
         new CustomEvent(STRUCTURED_CARD_PREFS_EVENT, { detail: { kind, mode } })
       );
     }
-  } catch {
-    // Ignore storage quota or private mode restrictions
+  } catch (nonFatalErr) {
+    reportNonFatalError('types', nonFatalErr);
   }
 }
 

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { zhCN } from './i18n/zh-CN';
 import { enUS } from './i18n/en-US';
+import { reportNonFatalError } from './errorHandling';
 
 export type { I18nKey } from './i18n/zh-CN';
 export type Language = 'zh-CN' | 'en-US';
@@ -16,8 +17,8 @@ let currentLanguage: Language = (() => {
       const saved = localStorage.getItem('aiterminal_language');
       if (saved === 'zh-CN' || saved === 'en-US') return saved;
     }
-  } catch {
-    // Fallback cleanly when storage is unavailable or restricted
+  } catch (nonFatalErr) {
+    reportNonFatalError('i18n', nonFatalErr);
   }
   return 'zh-CN';
 })();
@@ -33,8 +34,8 @@ export function setLanguage(lang: Language) {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('aiterminal_language', lang);
     }
-  } catch {
-    // Ignore storage quota or restriction errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('i18n', nonFatalErr);
   }
   listeners.forEach((fn) => fn(lang));
 }

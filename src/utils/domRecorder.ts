@@ -2,6 +2,7 @@ import { record } from 'rrweb';
 import type { eventWithTime } from 'rrweb';
 import { invoke } from '@tauri-apps/api/core';
 import { RecordingMarker } from '../types';
+import { ignoreNonFatal, reportNonFatalError } from './errorHandling';
 
 interface SessionDomBuffer {
   queue: string[];
@@ -50,7 +51,7 @@ function enqueueFlush(sessionId: string): Promise<void> {
         console.warn('[domRecorder] Failed flushing rrweb event batch:', err);
       }
     })
-    .catch(() => {});
+    .catch(ignoreNonFatal('domRecorder'));
   return buf.flushChain;
 }
 
@@ -140,8 +141,8 @@ function stopObserverIfIdle(): void {
   if (stopRrwebObserver) {
     try {
       stopRrwebObserver();
-    } catch {
-      // Ignore cleanup errors
+    } catch (nonFatalErr) {
+      reportNonFatalError('domRecorder', nonFatalErr);
     }
     stopRrwebObserver = null;
   }

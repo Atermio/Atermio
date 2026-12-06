@@ -9,6 +9,7 @@ import {
   TotpLiveCode,
   VaultStatus,
 } from '../types';
+import { reportNonFatalError } from './errorHandling';
 
 export const ENC_V2_PREFIX = 'enc:v2:';
 
@@ -137,9 +138,9 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
     if (!status.unlocked) return;
 
     const toDecrypt = new Set<string>();
-    const collectFromObj = (obj: any) => {
+    const collectFromObj = (obj: unknown) => {
       if (!obj || typeof obj !== 'object') return;
-      for (const val of Object.values(obj)) {
+      for (const val of Object.values(obj as Record<string, unknown>)) {
         if (typeof val === 'string' && val.startsWith(ENC_V2_PREFIX)) {
           toDecrypt.add(val);
         } else if (val && typeof val === 'object') {
@@ -161,8 +162,8 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
       if (!raw) continue;
       try {
         collectFromObj(JSON.parse(raw));
-      } catch {
-        // Ignore corrupt JSON
+      } catch (nonFatalErr) {
+        reportNonFatalError('vault', nonFatalErr);
       }
     }
 
@@ -206,17 +207,22 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
             const latestRaw = localStorage.getItem('aiterminal_saved_sessions');
             const latestParsed = latestRaw ? JSON.parse(latestRaw) : parsed;
             if (Array.isArray(latestParsed)) {
-              const upgraded = latestParsed.map((s: any) => ({
-                ...s,
-                password: upgradeMap.get(s.password) || s.password,
-                jumpHostPassword: upgradeMap.get(s.jumpHostPassword) || s.jumpHostPassword,
-              }));
+              const upgraded = latestParsed.map((item: unknown) => {
+                const s = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+                const pwd = typeof s.password === 'string' ? s.password : undefined;
+                const jumpPwd = typeof s.jumpHostPassword === 'string' ? s.jumpHostPassword : undefined;
+                return {
+                  ...s,
+                  password: (pwd && upgradeMap.get(pwd)) || s.password,
+                  jumpHostPassword: (jumpPwd && upgradeMap.get(jumpPwd)) || s.jumpHostPassword,
+                };
+              });
               localStorage.setItem('aiterminal_saved_sessions', JSON.stringify(upgraded));
             }
           }
         }
-      } catch {
-        // Non-fatal migration skip
+      } catch (nonFatalErr) {
+        reportNonFatalError('vault', nonFatalErr);
       }
     }
 
@@ -233,8 +239,8 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
       if (rawAiCfg) {
         try {
           collectUpgradeable(JSON.parse(rawAiCfg)?.apiKey);
-        } catch {
-          // Ignore corrupt JSON
+        } catch (nonFatalErr) {
+          reportNonFatalError('vault', nonFatalErr);
         }
       }
 
@@ -243,12 +249,12 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
         try {
           const parsedProfiles = JSON.parse(rawProfiles);
           if (parsedProfiles && typeof parsedProfiles === 'object' && !Array.isArray(parsedProfiles)) {
-            for (const prof of Object.values(parsedProfiles as Record<string, any>)) {
+            for (const prof of Object.values(parsedProfiles as Record<string, { apiKey?: unknown } | null>)) {
               collectUpgradeable(prof?.apiKey);
             }
           }
-        } catch {
-          // Ignore corrupt JSON
+        } catch (nonFatalErr) {
+          reportNonFatalError('vault', nonFatalErr);
         }
       }
 
@@ -256,8 +262,8 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
       if (rawMcpCfg) {
         try {
           collectUpgradeable(JSON.parse(rawMcpCfg)?.bearer_token);
-        } catch {
-          // Ignore corrupt JSON
+        } catch (nonFatalErr) {
+          reportNonFatalError('vault', nonFatalErr);
         }
       }
 
@@ -303,8 +309,8 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
                 parsed.apiKey = upgradeMap.get(parsed.apiKey);
                 localStorage.setItem('aiterminal_ai_config', JSON.stringify(parsed));
               }
-            } catch {
-              // Ignore
+            } catch (nonFatalErr) {
+              reportNonFatalError('vault', nonFatalErr);
             }
           }
 
@@ -314,7 +320,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
               const parsed = JSON.parse(latestProfiles);
               if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                 let changed = false;
-                for (const prof of Object.values(parsed as Record<string, any>)) {
+                for (const prof of Object.values(parsed as Record<string, { apiKey?: unknown } | null>)) {
                   if (prof && typeof prof.apiKey === 'string' && upgradeMap.has(prof.apiKey)) {
                     prof.apiKey = upgradeMap.get(prof.apiKey);
                     changed = true;
@@ -324,8 +330,8 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
                   localStorage.setItem('aiterminal_ai_provider_profiles', JSON.stringify(parsed));
                 }
               }
-            } catch {
-              // Ignore
+            } catch (nonFatalErr) {
+              reportNonFatalError('vault', nonFatalErr);
             }
           }
 
@@ -341,14 +347,14 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
                 parsed.bearer_token = upgradeMap.get(parsed.bearer_token);
                 localStorage.setItem('aiterminal_inbound_mcp_config', JSON.stringify(parsed));
               }
-            } catch {
-              // Ignore
+            } catch (nonFatalErr) {
+              reportNonFatalError('vault', nonFatalErr);
             }
           }
         }
       }
-    } catch {
-      // Non-fatal migration skip
+    } catch (nonFatalErr) {
+      reportNonFatalError('vault', nonFatalErr);
     }
 
     window.dispatchEvent(new CustomEvent('aiterminal_vault_hydrated'));

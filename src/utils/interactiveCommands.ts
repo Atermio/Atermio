@@ -1,3 +1,4 @@
+import { reportNonFatalError } from './errorHandling';
 /**
  * Dynamic Interactive & TTY Command Detection System
  *
@@ -122,7 +123,7 @@ export function getLearnedInteractiveCommands(): Set<string> {
       return new Set(filtered);
     }
   } catch (_e) {
-    /* ignore parse error */
+    reportNonFatalError('interactiveCommands', _e);
   }
   return new Set();
 }
@@ -145,7 +146,7 @@ export function rememberInteractiveCommand(progOrCmd: string): void {
     set.add(lower);
     localStorage.setItem(STORAGE_KEY_INTERACTIVE_COMMANDS, JSON.stringify(Array.from(set)));
   } catch (_e) {
-    /* ignore storage error */
+    reportNonFatalError('interactiveCommands', _e);
   }
 }
 
@@ -156,7 +157,7 @@ export function forgetInteractiveCommand(prog: string): void {
     set.delete(lower);
     localStorage.setItem(STORAGE_KEY_INTERACTIVE_COMMANDS, JSON.stringify(Array.from(set)));
   } catch (_e) {
-    /* ignore storage error */
+    reportNonFatalError('interactiveCommands', _e);
   }
 }
 
@@ -164,7 +165,7 @@ export function resetLearnedInteractiveCommands(): void {
   try {
     localStorage.removeItem(STORAGE_KEY_INTERACTIVE_COMMANDS);
   } catch (_e) {
-    /* ignore */
+    reportNonFatalError('interactiveCommands', _e);
   }
 }
 

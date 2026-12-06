@@ -8,6 +8,7 @@ import {
   SSH_CONFIG_DEFAULT_GROUP_ID,
 } from '../utils/sshConfigSync';
 import { getCloudSyncConfig, performSmartCloudSync } from '../utils/cloudSync';
+import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface UseBackgroundSyncsOptions {
   cloudAutoSyncMinutes: number;
@@ -29,10 +30,10 @@ export function useBackgroundSyncs({
     try {
       const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
       if (savedCloseToTray !== null) {
-        invoke('set_close_to_tray', { enabled: savedCloseToTray !== 'false' }).catch(() => {});
+        invoke('set_close_to_tray', { enabled: savedCloseToTray !== 'false' }).catch(ignoreNonFatal('useBackgroundSyncs'));
       }
-    } catch {
-      // Ignore storage access failures
+    } catch (nonFatalErr) {
+      reportNonFatalError('useBackgroundSyncs', nonFatalErr);
     }
     let disposed = false;
     let unlisten: (() => void) | null = null;
@@ -42,7 +43,7 @@ export function useBackgroundSyncs({
           onToolboxActiveCountChange(s.total_active);
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('useBackgroundSyncs'));
     listen<{ total_active: number }>('toolbox-summary-changed', (ev) => {
       if (!disposed && ev.payload && typeof ev.payload.total_active === 'number') {
         onToolboxActiveCountChange(ev.payload.total_active);
@@ -55,7 +56,7 @@ export function useBackgroundSyncs({
           unlisten = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('useBackgroundSyncs'));
     return () => {
       disposed = true;
       unlisten?.();
@@ -96,7 +97,7 @@ export function useBackgroundSyncs({
         unlisten = fn;
       }
     };
-    initSshWatcher().catch(() => {});
+    initSshWatcher().catch(ignoreNonFatal('useBackgroundSyncs'));
     return () => {
       disposed = true;
       if (unlisten) unlisten();

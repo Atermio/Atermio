@@ -46,7 +46,7 @@ import {
   AiChatResponse,
   ProposedFileEdit,
 } from '../types';
-import { useI18n } from '../utils/i18n';
+import { useI18n, type I18nKey } from '../utils/i18n';
 import {
   getSavedAiSkills,
   isAiToolsEnabled,
@@ -79,6 +79,7 @@ import {
   isProviderProfileConfigured,
   AI_PROVIDER_PROFILES_UPDATED_EVENT,
 } from '../utils/aiProviders';
+import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 export interface PaneContextSnapshot {
   sessionId: string;
@@ -221,7 +222,7 @@ const CopilotCodeBlockCard: React.FC<CopilotCodeCardProps> = ({
           setRiskInfo({ level: res[0] || 'safe', reason: res[1] || undefined });
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('AiCopilotDrawer'));
     return () => {
       cancelled = true;
     };
@@ -550,7 +551,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         const preset = AI_PROVIDER_PRESETS.find((p) => p.id === pid);
         const saved = providerProfiles[pid];
         const isActive = pid === activeProviderId;
-        const label = preset ? t(preset.nameKey as any) : pid;
+        const label = preset ? t(preset.nameKey as I18nKey) : pid;
         const rawModels: string[] = [];
         const pushUnique = (m?: string) => {
           const clean = (m || '').trim();
@@ -636,7 +637,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         });
         setProviderProfiles(updated);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       showToast(String(err));
     } finally {
       setFetchingModels(false);
@@ -727,7 +728,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       if (Number.isFinite(saved) && saved >= 320 && saved <= 960) {
         return saved;
       }
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('AiCopilotDrawer', nonFatalErr); }
     return 450;
   });
 
@@ -739,7 +740,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     const targetEl = e.currentTarget;
     try {
       targetEl.setPointerCapture(e.pointerId);
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('AiCopilotDrawer', nonFatalErr); }
 
     const startX = e.clientX;
     const startW = drawerWidth;
@@ -767,12 +768,12 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       window.removeEventListener('pointercancel', onUp);
       try {
         targetEl.releasePointerCapture(e.pointerId);
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('AiCopilotDrawer', nonFatalErr); }
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       try {
         localStorage.setItem('aiterminal_copilot_width', String(latestW));
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('AiCopilotDrawer', nonFatalErr); }
       window.dispatchEvent(new Event('resize'));
     };
 
@@ -785,7 +786,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     setDrawerWidth(450);
     try {
       localStorage.setItem('aiterminal_copilot_width', '450');
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('AiCopilotDrawer', nonFatalErr); }
     setTimeout(() => window.dispatchEvent(new Event('resize')), 20);
   };
 
@@ -803,8 +804,8 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         requestId: reqId,
         sessionId: activeSession?.id || null,
       });
-    } catch {
-      // Ignore if backend request already completed
+    } catch (nonFatalErr) {
+      reportNonFatalError('AiCopilotDrawer', nonFatalErr);
     }
   }, [activeSession?.id]);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -874,7 +875,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           unlistenTool = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('AiCopilotDrawer'));
 
     listen<CopilotCommandStep>('copilot-cmd-step', (ev) => {
       if (disposed) return;
@@ -897,7 +898,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           unlistenCmd = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('AiCopilotDrawer'));
 
     let streamRafId: number | null = null;
     listen<{ request_id?: string; delta?: string; reset?: boolean }>('ai-chat-stream-delta', (ev) => {
@@ -928,7 +929,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           unlistenStream = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('AiCopilotDrawer'));
 
     return () => {
       disposed = true;
@@ -997,16 +998,16 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const handleResolveToolApproval = async (stepId: string, approved: boolean) => {
     try {
       await invoke('resolve_copilot_tool_approval', { stepId, approved });
-    } catch {
-      // Ignore if waiter already timed out
+    } catch (nonFatalErr) {
+      reportNonFatalError('AiCopilotDrawer', nonFatalErr);
     }
   };
 
   const handleResolveCmdStepApproval = async (stepId: string, approved: boolean) => {
     try {
       await invoke('resolve_copilot_cmd_approval', { stepId, approved });
-    } catch {
-      // Ignore if waiter already timed out
+    } catch (nonFatalErr) {
+      reportNonFatalError('AiCopilotDrawer', nonFatalErr);
     }
   };
 
@@ -1391,7 +1392,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
                     handleStartRunWithApproval(cardKey, firstBlock.code, rLevel, rReason);
                   }
                 })
-                .catch(() => {});
+                .catch(ignoreNonFatal('AiCopilotDrawer'));
             }
           }
         }
@@ -1404,7 +1405,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
             `[AI PLAN] (Copilot) ${restoredReply.slice(0, 1200)}\n`
           );
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         setMessages((prev) => [
           ...prev,
           {

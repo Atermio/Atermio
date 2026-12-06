@@ -14,6 +14,7 @@ import { detectTotpChallenge } from '../utils/totpDetector';
 import { generateSingleTotpCode, listTotpEntries } from '../utils/vault';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
 import { Upload, Download, X, KeyRound, Send } from 'lucide-react';
+import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface NativeTerminalProps {
   session: Session;
@@ -84,13 +85,13 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       await invoke('suppress_recording_secret', {
         sessionId: sessionRef.current.id,
         durationMs: 900,
-      }).catch(() => {});
+      }).catch(ignoreNonFatal('NativeTerminal'));
       await invoke('write_pty', {
         id: ptyIdRef.current,
         data: `${live.code}\r`,
       });
       setTotpPrompt(null);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.warn('2FA code injection failed:', err);
     }
   }, []);
@@ -107,8 +108,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
             ? { ...prev, code: live.code, remaining: live.remainingSeconds }
             : prev
         );
-      } catch {
-        // Ignore while vault locked
+      } catch (nonFatalErr) {
+        reportNonFatalError('NativeTerminal', nonFatalErr);
       }
     }, 1000);
     return () => clearInterval(timer);
@@ -161,8 +162,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
     if (!host || !fit || !host.clientWidth || !host.clientHeight) return;
     try {
       fit.fit();
-    } catch {
-      // Ignore fit before render
+    } catch (nonFatalErr) {
+      reportNonFatalError('NativeTerminal', nonFatalErr);
     }
   }, []);
 
@@ -261,13 +262,13 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       const key = ev.key.toLowerCase();
       // Ctrl+C or Cmd+C copy if text is selected
       if ((ev.ctrlKey || ev.metaKey) && key === 'c' && term.hasSelection()) {
-        navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('NativeTerminal'));
         term.clearSelection();
         return false;
       }
       // Ctrl+Shift+C copy
       if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && key === 'c') {
-        if (term.hasSelection()) navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        if (term.hasSelection()) navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('NativeTerminal'));
         return false;
       }
       // Ctrl+V or Cmd+V or Shift+Insert paste
@@ -280,11 +281,11 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
                 loginBufferRef.current += text;
                 term.write(text);
               } else {
-                invoke('write_pty', { id: ptyId, data: text }).catch(() => {});
+                invoke('write_pty', { id: ptyId, data: text }).catch(ignoreNonFatal('NativeTerminal'));
               }
             }
           })
-          .catch(() => {});
+          .catch(ignoreNonFatal('NativeTerminal'));
         return false;
       }
       return true;
@@ -330,13 +331,13 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       if (data === '\x03' && zmodemHandlerRef.current) {
         zmodemHandlerRef.current.abort();
       }
-      invoke('write_pty', { id: ptyId, data }).catch(() => {});
+      invoke('write_pty', { id: ptyId, data }).catch(ignoreNonFatal('NativeTerminal'));
     });
 
     // PTY resize listener
     term.onResize(({ cols, rows }) => {
       if (disposed) return;
-      invoke('resize_pty', { id: ptyId, cols, rows }).catch(() => {});
+      invoke('resize_pty', { id: ptyId, cols, rows }).catch(ignoreNonFatal('NativeTerminal'));
     });
 
     const startPtySession = async (overrideUser?: string) => {
@@ -411,13 +412,13 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
                     await invoke('suppress_recording_secret', {
                       sessionId: curSess.id,
                       durationMs: 900,
-                    }).catch(() => {});
+                    }).catch(ignoreNonFatal('NativeTerminal'));
                   }
-                  await invoke('write_pty', { id: ptyId, data: `${textToSend}\r` }).catch(() => {});
+                  await invoke('write_pty', { id: ptyId, data: `${textToSend}\r` }).catch(ignoreNonFatal('NativeTerminal'));
                 }, delay);
               }
-            } catch {
-              // Ignore malformed user regex
+            } catch (nonFatalErr) {
+              reportNonFatalError('NativeTerminal', nonFatalErr);
             }
           }
 
@@ -449,8 +450,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
                       remaining: live.remainingSeconds,
                     });
                   }
-                } catch {
-                  // Vault may be locked
+                } catch (nonFatalErr) {
+                  reportNonFatalError('NativeTerminal', nonFatalErr);
                 }
               })();
             }
@@ -459,7 +460,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       });
 
       // 2. Listen for PTY exit
-      const u2 = await listen<any>(`pty-exit-${ptyId}`, (event) => {
+      const u2 = await listen<number | { exit_code?: number }>(`pty-exit-${ptyId}`, (event) => {
         if (disposed) return;
         setIsConnected(false);
         onUpdateSessionStatusRef.current?.('disconnected');
@@ -487,7 +488,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         key_path: sess.keyPath || null,
         managed_key_id: sess.managedKeyId || null,
         totp_entry_id: sess.totpEntryId || null,
-        passphrase: (sess as any).passphrase || null,
+        passphrase: sess.passphrase || null,
         jump_host: sess.jumpHost || null,
         proxy_command: sess.proxyCommand || null,
         remote_command: sess.remoteCommand || null,
@@ -514,8 +515,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         isStartedRef.current = true;
         setIsConnected(true);
         onUpdateSessionStatusRef.current?.('connected');
-      } catch (err: any) {
-        const msg = typeof err === 'string' ? err : err?.message || String(err);
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err);
         term.write(`\r\n\x1b[31m[Error launching native terminal: ${msg}]\x1b[0m\r\n`);
         setIsConnected(false);
         onUpdateSessionStatusRef.current?.('error');
@@ -543,11 +544,11 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       try {
         linkProviderDisp.dispose();
         term.dispose();
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('NativeTerminal', nonFatalErr); }
       termRef.current = null;
       fitRef.current = null;
       // Close backend PTY
-      invoke('close_pty', { id: ptyId }).catch(() => {});
+      invoke('close_pty', { id: ptyId }).catch(ignoreNonFatal('NativeTerminal'));
     };
   }, [session.id, session.connectNonce, injectTotpCodeIntoPty, safeFit, scheduleNativeSnapshot]);
 
@@ -561,7 +562,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       const customEv = e as CustomEvent<{ commandsBySessionId?: Record<string, string> }>;
       const cmdForThisSession = customEv.detail?.commandsBySessionId?.[session.id];
       if (cmdForThisSession !== undefined && cmdForThisSession.length > 0) {
-        invoke('write_pty', { id: ptyIdRef.current, data: `${cmdForThisSession}\r` }).catch(() => {});
+        invoke('write_pty', { id: ptyIdRef.current, data: `${cmdForThisSession}\r` }).catch(ignoreNonFatal('NativeTerminal'));
         termRef.current?.focus();
       }
     };
@@ -570,7 +571,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       const customEv = e as CustomEvent<{ targetSessionId?: string; command?: string }>;
       if (customEv.detail?.command !== undefined) {
         if (!customEv.detail.targetSessionId || customEv.detail.targetSessionId === session.id) {
-          invoke('write_pty', { id: ptyIdRef.current, data: customEv.detail.command }).catch(() => {});
+          invoke('write_pty', { id: ptyIdRef.current, data: customEv.detail.command }).catch(ignoreNonFatal('NativeTerminal'));
           termRef.current?.focus();
         }
       }
@@ -679,7 +680,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => invoke('send_serial_break', { id: ptyIdRef.current, durationMs: 250 }).catch(() => {})}
+            onClick={() => invoke('send_serial_break', { id: ptyIdRef.current, durationMs: 250 }).catch(ignoreNonFatal('NativeTerminal'))}
             className="px-1.5 py-0.5 rounded bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-300 cursor-pointer transition-colors"
             title={t('serial_break_tip')}
           >
@@ -690,7 +691,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
             onClick={() => {
               const next = !serialDtr;
               setSerialDtr(next);
-              invoke('set_serial_dtr_rts', { id: ptyIdRef.current, dtr: next, rts: null }).catch(() => {});
+              invoke('set_serial_dtr_rts', { id: ptyIdRef.current, dtr: next, rts: null }).catch(ignoreNonFatal('NativeTerminal'));
             }}
             className={`px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
               serialDtr
@@ -705,7 +706,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
             onClick={() => {
               const next = !serialRts;
               setSerialRts(next);
-              invoke('set_serial_dtr_rts', { id: ptyIdRef.current, dtr: null, rts: next }).catch(() => {});
+              invoke('set_serial_dtr_rts', { id: ptyIdRef.current, dtr: null, rts: next }).catch(ignoreNonFatal('NativeTerminal'));
             }}
             className={`px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
               serialRts
@@ -752,7 +753,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
                       ? { ...prev, selectedId: nextId, code: live.code, remaining: live.remainingSeconds }
                       : null
                   );
-                } catch {}
+                } catch (nonFatalErr) { reportNonFatalError('NativeTerminal', nonFatalErr); }
               }}
               className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 max-w-[160px]"
             >
@@ -802,7 +803,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
           onToggleAiProcess={() => {}}
           onCopy={() => {
             if (termRef.current?.hasSelection()) {
-              navigator.clipboard.writeText(termRef.current.getSelection()).catch(() => {});
+              navigator.clipboard.writeText(termRef.current.getSelection()).catch(ignoreNonFatal('NativeTerminal'));
               termRef.current.clearSelection();
             }
           }}
@@ -810,9 +811,9 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
             try {
               const text = await navigator.clipboard.readText();
               if (text) {
-                invoke('write_pty', { id: ptyIdRef.current, data: text }).catch(() => {});
+                invoke('write_pty', { id: ptyIdRef.current, data: text }).catch(ignoreNonFatal('NativeTerminal'));
               }
-            } catch {}
+            } catch (nonFatalErr) { reportNonFatalError('NativeTerminal', nonFatalErr); }
           }}
           onSelectAll={() => {
             termRef.current?.selectAll();

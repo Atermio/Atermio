@@ -166,11 +166,12 @@ export interface StreamCommandPostFixCardsProps {
   status?: string;
   exitCode?: number;
   replMeta?: {
-    rows?: number;
-    elapsed?: string;
+    rows?: number | null;
+    elapsed?: string | null;
     pagerPartial?: boolean;
     continuation?: boolean;
-    errorLine?: string;
+    errorLine?: string | null;
+    dialect?: string;
   };
   quickFix?: CommandFixSuggestion;
   quickFixApplied?: boolean;

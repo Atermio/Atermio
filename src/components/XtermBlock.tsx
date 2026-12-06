@@ -5,6 +5,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 import { Copy, Check, ChevronDown, ChevronRight } from 'lucide-react';
+import { reportNonFatalError } from '../utils/errorHandling';
 
 interface XtermBlockProps {
   prompt?: string;
@@ -78,7 +79,10 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
     setRenderedRows(targetRows);
     term.resize(cols, targetRows);
 
-    const cellHeight = (term as any)._core?._renderService?.dimensions?.css?.cell?.height || 17;
+    const xtermCore = (term as unknown as {
+      _core?: { _renderService?: { dimensions?: { css?: { cell?: { height?: number } } } } };
+    })._core;
+    const cellHeight = xtermCore?._renderService?.dimensions?.css?.cell?.height || 17;
     containerRef.current.style.height = `${targetRows * cellHeight}px`;
   }, [prompt, command, content]);
 
@@ -156,7 +160,7 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
         if (termRef.current) {
           adjustTerminalHeightRef.current(termRef.current);
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('XtermBlock', nonFatalErr); }
     });
 
     resizeObserver.observe(containerRef.current);
@@ -218,7 +222,7 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
       await navigator.clipboard.writeText(copyText);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('XtermBlock', nonFatalErr); }
   }, [prompt, command, content]);
 
   const isLongOutput = renderedRows > 30;

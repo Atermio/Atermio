@@ -30,6 +30,8 @@ export interface Session {
   password?: string;
   authType?: 'password' | 'key';
   keyPath?: string;
+  passphrase?: string;
+  deviceType?: string;
   managedKeyId?: string; // Cross-platform Vault-managed SSH private key ID
   totpEntryId?: string; // Bound 2FA TOTP/HOTP entry ID for this session
   jumpHostTotpEntryId?: string; // Optional separate 2FA entry ID for jump host / bastion
@@ -176,13 +178,41 @@ export interface McpServerConfig {
   enabled: boolean;
 }
 
+export interface RemoteSessionPayload {
+  id: string;
+  name: string;
+  session_type: string;
+  host?: string | null;
+  port?: number | null;
+  user?: string | null;
+  password?: string | null;
+  key_path?: string | null;
+  passphrase?: string | null;
+  managed_key_id?: string | null;
+  totp_entry_id?: string | null;
+  jump_host?: string | null;
+  proxy_command?: string | null;
+  remote_command?: string | null;
+  serial_port?: string | null;
+  baud_rate?: number | null;
+  data_bits?: number | null;
+  stop_bits?: number | null;
+  parity?: string | null;
+  flow_control?: string | null;
+  ssh_algorithms?: string | null;
+  device_type?: string | null;
+  encoding?: string | null;
+  x11_forwarding?: boolean | null;
+  x11_display?: string | null;
+}
+
 export interface McpToolInfo {
   server_id: string;
   server_name: string;
   name: string;
   qualified_name: string;
   description: string;
-  input_schema: any;
+  input_schema: Record<string, unknown>;
 }
 
 export interface ProposedFileEdit {
@@ -319,11 +349,90 @@ export type StreamBlockType =
   | 'ai_review'
   | 'interactive_output';
 
+export interface StreamBlockBannerInfo {
+  protocol: string;
+  isReconnect?: boolean;
+  target: string;
+  hostname: string;
+  osInfo?: string;
+}
+
+export interface StreamBlockTuiSummary {
+  program?: string;
+  durationMs?: number;
+  exitCode?: number;
+  lastFrame?: string;
+}
+
+export interface StreamBlockReplMeta {
+  rows?: number | null;
+  elapsed?: string | null;
+  pagerPartial?: boolean;
+  continuation?: boolean;
+  errorLine?: string | null;
+  dialect?: string;
+}
+
+export interface StreamBlockQuickFix {
+  correctedCommand: string;
+  ruleId: string;
+  reasonKey: string;
+  reasonParams?: Record<string, string>;
+  riskLevel: RiskLevel;
+  confidence: 'high' | 'medium';
+}
+
+export interface StreamBlockData {
+  // user_prompt fields
+  promptText?: string;
+  promptPrefix?: string;
+  isAiIntent?: boolean;
+  // ai_approval fields
+  suggestion?: AiSuggestion;
+  goal?: string;
+  targetHostBadge?: string;
+  // ai_review fields
+  review?: ExecutionReview;
+  // command_output / interactive_output fields
+  command?: string;
+  output?: string | null;
+  status?:
+    | 'running'
+    | 'success'
+    | 'error'
+    | 'info'
+    | 'cancelled'
+    | 'completed'
+    | 'pending'
+    | 'approved'
+    | 'rejected'
+    | 'executing';
+  exitCode?: number;
+  durationMs?: number;
+  executionTimeMs?: number;
+  isWelcome?: boolean;
+  isAsyncOutput?: boolean;
+  awaitingInlinePrompt?: boolean;
+  agentStep?: number;
+  bannerInfo?: StreamBlockBannerInfo;
+  tuiSummary?: StreamBlockTuiSummary;
+  replHeader?: { dialect: string; program?: string; version?: string | null };
+  replStatement?: boolean;
+  replDialect?: string;
+  replOrigin?: string;
+  replArchive?: boolean;
+  rawShellArchive?: boolean;
+  replMeta?: StreamBlockReplMeta;
+  quickFix?: StreamBlockQuickFix | null;
+  quickFixApplied?: boolean;
+  [key: string]: unknown;
+}
+
 export interface StreamBlock {
   id: string;
   type: StreamBlockType;
   timestamp: number;
-  data: any;
+  data: StreamBlockData;
 }
 
 export type ApprovalMode = 'manual' | 'safe' | 'full';

@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
-import { Session, AiConfig, AiSuggestion, AgentToolStepSummary, AiAttachment, AiSkill, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult } from '../types';
+import { Session, AiConfig, AiSuggestion, AgentToolStepSummary, AiAttachment, AiSkill, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult, RemoteSessionPayload } from '../types';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
 import { TerminalContextMenu } from './TerminalContextMenu';
@@ -48,7 +48,7 @@ import { extractPartialJsonString, extractPartialJsonStringArray } from '../util
 import { getSavedAiSkills, isAiToolsEnabled, setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
-import { useI18n } from '../utils/i18n';
+import { useI18n, type I18nKey } from '../utils/i18n';
 import {
   utf8ToBase64,
   cleanSubshellVtLines,
@@ -88,6 +88,7 @@ import { useBlockDisplayState } from '../hooks/useBlockDisplayState';
 import { useCopilotMirrorListener } from '../hooks/useCopilotMirrorListener';
 import { useSessionLivelinessMonitor } from '../hooks/useSessionLivelinessMonitor';
 import { useDeviceEventListeners } from '../hooks/useDeviceEventListeners';
+import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface AgentStreamViewProps {
   session: Session;
@@ -352,7 +353,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           unlisten = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('AgentStreamView'));
     return () => {
       disposed = true;
       unlisten?.();
@@ -391,7 +392,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [activeInteractiveSession, setActiveInteractiveSession] = useState<{
     id: string;
     command: string;
-    remoteSession: any | null;
+    remoteSession: RemoteSessionPayload | null;
     cwd: string | null;
     promptPrefix: string;
     initialHistory?: string;
@@ -537,7 +538,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         .then((sw) => {
           if (sw) setIsRemoteSwitch(true);
         })
-        .catch(() => {});
+        .catch(ignoreNonFatal('AgentStreamView'));
     }
   }, [session.id, session.type, session.connectionStatus, session.connectNonce]);
 
@@ -587,7 +588,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             scrollToBottom(true);
           }
         })
-        .catch(() => {})
+        .catch(ignoreNonFatal('AgentStreamView'))
         .finally(() => {
           inFlight = false;
         });
@@ -764,9 +765,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return () => {
         cancelled = true;
         if (curSess.type === 'telnet') {
-          invoke('close_telnet_session', { sessionId: session.id }).catch(() => {});
+          invoke('close_telnet_session', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
         } else if (curSess.type === 'ssh') {
-          invoke('unified_pty_close', { sessionId: session.id }).catch(() => {});
+          invoke('unified_pty_close', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
           setUnifiedActive(false);
           setUnifiedAltScreen({ active: false });
         }
@@ -779,7 +780,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         connectBootstrapRef.current.handleConnectSerialSession(initialUser || '', initialPass || '');
       }
       return () => {
-        invoke('close_telnet_session', { sessionId: session.id }).catch(() => {});
+        invoke('close_telnet_session', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
       };
     }
 
@@ -803,11 +804,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           setRemoteHostname((prev) => prev || ctx.hostname);
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('AgentStreamView'));
 
     return () => {
       localCancelled = true;
-      invoke('unified_pty_close', { sessionId: session.id }).catch(() => {});
+      invoke('unified_pty_close', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
       setUnifiedActive(false);
       setUnifiedAltScreen({ active: false });
       setUnifiedNestingDepth(0);
@@ -871,7 +872,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               setHostHistoryVersion((v) => v + 1);
             }
           })
-          .catch(() => {});
+          .catch(ignoreNonFatal('AgentStreamView'));
       }
     },
     [session.id]
@@ -889,7 +890,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     })
       .then((info) => {
         if (cancelled) {
-          invoke('unified_pty_close', { sessionId: session.id }).catch(() => {});
+          invoke('unified_pty_close', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
           return;
         }
         setUnifiedActive(true);
@@ -1326,7 +1327,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             sessionName || sessionHost || sessionType,
             sessionHost,
             logText
-          ).catch(() => {});
+          ).catch(ignoreNonFatal('AgentStreamView'));
         }
         setBlocks((prev) =>
           prev.map((b) =>
@@ -1447,7 +1448,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (el.clientWidth < 80 || el.clientHeight < 60) return;
         const cols = calculateTermCols();
         const rows = calculateTermRows();
-        invoke('unified_pty_resize', { sessionId: session.id, cols, rows }).catch(() => {});
+        invoke('unified_pty_resize', { sessionId: session.id, cols, rows }).catch(ignoreNonFatal('AgentStreamView'));
       }, 100);
     };
     const obs = new ResizeObserver(syncSize);
@@ -1795,7 +1796,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (!runningBlock || runningBlock.type !== 'command_output') return null;
     return detectInteractivePromptInfo({
       rawOut: runningBlock.data.output || '',
-      command: runningBlock.data.command,
+      command: runningBlock.data.command || '',
       awaitingInlinePrompt: runningBlock.data.awaitingInlinePrompt,
       sessionType: session.type,
       isSwitch,
@@ -1876,7 +1877,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Push the user's explicit REPL view preferences (raw canvas programs) to the backend once
   useEffect(() => {
-    invoke('unified_pty_set_repl_prefs', { canvasPrograms: getReplCanvasPrograms() }).catch(() => {});
+    invoke('unified_pty_set_repl_prefs', { canvasPrograms: getReplCanvasPrograms() }).catch(ignoreNonFatal('AgentStreamView'));
   }, []);
 
   const hostViewPrefKey = useMemo(
@@ -1915,8 +1916,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const replNow = replSessionRef.current;
       if (!replNow) return;
       const next = setReplCanvasPreference(replNow.programKey, mode === 'canvas');
-      invoke('unified_pty_set_repl_prefs', { canvasPrograms: next }).catch(() => {});
-      invoke('unified_pty_repl_set_mode', { sessionId: session.id, mode }).catch(() => {});
+      invoke('unified_pty_set_repl_prefs', { canvasPrograms: next }).catch(ignoreNonFatal('AgentStreamView'));
+      invoke('unified_pty_repl_set_mode', { sessionId: session.id, mode }).catch(ignoreNonFatal('AgentStreamView'));
       if (mode === 'blocks') {
         setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
         setTimeout(() => {
@@ -2022,7 +2023,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const formatFixReason = useCallback(
     (fix: CommandFixSuggestion): string => {
-      let text = t(fix.reasonKey as any);
+      let text = t(fix.reasonKey as I18nKey);
       if (fix.reasonParams) {
         for (const [k, v] of Object.entries(fix.reasonParams)) {
           text = text.replace(`{${k}}`, v);
@@ -2034,7 +2035,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   );
 
   // Load system command history from local shell or remote Linux (~/.bash_history / ~/.zsh_history)
-  const loadNativeCommandHistory = async (remoteSessObj: any | null) => {
+  const loadNativeCommandHistory = async (remoteSessObj: RemoteSessionPayload | null) => {
     try {
       const nativeHist: string[] = await invoke('get_session_command_history', {
         session: remoteSessObj,
@@ -2190,7 +2191,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   // Restore focus to command input when an interactive program (top, htop, etc.) exits
-  const prevInteractiveSessionRef = useRef<any>(null);
+  const prevInteractiveSessionRef = useRef<typeof activeInteractiveSession>(null);
   useEffect(() => {
     const hadPrevious = Boolean(prevInteractiveSessionRef.current);
     prevInteractiveSessionRef.current = activeInteractiveSession;
@@ -2199,7 +2200,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (!isEffectivelyActiveRef.current) return;
         try {
           window.focus();
-        } catch {}
+        } catch (nonFatalErr) { reportNonFatalError('AgentStreamView', nonFatalErr); }
         if (inputRef.current && !inputRef.current.disabled) {
           inputRef.current.focus({ preventScroll: true });
           setIsInputFocused(true);
@@ -2285,7 +2286,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const repl = replSessionRef.current;
     if (!repl) return false;
     if (repl.runningExecId || repl.inContinuation) {
-      invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(() => {});
+      invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
     } else {
       setInput('');
     }
@@ -2296,7 +2297,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const handleCancelExecution = async (blockId: string) => {
     // Stop buttons on Smart REPL statement blocks cancel that statement only
     if (replSessionRef.current && blockId && blockId !== replSessionRef.current.outerExecId) {
-      invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(() => {});
+      invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
       return;
     }
     batchAbortRef.current = true;
@@ -2328,7 +2329,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (isAutoLogEnabled()) {
           const promptTag = activeSubshellRef.current?.prompt?.trim() || '';
           const logText = `[${new Date().toLocaleTimeString()}] ${promptTag ? `${promptTag} ` : ''}$ ${activeSubCmd.cmd} (Cancelled)\n${cleaned}\n`;
-          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(ignoreNonFatal('AgentStreamView'));
         }
         setBlocks((prev) =>
           prev.map((b) =>
@@ -2413,7 +2414,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                           .join('\n')
                           .replace(/\n?\^C$/, '')
                           .trimEnd()
-                      : appendCtrlC(b.data.output),
+                      : appendCtrlC(b.data.output ?? undefined),
                   },
                 }
               : b
@@ -2455,7 +2456,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     };
 
     try {
-      const res: any = await invoke('connect_serial_session', {
+      const res = await invoke<{
+        banner?: string;
+        is_logged_in?: boolean;
+        prompt?: string;
+        needs_password?: boolean;
+        needs_user?: boolean;
+        interactive_prompt?: string;
+      }>('connect_serial_session', {
         session: remoteSession,
         language: lang,
       });
@@ -2531,9 +2539,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           setIsInputFocused(true);
         }, 50);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setIsReconnecting(false);
-      const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+      const errMsg = getErrorMessage(err);
       setLoginPromptStage('idle');
       setDisconnectReason(errMsg);
       onUpdateSessionStatus?.('error');
@@ -2585,7 +2593,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     };
 
     try {
-      const res: any = await invoke('connect_telnet_session', {
+      const res = await invoke<{
+        banner?: string;
+        is_logged_in?: boolean;
+        prompt?: string;
+        needs_password?: boolean;
+        needs_user?: boolean;
+        interactive_prompt?: string;
+      }>('connect_telnet_session', {
         session: remoteSession,
         language: lang,
       });
@@ -2666,9 +2681,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setIsInputFocused(true);
         }, 50);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setIsReconnecting(false);
-      const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+      const errMsg = getErrorMessage(err);
       setLoginPromptStage('idle');
       setDisconnectReason(errMsg);
       onUpdateSessionStatus?.('error');
@@ -2722,7 +2737,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       if (session.type === 'ssh') {
         let usedUnifiedSsh = false;
-        let res: any = null;
+        let res: {
+          hostname?: string;
+          os_name?: string;
+          os_kernel?: string;
+          welcome_banner?: string;
+        } | null = null;
 
         if (!isSwitch) {
           const connectPrefKey = buildHostViewPrefKey({
@@ -3093,7 +3113,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       if (session.type === 'ssh') {
         let usedUnifiedSsh = false;
-        let res: any = null;
+        let res: {
+          hostname?: string;
+          os_name?: string;
+          os_kernel?: string;
+          welcome_banner?: string;
+        } | null = null;
 
         if (!isSwitch) {
           const connectPrefKey = buildHostViewPrefKey({
@@ -3253,7 +3278,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       lastCols = cols;
       lastRows = rows;
       subshellVtRef.current?.resize(cols, rows);
-      invoke('resize_pty', { id: subshellId, cols, rows }).catch(() => {});
+      invoke('resize_pty', { id: subshellId, cols, rows }).catch(ignoreNonFatal('AgentStreamView'));
     };
 
     const observer = new ResizeObserver(() => {
@@ -3267,7 +3292,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       document.fonts.ready.then(() => {
         invalidateGlyphMetrics();
         syncResize();
-      }).catch(() => {});
+      }).catch(ignoreNonFatal('AgentStreamView'));
     }
 
     return () => {
@@ -3302,7 +3327,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const cleanTranscript = (transcript || '').replace(/^\r?\n+/, '').trimEnd();
     if (isAutoLogEnabled() && sess?.command) {
       const logText = `[${new Date().toLocaleTimeString()}] $ ${sess.command} (Interactive exit code: ${exitCode})\n${cleanTranscript}\n`;
-      appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+      appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(ignoreNonFatal('AgentStreamView'));
     }
 
     const isLaunchError =
@@ -3367,7 +3392,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setTimeout(() => {
       try {
         window.focus();
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('AgentStreamView', nonFatalErr); }
       if (inputRef.current && !inputRef.current.disabled) {
         inputRef.current.focus({ preventScroll: true });
         setIsInputFocused(true);
@@ -3398,7 +3423,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (bufText && bufText.trim()) {
           parts.push(`[${t('ai_ctx_screen')}]:\n${bufText.trim()}`);
         }
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('AgentStreamView', nonFatalErr); }
     }
 
     // Collect recent command history and outputs (last 16 interactions)
@@ -3562,7 +3587,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
         const reviewLog = `[${new Date().toLocaleTimeString()}] [AI REVIEW]\nSummary: ${rev.summary}\n${rev.recommendation ? `Recommendation: ${rev.recommendation}\n` : ''}${rev.next_command ? `Suggested Next Command: ${rev.next_command}\n` : ''}`;
-        appendSessionLog(session.id, session.name || session.host || session.type, session.host, reviewLog).catch(() => {});
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, reviewLog).catch(ignoreNonFatal('AgentStreamView'));
       }
 
       const reviewBlockId = `review-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -3802,7 +3827,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       );
       if (isAutoLogEnabled()) {
         const logText = `[${new Date().toLocaleTimeString()}] ${promptPrefix} ${stmt}\n${res.stdout_plain}\n`;
-        appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(ignoreNonFatal('AgentStreamView'));
       }
       if (
         isAiTriggered &&
@@ -3911,7 +3936,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       invoke('append_native_command_history', {
         session: null,
         command: actualCmd,
-      }).catch(() => {});
+      }).catch(ignoreNonFatal('AgentStreamView'));
     }
 
     // 1. If inside active subshell (su, nested ssh), execute command in subshell PTY
@@ -4027,7 +4052,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           setTimeout(() => {
             if (activeSubshellRef.current?.id === sub.id) {
               handleSubshellExit();
-              invoke('close_pty', { id: sub.id }).catch(() => {});
+              invoke('close_pty', { id: sub.id }).catch(ignoreNonFatal('AgentStreamView'));
             }
           }, 600);
         }
@@ -4229,7 +4254,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const rustOut = (res.stdout || '').replace(/^\r?\n+/, '').trimEnd();
         if (isAutoLogEnabled()) {
           const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: 130, Cancelled)\n${rustOut}\n`;
-          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(ignoreNonFatal('AgentStreamView'));
         }
         setBlocks((prev) =>
           prev.map((b) => {
@@ -4334,7 +4359,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (isSilentEmptyOutput) {
         if (isAutoLogEnabled()) {
           const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: ${res.exit_code}, ${res.duration_ms}ms)\n`;
-          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(ignoreNonFatal('AgentStreamView'));
         }
         setBlocks((prev) => prev.filter((b) => b.id !== outputBlockId));
         scrollToBottom(true);
@@ -4437,7 +4462,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       if (isAutoLogEnabled()) {
         const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Exit: ${effectiveExitCode}, ${res.duration_ms}ms)\n${cleanOutput}\n`;
-        appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(ignoreNonFatal('AgentStreamView'));
       }
 
       // Forward Agent/Shell block command + output + chapter marker into active vector recording (no-op if not recording)
@@ -4446,7 +4471,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         text: `\x1b[33m❯ ${command}\x1b[0m\r\n${cleanOutput}${cleanOutput.endsWith('\n') ? '' : '\r\n'}\x1b[90m[exit ${effectiveExitCode} · ${res.duration_ms}ms]\x1b[0m\r\n`,
         markerKind: effectiveExitCode === 0 ? 'cmd' : 'error',
         markerLabel: command.slice(0, 120),
-      }).catch(() => {});
+      }).catch(ignoreNonFatal('AgentStreamView'));
 
       if (activeCopilotExecReqRef.current) {
         const reqId = activeCopilotExecReqRef.current;
@@ -4484,14 +4509,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const errStr = String(cmdErr);
       if (isAutoLogEnabled()) {
         const logText = `[${new Date().toLocaleTimeString()}] $ ${command} (Error)\n${errStr}\n`;
-        appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(ignoreNonFatal('AgentStreamView'));
       }
       invoke('record_session_chunk', {
         sessionId: session.id,
         text: `\x1b[33m❯ ${command}\x1b[0m\r\n\x1b[31m${errStr}\x1b[0m\r\n`,
         markerKind: 'error',
         markerLabel: `${command.slice(0, 100)} (Error)`,
-      }).catch(() => {});
+      }).catch(ignoreNonFatal('AgentStreamView'));
       const isConnectionDropped =
         /timed out or disconnected|connection.*(?:closed|reset)|broken pipe|network is unreachable|channel disconnected|failed to open serial port|无法打开串口|serial port .* disconnected|device session disconnected|device removed|系统找不到指定的文件/i.test(errStr);
       if (session.type !== 'local' && isConnectionDropped) {
@@ -4657,9 +4682,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         );
       }
       if (activeSubshellRef.current) {
-        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredVal}\r` }).catch(() => {});
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredVal}\r` }).catch(ignoreNonFatal('AgentStreamView'));
       } else if (session.type === 'telnet' || isSwitch || session.type === 'ssh') {
-        invoke('send_telnet_input', { sessionId: session.id, input: `${enteredVal}\r` }).catch(() => {});
+        invoke('send_telnet_input', { sessionId: session.id, input: `${enteredVal}\r` }).catch(ignoreNonFatal('AgentStreamView'));
       }
       scrollToBottom(true);
       return;
@@ -4687,7 +4712,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setLoginPromptStage('authenticating');
 
       try {
-        const authRes: any = await invoke('send_telnet_login_credential', {
+        const authRes = await invoke<{
+          output?: string;
+          is_logged_in?: boolean;
+          prompt?: string;
+          needs_password?: boolean;
+          needs_user?: boolean;
+          interactive_prompt?: string;
+          error?: string;
+        }>('send_telnet_login_credential', {
           sessionId: session.id,
           inputText: enteredSetup,
           stage: 'setup',
@@ -4758,8 +4791,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           inputRef.current?.focus({ preventScroll: true });
           setIsInputFocused(true);
         }, 50);
-      } catch (err: any) {
-        const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+      } catch (err: unknown) {
+        const errMsg = getErrorMessage(err);
         setBlocks((prev) => [
           ...prev,
           {
@@ -4804,7 +4837,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setLoginPromptStage('authenticating');
 
         try {
-          const authRes: any = await invoke('send_telnet_login_credential', {
+          const authRes = await invoke<{
+          output?: string;
+          is_logged_in?: boolean;
+          prompt?: string;
+          needs_password?: boolean;
+          needs_user?: boolean;
+          interactive_prompt?: string;
+          error?: string;
+        }>('send_telnet_login_credential', {
             sessionId: session.id,
             inputText: enteredUser,
             stage: 'user',
@@ -4886,8 +4927,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             setLoginPromptStage('need_password');
             setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
           }
-        } catch (err: any) {
-          const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+        } catch (err: unknown) {
+          const errMsg = getErrorMessage(err);
           setBlocks((prev) => [
             ...prev,
             {
@@ -4958,7 +4999,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setLoginPromptStage('authenticating');
 
         try {
-          const authRes: any = await invoke('send_telnet_login_credential', {
+          const authRes = await invoke<{
+          output?: string;
+          is_logged_in?: boolean;
+          prompt?: string;
+          needs_password?: boolean;
+          needs_user?: boolean;
+          interactive_prompt?: string;
+          error?: string;
+        }>('send_telnet_login_credential', {
             sessionId: session.id,
             inputText: enteredPass,
             stage: 'password',
@@ -5066,8 +5115,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               ]);
             }
           }
-        } catch (err: any) {
-          const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+        } catch (err: unknown) {
+          const errMsg = getErrorMessage(err);
           authRetryCountRef.current += 1;
           if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
             setBlocks((prev) => [
@@ -5145,7 +5194,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (currentSubshellCmdRef.current) {
           currentSubshellCmdRef.current.accumulated += '\n';
         }
-        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredPass}\r` }).catch(() => {});
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredPass}\r` }).catch(ignoreNonFatal('AgentStreamView'));
         return;
       }
 
@@ -5185,7 +5234,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           };
           setBlocks((prev) => [...prev, confirmBlock]);
         }
-        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredVal}\r` }).catch(() => {});
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${enteredVal}\r` }).catch(ignoreNonFatal('AgentStreamView'));
         return;
       }
 
@@ -5210,10 +5259,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (isAutoLogEnabled()) {
           const promptTag = promptSnapshot.trim();
           const logText = `[${new Date().toLocaleTimeString()}] ${promptTag ? `${promptTag} ` : ''}$ ${raw}\n`;
-          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(() => {});
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(ignoreNonFatal('AgentStreamView'));
         }
         setIsExecuting(true);
-        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${raw}\r` }).catch(() => {});
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${raw}\r` }).catch(ignoreNonFatal('AgentStreamView'));
         return;
       }
 
@@ -5221,7 +5270,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setInput('');
         setActiveTabCandidates([]);
         setBlocks([]);
-        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${raw}\r` }).catch(() => {});
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: `${raw}\r` }).catch(ignoreNonFatal('AgentStreamView'));
         return;
       }
 
@@ -5243,7 +5292,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           },
         ]);
         scrollToBottom(true);
-        invoke('write_pty', { id: activeSubshellRef.current.id, data: '\r' }).catch(() => {});
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: '\r' }).catch(ignoreNonFatal('AgentStreamView'));
         return;
       }
     }
@@ -5444,7 +5493,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         lastBlockOut.includes('press any key') ||
         lastBlockOut.includes('con0 is now available');
       if (session.type === 'serial' && needsSerialWakeup) {
-        invoke('send_telnet_input', { sessionId: session.id, input: '\r' }).catch(() => {});
+        invoke('send_telnet_input', { sessionId: session.id, input: '\r' }).catch(ignoreNonFatal('AgentStreamView'));
       }
       if (session.type === 'ssh' && !isSwitch && hasSshBgJobsRef.current) {
         invoke<{ output: string; has_remaining: boolean }>('reap_ssh_background_jobs', {
@@ -5472,7 +5521,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               scrollToBottom(true);
             }
           })
-          .catch(() => {});
+          .catch(ignoreNonFatal('AgentStreamView'));
       }
       scrollToBottom(true);
       return;
@@ -5564,7 +5613,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (trimmedStmt.startsWith('#') && !trimmedStmt.includes('\n')) {
           if (isAutoLogEnabled()) {
             const logLine = `[${new Date().toLocaleTimeString()}] ${stmtPrompt}${trimmedStmt}\n`;
-            appendSessionLog(session.id, session.name || session.host || session.type, session.host, logLine).catch(() => {});
+            appendSessionLog(session.id, session.name || session.host || session.type, session.host, logLine).catch(ignoreNonFatal('AgentStreamView'));
           }
           continue;
         }
@@ -5759,7 +5808,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const promptToProcess = cleanPrompt || raw;
       if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
         const aiPromptLog = `[${new Date().toLocaleTimeString()}] [AI PROMPT]\n${promptToProcess}\n`;
-        appendSessionLog(session.id, session.name || session.host || session.type, session.host, aiPromptLog).catch(() => {});
+        appendSessionLog(session.id, session.name || session.host || session.type, session.host, aiPromptLog).catch(ignoreNonFatal('AgentStreamView'));
       }
       // Trigger LLM reasoning and command planning (with incremental SSE streaming preview)
       setIsAiThinking(true);
@@ -5864,7 +5913,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
         if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
           const planLog = `[${new Date().toLocaleTimeString()}] [AI PLAN]\nExplanation: ${sug.explanation}\nSuggested Command: $ ${sug.command}\n`;
-          appendSessionLog(session.id, session.name || session.host || session.type, session.host, planLog).catch(() => {});
+          appendSessionLog(session.id, session.name || session.host || session.type, session.host, planLog).catch(ignoreNonFatal('AgentStreamView'));
         }
 
         // Insert AI approval card block
@@ -6899,13 +6948,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (!input && (isUnifiedStdinPassthrough || isReplIdle)) {
         e.preventDefault();
         e.stopPropagation();
-        invoke('unified_pty_write_stdin', { sessionId: session.id, data: '\x04' }).catch(() => {});
+        invoke('unified_pty_write_stdin', { sessionId: session.id, data: '\x04' }).catch(ignoreNonFatal('AgentStreamView'));
         return;
       }
       if (!input && activeSubshellRef.current) {
         e.preventDefault();
         e.stopPropagation();
-        invoke('write_pty', { id: activeSubshellRef.current.id, data: '\x04' }).catch(() => {});
+        invoke('write_pty', { id: activeSubshellRef.current.id, data: '\x04' }).catch(ignoreNonFatal('AgentStreamView'));
         return;
       }
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'l' || e.key === 'L')) {
@@ -6997,7 +7046,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             );
           }
         })
-        .catch(() => {});
+        .catch(ignoreNonFatal('AgentStreamView'));
       return;
     }
 
@@ -7056,7 +7105,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             );
           }
         })
-        .catch(() => {});
+        .catch(ignoreNonFatal('AgentStreamView'));
       return;
     }
 
@@ -7104,7 +7153,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   // Handle AI Copilot command submission & approval decision synchronization
-  const copilotSubmitHandlerRef = useRef<(detail: any) => void>(() => {});
+  const copilotSubmitHandlerRef = useRef<(detail: {
+    executionReqId: string;
+    targetSessionId: string;
+    command: string;
+    explanation: string;
+    riskLevel: RiskLevel;
+    riskReason?: string;
+    handled?: boolean;
+  }) => void>(() => {});
   copilotSubmitHandlerRef.current = (detail: {
     executionReqId: string;
     targetSessionId: string;
@@ -7186,7 +7243,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     );
   };
 
-  const copilotDecisionHandlerRef = useRef<(detail: any) => void>(() => {});
+  const copilotDecisionHandlerRef = useRef<(detail: {
+    blockId?: string;
+    decision?: 'approve' | 'reject';
+  }) => void>(() => {});
   copilotDecisionHandlerRef.current = (detail: {
     blockId?: string;
     decision?: 'approve' | 'reject';
@@ -7257,7 +7317,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         handleFillCardCommand(cmd);
         return;
       }
-      handleSubmitRef.current(cmd, false).catch(() => {});
+      handleSubmitRef.current(cmd, false).catch(ignoreNonFatal('AgentStreamView'));
     },
     [handleFillCardCommand]
   );
@@ -7273,7 +7333,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const dialect = target.data.replMeta?.dialect || replSessionRef.current?.dialect;
       triggerAiReviewRef
         .current(cleanOut, cmd, t('terminal_analyze_block_goal'), dialect)
-        .catch(() => {});
+        .catch(ignoreNonFatal('AgentStreamView'));
     },
     [t]
   );
@@ -7394,18 +7454,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }}
       onAcceptShellOffer={() => {
         setShellOfferPrompt(null);
-        invoke('unified_pty_inject_hook', { sessionId: session.id }).catch(() => {});
+        invoke('unified_pty_inject_hook', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
       }}
       onTogglePasswordMask={() => {
         setManualPasswordMask((prev) => !prev);
         setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
       }}
       onSendStdinEof={() => {
-        invoke('unified_pty_write_stdin', { sessionId: session.id, data: '\x04' }).catch(() => {});
+        invoke('unified_pty_write_stdin', { sessionId: session.id, data: '\x04' }).catch(ignoreNonFatal('AgentStreamView'));
         setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
       }}
       onEnterNativeCanvas={() => {
-        invoke('unified_pty_enter_native_canvas', { sessionId: session.id }).catch(() => {});
+        invoke('unified_pty_enter_native_canvas', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
       }}
       onCycleIntentRoute={() => {
         setIntentRouteOverride((prev) => {
@@ -7611,26 +7671,32 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
 
             if (block.type === 'ai_approval') {
+              if (!block.data.suggestion) return null;
               // Safety guard: auto-execute only on the latest approval card without newer user inputs
               const isLatestActiveApproval = idx === lastApprovalIndex && lastApprovalIndex > lastPromptIndex;
+              const approvalStatus: 'pending' | 'approved' | 'rejected' =
+                block.data.status === 'approved' || block.data.status === 'rejected'
+                  ? block.data.status
+                  : 'pending';
+              const blockGoal = block.data.goal || '';
               return (
                 <div key={block.id} className="w-full my-1">
                   <AiApprovalBlock
                     id={block.id}
                     suggestion={block.data.suggestion}
-                    goal={block.data.goal}
-                    status={block.data.status}
+                    goal={blockGoal}
+                    status={approvalStatus}
                     autoApprove={approvalMode === 'full' && isLatestActiveApproval && !unifiedAltScreen.active}
                     approvalMode={isLatestActiveApproval ? approvalMode : 'manual'}
                     targetHostBadge={block.data.targetHostBadge}
-                    onApprove={(cmd) => handleApproveBlock(block.id, cmd, block.data.goal)}
+                    onApprove={(cmd) => handleApproveBlock(block.id, cmd, blockGoal)}
                     onFillIn={(cmd) => {
                       setInput(cmd);
                       inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
+                      setIsInputFocused(true);
                     }}
                     onCancel={() => handleCancelBlock(block.id)}
-                    onReExecute={(cmd) => runAiCommand(cmd, block.data.goal)}
+                    onReExecute={(cmd) => runAiCommand(cmd, blockGoal)}
                   />
                 </div>
               );
@@ -7726,7 +7792,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                           blockId={block.id}
                           command={block.data.command}
                           hasOutput={!!block.data.output}
-                          latestOutput={block.data.output}
+                          latestOutput={block.data.output ?? undefined}
                           onCancelById={handleCancelExecutionStable}
                         />
                       ) : showWaitingInputHint ? (
@@ -7742,7 +7808,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                         blockId={block.id}
                         command={block.data.command}
                         output={displayOutput}
-                        status={block.data.status}
+                        status={
+                          block.data.status === 'success' ||
+                          block.data.status === 'error' ||
+                          block.data.status === 'info' ||
+                          block.data.status === 'cancelled'
+                            ? block.data.status
+                            : 'success'
+                        }
                         isSwitch={isSwitch}
                         executionTimeMs={block.data.durationMs}
                         promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
@@ -7758,7 +7831,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                         status={block.data.status}
                         exitCode={block.data.exitCode}
                         replMeta={replMeta}
-                        quickFix={block.data.quickFix}
+                        quickFix={block.data.quickFix || undefined}
                         quickFixApplied={block.data.quickFixApplied}
                         isAgentActive={isAgentActive}
                         isReplIdle={isReplIdle}
@@ -7804,30 +7877,32 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
 
             if (block.type === 'ai_review') {
+              if (!block.data.review) return null;
               // Guard: only auto-advance if review block is the latest
               // Never auto-execute stale leftover review commands
               const isLatestActiveReview = idx === lastReviewIndex && lastReviewIndex > lastPromptIndex;
+              const reviewGoal = block.data.goal || '';
               return (
                 <div key={block.id} className="w-full my-1">
                   <AiReviewBlock
                     id={block.id}
                     review={block.data.review}
-                    goal={block.data.goal}
+                    goal={reviewGoal}
                     isAgentMode={isAgentActive}
                     agentStep={block.data.agentStep}
                     maxAgentSteps={aiConfig.maxAgentSteps || 8}
                     autoApprove={approvalMode === 'full' && !unifiedAltScreen.active}
                     approvalMode={approvalMode}
                     isLatest={isLatestActiveReview}
-                    onReExecute={(cmd) => runAiCommand(cmd, block.data.goal)}
+                    onReExecute={(cmd) => runAiCommand(cmd, reviewGoal)}
                     onApproveNext={(cmd) => {
                       setAgentStep((prev) => prev + 1);
-                      runAiCommand(cmd, block.data.goal);
+                      runAiCommand(cmd, reviewGoal);
                     }}
                     onFillInNext={(cmd) => {
                       setInput(cmd);
                       inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
+                      setIsInputFocused(true);
                     }}
                   />
                 </div>
@@ -7931,7 +8006,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         onSwitchReplToBlocks={() => switchReplView('blocks')}
         onEnableBlockStreamFromCanvas={handleEnableBlockStreamFromCanvas}
         onForceFoldCanvas={() => {
-          invoke('unified_pty_leave_native_canvas', { sessionId: session.id }).catch(() => {});
+          invoke('unified_pty_leave_native_canvas', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
           setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
           setTimeout(() => {
             inputRef.current?.focus({ preventScroll: true });
@@ -7977,7 +8052,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               if (text) {
                 pasteTextToInput(text);
               }
-            } catch {}
+            } catch (nonFatalErr) { reportNonFatalError('AgentStreamView', nonFatalErr); }
           }}
           onSelectAll={() => {
             if (scrollContainerRef.current) {

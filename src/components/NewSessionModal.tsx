@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { getGroupFullPath } from '../utils/sessionStorage';
+import { ignoreNonFatal } from '../utils/errorHandling';
 
 interface NewSessionModalProps {
   isOpen: boolean;
@@ -303,8 +304,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    listTotpEntries().then(setAvailableTotps).catch(() => {});
-    listManagedSshKeys().then(setAvailableManagedKeys).catch(() => {});
+    listTotpEntries().then(setAvailableTotps).catch(ignoreNonFatal('NewSessionModal'));
+    listManagedSshKeys().then(setAvailableManagedKeys).catch(ignoreNonFatal('NewSessionModal'));
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -874,7 +875,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   <label className="text-[11px] text-slate-400 mb-1 block">{t('parity_label')}</label>
                   <select
                     value={parity}
-                    onChange={(e) => setParity(e.target.value as any)}
+                    onChange={(e) => setParity(e.target.value as 'none' | 'even' | 'odd')}
                     className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
                   >
                     <option value="none">{t('parity_none')}</option>
@@ -886,7 +887,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   <label className="text-[11px] text-slate-400 mb-1 block">{t('flow_control_label')}</label>
                   <select
                     value={flowControl}
-                    onChange={(e) => setFlowControl(e.target.value as any)}
+                    onChange={(e) => setFlowControl(e.target.value as 'none' | 'software' | 'hardware')}
                     className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
                   >
                     <option value="none">{t('flow_none')}</option>
@@ -902,7 +903,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 </label>
                 <select
                   value={defaultMode}
-                  onChange={(e) => setDefaultMode(e.target.value as any)}
+                  onChange={(e) => setDefaultMode(e.target.value as 'agent' | 'shell' | 'native')}
                   className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
                 >
                   <option value="agent">{t('mode_agent_desc')}</option>
@@ -1124,7 +1125,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                     <label className="text-[11px] text-slate-400 mb-1 block">{t('rdp_display_mode_label')}</label>
                     <select
                       value={rdpDisplayMode}
-                      onChange={(e) => setRdpDisplayMode(e.target.value as any)}
+                      onChange={(e) => setRdpDisplayMode(e.target.value as 'embedded' | 'external' | 'web')}
                       className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                     >
                       <option value="embedded">{t('rdp_mode_embedded')}</option>
@@ -1137,7 +1138,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       <label className="text-[11px] text-slate-400 mb-1 block">{t('rdp_resolution_label')}</label>
                       <select
                         value={rdpResolution}
-                        onChange={(e) => setRdpResolution(e.target.value as any)}
+                        onChange={(e) => setRdpResolution(e.target.value as 'smart' | '1920x1080' | '1600x900' | '1366x768' | 'fullscreen')}
                         className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
                       >
                         <option value="smart">{t('rdp_res_smart')}</option>
@@ -1197,7 +1198,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   </label>
                   <select
                     value={vncScaling}
-                    onChange={(e) => setVncScaling(e.target.value as any)}
+                    onChange={(e) => setVncScaling(e.target.value as 'fit' | 'actual')}
                     className="px-2.5 py-1 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
                   >
                     <option value="fit">{t('vnc_scale_fit')}</option>
@@ -1434,7 +1435,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                     </label>
                     <select
                       value={sshAlgorithms}
-                      onChange={(e) => setSshAlgorithms(e.target.value as any)}
+                      onChange={(e) => setSshAlgorithms(e.target.value as 'legacy' | 'standard' | 'all')}
                       className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                     >
                       <option value="legacy">{t('ssh_algo_legacy')}</option>
@@ -1471,7 +1472,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   </label>
                   <select
                     value={defaultMode}
-                    onChange={(e) => setDefaultMode(e.target.value as any)}
+                    onChange={(e) => setDefaultMode(e.target.value as 'agent' | 'shell' | 'native')}
                     className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                   >
                     <option value="agent">{t('mode_agent_desc')}</option>

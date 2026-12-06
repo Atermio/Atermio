@@ -1,4 +1,5 @@
 import { Snippet } from '../types';
+import { reportNonFatalError } from './errorHandling';
 
 export const STORAGE_KEY_CUSTOM_SNIPPETS = 'aiterminal_snippets';
 export const STORAGE_KEY_PINNED_SNIPPET_IDS = 'aiterminal_pinned_snippet_ids';
@@ -181,8 +182,8 @@ export function getSnippetTitleOverrides(): Record<string, string> {
       }
       return cleaned;
     }
-  } catch {
-    // Ignore storage parse error
+  } catch (nonFatalErr) {
+    reportNonFatalError('pinnedSnippets', nonFatalErr);
   }
   return {};
 }
@@ -204,8 +205,8 @@ export function renameSnippet(id: string, nextTitle: string): void {
             localStorage.setItem(STORAGE_KEY_CUSTOM_SNIPPETS, JSON.stringify(updated));
           }
         }
-      } catch {
-        // Ignore storage write error
+      } catch (nonFatalErr) {
+        reportNonFatalError('pinnedSnippets', nonFatalErr);
       }
       delete overrides[id];
     }
@@ -219,8 +220,8 @@ export function renameSnippet(id: string, nextTitle: string): void {
 
   try {
     localStorage.setItem(STORAGE_KEY_SNIPPET_TITLE_OVERRIDES, JSON.stringify(overrides));
-  } catch {
-    // Ignore storage write error
+  } catch (nonFatalErr) {
+    reportNonFatalError('pinnedSnippets', nonFatalErr);
   }
   notifyPinnedSnippetsUpdated();
 }
@@ -249,8 +250,8 @@ export function getAllSnippets(): Snippet[] {
         return [...DEFAULT_SNIPPETS, ...parsed];
       }
     }
-  } catch {
-    // Fallback to built-in snippets on corrupt storage
+  } catch (nonFatalErr) {
+    reportNonFatalError('pinnedSnippets', nonFatalErr);
   }
   return [...DEFAULT_SNIPPETS];
 }
@@ -263,8 +264,8 @@ export function getPinnedSnippetIds(): string[] {
     if (Array.isArray(parsed)) {
       return parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
     }
-  } catch {
-    // Ignore storage parse error
+  } catch (nonFatalErr) {
+    reportNonFatalError('pinnedSnippets', nonFatalErr);
   }
   return [];
 }
@@ -279,8 +280,8 @@ export function setPinnedSnippetIds(ids: string[]): string[] {
   const deduped = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.trim().length > 0)));
   try {
     localStorage.setItem(STORAGE_KEY_PINNED_SNIPPET_IDS, JSON.stringify(deduped));
-  } catch {
-    // Ignore storage write error
+  } catch (nonFatalErr) {
+    reportNonFatalError('pinnedSnippets', nonFatalErr);
   }
   notifyPinnedSnippetsUpdated();
   return deduped;
@@ -334,8 +335,8 @@ export function isPinnedBarCollapsed(): boolean {
 export function setPinnedBarCollapsed(collapsed: boolean): void {
   try {
     localStorage.setItem(STORAGE_KEY_PINNED_BAR_COLLAPSED, collapsed ? 'true' : 'false');
-  } catch {
-    // Ignore storage write error
+  } catch (nonFatalErr) {
+    reportNonFatalError('pinnedSnippets', nonFatalErr);
   }
   notifyPinnedSnippetsUpdated();
 }

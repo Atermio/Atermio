@@ -6,6 +6,7 @@ import type { GhostCandidate, InlineTypoHint } from '../utils/commandCorrector';
 import { replDialectLabel } from '../utils/unifiedPty';
 import { useI18n } from '../utils/i18n';
 import { StreamPromptHelperBanners } from './StreamPromptHelperBanners';
+import { ignoreNonFatal } from '../utils/errorHandling';
 
 interface ActiveReplInfo {
   dialect: string;
@@ -209,7 +210,7 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
               onMouseDown={(ev) => ev.preventDefault()}
               onClick={(ev) => {
                 ev.stopPropagation();
-                invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(() => {});
+                invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(ignoreNonFatal('StreamCommandInputBar'));
               }}
               title={t('repl_cancel_buffer_tip')}
               className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer ${

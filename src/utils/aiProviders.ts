@@ -1,6 +1,7 @@
 import { AiConfig } from '../types';
 import { encryptSecret, decryptSecret } from './sessionStorage';
 import { ENC_V2_PREFIX, isVaultHydrated } from './vault';
+import { reportNonFatalError } from './errorHandling';
 
 export const STORAGE_KEY_AI_PROVIDER_PROFILES = 'aiterminal_ai_provider_profiles';
 export const AI_PROVIDER_PROFILES_UPDATED_EVENT = 'aiterminal_ai_provider_profiles_updated';
@@ -238,8 +239,8 @@ export function getSavedProviderProfiles(): Record<string, AiProviderProfile> {
       }
       return decrypted;
     }
-  } catch {
-    // Fallback to empty map on corrupt storage
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiProviders', nonFatalErr);
   }
   return {};
 }
@@ -256,8 +257,8 @@ export function saveAllProviderProfiles(profiles: Record<string, AiProviderProfi
             existingRawMap = parsed;
           }
         }
-      } catch {
-        // Ignore corrupt existing storage
+      } catch (nonFatalErr) {
+        reportNonFatalError('aiProviders', nonFatalErr);
       }
     }
     const encrypted: Record<string, AiProviderProfile> = {};
@@ -276,8 +277,8 @@ export function saveAllProviderProfiles(profiles: Record<string, AiProviderProfi
       };
     }
     localStorage.setItem(STORAGE_KEY_AI_PROVIDER_PROFILES, JSON.stringify(encrypted));
-  } catch {
-    // Ignore storage write error
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiProviders', nonFatalErr);
   }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(AI_PROVIDER_PROFILES_UPDATED_EVENT));

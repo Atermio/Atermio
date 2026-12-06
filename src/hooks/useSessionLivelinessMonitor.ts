@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { Session } from '../types';
 import type { useI18n } from '../utils/i18n';
+import { ignoreNonFatal } from '../utils/errorHandling';
 
 interface UseSessionLivelinessMonitorOptions {
   isActive: boolean;
@@ -89,7 +90,7 @@ export function useSessionLivelinessMonitor(opts: UseSessionLivelinessMonitorOpt
           updateDisconnectReason(reason);
           notifyTimeout(reason);
         })
-        .catch(() => {});
+        .catch(ignoreNonFatal('useSessionLivelinessMonitor'));
     }, 3000);
 
     return () => {

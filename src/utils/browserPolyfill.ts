@@ -5,13 +5,24 @@
  * can be tested without crashing on missing native Tauri internals.
  */
 
-if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
+interface TauriInternalsMock {
+  transformCallback: (cb: (data: unknown) => void, once?: boolean) => number;
+  unregisterCallback: (id: number) => void;
+  convertFileSrc: (filePath: string) => string;
+  invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+}
+
+const tauriWindow = typeof window !== 'undefined'
+  ? (window as Window & { __TAURI_INTERNALS__?: TauriInternalsMock })
+  : undefined;
+
+if (tauriWindow && !tauriWindow.__TAURI_INTERNALS__) {
   let callbackIdCounter = 1;
-  const callbacks = new Map<number, (data: any) => void>();
+  const callbacks = new Map<number, (data: unknown) => void>();
   const eventListeners = new Map<string, Set<number>>();
 
-  (window as any).__TAURI_INTERNALS__ = {
-    transformCallback(cb: (data: any) => void, _once = false) {
+  tauriWindow.__TAURI_INTERNALS__ = {
+    transformCallback(cb: (data: unknown) => void, _once = false) {
       const id = callbackIdCounter++;
       callbacks.set(id, cb);
       return id;
@@ -25,7 +36,8 @@ if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
       return filePath;
     },
 
-    async invoke(cmd: string, args: Record<string, any> = {}) {
+    async invoke(cmd: string, args: Record<string, unknown> = {}) {
+      const strArg = (key: string): string => (typeof args[key] === 'string' ? args[key] : '');
       switch (cmd) {
         case 'log_debug':
         case 'show_main_window':
@@ -41,16 +53,16 @@ if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
           return true;
 
         case 'check_ssh_session_is_switch':
-          return args?.sessionId?.includes('switch') || args?.sessionId?.includes('telnet') || false;
+          return strArg('sessionId').includes('switch') || strArg('sessionId').includes('telnet');
 
         case 'open_path_in_os':
           return {};
 
         case 'pick_local_save_path':
-          return 'C:/AITerminal/backups/' + (args?.defaultName || 'backup.aiterm');
+          return 'C:/AITerminal/backups/' + (strArg('defaultName') || 'backup.aiterm');
 
         case 'save_local_text_file':
-          return args?.path || 'C:/AITerminal/backups/backup.aiterm';
+          return strArg('path') || 'C:/AITerminal/backups/backup.aiterm';
 
         case 'read_local_text_file':
           return '{}';
@@ -65,7 +77,7 @@ if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
           return [];
 
         case 'get_tab_completions': {
-          const input = (args?.input || '').trim();
+          const input = strArg('input').trim();
           if (input.startsWith('sh')) {
             return { token: input, replace_start: 0, replace_end: input.length, candidates: ['show', 'shutdown'] };
           }
@@ -76,7 +88,7 @@ if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
         }
 
         case 'probe_switch_help': {
-          const raw = (args?.currentInput || '').trim();
+          const raw = strArg('currentInput').trim();
           if (raw.startsWith('di')) {
             return '  diagnostic-logfile  Diagnostic log file configuration\r\n  dir                 Display files and directories on the storage media\r\n  display             Display current system information';
           }
@@ -87,8 +99,8 @@ if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
         }
 
         case 'execute_session_command': {
-          const command = (args?.command || '').trim();
-          const executionId = args?.executionId || 'mock-exec';
+          const command = strArg('command').trim();
+          const executionId = strArg('executionId') || 'mock-exec';
 
           // Simulate streaming chunk emission for live view
           setTimeout(() => {
@@ -174,7 +186,11 @@ if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
 
   // Polyfill event listeners for Tauri `listen`
   const origAddEventListener = window.addEventListener;
-  window.addEventListener = function (type: string, listener: any, options?: any) {
+  window.addEventListener = function (
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions
+  ) {
     if (type.startsWith('tauri://') || type === 'command-output-chunk') {
       let set = eventListeners.get(type);
       if (!set) {

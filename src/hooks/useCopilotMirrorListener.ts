@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import type { RiskLevel, Session, StreamBlock } from '../types';
 import { appendSessionLog, isAutoLogEnabled } from '../utils/logging';
 import type { useI18n } from '../utils/i18n';
+import { ignoreNonFatal } from '../utils/errorHandling';
 
 interface CopilotMirrorPayload {
   step_id?: string;
@@ -96,7 +97,7 @@ export function useCopilotMirrorListener(opts: UseCopilotMirrorListenerOptions) 
           curName || curHost || sessionType,
           curHost,
           logText
-        ).catch(() => {});
+        ).catch(ignoreNonFatal('useCopilotMirrorListener'));
       }
 
       const blockId = `copilot-mirror-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -134,7 +135,7 @@ export function useCopilotMirrorListener(opts: UseCopilotMirrorListenerOptions) 
           unlisten = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('useCopilotMirrorListener'));
 
     return () => {
       disposed = true;

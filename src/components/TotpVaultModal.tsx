@@ -48,6 +48,7 @@ import {
   unlockVault,
 } from '../utils/vault';
 import { decodeQrFromImageBlob } from '../utils/totpDetector';
+import { getErrorMessage } from '../utils/errorHandling';
 
 interface TotpVaultModalProps {
   isOpen: boolean;
@@ -195,8 +196,8 @@ export const TotpVaultModal: React.FC<TotpVaultModalProps> = ({
               const drafts = await parseTotpUri(decodedText);
               setParsedDrafts(drafts);
               setBanner({ type: 'ok', msg: `${t('totp_qr_parsed')} (${drafts.length})` });
-            } catch (err: any) {
-              setBanner({ type: 'err', msg: String(err?.message || err) });
+            } catch (err: unknown) {
+              setBanner({ type: 'err', msg: getErrorMessage(err) });
             }
           }
           break;
@@ -244,8 +245,8 @@ export const TotpVaultModal: React.FC<TotpVaultModalProps> = ({
       setShowAddForm(false);
       await refreshAll();
       setBanner({ type: 'ok', msg: t('totp_saved_ok') });
-    } catch (err: any) {
-      setBanner({ type: 'err', msg: String(err?.message || err) });
+    } catch (err: unknown) {
+      setBanner({ type: 'err', msg: getErrorMessage(err) });
     }
   };
 
@@ -267,8 +268,8 @@ export const TotpVaultModal: React.FC<TotpVaultModalProps> = ({
         setFormPeriod(d.period);
       }
       setBanner({ type: 'ok', msg: `${t('totp_qr_parsed')} (${drafts.length})` });
-    } catch (err: any) {
-      setBanner({ type: 'err', msg: String(err?.message || err) });
+    } catch (err: unknown) {
+      setBanner({ type: 'err', msg: getErrorMessage(err) });
     }
   };
 
@@ -293,8 +294,8 @@ export const TotpVaultModal: React.FC<TotpVaultModalProps> = ({
       setShowAddForm(false);
       await refreshAll();
       setBanner({ type: 'ok', msg: t('totp_saved_ok') });
-    } catch (err: any) {
-      setBanner({ type: 'err', msg: String(err?.message || err) });
+    } catch (err: unknown) {
+      setBanner({ type: 'err', msg: getErrorMessage(err) });
     }
   };
 
@@ -320,8 +321,8 @@ export const TotpVaultModal: React.FC<TotpVaultModalProps> = ({
         setFormPeriod(d.period);
       }
       setBanner({ type: 'ok', msg: `${t('totp_qr_parsed')} (${drafts.length})` });
-    } catch (err: any) {
-      setBanner({ type: 'err', msg: String(err?.message || err) });
+    } catch (err: unknown) {
+      setBanner({ type: 'err', msg: getErrorMessage(err) });
     }
   };
 
@@ -347,8 +348,8 @@ export const TotpVaultModal: React.FC<TotpVaultModalProps> = ({
       setShowKeyForm(false);
       await refreshAll();
       setBanner({ type: 'ok', msg: t('vault_key_saved') });
-    } catch (err: any) {
-      setBanner({ type: 'err', msg: String(err?.message || err) });
+    } catch (err: unknown) {
+      setBanner({ type: 'err', msg: getErrorMessage(err) });
     }
   };
 
@@ -360,8 +361,8 @@ export const TotpVaultModal: React.FC<TotpVaultModalProps> = ({
       setUnlockPass('');
       await refreshAll();
       setBanner({ type: 'ok', msg: t('vault_unlocked_ok') });
-    } catch (err: any) {
-      setBanner({ type: 'err', msg: String(err?.message || err) });
+    } catch (err: unknown) {
+      setBanner({ type: 'err', msg: getErrorMessage(err) });
     }
   };
 
@@ -382,8 +383,8 @@ export const TotpVaultModal: React.FC<TotpVaultModalProps> = ({
       setConfirmMasterPass('');
       await refreshAll();
       setBanner({ type: 'ok', msg: t('vault_master_enabled_ok') });
-    } catch (err: any) {
-      setBanner({ type: 'err', msg: String(err?.message || err) });
+    } catch (err: unknown) {
+      setBanner({ type: 'err', msg: getErrorMessage(err) });
     }
   };
 

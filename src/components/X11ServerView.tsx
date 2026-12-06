@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Session, X11ServerStatus, X11WindowSummary } from '../types';
 import { useI18n } from '../utils/i18n';
+import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface X11WindowLayer {
   id: number;
@@ -153,7 +154,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
     }
     const timer = window.setTimeout(() => {
       lastRequestedSizeRef.current = { w: targetW, h: targetH };
-      invoke('x11_resize_screen', { width: targetW, height: targetH }).catch(() => {});
+      invoke('x11_resize_screen', { width: targetW, height: targetH }).catch(ignoreNonFatal('X11ServerView'));
     }, 100);
     return () => window.clearTimeout(timer);
   }, [status?.running, status?.mode, scaleMode, viewportSize.w, viewportSize.h]);
@@ -167,7 +168,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
       }
       onUpdateSessionStatus?.(st.running ? 'connected' : 'disconnected');
       return st;
-    } catch (err: any) {
+    } catch (err: unknown) {
       setErrorMsg(String(err));
       return null;
     }
@@ -187,9 +188,9 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
         setStatus(st);
         onUpdateSessionStatus?.(st.running ? 'connected' : 'disconnected');
         if (st.mode === 'embedded') {
-          invoke('x11_request_refresh').catch(() => {});
+          invoke('x11_request_refresh').catch(ignoreNonFatal('X11ServerView'));
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         setErrorMsg(String(err));
         onUpdateSessionStatus?.('error');
       }
@@ -204,7 +205,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
       setStatus(st);
       setHasReceivedFrame(false);
       onUpdateSessionStatus?.('disconnected');
-    } catch (err: any) {
+    } catch (err: unknown) {
       setErrorMsg(String(err));
     }
   };
@@ -225,7 +226,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
       if (!current?.running) {
         await handleStartServerRef.current(initialX11ModeRef.current || 'embedded');
       } else if (current.mode === 'embedded') {
-        invoke('x11_request_refresh').catch(() => {});
+        invoke('x11_request_refresh').catch(ignoreNonFatal('X11ServerView'));
       }
     })();
     return () => {
@@ -277,12 +278,12 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
             if (prev && 'close' in prev.img && typeof (prev.img as ImageBitmap).close === 'function') {
               try {
                 (prev.img as ImageBitmap).close();
-              } catch {}
+              } catch (nonFatalErr) { reportNonFatalError('X11ServerView', nonFatalErr); }
             }
             bitmapCache.set(winId, { b64, img: bmp });
             scheduleDraw();
           })
-          .catch(() => {})
+          .catch(ignoreNonFatal('X11ServerView'))
           .finally(finishNext);
       } else {
         const img = new Image();
@@ -401,7 +402,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
           if (old && 'close' in old.img && typeof (old.img as ImageBitmap).close === 'function') {
             try {
               (old.img as ImageBitmap).close();
-            } catch {}
+            } catch (nonFatalErr) { reportNonFatalError('X11ServerView', nonFatalErr); }
           }
           bitmapCache.delete(id);
           pendingLayerB64.delete(id);
@@ -451,7 +452,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
           unlisten = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('X11ServerView'));
 
     return () => {
       disposed = true;
@@ -494,7 +495,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
     }
     const { x, y } = mapCanvasCoordinates(e);
     const button = kind === 'move' ? 0 : mapMouseButton(e.button);
-    invoke('x11_pointer_event', { x, y, button, kind }).catch(() => {});
+    invoke('x11_pointer_event', { x, y, button, kind }).catch(ignoreNonFatal('X11ServerView'));
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -503,7 +504,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
     if (keysym !== null) {
       e.preventDefault();
       const modifiers = domKeyModifiersToX11Mask(e);
-      invoke('x11_key_event', { keysym, pressed: true, modifiers }).catch(() => {});
+      invoke('x11_key_event', { keysym, pressed: true, modifiers }).catch(ignoreNonFatal('X11ServerView'));
     }
   };
 
@@ -513,7 +514,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
     if (keysym !== null) {
       e.preventDefault();
       const modifiers = domKeyModifiersToX11Mask(e);
-      invoke('x11_key_event', { keysym, pressed: false, modifiers }).catch(() => {});
+      invoke('x11_key_event', { keysym, pressed: false, modifiers }).catch(ignoreNonFatal('X11ServerView'));
     }
   };
 
@@ -540,11 +541,11 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
         const button = dy < 0 ? 4 : 5;
         const ticks = Math.min(2, Math.max(1, Math.round(Math.abs(dy) / 90)));
         for (let i = 0; i < ticks; i++) {
-          invoke('x11_pointer_event', { x: lastX, y: lastY, button, kind: 'wheel' }).catch(() => {});
+          invoke('x11_pointer_event', { x: lastX, y: lastY, button, kind: 'wheel' }).catch(ignoreNonFatal('X11ServerView'));
         }
       } else if (dx !== 0) {
         const button = dx < 0 ? 6 : 7;
-        invoke('x11_pointer_event', { x: lastX, y: lastY, button, kind: 'wheel' }).catch(() => {});
+        invoke('x11_pointer_event', { x: lastX, y: lastY, button, kind: 'wheel' }).catch(ignoreNonFatal('X11ServerView'));
       }
     };
 
@@ -591,7 +592,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
         setSavedToast(t('screenshot_saved_toast', { path: savedPath }));
         setTimeout(() => setSavedToast(null), 3500);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setErrorMsg(String(err));
     }
   };
@@ -740,7 +741,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
             type="button"
             onClick={() => {
               refreshStatus();
-              invoke('x11_request_refresh').catch(() => {});
+              invoke('x11_request_refresh').catch(ignoreNonFatal('X11ServerView'));
             }}
             className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
             title={t('refresh')}
@@ -897,7 +898,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => invoke('x11_close_window', { windowId: win.id }).catch(() => {})}
+                    onClick={() => invoke('x11_close_window', { windowId: win.id }).catch(ignoreNonFatal('X11ServerView'))}
                     className="text-slate-400 hover:text-rose-400 transition-colors cursor-pointer"
                     title={t('x11_close_win_tip')}
                   >

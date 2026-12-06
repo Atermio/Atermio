@@ -130,7 +130,7 @@ export const DeployRunnerDrawer: React.FC<DeployRunnerDrawerProps> = ({
         session: toBackendSession(targetSession),
       });
       setProbe(res);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setProbeErr(String(err));
     } finally {
       setProbing(false);
@@ -154,7 +154,7 @@ export const DeployRunnerDrawer: React.FC<DeployRunnerDrawerProps> = ({
         remotePath: remoteTarget,
       });
       setOfflineRemotePath(remoteTarget);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setProbeErr(`Offline SFTP upload failed: ${String(err)}`);
     } finally {
       setUploadingBundle(false);
@@ -201,7 +201,7 @@ export const DeployRunnerDrawer: React.FC<DeployRunnerDrawerProps> = ({
         setAiHealOutput(null);
       }
       return ok;
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStepStates((prev) => ({
         ...prev,
         [stepId]: { status: 'error', output: String(err), exitCode: -1 },
@@ -224,7 +224,7 @@ export const DeployRunnerDrawer: React.FC<DeployRunnerDrawerProps> = ({
         exitCode: res.exit_code,
         durationMs: res.duration_ms,
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
       setVerifyState({ status: 'error', output: String(err), exitCode: -1 });
     }
   };
@@ -270,7 +270,7 @@ export const DeployRunnerDrawer: React.FC<DeployRunnerDrawerProps> = ({
         session: targetSession ? toBackendSession(targetSession) : null,
       });
       setAiHealFix(suggestion);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setAiHealOutput(String(err));
     } finally {
       setAiHealBusy(false);
@@ -285,7 +285,7 @@ export const DeployRunnerDrawer: React.FC<DeployRunnerDrawerProps> = ({
       setAiHealOutput(
         `[Exit ${res.exit_code}]\n${[res.stdout, res.stderr].filter(Boolean).join('\n').trim()}`
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       setAiHealOutput(String(err));
     } finally {
       setAiHealBusy(false);

@@ -1,6 +1,7 @@
 import { ApprovalMode, InboundMcpConfig, KbConfig, McpServerConfig, RiskLevel } from '../types';
 import { encryptSecret, decryptSecret } from './sessionStorage';
 import { ENC_V2_PREFIX, getCachedDecryptedSecret, isVaultHydrated } from './vault';
+import { reportNonFatalError } from './errorHandling';
 
 const STORAGE_KEY_KB_CONFIG = 'aiterminal_kb_config';
 const STORAGE_KEY_MCP_SERVERS = 'aiterminal_mcp_servers';
@@ -27,8 +28,8 @@ export function setGlobalApprovalMode(mode: ApprovalMode): void {
     window.dispatchEvent(
       new CustomEvent('aiterminal_approval_mode_changed', { detail: { mode } })
     );
-  } catch {
-    // Ignore storage quota errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiEcosystem', nonFatalErr);
   }
 }
 
@@ -71,8 +72,8 @@ export function getKbConfig(): KbConfig {
         };
       }
     }
-  } catch {
-    // Fallback to default knowledge base configuration
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiEcosystem', nonFatalErr);
   }
   return { ...DEFAULT_KB_CONFIG };
 }
@@ -87,8 +88,8 @@ export function saveKbConfig(config: KbConfig): void {
     };
     localStorage.setItem(STORAGE_KEY_KB_CONFIG, JSON.stringify(normalized));
     window.dispatchEvent(new CustomEvent('aiterminal_kb_updated'));
-  } catch {
-    // Ignore storage quota errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiEcosystem', nonFatalErr);
   }
 }
 
@@ -98,21 +99,24 @@ export function getSavedMcpServers(): McpServerConfig[] {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed.map((srv: any) => ({
-          id: String(srv.id || `mcp-${Date.now()}`),
-          name: String(srv.name || 'MCP Server'),
-          transport: srv.transport === 'http' ? 'http' : 'stdio',
-          command: typeof srv.command === 'string' ? srv.command : '',
-          args: Array.isArray(srv.args) ? srv.args.map(String) : [],
-          env: srv.env && typeof srv.env === 'object' ? srv.env : {},
-          url: typeof srv.url === 'string' ? srv.url : '',
-          headers: srv.headers && typeof srv.headers === 'object' ? srv.headers : {},
-          enabled: Boolean(srv.enabled),
-        }));
+        return parsed.map((rawSrv: unknown) => {
+          const srv = (rawSrv && typeof rawSrv === 'object' ? rawSrv : {}) as Record<string, unknown>;
+          return {
+            id: String(srv.id || `mcp-${Date.now()}`),
+            name: String(srv.name || 'MCP Server'),
+            transport: srv.transport === 'http' ? 'http' : 'stdio',
+            command: typeof srv.command === 'string' ? srv.command : '',
+            args: Array.isArray(srv.args) ? srv.args.map(String) : [],
+            env: srv.env && typeof srv.env === 'object' ? (srv.env as Record<string, string>) : {},
+            url: typeof srv.url === 'string' ? srv.url : '',
+            headers: srv.headers && typeof srv.headers === 'object' ? (srv.headers as Record<string, string>) : {},
+            enabled: Boolean(srv.enabled),
+          };
+        });
       }
     }
-  } catch {
-    // Fallback to empty MCP server list
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiEcosystem', nonFatalErr);
   }
   return [];
 }
@@ -121,8 +125,8 @@ export function saveMcpServers(servers: McpServerConfig[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_MCP_SERVERS, JSON.stringify(servers));
     window.dispatchEvent(new CustomEvent('aiterminal_mcp_updated'));
-  } catch {
-    // Ignore storage quota errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiEcosystem', nonFatalErr);
   }
 }
 
@@ -196,8 +200,8 @@ export function getInboundMcpConfig(): InboundMcpConfig {
         };
       }
     }
-  } catch {
-    // Fallback to default config
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiEcosystem', nonFatalErr);
   }
   const initial: InboundMcpConfig = {
     enabled: false,
@@ -225,8 +229,8 @@ export function saveInboundMcpConfig(config: InboundMcpConfig): void {
             storedToken = existingParsed.bearer_token;
           }
         }
-      } catch {
-        // Ignore corrupt existing storage
+      } catch (nonFatalErr) {
+        reportNonFatalError('aiEcosystem', nonFatalErr);
       }
     }
     localStorage.setItem(
@@ -236,7 +240,7 @@ export function saveInboundMcpConfig(config: InboundMcpConfig): void {
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('aiterminal_inbound_mcp_updated', { detail: config }));
     }
-  } catch {
-    // Ignore storage quota errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('aiEcosystem', nonFatalErr);
   }
 }

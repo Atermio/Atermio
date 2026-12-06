@@ -13,6 +13,7 @@ import {
 } from '../utils/ghostTemplates';
 import { getLocalizedSkillText } from '../utils/aiSkills';
 import { useI18n } from '../utils/i18n';
+import { reportNonFatalError } from '../utils/errorHandling';
 
 export interface FloatingPopoverPos {
   left: number;
@@ -169,8 +170,8 @@ export function useStreamAutocomplete(opts: UseStreamAutocompleteOptions) {
       try {
         localStorage.setItem('aiterminal_ghost_list_auto', next ? 'true' : 'false');
         window.dispatchEvent(new CustomEvent('aiterminal_ghost_list_auto_changed'));
-      } catch {
-        // Ignore storage quota errors
+      } catch (nonFatalErr) {
+        reportNonFatalError('useStreamAutocomplete', nonFatalErr);
       }
       if (!next) {
         setGhostListManualOpen(false);

@@ -1,3 +1,4 @@
+import { reportNonFatalError } from './errorHandling';
 /**
  * Smart REPL Blocks frontend helpers: per-dialect statement history, dialect keyword completion,
  * secret filtering for persisted history, and key-token parsing for Canvas AI Dock key suggestions.
@@ -40,8 +41,8 @@ export function recordReplHistory(dialect: string, statement: string): string[] 
   const trimmed = next.length > MAX_REPL_HISTORY ? next.slice(next.length - MAX_REPL_HISTORY) : next;
   try {
     localStorage.setItem(historyKey(dialect), JSON.stringify(trimmed));
-  } catch {
-    // Ignore storage quota errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('replSession', nonFatalErr);
   }
   return trimmed;
 }

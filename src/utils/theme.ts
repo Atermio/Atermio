@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { reportNonFatalError } from './errorHandling';
 
 export type ThemeId =
   | 'cyber'
@@ -365,8 +366,8 @@ let currentThemeId: ThemeId = (() => {
     if (typeof localStorage !== 'undefined') {
       return (localStorage.getItem('aiterminal_theme') as ThemeId) || 'cyber';
     }
-  } catch {
-    // Ignore storage read errors in restricted or headless environments
+  } catch (nonFatalErr) {
+    reportNonFatalError('theme', nonFatalErr);
   }
   return 'cyber';
 })();
@@ -400,8 +401,8 @@ export function setTheme(themeId: ThemeId) {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('aiterminal_theme', themeId);
     }
-  } catch {
-    // Ignore storage write errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('theme', nonFatalErr);
   }
   const theme = getActiveTheme();
   applyThemeToDom(theme);

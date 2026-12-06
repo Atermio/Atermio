@@ -9,16 +9,19 @@ export function getSavedJumpServers(): JumpServerConfig[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.map((item: any) => ({
-      id: String(item.id || `jms-${Date.now()}`),
-      name: String(item.name || 'JumpServer'),
-      baseUrl: String(item.baseUrl || ''),
-      token: item.token ? decryptSecret(item.token) : '',
-      orgId: typeof item.orgId === 'string' ? item.orgId : '',
-      sshGatewayHost: typeof item.sshGatewayHost === 'string' ? item.sshGatewayHost : '',
-      sshGatewayPort: typeof item.sshGatewayPort === 'number' ? item.sshGatewayPort : 2222,
-      insecureTls: Boolean(item.insecureTls),
-    }));
+    return parsed.map((rawItem: unknown) => {
+      const item = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>;
+      return {
+        id: String(item.id || `jms-${Date.now()}`),
+        name: String(item.name || 'JumpServer'),
+        baseUrl: String(item.baseUrl || ''),
+        token: typeof item.token === 'string' && item.token ? decryptSecret(item.token) : '',
+        orgId: typeof item.orgId === 'string' ? item.orgId : '',
+        sshGatewayHost: typeof item.sshGatewayHost === 'string' ? item.sshGatewayHost : '',
+        sshGatewayPort: typeof item.sshGatewayPort === 'number' ? item.sshGatewayPort : 2222,
+        insecureTls: Boolean(item.insecureTls),
+      };
+    });
   } catch {
     return [];
   }

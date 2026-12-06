@@ -32,6 +32,7 @@ import { Session, AiConfig, AiSuggestion, AiAttachment } from '../types';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
+import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface RemoteDesktopViewProps {
   session: Session;
@@ -381,7 +382,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         sessionId: session.id,
         width: targetW,
         height: targetH,
-      }).catch(() => {});
+      }).catch(ignoreNonFatal('RemoteDesktopView'));
     }, 180);
     return () => window.clearTimeout(timer);
   }, [session.id, session.type, vncConnected, vncSupportsResize, vncScaleMode, vncViewportSize.w, vncViewportSize.h, vncInfo?.width, vncInfo?.height]);
@@ -519,8 +520,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         fbCtx.fillRect(0, 0, initRes.width, initRes.height);
       }
       scheduleVncBlit(true);
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       if (handleTunnelAuthError(msg, 'vnc')) {
         setVncConnected(false);
         return;
@@ -659,8 +660,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           }
           scheduleVncBlitRef.current(fbResized || resized);
         } while (needsAnotherPull && !disposed);
-      } catch {
-        // Ignore pull error on disconnect
+      } catch (nonFatalErr) {
+        reportNonFatalError('RemoteDesktopView', nonFatalErr);
       } finally {
         pulling = false;
       }
@@ -684,7 +685,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         }),
         listen<string>(`vnc-clipboard-${session.id}`, (ev) => {
           if (disposed || !ev.payload) return;
-          navigator.clipboard?.writeText(ev.payload).catch(() => {});
+          navigator.clipboard?.writeText(ev.payload).catch(ignoreNonFatal('RemoteDesktopView'));
         }),
         listen<string>(`vnc-closed-${session.id}`, (ev) => {
           if (disposed) return;
@@ -728,7 +729,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         moveRafRef.current = null;
       }
       unlisteners.forEach((u) => u());
-      invoke('disconnect_vnc_session', { sessionId: session.id }).catch(() => {});
+      invoke('disconnect_vnc_session', { sessionId: session.id }).catch(ignoreNonFatal('RemoteDesktopView'));
     };
   }, [session.id, session.type, session.connectNonce]);
 
@@ -741,8 +742,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     try {
       const clients = await invoke<DetectedClients>('detect_graphical_protocol_clients');
       setDetectedClients(clients);
-    } catch {
-      // Ignore client scan errors
+    } catch (nonFatalErr) {
+      reportNonFatalError('RemoteDesktopView', nonFatalErr);
     }
 
     const effectiveTunnelPassword =
@@ -776,8 +777,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         setTunnelNeedsPassword(false);
         onStatusRef.current?.(activeExternalClient ? 'connected' : 'disconnected');
       }
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       if (handleTunnelAuthError(msg, 'probe')) {
         setProbeResult(null);
         return;
@@ -867,8 +868,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       // Connect() is asynchronous; keep 'connecting' until MsTscAx.Connected reports 1
       setRdpEmbeddedState('connecting');
       onStatusRef.current?.('connecting');
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       if (msg.includes('EMBEDDED_RDP_UNSUPPORTED')) {
         // Cross-platform graceful fallback on macOS/Linux -> launch native external client
         setRdpRuntimeMode('external');
@@ -903,7 +904,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   ]);
 
   const handleDisconnectEmbeddedRdp = useCallback(async () => {
-    await invoke('disconnect_embedded_rdp', { sessionId: session.id }).catch(() => {});
+    await invoke('disconnect_embedded_rdp', { sessionId: session.id }).catch(ignoreNonFatal('RemoteDesktopView'));
     setRdpEmbeddedState('disconnected');
     setRdpEmbeddedEngine(null);
     onStatusRef.current?.('disconnected');
@@ -946,7 +947,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       return () => {
         cancelled = true;
         cancelAnimationFrame(rafId);
-        invoke('disconnect_embedded_rdp', { sessionId: session.id }).catch(() => {});
+        invoke('disconnect_embedded_rdp', { sessionId: session.id }).catch(ignoreNonFatal('RemoteDesktopView'));
       };
     }
     if (rdpRuntimeMode === 'external') {
@@ -1003,7 +1004,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         visible,
         applyDisplay,
         forceDisplay,
-      }).catch(() => {});
+      }).catch(ignoreNonFatal('RemoteDesktopView'));
     };
 
     const syncBounds = () => {
@@ -1053,7 +1054,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       visible,
       applyDisplay: true,
       forceDisplay: true,
-    }).catch(() => {});
+    }).catch(ignoreNonFatal('RemoteDesktopView'));
   }, [session.id, session.type, rdpRuntimeMode, isActive, isModalObscured, rdpSaveDialogOpen, rdpEmbeddedState, measureRdpBounds]);
 
   const handleRdpScreenshot = useCallback(async () => {
@@ -1083,7 +1084,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       } finally {
         setRdpSaveDialogOpen(false);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setRdpEmbeddedError(String(err));
     } finally {
       setRdpCapturing(false);
@@ -1117,7 +1118,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           })
         );
       }, 120);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setRdpEmbeddedError(String(err));
     } finally {
       setRdpCapturing(false);
@@ -1153,10 +1154,10 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             sessionId: session.id,
             bounds: { x: 0, y: 0, width: 0, height: 0 },
             visible: false,
-          }).catch(() => {});
+          }).catch(ignoreNonFatal('RemoteDesktopView'));
         }
-      } catch {
-        // Ignore poll error
+      } catch (nonFatalErr) {
+        reportNonFatalError('RemoteDesktopView', nonFatalErr);
       }
     }, 800);
     return () => clearInterval(timer);
@@ -1174,8 +1175,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         if (aliveClient) {
           onStatusRef.current?.('connected');
         }
-      } catch {
-        // Ignore poll error
+      } catch (nonFatalErr) {
+        reportNonFatalError('RemoteDesktopView', nonFatalErr);
       }
     }, 1500);
     return () => clearInterval(timer);
@@ -1210,7 +1211,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       buttonMask: pending.mask,
       x: pending.x,
       y: pending.y,
-    }).catch(() => {});
+    }).catch(ignoreNonFatal('RemoteDesktopView'));
   }, [session.id]);
 
   // Safety cleanup if mouse button is released outside canvas during fast window drag
@@ -1231,7 +1232,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           buttonMask: 0,
           x: coords.x,
           y: coords.y,
-        }).catch(() => {});
+        }).catch(ignoreNonFatal('RemoteDesktopView'));
       }
     };
     window.addEventListener('mouseup', onWinMouseUp);
@@ -1252,7 +1253,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       buttonMask: buttonMaskRef.current,
       x: coords.x,
       y: coords.y,
-    }).catch(() => {});
+    }).catch(ignoreNonFatal('RemoteDesktopView'));
   };
 
   const handleVncMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -1268,7 +1269,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       buttonMask: buttonMaskRef.current,
       x: coords.x,
       y: coords.y,
-    }).catch(() => {});
+    }).catch(ignoreNonFatal('RemoteDesktopView'));
   };
 
   const handleVncMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -1289,7 +1290,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           buttonMask: p.mask,
           x: p.x,
           y: p.y,
-        }).catch(() => {});
+        }).catch(ignoreNonFatal('RemoteDesktopView'));
       });
     }
   };
@@ -1305,13 +1306,13 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       buttonMask: downMask,
       x: coords.x,
       y: coords.y,
-    }).catch(() => {});
+    }).catch(ignoreNonFatal('RemoteDesktopView'));
     invoke('vnc_pointer_event', {
       sessionId: session.id,
       buttonMask: buttonMaskRef.current,
       x: coords.x,
       y: coords.y,
-    }).catch(() => {});
+    }).catch(ignoreNonFatal('RemoteDesktopView'));
   };
 
   const handleVncKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
@@ -1320,7 +1321,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     e.stopPropagation();
     const sym = domKeyToX11Keysym(e);
     if (sym !== null) {
-      invoke('vnc_key_event', { sessionId: session.id, down: true, keysym: sym }).catch(() => {});
+      invoke('vnc_key_event', { sessionId: session.id, down: true, keysym: sym }).catch(ignoreNonFatal('RemoteDesktopView'));
     }
   };
 
@@ -1330,7 +1331,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     e.stopPropagation();
     const sym = domKeyToX11Keysym(e);
     if (sym !== null) {
-      invoke('vnc_key_event', { sessionId: session.id, down: false, keysym: sym }).catch(() => {});
+      invoke('vnc_key_event', { sessionId: session.id, down: false, keysym: sym }).catch(ignoreNonFatal('RemoteDesktopView'));
     }
   };
 
@@ -1338,10 +1339,10 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     if (!vncConnected || vncViewOnly) return;
     const keys = [0xffe3, 0xffe9, 0xffff]; // Control_L, Alt_L, Delete
     for (const k of keys) {
-      await invoke('vnc_key_event', { sessionId: session.id, down: true, keysym: k }).catch(() => {});
+      await invoke('vnc_key_event', { sessionId: session.id, down: true, keysym: k }).catch(ignoreNonFatal('RemoteDesktopView'));
     }
     for (const k of [...keys].reverse()) {
-      await invoke('vnc_key_event', { sessionId: session.id, down: false, keysym: k }).catch(() => {});
+      await invoke('vnc_key_event', { sessionId: session.id, down: false, keysym: k }).catch(ignoreNonFatal('RemoteDesktopView'));
     }
   };
 
@@ -1353,8 +1354,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         setClipboardBanner(t('vnc_clipboard_sent'));
         setTimeout(() => setClipboardBanner(null), 2000);
       }
-    } catch {
-      // Clipboard read denied
+    } catch (nonFatalErr) {
+      reportNonFatalError('RemoteDesktopView', nonFatalErr);
     }
   };
 
@@ -1374,7 +1375,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         setClipboardBanner(t('screenshot_saved_toast', { path: savedPath }));
         setTimeout(() => setClipboardBanner(null), 3500);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setVncError(String(err));
     }
   };
@@ -1432,8 +1433,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       setWsBridge(res);
       setTunnelNeedsPassword(false);
       onStatusRef.current?.('connected');
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       if (handleTunnelAuthError(msg, 'ws_bridge')) {
         return;
       }
@@ -1444,13 +1445,13 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   };
 
   const handleStopWsBridge = async () => {
-    await invoke('stop_ws_tcp_bridge', { sessionId: session.id }).catch(() => {});
+    await invoke('stop_ws_tcp_bridge', { sessionId: session.id }).catch(ignoreNonFatal('RemoteDesktopView'));
     setWsBridge(null);
   };
 
   useEffect(() => {
     return () => {
-      invoke('stop_ws_tcp_bridge', { sessionId: session.id }).catch(() => {});
+      invoke('stop_ws_tcp_bridge', { sessionId: session.id }).catch(ignoreNonFatal('RemoteDesktopView'));
     };
   }, [session.id]);
 
@@ -1481,8 +1482,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       setActiveExternalClient(res.client_used);
       setTunnelNeedsPassword(false);
       onStatusRef.current?.('connected');
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       if (handleTunnelAuthError(msg, 'rdp_external')) {
         return;
       }
@@ -1521,8 +1522,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-    } catch {
-      // Ignore export error
+    } catch (nonFatalErr) {
+      reportNonFatalError('RemoteDesktopView', nonFatalErr);
     }
   };
 
@@ -1548,7 +1549,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         if (parsed.proxy) setSpiceProxy(parsed.proxy);
         setVvNotice(t('spice_vv_imported'));
         setTimeout(() => setVvNotice(null), 3500);
-      } catch (err: any) {
+      } catch (err: unknown) {
         setLaunchError(typeof err === 'string' ? err : String(err));
       }
     };
@@ -1585,8 +1586,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       setActiveExternalClient(res.client_used);
       setTunnelNeedsPassword(false);
       onStatusRef.current?.('connected');
-    } catch (err: any) {
-      const msg = typeof err === 'string' ? err : err?.message || String(err);
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err);
       if (handleTunnelAuthError(msg, 'spice_external')) {
         return;
       }
@@ -1650,13 +1651,13 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-    } catch {
-      // Ignore
+    } catch (nonFatalErr) {
+      reportNonFatalError('RemoteDesktopView', nonFatalErr);
     }
   };
 
   const handleDisconnectExternal = async () => {
-    await invoke('disconnect_graphical_session', { sessionId: session.id }).catch(() => {});
+    await invoke('disconnect_graphical_session', { sessionId: session.id }).catch(ignoreNonFatal('RemoteDesktopView'));
     setActiveExternalClient(null);
     onStatusRef.current?.('disconnected');
   };
@@ -1692,7 +1693,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         mcpServers: getSavedMcpServers(),
       });
       setAiAdvice(sug);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setLaunchError(typeof err === 'string' ? err : String(err));
     } finally {
       setAiDiagnosing(false);
@@ -1820,7 +1821,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
 
             <button
               type="button"
-              onClick={() => invoke('vnc_request_refresh', { sessionId: session.id }).catch(() => {})}
+              onClick={() => invoke('vnc_request_refresh', { sessionId: session.id }).catch(ignoreNonFatal('RemoteDesktopView'))}
               disabled={!vncConnected}
               className="p-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 cursor-pointer"
               title={t('vnc_refresh_screen')}

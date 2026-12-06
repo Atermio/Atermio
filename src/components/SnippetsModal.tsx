@@ -31,7 +31,7 @@ import {
   PinOff,
   Pencil,
 } from 'lucide-react';
-import { useI18n } from '../utils/i18n';
+import { useI18n, type I18nKey } from '../utils/i18n';
 import {
   DEFAULT_SNIPPETS,
   getAllSnippets,
@@ -319,7 +319,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     setSyncingPackId(preset.id);
     setPackBanner(null);
     try {
-      const displayName = t(preset.nameKey as any);
+      const displayName = t(preset.nameKey as I18nKey);
       const { pack } = await syncOnlinePresetPack(preset, displayName);
       setGhostPacks(getGhostCommandPacks());
       setPackBanner({
@@ -728,7 +728,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-xs font-semibold text-slate-100">
-                              {t(preset.nameKey as any)}
+                              {t(preset.nameKey as I18nKey)}
                             </span>
                             <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 border border-slate-700/80 font-mono">
                               {targetBadgeLabel(preset.target)}
@@ -743,7 +743,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
                             )}
                           </div>
                           <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
-                            {t(preset.descKey as any)}
+                            {t(preset.descKey as I18nKey)}
                           </p>
                         </div>
                         <button

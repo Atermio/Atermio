@@ -9,6 +9,7 @@ import { TerminalView } from './components/TerminalView';
 import { UnifiedCommandBar } from './components/UnifiedCommandBar';
 import { PinnedSnippetsBar } from './components/PinnedSnippetsBar';
 import type { PaneContextSnapshot } from './components/AiCopilotDrawer';
+import { ignoreNonFatal, reportNonFatalError } from './utils/errorHandling';
 
 // Lazy-load secondary modals & drawers on first open to cut cold-start bundle parsing time
 const SessionManagerModal = lazy(() =>
@@ -249,7 +250,7 @@ export function App() {
       setAiConfig(loadAiConfigFromStorage());
       const mcpCfg = getInboundMcpConfig();
       if (mcpCfg.enabled && (!mcpCfg.require_auth || mcpCfg.bearer_token.trim().length > 0)) {
-        invoke('configure_inbound_mcp_server', { config: mcpCfg }).catch(() => {});
+        invoke('configure_inbound_mcp_server', { config: mcpCfg }).catch(ignoreNonFatal('App'));
         scheduleMcpSnapshotSyncRef.current?.();
       }
     };
@@ -308,7 +309,7 @@ export function App() {
           handleExternalBastionLaunch(req);
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('App'));
 
     listen<ExternalLaunchRequest>('bastion-external-launch', (event) => {
       if (!disposed && event.payload) {
@@ -322,7 +323,7 @@ export function App() {
           unlisten = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('App'));
 
     return () => {
       disposed = true;
@@ -432,7 +433,7 @@ export function App() {
     try {
       const v = Number(localStorage.getItem(key));
       if (Number.isFinite(v) && v >= 15 && v <= 85) return v;
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
     return fallback;
   };
 
@@ -489,9 +490,9 @@ export function App() {
 
   // Splash transition: show splash on ready, smoothly fade out
   useEffect(() => {
-    invoke('log_debug', { msg: '[FRONTEND STARTUP] App component mounted successfully!' }).catch(() => {});
+    invoke('log_debug', { msg: '[FRONTEND STARTUP] App component mounted successfully!' }).catch(ignoreNonFatal('App'));
     // Ensure main window visibility
-    invoke('show_main_window').catch(() => {});
+    invoke('show_main_window').catch(ignoreNonFatal('App'));
 
     const timer = setTimeout(() => {
       const splash = document.getElementById('splash-screen');
@@ -583,7 +584,7 @@ export function App() {
   useEffect(() => {
     const cfg = getInboundMcpConfig();
     if (cfg.enabled && (!cfg.require_auth || cfg.bearer_token.trim().length > 0)) {
-      invoke('configure_inbound_mcp_server', { config: cfg }).catch(() => {});
+      invoke('configure_inbound_mcp_server', { config: cfg }).catch(ignoreNonFatal('App'));
     }
 
     let disposed = false;
@@ -606,7 +607,7 @@ export function App() {
           unlisten = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('App'));
 
     // Ensure MCP / Copilot executions targeting an unopened saved session still write to its session log
     // and surface a non-intrusive on-screen activity toast for operator transparency.
@@ -640,7 +641,7 @@ export function App() {
           savedTarget.name || savedTarget.host || savedTarget.type,
           savedTarget.host,
           logText
-        ).catch(() => {});
+        ).catch(ignoreNonFatal('App'));
       }
       if (isMcpOrigin) {
         const clientMatch = p.explanation?.match(/^\[MCP:\s*([^\]]+)\]/);
@@ -682,7 +683,7 @@ export function App() {
           unlistenMirrorLog = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('App'));
 
     return () => {
       disposed = true;
@@ -711,7 +712,7 @@ export function App() {
         key_path: s.keyPath || null,
         managed_key_id: s.managedKeyId || null,
         totp_entry_id: s.totpEntryId || null,
-        passphrase: (s as any).passphrase || null,
+        passphrase: s.passphrase || null,
         jump_host: s.jumpHost || null,
         proxy_command: s.proxyCommand || null,
         serial_port: s.serialPort || null,
@@ -723,7 +724,7 @@ export function App() {
         ssh_algorithms: s.sshAlgorithms || 'legacy',
         encoding: s.encoding || null,
         x11_forwarding: Boolean(s.x11Forwarding),
-        device_type: (s as any).deviceType || null,
+        device_type: s.deviceType || null,
       });
 
       const isCliSessionType = (t: string) =>
@@ -757,7 +758,7 @@ export function App() {
           kb_sources: kbCfg.sources,
           kb_enabled: kbCfg.enabled,
         },
-      }).catch(() => {});
+      }).catch(ignoreNonFatal('App'));
     };
 
     scheduleMcpSnapshotSyncRef.current = () => {
@@ -1034,7 +1035,7 @@ export function App() {
     const targetEl = e.currentTarget;
     try {
       targetEl.setPointerCapture(e.pointerId);
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
 
     const isColHandle =
       handle === 'mainCol' || handle === 'topCol' || handle === 'bottomCol';
@@ -1133,7 +1134,7 @@ export function App() {
       window.removeEventListener('pointercancel', onUp);
       try {
         targetEl.releasePointerCapture(e.pointerId);
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       try {
@@ -1144,7 +1145,7 @@ export function App() {
         localStorage.setItem('aiterminal_split_left_row', String(curLeftRow));
         localStorage.setItem('aiterminal_split_right_row', String(curRightRow));
         localStorage.setItem('aiterminal_split_grid_axis', effectiveAxis);
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
       window.dispatchEvent(new Event('resize'));
     };
 
@@ -1191,7 +1192,7 @@ export function App() {
           localStorage.setItem('aiterminal_split_right_row', '50');
           break;
       }
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
     setTimeout(() => window.dispatchEvent(new Event('resize')), 20);
   };
 
@@ -1314,7 +1315,7 @@ export function App() {
           unlisten = fn;
         }
       })
-      .catch(() => {});
+      .catch(ignoreNonFatal('App'));
     return () => {
       disposed = true;
       unlisten?.();
@@ -1359,8 +1360,8 @@ export function App() {
           maxAgentSteps: parsed.maxAgentSteps || 8,
         };
       }
-    } catch {
-      // ignore
+    } catch (nonFatalErr) {
+      reportNonFatalError('App', nonFatalErr);
     }
     return {
       enabled: true,
@@ -1394,8 +1395,8 @@ export function App() {
         'aiterminal_ai_config',
         JSON.stringify({ ...enriched, apiKey: persistedApiKey })
       );
-    } catch {
-      // ignore
+    } catch (nonFatalErr) {
+      reportNonFatalError('App', nonFatalErr);
     }
     upsertProviderProfile({
       providerId: resolvedPid,
@@ -1511,7 +1512,7 @@ export function App() {
     invoke('stop_session_monitor', { sessionId: id }).catch((err) => {
       console.warn('Failed to stop monitor child process:', err);
     });
-    invoke('disconnect_embedded_rdp', { sessionId: id }).catch(() => {});
+    invoke('disconnect_embedded_rdp', { sessionId: id }).catch(ignoreNonFatal('App'));
 
     // Requirement: when the active session ends while FTP/SFTP is open, automatically fall back to Session Management
     if (isFileManagerOpen && (activeSessionId === id || activeSessions.length <= 1)) {
@@ -1555,7 +1556,7 @@ export function App() {
     activeSessions.forEach((s) => {
       if (s.id !== keepId) {
         delete paneTextMapRef.current[s.id];
-        invoke('stop_session_monitor', { sessionId: s.id }).catch(() => {});
+        invoke('stop_session_monitor', { sessionId: s.id }).catch(ignoreNonFatal('App'));
       }
     });
     setPaneTextMap((prev) => {
@@ -1581,7 +1582,7 @@ export function App() {
       fallbackFileManagerToSessionTree();
     }
     toRemove.forEach((s) => {
-      invoke('stop_session_monitor', { sessionId: s.id }).catch(() => {});
+      invoke('stop_session_monitor', { sessionId: s.id }).catch(ignoreNonFatal('App'));
     });
     setActiveSessions(kept);
     if (!kept.some((s) => s.id === activeSessionId)) {
@@ -1698,7 +1699,7 @@ export function App() {
     setTabWidthMode(mode);
     try {
       localStorage.setItem('aiterminal_tab_width_mode', mode);
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
   };
 
   // Localized session display name calculation
@@ -1734,7 +1735,7 @@ export function App() {
     const capturedEl = e.currentTarget;
     try {
       capturedEl.setPointerCapture(e.pointerId);
-    } catch {}
+    } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
 
     const startX = e.clientX;
     const startY = e.clientY;
@@ -1839,7 +1840,7 @@ export function App() {
 
       try {
         capturedEl.releasePointerCapture(e.pointerId);
-      } catch {}
+      } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
 
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
@@ -4044,7 +4045,7 @@ export function App() {
                 const info = tabContextMenu.session.type === 'local'
                   ? 'Local Terminal'
                   : `${tabContextMenu.session.user || 'root'}@${tabContextMenu.session.host || '127.0.0.1'}:${tabContextMenu.session.port || 22}`;
-                navigator.clipboard.writeText(info).catch(() => {});
+                navigator.clipboard.writeText(info).catch(ignoreNonFatal('App'));
                 setTabContextMenu(null);
               }}
               className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
@@ -4257,7 +4258,7 @@ export function App() {
                     invoke('resolve_mcp_inbound_approval', {
                       requestId: req.request_id,
                       approved: false,
-                    }).catch(() => {});
+                    }).catch(ignoreNonFatal('App'));
                     setMcpInboundApprovals((prev) =>
                       prev.filter((item) => item.request_id !== req.request_id)
                     );
@@ -4272,7 +4273,7 @@ export function App() {
                     invoke('resolve_mcp_inbound_approval', {
                       requestId: req.request_id,
                       approved: true,
-                    }).catch(() => {});
+                    }).catch(ignoreNonFatal('App'));
                     setMcpInboundApprovals((prev) =>
                       prev.filter((item) => item.request_id !== req.request_id)
                     );
@@ -4304,11 +4305,11 @@ export function App() {
         onClose={() => setIsTotpVaultOpen(false)}
         onSendCodeToActiveTerminal={(code) => {
           const ptyId = `native-pty-${activeSessionId}`;
-          invoke('suppress_recording_secret', { sessionId: activeSessionId, durationMs: 900 }).catch(() => {});
+          invoke('suppress_recording_secret', { sessionId: activeSessionId, durationMs: 900 }).catch(ignoreNonFatal('App'));
           // Prefer Unified Real PTY (Smart/Modern mode) before falling back to Native/legacy PTY
           invoke('unified_pty_write_stdin', { sessionId: activeSessionId, data: `${code}\r` }).catch(() => {
             invoke('write_pty', { id: ptyId, data: `${code}\r` }).catch(() => {
-              invoke('write_pty', { id: activeSessionId, data: `${code}\r` }).catch(() => {});
+              invoke('write_pty', { id: activeSessionId, data: `${code}\r` }).catch(ignoreNonFatal('App'));
             });
           });
         }}

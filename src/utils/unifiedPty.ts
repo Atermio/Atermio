@@ -1,3 +1,4 @@
+import { reportNonFatalError } from './errorHandling';
 /**
  * TypeScript protocol DTOs for the Unified Real PTY + Shell Integration execution engine.
  *
@@ -217,8 +218,8 @@ export function setHostViewPreference(hostKey: string, mode: HostViewPreference)
     const map = parsed && typeof parsed === 'object' ? parsed : {};
     map[hostKey] = mode;
     localStorage.setItem(STORAGE_KEY_HOST_VIEW_PREFS, JSON.stringify(map));
-  } catch {
-    // Ignore storage quota / privacy mode errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('unifiedPty', nonFatalErr);
   }
 }
 
@@ -246,8 +247,8 @@ export function setReplCanvasPreference(programKey: string, preferCanvas: boolea
   const next = Array.from(current);
   try {
     localStorage.setItem(STORAGE_KEY_REPL_VIEW_PREFS, JSON.stringify({ canvasPrograms: next }));
-  } catch {
-    // Ignore storage quota / privacy mode errors
+  } catch (nonFatalErr) {
+    reportNonFatalError('unifiedPty', nonFatalErr);
   }
   return next;
 }

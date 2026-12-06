@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AiSuggestion, ApprovalMode } from '../types';
 import { Bot, Check, Copy, Edit3, X, RotateCw, AlertTriangle, ShieldAlert, Wrench, Sparkles, BookOpen } from 'lucide-react';
-import { useI18n } from '../utils/i18n';
+import { useI18n, type I18nKey } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { highlightShellCommand } from '../utils/codeHighlighter';
 
@@ -218,7 +218,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
             </div>
             <div className="space-y-1">
               {suggestion.tool_steps.map((step, idx) => {
-                const i18nKey = `ai_tool_name_${step.tool_name}` as any;
+                const i18nKey = `ai_tool_name_${step.tool_name}` as I18nKey;
                 const translated = t(i18nKey);
                 const label =
                   translated && translated !== i18nKey ? translated : step.tool_name;
