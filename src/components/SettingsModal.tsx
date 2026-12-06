@@ -30,7 +30,6 @@ import {
   FileText,
   FolderOpen,
   Palette,
-  Languages,
   ShieldCheck,
   ArrowUpCircle,
   RotateCcw,
@@ -43,10 +42,13 @@ import {
   BookOpen,
   Server,
   Search,
-  Cloud,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
-import { useTheme } from '../utils/theme';
+import {
+  SettingsAppearanceTab,
+  SettingsUpdaterTab,
+} from './settings/SettingsAppearanceAndUpdaterTabs';
+import { SettingsBackupStorageTab } from './settings/SettingsBackupStorageTab';
 import {
   getSavedAiSkills,
   saveAiSkills,
@@ -137,8 +139,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenUpdater,
   onOpenLogs,
 }) => {
-  const { lang, setLanguage, t } = useI18n();
-  const { theme, setTheme, allThemes } = useTheme();
+  const { lang, t } = useI18n();
 
   const [formData, setFormData] = useState<AiConfig>({ ...config });
   const [activeProviderId, setActiveProviderId] = useState<string>(() => resolveProviderId(config));
@@ -2978,405 +2979,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
 
           {/* ==================== Tab 5: Theme & Language ==================== */}
-          {activeTab === 'appearance' && (
-            <div className="space-y-4 animate-in fade-in-50 duration-150">
-              {/* UI Language Switcher */}
-              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
-                <div className="space-y-0.5">
-                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                    <Languages className="w-4 h-4 text-indigo-400" />
-                    <span>{t('lang_switch')}</span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    {t('settings_lang_desc')}
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setLanguage('zh-CN')}
-                    className={`p-3 rounded-lg border text-left transition-all cursor-pointer ${
-                      lang === 'zh-CN'
-                        ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
-                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-slate-200">简体中文 (zh-CN)</span>
-                      {lang === 'zh-CN' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
-                    </div>
-                    <p className="text-[10px] text-slate-400 mt-1">{t('settings_lang_zh_desc')}</p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setLanguage('en-US')}
-                    className={`p-3 rounded-lg border text-left transition-all cursor-pointer ${
-                      lang === 'en-US'
-                        ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
-                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-slate-200">English (en-US)</span>
-                      {lang === 'en-US' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
-                    </div>
-                    <p className="text-[10px] text-slate-400 mt-1">{t('settings_lang_en_desc')}</p>
-                  </button>
-                </div>
-              </div>
-
-              {/* Theme Switcher */}
-              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
-                <div className="space-y-0.5">
-                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                    <Palette className="w-4 h-4 text-purple-400" />
-                    <span>{t('theme_switch')}</span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    {t('settings_theme_desc')}
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 max-h-[220px] overflow-y-auto pr-1">
-                  {allThemes.map((thm) => {
-                    const isCurrent = theme.id === thm.id;
-                    return (
-                      <button
-                        type="button"
-                        key={thm.id}
-                        onClick={() => setTheme(thm.id)}
-                        className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer flex flex-col justify-between ${
-                          isCurrent
-                            ? 'bg-purple-600/20 border-purple-500 text-purple-200 shadow-xs'
-                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-slate-200 truncate">
-                            {lang === 'zh-CN' ? thm.name : thm.enName}
-                          </span>
-                          {isCurrent && <Check className="w-3.5 h-3.5 text-purple-400" />}
-                        </div>
-                        <div className="flex items-center gap-1.5 mt-2">
-                          <span
-                            className="w-3 h-3 rounded-full border border-white/20"
-                            style={{ backgroundColor: thm.terminal.background }}
-                            title="Terminal Background"
-                          />
-                          <span
-                            className="w-3 h-3 rounded-full border border-white/20"
-                            style={{ backgroundColor: thm.terminal.foreground }}
-                            title="Foreground"
-                          />
-                          <span
-                            className="w-3 h-3 rounded-full border border-white/20"
-                            style={{ backgroundColor: thm.terminal.green }}
-                            title="Accent Green"
-                          />
-                          <span
-                            className="w-3 h-3 rounded-full border border-white/20"
-                            style={{ backgroundColor: thm.terminal.blue }}
-                            title="Accent Blue"
-                          />
-                          <span
-                            className="w-3 h-3 rounded-full border border-white/20"
-                            style={{ backgroundColor: thm.terminal.cyan }}
-                            title="Accent Cyan"
-                          />
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          )}
+          {activeTab === 'appearance' && <SettingsAppearanceTab />}
 
           {/* ==================== Tab 6: Backup & Credentials ==================== */}
           {activeTab === 'backup' && (
-            <div className="space-y-4 animate-in fade-in-50 duration-150">
-              {/* Session persistent storage location (customizable directory for sessions.json + preferences.json) */}
-              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                    <FolderOpen className="w-4 h-4 text-emerald-400" />
-                    <span>{t('data_storage_path_title')}</span>
-                  </div>
-                  <span
-                    className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${
-                      dataStorageInfo?.isCustom
-                        ? 'bg-indigo-950/70 text-indigo-300 border-indigo-500/40'
-                        : 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
-                    }`}
-                  >
-                    {dataStorageInfo?.isCustom
-                      ? t('data_storage_badge_custom')
-                      : t('data_storage_badge_default')}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  {t('data_storage_path_desc')}
-                </p>
-
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={dataDirInput}
-                    onChange={(e) => setDataDirInput(e.target.value)}
-                    placeholder={dataStorageInfo?.defaultDir || '%APPDATA%\\com.baiyong.aiterminal'}
-                    className="flex-1 px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-[11px] font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
-                  />
-                  <button
-                    type="button"
-                    disabled={dataStorageBusy}
-                    onClick={handlePickDataStorageDir}
-                    className="px-3 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-50 text-emerald-300 border border-emerald-500/40 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                  >
-                    {dataStorageBusy ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <FolderOpen className="w-3.5 h-3.5" />
-                    )}
-                    <span>{t('data_storage_change_btn')}</span>
-                  </button>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={dataStorageBusy}
-                      onClick={handleOpenDataStorageDir}
-                      className="text-xs text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer transition-colors"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      <span>{t('data_storage_open_btn')}</span>
-                    </button>
-                    {dataDirInput.trim() &&
-                      dataDirInput.trim() !== (dataStorageInfo?.activeDir || '').trim() && (
-                        <button
-                          type="button"
-                          disabled={dataStorageBusy}
-                          onClick={() => applyCustomDataDirTarget(dataDirInput.trim())}
-                          className="px-2.5 py-1 rounded-md bg-indigo-600/25 hover:bg-indigo-600/35 text-indigo-200 border border-indigo-500/40 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition-colors"
-                        >
-                          <Check className="w-3 h-3" />
-                          <span>{t('data_storage_apply_btn')}</span>
-                        </button>
-                      )}
-                  </div>
-                  {dataStorageInfo?.isCustom && (
-                    <button
-                      type="button"
-                      disabled={dataStorageBusy}
-                      onClick={() => applyCustomDataDirTarget(null)}
-                      className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer transition-colors"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>{t('data_storage_reset_btn')}</span>
-                    </button>
-                  )}
-                </div>
-
-                {pendingExistingDirChoice && (
-                  <div className="p-3 rounded-lg border border-amber-500/40 bg-amber-950/30 space-y-2">
-                    <div className="text-[11px] text-amber-200 flex items-start gap-1.5 leading-relaxed">
-                      <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                      <span>{t('data_storage_existing_banner')}</span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={dataStorageBusy}
-                        onClick={handleLoadExistingFromDataDir}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold transition-colors cursor-pointer"
-                      >
-                        {t('data_storage_load_existing_btn')}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={dataStorageBusy}
-                        onClick={handleOverwriteExistingInDataDir}
-                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/40 text-[11px] font-medium transition-colors cursor-pointer"
-                      >
-                        {t('data_storage_overwrite_existing_btn')}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {dataStorageNotice && (
-                  <div className="text-[11px] text-emerald-300 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span>{dataStorageNotice}</span>
-                  </div>
-                )}
-                {dataStorageError && (
-                  <div className="text-[11px] text-rose-400 flex items-center gap-1.5 break-all">
-                    <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                    <span>{dataStorageError}</span>
-                  </div>
-                )}
-                <p className="text-[10px] text-slate-500 leading-relaxed">
-                  {t('data_storage_vault_note')}
-                </p>
-              </div>
-
-              {/* Readable portable preferences mirror (preferences.json) */}
-              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2.5">
-                <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-sky-400" />
-                  <span>{t('prefs_mirror_title')}</span>
-                </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  {t('prefs_mirror_desc')}
-                </p>
-                <div className="p-2.5 bg-slate-900/90 rounded border border-slate-800 text-[11px] font-mono text-sky-300 break-all select-all">
-                  {prefsMirrorPath || '%APPDATA%\\com.baiyong.aiterminal\\preferences.json'}
-                </div>
-                <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const target = prefsMirrorPath || (await syncPreferencesToDiskMirrorNow()) || '';
-                      if (target) {
-                        setPrefsMirrorPath(target);
-                        invoke('open_path_in_os', { path: target }).catch((err) =>
-                          console.warn('Failed opening preferences.json location:', err)
-                        );
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5 text-sky-400" />
-                    <span>{t('prefs_mirror_open_btn')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const saved = await syncPreferencesToDiskMirrorNow();
-                      if (saved) {
-                        setPrefsMirrorPath(saved);
-                        setPrefsMirrorNotice(t('prefs_mirror_synced_msg'));
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-                  >
-                    <Upload className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>{t('prefs_mirror_sync_btn')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const res = await reloadPreferencesFromDiskMirror();
-                      if (res === 'applied') {
-                        setSshHostKeyPolicyState(getSshHostKeyPolicy());
-                        setModernProgressBarState(isModernProgressBarEnabled());
-                        setPrefsMirrorNotice(t('prefs_mirror_reloaded_msg'));
-                      } else {
-                        setPrefsMirrorNotice(t('prefs_mirror_not_found_msg'));
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>{t('prefs_mirror_reload_btn')}</span>
-                  </button>
-                </div>
-                {prefsMirrorNotice && (
-                  <div className="text-[11px] text-emerald-300 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span>{prefsMirrorNotice}</span>
-                  </div>
-                )}
-              </div>
-
-              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
-                <div className="space-y-0.5">
-                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                    <span>{t('backup_title')}</span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    {t('backup_card_desc')}
-                  </p>
-                </div>
-
-                <div className="pt-2 flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={onOpenBackup}
-                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
-                  >
-                    <ShieldCheck className="w-4 h-4" />
-                    <span>{t('backup_title')}</span>
-                  </button>
-                  {onOpenImport && (
-                    <button
-                      type="button"
-                      onClick={onOpenImport}
-                      className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
-                    >
-                      <Download className="w-4 h-4" />
-                      <span>{t('settings_open_import_center')}</span>
-                    </button>
-                  )}
-                  {onOpenCloudSync && (
-                    <button
-                      type="button"
-                      onClick={onOpenCloudSync}
-                      className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
-                    >
-                      <Cloud className="w-4 h-4" />
-                      <span>{t('settings_open_cloud_sync')}</span>
-                    </button>
-                  )}
-                </div>
-                <p className="text-[11px] text-slate-400">
-                  {t('settings_cloud_import_desc')}
-                </p>
-              </div>
-
-              <div className="p-3.5 rounded-lg border border-slate-800 bg-slate-950/40 text-[11px] text-slate-400 space-y-2">
-                <div className="font-semibold text-slate-300">{t('backup_sec_title')}</div>
-                <ul className="list-disc list-inside space-y-1 text-slate-400">
-                  <li><strong>{t('backup_sec_enc_label')}</strong>{t('backup_sec_enc_desc')}</li>
-                  <li><strong>{t('backup_sec_plain_label')}</strong>{t('backup_sec_plain_desc')}</li>
-                  <li><strong>{t('backup_sec_import_label')}</strong>{t('backup_sec_import_desc')}</li>
-                </ul>
-              </div>
-            </div>
+            <SettingsBackupStorageTab
+              dataStorageInfo={dataStorageInfo}
+              dataDirInput={dataDirInput}
+              dataStorageBusy={dataStorageBusy}
+              dataStorageNotice={dataStorageNotice}
+              dataStorageError={dataStorageError}
+              pendingExistingDirChoice={pendingExistingDirChoice}
+              prefsMirrorPath={prefsMirrorPath}
+              prefsMirrorNotice={prefsMirrorNotice}
+              onChangeDataDirInput={setDataDirInput}
+              onPickDataStorageDir={handlePickDataStorageDir}
+              onOpenDataStorageDir={handleOpenDataStorageDir}
+              onApplyCustomDataDirTarget={applyCustomDataDirTarget}
+              onLoadExistingFromDataDir={handleLoadExistingFromDataDir}
+              onOverwriteExistingInDataDir={handleOverwriteExistingInDataDir}
+              onSetPrefsMirrorPath={setPrefsMirrorPath}
+              onSetPrefsMirrorNotice={setPrefsMirrorNotice}
+              onPreferencesReloaded={() => {
+                setSshHostKeyPolicyState(getSshHostKeyPolicy());
+                setModernProgressBarState(isModernProgressBarEnabled());
+              }}
+              onOpenBackup={onOpenBackup}
+              onOpenImport={onOpenImport}
+              onOpenCloudSync={onOpenCloudSync}
+            />
           )}
 
           {/* ==================== Tab 7: Software Update ==================== */}
-          {activeTab === 'updater' && (
-            <div className="space-y-4 animate-in fade-in-50 duration-150">
-              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
-                <div className="space-y-0.5">
-                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                    <ArrowUpCircle className="w-4 h-4 text-amber-400" />
-                    <span>{t('check_update')}</span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    {t('settings_updater_desc')}
-                  </p>
-                </div>
-
-                <div className="pt-2 flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={onOpenUpdater}
-                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
-                  >
-                    <ArrowUpCircle className="w-4 h-4" />
-                    <span>{t('settings_updater_check_now')}</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+          {activeTab === 'updater' && <SettingsUpdaterTab onOpenUpdater={onOpenUpdater} />}
 
             </div>
 
