@@ -29,6 +29,7 @@ const repoRoot = path.resolve(__dirname, '..', '..');
 const args = new Set(process.argv.slice(2));
 const strictShells = args.has('--strict-shells');
 const skipPty = args.has('--skip-pty');
+const standalone = args.has('--standalone');
 
 const NONCE = 'm7x9q2r4';
 // Multi-byte UTF-8 CJK + emoji payloads constructed via escapes to keep source ASCII-clean
@@ -350,7 +351,7 @@ function discoverShells() {
       { id: 'bash', names: ['bash'], baseArgs: [] },
       { id: 'sh', names: ['sh'], baseArgs: [] },
       { id: 'dash', names: ['dash'], baseArgs: [] },
-      { id: 'zsh', names: ['zsh'], baseArgs: [] },
+      { id: 'zsh', names: ['zsh'], baseArgs: ['-f'] },
       { id: 'mksh', names: ['mksh'], baseArgs: [] },
       { id: 'ksh', names: ['ksh', 'ksh93'], baseArgs: [] },
     ];
@@ -394,6 +395,20 @@ function execPosix(shell, script, envOverrides = {}) {
     throw res.error;
   }
   return res;
+}
+
+function getWritableScratchBase() {
+  for (const dir of [os.tmpdir(), os.homedir()]) {
+    try {
+      const probe = path.join(dir, `.ait-probe-${process.pid}-${Date.now()}`);
+      fs.writeFileSync(probe, '');
+      fs.rmSync(probe, { force: true });
+      return dir;
+    } catch {
+      // Directory is read-only; try next fallback
+    }
+  }
+  return os.tmpdir();
 }
 
 function runPosixBattery(shell) {
@@ -445,6 +460,8 @@ function runPosixBattery(shell) {
   // Check 3: Live chunked bootstrap + READY + C/D exit codes + multiline UTF-8 dot-source
   //          + read-only TMPDIR in-memory eval fallback + POSIX sh '#' comment framing
   runCheck(`${shell.id}: live READY, C/D exit codes, UTF-8 multiline, RO TMPDIR fallback, # framing`, () => {
+    const isZsh = shell.id === 'zsh';
+    const cPrefix = isZsh ? '' : '__ait_c; ';
     const mlScript1 = [
       `AIT_PERSIST_VAR='${UTF8_STATE_TOKEN}'`,
       `printf 'ML1:%s\\n' '${UTF8_OUTPUT_TOKEN}'`,
@@ -457,7 +474,16 @@ function runPosixBattery(shell) {
       `(exit 9)`,
     ].join('\n');
 
-    const shCommentWire = buildPosixMultilineWire(`printf 'SHARP_OK\\n' # inline comment must not swallow frame`, true);
+    const shCommentWire = isZsh
+      ? `${buildPosixMultilineWire(`printf 'SHARP_OK\\n' # inline comment must not swallow frame`, false)}; __ait_emit_d`
+      : buildPosixMultilineWire(`printf 'SHARP_OK\\n' # inline comment must not swallow frame`, true);
+
+    const ml1Wire = isZsh
+      ? `${buildPosixMultilineWire(mlScript1, false)}; __ait_emit_d`
+      : buildPosixMultilineWire(mlScript1, true);
+    const mlRoWire = isZsh
+      ? `${buildPosixMultilineWire(mlScriptRo, false)}; __ait_emit_d`
+      : buildPosixMultilineWire(mlScriptRo, true);
 
     const sessionScript = [
       ...chunks,
@@ -465,20 +491,20 @@ function runPosixBattery(shell) {
       // emit READY if _ab is still 0 (matches interactive first prompt).
       '[ "$_ab" = 0 ] && __ait_emit_d',
       // Command 1: exit 0
-      `__ait_c; printf 'CMD1_OK\\n'; __ait_emit_d`,
+      `${cPrefix}printf 'CMD1_OK\\n'; __ait_emit_d`,
       // Command 2: exit 42
-      `__ait_c; (exit 42); __ait_emit_d`,
+      `${cPrefix}(exit 42); __ait_emit_d`,
       // Command 3: multiline UTF-8 via TMPDIR temp file, exit 7, sets AIT_PERSIST_VAR
-      buildPosixMultilineWire(mlScript1, true),
+      ml1Wire,
       // Command 4: verify variable persisted in current shell scope and temp script was removed
-      `__ait_c; if [ ! -e "\${TMPDIR:-/tmp}/.ait_ml_$$.sh" ]; then printf 'TMP_CLEAN_OK\\n'; fi; printf 'PERSIST:%s\\n' "$AIT_PERSIST_VAR"; __ait_emit_d`,
+      `${cPrefix}if [ ! -e "\${TMPDIR:-/tmp}/.ait_ml_$$.sh" ]; then printf 'TMP_CLEAN_OK\\n'; fi; printf 'PERSIST:%s\\n' "$AIT_PERSIST_VAR"; __ait_emit_d`,
       // Command 5: force unwritable TMPDIR to trigger in-memory eval fallback, exit 9
       '__ait_saved_tmp="${TMPDIR:-}"',
       'TMPDIR="/nonexistent_ait_ro_dir_99999/nested/blocked"',
-      buildPosixMultilineWire(mlScriptRo, true),
+      mlRoWire,
       'TMPDIR="$__ait_saved_tmp"',
       // Command 6: verify RO fallback variable persisted in current shell scope
-      `__ait_c; printf 'ROVAR:%s\\n' "$AIT_RO_VAR"; __ait_emit_d`,
+      `${cPrefix}printf 'ROVAR:%s\\n' "$AIT_RO_VAR"; __ait_emit_d`,
       // Command 7: POSIX sh '#' comment wrapped wire command
       shCommentWire,
       'exit 0',
@@ -496,20 +522,33 @@ function runPosixBattery(shell) {
     assert.ok(frames.ready[0].kernel.length > 0, 'READY frame kernel should be non-empty');
     assert.ok(['bash', 'zsh', 'sh'].includes(frames.ready[0].kind), `Unexpected kind: ${frames.ready[0].kind}`);
 
-    assert.equal(frames.starts.length, 7, `Expected 7 C frames, got ${frames.starts.length}`);
-    assert.deepEqual(frames.starts, [1, 2, 3, 4, 5, 6, 7], 'C frame sequence must be strictly 1..7');
-
     assert.equal(frames.dones.length, 7, `Expected 7 D frames, got ${frames.dones.length}`);
     assert.deepEqual(
       frames.dones.map((d) => d.exitCode),
       [0, 42, 7, 0, 9, 0, 0],
       `Unexpected exit codes: ${JSON.stringify(frames.dones.map((d) => d.exitCode))}`
     );
-    assert.deepEqual(
-      frames.dones.map((d) => d.seq),
-      [1, 2, 3, 4, 5, 6, 7],
-      'D frame sequence numbers must match 1..7'
-    );
+
+    if (isZsh) {
+      // In Zsh, preexec_functions fires automatically on every top-level command line (including
+      // helper assignments like TMPDIR=...), so verify strictly increasing C/D sequences and pairing.
+      assert.ok(frames.starts.length >= 7, `Expected >=7 C frames in zsh, got ${frames.starts.length}`);
+      const startSet = new Set(frames.starts);
+      for (let i = 0; i < frames.dones.length; i++) {
+        assert.ok(startSet.has(frames.dones[i].seq), `D frame seq ${frames.dones[i].seq} missing matching C frame`);
+        if (i > 0) {
+          assert.ok(frames.dones[i].seq > frames.dones[i - 1].seq, 'D frame sequences must strictly increase');
+        }
+      }
+    } else {
+      assert.equal(frames.starts.length, 7, `Expected 7 C frames, got ${frames.starts.length}`);
+      assert.deepEqual(frames.starts, [1, 2, 3, 4, 5, 6, 7], 'C frame sequence must be strictly 1..7');
+      assert.deepEqual(
+        frames.dones.map((d) => d.seq),
+        [1, 2, 3, 4, 5, 6, 7],
+        'D frame sequence numbers must match 1..7'
+      );
+    }
 
     assert.ok(out.includes('CMD1_OK'), 'Missing CMD1_OK output');
     assert.ok(out.includes('TMP_CLEAN_OK'), 'Multiline temp script .ait_ml_$$.sh was not cleaned up');
@@ -522,21 +561,123 @@ function runPosixBattery(shell) {
 
   // Check 4: base64-absent graceful no-op degradation (no hang, exit 0)
   runCheck(`${shell.id}: base64-absent graceful no-op fallback`, () => {
-    const emptyBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ait-nob64-'));
-    try {
-      const noB64Script = [
-        `PATH='${emptyBinDir.replace(/'/g, "'\\''")}'`,
+    // Use a guaranteed non-existent PATH directory so zero temp-dir creation is required even under read-only /tmp
+    const noB64Script = [
+      `PATH='/nonexistent_ait_nob64_bin_99999'`,
+      ...chunks,
+      'echo "AFTER_NOB64_OK"',
+      'exit 0',
+    ].join('\n') + '\n';
+    const res = execPosix(shell, noB64Script);
+    assert.equal(res.status, 0, `base64-absent script failed (${res.status}): ${res.stderr}`);
+    assert.ok(res.stdout.includes('AFTER_NOB64_OK'), 'Shell did not recover after missing base64');
+  });
+
+  // Check 5: High-throughput burst output (4MB+ sustained flood) preserves C/D frame boundaries
+  if (shell.id === 'bash' || shell.id === 'git-bash') {
+    runCheck(`${shell.id}: high-throughput burst flood preserves READY/C/D frames`, () => {
+      const burstScript = [
         ...chunks,
-        'echo "AFTER_NOB64_OK"',
+        '[ "$_ab" = 0 ] && __ait_emit_d',
+        // Emit ~4MB of sustained line output between C and D markers
+        `__ait_c; awk 'BEGIN { s="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for (i=0; i<65536; i++) print s }'; __ait_emit_d`,
+        '__ait_c; printf "POST_BURST_ALIVE\\n"; __ait_emit_d',
         'exit 0',
       ].join('\n') + '\n';
-      const res = execPosix(shell, noB64Script);
-      assert.equal(res.status, 0, `base64-absent script failed (${res.status}): ${res.stderr}`);
-      assert.ok(res.stdout.includes('AFTER_NOB64_OK'), 'Shell did not recover after missing base64');
-    } finally {
-      fs.rmSync(emptyBinDir, { recursive: true, force: true });
-    }
-  });
+      const res = spawnSync(shell.bin, [...shell.baseArgs], {
+        input: burstScript,
+        encoding: 'utf8',
+        maxBuffer: 32 * 1024 * 1024,
+        timeout: 20000,
+        windowsHide: true,
+        env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' },
+      });
+      if (res.error) throw res.error;
+      assert.equal(res.status, 0, `Burst script exited ${res.status}: ${res.stderr}`);
+      assert.ok(
+        Buffer.byteLength(res.stdout, 'utf8') >= 4 * 1024 * 1024,
+        `Expected >=4MB burst output, got ${Buffer.byteLength(res.stdout, 'utf8')} bytes`
+      );
+      const frames = extractFrames(res.stdout, NONCE);
+      assert.equal(frames.ready.length, 1, 'Missing READY frame in burst test');
+      assert.deepEqual(frames.starts, [1, 2], 'Burst flood corrupted C frame markers');
+      assert.deepEqual(frames.dones.map((d) => d.exitCode), [0, 0], 'Burst flood corrupted D exit codes');
+      assert.ok(res.stdout.includes('POST_BURST_ALIVE'), 'Shell did not remain responsive after burst flood');
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Non-POSIX (tcsh) & Nested Multiplexer (tmux) Checks (Unix / Docker / CI)
+// ---------------------------------------------------------------------------
+
+function runNonPosixAndMuxChecks() {
+  if (process.platform === 'win32') return;
+
+  const tcsh = findOnPath(['tcsh', 'csh']);
+  if (tcsh) {
+    console.log(`\n[Non-POSIX Shell: tcsh] (${tcsh})`);
+    runCheck('tcsh: chunked POSIX bootstrap fails fast without hanging & emits zero false READY', () => {
+      const probe = [...buildPosixBootstrapChunks(NONCE, 120, 36), 'echo TCSH_STILL_ALIVE', 'exit 0'].join('\n') + '\n';
+      const res = spawnSync(tcsh, ['-f'], {
+        input: probe,
+        encoding: 'utf8',
+        timeout: 8000,
+      });
+      if (res.error) throw res.error;
+      assert.ok(res.signal === null, `tcsh hung or was killed by signal: ${res.signal}`);
+      const frames = extractFrames(res.stdout, NONCE);
+      assert.equal(frames.ready.length, 0, 'Non-POSIX tcsh must never emit a bogus READY frame');
+    });
+  }
+
+  const tmux = findOnPath(['tmux']);
+  if (tmux) {
+    console.log(`\n[Multiplexer: tmux] (${tmux})`);
+    runCheck('tmux: nested bash session emits intact READY/C/D frames inside multiplexer', () => {
+      const scratchBase = getWritableScratchBase();
+      const sockPath = path.join(scratchBase, `ait-tmux-sock-${process.pid}-${Date.now()}`);
+      const scriptPath = path.join(scratchBase, `ait-tmux-${process.pid}.sh`);
+      const outPath = path.join(scratchBase, `ait-tmux-out-${process.pid}.txt`);
+      const body = [
+        ...buildPosixBootstrapChunks(NONCE, 120, 36),
+        '[ "$_ab" = 0 ] && __ait_emit_d',
+        '__ait_c; printf "TMUX_NESTED_OK\\n"; __ait_emit_d',
+        '__ait_c; (exit 19); __ait_emit_d',
+      ].join('\n') + '\n';
+      fs.writeFileSync(scriptPath, body, 'utf8');
+      try {
+        const res = spawnSync(
+          tmux,
+          ['-S', sockPath, 'new-session', '-d', '-x', '120', '-y', '36', `bash "${scriptPath}" > "${outPath}" 2>&1`],
+          { encoding: 'utf8', timeout: 8000 }
+        );
+        assert.equal(res.status, 0, `tmux launch failed: ${res.stderr}`);
+        const deadline = Date.now() + 6000;
+        let captured = '';
+        while (Date.now() < deadline) {
+          if (fs.existsSync(outPath)) {
+            captured = fs.readFileSync(outPath, 'utf8');
+            if (captured.includes(`__AITM_${NONCE}_D_19|`)) break;
+          }
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+        }
+        const frames = extractFrames(captured, NONCE);
+        assert.equal(frames.ready.length, 1, `Expected 1 READY frame inside tmux, got:\n${captured}`);
+        assert.ok(captured.includes('TMUX_NESTED_OK'), 'Missing TMUX_NESTED_OK inside tmux');
+        assert.deepEqual(
+          frames.dones.map((d) => d.exitCode),
+          [0, 19],
+          `Unexpected tmux exit codes: ${JSON.stringify(frames.dones.map((d) => d.exitCode))}`
+        );
+      } finally {
+        spawnSync(tmux, ['-S', sockPath, 'kill-server'], { stdio: 'ignore', timeout: 3000 });
+        fs.rmSync(sockPath, { force: true });
+        fs.rmSync(scriptPath, { force: true });
+        fs.rmSync(outPath, { force: true });
+      }
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -760,7 +901,9 @@ function runPowerShellBattery(psShell) {
 console.log('=== AITerminal Multi-Shell Live Integration Matrix ===');
 console.log(`Platform: ${process.platform} (${process.arch})`);
 
-runCheck('Production source parity (bootstrap.rs & command_builder.rs)', verifyProductionSourceParity);
+if (!standalone) {
+  runCheck('Production source parity (bootstrap.rs & command_builder.rs)', verifyProductionSourceParity);
+}
 
 const { posix, powershell } = discoverShells();
 console.log(
@@ -784,6 +927,7 @@ if (posix.length === 0 && powershell.length === 0) {
 for (const sh of posix) {
   runPosixBattery(sh);
 }
+runNonPosixAndMuxChecks();
 runInteractivePtyChecks(posix);
 
 for (const ps of powershell) {

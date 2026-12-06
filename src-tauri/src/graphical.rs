@@ -324,8 +324,6 @@ impl SshPortTunnel {
             "-o",
             "GSSAPIAuthentication=no",
             "-o",
-            "AddressFamily=inet",
-            "-o",
             "IPQoS=lowdelay",
             "-o",
             "NumberOfPasswordPrompts=1",

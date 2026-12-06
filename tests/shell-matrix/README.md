@@ -12,7 +12,9 @@ This directory provides a live, zero-dotfile integration test harness that execu
 6. **Read-Only `$TMPDIR` In-Memory `eval` Fallback**: Forces an unwritable `$TMPDIR` (simulating hardened Kubernetes pods) and confirms seamless fallback to pure in-memory `eval` with variable persistence and exit-code propagation.
 7. **POSIX `sh` `#` Comment Wire Wrapping**: Verifies inline `#` comments never swallow `; __ait_emit_d`.
 8. **`base64`-Absent Graceful Degradation**: Verifies shells recover cleanly with exit code `0` when `base64` is absent from `PATH`.
-9. **Real Interactive POSIX PTY Framing** (Linux, macOS, and Docker): Spawns interactive `bash`, `zsh`, `dash`, and `busybox ash` on a real PTY via Python `pty` and verifies live `PS0`/`PROMPT_COMMAND`/`preexec`/`precmd` framing.
+9. **High-Throughput Burst Flood (`4MB+`)**: Emits over 4 MB of sustained output between `C` and `D` markers and confirms zero frame corruption and continued shell responsiveness.
+10. **Non-POSIX (`tcsh`) & Nested Multiplexer (`tmux`)**: Verifies `tcsh` never hangs on POSIX hook probes and nested `tmux` panes preserve intact `READY`/`C`/`D` framing.
+11. **Real Interactive POSIX PTY Framing** (Linux, macOS, and Docker): Spawns interactive `bash`, `zsh`, `dash`, and `busybox ash` on a real PTY via Python `pty` and verifies live `PS0`/`PROMPT_COMMAND`/`preexec`/`precmd` framing.
 
 ## Running Locally (No Docker Required)
 

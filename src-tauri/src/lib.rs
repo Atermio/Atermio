@@ -210,8 +210,6 @@ pub fn build_ssh_pty_args_and_envs(
         "-o".into(),
         "GSSAPIAuthentication=no".into(),
         "-o".into(),
-        "AddressFamily=inet".into(),
-        "-o".into(),
         "NumberOfPasswordPrompts=3".into(),
         "-o".into(),
         "TCPKeepAlive=yes".into(),
@@ -478,9 +476,6 @@ fn spawn_interactive_command(
                 }
                 if !trimmed_cmd.contains("GSSAPIAuthentication") {
                     fast_opts.push_str(" -o GSSAPIAuthentication=no");
-                }
-                if !trimmed_cmd.contains("AddressFamily") {
-                    fast_opts.push_str(" -o AddressFamily=inet");
                 }
                 if !trimmed_cmd.contains("ServerAliveInterval") {
                     fast_opts.push_str(" -o ServerAliveInterval=15");

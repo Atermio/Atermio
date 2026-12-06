@@ -1,6 +1,5 @@
 import { useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import type { SshConfigUpdatedEvent } from '../types';
 import {
   applySshConfigHostsSync,
@@ -9,6 +8,7 @@ import {
 } from '../utils/sshConfigSync';
 import { getCloudSyncConfig, performSmartCloudSync } from '../utils/cloudSync';
 import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+import { useTauriEvent } from './useTauriEvent';
 
 interface UseBackgroundSyncsOptions {
   cloudAutoSyncMinutes: number;
@@ -25,7 +25,7 @@ export function useBackgroundSyncs({
   cloudAutoSyncMinutes,
   onToolboxActiveCountChange,
 }: UseBackgroundSyncsOptions): void {
-  // Sync close-to-tray preference + Toolbox active server count on startup and live updates
+  // Sync close-to-tray preference + initial Toolbox active server count on startup
   useEffect(() => {
     try {
       const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
@@ -36,7 +36,6 @@ export function useBackgroundSyncs({
       reportNonFatalError('useBackgroundSyncs', nonFatalErr);
     }
     let disposed = false;
-    let unlisten: (() => void) | null = null;
     invoke<{ total_active: number }>('toolbox_get_summary')
       .then((s) => {
         if (!disposed && s && typeof s.total_active === 'number') {
@@ -44,65 +43,47 @@ export function useBackgroundSyncs({
         }
       })
       .catch(ignoreNonFatal('useBackgroundSyncs'));
-    listen<{ total_active: number }>('toolbox-summary-changed', (ev) => {
-      if (!disposed && ev.payload && typeof ev.payload.total_active === 'number') {
-        onToolboxActiveCountChange(ev.payload.total_active);
-      }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(ignoreNonFatal('useBackgroundSyncs'));
     return () => {
       disposed = true;
-      unlisten?.();
     };
   }, [onToolboxActiveCountChange]);
 
-  // Live ~/.ssh/config background watcher and automatic sync handler
+  useTauriEvent<{ total_active: number }>(
+    'toolbox-summary-changed',
+    (payload) => {
+      if (payload && typeof payload.total_active === 'number') {
+        onToolboxActiveCountChange(payload.total_active);
+      }
+    },
+    { scope: 'useBackgroundSyncs' }
+  );
+
+  // Live ~/.ssh/config background watcher initialization
   useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    const initSshWatcher = async () => {
-      const settings = getSshConfigSyncSettings();
-      if (settings.enabled) {
-        try {
-          await invoke('set_ssh_config_watch', {
-            enabled: true,
-            customPath: settings.customPath.trim() ? settings.customPath.trim() : null,
-          });
-        } catch (err) {
-          console.warn('Failed to initialize ~/.ssh/config watcher:', err);
-        }
-      }
-      if (disposed) return;
-      const fn = await listen<SshConfigUpdatedEvent>('ssh-config-updated', (event) => {
-        if (disposed) return;
-        const cur = getSshConfigSyncSettings();
-        if (!cur.enabled) return;
-        applySshConfigHostsSync(event.payload.hosts, {
-          targetGroupId:
-            cur.targetGroupId === SSH_CONFIG_DEFAULT_GROUP_ID ? undefined : cur.targetGroupId,
-          importNew: cur.autoImportNew,
-          sourceConfigPath: event.payload.configPath,
-        });
-      });
-      if (disposed) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    };
-    initSshWatcher().catch(ignoreNonFatal('useBackgroundSyncs'));
-    return () => {
-      disposed = true;
-      if (unlisten) unlisten();
-    };
+    const settings = getSshConfigSyncSettings();
+    if (!settings.enabled) return;
+    invoke('set_ssh_config_watch', {
+      enabled: true,
+      customPath: settings.customPath.trim() ? settings.customPath.trim() : null,
+    }).catch((err) => {
+      console.warn('Failed to initialize ~/.ssh/config watcher:', err);
+    });
   }, []);
+
+  useTauriEvent<SshConfigUpdatedEvent>(
+    'ssh-config-updated',
+    (payload) => {
+      const cur = getSshConfigSyncSettings();
+      if (!cur.enabled || !payload) return;
+      applySshConfigHostsSync(payload.hosts, {
+        targetGroupId:
+          cur.targetGroupId === SSH_CONFIG_DEFAULT_GROUP_ID ? undefined : cur.targetGroupId,
+        importNew: cur.autoImportNew,
+        sourceConfigPath: payload.configPath,
+      });
+    },
+    { scope: 'useBackgroundSyncs' }
+  );
 
   // Periodic background cloud sync scheduler
   useEffect(() => {

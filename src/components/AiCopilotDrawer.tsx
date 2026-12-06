@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { useTauriEvent } from '../hooks/useTauriEvent';
 import {
   Bot,
   X,
@@ -848,15 +848,19 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   }, []);
 
   // Listen to backend live Copilot tool, command approval, and SSE stream delta events
+  const streamRafIdRef = useRef<number | null>(null);
   useEffect(() => {
-    let disposed = false;
-    let unlistenTool: (() => void) | null = null;
-    let unlistenCmd: (() => void) | null = null;
-    let unlistenStream: (() => void) | null = null;
+    return () => {
+      if (streamRafIdRef.current !== null) {
+        cancelAnimationFrame(streamRafIdRef.current);
+        streamRafIdRef.current = null;
+      }
+    };
+  }, []);
 
-    listen<CopilotToolStep>('copilot-tool-step', (ev) => {
-      if (disposed) return;
-      const step = ev.payload;
+  useTauriEvent<CopilotToolStep>(
+    'copilot-tool-step',
+    (step) => {
       if (!step || step.request_id !== activeReqIdRef.current) return;
       setLiveToolSteps((prev) => {
         const idx = prev.findIndex((s) => s.step_id === step.step_id);
@@ -867,19 +871,13 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         }
         return [...prev, step];
       });
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenTool = fn;
-        }
-      })
-      .catch(ignoreNonFatal('AiCopilotDrawer'));
+    },
+    { scope: 'AiCopilotDrawer' }
+  );
 
-    listen<CopilotCommandStep>('copilot-cmd-step', (ev) => {
-      if (disposed) return;
-      const step = ev.payload;
+  useTauriEvent<CopilotCommandStep>(
+    'copilot-cmd-step',
+    (step) => {
       if (!step || step.request_id !== activeReqIdRef.current) return;
       setLiveCmdSteps((prev) => {
         const idx = prev.findIndex((s) => s.step_id === step.step_id);
@@ -890,20 +888,13 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         }
         return [...prev, step];
       });
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenCmd = fn;
-        }
-      })
-      .catch(ignoreNonFatal('AiCopilotDrawer'));
+    },
+    { scope: 'AiCopilotDrawer' }
+  );
 
-    let streamRafId: number | null = null;
-    listen<{ request_id?: string; delta?: string; reset?: boolean }>('ai-chat-stream-delta', (ev) => {
-      if (disposed) return;
-      const payload = ev.payload;
+  useTauriEvent<{ request_id?: string; delta?: string; reset?: boolean }>(
+    'ai-chat-stream-delta',
+    (payload) => {
       if (!payload || payload.request_id !== activeReqIdRef.current) return;
       if (payload.reset) {
         activeStreamRawRef.current = '';
@@ -911,36 +902,18 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       if (payload.delta) {
         activeStreamRawRef.current += payload.delta;
       }
-      if (streamRafId === null) {
-        streamRafId = requestAnimationFrame(() => {
-          streamRafId = null;
-          if (disposed) return;
+      if (streamRafIdRef.current === null) {
+        streamRafIdRef.current = requestAnimationFrame(() => {
+          streamRafIdRef.current = null;
           const m = activeMaskerRef.current;
           const display =
             m && m.enabled ? m.masker.restore(activeStreamRawRef.current) : activeStreamRawRef.current;
           setLiveStreamReply(display);
         });
       }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenStream = fn;
-        }
-      })
-      .catch(ignoreNonFatal('AiCopilotDrawer'));
-
-    return () => {
-      disposed = true;
-      if (streamRafId !== null) {
-        cancelAnimationFrame(streamRafId);
-      }
-      unlistenTool?.();
-      unlistenCmd?.();
-      unlistenStream?.();
-    };
-  }, []);
+    },
+    { scope: 'AiCopilotDrawer' }
+  );
 
   // Listen to terminal command approval & execution state updates from AgentStreamView
   useEffect(() => {

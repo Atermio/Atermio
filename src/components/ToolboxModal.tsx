@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { useTauriEvent } from '../hooks/useTauriEvent';
 import {
   X,
   Wrench,
@@ -422,35 +422,6 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
     setErrorBanner(null);
     refreshLocalIps();
 
-    let unlistenSummary: (() => void) | null = null;
-    listen<ToolboxSummary>('toolbox-summary-changed', async (ev) => {
-      if (disposed) return;
-      if (ev.payload) {
-        onSummaryChangeRef.current?.(ev.payload);
-      }
-      try {
-        const [tSt, hSt, fSt, sSt] = await Promise.all([
-          invoke<TftpStatus>('toolbox_tftp_status'),
-          invoke<HttpServerStatus>('toolbox_http_status'),
-          invoke<FtpServerStatus>('toolbox_ftp_status'),
-          invoke<SyslogStatus>('toolbox_syslog_status'),
-        ]);
-        if (disposed) return;
-        setTftpStatus(tSt);
-        setHttpStatus(hSt);
-        setFtpStatus(fSt);
-        setSyslogStatus(sSt);
-      } catch (nonFatalErr) { reportNonFatalError('ToolboxModal', nonFatalErr); }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenSummary = fn;
-        }
-      })
-      .catch(ignoreNonFatal('ToolboxModal'));
-
     (async () => {
       try {
         const [defDir, tSt, hSt, fSt, sSt, tunList] = await Promise.all([
@@ -501,88 +472,106 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
 
     return () => {
       disposed = true;
-      unlistenSummary?.();
     };
   }, [isOpen, refreshLocalIps, refreshDirFiles, syncSummary]);
 
-  // Subscribe to real-time backend toolbox events while modal is open
-  useEffect(() => {
-    if (!isOpen) return;
-    let active = true;
-    const unlisteners: UnlistenFn[] = [];
-
-    (async () => {
-      const u1 = await listen<ToolboxLogEntry>('toolbox-tftp-log', (e) => {
-        if (!active) return;
-        setTftpStatus((prev) =>
-          prev
-            ? { ...prev, logs: [...prev.logs.slice(-249), e.payload] }
-            : prev
-        );
-        invoke<TftpStatus>('toolbox_tftp_status').then((st) => {
-          if (active) {
-            setTftpStatus(st);
-            refreshDirFiles(st.root_dir, setTftpFiles);
-          }
-        }).catch(ignoreNonFatal('ToolboxModal'));
-      });
-      const u2 = await listen<ToolboxLogEntry>('toolbox-http-log', (e) => {
-        if (!active) return;
-        setHttpStatus((prev) =>
-          prev
-            ? { ...prev, logs: [...prev.logs.slice(-249), e.payload] }
-            : prev
-        );
-        invoke<HttpServerStatus>('toolbox_http_status').then((st) => {
-          if (active) {
-            setHttpStatus(st);
-            refreshDirFiles(st.root_dir, setHttpFiles);
-          }
-        }).catch(ignoreNonFatal('ToolboxModal'));
-      });
-      const u3 = await listen<ToolboxLogEntry>('toolbox-ftp-log', (e) => {
-        if (!active) return;
-        setFtpStatus((prev) =>
-          prev
-            ? { ...prev, logs: [...prev.logs.slice(-249), e.payload] }
-            : prev
-        );
-        invoke<FtpServerStatus>('toolbox_ftp_status').then((st) => {
-          if (active) {
-            setFtpStatus(st);
-            refreshDirFiles(st.root_dir, setFtpFiles);
-          }
-        }).catch(ignoreNonFatal('ToolboxModal'));
-      });
-      const u4 = await listen<SyslogEntry>('toolbox-syslog-entry', (e) => {
-        if (!active || syslogPausedRef.current) return;
-        setSyslogStatus((prev) =>
-          prev
-            ? {
-                ...prev,
-                total_received: prev.total_received + 1,
-                entries: [...prev.entries.slice(-999), e.payload],
-              }
-            : prev
-        );
-      });
-      const u5 = await listen<SshTunnelInfo>('toolbox-tunnel-update', (e) => {
-        if (!active) return;
-        setTunnels((prev) => prev.map((t) => (t.id === e.payload.id ? e.payload : t)));
-        syncSummary();
-      });
-      if (active) {
-        unlisteners.push(u1, u2, u3, u4, u5);
-      } else {
-        u1(); u2(); u3(); u4(); u5();
+  // Subscribe to real-time backend toolbox events while modal is open via race-free useTauriEvent
+  useTauriEvent<ToolboxSummary>(
+    'toolbox-summary-changed',
+    (payload) => {
+      if (payload) {
+        onSummaryChangeRef.current?.(payload);
       }
-    })();
+      Promise.all([
+        invoke<TftpStatus>('toolbox_tftp_status'),
+        invoke<HttpServerStatus>('toolbox_http_status'),
+        invoke<FtpServerStatus>('toolbox_ftp_status'),
+        invoke<SyslogStatus>('toolbox_syslog_status'),
+      ])
+        .then(([tSt, hSt, fSt, sSt]) => {
+          setTftpStatus(tSt);
+          setHttpStatus(hSt);
+          setFtpStatus(fSt);
+          setSyslogStatus(sSt);
+        })
+        .catch((nonFatalErr) => reportNonFatalError('ToolboxModal', nonFatalErr));
+    },
+    { enabled: isOpen, scope: 'ToolboxModal' }
+  );
 
-    return () => {
-      active = false;
-      unlisteners.forEach((u) => u());
-    };
-  }, [isOpen, refreshDirFiles, syncSummary]);
+  useTauriEvent<ToolboxLogEntry>(
+    'toolbox-tftp-log',
+    (entry) => {
+      setTftpStatus((prev) =>
+        prev ? { ...prev, logs: [...prev.logs.slice(-249), entry] } : prev
+      );
+      invoke<TftpStatus>('toolbox_tftp_status')
+        .then((st) => {
+          setTftpStatus(st);
+          refreshDirFiles(st.root_dir, setTftpFiles);
+        })
+        .catch(ignoreNonFatal('ToolboxModal'));
+    },
+    { enabled: isOpen, scope: 'ToolboxModal' }
+  );
+
+  useTauriEvent<ToolboxLogEntry>(
+    'toolbox-http-log',
+    (entry) => {
+      setHttpStatus((prev) =>
+        prev ? { ...prev, logs: [...prev.logs.slice(-249), entry] } : prev
+      );
+      invoke<HttpServerStatus>('toolbox_http_status')
+        .then((st) => {
+          setHttpStatus(st);
+          refreshDirFiles(st.root_dir, setHttpFiles);
+        })
+        .catch(ignoreNonFatal('ToolboxModal'));
+    },
+    { enabled: isOpen, scope: 'ToolboxModal' }
+  );
+
+  useTauriEvent<ToolboxLogEntry>(
+    'toolbox-ftp-log',
+    (entry) => {
+      setFtpStatus((prev) =>
+        prev ? { ...prev, logs: [...prev.logs.slice(-249), entry] } : prev
+      );
+      invoke<FtpServerStatus>('toolbox_ftp_status')
+        .then((st) => {
+          setFtpStatus(st);
+          refreshDirFiles(st.root_dir, setFtpFiles);
+        })
+        .catch(ignoreNonFatal('ToolboxModal'));
+    },
+    { enabled: isOpen, scope: 'ToolboxModal' }
+  );
+
+  useTauriEvent<SyslogEntry>(
+    'toolbox-syslog-entry',
+    (entry) => {
+      if (syslogPausedRef.current) return;
+      setSyslogStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              total_received: prev.total_received + 1,
+              entries: [...prev.entries.slice(-999), entry],
+            }
+          : prev
+      );
+    },
+    { enabled: isOpen, scope: 'ToolboxModal' }
+  );
+
+  useTauriEvent<SshTunnelInfo>(
+    'toolbox-tunnel-update',
+    (tunnel) => {
+      setTunnels((prev) => prev.map((t) => (t.id === tunnel.id ? tunnel : t)));
+      syncSummary();
+    },
+    { enabled: isOpen, scope: 'ToolboxModal' }
+  );
 
   const handleBrowseDir = async (onPick: (dir: string) => void) => {
     try {

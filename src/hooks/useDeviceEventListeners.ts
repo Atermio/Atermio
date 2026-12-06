@@ -1,8 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import type { Session, StreamBlock } from '../types';
 import type { useI18n } from '../utils/i18n';
+import { useTauriEvent } from './useTauriEvent';
 
 interface UseDeviceEventListenersOptions {
   sessionId: string;
@@ -23,8 +23,8 @@ interface UseDeviceEventListenersOptions {
 
 /**
  * Subscribes to asynchronous Serial / Telnet device backend events (`device-unsolicited-output`,
- * `device-need-input`, `device-ready`, and `device-disconnected`) without tearing down listeners
- * when render callbacks change.
+ * `device-need-input`, `device-ready`, and `device-disconnected`) via race-free `useTauriEvent`
+ * without tearing down listeners when render callbacks change.
  */
 export function useDeviceEventListeners(opts: UseDeviceEventListenersOptions) {
   const {
@@ -65,18 +65,11 @@ export function useDeviceEventListeners(opts: UseDeviceEventListenersOptions) {
     t,
   };
 
-  useEffect(() => {
-    if (sessionType !== 'serial' && sessionType !== 'telnet') return;
+  const isDeviceSession = sessionType === 'serial' || sessionType === 'telnet';
 
-    let disposed = false;
-    let unlistenOut: (() => void) | null = null;
-    let unlistenNeed: (() => void) | null = null;
-    let unlistenReady: (() => void) | null = null;
-    let unlistenDisc: (() => void) | null = null;
-
-    listen<{ session_id: string; lines: string[] }>('device-unsolicited-output', (ev) => {
-      if (disposed) return;
-      const p = ev.payload;
+  useTauriEvent<{ session_id: string; lines: string[] }>(
+    'device-unsolicited-output',
+    (p) => {
       if (!p || p.session_id !== sessionId || !p.lines || p.lines.length === 0) return;
       const filteredLines = p.lines.filter((line) => line.trim().length > 0);
       if (filteredLines.length === 0) return;
@@ -113,61 +106,46 @@ export function useDeviceEventListeners(opts: UseDeviceEventListenersOptions) {
         ];
       });
       scrollFn(true);
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenOut = fn;
-        }
-      })
-      .catch((err) => console.warn('Failed subscribing to device-unsolicited-output:', err));
+    },
+    { enabled: isDeviceSession, scope: 'useDeviceEventListeners' }
+  );
 
-    listen<{ session_id: string; id: number; prompt: string; kind: string }>(
-      'device-need-input',
-      (ev) => {
-        if (disposed) return;
-        const p = ev.payload;
-        if (!p || p.session_id !== sessionId) return;
-        if (p.kind === 'anykey') {
-          invoke('send_telnet_input', { sessionId, input: '\r' }).catch((err) =>
-            console.warn('Failed sending auto-ENTER for device anykey prompt:', err)
-          );
-          return;
-        }
-        const {
-          setSetupPromptLabel: updatePromptLabel,
-          setLoginPromptStage: updateStage,
-          setIsInputFocused: updateFocused,
-          scrollToBottom: scrollFn,
-        } = callbacksRef.current;
-        updatePromptLabel(p.prompt);
-        if (p.kind === 'password') {
-          updateStage('need_password');
-        } else if (p.kind === 'login') {
-          updateStage('need_user');
-        } else {
-          updateStage('need_setup_input');
-        }
-        scrollFn(true);
-        setTimeout(() => {
-          inputRef.current?.focus({ preventScroll: true });
-          updateFocused(true);
-        }, 40);
+  useTauriEvent<{ session_id: string; id: number; prompt: string; kind: string }>(
+    'device-need-input',
+    (p) => {
+      if (!p || p.session_id !== sessionId) return;
+      if (p.kind === 'anykey') {
+        invoke('send_telnet_input', { sessionId, input: '\r' }).catch((err) =>
+          console.warn('Failed sending auto-ENTER for device anykey prompt:', err)
+        );
+        return;
       }
-    )
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenNeed = fn;
-        }
-      })
-      .catch((err) => console.warn('Failed subscribing to device-need-input:', err));
+      const {
+        setSetupPromptLabel: updatePromptLabel,
+        setLoginPromptStage: updateStage,
+        setIsInputFocused: updateFocused,
+        scrollToBottom: scrollFn,
+      } = callbacksRef.current;
+      updatePromptLabel(p.prompt);
+      if (p.kind === 'password') {
+        updateStage('need_password');
+      } else if (p.kind === 'login') {
+        updateStage('need_user');
+      } else {
+        updateStage('need_setup_input');
+      }
+      scrollFn(true);
+      setTimeout(() => {
+        inputRef.current?.focus({ preventScroll: true });
+        updateFocused(true);
+      }, 40);
+    },
+    { enabled: isDeviceSession, scope: 'useDeviceEventListeners' }
+  );
 
-    listen<{ session_id: string; prompt: string }>('device-ready', (ev) => {
-      if (disposed) return;
-      const p = ev.payload;
+  useTauriEvent<{ session_id: string; prompt: string }>(
+    'device-ready',
+    (p) => {
       if (!p || p.session_id !== sessionId) return;
       const {
         setRemoteHostname: updateHostname,
@@ -181,19 +159,13 @@ export function useDeviceEventListeners(opts: UseDeviceEventListenersOptions) {
       updateStage('idle');
       updatePromptLabel('');
       updateStatus?.('connected');
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenReady = fn;
-        }
-      })
-      .catch((err) => console.warn('Failed subscribing to device-ready:', err));
+    },
+    { enabled: isDeviceSession, scope: 'useDeviceEventListeners' }
+  );
 
-    listen<{ session_id: string; reason?: string }>('device-disconnected', (ev) => {
-      if (disposed) return;
-      const p = ev.payload;
+  useTauriEvent<{ session_id: string; reason?: string }>(
+    'device-disconnected',
+    (p) => {
       if (!p || p.session_id !== sessionId) return;
       const {
         setLoginPromptStage: updateStage,
@@ -207,22 +179,7 @@ export function useDeviceEventListeners(opts: UseDeviceEventListenersOptions) {
       updateStage('idle');
       updatePromptLabel('');
       notifyTimeout(reason, true);
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenDisc = fn;
-        }
-      })
-      .catch((err) => console.warn('Failed subscribing to device-disconnected:', err));
-
-    return () => {
-      disposed = true;
-      unlistenOut?.();
-      unlistenNeed?.();
-      unlistenReady?.();
-      unlistenDisc?.();
-    };
-  }, [sessionId, sessionType, inputRef]);
+    },
+    { enabled: isDeviceSession, scope: 'useDeviceEventListeners' }
+  );
 }

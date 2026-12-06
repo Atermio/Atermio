@@ -88,7 +88,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bash zsh dash mksh ksh busybox python3
+          sudo apt-get install -y --no-install-recommends bash zsh dash mksh ksh busybox tcsh tmux python3
       - name: GATE-07 Multi-shell live integration matrix (Linux strict)
         if: runner.os == 'Linux'
         run: node tests/shell-matrix/verify-shells.mjs --strict-shells

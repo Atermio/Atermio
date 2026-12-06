@@ -15,6 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ksh \
     busybox \
     fish \
+    tcsh \
+    tmux \
     nodejs \
     python3 \
     iproute2 \

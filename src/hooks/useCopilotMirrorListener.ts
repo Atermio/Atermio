@@ -1,9 +1,9 @@
-import { useEffect, useRef } from 'react';
-import { listen } from '@tauri-apps/api/event';
+import { useRef } from 'react';
 import type { RiskLevel, Session, StreamBlock } from '../types';
 import { appendSessionLog, isAutoLogEnabled } from '../utils/logging';
 import type { useI18n } from '../utils/i18n';
 import { ignoreNonFatal } from '../utils/errorHandling';
+import { useTauriEvent } from './useTauriEvent';
 
 interface CopilotMirrorPayload {
   step_id?: string;
@@ -60,12 +60,9 @@ export function useCopilotMirrorListener(opts: UseCopilotMirrorListenerOptions) 
     t,
   };
 
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    listen<CopilotMirrorPayload>('copilot-mirror-terminal-block', (ev) => {
-      if (disposed) return;
-      const payload = ev.payload;
+  useTauriEvent<CopilotMirrorPayload>(
+    'copilot-mirror-terminal-block',
+    (payload) => {
       if (!payload) return;
       const matchesSession = payload.session_id
         ? payload.session_id === sessionId
@@ -127,19 +124,7 @@ export function useCopilotMirrorListener(opts: UseCopilotMirrorListenerOptions) 
         },
       ]);
       scrollFn(true);
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(ignoreNonFatal('useCopilotMirrorListener'));
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [sessionId, sessionType, isActiveViewRef]);
+    },
+    { scope: 'useCopilotMirrorListener' }
+  );
 }

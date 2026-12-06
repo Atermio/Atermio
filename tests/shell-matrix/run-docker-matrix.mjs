@@ -61,7 +61,7 @@ runDocker(
     '--tmpfs',
     '/tmp:ro,size=1m',
     '--tmpfs',
-    '/home/aitest:rw,size=8m',
+    '/home/aitest:rw,uid=1000,gid=1000,size=8m',
     IMAGE_TAG,
     'node',
     '/workspace/tests/shell-matrix/verify-shells.mjs',

@@ -67,12 +67,18 @@ export class ErrorBoundary extends Component<Props, State> {
       const { error, errorInfo, copied } = this.state;
       const scope = this.props.scope || 'app';
       const isIsolated = scope !== 'app';
+      const isModalScope = scope === 'modal';
 
       return (
         <div
-          className={`w-full h-full ${
-            isIsolated ? 'p-4' : 'min-h-screen p-6'
-          } bg-[#0c1220] text-slate-100 flex items-center justify-center font-mono select-text overflow-auto`}
+          className={
+            isModalScope
+              ? 'fixed inset-0 z-50 bg-black/70 backdrop-blur-md p-4 text-slate-100 flex items-center justify-center font-mono select-text overflow-auto'
+              : `w-full h-full ${
+                  isIsolated ? 'p-4' : 'min-h-screen p-6'
+                } bg-[#0c1220] text-slate-100 flex items-center justify-center font-mono select-text overflow-auto`
+          }
+          onClick={isModalScope ? (e) => e.stopPropagation() : undefined}
         >
           <div className="max-w-2xl w-full bg-slate-900/90 border border-rose-500/40 rounded-2xl p-6 shadow-2xl backdrop-blur-md">
             <div className="flex items-center gap-3 mb-4">

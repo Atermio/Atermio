@@ -1,8 +1,8 @@
 import { useState, useCallback, useMemo, useRef, useEffect, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, ExternalLaunchRequest } from './types';
+import { useTauriEvent } from './hooks/useTauriEvent';
 import { Sidebar } from './components/Sidebar';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { TerminalView } from './components/TerminalView';
@@ -301,7 +301,6 @@ export function App() {
   // Listen for cold-start and single-instance external bastion launch requests
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
     invoke<ExternalLaunchRequest[]>('bastion_take_pending_launches')
       .then((list) => {
         if (disposed) return;
@@ -311,25 +310,20 @@ export function App() {
       })
       .catch(ignoreNonFatal('App'));
 
-    listen<ExternalLaunchRequest>('bastion-external-launch', (event) => {
-      if (!disposed && event.payload) {
-        handleExternalBastionLaunch(event.payload);
-      }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(ignoreNonFatal('App'));
-
     return () => {
       disposed = true;
-      unlisten?.();
     };
   }, [handleExternalBastionLaunch]);
+
+  useTauriEvent<ExternalLaunchRequest>(
+    'bastion-external-launch',
+    (payload) => {
+      if (payload) {
+        handleExternalBastionLaunch(payload);
+      }
+    },
+    { scope: 'App' }
+  );
 
   // Hydrate & continuously mirror sessions.json + preferences.json, and keep native tray language synced
   useStorageMirrors({
@@ -580,53 +574,52 @@ export function App() {
     saved: [],
   });
   openAndSavedSessionsRef.current = { active: activeSessions, saved: savedSessions };
+  const mcpLoggedClosedStepsRef = useRef<Set<string>>(new Set());
+  const mcpToastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
 
   useEffect(() => {
     const cfg = getInboundMcpConfig();
     if (cfg.enabled && (!cfg.require_auth || cfg.bearer_token.trim().length > 0)) {
       invoke('configure_inbound_mcp_server', { config: cfg }).catch(ignoreNonFatal('App'));
     }
+    const toastTimers = mcpToastTimersRef.current;
+    return () => {
+      toastTimers.forEach((timer) => clearTimeout(timer));
+      toastTimers.clear();
+    };
+  }, []);
 
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    let unlistenMirrorLog: (() => void) | null = null;
-    const loggedClosedSteps = new Set<string>();
-    const toastTimers = new Set<ReturnType<typeof setTimeout>>();
-    listen<McpInboundApprovalRequest>('mcp-inbound-approval-req', (ev) => {
-      if (disposed || !ev.payload) return;
+  useTauriEvent<McpInboundApprovalRequest>(
+    'mcp-inbound-approval-req',
+    (payload) => {
+      if (!payload) return;
       setMcpInboundApprovals((prev) =>
-        prev.some((item) => item.request_id === ev.payload.request_id)
+        prev.some((item) => item.request_id === payload.request_id)
           ? prev
-          : [...prev, ev.payload]
+          : [...prev, payload]
       );
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(ignoreNonFatal('App'));
+    },
+    { scope: 'App' }
+  );
 
-    // Ensure MCP / Copilot executions targeting an unopened saved session still write to its session log
-    // and surface a non-intrusive on-screen activity toast for operator transparency.
-    // Open tabs mirror and log inside their mounted `AgentStreamView` listener (avoiding duplicates).
-    listen<{
-      step_id?: string;
-      session_id: string;
-      command: string;
-      explanation?: string;
-      exit_code: number;
-      duration_ms: number;
-      output: string;
-    }>('copilot-mirror-terminal-block', (ev) => {
-      if (disposed || !ev.payload) return;
-      const p = ev.payload;
-      if (!p.session_id) return;
+  // Ensure MCP / Copilot executions targeting an unopened saved session still write to its session log
+  // and surface a non-intrusive on-screen activity toast for operator transparency.
+  // Open tabs mirror and log inside their mounted `AgentStreamView` listener (avoiding duplicates).
+  useTauriEvent<{
+    step_id?: string;
+    session_id: string;
+    command: string;
+    explanation?: string;
+    exit_code: number;
+    duration_ms: number;
+    output: string;
+  }>(
+    'copilot-mirror-terminal-block',
+    (p) => {
+      if (!p || !p.session_id) return;
       if (p.step_id) {
-        if (loggedClosedSteps.has(p.step_id)) return;
-        loggedClosedSteps.add(p.step_id);
+        if (mcpLoggedClosedStepsRef.current.has(p.step_id)) return;
+        mcpLoggedClosedStepsRef.current.add(p.step_id);
       }
       const { active, saved } = openAndSavedSessionsRef.current;
       if (active.some((s) => s.id === p.session_id)) return;
@@ -670,29 +663,14 @@ export function App() {
           ].slice(-3)
         );
         const timer = setTimeout(() => {
-          toastTimers.delete(timer);
+          mcpToastTimersRef.current.delete(timer);
           setMcpBackgroundToasts((prev) => prev.filter((item) => item.id !== toastId));
         }, 10000);
-        toastTimers.add(timer);
+        mcpToastTimersRef.current.add(timer);
       }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenMirrorLog = fn;
-        }
-      })
-      .catch(ignoreNonFatal('App'));
-
-    return () => {
-      disposed = true;
-      toastTimers.forEach((timer) => clearTimeout(timer));
-      toastTimers.clear();
-      unlisten?.();
-      unlistenMirrorLog?.();
-    };
-  }, []);
+    },
+    { scope: 'App' }
+  );
 
   // Sync both open tabs AND unopened saved CLI sessions (SSH/Telnet/Serial) into Rust Inbound MCP Server
   // only when Inbound MCP is enabled, reading live pane snapshots from paneTextMapRef to avoid root re-renders.
@@ -1296,31 +1274,18 @@ export function App() {
   const prevX11MappedCountRef = useRef<number>(0);
   const openX11Ref = useRef(handleOpenX11Workbench);
   openX11Ref.current = handleOpenX11Workbench;
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    listen<{ windows?: { mapped?: boolean }[] }>('x11-frame', (ev) => {
-      if (disposed) return;
-      const mappedCount = (ev.payload?.windows || []).filter((w) => w.mapped).length;
+  useTauriEvent<{ windows?: { mapped?: boolean }[] }>(
+    'x11-frame',
+    (payload) => {
+      const mappedCount = (payload?.windows || []).filter((w) => w.mapped).length;
       const prevCount = prevX11MappedCountRef.current;
       prevX11MappedCountRef.current = mappedCount;
       if (prevCount === 0 && mappedCount > 0) {
         openX11Ref.current();
       }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(ignoreNonFatal('App'));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
+    },
+    { scope: 'App' }
+  );
 
   // Suppress native browser/WebView2 right-click menu ("Back / Reload / Save as / Print / Inspect")
   // across the desktop app while keeping native editing context menu inside standard inputs & textareas.
@@ -3695,6 +3660,7 @@ export function App() {
 
         {/* Right-side Collapsible AI Ops Copilot Drawer (mounted on first open and kept alive for chat continuity) */}
         {(isCopilotOpen || hasOpenedCopilot) && (
+          <ErrorBoundary scope="pane" scopeLabel="AI Copilot" onRecover={() => setIsCopilotOpen(false)}>
           <Suspense fallback={null}>
             <AiCopilotDrawer
               isOpen={isCopilotOpen}
@@ -3733,12 +3699,14 @@ export function App() {
               }}
             />
           </Suspense>
+          </ErrorBoundary>
         )}
       </div>
 
       <Suspense fallback={null}>
       {/* Modal: Fullscreen Session Manager (layered below NewSession / Import / CloudSync / Logs) */}
       {isSessionManagerFullscreen && (
+      <ErrorBoundary scope="modal" scopeLabel="SessionManager" onRecover={() => setIsSessionManagerFullscreen(false)}>
       <SessionManagerModal
         isOpen={isSessionManagerFullscreen}
         onClose={() => setIsSessionManagerFullscreen(false)}
@@ -3782,10 +3750,12 @@ export function App() {
           });
         }}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: New / Edit Session */}
       {isNewSessionOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="NewSession" onRecover={() => { setIsNewSessionOpen(false); setEditingSession(null); }}>
       <NewSessionModal
         isOpen={isNewSessionOpen}
         onClose={() => {
@@ -3798,10 +3768,12 @@ export function App() {
         defaultGroupId={modalDefaultGroupId}
         savedSessions={savedSessions}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: LLM and Global Settings */}
       {isSettingsOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="Settings" onRecover={() => { setIsSettingsOpen(false); setSettingsInitialTab(undefined); }}>
       <SettingsModal
         isOpen={isSettingsOpen}
         initialTab={settingsInitialTab}
@@ -3826,10 +3798,12 @@ export function App() {
           setSessionLogsState({ isOpen: true, session: currentSess });
         }}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: Side-by-Side Config File Diff Approval */}
       {diffModalState.isOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="FileDiffApproval" onRecover={() => setDiffModalState((prev) => ({ ...prev, isOpen: false }))}>
       <FileDiffApprovalModal
         isOpen={diffModalState.isOpen}
         onClose={() => setDiffModalState((prev) => ({ ...prev, isOpen: false }))}
@@ -3838,18 +3812,22 @@ export function App() {
         initialProposedContent={diffModalState.content}
         description={diffModalState.description}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: Shortcuts */}
       {isShortcutsOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="Shortcuts" onRecover={() => setIsShortcutsOpen(false)}>
       <ShortcutsModal
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: About */}
       {isAboutOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="About" onRecover={() => setIsAboutOpen(false)}>
       <AboutModal
         isOpen={isAboutOpen}
         onClose={() => setIsAboutOpen(false)}
@@ -3858,26 +3836,32 @@ export function App() {
           setIsUpdateOpen(true);
         }}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: Update */}
       {isUpdateOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="Update" onRecover={() => setIsUpdateOpen(false)}>
       <UpdateModal
         isOpen={isUpdateOpen}
         onClose={() => setIsUpdateOpen(false)}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: Encrypted Backup */}
       {isBackupOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="Backup" onRecover={() => setIsBackupOpen(false)}>
       <BackupModal
         isOpen={isBackupOpen}
         onClose={() => setIsBackupOpen(false)}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: Session & SSH Config Importer */}
       {isImportOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="Import" onRecover={() => setIsImportOpen(false)}>
       <ImportModal
         isOpen={isImportOpen}
         onClose={() => setIsImportOpen(false)}
@@ -3888,10 +3872,12 @@ export function App() {
           setSavedSessions(getSavedSessions());
         }}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: Cloud Storage & Multi-Device Sync */}
       {isCloudSyncOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="CloudSync" onRecover={() => setIsCloudSyncOpen(false)}>
       <CloudSyncModal
         isOpen={isCloudSyncOpen}
         onClose={() => setIsCloudSyncOpen(false)}
@@ -3903,10 +3889,12 @@ export function App() {
           setCloudAutoSyncMinutes(cfg.autoSyncIntervalMinutes || 0);
         }}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: Session Logs & Vector Replay Studio */}
       {sessionLogsState.isOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="SessionLogs" onRecover={() => { setSessionLogsState({ isOpen: false, session: null }); setSessionLogsInitialView('logs'); }}>
       <SessionLogsModal
         isOpen={sessionLogsState.isOpen}
         session={sessionLogsState.session}
@@ -3917,10 +3905,12 @@ export function App() {
           setSessionLogsInitialView('logs');
         }}
       />
+      </ErrorBoundary>
       )}
 
       {/* Modal: Ops Snippets Library */}
       {isSnippetsOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="Snippets" onRecover={() => setIsSnippetsOpen(false)}>
       <SnippetsModal
         isOpen={isSnippetsOpen}
         onClose={() => setIsSnippetsOpen(false)}
@@ -3941,6 +3931,7 @@ export function App() {
           );
         }}
       />
+      </ErrorBoundary>
       )}
       </Suspense>
 
@@ -4290,16 +4281,19 @@ export function App() {
       <Suspense fallback={null}>
       {/* Built-in NetOps & DevOps Toolbox Modal */}
       {isToolboxOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="Toolbox" onRecover={() => setIsToolboxOpen(false)}>
       <ToolboxModal
         isOpen={isToolboxOpen}
         onClose={() => setIsToolboxOpen(false)}
         savedSessions={savedSessions}
         onSummaryChange={(summary) => setToolboxActiveCount(summary.total_active)}
       />
+      </ErrorBoundary>
       )}
 
       {/* 2FA Authenticator, Managed SSH Keys & Vault Security Modal */}
       {isTotpVaultOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="TotpVault" onRecover={() => setIsTotpVaultOpen(false)}>
       <TotpVaultModal
         isOpen={isTotpVaultOpen}
         onClose={() => setIsTotpVaultOpen(false)}
@@ -4314,10 +4308,12 @@ export function App() {
           });
         }}
       />
+      </ErrorBoundary>
       )}
 
       {/* Bastion Launcher & Adapter Modal (DAS-Security/安恒, JumpServer, URI Protocols, Cloud Presets) */}
       {isBastionOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="Bastion" onRecover={() => setIsBastionOpen(false)}>
       <BastionModal
         isOpen={isBastionOpen}
         onClose={() => setIsBastionOpen(false)}
@@ -4329,10 +4325,12 @@ export function App() {
           setIsNewSessionOpen(true);
         }}
       />
+      </ErrorBoundary>
       )}
 
       {/* AITerminal Unified Ecosystem Hub (Skills, MCP Tools, One-Click Deploy Recipes, KB Packs) */}
       {isHubOpen && (
+      <ErrorBoundary scope="modal" scopeLabel="Hub" onRecover={() => setIsHubOpen(false)}>
       <HubModal
         isOpen={isHubOpen}
         onClose={() => setIsHubOpen(false)}
@@ -4347,6 +4345,7 @@ export function App() {
           );
         }}
       />
+      </ErrorBoundary>
       )}
       </Suspense>
     </div>
