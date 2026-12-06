@@ -247,7 +247,7 @@ fn parse_source_path(
             parse_electerm_file(path)
         }
         ImportSource::FinalShell => parse_finalshell_path(path),
-        ImportSource::XTerminal => unreachable!(),
+        ImportSource::XTerminal => Err("XTerminal import requires raw JSON content".to_string()),
     }
 }
 

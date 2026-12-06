@@ -421,7 +421,9 @@ fn split_ssh_tokens(line: &str) -> Vec<String> {
             '\\' if in_double => {
                 if let Some(&next) = chars.peek() {
                     if next == '"' || next == '\\' {
-                        current.push(chars.next().unwrap());
+                        if let Some(escaped) = chars.next() {
+                            current.push(escaped);
+                        }
                     } else {
                         current.push(ch);
                     }
@@ -1180,7 +1182,7 @@ pub fn parse_ssh_config_hosts(custom_path: Option<String>) -> Result<SshConfigPa
 
 #[tauri::command]
 pub fn get_ssh_config_watch_status(state: State<'_, SshConfigWatcherState>) -> SshConfigWatchStatus {
-    let guard = state.inner.lock().unwrap();
+    let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     SshConfigWatchStatus {
         enabled: guard.enabled,
         config_path: normalize_display_path(&guard.config_path),
@@ -1205,7 +1207,7 @@ pub fn set_ssh_config_watch(
     let state_arc = Arc::clone(&state.inner);
 
     {
-        let mut guard = state_arc.lock().unwrap();
+        let mut guard = state_arc.lock().unwrap_or_else(|e| e.into_inner());
         // Signal any existing watcher thread to stop
         guard
             .stop_flag
@@ -1217,7 +1219,7 @@ pub fn set_ssh_config_watch(
 
     let (initial_fp, file_count) = compute_files_fingerprint(&target_path);
     {
-        let mut guard = state_arc.lock().unwrap();
+        let mut guard = state_arc.lock().unwrap_or_else(|e| e.into_inner());
         guard.watching_files = if enabled { file_count } else { 0 };
     }
 

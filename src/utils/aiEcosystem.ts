@@ -1,4 +1,6 @@
 import { ApprovalMode, InboundMcpConfig, KbConfig, McpServerConfig, RiskLevel } from '../types';
+import { encryptSecret, decryptSecret } from './sessionStorage';
+import { ENC_V2_PREFIX, getCachedDecryptedSecret, isVaultHydrated } from './vault';
 
 const STORAGE_KEY_KB_CONFIG = 'aiterminal_kb_config';
 const STORAGE_KEY_MCP_SERVERS = 'aiterminal_mcp_servers';
@@ -168,10 +170,20 @@ export function getInboundMcpConfig(): InboundMcpConfig {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
-        const token =
-          typeof parsed.bearer_token === 'string' && parsed.bearer_token.trim()
-            ? parsed.bearer_token.trim()
-            : generateInboundMcpToken();
+        const rawToken =
+          typeof parsed.bearer_token === 'string' ? parsed.bearer_token.trim() : '';
+        let token = '';
+        if (rawToken) {
+          if (rawToken.startsWith(ENC_V2_PREFIX) && getCachedDecryptedSecret(rawToken) === undefined) {
+            // Vault has not hydrated yet: preserve the encrypted token on disk instead of
+            // overwriting it with a newly generated random token.
+            token = '';
+          } else {
+            token = decryptSecret(rawToken).trim();
+          }
+        } else {
+          token = generateInboundMcpToken();
+        }
         return {
           enabled: Boolean(parsed.enabled),
           port:
@@ -200,8 +212,30 @@ export function getInboundMcpConfig(): InboundMcpConfig {
 
 export function saveInboundMcpConfig(config: InboundMcpConfig): void {
   try {
-    localStorage.setItem(STORAGE_KEY_INBOUND_MCP, JSON.stringify(config));
-    window.dispatchEvent(new CustomEvent('aiterminal_inbound_mcp_updated', { detail: config }));
+    let storedToken = config.bearer_token ? encryptSecret(config.bearer_token) : '';
+    if (!config.bearer_token && !isVaultHydrated()) {
+      try {
+        const existingRaw = localStorage.getItem(STORAGE_KEY_INBOUND_MCP);
+        if (existingRaw) {
+          const existingParsed = JSON.parse(existingRaw);
+          if (
+            typeof existingParsed?.bearer_token === 'string' &&
+            existingParsed.bearer_token.startsWith(ENC_V2_PREFIX)
+          ) {
+            storedToken = existingParsed.bearer_token;
+          }
+        }
+      } catch {
+        // Ignore corrupt existing storage
+      }
+    }
+    localStorage.setItem(
+      STORAGE_KEY_INBOUND_MCP,
+      JSON.stringify({ ...config, bearer_token: storedToken })
+    );
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('aiterminal_inbound_mcp_updated', { detail: config }));
+    }
   } catch {
     // Ignore storage quota errors
   }

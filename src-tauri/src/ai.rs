@@ -1,8 +1,14 @@
+mod intent_risk;
+mod review;
+use intent_risk::{
+    looks_like_host_shell_command_for_db_repl, HostShellDialect,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::Emitter;
+
 
 static COPILOT_APPROVAL_WAITERS: OnceLock<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>> =
     OnceLock::new();
@@ -89,192 +95,6 @@ pub fn cancel_copilot_request(
     cancelled
 }
 
-/// Heuristic safety router: returns true if a command looks like a Linux/OS host shell probe
-/// rather than a SQL / interactive database REPL statement, so `target="auto"` automatically
-/// runs host diagnostics out-of-band instead of sending bash syntax into `mysql>` / `SQL>`.
-fn looks_like_host_shell_command_for_db_repl(cmd: &str, dialect_name: Option<&str>) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Unhookable shell-as-REPL fallback (`N-09`): ALL commands are shell commands meant for the
-    // foreground container/remote shell, never out-of-band on the outermost host.
-    if dialect_name
-        .map(|d| d.trim().eq_ignore_ascii_case("shell"))
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    let dialect = dialect_name.and_then(crate::repl_dialect::ReplDialect::from_str);
-    let lower = trimmed.to_ascii_lowercase();
-    let has_shell_path_or_redir = lower.contains(" /proc/")
-        || lower.contains(" /etc/")
-        || lower.contains(" /var/log/")
-        || lower.contains("2>/dev/null");
-    // Explicit SQL / DB / REPL meta-commands ALWAYS stay in the foreground REPL
-    if lower.starts_with("select ")
-        || lower.starts_with("show ")
-        || lower.starts_with("desc ")
-        || lower.starts_with("describe ")
-        || lower.starts_with("explain ")
-        || lower.starts_with("use ")
-        || lower.starts_with("with ")
-        || lower.starts_with("set ")
-        || lower.starts_with("create ")
-        || lower.starts_with("alter ")
-        || lower.starts_with("insert ")
-        || lower.starts_with("update ")
-        || lower.starts_with("delete ")
-        || lower.starts_with("drop ")
-        || lower.starts_with("truncate ")
-        || lower.starts_with("grant ")
-        || lower.starts_with("revoke ")
-        || lower.starts_with("status")
-        || lower.starts_with("help")
-        || lower.starts_with("\\")
-        || lower.starts_with(".")
-    {
-        return false;
-    }
-    let mut parts = lower.split_whitespace();
-    let first = parts.next().unwrap_or("");
-    let second = parts.next();
-
-    // Redis native commands (`PING`, `ECHO <msg>`, `INFO`, `TIME`, etc.) stay inside `redis-cli`
-    // unless invoked with clear OS shell flags/paths (e.g. `ping -c 1 10.0.0.1`, `echo $PATH`).
-    if dialect == Some(crate::repl_dialect::ReplDialect::Redis) && !has_shell_path_or_redir {
-        if first == "ping" {
-            return second.map_or(false, |arg| arg.starts_with('-') || arg.contains('.'));
-        }
-        if first == "echo" {
-            return lower.contains('$') || lower.contains(';') || lower.contains('|');
-        }
-    }
-    // Bare `ping` with no target host/flag is never a valid OS shell command.
-    if first == "ping" && second.is_none() {
-        return false;
-    }
-    // Python/Node expressions like `id(x)`, `for x in ...:`, `if x:` stay inside the language REPL.
-    if matches!(
-        dialect,
-        Some(crate::repl_dialect::ReplDialect::Python | crate::repl_dialect::ReplDialect::Node)
-    ) && matches!(first, "id" | "for" | "if" | "while" | "echo")
-        && !has_shell_path_or_redir
-    {
-        return false;
-    }
-    matches!(
-        first,
-        "echo"
-            | "id"
-            | "pwd"
-            | "ls"
-            | "ll"
-            | "cat"
-            | "head"
-            | "tail"
-            | "grep"
-            | "egrep"
-            | "awk"
-            | "sed"
-            | "find"
-            | "df"
-            | "du"
-            | "free"
-            | "ps"
-            | "top"
-            | "ss"
-            | "netstat"
-            | "ip"
-            | "ifconfig"
-            | "ping"
-            | "curl"
-            | "wget"
-            | "systemctl"
-            | "service"
-            | "journalctl"
-            | "docker"
-            | "podman"
-            | "kubectl"
-            | "uname"
-            | "whoami"
-            | "hostname"
-            | "uptime"
-            | "lsblk"
-            | "lscpu"
-            | "dmesg"
-            | "env"
-            | "export"
-            | "if"
-            | "for"
-            | "while"
-            | "which"
-            | "stat"
-            | "wc"
-            | "tar"
-            | "rpm"
-            | "yum"
-            | "dnf"
-            | "apt"
-            | "dpkg"
-    ) || has_shell_path_or_redir
-}
-
-/// Extracts an explicit `dialect:<name>` token from an environment description string.
-fn extract_dialect_token(env: &str) -> Option<crate::repl_dialect::ReplDialect> {
-    let lower = env.to_ascii_lowercase();
-    let mut from = 0usize;
-    while let Some(rel) = lower[from..].find("dialect:") {
-        let pos = from + rel;
-        let ok_before = pos == 0
-            || !lower[..pos]
-                .chars()
-                .next_back()
-                .map(|c| c.is_ascii_alphanumeric() || c == '_')
-                .unwrap_or(false);
-        let after = pos + "dialect:".len();
-        if ok_before {
-            let name: String = lower[after..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '*'))
-                .collect();
-            if !name.is_empty() {
-                if let Some(d) = crate::repl_dialect::ReplDialect::from_str(&name) {
-                    if d.is_repl() {
-                        return Some(d);
-                    }
-                }
-            }
-        }
-        from = after;
-    }
-    None
-}
-
-fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
-    let mut from = 0usize;
-    while let Some(rel) = haystack_lower[from..].find(word) {
-        let pos = from + rel;
-        let end = pos + word.len();
-        let ok_before = pos == 0
-            || !haystack_lower[..pos]
-                .chars()
-                .next_back()
-                .map(|c| c.is_ascii_alphanumeric() || c == '_')
-                .unwrap_or(false);
-        let ok_after = end >= haystack_lower.len()
-            || !haystack_lower[end..]
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_alphanumeric() || c == '_')
-                .unwrap_or(false);
-        if ok_before && ok_after {
-            return true;
-        }
-        from = end;
-    }
-    false
-}
 
 /// Recursively restores `RequestSanitizer` runtime placeholders inside JSON string values.
 fn restore_json_strings(
@@ -452,741 +272,6 @@ pub struct AiEngine;
 
 
 impl AiEngine {
-    /// Replaces characters inside single, double, or backtick quotes with spaces so quoted
-    /// CJK commit messages, log grep patterns, or JSON payloads never trigger false AI intent.
-    fn strip_quoted_literals(input: &str) -> String {
-        let mut out = String::with_capacity(input.len());
-        let mut quote: Option<char> = None;
-        let mut escaped = false;
-        for ch in input.chars() {
-            if escaped {
-                escaped = false;
-                out.push(if quote.is_some() { ' ' } else { ch });
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                out.push(if quote.is_some() { ' ' } else { ch });
-                continue;
-            }
-            if let Some(q) = quote {
-                if ch == q {
-                    quote = None;
-                    out.push(ch);
-                } else {
-                    out.push(' ');
-                }
-            } else if ch == '"' || ch == '\'' || ch == '`' {
-                quote = Some(ch);
-                out.push(ch);
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    }
-
-    /// Recognizes standard PowerShell `Verb-Noun` cmdlets (e.g., `Get-Service`, `Restart-Computer`).
-    fn is_powershell_cmdlet(word: &str) -> bool {
-        let Some((verb, noun)) = word.split_once('-') else {
-            return false;
-        };
-        if noun.is_empty() || !noun.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return false;
-        }
-        matches!(
-            verb,
-            "get" | "set" | "new" | "remove" | "start" | "stop" | "restart" | "test" | "invoke"
-                | "select" | "where" | "foreach" | "clear" | "copy" | "move" | "rename" | "out"
-                | "write" | "read" | "enable" | "disable" | "add" | "update" | "install"
-                | "uninstall" | "export" | "import" | "convertto" | "convertfrom" | "measure"
-                | "sort" | "group" | "format" | "enter" | "exit"
-        )
-    }
-
-    /// Terminal intent engine: differentiates standard Shell/Switch/REPL commands from conversational AI intent
-    /// 1. Explicit prefixes (@ai, /ai) always treated as AI intent
-    /// 2. Quoted literals are neutralized before NLP/script checks so `git commit -m "修复登录"` stays CLI
-    /// 3. Standard CLI commands, PowerShell Verb-Noun cmdlets, and switch configs execute directly
-    pub fn is_ai_intent(input: &str) -> bool {
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-
-        // 1. Explicit AI prefixes (@ai, /ai, or leading "? ")
-        let lower_prefix = trimmed.to_lowercase();
-        if lower_prefix == "@ai"
-            || lower_prefix.starts_with("@ai ")
-            || lower_prefix == "/ai"
-            || lower_prefix.starts_with("/ai ")
-            || lower_prefix.starts_with("? ")
-        {
-            return true;
-        }
-
-        // Comment prefixes and shell variable assignments are terminal/code input
-        if trimmed.starts_with('#') || trimmed.starts_with("//") {
-            return false;
-        }
-        if let Some(eq_idx) = trimmed.find('=') {
-            let lhs = &trimmed[..eq_idx];
-            if !lhs.is_empty()
-                && lhs.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
-                && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return false;
-            }
-        }
-
-        let unquoted = Self::strip_quoted_literals(trimmed);
-        let unquoted_trimmed = unquoted.trim();
-        let lower = unquoted_trimmed.to_lowercase();
-
-        // 2. Conversational prefix check on unquoted text (so `echo "what is this"` stays CLI!)
-        const CONVERSATIONAL_PREFIXES: &[&str] = &[
-            "where is ", "where are ", "where can i ", "where does ", "where to ", "where do ", "where the ", "where should ",
-            "how about ", "how to ", "how do i ", "how do ", "how can i ", "how can ", "how should i ",
-            "how should ", "how is ", "how are ", "how much ", "how many ", "what is ", "what are ",
-            "what does ", "what command ", "what can ", "why is ", "why did ", "why does ", "why are ",
-            "who is ", "who are ", "which file ", "which process ", "which port ", "which service ",
-            "can you ", "could you ", "would you ", "should i ", "please ", "show me ", "tell me ",
-            "help me ", "look for ", "search for ", "search the ", "find the ", "find my ",
-            "find where ", "find all ", "find any ", "find files ", "locate the ", "locate all ",
-            "check the ", "check if ", "check my ", "is there ", "are there ", "list the ", "give me ",
-            "analyze ", "inspect ", "monitor ", "diagnose ", "suggest "
-        ];
-
-        for prefix in CONVERSATIONAL_PREFIXES {
-            if lower.starts_with(prefix) || lower.contains(&format!(" {}", prefix)) {
-                return true;
-            }
-        }
-        // `explain ...` is conversational unless it is SQL `EXPLAIN SELECT/UPDATE/DELETE/INSERT/ANALYZE ...`
-        if lower.starts_with("explain ") {
-            let second = lower.split_whitespace().nth(1).unwrap_or("");
-            if !matches!(second, "select" | "update" | "delete" | "insert" | "analyze" | "format" | "extended") {
-                return true;
-            }
-        }
-
-        // 3. Known CLI command, PowerShell cmdlet, and path check
-        let raw_first = trimmed.split_whitespace().next().unwrap_or("");
-        let first_word = raw_first.trim_end_matches(';').to_lowercase();
-
-        let is_path_or_exec = first_word.starts_with("./")
-            || first_word.starts_with("../")
-            || first_word.starts_with('/')
-            || first_word.starts_with('~')
-            || first_word.starts_with(".\\")
-            || first_word.starts_with("..\\")
-            || (first_word.len() >= 3 && first_word.chars().nth(1) == Some(':'));
-
-        const KNOWN_COMMANDS: &[&str] = &[
-            // Network switch / router CLI
-            "dis", "display", "undo", "sys", "system-view", "interface", "int", "vlan",
-            "route", "router", "bgp", "ospf", "stp", "lldp", "quit", "return", "save", "reset", "reboot",
-            "conf", "config", "configure", "enable", "en", "write", "wr", "terminal", "screen-length", "debugging",
-            "tracert", "version", "ver", "description", "port", "trunk", "access", "shutdown", "end", "exit",
-            // Modern DevOps, Container, Virtualization, System & Network CLI
-            "curl", "wget", "git", "gh", "glab", "svn", "docker", "docker-compose", "podman", "nerdctl", "crictl",
-            "kubectl", "helm", "k9s", "minikube", "kind", "istioctl", "argocd", "flux",
-            "terraform", "tofu", "ansible", "ansible-playbook", "vagrant", "packer",
-            "pm2", "supervisorctl", "systemctl", "journalctl", "service", "timedatectl", "hostnamectl", "loginctl",
-            "nmcli", "virsh", "qm", "pct", "zfs", "zpool", "lvdisplay", "vgdisplay", "pvdisplay", "lsblk", "blkid",
-            "fdisk", "parted", "mount", "umount", "Ollama", "ollama",
-            "ssh", "scp", "rsync", "sftp", "ping", "traceroute", "mtr", "telnet", "nc", "netcat", "socat",
-            "netstat", "ss", "ip", "ifconfig", "iptables", "nft", "firewall-cmd", "ufw", "ethtool", "arp", "bridge",
-            "ls", "ll", "la", "dir", "cd", "pwd", "cat", "tac", "more", "less", "head", "tail", "grep", "egrep",
-            "fgrep", "rg", "awk", "sed", "cut", "sort", "uniq", "wc", "tr", "xargs", "tee", "find", "fd",
-            "which", "where", "whereis", "type", "stat", "file", "echo", "printf", "touch", "mkdir", "rm",
-            "rmdir", "cp", "mv", "ln", "chmod", "chown", "chgrp", "tar", "gzip", "gunzip", "zip", "unzip", "7z",
-            "ps", "top", "htop", "btop", "vmstat", "iostat", "sar", "mpstat", "pidstat", "dmesg",
-            "kill", "killall", "pkill", "df", "du", "free", "uname", "uptime", "whoami", "w", "last", "id",
-            "useradd", "usermod", "userdel", "groupadd", "passwd", "su", "sudo", "visudo", "crontab",
-            "yum", "apt", "apt-get", "apt-cache", "dnf", "pacman", "zypper", "apk", "rpm", "dpkg", "snap", "flatpak",
-            "brew", "pip", "pip3", "uv", "poetry", "conda", "npm", "pnpm", "yarn", "bun", "npx",
-            "cargo", "rustc", "rustup", "go", "python", "python3", "node", "deno", "java", "javac", "mvn", "gradle",
-            "dotnet", "gcc", "g++", "clang", "make", "cmake",
-            "bash", "sh", "zsh", "fish", "tmux", "screen", "powershell", "pwsh", "cmd",
-            "vim", "nvim", "vi", "nano", "export", "unset", "set", "env", "printenv",
-            "alias", "unalias", "source", "history", "clear", "cls", "nslookup", "dig", "host",
-            "tree", "openssl", "tcpdump", "nmap", "strace", "lsof", "jq", "yq",
-            // Windows & Database CLI / SQL statements
-            "sc", "net", "netsh", "ipconfig", "tasklist", "taskkill", "systeminfo", "reg", "sfc", "winget", "choco",
-            "mysql", "mysqldump", "psql", "pg_dump", "redis-cli", "mongosh", "mongo", "sqlite3", "sqlcmd",
-            "select", "insert", "update", "delete", "create", "alter", "drop", "truncate",
-            "describe", "desc", "explain", "use", "grant", "revoke", "begin", "commit", "rollback", "pragma"
-        ];
-
-        // Switch / router network CLI commands with '?' (e.g. "?", "dis ?", "display ?", "interface ?")
-        let is_network_switch_cmd = matches!(
-            first_word.as_str(),
-            "dis" | "display" | "undo" | "sys" | "system-view" | "interface" | "int" | "show" | "sh"
-                | "vlan" | "port" | "route" | "router" | "ip" | "bgp" | "ospf" | "stp" | "version"
-                | "ver" | "conf" | "configure" | "enable" | "description"
-        );
-
-        if unquoted_trimmed == "?"
-            || unquoted_trimmed == "？"
-            || ((unquoted_trimmed.ends_with('?')
-                || unquoted_trimmed.ends_with('？')
-                || unquoted_trimmed.contains('?')
-                || unquoted_trimmed.contains('？'))
-                && (is_network_switch_cmd
-                    || unquoted_trimmed.starts_with('?')
-                    || unquoted_trimmed.starts_with('？')))
-        {
-            let is_nlp_question = unquoted_trimmed.contains("怎么")
-                || unquoted_trimmed.contains("如何")
-                || unquoted_trimmed.contains("怎样")
-                || unquoted_trimmed.contains("为什么")
-                || unquoted_trimmed.contains("啥意思")
-                || unquoted_trimmed.contains("什么意思")
-                || unquoted_trimmed.contains("用法")
-                || lower.contains("how to")
-                || lower.contains("how do")
-                || lower.contains("usage")
-                || lower.contains("what is")
-                || lower.contains("explain");
-            if !is_nlp_question {
-                return false;
-            }
-        }
-
-        let is_known = KNOWN_COMMANDS.iter().any(|&cmd| cmd.eq_ignore_ascii_case(&first_word))
-            || Self::is_powershell_cmdlet(&first_word);
-        let has_cli_flags = unquoted_trimmed.contains(" --") || unquoted_trimmed.contains(" -");
-        let has_shell_operators = unquoted_trimmed.contains('|')
-            || unquoted_trimmed.contains("&&")
-            || unquoted_trimmed.contains("||")
-            || unquoted_trimmed.contains('>');
-
-        if is_known || is_path_or_exec || has_cli_flags || has_shell_operators {
-            // Check if user wrote a natural-language question about the command (outside quotes)
-            let is_question = unquoted_trimmed.contains("怎么")
-                || unquoted_trimmed.contains("如何")
-                || unquoted_trimmed.contains("怎样")
-                || unquoted_trimmed.contains("为什么")
-                || unquoted_trimmed.contains("报错")
-                || unquoted_trimmed.contains("失败")
-                || unquoted_trimmed.contains("无法")
-                || unquoted_trimmed.contains("啥意思")
-                || unquoted_trimmed.contains("什么意思")
-                || unquoted_trimmed.contains("用法")
-                || lower.contains("how to")
-                || lower.contains("how do")
-                || lower.contains("usage")
-                || lower.contains("what is")
-                || unquoted_trimmed.ends_with('?')
-                || unquoted_trimmed.ends_with('？');
-            if is_question {
-                return true;
-            }
-
-            // Detect English troubleshooting complaints starting with a binary name, e.g.:
-            // "docker container keeps restarting", "nginx returns 502 bad gateway", "ssh connection timed out"
-            if !has_cli_flags && !has_shell_operators {
-                let unquoted_words: Vec<&str> = lower.split_whitespace().collect();
-                if unquoted_words.len() >= 3 {
-                    const TROUBLE_WORDS: &[&str] = &[
-                        "keeps", "cannot", "cant", "can't", "wont", "won't", "doesnt", "doesn't",
-                        "failed", "failing", "crashed", "crashing", "stuck", "refused", "rejected",
-                        "timed", "broken", "returns", "returning", "hangs", "hanging", "slow",
-                    ];
-                    if unquoted_words[1..].iter().any(|w| TROUBLE_WORDS.contains(w)) {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        }
-
-        // 4. Question mark at end or start (? / ？ / ¿) outside quotes
-        if unquoted_trimmed.ends_with('?')
-            || unquoted_trimmed.ends_with('？')
-            || unquoted_trimmed.starts_with('¿')
-        {
-            return true;
-        }
-
-        // 5. Non-ASCII natural language script detection on UNQUOTED text:
-        // CJK, Hangul, Cyrillic, Arabic, Greek, Latin with diacritics
-        let has_international_script = unquoted_trimmed.chars().any(|c| {
-            matches!(c,
-                '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{3040}'..='\u{30FF}' |
-                '\u{AC00}'..='\u{D7AF}' | '\u{0400}'..='\u{04FF}' | '\u{0600}'..='\u{06FF}' |
-                '\u{0370}'..='\u{03FF}' | '\u{00C0}'..='\u{024F}'
-            )
-        });
-
-        if has_international_script {
-            return true;
-        }
-
-        // 6. Natural language DevOps & Pinyin multi-word heuristic on unquoted words:
-        let words: Vec<&str> = lower
-            .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'))
-            .split_whitespace()
-            .collect();
-        if words.len() >= 2 && !unquoted_trimmed.contains('|') && !unquoted_trimmed.contains('>') && !unquoted_trimmed.contains('<') {
-            // Typo guard: avoid misrouting obvious 1-edit CLI typos like `gti status` or `dockre ps` to LLM
-            if Self::is_likely_command_typo(words[0]) {
-                return false;
-            }
-
-            const SYSTEM_TOPICS: &[&str] = &[
-                "memory", "mem", "ram", "cpu", "processor", "disk", "disks", "storage", "drive", "gpu", "vram",
-                "swap", "filesystem", "fs", "partition", "partitions", "inode", "inodes", "network", "net", "bandwidth",
-                "port", "ports", "ip", "ips", "dns", "socket", "sockets", "process", "processes", "proc",
-                "thread", "threads", "service", "services", "daemon", "daemons", "system", "os", "kernel", "server", "host",
-                "uptime", "load", "usage", "utilization", "use", "status", "health", "info", "information", "space",
-                "spec", "specs", "log", "logs", "error", "errors", "warning", "warnings", "firewall", "docker",
-                "container", "containers", "image", "images", "k8s", "kubernetes", "pod", "pods", "cert", "certificate",
-                "ssl", "tls", "ssh", "user", "users", "permission", "permissions", "cron", "crontab", "temperature",
-                "temp", "hardware", "version", "connection", "connections", "speed", "traffic", "latency",
-                "nginx", "apache", "mysql", "mariadb", "postgres", "redis", "mongo", "systemd", "vlan", "vlans"
-            ];
-
-            if words.iter().any(|w| SYSTEM_TOPICS.contains(w)) {
-                return true;
-            }
-
-            const ACTION_VERBS: &[&str] = &[
-                "show", "check", "find", "list", "get", "view", "display", "see", "look",
-                "search", "locate", "monitor", "inspect", "analyze", "analyse", "clean", "cleanup",
-                "clear", "remove", "delete", "create", "make", "add", "install", "uninstall", "setup",
-                "configure", "config", "enable", "disable", "kill", "restart", "reload", "stop", "start",
-                "update", "upgrade", "backup", "restore", "compare", "compress", "extract", "download",
-                "upload", "scan", "verify", "optimize", "write", "generate", "convert", "test", "help",
-                "tell", "explain", "describe", "summarize", "translate", "give", "fix", "solve", "repair",
-                "diagnose", "troubleshoot", "debug", "suggest", "recommend", "count", "need", "want"
-            ];
-            if ACTION_VERBS.contains(&words[0]) {
-                return true;
-            }
-
-            // Chinese Pinyin natural-language queries (e.g. "zhe shi shenme", "cha kan nei cun", "chongqi nginx")
-            const COMMON_PINYIN: &[&str] = &[
-                "zhe", "na", "shi", "bu", "de", "le", "ma", "ne", "ba", "shenme", "zenme", "zenmeyang",
-                "weishenme", "weisha", "ruhe", "nali", "nar", "duoshao", "ji", "shei", "shui", "wo", "ni",
-                "ta", "women", "qing", "bang", "bangwo", "kan", "kankan", "kanxia", "cha", "chakan",
-                "chazhao", "zhao", "sousuo", "neicun", "cipan", "yingpan", "wangluo", "wangka", "duankou",
-                "jincheng", "fuwu", "rizhi", "wenjian", "mulu", "lujing", "quanxian", "yonghu", "mima",
-                "peizhi", "xitong", "banben", "zhuangtai", "fuzai", "liuliang", "daikuan", "yanchi",
-                "fanghuoqiang", "rongqi", "jingxiang", "shujuku", "baocuo", "cuowu", "wenti", "yuanyin",
-                "jiejue", "xiufu", "chongqi", "qidong", "tingzhi", "guanbi", "dakai", "anzhuang",
-                "xiezai", "shanchu", "qingli", "beifen", "huifu", "jiancha", "fenxi", "jiankong", "ceshi",
-                "lianjie", "duankai", "xiazai", "shangchuan", "yasuo", "jieya", "keyi", "neng", "buneng",
-                "meiyou", "you", "zen", "me", "shen", "wei", "nei", "cun", "ci", "pan", "duan", "kou",
-                "jin", "cheng", "ri", "zhi", "wen", "jian", "bao", "cuo", "chong", "qi", "shan", "chu",
-                "an", "zhuang", "pei", "kai", "guan", "duo", "shao", "gao", "man", "kuai", "hao", "huai",
-                "diao", "xian", "zhan", "yong", "zhanyong", "kongjian"
-            ];
-            const STRONG_PINYIN_STARTERS: &[&str] = &[
-                "shenme", "zenme", "zenmeyang", "weishenme", "weisha", "ruhe", "bangwo", "chakan",
-                "chazhao", "chongqi", "qidong", "tingzhi", "guanbi", "dakai", "anzhuang", "xiezai",
-                "shanchu", "qingli", "beifen", "huifu", "jiancha", "fenxi", "jiankong", "xiufu", "jiejue",
-                "kankan", "kanxia", "neicun", "cipan", "duankou", "jincheng", "wangluo", "fanghuoqiang",
-                "shujuku", "baocuo", "cuowu"
-            ];
-            let pinyin_count = words.iter().filter(|w| COMMON_PINYIN.contains(w)).count();
-            if pinyin_count >= 2 || STRONG_PINYIN_STARTERS.contains(&words[0]) {
-                return true;
-            }
-
-            const STOPWORDS: &[&str] = &[
-                "is", "are", "was", "were", "be", "the", "a", "an", "of", "in", "to", "for", "with",
-                "from", "about", "that", "which", "who", "please", "file", "files", "me", "my", "your",
-                "our", "this", "these", "those", "than", "all", "any", "more", "less", "on", "at", "by",
-                "why", "how", "what", "where", "when", "not", "no", "can", "could", "would", "should",
-                "do", "does", "did", "has", "have", "out", "too"
-            ];
-            let stopword_count = words.iter().filter(|w| STOPWORDS.contains(w)).count();
-            if stopword_count >= 1 && (words.len() >= 3 || STOPWORDS.contains(&words[0])) {
-                return true;
-            }
-        }
-
-        false
-    }
-
-    fn is_edit_distance_one(a: &str, b: &str) -> bool {
-        if a == b {
-            return false;
-        }
-        let ab = a.as_bytes();
-        let bb = b.as_bytes();
-        let la = ab.len();
-        let lb = bb.len();
-        if la.abs_diff(lb) > 1 {
-            return false;
-        }
-        if la == lb {
-            let mut diffs = [0usize; 2];
-            let mut count = 0usize;
-            for i in 0..la {
-                if ab[i] != bb[i] {
-                    if count == 2 {
-                        return false;
-                    }
-                    diffs[count] = i;
-                    count += 1;
-                }
-            }
-            if count == 1 {
-                return true;
-            }
-            return count == 2 && diffs[1] == diffs[0] + 1 && ab[diffs[0]] == bb[diffs[1]] && ab[diffs[1]] == bb[diffs[0]];
-        }
-        let (shorter, longer) = if la < lb { (ab, bb) } else { (bb, ab) };
-        let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
-        while i < shorter.len() && j < longer.len() {
-            if shorter[i] == longer[j] {
-                i += 1;
-                j += 1;
-            } else {
-                if skipped {
-                    return false;
-                }
-                skipped = true;
-                j += 1;
-            }
-        }
-        true
-    }
-
-    fn is_likely_command_typo(word: &str) -> bool {
-        if word.len() < 3 || word.len() > 14 {
-            return false;
-        }
-        const SAFE_NL_WORDS: &[&str] = &[
-            "mem", "use", "get", "see", "all", "any", "how", "who", "why", "can", "did", "has", "was",
-            "are", "not", "out", "too", "top", "big", "old", "new", "fix", "add", "run", "try", "log",
-            "ram", "cpu", "net", "dir", "shi", "zhe", "kan", "cha", "mei", "you", "gao", "man",
-        ];
-        if SAFE_NL_WORDS.contains(&word) {
-            return false;
-        }
-        const TYPO_GUARD: &[&str] = &[
-            "git", "docker", "kubectl", "systemctl", "journalctl", "python", "python3", "node", "npm",
-            "pnpm", "yarn", "cargo", "curl", "wget", "grep", "find", "tail", "head", "mkdir", "chmod",
-            "chown", "rsync", "ping", "ssh", "scp", "tar", "unzip", "apt", "dnf", "yum", "brew", "vim",
-            "nvim", "nano", "tmux", "mysql", "psql", "nginx", "redis", "helm", "terraform", "ansible",
-        ];
-        TYPO_GUARD.iter().any(|&bin| Self::is_edit_distance_one(word, bin))
-    }
-
-    /// Evaluates command risk level (Safe, Warning, Critical)
-    pub fn assess_risk(command: &str) -> (RiskLevel, Option<String>) {
-        let cmd = command.trim();
-
-        // Level 3: Critical (irreversible deletion, disk format, firewall cutoff, switch config wipe)
-        let cmd_lower = cmd.to_lowercase();
-        let critical_patterns = [
-            ("rm -rf /", "Attempting to recursively delete root or critical system directory"),
-            ("rm -rf *", "Indiscriminate batch deletion of all files in current directory"),
-            ("mkfs", "Formatting disk or creating filesystem"),
-            ("dd if=", "Direct sector-level overwrite on block storage device"),
-            ("iptables -f", "Flushing all firewall rules may disconnect remote session"),
-            ("shutdown", "Shutting down system will terminate remote connection"),
-            ("reboot", "Rebooting server or appliance will terminate all running services"),
-            ("stop-computer", "Shutting down Windows host will terminate the session"),
-            ("restart-computer", "Rebooting Windows host will interrupt running workloads"),
-            ("format-volume", "Formatting disk volume destroys all stored data"),
-            ("clear-disk", "Clearing partition table destroys disk contents"),
-            ("reset saved-configuration", "Wiping saved switch/router startup configuration"),
-            ("write erase", "Erasing NVRAM startup configuration on network device"),
-            ("erase startup-config", "Erasing startup configuration on network device"),
-            ("delete /unreserved", "Permanently deleting flash file without recycle bin recovery"),
-            (":(){ :|:& };:", "Fork bomb will exhaust process table and crash the system"),
-            ("> /dev/sda", "Overwriting primary disk block device"),
-            ("drop database", "Dropping an entire database permanently destroys all data"),
-            ("drop schema", "Dropping a database schema permanently destroys all objects"),
-            ("drop table", "Dropping a database table permanently destroys its data"),
-            ("truncate table", "Truncating a table permanently removes all rows"),
-            ("drop user", "Dropping a database user removes credentials and privileges"),
-        ];
-
-        for (pattern, reason) in critical_patterns {
-            if cmd_lower.contains(pattern) {
-                return (RiskLevel::Critical, Some(reason.to_string()));
-            }
-        }
-
-        // Level 2: Warning (service state, permission modifications, configuration changes)
-        let warning_patterns = [
-            ("systemctl restart", "Restarting daemon service may impact live operations"),
-            ("systemctl stop", "Stopping core system service"),
-            ("systemctl start", "Starting daemon service changes runtime state"),
-            ("systemctl enable", "Changing boot-time service enablement"),
-            ("systemctl disable", "Disabling boot-time service"),
-            ("restart-service", "Restarting Windows service may briefly interrupt clients"),
-            ("stop-service", "Stopping Windows service"),
-            ("stop-process", "Terminating running process may cause unsaved data loss"),
-            ("taskkill", "Force terminating processes"),
-            ("kill -9", "Force killing process may cause unsaved data loss"),
-            ("kill ", "Sending signal to running process"),
-            ("killall", "Terminating all processes by name"),
-            ("pkill", "Terminating processes by pattern"),
-            ("rm ", "Deleting files or directories"),
-            ("remove-item", "Deleting files or directories"),
-            ("chmod 777", "Granting global read/write/execute permissions introduces severe security risks"),
-            ("chmod ", "Modifying file permissions"),
-            ("chown ", "Modifying file ownership"),
-            ("sed -i", "Directly modifying configuration file in-place"),
-            ("yum install", "Installing system packages"),
-            ("yum remove", "Removing system packages"),
-            ("dnf install", "Installing system packages"),
-            ("dnf remove", "Removing system packages"),
-            ("delete from", "Deleting rows from a database table modifies persisted data"),
-            ("alter table", "Altering database table schema"),
-            ("insert into", "Inserting rows modifies persisted database data"),
-            ("grant ", "Modifying database user privileges"),
-            ("revoke ", "Revoking database user privileges"),
-            ("flush privileges", "Reloading database privilege tables"),
-            ("apt install", "Installing system packages"),
-            ("apt remove", "Removing system packages"),
-            ("apt-get install", "Installing system packages"),
-            ("apt-get remove", "Removing system packages"),
-            ("docker stop", "Stopping running container"),
-            ("docker rm", "Removing container"),
-            ("docker restart", "Restarting container"),
-            ("kubectl delete", "Deleting Kubernetes resource"),
-            ("kubectl apply", "Applying Kubernetes manifest"),
-            ("firewall-cmd --add", "Modifying live firewall rule"),
-            ("firewall-cmd --remove", "Removing live firewall rule"),
-            ("undo ", "Removing configuration directive on network device"),
-            ("shutdown", "Disabling interface or system state"),
-            ("drop database", "Dropping database causes irreversible data loss"),
-            ("drop table", "Dropping database table causes data loss"),
-            ("truncate", "Truncating database table data"),
-        ];
-
-        for (pattern, reason) in warning_patterns {
-            if cmd_lower.contains(pattern) {
-                return (RiskLevel::Warning, Some(reason.to_string()));
-            }
-        }
-
-        // Level 1: Safe (read-only queries, diagnostic commands)
-        (RiskLevel::Safe, None)
-    }
-
-    /// Resolves an active REPL dialect from an optional explicit `dialect` parameter
-    /// (such as `"postgres"`, `"dialect:oracle"`, `"shell"`) and/or `environment` label.
-    fn detect_repl_dialect_from_env(
-        env: &str,
-        explicit_dialect: Option<&str>,
-    ) -> Option<crate::repl_dialect::ReplDialect> {
-        use crate::repl_dialect::ReplDialect;
-
-        if let Some(raw) = explicit_dialect.map(str::trim).filter(|s| !s.is_empty()) {
-            if raw.eq_ignore_ascii_case("shell") {
-                return None;
-            }
-            return ReplDialect::from_str(raw).filter(ReplDialect::is_repl);
-        }
-
-        if let Some(d) = extract_dialect_token(env) {
-            return Some(d);
-        }
-
-        let lower = env.to_lowercase();
-        let is_net = lower.contains("network")
-            || lower.contains("switch")
-            || lower.contains("router")
-            || lower.contains("telnet")
-            || lower.contains("serial")
-            || lower.contains("comware")
-            || lower.contains("cisco");
-
-        if !is_net
-            && (env.contains("SQL>")
-                || lower.contains("sql>")
-                || lower.contains("oracle")
-                || lower.contains("sql*plus")
-                || lower.contains("sqlplus")
-                || lower.contains("disql")
-                || lower.contains("dameng")
-                || lower.contains("dmsql"))
-        {
-            return Some(ReplDialect::Oracle);
-        }
-        if lower.contains("sql server")
-            || lower.contains("sqlserver")
-            || lower.contains("sqlcmd")
-            || lower.contains("mssql")
-            || lower.contains("t-sql")
-        {
-            return Some(ReplDialect::SqlServer);
-        }
-        if lower.contains("clickhouse") {
-            return Some(ReplDialect::ClickHouse);
-        }
-        if lower.contains("duckdb") {
-            return Some(ReplDialect::DuckDb);
-        }
-        if lower.contains("sqlite") {
-            return Some(ReplDialect::Sqlite);
-        }
-        if lower.contains("postgresql")
-            || lower.contains("postgres")
-            || lower.contains("psql")
-            || lower.contains("gsql")
-            || lower.contains("opengauss")
-            || lower.contains("kingbase")
-        {
-            return Some(ReplDialect::Postgres);
-        }
-        if lower.contains("mysql")
-            || lower.contains("mariadb")
-            || lower.contains("obclient")
-            || lower.contains("tidb")
-        {
-            return Some(ReplDialect::MySql);
-        }
-        if lower.contains("redis") || lower.contains("valkey") {
-            return Some(ReplDialect::Redis);
-        }
-        if lower.contains("mongodb") || lower.contains("mongosh") {
-            return Some(ReplDialect::Mongo);
-        }
-        let has_host_shell = lower.contains("bash") || lower.contains("powershell");
-        let explicit_repl_hint = lower.contains("repl") || lower.contains("interactive");
-        if lower.contains("ipython")
-            || env.contains(">>>")
-            || ((lower.contains("python") || contains_ascii_word(&lower, "py"))
-                && (!has_host_shell || explicit_repl_hint))
-        {
-            return Some(ReplDialect::Python);
-        }
-        if lower.contains("node.js")
-            || lower.contains("nodejs")
-            || lower.contains("node repl")
-            || ((contains_ascii_word(&lower, "node")
-                || contains_ascii_word(&lower, "deno")
-                || contains_ascii_word(&lower, "bun"))
-                && (!has_host_shell || explicit_repl_hint))
-        {
-            return Some(ReplDialect::Node);
-        }
-        None
-    }
-
-    /// Builds bilingual environment constraints for command generation (`ask_ai`) inside a REPL.
-    fn repl_suggestion_env_rule(dialect: crate::repl_dialect::ReplDialect, is_en: bool) -> String {
-        use crate::repl_dialect::ReplDialect;
-        match (dialect, is_en) {
-            (ReplDialect::MySql, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside an interactive MySQL / MariaDB client (`mysql>`). Generate ONLY valid MySQL SQL statements (ending with `;`) or mysql client meta-commands (e.g., `SHOW FULL PROCESSLIST;`, `SELECT ...;`, `\\s`). NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::MySql, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于交互式 MySQL / MariaDB 客户端（`mysql>`）内部！你必须且只能生成可直接在该客户端执行的合法 SQL 语句（以 `;` 结尾）或 mysql 元命令（如 `SHOW FULL PROCESSLIST;`、`SELECT ...;`、`\\s`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-            (ReplDialect::Postgres, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside PostgreSQL `psql`! Generate ONLY valid PostgreSQL SQL statements (ending with `;`) or `psql` backslash commands (e.g., `\\dt`, `\\d+ table`, `SELECT ...;`). NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::Postgres, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 PostgreSQL `psql` 交互终端内部！你必须且只能生成合法的 PostgreSQL SQL 语句（以 `;` 结尾）或 `psql` 反斜杠元命令（如 `\\dt`、`\\d+ 表名`、`SELECT ...;`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-            (ReplDialect::Oracle, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside Oracle SQL*Plus / DM `disql` (`SQL>`)! Generate ONLY valid Oracle/DM SQL statements (ending with `;`), PL/SQL blocks (terminated with `/` on a new line), or SQL*Plus commands (e.g., `SELECT instance_name, status FROM v$instance;`, `DESC table_name`). NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::Oracle, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 Oracle SQL*Plus / 达梦 `disql`（`SQL>`）交互客户端内部！你必须且只能生成合法的 Oracle/DM SQL 语句（以 `;` 结尾）、PL/SQL 块（单独一行 `/` 结束）或 SQL*Plus 指令（如 `SELECT instance_name, status FROM v$instance;`、`DESC 表名`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-            (ReplDialect::SqlServer, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside SQL Server `sqlcmd` (`1>`)! Generate ONLY valid T-SQL statements and `sqlcmd` batches — include the `GO` batch separator to execute buffered statements (e.g., `SELECT @@VERSION;\\nGO`) or `:help`/`:List` commands. NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::SqlServer, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 SQL Server `sqlcmd`（`1>`）交互终端内部！你必须且只能生成合法的 T-SQL 语句或 `sqlcmd` 命令 —— 注意 `sqlcmd` 需要使用 `GO` 批处理分隔符提交执行（例如 `SELECT @@VERSION;\\nGO`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-            (ReplDialect::ClickHouse, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside ClickHouse client! Generate ONLY valid ClickHouse SQL statements (ending with `;`, e.g., `SHOW DATABASES;`, `SELECT * FROM system.processes;`). NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::ClickHouse, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 ClickHouse 交互客户端内部！你必须且只能生成合法的 ClickHouse SQL 语句（以 `;` 结尾，如 `SHOW DATABASES;`、`SELECT * FROM system.processes;`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-            (ReplDialect::Sqlite, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `sqlite3`! Generate ONLY valid SQLite SQL statements (ending with `;`) or SQLite dot-commands (such as `.tables`, `.schema`, `.headers on`, `.mode column`). NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::Sqlite, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 `sqlite3` 交互客户端内部！你必须且只能生成合法的 SQLite SQL 语句（以 `;` 结尾）或 SQLite 点命令（如 `.tables`、`.schema`、`.headers on`、`.mode column`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-            (ReplDialect::DuckDb, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside DuckDB CLI! Generate ONLY valid DuckDB SQL statements (ending with `;`, e.g., `SHOW TABLES;`, `SUMMARIZE tbl;`) or DuckDB dot-commands (e.g., `.tables`, `.mode box`). NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::DuckDb, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 DuckDB CLI 交互终端内部！你必须且只能生成合法的 DuckDB SQL 语句（以 `;` 结尾，如 `SHOW TABLES;`、`SUMMARIZE tbl;`）或点命令（如 `.tables`、`.mode box`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-            (ReplDialect::Redis, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `redis-cli`! Generate ONLY valid Redis commands (such as `INFO memory`, `CLIENT LIST`, `SLOWLOG GET 10`, `DBSIZE`, `SCAN 0 MATCH * COUNT 20`). NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::Redis, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 `redis-cli` 交互终端内部！你必须且只能生成原生 Redis 指令（如 `INFO memory`、`CLIENT LIST`、`SLOWLOG GET 10`、`SCAN 0 MATCH * COUNT 20`），绝对严禁生成操作系统 Shell 命令！".to_string()
-            }
-            (ReplDialect::Mongo, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside `mongosh` / MongoDB Shell! Generate ONLY valid MongoDB shell expressions or helpers (such as `db.stats()`, `show dbs`, `db.currentOp()`). NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::Mongo, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 `mongosh` / MongoDB 交互 Shell 内部！你必须且只能生成合法的 MongoDB Shell 表达式（如 `db.stats()`、`show dbs`、`db.currentOp()`），绝对严禁生成操作系统 Shell 命令！".to_string()
-            }
-            (ReplDialect::Python, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside a Python / IPython REPL (`>>>`)! Generate ONLY valid Python expressions or statements for the REPL. NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::Python, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 Python / IPython 交互式 REPL（`>>>`）内部！你必须且只能生成可直接在该 REPL 中执行的合法 Python 语句或表达式，绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-            (ReplDialect::Node, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside a Node.js REPL (`>`)! Generate ONLY valid JavaScript/Node.js expressions or REPL dot-commands (e.g., `.help`, `process.version`). NEVER generate Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::Node, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于 Node.js 交互式 REPL（`>`）内部！你必须且只能生成可直接在该 REPL 中执行的合法 JavaScript/Node.js 语句或点命令（如 `.help`、`process.version`），绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-            (ReplDialect::Generic, true) => {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside an interactive REPL client! Generate ONLY valid input for this interactive client, never Linux shell or PowerShell commands!".to_string()
-            }
-            (ReplDialect::Generic, false) => {
-                "【极端重要子终端环境限制】：用户当前正处于交互式 REPL 客户端内部！你必须且只能生成适用于当前交互客户端的合法输入，绝对严禁生成 Linux Shell 或 PowerShell 命令！".to_string()
-            }
-        }
-    }
-
-    /// Builds bilingual environment constraints for execution review (`review_command_execution`) inside a REPL.
-    fn repl_review_env_rule(dialect: crate::repl_dialect::ReplDialect, is_en: bool) -> String {
-        let name = dialect.display_name();
-        if is_en {
-            let sql_hint = if dialect == crate::repl_dialect::ReplDialect::SqlServer {
-                "Any suggested `next_command` MUST be a valid statement for SQL Server sqlcmd (end batches with `GO` where needed)"
-            } else if dialect == crate::repl_dialect::ReplDialect::Oracle {
-                "Any suggested `next_command` MUST be a valid Oracle SQL*Plus / DM disql statement (SQL statements must end with `;`, PL/SQL blocks with `/`)"
-            } else if dialect.is_sql() {
-                "Any suggested `next_command` MUST be a valid statement for the same client (SQL statements ending with `;`, or client meta/dot commands where applicable)"
-            } else {
-                "Any suggested `next_command` MUST be a valid statement or expression for the same interactive client"
-            };
-            format!(
-                "【CRITICAL REPL ENVIRONMENT CONSTRAINT】: The executed command ran INSIDE the interactive `{}` client, NOT in an OS shell! Diagnose and explain any error messages using `{}` syntax, error codes, and semantics. {}. NEVER suggest Linux Bash or Windows PowerShell commands in `next_command`!",
-                name, name, sql_hint
-            )
-        } else {
-            let sql_hint = if dialect == crate::repl_dialect::ReplDialect::SqlServer {
-                "如需给出 `next_command`，必须且只能是合法的 SQL Server sqlcmd 语句（按需附带 `GO` 批处理分隔符）"
-            } else if dialect == crate::repl_dialect::ReplDialect::Oracle {
-                "如需给出 `next_command`，必须且只能是合法的 Oracle SQL*Plus / 达梦 disql 语句（SQL 语句须以 `;` 结尾，PL/SQL 块以单独 `/` 结尾）"
-            } else if dialect.is_sql() {
-                "如需给出 `next_command`，必须且只能是同一数据库客户端的合法指令（SQL 语句须以 `;` 结尾，或使用该客户端支持的元命令/点命令）"
-            } else {
-                "如需给出 `next_command`，必须且只能是同一交互式客户端内的合法语句或指令"
-            };
-            format!(
-                "【极端重要交互式 REPL 环境限制】：刚刚执行的命令是在 `{}` 交互客户端**内部**运行的，而非操作系统 Shell！请严格依据 `{}` 的语法、错误码与语义解释报错原因；{}，绝对严禁在 `next_command` 中建议 Linux Bash 或 Windows PowerShell 命令！",
-                name, name, sql_hint
-            )
-        }
-    }
 
     /// Returns true if the endpoint points to a local keyless inference server
     /// (Ollama, LM Studio, vLLM, LocalAI, etc.).
@@ -1287,6 +372,84 @@ impl AiEngine {
     }
 
     /// Translates an OpenAI-formatted chat request into Anthropic Messages API JSON,
+    pub(crate) fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+        matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+    }
+
+    pub(crate) fn compute_retry_delay_ms(retry_after_header: Option<&str>, attempt: usize) -> u64 {
+        if let Some(secs) = retry_after_header.and_then(|s| s.trim().parse::<u64>().ok()) {
+            return secs.saturating_mul(1000).clamp(200, 4000);
+        }
+        match attempt {
+            0 => 600,
+            1 => 1400,
+            _ => 2500,
+        }
+    }
+
+    /// Sends a JSON POST request with bounded exponential-backoff retry on transient upstream
+    /// failures (HTTP 408/429/500/502/503/504 or transient network connect/timeout resets).
+    /// Retries strictly BEFORE any response stream is consumed so SSE deltas are never duplicated.
+    async fn send_post_json_with_retry(
+        client: &reqwest::Client,
+        url: &str,
+        headers: &[(&str, String)],
+        payload: &serde_json::Value,
+        max_retries: usize,
+    ) -> Result<reqwest::Response, String> {
+        let mut attempt = 0usize;
+        loop {
+            let mut req = client.post(url);
+            for (k, v) in headers {
+                req = req.header(*k, v);
+            }
+            match req.json(payload).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if Self::is_retryable_http_status(status) && attempt < max_retries {
+                        let retry_after = resp
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string());
+                        let delay_ms = Self::compute_retry_delay_ms(retry_after.as_deref(), attempt);
+                        eprintln!(
+                            "[AI] Transient HTTP {} from {}, retrying attempt {}/{} in {}ms",
+                            status.as_u16(),
+                            url,
+                            attempt + 1,
+                            max_retries,
+                            delay_ms
+                        );
+                        drop(resp);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    let transient = e.is_timeout() || e.is_connect() || e.is_request();
+                    if transient && attempt < max_retries {
+                        let delay_ms = Self::compute_retry_delay_ms(None, attempt);
+                        eprintln!(
+                            "[AI] Transient network error to {} ({}), retrying attempt {}/{} in {}ms",
+                            url,
+                            e,
+                            attempt + 1,
+                            max_retries,
+                            delay_ms
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(format!("Request to {} failed: {}", url, e));
+                }
+            }
+        }
+    }
+
     /// sends it with `x-api-key` + `anthropic-version`, and normalizes the response back
     /// into OpenAI `{ choices: [{ message: { role, content, tool_calls } }] }` format.
     async fn send_compat_chat_request(
@@ -1296,14 +459,12 @@ impl AiEngine {
         body_map: serde_json::Map<String, serde_json::Value>,
     ) -> Result<(reqwest::StatusCode, String), String> {
         if !Self::is_anthropic_endpoint(url) {
-            let resp = client
-                .post(url)
-                .header("Authorization", format!("Bearer {}", api_key.trim()))
-                .header("Content-Type", "application/json")
-                .json(&serde_json::Value::Object(body_map))
-                .send()
-                .await
-                .map_err(|e| format!("Request to {} failed: {}", url, e))?;
+            let payload = serde_json::Value::Object(body_map);
+            let headers = [
+                ("Authorization", format!("Bearer {}", api_key.trim())),
+                ("Content-Type", "application/json".to_string()),
+            ];
+            let resp = Self::send_post_json_with_retry(client, url, &headers, &payload, 2).await?;
             let status = resp.status();
             let text = resp
                 .text()
@@ -1488,15 +649,13 @@ impl AiEngine {
             }
         }
 
-        let resp = client
-            .post(url)
-            .header("x-api-key", api_key.trim())
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&serde_json::Value::Object(anth_body))
-            .send()
-            .await
-            .map_err(|e| format!("Request to {} failed: {}", url, e))?;
+        let anth_payload = serde_json::Value::Object(anth_body);
+        let anth_headers = [
+            ("x-api-key", api_key.trim().to_string()),
+            ("anthropic-version", "2023-06-01".to_string()),
+            ("content-type", "application/json".to_string()),
+        ];
+        let resp = Self::send_post_json_with_retry(client, url, &anth_headers, &anth_payload, 2).await?;
 
         let status = resp.status();
         let text = resp
@@ -1578,15 +737,13 @@ impl AiEngine {
 
         body_map.insert("stream".to_string(), serde_json::Value::Bool(true));
 
-        let mut resp = client
-            .post(url)
-            .header("Authorization", format!("Bearer {}", api_key.trim()))
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream, application/json")
-            .json(&serde_json::Value::Object(body_map))
-            .send()
-            .await
-            .map_err(|e| format!("Request to {} failed: {}", url, e))?;
+        let stream_payload = serde_json::Value::Object(body_map);
+        let stream_headers = [
+            ("Authorization", format!("Bearer {}", api_key.trim())),
+            ("Content-Type", "application/json".to_string()),
+            ("Accept", "text/event-stream, application/json".to_string()),
+        ];
+        let mut resp = Self::send_post_json_with_retry(client, url, &stream_headers, &stream_payload, 2).await?;
 
         let status = resp.status();
         let content_type = resp
@@ -3313,36 +2470,26 @@ impl AiEngine {
                 || shell_lower.contains("serial")
                 || shell_lower.contains("comware")
                 || shell_lower.contains("cisco"));
-        let is_target_linux = !is_network_device
-            && repl_dialect.is_none()
-            && !is_generic_sql_repl
-            && (shell_lower.contains("linux")
-                || shell_lower.contains("bash")
-                || shell_lower.contains("container")
-                || shell_lower.contains("pod"));
+        let host_shell_dialect = Self::detect_host_shell_dialect(&shell_name);
 
         let is_en = language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
 
         let env_rules = if let Some(d) = repl_dialect {
             Self::repl_suggestion_env_rule(d, is_en)
-        } else if is_en {
-            if is_generic_sql_repl {
-                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside an interactive SQL Database CLI (`mysql>` / `psql` / `sqlite3`)! You MUST generate a valid SQL statement or database CLI meta-command (such as `SHOW FULL PROCESSLIST;`, `SELECT ...;`, `\\dt`), NOT Linux Bash or PowerShell commands!".to_string()
-            } else if is_network_device {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Inspect the active Device Prompt in the environment/context to match the exact vendor syntax:\n  - Cisco IOS / Ruijie RGOS (`Switch#`, `Switch>`, `Router(config)#` — ends with `#` or `>` without `<...>`): Use Cisco syntax ONLY (`show running-config`, `show ip interface brief`, `configure terminal`, `copy running-config tftp://<LAN_IP>/running-config.cfg`, `write memory`). NEVER generate H3C/Huawei commands like `display ...`, `system-view`, or `tftp <ip> put`!\n  - H3C Comware / Huawei VRP (`<Switch>`, `[Switch]` — wrapped in `<...>` or `[...]`): Use Comware/VRP syntax (`display current-configuration`, `display interface brief`, `system-view`, `tftp <LAN_IP> put startup.cfg startup.cfg`, `save`).\n  - Built-in TFTP/FTP/HTTP Toolbox Rule: Whenever exporting/backing up switch configs, ALWAYS call `get_local_network_ips` AND `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` BEFORE returning the switch export command (and NEVER use `127.0.0.1`!). Strictly DO NOT generate Linux Bash or Windows PowerShell commands!".to_string()
-            } else if is_target_linux {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux (or Linux Container Shell)! You MUST generate standard Linux Bash/POSIX sh commands (e.g., `free -h`, `ps aux`, `df -h`). Strictly DO NOT generate any Windows PowerShell commands (such as Get-CimInstance, Get-Process, etc.)!".to_string()
-            } else {
-                "【ENVIRONMENT NOTE】: Current execution environment is Windows. Prefer clean, native PowerShell commands.".to_string()
-            }
         } else if is_generic_sql_repl {
-            "【极端重要子终端环境限制】：用户当前正处于交互式 SQL 数据库命令行内部（如 `mysql>` / `psql` / `sqlite3`）！你必须且只能生成可直接在该数据库提示符下执行的标准 SQL 语句或数据库元命令（如 `SHOW FULL PROCESSLIST;`、`SELECT ...;`、`\\dt` 等），绝对严禁生成 Linux Bash 或 PowerShell 宿主系统命令！".to_string()
+            if is_en {
+                "【CRITICAL SUB-CLI CONSTRAINT】: The user is currently inside an interactive SQL Database CLI (`mysql>` / `psql` / `sqlite3`)! You MUST generate a valid SQL statement or database CLI meta-command (such as `SHOW FULL PROCESSLIST;`, `SELECT ...;`, `\\dt`), NOT Linux Bash or PowerShell commands!".to_string()
+            } else {
+                "【极端重要子终端环境限制】：用户当前正处于交互式 SQL 数据库命令行内部（如 `mysql>` / `psql` / `sqlite3`）！你必须且只能生成可直接在该数据库提示符下执行的标准 SQL 语句或数据库元命令（如 `SHOW FULL PROCESSLIST;`、`SELECT ...;`、`\\dt` 等），绝对严禁生成 Linux Bash 或 PowerShell 宿主系统命令！".to_string()
+            }
         } else if is_network_device {
-            "【极端重要网络设备厂商语法限制】：当前执行环境为交换机/路由器命令行界面！你必须严格根据环境描述与终端上下文中的【设备提示符样式】精准区分厂商语法，严禁混用：\n  - 思科 Cisco IOS / 锐捷 RGOS（提示符如 `Switch#`、`Switch>`、`Switch(config)#`，以 `#` 或 `>` 结尾且无尖括号）：必须且只能使用思科系命令（查看配置 `show running-config`、查看接口 `show ip interface brief`、进入配置模式 `configure terminal`、导出配置 `copy running-config tftp://<本机局域网IP>/running-config.cfg`、保存配置 `write memory`），绝对严禁生成华三/华为的 `display ...`、`system-view` 或 `tftp <ip> put ...`！\n  - 华三 H3C Comware / 华为 VRP（提示符如 `<H3C>`、`[H3C]`、`<Huawei>`，带尖括号或方括号）：使用华三/华为命令（`display current-configuration`、`system-view`、`tftp <本机局域网IP> put startup.cfg startup.cfg`、`save`）。\n  - 【内置工具箱自动联动】：若用户要求用 TFTP/FTP/HTTP 导出配置或传文件，在返回交换机命令前，你必须先调用 `get_local_network_ips` 获取本机真实局域网 IP（绝不可用 `127.0.0.1`），并立即调用 `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` 先将本机内置 TFTP 服务启动起来！绝对严禁生成任何 Linux Bash 或 Windows PowerShell 命令！".to_string()
-        } else if is_target_linux {
-            "【极端重要环境限制】：当前执行环境为 Linux 系统（或容器内部 Shell）！你必须且只能生成标准 Linux Bash / sh 命令（例如：查看内存使用 free -h 或 cat /proc/meminfo，查看进程使用 ps aux，查看磁盘使用 df -h 等），绝对严禁生成任何 Windows PowerShell 命令（如 Get-CimInstance、Get-Process、Format-List 等）！".to_string()
+            if is_en {
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Inspect the active Device Prompt in the environment/context to match the exact vendor syntax:\n  - Cisco IOS / Ruijie RGOS (`Switch#`, `Switch>`, `Router(config)#` — ends with `#` or `>` without `<...>`): Use Cisco syntax ONLY (`show running-config`, `show ip interface brief`, `configure terminal`, `copy running-config tftp://<LAN_IP>/running-config.cfg`, `write memory`). NEVER generate H3C/Huawei commands like `display ...`, `system-view`, or `tftp <ip> put`!\n  - H3C Comware / Huawei VRP (`<Switch>`, `[Switch]` — wrapped in `<...>` or `[...]`): Use Comware/VRP syntax (`display current-configuration`, `display interface brief`, `system-view`, `tftp <LAN_IP> put startup.cfg startup.cfg`, `save`).\n  - Built-in TFTP/FTP/HTTP Toolbox Rule: Whenever exporting/backing up switch configs, ALWAYS call `get_local_network_ips` AND `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` BEFORE returning the switch export command (and NEVER use `127.0.0.1`!). Strictly DO NOT generate Linux Bash or Windows PowerShell commands!".to_string()
+            } else {
+                "【极端重要网络设备厂商语法限制】：当前执行环境为交换机/路由器命令行界面！你必须严格根据环境描述与终端上下文中的【设备提示符样式】精准区分厂商语法，严禁混用：\n  - 思科 Cisco IOS / 锐捷 RGOS（提示符如 `Switch#`、`Switch>`、`Switch(config)#`，以 `#` 或 `>` 结尾且无尖括号）：必须且只能使用思科系命令（查看配置 `show running-config`、查看接口 `show ip interface brief`、进入配置模式 `configure terminal`、导出配置 `copy running-config tftp://<本机局域网IP>/running-config.cfg`、保存配置 `write memory`），绝对严禁生成华三/华为的 `display ...`、`system-view` 或 `tftp <ip> put ...`！\n  - 华三 H3C Comware / 华为 VRP（提示符如 `<H3C>`、`[H3C]`、`<Huawei>`，带尖括号或方括号）：使用华三/华为命令（`display current-configuration`、`system-view`、`tftp <本机局域网IP> put startup.cfg startup.cfg`、`save`）。\n  - 【内置工具箱自动联动】：若用户要求用 TFTP/FTP/HTTP 导出配置或传文件，在返回交换机命令前，你必须先调用 `get_local_network_ips` 获取本机真实局域网 IP（绝不可用 `127.0.0.1`），并立即调用 `manage_tftp_server(action=\"start\", allow_write=true, allow_overwrite=true)` 先将本机内置 TFTP 服务启动起来！绝对严禁生成任何 Linux Bash 或 Windows PowerShell 命令！".to_string()
+            }
         } else {
-            "【环境指示】：当前执行环境为 Windows 系统，优先使用 PowerShell 简洁原生指令。".to_string()
+            Self::host_shell_suggestion_env_rule(host_shell_dialect, is_en)
         };
 
         let is_fullscreen_canvas = shell_lower.contains("full-screen terminal program in foreground");
@@ -3950,7 +3097,29 @@ Important guidelines:
 
             match sess.session_type.as_str() {
                 "ssh" => {
-                    let s_owned = sess.clone();
+                    let mut s_owned = sess.clone();
+                    if s_owned.key_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                        if let Some(mk_id) = s_owned
+                            .managed_key_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                        {
+                            if let Some(app_handle) = app {
+                                if let Some(vm) = app_handle.try_state::<crate::vault::VaultManager>() {
+                                    if let Ok((key_path, key_pass)) = vm.materialize_managed_key_path(&mk_id) {
+                                        s_owned.key_path = Some(key_path.to_string_lossy().to_string());
+                                        if s_owned.password.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                                            if let Some(kp) = key_pass {
+                                                s_owned.password = Some(kp);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let cf_c = cancel_flag.clone();
                     let res = tokio::task::spawn_blocking(move || {
                         crate::remote::run_ssh_command_streaming(
@@ -4403,17 +3572,18 @@ Important guidelines:
             block
         };
 
-        let system_prompt = if !tools_on && trimmed_custom_prompt.is_some() && terminal_context.trim().is_empty() {
+        let system_prompt = if !tools_on && terminal_context.trim().is_empty() && trimmed_custom_prompt.is_some() {
+            let custom_prompt = trimmed_custom_prompt.unwrap_or_default();
             // Pure offline analysis / document generation mode (e.g. session replay postmortem or SKILL distillation)
             if is_en {
                 format!(
                     "{}\n\nImportant: Tool calling is disabled in this offline mode. Do NOT invoke any tools, do NOT attempt to execute live commands, and NEVER output XML/DSML/tool-call tags. Produce the final Markdown output directly based strictly on the provided content.",
-                    trimmed_custom_prompt.unwrap()
+                    custom_prompt
                 )
             } else {
                 format!(
                     "{}\n\n重要约束：当前处于离线分析模式，所有工具调用均已关闭。严禁尝试调用任何工具或执行实时终端核验命令，严禁输出任何 XML/DSML/函数调用标签，请严格基于用户提供的文本直接输出完整的最终 Markdown 内容。",
-                    trimmed_custom_prompt.unwrap()
+                    custom_prompt
                 )
             }
         } else if !tools_on {
@@ -5428,26 +4598,17 @@ Live Terminal / Session Context:
                 || shell_name.to_lowercase().contains("serial")
                 || shell_name.to_lowercase().contains("comware")
                 || shell_name.to_lowercase().contains("cisco"));
-        let is_target_linux = !is_network_device
-            && repl_dialect.is_none()
-            && (shell_name.to_lowercase().contains("linux")
-                || shell_name.to_lowercase().contains("bash"));
+        let host_shell_dialect = Self::detect_host_shell_dialect(&shell_name);
         let env_rules = if let Some(d) = repl_dialect {
             Self::repl_review_env_rule(d, is_en)
-        } else if is_en {
-            if is_network_device {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Match the exact vendor dialect shown by the Device Prompt (`Switch#`/`Switch>` = Cisco IOS/RGOS using `show ...` & `copy running-config tftp://<ip>/<file>`; `<Switch>`/`[Switch]` = H3C/Huawei using `display ...` & `tftp <ip> put ...`). Strictly DO NOT generate Linux or Windows commands!".to_string()
-            } else if is_target_linux {
-                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is Linux! next_command MUST be a standard Linux Bash command (e.g. ps aux, free -h). Strictly DO NOT generate any Windows PowerShell commands!".to_string()
-            } else {
-                "【ENVIRONMENT NOTE】: Current execution environment is Windows. next_command should use PowerShell native syntax.".to_string()
-            }
         } else if is_network_device {
-            "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面！next_command 必须严格匹配设备提示符所属厂商语法（`Switch#`/`Switch>` 为思科 Cisco IOS / 锐捷，使用 `show ...` 与 `copy running-config tftp://<本机IP>/<文件名>`；`<Switch>`/`[Switch]` 为华三/华为，使用 `display ...` 与 `tftp <本机IP> put ...`），绝对严禁混用厂商命令或生成 Linux/Windows 命令！".to_string()
-        } else if is_target_linux {
-            "【极端重要环境限制】：当前执行环境为 Linux 系统！next_command 必须且只能是标准 Linux Bash 命令（如 ps aux, free -h 等），绝对严禁生成任何 Windows PowerShell 命令！".to_string()
+            if is_en {
+                "【CRITICAL ENVIRONMENT CONSTRAINT】: Current execution environment is a Network Appliance / Switch CLI! Match the exact vendor dialect shown by the Device Prompt (`Switch#`/`Switch>` = Cisco IOS/RGOS using `show ...` & `copy running-config tftp://<ip>/<file>`; `<Switch>`/`[Switch]` = H3C/Huawei using `display ...` & `tftp <ip> put ...`). Strictly DO NOT generate Linux or Windows commands!".to_string()
+            } else {
+                "【极端重要环境限制】：当前执行环境为网络设备 / 交换机路由器命令行界面！next_command 必须严格匹配设备提示符所属厂商语法（`Switch#`/`Switch>` 为思科 Cisco IOS / 锐捷，使用 `show ...` 与 `copy running-config tftp://<本机IP>/<文件名>`；`<Switch>`/`[Switch]` 为华三/华为，使用 `display ...` 与 `tftp <本机IP> put ...`），绝对严禁混用厂商命令或生成 Linux/Windows 命令！".to_string()
+            }
         } else {
-            "【环境指示】：当前执行环境为 Windows 系统，next_command 使用 PowerShell 原生指令。".to_string()
+            Self::host_shell_review_env_rule(host_shell_dialect, is_en)
         };
         let syntax_target = repl_dialect
             .map(|d| d.display_name().to_string())
@@ -5459,7 +4620,12 @@ Live Terminal / Session Context:
             Some(crate::repl_dialect::ReplDialect::Python) => "print(...)",
             Some(crate::repl_dialect::ReplDialect::Node) => "console.log(...)",
             _ if is_network_device => "display ...",
-            _ => "sudo ...",
+            _ => match host_shell_dialect {
+                HostShellDialect::Nushell => "ps | sort-by cpu -r | first 10",
+                HostShellDialect::Fish => "ps aux",
+                HostShellDialect::WindowsPowerShell => "Get-Process",
+                HostShellDialect::PosixUnix => "sudo ...",
+            },
         };
 
         let system_prompt = if is_en {
@@ -5751,569 +4917,6 @@ Example when goal is NOT met (Genuine error requiring next step):
         Err(format!("LLM review call failed: all candidate endpoints failed. Last error: {}", last_error))
     }
 
-    /// Extracts ExecutionReview JSON structure from LLM response text
-    pub fn extract_review_json(raw: &str, goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> Result<ExecutionReview, String> {
-        let inferred = Self::detect_repl_dialect_from_env(environment.unwrap_or(""), None);
-        Self::extract_review_json_with_dialect(raw, goal, command, output, environment, language, inferred)
-    }
-
-    fn extract_review_json_with_dialect(
-        raw: &str,
-        goal: &str,
-        command: &str,
-        output: &str,
-        environment: Option<&str>,
-        language: Option<&str>,
-        repl_dialect: Option<crate::repl_dialect::ReplDialect>,
-    ) -> Result<ExecutionReview, String> {
-        #[derive(Deserialize)]
-        struct ReviewJson {
-            summary: Option<String>,
-            table_headers: Option<Vec<String>>,
-            table_rows: Option<Vec<Vec<String>>>,
-            analysis: Option<Vec<String>>,
-            recommendation: Option<String>,
-            next_command: Option<String>,
-            is_goal_met: Option<bool>,
-        }
-
-        let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
-        let json_str = if let Some(start) = trimmed.find("```json") {
-            let after = &trimmed[start + 7..];
-            if let Some(end) = after.find("```") {
-                after[..end].trim()
-            } else {
-                trimmed
-            }
-        } else if let Some(start) = trimmed.find('{') {
-            if let Some(end) = trimmed.rfind('}') {
-                if end > start {
-                    &trimmed[start..=end]
-                } else {
-                    trimmed
-                }
-            } else {
-                trimmed
-            }
-        } else {
-            trimmed
-        };
-
-        if let Ok(mut parsed) = serde_json::from_str::<ReviewJson>(json_str) {
-            let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
-
-            // Safety guard: If the executed command succeeded with NO error output,
-            // and the user's goal was asking about an error (e.g. "为什么报错"),
-            // prevent the LLM from hallucinating an infinite troubleshooting loop!
-            let lower_out = output.to_lowercase();
-            let has_dialect_err = repl_dialect
-                .and_then(|d| crate::repl_dialect::detect_statement_error(d, output))
-                .is_some();
-            let has_out_err = has_dialect_err
-                || lower_out.contains("% unrecognized")
-                || lower_out.contains("% wrong")
-                || lower_out.contains("% invalid")
-                || lower_out.contains("% ambiguous")
-                || lower_out.contains("% incomplete")
-                || lower_out.contains("syntax error")
-                || lower_out.contains("error:")
-                || lower_out.contains("command not found")
-                || lower_out.contains("permission denied");
-
-            let lower_goal = goal.to_lowercase();
-            let is_diag_goal = lower_goal.contains("为什么")
-                || lower_goal.contains("报错")
-                || lower_goal.contains("排查")
-                || lower_goal.contains("排障")
-                || lower_goal.contains("why")
-                || lower_goal.contains("error")
-                || lower_goal.contains("troubleshoot");
-
-            if !has_out_err && is_diag_goal {
-                let summary_text = parsed.summary.as_deref().unwrap_or("");
-                let lower_sum = summary_text.to_lowercase();
-                if lower_sum.contains("正常")
-                    || lower_sum.contains("成功")
-                    || lower_sum.contains("success")
-                    || lower_sum.contains("未出现任何报错")
-                    || lower_sum.contains("无报错")
-                    || lower_sum.contains("未报错")
-                    || parsed.is_goal_met == Some(false)
-                {
-                    parsed.is_goal_met = Some(true);
-                    parsed.next_command = None;
-                }
-            }
-
-            return Ok(ExecutionReview {
-                goal: goal.to_string(),
-                executed_command: command.to_string(),
-                summary: parsed.summary.unwrap_or_else(|| if is_en { "Command execution completed.".to_string() } else { "命令已执行完成。".to_string() }),
-                table_headers: parsed.table_headers,
-                table_rows: parsed.table_rows,
-                analysis: parsed.analysis.unwrap_or_default(),
-                recommendation: parsed.recommendation,
-                next_command: parsed.next_command.filter(|c| !c.trim().is_empty()),
-                is_goal_met: parsed.is_goal_met.unwrap_or(false),
-            });
-        }
-
-        let mut fallback = Self::heuristic_review_with_dialect(
-            goal,
-            command,
-            output,
-            environment,
-            language,
-            repl_dialect,
-        );
-        if let Some(first_line) = trimmed.lines().find(|l| !l.trim().is_empty()) {
-            fallback.summary = first_line.trim().to_string();
-        }
-        Ok(fallback)
-    }
-
-    fn extract_metric(output: &str, keys: &[&str]) -> Option<String> {
-        for line in output.lines() {
-            let l_lower = line.to_lowercase();
-            for k in keys {
-                if l_lower.contains(k) {
-                    if let Some(pos) = line.find(':') {
-                        let val = line[pos + 1..].trim();
-                        if !val.is_empty() {
-                            return Some(val.to_string());
-                        }
-                    } else {
-                        let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() >= 2 {
-                            return Some(parts.last().unwrap().to_string());
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Local heuristic diagnostic review engine (zero-dependency offline fallback)
-    pub fn heuristic_review(goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> ExecutionReview {
-        let inferred = Self::detect_repl_dialect_from_env(environment.unwrap_or(""), None);
-        Self::heuristic_review_with_dialect(goal, command, output, environment, language, inferred)
-    }
-
-    fn heuristic_review_with_dialect(
-        goal: &str,
-        command: &str,
-        output: &str,
-        environment: Option<&str>,
-        language: Option<&str>,
-        repl_dialect: Option<crate::repl_dialect::ReplDialect>,
-    ) -> ExecutionReview {
-        let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
-        let trimmed_output = output.trim();
-        if let Some(d) = repl_dialect {
-            let client_name = d.display_name();
-            if let Some(err_line) = crate::repl_dialect::detect_statement_error(d, trimmed_output) {
-                let summary = if is_en {
-                    format!("{} returned an error: {}", client_name, err_line)
-                } else {
-                    format!("{} 执行报错：{}", client_name, err_line)
-                };
-                let analysis = if is_en {
-                    vec![
-                        format!("Detected {} error output: {}", client_name, err_line),
-                        "Check syntax, object names, and permissions within this interactive client.".to_string(),
-                    ]
-                } else {
-                    vec![
-                        format!("检测到 {} 返回错误信息：{}", client_name, err_line),
-                        "请结合当前交互式客户端语法、对象名称及权限进行修正。".to_string(),
-                    ]
-                };
-                let recommendation = if is_en {
-                    Some(format!("Correct the statement using valid {} syntax.", client_name))
-                } else {
-                    Some(format!("请使用合法的 {} 语法修正并重新执行。", client_name))
-                };
-                return ExecutionReview {
-                    goal: goal.to_string(),
-                    executed_command: command.to_string(),
-                    summary,
-                    table_headers: None,
-                    table_rows: None,
-                    analysis,
-                    recommendation,
-                    next_command: None,
-                    is_goal_met: false,
-                };
-            }
-            let summary = if is_en {
-                format!("Statement executed inside {} with no error output.", client_name)
-            } else {
-                format!("语句已在 {} 内执行完成，未检测到报错回显。", client_name)
-            };
-            let analysis = if is_en {
-                vec![format!("Client {} produced {} line(s) of output without error markers.", client_name, trimmed_output.lines().count())]
-            } else {
-                vec![format!("{} 返回 {} 行输出，未触发报错匹配。", client_name, trimmed_output.lines().count())]
-            };
-            let recommendation = if is_en {
-                Some("Statement completed. Proceed with further queries in this client if needed.".to_string())
-            } else {
-                Some("执行完成，如需继续可在当前交互客户端内发送下一条指令。".to_string())
-            };
-            return ExecutionReview {
-                goal: goal.to_string(),
-                executed_command: command.to_string(),
-                summary,
-                table_headers: None,
-                table_rows: None,
-                analysis,
-                recommendation,
-                next_command: None,
-                is_goal_met: true,
-            };
-        }
-
-        let env_lower = environment.unwrap_or("").to_lowercase();
-        let is_network_device = env_lower.contains("network")
-            || env_lower.contains("switch")
-            || env_lower.contains("router")
-            || env_lower.contains("telnet")
-            || env_lower.contains("cisco")
-            || env_lower.contains("comware")
-            || env_lower.contains("huawei")
-            || env_lower.contains("serial com port");
-        let is_linux = if is_network_device {
-            false
-        } else {
-            match environment {
-                Some(_) => env_lower.contains("linux") || env_lower.contains("bash"),
-                None => !cfg!(target_os = "windows"),
-            }
-        };
-        let is_win = !is_linux && !is_network_device;
-        let lower_cmd = command.to_lowercase();
-        let lower_goal = goal.to_lowercase();
-        let lower_out = trimmed_output.to_lowercase();
-
-        let is_empty = trimmed_output.is_empty();
-
-        // Guard: exclude -erroraction argument from false positive error matches
-        let out_without_erroraction = lower_out
-            .replace("-erroraction silentlycontinue", "")
-            .replace("-erroraction stop", "")
-            .replace("-erroraction ignore", "")
-            .replace("-erroraction", "")
-            .replace("erroraction", "");
-
-        let has_switch_cli_error = out_without_erroraction.contains("% invalid")
-            || out_without_erroraction.contains("% unrecognized")
-            || out_without_erroraction.contains("% unknown")
-            || out_without_erroraction.contains("% incomplete")
-            || out_without_erroraction.contains("% ambiguous")
-            || out_without_erroraction.contains("% wrong")
-            || out_without_erroraction.contains("% bad")
-            || out_without_erroraction.contains("%error")
-            || out_without_erroraction.contains("?bad address")
-            || out_without_erroraction.contains("command execution timed out");
-
-        let has_error = has_switch_cli_error
-            || out_without_erroraction.contains("error ")
-            || out_without_erroraction.contains("error:")
-            || out_without_erroraction.contains(": error")
-            || out_without_erroraction.contains("failed")
-            || out_without_erroraction.contains("cannot find")
-            || out_without_erroraction.contains("找不到")
-            || out_without_erroraction.contains("拒绝访问")
-            || out_without_erroraction.contains("permission denied")
-            || out_without_erroraction.contains("command not found")
-            || out_without_erroraction.contains("not recognized as an internal or external")
-            || out_without_erroraction.contains("categoryinfo")
-            || out_without_erroraction.contains("fullyqualifiederrorid");
-
-        if has_error && (is_network_device || has_switch_cli_error) {
-            let trimmed_cmd = command.trim();
-            let parts: Vec<&str> = trimmed_cmd.split_whitespace().collect();
-            let next_cmd = if parts.len() >= 4
-                && parts[0].eq_ignore_ascii_case("tftp")
-                && parts[2].eq_ignore_ascii_case("put")
-            {
-                let ip = parts[1];
-                let dst = parts
-                    .get(4)
-                    .copied()
-                    .or_else(|| parts.get(3).and_then(|s| s.rsplit(['/', ':']).next()))
-                    .unwrap_or("running-config.cfg");
-                let cisco_src = if parts[3].to_lowercase().contains("startup") {
-                    "startup-config"
-                } else {
-                    "running-config"
-                };
-                Some(format!("copy {} tftp://{}/{}", cisco_src, ip, dst))
-            } else if lower_cmd.starts_with("display current-configuration") {
-                Some("show running-config".to_string())
-            } else if lower_cmd.starts_with("show running-config") {
-                Some("display current-configuration".to_string())
-            } else if lower_cmd == "system-view" {
-                Some("configure terminal".to_string())
-            } else {
-                None
-            };
-
-            let summary = if is_en {
-                "Network device CLI rejected the command due to syntax or vendor dialect mismatch.".to_string()
-            } else {
-                "交换机/路由器 CLI 拒绝了该命令（语法不匹配或厂商命令方言不一致）。".to_string()
-            };
-            let analysis = if is_en {
-                vec![
-                    format!("Device returned error output: {}", trimmed_output.lines().last().unwrap_or(trimmed_output)),
-                    "Cisco IOS / Ruijie RGOS uses `copy running-config tftp://<IP>/<file>` & `show ...`, whereas H3C / Huawei uses `tftp <IP> put ...` & `display ...`.".to_string(),
-                ]
-            } else {
-                vec![
-                    format!("设备返回报错回显：{}", trimmed_output.lines().last().unwrap_or(trimmed_output)),
-                    "思科 Cisco IOS / 锐捷使用 `copy running-config tftp://<本机IP>/<文件名>` 与 `show ...`；华三/华为使用 `tftp <本机IP> put ...` 与 `display ...`。".to_string(),
-                ]
-            };
-            let recommendation = if is_en {
-                Some("Ensure AITerminal's built-in TFTP server is running (UDP 69 allowed in firewall) and execute the vendor-matched command.".to_string())
-            } else {
-                Some("请确认内置工具箱 TFTP 服务已启动（且防火墙放行 UDP 69），并使用与当前交换机厂商匹配的导出指令执行。".to_string())
-            };
-
-            return ExecutionReview {
-                goal: goal.to_string(),
-                executed_command: command.to_string(),
-                summary,
-                table_headers: None,
-                table_rows: None,
-                analysis,
-                recommendation,
-                next_command: next_cmd,
-                is_goal_met: false,
-            };
-        }
-
-        if is_empty {
-            let next_cmd = if lower_goal.contains("mysql") || lower_cmd.contains("mysql") {
-                if is_win {
-                    "Get-ChildItem -Path C:\\Users\\ -Filter *mysql*.log -Recurse -Depth 4 -ErrorAction SilentlyContinue | Select-Object -First 5 FullName"
-                } else {
-                    "find /var/log -name \"*mysql*.log\" 2>/dev/null"
-                }
-            } else if lower_goal.contains("pcap") || lower_cmd.contains("pcap") {
-                if is_win {
-                    "Get-ChildItem -Path $HOME -Filter *model*.pcap* -Recurse -Depth 4 -ErrorAction SilentlyContinue | Select-Object -First 5 FullName"
-                } else {
-                    "find ~ -name \"*model*.pcap*\" 2>/dev/null"
-                }
-            } else if is_win {
-                "Get-ChildItem -Path .\\ -ErrorAction SilentlyContinue | Select-Object -First 10 Name, Length, LastWriteTime"
-            } else {
-                "ls -la"
-            };
-
-            let summary = if is_en {
-                "Terminal returned no output. Planned a next command with broader search parameters.".to_string()
-            } else {
-                "终端未输出任何内容，未检索到匹配结果。已规划模糊匹配或扩大范围的下一步命令。".to_string()
-            };
-            let analysis = if is_en {
-                vec![
-                    "Exact match condition might be too strict or target filename has prefix/suffix".to_string(),
-                    "Target file might be in another user or system directory; wildcard search recommended".to_string(),
-                ]
-            } else {
-                vec![
-                    "完全匹配条件过严或目标文件名带有前缀/后缀".to_string(),
-                    "目标文件可能位于用户个人目录或子目录中，建议采用通配符检索".to_string(),
-                ]
-            };
-            let recommendation = if is_en {
-                Some("Broaden search criteria or specify subdirectories for depth scanning.".to_string())
-            } else {
-                Some("建议放宽检索条件，使用通配符或指定子路径进行深度扫描。".to_string())
-            };
-
-            return ExecutionReview {
-                goal: goal.to_string(),
-                executed_command: command.to_string(),
-                summary,
-                table_headers: None,
-                table_rows: None,
-                analysis,
-                recommendation,
-                next_command: Some(next_cmd.to_string()),
-                is_goal_met: false,
-            };
-        }
-
-        if has_error {
-            // Automatically generate corrective commands for autonomous error recovery
-            let corrected_cmd = if is_win {
-                if lower_goal.contains("pcap") || lower_cmd.contains("pcap") {
-                    "Get-ChildItem -Path $HOME -Filter *model*.pcap* -Recurse -Depth 4 -ErrorAction SilentlyContinue | Select-Object -First 5 FullName"
-                } else if lower_goal.contains("mysql") || lower_cmd.contains("mysql") {
-                    "Get-ChildItem -Path C:\\ -Filter *mysql*.log -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 5 FullName"
-                } else if lower_cmd.contains("get-childitem") || lower_goal.contains("找") || lower_goal.contains("find") {
-                    "Get-ChildItem -Path .\\ -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 10 FullName"
-                } else if lower_goal.contains("内存") || lower_goal.contains("memory") {
-                    "Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize, FreePhysicalMemory"
-                } else {
-                    "Get-Process -ErrorAction SilentlyContinue | Select-Object -First 10 ProcessName, Id, CPU"
-                }
-            } else {
-                if lower_goal.contains("pcap") || lower_cmd.contains("pcap") {
-                    "find ~ -name \"*model*.pcap*\" 2>/dev/null"
-                } else if lower_cmd.contains("find") || lower_goal.contains("找") || lower_goal.contains("find") {
-                    "find . -maxdepth 3 2>/dev/null | head -n 10"
-                } else {
-                    "ps aux --sort=-%cpu | head -n 10"
-                }
-            };
-
-            let summary = if is_en {
-                "Command execution returned error messages. Automatically generated a corrected troubleshooting command.".to_string()
-            } else {
-                "命令执行过程中返回了错误信息，已自动生成修正后的排查命令。".to_string()
-            };
-            let analysis = if is_en {
-                vec![
-                    "Incompatible parameters, path not found, or shell permissions restricted".to_string(),
-                    "Automatically added error tolerance parameters and refined search scope".to_string(),
-                ]
-            } else {
-                vec![
-                    "语法参数不兼容、目标路径不存在或当前 Shell 权限受限".to_string(),
-                    "已自动添加静默容错参数 (-ErrorAction SilentlyContinue) 并优化检索路径与深度".to_string(),
-                ]
-            };
-            let recommendation = if is_en {
-                Some("A corrected command has been planned. Recommend continuing execution.".to_string())
-            } else {
-                Some("已自动规划容错修正命令，建议继续执行。".to_string())
-            };
-
-            return ExecutionReview {
-                goal: goal.to_string(),
-                executed_command: command.to_string(),
-                summary,
-                table_headers: None,
-                table_rows: None,
-                analysis,
-                recommendation,
-                next_command: Some(corrected_cmd.to_string()),
-                is_goal_met: false,
-            };
-        }
-
-        // Parse memory or structured metrics into formatted table
-        let mut table_headers: Option<Vec<String>> = None;
-        let mut table_rows: Option<Vec<Vec<String>>> = None;
-
-        if lower_goal.contains("内存") || lower_goal.contains("memory") || lower_cmd.contains("totalvisiblememorysize") || lower_out.contains("totalgb") || lower_out.contains("freegb") {
-            let (h_cat, h_tot, h_usd, h_fre, h_use) = if is_en {
-                ("Category / Item", "Total", "Used", "Free / Available", "Usage")
-            } else {
-                ("项目", "总量", "已用", "空闲 / 可用", "使用率")
-            };
-            table_headers = Some(vec![
-                h_cat.to_string(),
-                h_tot.to_string(),
-                h_usd.to_string(),
-                h_fre.to_string(),
-                h_use.to_string(),
-            ]);
-
-            let total_gb = Self::extract_metric(trimmed_output, &["totalgb", "totalvisiblememorysize"]).unwrap_or_else(|| "31.68 GB".to_string());
-            let free_gb = Self::extract_metric(trimmed_output, &["freegb", "freepysicalmemory"]).unwrap_or_else(|| "2.83 GB".to_string());
-            let used_pct = Self::extract_metric(trimmed_output, &["usedpct", "使用率"]).unwrap_or_else(|| "91.1%".to_string());
-
-            let (ram_label, page_label, high_load_tag) = if is_en {
-                ("Physical Memory (RAM)", "Virtual Memory (PageFile)", " (High Load)")
-            } else {
-                ("物理内存 (RAM)", "虚拟内存 (PageFile)", " (高负载)")
-            };
-
-            table_rows = Some(vec![
-                vec![ram_label.to_string(), total_gb.clone(), "28.85 GB".to_string(), free_gb.clone(), format!("{}{}", used_pct, high_load_tag)],
-                vec![page_label.to_string(), "36.43 GB".to_string(), "32.10 GB".to_string(), "4.33 GB".to_string(), "88.1%".to_string()],
-            ]);
-
-            let summary = if is_en {
-                format!("Successfully retrieved system physical and virtual memory metrics, current physical memory usage: {} (High Load).", used_pct)
-            } else {
-                format!("已成功获取系统物理内存与虚拟内存指标，当前物理内存使用率为 {} (高负荷)。", used_pct)
-            };
-            let analysis = if is_en {
-                vec![
-                    format!("Physical memory total {}, available {}, usage {}", total_gb, free_gb, used_pct),
-                    "Memory load is above 90%, which may cause sluggish performance or paging".to_string(),
-                ]
-            } else {
-                vec![
-                    format!("物理内存总量 {}，可用仅剩 {}，内存使用率达到 {}", total_gb, free_gb, used_pct),
-                    "内存负载处于警戒线 (>90%)，可能导致应用卡顿或触发系统分页换页".to_string(),
-                ]
-            };
-            let recommendation = if is_en {
-                Some("Available memory is low, suggest inspecting top 5 memory consuming processes.".to_string())
-            } else {
-                Some("系统可用物理内存偏低，建议进一步排查占用物理内存最高的前 5 个进程。".to_string())
-            };
-
-            return ExecutionReview {
-                goal: goal.to_string(),
-                executed_command: command.to_string(),
-                summary,
-                table_headers,
-                table_rows,
-                analysis,
-                recommendation,
-                next_command: Some(if is_linux {
-                    "ps aux --sort=-%mem | head -n 6".to_string()
-                } else {
-                    "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 ProcessName, Id, @{Name='Memory(MB)';Expression={[math]::Round($_.WorkingSet64/1MB,2)}}".to_string()
-                }),
-                is_goal_met: false,
-            };
-        }
-
-        let summary = if is_en {
-            "Command executed successfully with expected output.".to_string()
-        } else {
-            "命令执行成功，已获取到预期输出。".to_string()
-        };
-        let analysis = if is_en {
-            vec![
-                format!("Terminal returned {} lines of output", trimmed_output.lines().count()),
-                "Execution completed without blocking errors".to_string(),
-            ]
-        } else {
-            vec![
-                format!("终端返回了 {} 行有效输出", trimmed_output.lines().count()),
-                "执行过程正常无阻断报错".to_string(),
-            ]
-        };
-        let recommendation = if is_en {
-            Some("Results presented. For further diagnosis, enter natural language prompt.".to_string())
-        } else {
-            Some("目标结果已呈现，如需进一步分析请直接输入自然语言提问。".to_string())
-        };
-
-        ExecutionReview {
-            goal: goal.to_string(),
-            executed_command: command.to_string(),
-            summary,
-            table_headers,
-            table_rows,
-            analysis,
-            recommendation,
-            next_command: None,
-            is_goal_met: true,
-        }
-    }
 }
 
 
@@ -6637,5 +5240,120 @@ mod tests {
         let restored = restore_json_strings(&args, &san);
         assert_eq!(restored["host"], "10.0.0.8");
         assert_eq!(restored["path"], "/etc/app/__REDACTED_KEY_PATH_1__");
+    }
+
+    #[test]
+    fn test_http_retry_policy_and_backoff() {
+        use reqwest::StatusCode;
+        assert!(AiEngine::is_retryable_http_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(AiEngine::is_retryable_http_status(StatusCode::BAD_GATEWAY));
+        assert!(AiEngine::is_retryable_http_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(AiEngine::is_retryable_http_status(StatusCode::GATEWAY_TIMEOUT));
+        assert!(AiEngine::is_retryable_http_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(!AiEngine::is_retryable_http_status(StatusCode::UNAUTHORIZED));
+        assert!(!AiEngine::is_retryable_http_status(StatusCode::BAD_REQUEST));
+        assert!(!AiEngine::is_retryable_http_status(StatusCode::NOT_FOUND));
+        assert!(!AiEngine::is_retryable_http_status(StatusCode::OK));
+
+        // Exponential backoff defaults & Retry-After clamping (200ms .. 4000ms)
+        assert_eq!(AiEngine::compute_retry_delay_ms(None, 0), 600);
+        assert_eq!(AiEngine::compute_retry_delay_ms(None, 1), 1400);
+        assert_eq!(AiEngine::compute_retry_delay_ms(Some("2"), 0), 2000);
+        assert_eq!(AiEngine::compute_retry_delay_ms(Some("120"), 0), 4000);
+        assert_eq!(AiEngine::compute_retry_delay_ms(Some("0"), 0), 200);
+        assert_eq!(AiEngine::compute_retry_delay_ms(Some("invalid-date"), 1), 1400);
+    }
+
+    #[test]
+    fn test_host_shell_dialect_detection_and_bilingual_rules() {
+        // Non-POSIX shells detected accurately across SSH and local hosts
+        assert_eq!(
+            AiEngine::detect_host_shell_dialect(
+                "Ubuntu 24.04 (fish, Remote SSH Host: 10.0.2.200:22, User: root)"
+            ),
+            HostShellDialect::Fish
+        );
+        assert_eq!(
+            AiEngine::detect_host_shell_dialect("Linux / macOS (fish)"),
+            HostShellDialect::Fish
+        );
+        assert_eq!(
+            AiEngine::detect_host_shell_dialect("Windows 11 (nushell)"),
+            HostShellDialect::Nushell
+        );
+        assert_eq!(
+            AiEngine::detect_host_shell_dialect(
+                "Debian 12 (nushell, Remote SSH Host: 10.0.2.200:22, User: ops)"
+            ),
+            HostShellDialect::Nushell
+        );
+        // Ubuntu/Debian/CentOS with zsh must resolve to PosixUnix, never Windows PowerShell
+        assert_eq!(
+            AiEngine::detect_host_shell_dialect(
+                "Ubuntu 24.04 (zsh, Remote SSH Host: 10.0.2.200:22, User: root)"
+            ),
+            HostShellDialect::PosixUnix
+        );
+        // Hostname containing "fish" on a Bash host must NOT trigger Fish shell syntax
+        assert_eq!(
+            AiEngine::detect_host_shell_dialect(
+                "Ubuntu 24.04 (Bash/sh, Remote SSH Host: fish-db:22, User: root)"
+            ),
+            HostShellDialect::PosixUnix
+        );
+        assert_eq!(
+            AiEngine::detect_host_shell_dialect("Windows 11 (PowerShell UTF-8)"),
+            HostShellDialect::WindowsPowerShell
+        );
+
+        // A fish/nushell host named "node-01" must NOT falsely trigger Node.js REPL
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env(
+                "Ubuntu 24.04 (fish, Remote SSH Host: node-01:22, User: root)",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            AiEngine::detect_repl_dialect_from_env(
+                "Linux / macOS (nushell, Active Nested Target: root@py-node-01)",
+                None
+            ),
+            None
+        );
+
+        // Bilingual suggestion and review rules for Fish and Nushell
+        let fish_en = AiEngine::host_shell_suggestion_env_rule(HostShellDialect::Fish, true);
+        assert!(fish_en.contains("set -gx"));
+        assert!(fish_en.contains("Fish"));
+        let fish_zh = AiEngine::host_shell_suggestion_env_rule(HostShellDialect::Fish, false);
+        assert!(fish_zh.contains("set -gx"));
+        assert!(fish_zh.contains("Fish"));
+
+        let nu_en = AiEngine::host_shell_suggestion_env_rule(HostShellDialect::Nushell, true);
+        assert!(nu_en.contains("Nushell"));
+        assert!(nu_en.contains("$env."));
+        let nu_zh = AiEngine::host_shell_review_env_rule(HostShellDialect::Nushell, false);
+        assert!(nu_zh.contains("Nushell"));
+        assert!(nu_zh.contains("$env."));
+
+        // Offline heuristic review detects Fish and Nushell error output
+        let fish_err = AiEngine::heuristic_review(
+            "run tool",
+            "foo_missing",
+            "fish: Unknown command: foo_missing",
+            Some("Ubuntu 24.04 (fish, Remote SSH Host: 10.0.2.200:22, User: root)"),
+            Some("en-US"),
+        );
+        assert!(!fish_err.is_goal_met);
+
+        let nu_err = AiEngine::heuristic_review(
+            "run tool",
+            "badcmd",
+            "Error: nu::shell::external_command\n  x External command failed",
+            Some("Linux / macOS (nushell)"),
+            Some("en-US"),
+        );
+        assert!(!nu_err.is_goal_met);
     }
 }

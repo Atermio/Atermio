@@ -501,8 +501,7 @@ impl X11World {
             self.send_single_crossing(new_hover, prev_step, 7, 2, mode, root_x, root_y); // EnterNotify (NotifyInferior)
         } else {
             // Nonlinear crossing (including entering from Root [empty] into [Toplevel, Child])
-            if !old_chain.is_empty() {
-                let last_old = *old_chain.last().unwrap();
+            if let Some(&last_old) = old_chain.last() {
                 self.send_single_crossing(last_old, 0, 8, 3, mode, root_x, root_y); // LeaveNotify (NotifyNonlinear)
                 if old_chain.len() > lcp + 1 {
                     for idx in (lcp..(old_chain.len() - 1)).rev() {
@@ -532,8 +531,9 @@ impl X11World {
                         ); // EnterNotify (NotifyNonlinearVirtual)
                     }
                 }
-                let last_new = *new_chain.last().unwrap();
-                self.send_single_crossing(last_new, 0, 7, 3, mode, root_x, root_y); // EnterNotify (NotifyNonlinear)
+                if let Some(&last_new) = new_chain.last() {
+                    self.send_single_crossing(last_new, 0, 7, 3, mode, root_x, root_y); // EnterNotify (NotifyNonlinear)
+                }
             }
         }
     }

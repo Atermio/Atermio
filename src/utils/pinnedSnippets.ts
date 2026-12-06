@@ -294,7 +294,9 @@ export function togglePinnedSnippet(id: string): { pinnedIds: string[]; isNowPin
     // Auto-expand the pinned bar when user pins a new snippet so feedback is immediate
     try {
       localStorage.setItem(STORAGE_KEY_PINNED_BAR_COLLAPSED, 'false');
-    } catch {}
+    } catch (err) {
+      console.debug('[PinnedSnippets] Failed to persist expanded bar state:', err);
+    }
   }
   const saved = setPinnedSnippetIds(next);
   return { pinnedIds: saved, isNowPinned: !exists };

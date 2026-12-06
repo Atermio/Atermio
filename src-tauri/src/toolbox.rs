@@ -1062,11 +1062,6 @@ impl ToolboxManager {
         let ssh_bin = crate::resolve_ssh_binary();
         let mut cmd = std::process::Command::new(&ssh_bin);
 
-        #[cfg(target_os = "windows")]
-        let null_host = "NUL";
-        #[cfg(not(target_os = "windows"))]
-        let null_host = "/dev/null";
-
         cmd.args([
             "-N",
             "-T",
@@ -1074,10 +1069,11 @@ impl ToolboxManager {
             &spec.ssh_port.to_string(),
             "-o",
             "ExitOnForwardFailure=yes",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            &format!("UserKnownHostsFile={}", null_host),
+        ]);
+        for arg in crate::remote::get_ssh_host_key_args() {
+            cmd.arg(arg);
+        }
+        cmd.args([
             "-o",
             "ServerAliveInterval=15",
             "-o",
@@ -1122,6 +1118,7 @@ impl ToolboxManager {
             cmd.args(["-o", "PreferredAuthentications=password,keyboard-interactive"]);
             if let Some((script_path, auth_dir)) = crate::remote::create_ssh_askpass_dir(pass, "tun") {
                 cmd.env("SSH_ASKPASS", script_path);
+                cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
                 cmd.env("SSH_ASKPASS_REQUIRE", "force");
                 cmd.env("DISPLAY", "1");
                 cleanup_dir = Some(auth_dir);

@@ -209,14 +209,21 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
     }
   };
 
+  const refreshStatusRef = useRef(refreshStatus);
+  refreshStatusRef.current = refreshStatus;
+  const handleStartServerRef = useRef(handleStartServer);
+  handleStartServerRef.current = handleStartServer;
+  const initialX11ModeRef = useRef(session.x11Mode);
+  initialX11ModeRef.current = session.x11Mode;
+
   // Auto-initialize X11 Server on mount if not already running
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const current = await refreshStatus();
+      const current = await refreshStatusRef.current();
       if (cancelled) return;
       if (!current?.running) {
-        await handleStartServer(session.x11Mode || 'embedded');
+        await handleStartServerRef.current(initialX11ModeRef.current || 'embedded');
       } else if (current.mode === 'embedded') {
         invoke('x11_request_refresh').catch(() => {});
       }

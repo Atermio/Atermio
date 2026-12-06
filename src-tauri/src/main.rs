@@ -2,6 +2,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // Fast-path native SSH_ASKPASS mode: executes directly via CreateProcess/execve with ZERO
+    // cmd.exe/sh shell parsing (immune to CVE-2024-24576 hostile SSH prompt injection) and exits
+    // before Tauri / WebView2 / single-instance locks initialize.
+    if let Some(askpass_dir) = std::env::var_os("AITERMINAL_ASKPASS_DIR") {
+        let prompt_args: Vec<String> = std::env::args().skip(1).collect();
+        let code = aiterminal_lib::remote::run_internal_askpass(
+            std::path::Path::new(&askpass_dir),
+            &prompt_args,
+        );
+        std::process::exit(code);
+    }
+
     // Fast-path internal Win32 console helper modes: invoked detached by AITerminal itself
     // to attach to a ConPTY PowerShell console without racing the GUI process's console state
     // or initializing WebView2 / single-instance locks.

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { X, RefreshCw, CheckCircle2, Download, ArrowUpCircle, Sparkles } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import {
@@ -17,42 +17,49 @@ interface UpdateModalProps {
 export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => {
   const { t } = useI18n();
   const [serverUrl, setServerUrlState] = useState('');
+  const serverUrlRef = useRef(serverUrl);
+  serverUrlRef.current = serverUrl;
   const [isEditingUrl, setIsEditingUrl] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<'idle' | 'downloading' | 'completed'>('idle');
 
+  const handleCheck = useCallback(
+    async (simulate: boolean = false, urlOverride?: string) => {
+      setIsChecking(true);
+      setDownloadProgress(null);
+      setDownloadStatus('idle');
+      const targetUrl = urlOverride ?? serverUrlRef.current;
+      try {
+        const info = await checkForUpdates(targetUrl, simulate);
+        setUpdateInfo(info);
+      } catch {
+        setUpdateInfo({
+          hasUpdate: false,
+          currentVersion: CURRENT_APP_VERSION,
+          latestVersion: CURRENT_APP_VERSION,
+          releaseNotes: t('update_server_timeout'),
+        });
+      } finally {
+        setIsChecking(false);
+      }
+    },
+    [t]
+  );
+
   useEffect(() => {
     if (isOpen) {
-      setServerUrlState(getUpdateServerUrl());
+      const freshUrl = getUpdateServerUrl();
+      setServerUrlState(freshUrl);
       setIsEditingUrl(false);
       setDownloadProgress(null);
       setDownloadStatus('idle');
-      handleCheck(false);
+      handleCheck(false, freshUrl);
     }
-  }, [isOpen]);
+  }, [isOpen, handleCheck]);
 
   if (!isOpen) return null;
-
-  const handleCheck = async (simulate: boolean = false) => {
-    setIsChecking(true);
-    setDownloadProgress(null);
-    setDownloadStatus('idle');
-    try {
-      const info = await checkForUpdates(serverUrl, simulate);
-      setUpdateInfo(info);
-    } catch {
-      setUpdateInfo({
-        hasUpdate: false,
-        currentVersion: CURRENT_APP_VERSION,
-        latestVersion: CURRENT_APP_VERSION,
-        releaseNotes: t('update_server_timeout'),
-      });
-    } finally {
-      setIsChecking(false);
-    }
-  };
 
   const handleSaveUrl = () => {
     setUpdateServerUrl(serverUrl);

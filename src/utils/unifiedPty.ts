@@ -27,6 +27,8 @@ export interface UnifiedSessionStateEvent {
   stack: UnifiedShellFrameInfo[];
   active_depth: number;
   session_chain: string;
+  is_fullscreen_tui?: boolean;
+  canvas_epoch?: number;
 }
 
 export interface UnifiedSessionInfo {
@@ -71,6 +73,8 @@ export interface UnifiedAltScreenEvent {
   active: boolean;
   mode?: 'alt_screen' | 'native';
   allow_hook_inject?: boolean;
+  is_fullscreen_tui?: boolean;
+  canvas_epoch?: number;
   initial_data?: string | null;
 }
 

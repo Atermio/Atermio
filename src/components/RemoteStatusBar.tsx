@@ -177,7 +177,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
   runtimeUser,
   runtimePassword,
 }) => {
-  const { t, lang } = useI18n();
+  const { t } = useI18n();
   const { theme } = useTheme();
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
@@ -378,7 +378,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       <div className="h-7 bg-[#080d1a] border-t border-slate-800/80 px-3 flex items-center justify-between text-[11px] text-slate-400 font-mono select-none flex-shrink-0">
         <div className="flex items-center gap-2">
           <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-          <span>{lang === 'zh-CN' ? '正在探针远程系统运行状态...' : 'Probing remote system status...'}</span>
+          <span>{t('status_probing_remote')}</span>
         </div>
         <RefreshCw className="w-3 h-3 animate-spin text-slate-500" />
       </div>
@@ -459,7 +459,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           <span className="text-slate-200 font-semibold group-hover:text-cyan-300 transition-colors">
             {metrics.cpu_usage.toFixed(1)}%
           </span>
-          <span className="text-slate-500 text-[10px]">[{metrics.cpu_cores} {lang === 'zh-CN' ? '核' : 'Cores'}]</span>
+          <span className="text-slate-500 text-[10px]">[{metrics.cpu_cores} {t('status_cores_short')}]</span>
 
           {/* Mini real-time sparkline */}
           <div className="relative w-16 h-[18px] bg-slate-950/90 border border-slate-800 group-hover:border-cyan-500/50 rounded overflow-hidden flex items-center shadow-inner transition-colors ml-0.5">
@@ -536,14 +536,14 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         </div>
 
         {/* 5. Real-time network upload & download */}
-        <div className="flex items-center gap-2 flex-shrink-0" title={lang === 'zh-CN' ? `网络主机: ${metrics.ip}` : `Network Host: ${metrics.ip}`}>
+        <div className="flex items-center gap-2 flex-shrink-0" title={`${t('status_network_host')}: ${metrics.ip}`}>
           <span className="text-slate-400">{t('net_label')}:</span>
           <div className="flex items-center gap-1.5 text-slate-200">
-            <span className="flex items-center gap-0.5 text-cyan-400 font-semibold" title={lang === 'zh-CN' ? '实时上传流量' : 'Upload'}>
+            <span className="flex items-center gap-0.5 text-cyan-400 font-semibold" title={t('status_upload_tooltip')}>
               <ArrowUp className="w-3 h-3 text-cyan-400" />
               <span className="text-[11px]">{metrics.net_upload_speed}</span>
             </span>
-            <span className="flex items-center gap-0.5 text-emerald-400 font-semibold" title={lang === 'zh-CN' ? '实时下载流量' : 'Download'}>
+            <span className="flex items-center gap-0.5 text-emerald-400 font-semibold" title={t('status_download_tooltip')}>
               <ArrowDown className="w-3 h-3 text-emerald-400" />
               <span className="text-[11px]">{metrics.net_download_speed}</span>
             </span>
@@ -560,7 +560,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           <button
             onClick={fetchMetrics}
             className="text-slate-400 hover:text-slate-100 p-1 rounded hover:bg-slate-800 transition-colors cursor-pointer ml-1"
-            title={lang === 'zh-CN' ? '立即刷新系统监控数据' : 'Refresh Metrics'}
+            title={t('status_refresh_metrics_tooltip')}
           >
             <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
           </button>
@@ -587,12 +587,12 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                 onClick={(e) =>
                   handleCopyText(
                     'os',
-                    lang === 'zh-CN' ? `系统版本: ${metrics.os_name}\n系统内核: ${metrics.os_kernel || 'Linux Kernel'}\n主机名称: ${metrics.hostname || '-'}\n主机地址: ${metrics.ip || session.host || '127.0.0.1'}` : `OS: ${metrics.os_name}\nKernel: ${metrics.os_kernel || 'Linux Kernel'}\nHostname: ${metrics.hostname || '-'}\nHost IP: ${metrics.ip || session.host || '127.0.0.1'}`,
+                    `${t('status_os_version_label')} ${metrics.os_name}\n${t('status_os_kernel_label')} ${metrics.os_kernel || 'Linux Kernel'}\n${t('status_os_hostname_label')} ${metrics.hostname || '-'}\n${t('status_os_ip_label')} ${metrics.ip || session.host || '127.0.0.1'}`,
                     e
                   )
                 }
                 className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-normal cursor-pointer transition-colors flex-shrink-0"
-                title={lang === 'zh-CN' ? '一键复制系统与内核信息' : 'Copy System Info'}
+                title={t('status_copy_os_tooltip')}
               >
                 {copiedKey === 'os' ? (
                   <>
@@ -609,34 +609,34 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
             </div>
             <div className="space-y-1.5 text-[10px] whitespace-normal">
               <div className="flex items-start justify-between gap-3">
-                <span className="text-slate-400 flex-shrink-0 select-none">{lang === 'zh-CN' ? '具体版本:' : 'Version:'}</span>
+                <span className="text-slate-400 flex-shrink-0 select-none">{t('status_os_version_label')}</span>
                 <span className="text-slate-100 font-semibold text-right break-all select-text">
                   {metrics.os_name}
                 </span>
               </div>
               <div className="flex items-start justify-between gap-3">
-                <span className="text-slate-400 flex-shrink-0 select-none">{lang === 'zh-CN' ? '系统内核:' : 'Kernel:'}</span>
+                <span className="text-slate-400 flex-shrink-0 select-none">{t('status_os_kernel_label')}</span>
                 <span className="text-emerald-400 font-medium text-right break-all select-text">
                   {metrics.os_kernel || 'Linux Kernel'}
                 </span>
               </div>
               {metrics.hostname && (
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-slate-400 flex-shrink-0 select-none">{lang === 'zh-CN' ? '主机名称:' : 'Hostname:'}</span>
+                  <span className="text-slate-400 flex-shrink-0 select-none">{t('status_os_hostname_label')}</span>
                   <span className="text-cyan-300 font-medium select-text">{metrics.hostname}</span>
                 </div>
               )}
               <div className="flex items-center justify-between gap-3">
-                <span className="text-slate-400 flex-shrink-0 select-none">{lang === 'zh-CN' ? '主机地址:' : 'Host IP:'}</span>
+                <span className="text-slate-400 flex-shrink-0 select-none">{t('status_os_ip_label')}</span>
                 <span className="text-amber-300 font-medium select-text">
                   {metrics.ip || session.host || '127.0.0.1'}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-3">
-                <span className="text-slate-400 flex-shrink-0 select-none">{lang === 'zh-CN' ? '系统架构:' : 'Arch:'}</span>
+                <span className="text-slate-400 flex-shrink-0 select-none">{t('status_os_arch_label')}</span>
                 <span className="text-slate-200 select-text">
                   {metrics.os_kernel?.includes('x86_64')
-                    ? (lang === 'zh-CN' ? 'x86_64 (64位)' : 'x86_64 (64-bit)')
+                    ? t('status_arch_x86_64')
                     : metrics.os_kernel?.includes('aarch64')
                     ? 'ARM64 (aarch64)'
                     : '64-Bit'}
@@ -659,10 +659,10 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
             <div className="flex items-center justify-between border-b border-slate-800 pb-1.5 mb-2 font-semibold text-cyan-300">
               <div className="flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5 text-cyan-400" />
-                <span>{lang === 'zh-CN' ? 'CPU 负载实时波形' : 'CPU Load Sparkline'}</span>
+                <span>{t('status_cpu_sparkline_title')}</span>
               </div>
               <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
-                {metrics.cpu_cores} {lang === 'zh-CN' ? '物理/逻辑核心' : 'Cores'}
+                {metrics.cpu_cores} {t('status_cpu_cores_full')}
               </span>
             </div>
 
@@ -707,15 +707,15 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
 
             <div className="grid grid-cols-3 gap-2 text-center text-[10px] bg-slate-900/60 p-1.5 rounded border border-slate-800/80">
               <div>
-                <div className="text-slate-400">{lang === 'zh-CN' ? '当前使用' : 'Current'}</div>
+                <div className="text-slate-400">{t('status_cpu_current')}</div>
                 <div className="font-semibold text-slate-100 mt-0.5">{metrics.cpu_usage.toFixed(1)}%</div>
               </div>
               <div>
-                <div className="text-slate-400">{lang === 'zh-CN' ? '历史峰值' : 'Peak'}</div>
+                <div className="text-slate-400">{t('status_cpu_peak')}</div>
                 <div className="font-semibold text-rose-400 mt-0.5">{cpuPeak.toFixed(1)}%</div>
               </div>
               <div>
-                <div className="text-slate-400">{lang === 'zh-CN' ? '近期均值' : 'Average'}</div>
+                <div className="text-slate-400">{t('status_cpu_avg')}</div>
                 <div className="font-semibold text-cyan-300 mt-0.5">{cpuAvg.toFixed(1)}%</div>
               </div>
             </div>
@@ -735,11 +735,12 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
             <div className="flex items-center justify-between border-b border-slate-800 pb-1.5 mb-2 font-semibold text-amber-300">
               <div className="flex items-center gap-1.5">
                 <HardDrive className="w-3.5 h-3.5 text-amber-400" />
-                <span>{lang === 'zh-CN' ? '磁盘与分区挂载详情' : 'Disk Mount Details'}</span>
+                <span>{t('status_disk_details_title')}</span>
                 <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 font-normal">
-                  {lang === 'zh-CN'
-                    ? `共 ${metrics.disks && metrics.disks.length > 0 ? metrics.disks.length : 1} 个分区`
-                    : `${metrics.disks && metrics.disks.length > 0 ? metrics.disks.length : 1} Partitions`}
+                  {t('status_disk_partitions_count').replace(
+                    '{count}',
+                    String(metrics.disks && metrics.disks.length > 0 ? metrics.disks.length : 1)
+                  )}
                 </span>
               </div>
               <button
@@ -750,7 +751,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                       ? metrics.disks
                       : [
                           {
-                            filesystem: session.type === 'local' ? (lang === 'zh-CN' ? '本地主分区' : 'Local Disk') : '/dev/root',
+                            filesystem: session.type === 'local' ? t('status_disk_local_primary') : '/dev/root',
                             mount_point: session.type === 'local' ? 'C:\\' : '/',
                             used_gb: metrics.disk_used_gb,
                             total_gb: metrics.disk_total_gb,
@@ -763,7 +764,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                   handleCopyText('disk', summary, e);
                 }}
                 className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-normal cursor-pointer transition-colors flex-shrink-0"
-                title={lang === 'zh-CN' ? '一键复制所有磁盘分区使用详情' : 'Copy Disk Mount Info'}
+                title={t('status_copy_disk_tooltip')}
               >
                 {copiedKey === 'disk' ? (
                   <>
@@ -784,7 +785,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                 ? metrics.disks
                 : [
                     {
-                      filesystem: session.type === 'local' ? (lang === 'zh-CN' ? '本地主分区' : 'Local Disk') : '/dev/root',
+                      filesystem: session.type === 'local' ? t('status_disk_local_primary') : '/dev/root',
                       mount_point: session.type === 'local' ? 'C:\\' : '/',
                       used_gb: metrics.disk_used_gb,
                       total_gb: metrics.disk_total_gb,

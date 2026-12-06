@@ -16,6 +16,7 @@ import {
   UnfoldVertical,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
+import { Z_INDEX } from '../utils/zIndex';
 
 interface TerminalContextMenuProps {
   x: number;
@@ -91,8 +92,8 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
   return (
     <div
       ref={menuRef}
-      style={{ left: adjustedX, top: adjustedY }}
-      className="fixed z-50 min-w-[190px] bg-[#0e1626]/95 border border-slate-700/80 rounded-lg shadow-2xl py-1 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100 backdrop-blur-md"
+      style={{ left: adjustedX, top: adjustedY, zIndex: Z_INDEX.contextMenu }}
+      className="fixed min-w-[190px] bg-[#0e1626]/95 border border-slate-700/80 rounded-lg shadow-2xl py-1 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100 backdrop-blur-md"
       onContextMenu={(e) => e.preventDefault()}
     >
       {/* Copy */}

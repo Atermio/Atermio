@@ -21,7 +21,6 @@
 
 use base64::Engine as _;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -33,3608 +32,61 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::remote::{self, RemoteSessionConfig};
 
 // ---------------------------------------------------------------------------
-// 1. Public DTOs & Tauri Event Payloads
+// 1. Extracted Pure Submodules: DTOs/Events (`types.rs`), VT100 (`vt.rs`),
+//    Protocol/Classifiers (`protocol.rs`), Bootstrap (`bootstrap.rs`), REPL (`repl_helpers.rs`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnifiedShellFrameInfo {
-    pub depth: usize,
-    pub host_key: String,
-    pub user: String,
-    pub hostname: String,
-    pub cwd: String,
-    pub os_name: String,
-    pub os_kernel: String,
-    pub shell_kind: String,
-    pub prompt: String,
-}
+mod types;
+mod vt;
+mod protocol;
+mod repl_helpers;
+mod conpty;
+mod repl_split;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedSessionStateEvent {
-    pub session_id: String,
-    /// "idle" | "running" | "native_canvas" | "alt_screen"
-    pub phase: String,
-    pub stack: Vec<UnifiedShellFrameInfo>,
-    pub active_depth: usize,
-    pub session_chain: String,
-}
+pub use types::{
+    ReplStatementResult, ReplViewMode, ShellKind, UnifiedAltDataChunk, UnifiedAltScreenEvent,
+    UnifiedAsyncOutputEvent, UnifiedCommandResult, UnifiedLiveSnapshot, UnifiedReplEvent,
+    UnifiedReplStmtEvent, UnifiedSessionExitEvent, UnifiedSessionInfo, UnifiedSessionStateEvent,
+    UnifiedShellFrameInfo, UnifiedShellOfferEvent, UnifiedStreamUpdate,
+};
+use types::{next_canvas_epoch, normalize_osc7_cwd};
+use repl_helpers::{merge_pager_snapshots, strip_statement_echo, ReplSettle};
+#[cfg(test)]
+use conpty::{contains_csi_home_row, is_conpty_repl_resize_repaint};
+use conpty::{classify_conpty_resize_chunk, ConptyCursor};
+use repl_split::{split_repl_statements, split_repl_statements_for};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnifiedCommandResult {
-    pub stdout: String,
-    pub stderr: String,
-    pub exit_code: i32,
-    pub duration_ms: u64,
-    pub cwd: Option<String>,
-    pub hostname: Option<String>,
-    pub user: Option<String>,
-    pub os_name: Option<String>,
-    pub host_key: Option<String>,
-    pub nesting_depth: usize,
-    /// True when the command entered Alt-Screen (`CSI ?1049h`) or interactive `NativeCanvas`
-    /// (`claude`, `top`, `fzf`, `sqlite3`, `python`, `telnet`, etc.), so non-zero interactive
-    /// exit codes (`1` on Esc/Cancel, `130` on Ctrl+C) never misfire the AI error banner.
-    pub used_interactive_canvas: bool,
-    pub prompt: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnifiedSessionInfo {
-    pub session_id: String,
-    pub cwd: String,
-    pub hostname: String,
-    pub user: String,
-    pub os_name: String,
-    pub os_kernel: String,
-    pub welcome_banner: String,
-    pub shell_kind: String, // "powershell" | "bash" | "zsh" | "sh"
-    pub is_switch: bool,
-    pub prompt: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedStreamUpdate {
-    pub session_id: String,
-    pub execution_id: String,
-    /// Full live cleaned output snapshot of the running command (bounded to keep IPC snappy)
-    pub output: String,
-    /// Last non-empty visible cursor line (plain text, ANSI-stripped) for live prompt/password hints
-    pub active_line: String,
-    /// True when the active line looks like a password/no-echo prompt
-    pub is_password_hint: bool,
-    /// True when the running process has paused silently on an incomplete cursor line waiting for stdin
-    pub waiting_for_input: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedAltScreenEvent {
-    pub session_id: String,
-    pub active: bool,
-    /// "alt_screen" | "native"
-    pub mode: String,
-    /// True only when the native canvas may reach a POSIX shell (e.g. bastion SSH fallback or manual toggle);
-    /// false for non-shell CLIs like `telnet`, `mysql`, `psql`, `redis-cli`, `python`, `node`.
-    pub allow_hook_inject: bool,
-    pub initial_data: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedAltDataChunk {
-    pub data: String,
-    pub seq: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedSessionExitEvent {
-    pub session_id: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedLiveSnapshot {
-    pub state: UnifiedSessionStateEvent,
-    pub is_busy: bool,
-    pub active_command: String,
-    pub is_password_hint: bool,
-    pub in_alt_screen: bool,
-    pub in_native_canvas: bool,
-    pub pending_native_canvas: bool,
-    pub active_line: String,
-    pub live_output: String,
-    pub recent_screen: String,
-    pub repl_active: bool,
-    pub repl_dialect: Option<String>,
-    pub repl_prompt: Option<String>,
-    pub repl_view_mode: Option<String>,
-    pub repl_in_continuation: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShellKind {
-    PowerShell,
-    Bash,
-    Zsh,
-    Sh,
-}
-
-impl ShellKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ShellKind::PowerShell => "powershell",
-            ShellKind::Bash => "bash",
-            ShellKind::Zsh => "zsh",
-            ShellKind::Sh => "sh",
-        }
-    }
-
-    fn from_tag(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "powershell" | "pwsh" => ShellKind::PowerShell,
-            "zsh" => ShellKind::Zsh,
-            "sh" | "dash" | "ash" => ShellKind::Sh,
-            _ => ShellKind::Bash,
-        }
-    }
-}
+pub use vt::{LogicalLine, OscNativeSignal, OscSignalEvent, VtFeedResult, VtGrid, VtTuiSignals};
+use vt::{row_to_string, STREAM_SNAPSHOT_MAX_BYTES};
+#[cfg(test)]
+use vt::VT_MAX_SCROLLBACK;
+pub use protocol::{
+    classify_and_rewrite_command, classify_idle_cursor_line, detect_explicit_osc133_shell_banner,
+    is_osc133_shell_launcher, is_repl_continuation_prompt, line_looks_like_password_prompt,
+    looks_like_interactive_login_menu, looks_like_loose_repl_prompt,
+    looks_like_network_switch_banner, looks_like_non_posix_bootstrap_error,
+    looks_like_post_menu_shell_prompt, looks_like_primary_pager_prompt,
+    looks_like_strict_posix_prompt, is_meaningful_idle_async_output, parse_protocol_frame,
+    repl_program_key, IdleCursorKind, LauncherPlan, ProtocolFrame,
+};
+use protocol::{
+    classify_deferred_hook, has_unambiguous_primary_tui_signal, inspect_output_is_interactive_shell,
+    is_known_fullscreen_primary_tui_cmd, looks_like_launcher_exec_rejection,
+    looks_like_ssh_auth_error, should_promote_primary_tui,
+    slice_after_c_marker, split_at_c_marker, split_at_osc133_c,
+};
+#[cfg(test)]
+use protocol::{normalize_shell_prompt, split_shell_words_preserving_quotes};
 
 // ---------------------------------------------------------------------------
-// 2. Fast Synchronous Rust VT100/ANSI Screen-Buffer Grid (`VtGrid`)
+// 4. Extracted Pure Submodule: Shell Bootstrap Scripts (`pty_shell/bootstrap.rs`)
 // ---------------------------------------------------------------------------
 
-const VT_MAX_SCROLLBACK: usize = 6000;
-const STREAM_SNAPSHOT_MAX_BYTES: usize = 262_144;
-
-#[derive(Debug, Clone)]
-struct VtCell {
-    ch: char,
-    sgr: String,
-    /// 1 = normal cell, 2 = leading cell of wide CJK/emoji char, 0 = trailing placeholder
-    width: u8,
-    /// Zero-width combining marks / ZWJ sequences / variation selectors attached to `ch`
-    extra: String,
-}
-
-impl VtCell {
-    fn blank() -> Self {
-        Self {
-            ch: ' ',
-            sgr: String::new(),
-            width: 1,
-            extra: String::new(),
-        }
-    }
-
-    /// Blank cell carrying only the active background color (xterm Background Color Erase).
-    fn blank_with_bg(bg_sgr: &str) -> Self {
-        Self {
-            ch: ' ',
-            sgr: bg_sgr.to_string(),
-            width: 1,
-            extra: String::new(),
-        }
-    }
-}
-
-/// A single SGR color value (16-color index, 256-color index, or 24-bit truecolor).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VtColor {
-    /// Basic/bright palette index encoded as the raw SGR code (30-37 / 90-97 for fg, 40-47 / 100-107 for bg)
-    Basic(u16),
-    Indexed(u8),
-    Rgb(u8, u8, u8),
-}
-
-/// Structured, accumulating SGR state (bold + red stays bold-red; `22`/`39` reset individually).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct VtStyle {
-    bold: bool,
-    dim: bool,
-    italic: bool,
-    underline: bool,
-    blink: bool,
-    inverse: bool,
-    hidden: bool,
-    strike: bool,
-    fg: Option<VtColor>,
-    bg: Option<VtColor>,
-}
-
-impl VtStyle {
-    fn is_default(&self) -> bool {
-        *self == VtStyle::default()
-    }
-
-    fn push_color(parts: &mut Vec<String>, color: VtColor, is_fg: bool) {
-        match color {
-            VtColor::Basic(code) => parts.push(code.to_string()),
-            VtColor::Indexed(i) => parts.push(format!("{};5;{}", if is_fg { 38 } else { 48 }, i)),
-            VtColor::Rgb(r, g, b) => {
-                parts.push(format!("{};2;{};{};{}", if is_fg { 38 } else { 48 }, r, g, b))
-            }
-        }
-    }
-
-    /// Canonical SGR escape for this style (empty string for the default style).
-    fn to_sgr(&self) -> String {
-        if self.is_default() {
-            return String::new();
-        }
-        let mut parts: Vec<String> = Vec::new();
-        if self.bold {
-            parts.push("1".into());
-        }
-        if self.dim {
-            parts.push("2".into());
-        }
-        if self.italic {
-            parts.push("3".into());
-        }
-        if self.underline {
-            parts.push("4".into());
-        }
-        if self.blink {
-            parts.push("5".into());
-        }
-        if self.inverse {
-            parts.push("7".into());
-        }
-        if self.hidden {
-            parts.push("8".into());
-        }
-        if self.strike {
-            parts.push("9".into());
-        }
-        if let Some(c) = self.fg {
-            Self::push_color(&mut parts, c, true);
-        }
-        if let Some(c) = self.bg {
-            Self::push_color(&mut parts, c, false);
-        }
-        format!("\x1b[{}m", parts.join(";"))
-    }
-
-    /// SGR escape carrying only the background color (used for BCE erase cells).
-    fn bg_only_sgr(&self) -> String {
-        match self.bg {
-            Some(c) => {
-                let mut parts = Vec::new();
-                Self::push_color(&mut parts, c, false);
-                format!("\x1b[{}m", parts.join(";"))
-            }
-            None => String::new(),
-        }
-    }
-
-    /// Applies an SGR parameter string (`1;31`, `38;5;208`, `38:2::255:0:0`, `0`, empty) cumulatively.
-    fn apply(&mut self, params: &str) {
-        if params.trim().is_empty() {
-            *self = VtStyle::default();
-            return;
-        }
-        // Normalize ISO-8613-6 colon sub-parameters (`38:2::r:g:b`, `38:5:n`) into a flat list
-        let mut codes: Vec<Option<u32>> = Vec::new();
-        for group in params.split(';') {
-            if group.contains(':') {
-                let sub: Vec<&str> = group.split(':').collect();
-                let head = sub.first().and_then(|s| s.parse::<u32>().ok());
-                match head {
-                    Some(38) | Some(48) | Some(58) => {
-                        let mode = sub.get(1).and_then(|s| s.parse::<u32>().ok());
-                        codes.push(head);
-                        codes.push(mode);
-                        if mode == Some(2) {
-                            // `38:2:<colorspace>:r:g:b` or `38:2:r:g:b`
-                            let rest: Vec<&str> = sub[2..].to_vec();
-                            let rgb: Vec<&str> = if rest.len() >= 4 { rest[1..4].to_vec() } else { rest };
-                            for v in rgb {
-                                codes.push(v.parse::<u32>().ok());
-                            }
-                        } else if mode == Some(5) {
-                            codes.push(sub.get(2).and_then(|s| s.parse::<u32>().ok()));
-                        }
-                    }
-                    Some(4) => {
-                        // `4:0` = no underline, `4:x` = some underline style
-                        let style = sub.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
-                        codes.push(Some(if style == 0 { 24 } else { 4 }));
-                    }
-                    _ => codes.push(head),
-                }
-            } else {
-                codes.push(if group.is_empty() { Some(0) } else { group.parse::<u32>().ok() });
-            }
-        }
-
-        let mut i = 0usize;
-        while i < codes.len() {
-            let Some(code) = codes[i] else {
-                i += 1;
-                continue;
-            };
-            match code {
-                0 => *self = VtStyle::default(),
-                1 => self.bold = true,
-                2 => self.dim = true,
-                3 => self.italic = true,
-                4 => self.underline = true,
-                5 | 6 => self.blink = true,
-                7 => self.inverse = true,
-                8 => self.hidden = true,
-                9 => self.strike = true,
-                21 => self.underline = true,
-                22 => {
-                    self.bold = false;
-                    self.dim = false;
-                }
-                23 => self.italic = false,
-                24 => self.underline = false,
-                25 => self.blink = false,
-                27 => self.inverse = false,
-                28 => self.hidden = false,
-                29 => self.strike = false,
-                30..=37 | 90..=97 => self.fg = Some(VtColor::Basic(code as u16)),
-                39 => self.fg = None,
-                40..=47 | 100..=107 => self.bg = Some(VtColor::Basic(code as u16)),
-                49 => self.bg = None,
-                38 | 48 | 58 => {
-                    let mode = codes.get(i + 1).copied().flatten();
-                    match mode {
-                        Some(5) => {
-                            let idx = codes.get(i + 2).copied().flatten().unwrap_or(0).min(255) as u8;
-                            if code == 38 {
-                                self.fg = Some(VtColor::Indexed(idx));
-                            } else if code == 48 {
-                                self.bg = Some(VtColor::Indexed(idx));
-                            }
-                            i += 2;
-                        }
-                        Some(2) => {
-                            let r = codes.get(i + 2).copied().flatten().unwrap_or(0).min(255) as u8;
-                            let g = codes.get(i + 3).copied().flatten().unwrap_or(0).min(255) as u8;
-                            let b = codes.get(i + 4).copied().flatten().unwrap_or(0).min(255) as u8;
-                            if code == 38 {
-                                self.fg = Some(VtColor::Rgb(r, g, b));
-                            } else if code == 48 {
-                                self.bg = Some(VtColor::Rgb(r, g, b));
-                            }
-                            i += 4;
-                        }
-                        _ => {}
-                    }
-                }
-                59 => {}
-                _ => {}
-            }
-            i += 1;
-        }
-    }
-}
-
-/// Maps DEC Special Graphics (`ESC ( 0`) characters to Unicode box-drawing equivalents.
-fn dec_special_graphics(ch: char) -> char {
-    match ch {
-        '`' => '◆',
-        'a' => '▒',
-        'f' => '°',
-        'g' => '±',
-        'j' => '┘',
-        'k' => '┐',
-        'l' => '┌',
-        'm' => '└',
-        'n' => '┼',
-        'o' => '⎺',
-        'p' => '⎻',
-        'q' => '─',
-        'r' => '⎼',
-        's' => '⎽',
-        't' => '├',
-        'u' => '┤',
-        'v' => '┴',
-        'w' => '┬',
-        'x' => '│',
-        'y' => '≤',
-        'z' => '≥',
-        '{' => 'π',
-        '|' => '≠',
-        '}' => '£',
-        '~' => '·',
-        other => other,
-    }
-}
-
-/// Pending multi-chunk string control sequence (OSC / DCS / APC / PM / SOS) being consumed.
-#[derive(Debug, Clone)]
-struct PendingStringSeq {
-    /// `]` for OSC, `P` DCS, `_` APC, `^` PM, `X` SOS
-    kind: char,
-    /// Body collected so far (only retained for OSC and only up to `OSC_BODY_MAX`)
-    body: String,
-    /// True when the previous chunk ended with ESC (possible split `ESC \` string terminator)
-    esc_pending: bool,
-    /// Number of body characters consumed so far (hard-capped)
-    consumed: usize,
-}
-
-const OSC_BODY_MAX: usize = 4096;
-
-#[derive(Debug, Clone)]
-struct VtRow {
-    cells: Vec<VtCell>,
-    /// True when this physical row is a soft-wrapped continuation of the preceding row
-    wrapped: bool,
-}
-
-impl VtRow {
-    fn blank(cols: usize, wrapped: bool) -> Self {
-        Self {
-            cells: vec![VtCell::blank(); cols],
-            wrapped,
-        }
-    }
-}
-
-/// Returns true for zero-width code points that attach to the preceding cell
-/// (combining marks, ZWJ/ZWNJ/ZWSP, bidi marks, variation selectors, medial Hangul jamo).
-fn is_zero_width_char(ch: char) -> bool {
-    let cp = ch as u32;
-    (0x0300..=0x036F).contains(&cp)
-        || (0x0483..=0x0489).contains(&cp)
-        || (0x0591..=0x05BD).contains(&cp)
-        || (0x0610..=0x061A).contains(&cp)
-        || (0x064B..=0x065F).contains(&cp)
-        || (0x0E31..=0x0E31).contains(&cp)
-        || (0x0E34..=0x0E3A).contains(&cp)
-        || (0x0E47..=0x0E4E).contains(&cp)
-        || (0x1160..=0x11FF).contains(&cp)
-        || (0x1AB0..=0x1AFF).contains(&cp)
-        || (0x1DC0..=0x1DFF).contains(&cp)
-        || (0x200B..=0x200F).contains(&cp)
-        || cp == 0x2060
-        || (0x20D0..=0x20FF).contains(&cp)
-        || (0xFE00..=0xFE0F).contains(&cp)
-        || (0xFE20..=0xFE2F).contains(&cp)
-        || cp == 0xFEFF
-        || (0xE0100..=0xE01EF).contains(&cp)
-}
-
-/// Fast East Asian / Emoji display-width helper (1 or 2 terminal cells).
-fn char_display_width(ch: char) -> u8 {
-    let cp = ch as u32;
-    // Emoji with default emoji presentation inside otherwise-narrow symbol blocks
-    if matches!(
-        cp,
-        0x231A..=0x231B
-            | 0x23E9..=0x23EC
-            | 0x23F0
-            | 0x23F3
-            | 0x25FD..=0x25FE
-            | 0x2614..=0x2615
-            | 0x2648..=0x2653
-            | 0x267F
-            | 0x2693
-            | 0x26A1
-            | 0x26AA..=0x26AB
-            | 0x26BD..=0x26BE
-            | 0x26C4..=0x26C5
-            | 0x26CE
-            | 0x26D4
-            | 0x26EA
-            | 0x26F2..=0x26F3
-            | 0x26F5
-            | 0x26FA
-            | 0x26FD
-            | 0x2705
-            | 0x270A..=0x270B
-            | 0x2728
-            | 0x274C
-            | 0x274E
-            | 0x2753..=0x2755
-            | 0x2757
-            | 0x2795..=0x2797
-            | 0x27B0
-            | 0x27BF
-            | 0x2B1B..=0x2B1C
-            | 0x2B50
-            | 0x2B55
-            | 0x1F004
-            | 0x1F0CF
-            | 0x1F18E
-            | 0x1F191..=0x1F19A
-            | 0x1F200..=0x1F2FF
-            | 0x1F680..=0x1F6FF
-            | 0x1FA70..=0x1FAFF
-    ) {
-        return 2;
-    }
-    if (0x1100..=0x115F).contains(&cp)
-        || cp == 0x2329
-        || cp == 0x232A
-        || (0x2E80..=0x303E).contains(&cp)
-        || (0x3040..=0xA4CF).contains(&cp)
-        || (0xAC00..=0xD7A3).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0xFE10..=0xFE19).contains(&cp)
-        || (0xFE30..=0xFE6F).contains(&cp)
-        || (0xFF00..=0xFF60).contains(&cp)
-        || (0xFFE0..=0xFFE6).contains(&cp)
-        || (0x1F300..=0x1F64F).contains(&cp)
-        || (0x1F900..=0x1F9FF).contains(&cp)
-        || (0x20000..=0x3FFFD).contains(&cp)
-    {
-        2
-    } else {
-        1
-    }
-}
-
-fn row_to_string(row: &VtRow, preserve_colors: bool, trim_trailing: bool) -> String {
-    let mut end = row.cells.len();
-    if trim_trailing {
-        while end > 0 {
-            let c = &row.cells[end - 1];
-            if c.width == 1 && c.ch == ' ' {
-                end -= 1;
-            } else {
-                break;
-            }
-        }
-    }
-    if end == 0 {
-        return String::new();
-    }
-
-    if !preserve_colors {
-        let mut out = String::with_capacity(end);
-        for cell in &row.cells[..end] {
-            if cell.width == 0 {
-                continue;
-            }
-            out.push(cell.ch);
-            if !cell.extra.is_empty() {
-                out.push_str(&cell.extra);
-            }
-        }
-        return out;
-    }
-
-    let mut out = String::with_capacity(end + 32);
-    let mut active_sgr = "";
-    for cell in &row.cells[..end] {
-        if cell.width == 0 {
-            continue;
-        }
-        if cell.sgr.as_str() != active_sgr {
-            if cell.sgr.is_empty() {
-                out.push_str("\x1b[0m");
-            } else {
-                out.push_str(&cell.sgr);
-            }
-            active_sgr = cell.sgr.as_str();
-        }
-        out.push(cell.ch);
-        if !cell.extra.is_empty() {
-            out.push_str(&cell.extra);
-        }
-    }
-    if !active_sgr.is_empty() {
-        out.push_str("\x1b[0m");
-    }
-    out
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OscNativeSignal {
-    PromptStart,
-    PromptEnd,
-    CommandStart,
-    CommandEnd(i32),
-    Cwd(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct LogicalLine {
-    pub start_abs_row: usize,
-    pub end_abs_row: usize,
-    pub plain: String,
-    pub colored: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct VtTuiSignals {
-    /// DEC Application Cursor Keys (`CSI ?1h`) — e.g. Linux procps-ng `top`, curses `smkx`
-    pub app_cursor_keys: bool,
-    /// X10 / SGR Mouse Tracking (`CSI ?1000h`, `?1002h`, `?1003h`, `?1006h`)
-    pub mouse_tracking: bool,
-    /// Focus Reporting (`CSI ?1004h`) — e.g. Claude Code, Codex, Gemini CLI, Neovim
-    pub focus_reporting: bool,
-    /// Bracketed Paste Mode (`CSI ?2004h`) — e.g. Claude Code, Codex, Gemini CLI, prompt_toolkit
-    pub bracketed_paste: bool,
-    /// Synchronized Output (`CSI ?2026h`) — e.g. Claude Code (Ink), Codex, Gemini CLI, Ratatui, Bubbletea
-    pub sync_output: bool,
-    /// Kitty Keyboard Protocol (`CSI >...u`) — e.g. Claude Code, Codex, Ratatui, Neovim
-    pub kitty_keyboard: bool,
-    /// Full-screen clear (`CSI 2J` / `CSI 3J`) while cursor is hidden (`CSI ?25l`)
-    pub hidden_cursor_clear_screen: bool,
-    /// Explicit cursor-home (`CSI 1;1H` / `CSI H`) while cursor is hidden (`CSI ?25l`) followed by
-    /// non-space text drawn on viewport row 0 — catches Windows ConPTY `top`/`claude` even on a
-    /// brand-new tab (`output_start_abs_row <= 2`) where ConPTY strips `?1h` and omits `CSI 2J`.
-    pub hidden_cursor_home_draw: bool,
-    /// Lowest absolute VT row touched by explicit cursor positioning (`CSI H` / `CSI f`) or
-    /// hidden-cursor upward movement (`CSI A`).
-    pub min_repositioned_abs_row: Option<usize>,
-    /// Terminal Device Status Report cursor-position query (`CSI 6n`)
-    pub dsr_cursor_pos_requested: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct VtFeedResult {
-    pub alt_screen_transitions: Vec<bool>,
-    pub osc_signals: Vec<OscNativeSignal>,
-    pub tui_signals: VtTuiSignals,
-    /// Minimum & maximum absolute VT row that received non-space text during this `feed()` call.
-    /// Allows marker scanning to recover cleanly when Windows PowerShell `Clear-Host` resets
-    /// cursor to `(0, 0)` via `CSI 1;1H` without emitting `CSI 2J`.
-    pub dirty_row_range: Option<(usize, usize)>,
-}
-
-pub struct VtGrid {
-    cols: usize,
-    rows: usize,
-    screen: Vec<VtRow>,
-    scrollback: Vec<VtRow>,
-    dropped_scrollback: usize,
-    cursor_row: usize,
-    cursor_col: usize,
-    pending_wrap: bool,
-    conpty_over_col_wrap: bool,
-    scroll_top: usize,
-    scroll_bottom: usize,
-    saved_row: usize,
-    saved_col: usize,
-    saved_sgr: String,
-    current_sgr: String,
-    /// Structured accumulating SGR state; `current_sgr` is always its canonical rendering
-    style: VtStyle,
-    saved_style: VtStyle,
-    pending_escape: String,
-    /// Multi-chunk OSC/DCS/APC/PM/SOS string currently being consumed (never leaks into the grid)
-    pending_string: Option<PendingStringSeq>,
-    /// DEC Special Graphics designations for G0 / G1 and the active SO/SI shift state
-    g0_graphics: bool,
-    g1_graphics: bool,
-    shift_out: bool,
-    /// Horizontal tab stops (default every 8 columns; HTS/TBC adjust them)
-    tab_stops: Vec<bool>,
-    /// DECAWM autowrap (`CSI ?7h/l`)
-    autowrap: bool,
-    /// Last printed graphic character (for `CSI b` REP)
-    last_printed: Option<char>,
-    /// Live DEC private mode state (not just one-shot signals)
-    pub mode_bracketed_paste: bool,
-    pub mode_app_cursor: bool,
-    pub mode_mouse_tracking: bool,
-    pub mode_focus_reporting: bool,
-    /// True once the running program emitted `CSI ?9001h` (Windows ConPTY Win32 Input Mode)
-    pub saw_win32_input_mode: bool,
-    pub in_alt_screen: bool,
-    pub ignore_alt_mode: bool,
-    pub cursor_hidden: bool,
-    /// Transient per-feed flag set when `CSI H`/`CSI f` moved to viewport row 0 while `cursor_hidden`
-    pending_home_draw_check: bool,
-}
-
-impl VtGrid {
-    pub fn new(cols: usize, rows: usize) -> Self {
-        let cols = cols.clamp(20, 512);
-        let rows = rows.clamp(5, 200);
-        let screen = (0..rows).map(|_| VtRow::blank(cols, false)).collect();
-        Self {
-            cols,
-            rows,
-            screen,
-            scrollback: Vec::new(),
-            dropped_scrollback: 0,
-            cursor_row: 0,
-            cursor_col: 0,
-            pending_wrap: false,
-            conpty_over_col_wrap: false,
-            scroll_top: 0,
-            scroll_bottom: rows - 1,
-            saved_row: 0,
-            saved_col: 0,
-            saved_sgr: String::new(),
-            current_sgr: String::new(),
-            style: VtStyle::default(),
-            saved_style: VtStyle::default(),
-            pending_escape: String::new(),
-            pending_string: None,
-            g0_graphics: false,
-            g1_graphics: false,
-            shift_out: false,
-            tab_stops: (0..cols).map(|c| c > 0 && c % 8 == 0).collect(),
-            autowrap: true,
-            last_printed: None,
-            mode_bracketed_paste: false,
-            mode_app_cursor: false,
-            mode_mouse_tracking: false,
-            mode_focus_reporting: false,
-            saw_win32_input_mode: false,
-            in_alt_screen: false,
-            ignore_alt_mode: false,
-            cursor_hidden: false,
-            pending_home_draw_check: false,
-        }
-    }
-
-    pub fn abs_cursor_row(&self) -> usize {
-        self.dropped_scrollback + self.scrollback.length_compat() + self.cursor_row
-    }
-
-    /// Returns the highest absolute row index currently containing any non-blank cell
-    /// (or the current cursor row, whichever is greater).
-    pub fn max_populated_abs_row(&self) -> usize {
-        let sb_base = self.dropped_scrollback + self.scrollback.length_compat();
-        let mut max_abs = sb_base + self.cursor_row;
-        for r in (0..self.rows).rev() {
-            if self.screen[r].cells.iter().any(|c| c.width != 0 && c.ch != ' ') {
-                max_abs = max_abs.max(sb_base + r);
-                break;
-            }
-        }
-        max_abs
-    }
-
-    /// Returns the highest absolute row index currently containing any non-blank cell on the
-    /// visible screen (`None` if the visible screen is completely blank). Unlike
-    /// `max_populated_abs_row`, a blank cursor row advanced by a trailing `\r\n` is NOT counted,
-    /// so post-TUI summary lines written on that row (e.g. `claude --resume`) are never swallowed.
-    pub fn max_nonblank_abs_row(&self) -> Option<usize> {
-        let sb_base = self.dropped_scrollback + self.scrollback.length_compat();
-        for r in (0..self.rows).rev() {
-            if self.screen[r].cells.iter().any(|c| c.width != 0 && c.ch != ' ') {
-                return Some(sb_base + r);
-            }
-        }
-        None
-    }
-
-    /// Blanks any leftover primary-buffer cells from the current cursor position through the bottom
-    /// of the screen (e.g. after a cursor-repositioning command or 2D TUI exits), so subsequent `\r`
-    /// progress bars without `CSI K` never merge with stale characters on the same row.
-    pub fn clear_below_cursor(&mut self) {
-        if self.cursor_row < self.rows {
-            for c in self.cursor_col..self.cols {
-                self.screen[self.cursor_row].cells[c] = VtCell::blank();
-            }
-            for r in (self.cursor_row + 1)..self.rows {
-                self.screen[r] = VtRow::blank(self.cols, false);
-            }
-        }
-    }
-
-    /// Resets any pending row-0 home-draw probe across a `C` protocol marker boundary
-    /// so pre-command ConPTY echo positioning never bleeds into the running command's signals.
-    pub fn clear_pending_home_draw(&mut self) {
-        self.pending_home_draw_check = false;
-    }
-
-    pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
-        let nc = new_cols.clamp(20, 512);
-        let nr = new_rows.clamp(5, 200);
-        if nc == self.cols && nr == self.rows {
-            return;
-        }
-        for row in &mut self.screen {
-            if nc > row.cells.len() {
-                row.cells.resize(nc, VtCell::blank());
-            } else if nc < row.cells.len() {
-                row.cells.truncate(nc);
-            }
-        }
-        if nr > self.rows {
-            for _ in self.rows..nr {
-                self.screen.push(VtRow::blank(nc, false));
-            }
-        } else if nr < self.rows {
-            let mut drop_count = self.rows - nr;
-            while drop_count > 0 && self.screen.len() > nr {
-                if self.cursor_row < self.screen.len() - 1 {
-                    self.screen.pop();
-                } else {
-                    let top = self.screen.remove(0);
-                    self.push_scrollback(top);
-                    self.cursor_row = self.cursor_row.saturating_sub(1);
-                }
-                drop_count -= 1;
-            }
-        }
-        self.cols = nc;
-        self.rows = nr;
-        self.tab_stops = (0..nc)
-            .map(|c| self.tab_stops.get(c).copied().unwrap_or(c > 0 && c % 8 == 0))
-            .collect();
-        self.scroll_top = 0;
-        self.scroll_bottom = nr - 1;
-        self.cursor_row = self.cursor_row.min(nr - 1);
-        self.cursor_col = self.cursor_col.min(nc - 1);
-        self.pending_wrap = false;
-    }
-
-    fn push_scrollback(&mut self, row: VtRow) {
-        self.scrollback.push(row);
-        if self.scrollback.len() > VT_MAX_SCROLLBACK {
-            let overflow = self.scrollback.len() - VT_MAX_SCROLLBACK;
-            self.scrollback.drain(0..overflow);
-            self.dropped_scrollback += overflow;
-        }
-    }
-
-    fn scroll_up(&mut self, count: usize) {
-        for _ in 0..count {
-            if self.scroll_top == 0 && self.scroll_bottom == self.rows - 1 {
-                let top = self.screen.remove(0);
-                self.push_scrollback(top);
-                self.screen.push(VtRow::blank(self.cols, false));
-            } else if self.scroll_top < self.scroll_bottom && self.scroll_bottom < self.rows {
-                self.screen.remove(self.scroll_top);
-                self.screen
-                    .insert(self.scroll_bottom, VtRow::blank(self.cols, false));
-            }
-        }
-    }
-
-    fn scroll_down(&mut self, count: usize) {
-        for _ in 0..count {
-            if self.scroll_top < self.scroll_bottom && self.scroll_bottom < self.rows {
-                self.screen.remove(self.scroll_bottom);
-                self.screen
-                    .insert(self.scroll_top, VtRow::blank(self.cols, false));
-            }
-        }
-    }
-
-    fn line_feed(&mut self, wrapped: bool) {
-        self.pending_wrap = false;
-        if self.cursor_row == self.scroll_bottom {
-            self.scroll_up(1);
-        } else if self.cursor_row + 1 < self.rows {
-            self.cursor_row += 1;
-        }
-        self.screen[self.cursor_row].wrapped = wrapped;
-    }
-
-    fn put_char(&mut self, raw_ch: char) {
-        // DEC Special Graphics charset translation (`ESC ( 0` + optional SO/SI shift)
-        let graphics = if self.shift_out { self.g1_graphics } else { self.g0_graphics };
-        let ch = if graphics && ('`'..='~').contains(&raw_ch) {
-            dec_special_graphics(raw_ch)
-        } else {
-            raw_ch
-        };
-
-        // Zero-width combining marks / ZWJ / variation selectors attach to the previous cell
-        if is_zero_width_char(ch) {
-            let row_idx = self.cursor_row;
-            let mut col = if self.pending_wrap {
-                self.cursor_col
-            } else {
-                self.cursor_col.saturating_sub(1)
-            };
-            if let Some(row) = self.screen.get_mut(row_idx) {
-                if col < row.cells.len() && row.cells[col].width == 0 && col > 0 {
-                    col -= 1;
-                }
-                if col < row.cells.len() && (self.cursor_col > 0 || self.pending_wrap) {
-                    if row.cells[col].extra.len() < 32 {
-                        row.cells[col].extra.push(ch);
-                    }
-                }
-            }
-            return;
-        }
-
-        let w = char_display_width(ch) as usize;
-        if self.pending_wrap {
-            if self.autowrap {
-                self.cursor_col = 0;
-                self.line_feed(true);
-            } else {
-                self.pending_wrap = false;
-            }
-        }
-        if w == 2 && self.cursor_col == self.cols - 1 {
-            if self.autowrap {
-                self.screen[self.cursor_row].cells[self.cursor_col] = VtCell::blank();
-                self.cursor_col = 0;
-                self.line_feed(true);
-            } else {
-                self.cursor_col = self.cols.saturating_sub(2);
-            }
-        }
-        self.last_printed = Some(ch);
-
-        let row = &mut self.screen[self.cursor_row];
-        if self.cursor_col < row.cells.len() {
-            // Clear overlapped wide-char halves cleanly
-            if row.cells[self.cursor_col].width == 0 && self.cursor_col > 0 {
-                row.cells[self.cursor_col - 1] = VtCell::blank();
-            }
-            if row.cells[self.cursor_col].width == 2 && self.cursor_col + 1 < self.cols {
-                row.cells[self.cursor_col + 1] = VtCell::blank();
-            }
-            row.cells[self.cursor_col] = VtCell {
-                ch,
-                sgr: self.current_sgr.clone(),
-                width: w as u8,
-                extra: String::new(),
-            };
-            if w == 2 && self.cursor_col + 1 < self.cols {
-                if row.cells[self.cursor_col + 1].width == 2 && self.cursor_col + 2 < self.cols {
-                    row.cells[self.cursor_col + 2] = VtCell::blank();
-                }
-                row.cells[self.cursor_col + 1] = VtCell {
-                    ch: ' ',
-                    sgr: self.current_sgr.clone(),
-                    width: 0,
-                    extra: String::new(),
-                };
-            }
-        }
-
-        if self.cursor_col + w >= self.cols {
-            self.cursor_col = self.cols - 1;
-            self.pending_wrap = true;
-        } else {
-            self.cursor_col += w;
-        }
-    }
-
-    /// Repairs orphaned wide-char halves on a row after column-shifting / erase operations
-    /// (`CSI P`, `CSI @`, `CSI X`, `CSI K`) so no dangling placeholder or half glyph remains.
-    fn fix_wide_boundaries(&mut self, row_idx: usize) {
-        let cols = self.cols;
-        let Some(row) = self.screen.get_mut(row_idx) else { return };
-        for c in 0..row.cells.len() {
-            if row.cells[c].width == 0 {
-                let has_lead = c > 0 && row.cells[c - 1].width == 2;
-                if !has_lead {
-                    row.cells[c] = VtCell::blank();
-                }
-            } else if row.cells[c].width == 2 {
-                let has_tail = c + 1 < cols && c + 1 < row.cells.len() && row.cells[c + 1].width == 0;
-                if !has_tail {
-                    row.cells[c] = VtCell::blank();
-                }
-            }
-        }
-    }
-
-    /// Blank erase cell honoring Background Color Erase (BCE)
-    fn erase_cell(&self) -> VtCell {
-        if self.style.bg.is_some() {
-            VtCell::blank_with_bg(&self.style.bg_only_sgr())
-        } else {
-            VtCell::blank()
-        }
-    }
-
-    fn apply_sgr(&mut self, params: &str) {
-        self.style.apply(params);
-        self.current_sgr = self.style.to_sgr();
-    }
-
-    fn handle_csi(&mut self, raw_params: &str, final_ch: char, result: &mut VtFeedResult) {
-        let is_private = raw_params.starts_with('?');
-        let param_str = if is_private { &raw_params[1..] } else { raw_params };
-
-        // Detect Alternate Screen Buffer (`CSI ?1049h/l`, `?1047h/l`, `?47h/l`) and standard
-        // DEC/xterm Primary-Buffer Interactive TUI mode signals (`?1h`, `?25l/h`, `?1000..1006h`,
-        // `?1004h`, `?2004h`, `?2026h`).
-        if is_private && (final_ch == 'h' || final_ch == 'l') {
-            let enabling = final_ch == 'h';
-            for p in param_str.split(';') {
-                match p.trim() {
-                    "1049" | "1047" | "47" => {
-                        if !self.ignore_alt_mode && self.in_alt_screen != enabling {
-                            self.in_alt_screen = enabling;
-                            result.alt_screen_transitions.push(enabling);
-                        }
-                    }
-                    "25" => {
-                        self.cursor_hidden = !enabling;
-                        if enabling {
-                            self.pending_home_draw_check = false;
-                        }
-                    }
-                    "1" if enabling && !self.in_alt_screen => {
-                        result.tui_signals.app_cursor_keys = true;
-                    }
-                    "1000" | "1002" | "1003" | "1006" if enabling && !self.in_alt_screen => {
-                        result.tui_signals.mouse_tracking = true;
-                    }
-                    "1004" if enabling && !self.in_alt_screen => {
-                        result.tui_signals.focus_reporting = true;
-                    }
-                    "2004" if enabling && !self.in_alt_screen => {
-                        result.tui_signals.bracketed_paste = true;
-                    }
-                    "2026" if enabling && !self.in_alt_screen => {
-                        result.tui_signals.sync_output = true;
-                    }
-                    _ => {}
-                }
-                // Track live DEC private mode state (readline toggles `?2004h/l` around every prompt)
-                match p.trim() {
-                    "1" => self.mode_app_cursor = enabling,
-                    "7" => {
-                        self.autowrap = enabling;
-                        if !enabling {
-                            self.pending_wrap = false;
-                        }
-                    }
-                    "1000" | "1002" | "1003" => self.mode_mouse_tracking = enabling,
-                    "1004" => self.mode_focus_reporting = enabling,
-                    "2004" => self.mode_bracketed_paste = enabling,
-                    "9001" if enabling => self.saw_win32_input_mode = true,
-                    _ => {}
-                }
-            }
-            return;
-        }
-
-        // Detect Kitty Keyboard Protocol push (`CSI >...u`, e.g. `CSI >1u`) used by modern TUIs
-        if raw_params.starts_with('>') && final_ch == 'u' {
-            if !self.in_alt_screen {
-                result.tui_signals.kitty_keyboard = true;
-            }
-            return;
-        }
-
-        // Ignore other private / intermediate-prefixed sequences (secondary DA `CSI >c`, soft reset `CSI !p`,
-        // Kitty keyboard pop/query `CSI <u` / `CSI =1u` / `CSI ?u`, XTMODKEYS `CSI >4;2m`, etc.).
-        // Without this, `CSI <u` would be misinterpreted as `CSI u` (restore cursor) and jump the cursor.
-        if is_private
-            || raw_params.starts_with('>')
-            || raw_params.starts_with('!')
-            || raw_params.starts_with('<')
-            || raw_params.starts_with('=')
-            || raw_params.contains('$')
-            || raw_params.contains('"')
-            || raw_params.contains(' ')
-        {
-            return;
-        }
-
-        // Detect standard DSR Cursor Position Request (`CSI 6n`) so CLIs never block waiting for a reply
-        if final_ch == 'n' && param_str.trim() == "6" {
-            result.tui_signals.dsr_cursor_pos_requested = true;
-            return;
-        }
-
-        // When inside alt-screen, do not pollute the primary normal-screen VT grid
-        if self.in_alt_screen {
-            return;
-        }
-
-        let nums: Vec<usize> = if param_str.is_empty() {
-            Vec::new()
-        } else {
-            param_str
-                .split(';')
-                .map(|s| s.parse::<usize>().unwrap_or(0))
-                .collect()
-        };
-        let p0 = |def: usize| -> usize {
-            nums.first().copied().filter(|&v| v > 0).unwrap_or(def)
-        };
-        let p1 = |def: usize| -> usize {
-            nums.get(1).copied().filter(|&v| v > 0).unwrap_or(def)
-        };
-
-        match final_ch {
-            'm' => self.apply_sgr(param_str),
-            'H' | 'f' => {
-                let target_row = p0(1).saturating_sub(1).min(self.rows - 1);
-                let raw_col_1 = p1(1);
-                if raw_col_1 > self.cols {
-                    self.conpty_over_col_wrap = true;
-                }
-                let target_col = raw_col_1.saturating_sub(1).min(self.cols - 1);
-                self.cursor_row = target_row;
-                self.cursor_col = target_col;
-                self.pending_wrap = false;
-                let after_abs = self.abs_cursor_row();
-                result.tui_signals.min_repositioned_abs_row = Some(
-                    result
-                        .tui_signals
-                        .min_repositioned_abs_row
-                        .map_or(after_abs, |prev| prev.min(after_abs)),
-                );
-                if self.cursor_hidden && target_row == 0 {
-                    self.pending_home_draw_check = true;
-                } else {
-                    self.pending_home_draw_check = false;
-                }
-            }
-            'A' => {
-                let before_abs = self.abs_cursor_row();
-                let n = p0(1);
-                self.cursor_row = self.cursor_row.saturating_sub(n).max(self.scroll_top);
-                self.pending_wrap = false;
-                let after_abs = self.abs_cursor_row();
-                if self.cursor_hidden && after_abs < before_abs {
-                    result.tui_signals.min_repositioned_abs_row = Some(
-                        result
-                            .tui_signals
-                            .min_repositioned_abs_row
-                            .map_or(after_abs, |prev| prev.min(after_abs)),
-                    );
-                }
-            }
-            'B' | 'e' => {
-                let n = p0(1);
-                self.cursor_row = (self.cursor_row + n).min(self.scroll_bottom);
-                self.pending_wrap = false;
-            }
-            'C' | 'a' => {
-                let n = p0(1);
-                self.cursor_col = (self.cursor_col + n).min(self.cols - 1);
-                self.pending_wrap = false;
-            }
-            'D' => {
-                let n = p0(1);
-                self.cursor_col = self.cursor_col.saturating_sub(n);
-                self.pending_wrap = false;
-            }
-            'E' => {
-                let n = p0(1);
-                self.cursor_row = (self.cursor_row + n).min(self.scroll_bottom);
-                self.cursor_col = 0;
-                self.pending_wrap = false;
-            }
-            'F' => {
-                let n = p0(1);
-                self.cursor_row = self.cursor_row.saturating_sub(n).max(self.scroll_top);
-                self.cursor_col = 0;
-                self.pending_wrap = false;
-            }
-            'G' | '`' => {
-                let col = p0(1).saturating_sub(1).min(self.cols - 1);
-                self.cursor_col = col;
-                self.pending_wrap = false;
-            }
-            'd' => {
-                let row = p0(1).saturating_sub(1).min(self.rows - 1);
-                self.cursor_row = row;
-                self.pending_wrap = false;
-            }
-            'K' => {
-                let mode = nums.first().copied().unwrap_or(0);
-                let blank = self.erase_cell();
-                let cur_row = self.cursor_row;
-                let row = &mut self.screen[cur_row];
-                match mode {
-                    0 => {
-                        for c in self.cursor_col..self.cols {
-                            row.cells[c] = blank.clone();
-                        }
-                    }
-                    1 => {
-                        for c in 0..=self.cursor_col.min(self.cols - 1) {
-                            row.cells[c] = blank.clone();
-                        }
-                    }
-                    2 => {
-                        for c in 0..self.cols {
-                            row.cells[c] = blank.clone();
-                        }
-                    }
-                    _ => {}
-                }
-                self.pending_wrap = false;
-                self.fix_wide_boundaries(cur_row);
-            }
-            'J' => {
-                let mode = nums.first().copied().unwrap_or(0);
-                match mode {
-                    0 => {
-                        for c in self.cursor_col..self.cols {
-                            self.screen[self.cursor_row].cells[c] = VtCell::blank();
-                        }
-                        for r in (self.cursor_row + 1)..self.rows {
-                            self.screen[r] = VtRow::blank(self.cols, false);
-                        }
-                    }
-                    1 => {
-                        for r in 0..self.cursor_row {
-                            self.screen[r] = VtRow::blank(self.cols, false);
-                        }
-                        for c in 0..=self.cursor_col.min(self.cols - 1) {
-                            self.screen[self.cursor_row].cells[c] = VtCell::blank();
-                        }
-                    }
-                    2 | 3 => {
-                        if self.cursor_hidden {
-                            result.tui_signals.hidden_cursor_clear_screen = true;
-                        }
-                        // Push visible lines through max(last_non_empty, cursor_row) to scrollback
-                        // so abs_cursor_row() remains strictly monotonic across Clear-Host / `clear`
-                        // and protocol markers before/after clearing are never lost or skipped.
-                        let mut last_non_empty = None;
-                        for (idx, r) in self.screen.iter().enumerate() {
-                            if r.cells.iter().any(|c| c.width != 0 && c.ch != ' ') {
-                                last_non_empty = Some(idx);
-                            }
-                        }
-                        if last_non_empty.is_some() || self.cursor_row > 0 {
-                            let limit = last_non_empty
-                                .unwrap_or(0)
-                                .max(self.cursor_row)
-                                .min(self.rows.saturating_sub(1));
-                            for idx in 0..=limit {
-                                let cloned = self.screen[idx].clone();
-                                self.push_scrollback(cloned);
-                            }
-                        }
-                        for r in 0..self.rows {
-                            self.screen[r] = VtRow::blank(self.cols, false);
-                        }
-                        self.cursor_row = 0;
-                        self.cursor_col = 0;
-                    }
-                    _ => {}
-                }
-                self.pending_wrap = false;
-            }
-            'X' => {
-                let n = p0(1);
-                let end = (self.cursor_col + n).min(self.cols);
-                let blank = self.erase_cell();
-                for c in self.cursor_col..end {
-                    self.screen[self.cursor_row].cells[c] = blank.clone();
-                }
-                let cur_row = self.cursor_row;
-                self.fix_wide_boundaries(cur_row);
-            }
-            'P' => {
-                let n = p0(1).min(self.cols - self.cursor_col);
-                let blank = self.erase_cell();
-                let cur_row = self.cursor_row;
-                let row = &mut self.screen[cur_row];
-                row.cells.drain(self.cursor_col..(self.cursor_col + n));
-                for _ in 0..n {
-                    row.cells.push(blank.clone());
-                }
-                self.fix_wide_boundaries(cur_row);
-            }
-            '@' => {
-                let n = p0(1).min(self.cols - self.cursor_col);
-                let blank = self.erase_cell();
-                let cur_row = self.cursor_row;
-                let row = &mut self.screen[cur_row];
-                for _ in 0..n {
-                    row.cells.insert(self.cursor_col, blank.clone());
-                }
-                row.cells.truncate(self.cols);
-                self.fix_wide_boundaries(cur_row);
-            }
-            'L' => {
-                // IL: insert blank lines at the cursor row inside the scroll region
-                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
-                    let n = p0(1).min(self.scroll_bottom - self.cursor_row + 1);
-                    for _ in 0..n {
-                        self.screen.remove(self.scroll_bottom);
-                        self.screen.insert(self.cursor_row, VtRow::blank(self.cols, false));
-                    }
-                    self.cursor_col = 0;
-                    self.pending_wrap = false;
-                }
-            }
-            'M' => {
-                // DL: delete lines at the cursor row inside the scroll region
-                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
-                    let n = p0(1).min(self.scroll_bottom - self.cursor_row + 1);
-                    for _ in 0..n {
-                        self.screen.remove(self.cursor_row);
-                        self.screen.insert(self.scroll_bottom, VtRow::blank(self.cols, false));
-                    }
-                    self.cursor_col = 0;
-                    self.pending_wrap = false;
-                }
-            }
-            'b' => {
-                // REP: repeat the last printed graphic character
-                if let Some(last) = self.last_printed {
-                    let n = p0(1).min(self.cols * self.rows);
-                    for _ in 0..n {
-                        self.put_char(last);
-                    }
-                }
-            }
-            'I' => {
-                // CHT: cursor forward N tab stops
-                for _ in 0..p0(1) {
-                    self.advance_tab();
-                }
-            }
-            'Z' => {
-                // CBT: cursor backward N tab stops
-                for _ in 0..p0(1) {
-                    let mut c = self.cursor_col;
-                    while c > 0 {
-                        c -= 1;
-                        if self.tab_stops.get(c).copied().unwrap_or(false) {
-                            break;
-                        }
-                    }
-                    self.cursor_col = c;
-                }
-                self.pending_wrap = false;
-            }
-            'g' => {
-                // TBC: clear tab stop at cursor (0) or all tab stops (3)
-                match nums.first().copied().unwrap_or(0) {
-                    0 => {
-                        if let Some(t) = self.tab_stops.get_mut(self.cursor_col) {
-                            *t = false;
-                        }
-                    }
-                    3 => {
-                        for t in self.tab_stops.iter_mut() {
-                            *t = false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            'S' => self.scroll_up(p0(1)),
-            'T' => self.scroll_down(p0(1)),
-            'r' => {
-                let top = p0(1).saturating_sub(1).min(self.rows - 1);
-                let bot = p1(self.rows).saturating_sub(1).min(self.rows - 1);
-                if top < bot {
-                    self.scroll_top = top;
-                    self.scroll_bottom = bot;
-                } else {
-                    self.scroll_top = 0;
-                    self.scroll_bottom = self.rows - 1;
-                }
-                self.cursor_row = 0;
-                self.cursor_col = 0;
-                self.pending_wrap = false;
-            }
-            's' => {
-                self.saved_row = self.cursor_row;
-                self.saved_col = self.cursor_col;
-                self.saved_sgr = self.current_sgr.clone();
-                self.saved_style = self.style;
-            }
-            'u' => {
-                self.cursor_row = self.saved_row.min(self.rows - 1);
-                self.cursor_col = self.saved_col.min(self.cols - 1);
-                self.style = self.saved_style;
-                self.current_sgr = self.saved_sgr.clone();
-                self.pending_wrap = false;
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_osc(&mut self, body: &str, result: &mut VtFeedResult) {
-        if let Some(rest) = body.strip_prefix("133;") {
-            if rest == "A" || rest.starts_with("A;") {
-                result.osc_signals.push(OscNativeSignal::PromptStart);
-            } else if rest == "B" || rest.starts_with("B;") {
-                result.osc_signals.push(OscNativeSignal::PromptEnd);
-            } else if rest == "C" || rest.starts_with("C;") {
-                result.osc_signals.push(OscNativeSignal::CommandStart);
-            } else if rest == "D" {
-                result.osc_signals.push(OscNativeSignal::CommandEnd(0));
-            } else if let Some(code_part) = rest.strip_prefix("D;") {
-                let ec = code_part
-                    .split(';')
-                    .next()
-                    .and_then(|s| s.trim().parse::<i32>().ok())
-                    .unwrap_or(0);
-                result.osc_signals.push(OscNativeSignal::CommandEnd(ec));
-            }
-        } else if let Some(rest) = body.strip_prefix("7;file://") {
-            if let Some(slash_idx) = rest.find('/') {
-                let path_part = &rest[slash_idx..];
-                if !path_part.is_empty() {
-                    result
-                        .osc_signals
-                        .push(OscNativeSignal::Cwd(percent_decode_simple(path_part)));
-                }
-            }
-        }
-    }
-
-    /// Advances the cursor to the next horizontal tab stop (or the last column).
-    fn advance_tab(&mut self) {
-        let mut c = self.cursor_col + 1;
-        while c < self.cols && !self.tab_stops.get(c).copied().unwrap_or(false) {
-            c += 1;
-        }
-        self.cursor_col = c.min(self.cols - 1);
-        self.pending_wrap = false;
-    }
-
-    /// Consumes the body of a pending string control sequence starting at `start`.
-    /// Returns the index of the first character after the sequence (or `chars.len()` when the
-    /// terminator has not arrived yet, keeping the state in `pending_string`).
-    fn consume_string_seq(&mut self, chars: &[char], start: usize, result: &mut VtFeedResult) -> usize {
-        let Some(mut st) = self.pending_string.take() else {
-            return start;
-        };
-        // Hard cap so a broken program that never terminates its string cannot swallow output forever
-        const STRING_SEQ_MAX: usize = 262_144;
-        let mut j = start;
-        while j < chars.len() {
-            let c = chars[j];
-            if st.esc_pending {
-                st.esc_pending = false;
-                if c == '\\' {
-                    self.finish_string_seq(st, result);
-                    return j + 1;
-                }
-                // ESC followed by anything else cancels the string; reprocess that ESC when possible
-                return if j > start { j - 1 } else { j };
-            }
-            if c == '\x07' || c == '\u{9c}' {
-                self.finish_string_seq(st, result);
-                return j + 1;
-            }
-            if c == '\x1b' {
-                st.esc_pending = true;
-                j += 1;
-                continue;
-            }
-            st.consumed += 1;
-            if st.kind == ']' && st.body.len() < OSC_BODY_MAX {
-                st.body.push(c);
-            }
-            if st.consumed > STRING_SEQ_MAX {
-                return j + 1;
-            }
-            j += 1;
-        }
-        self.pending_string = Some(st);
-        j
-    }
-
-    fn finish_string_seq(&mut self, st: PendingStringSeq, result: &mut VtFeedResult) {
-        if st.kind == ']' && st.body.len() < OSC_BODY_MAX {
-            self.handle_osc(&st.body, result);
-        }
-    }
-
-    /// Feeds a UTF-8 PTY stream chunk through the VT100 grid & escape parser.
-    pub fn feed(&mut self, chunk: &str) -> VtFeedResult {
-        self.pending_home_draw_check = false;
-        let mut result = VtFeedResult {
-            alt_screen_transitions: Vec::new(),
-            osc_signals: Vec::new(),
-            tui_signals: VtTuiSignals::default(),
-            dirty_row_range: None,
-        };
-        if chunk.is_empty() {
-            return result;
-        }
-        let data = if self.pending_escape.is_empty() {
-            chunk.to_string()
-        } else {
-            let mut combined = std::mem::take(&mut self.pending_escape);
-            combined.push_str(chunk);
-            combined
-        };
-
-        let chars: Vec<char> = data.chars().collect();
-        let len = chars.len();
-        let mut i = 0;
-
-        // Resume a multi-chunk OSC/DCS/APC/PM/SOS string so its payload never leaks into the grid
-        if self.pending_string.is_some() {
-            i = self.consume_string_seq(&chars, 0, &mut result);
-        }
-
-        while i < len {
-            let ch = chars[i];
-            if ch == '\x1b' {
-                if i + 1 >= len {
-                    self.pending_escape.push('\x1b');
-                    break;
-                }
-                let next = chars[i + 1];
-                if next == '[' {
-                    // CSI sequence: ESC [ <params> <final 0x40..=0x7E>
-                    let mut j = i + 2;
-                    let mut complete = false;
-                    while j < len {
-                        let c = chars[j] as u32;
-                        if (0x40..=0x7E).contains(&c) {
-                            complete = true;
-                            break;
-                        }
-                        if j - i > 64 {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if !complete {
-                        if j >= len && (len - i) <= 64 {
-                            self.pending_escape.extend(&chars[i..]);
-                            break;
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    let params: String = chars[(i + 2)..j].iter().collect();
-                    let final_ch = chars[j];
-                    self.handle_csi(&params, final_ch, &mut result);
-                    i = j + 1;
-                    continue;
-                } else if matches!(next, ']' | 'P' | '_' | '^' | 'X') {
-                    // String control sequences: OSC (`ESC ]`), DCS (`ESC P`), APC (`ESC _`),
-                    // PM (`ESC ^`), SOS (`ESC X`). Consumed until BEL / ST (`ESC \`), even across chunks.
-                    self.pending_string = Some(PendingStringSeq {
-                        kind: next,
-                        body: String::new(),
-                        esc_pending: false,
-                        consumed: 0,
-                    });
-                    i = self.consume_string_seq(&chars, i + 2, &mut result);
-                    continue;
-                } else if next == '(' || next == ')' || next == '*' || next == '+' {
-                    if i + 2 >= len {
-                        self.pending_escape.extend(&chars[i..]);
-                        break;
-                    }
-                    let designator = chars[i + 2];
-                    if next == '(' {
-                        self.g0_graphics = designator == '0';
-                    } else if next == ')' {
-                        self.g1_graphics = designator == '0';
-                    }
-                    i += 3;
-                    continue;
-                } else if next == '#' || next == '%' || next == ' ' {
-                    // DECALN / charset-select / ANSI conformance: 3-byte sequences with no grid effect
-                    if i + 2 >= len {
-                        self.pending_escape.extend(&chars[i..]);
-                        break;
-                    }
-                    i += 3;
-                    continue;
-                } else if next == 'D' {
-                    // IND: move down one line (scrolling inside the region) without carriage return
-                    if !self.in_alt_screen {
-                        self.line_feed(false);
-                    }
-                    i += 2;
-                    continue;
-                } else if next == 'E' {
-                    // NEL: carriage return + line feed
-                    if !self.in_alt_screen {
-                        self.cursor_col = 0;
-                        self.line_feed(false);
-                    }
-                    i += 2;
-                    continue;
-                } else if next == 'H' {
-                    // HTS: set a horizontal tab stop at the cursor column
-                    if !self.in_alt_screen {
-                        if let Some(t) = self.tab_stops.get_mut(self.cursor_col) {
-                            *t = true;
-                        }
-                    }
-                    i += 2;
-                    continue;
-                } else if next == '7' {
-                    if !self.in_alt_screen {
-                        self.saved_row = self.cursor_row;
-                        self.saved_col = self.cursor_col;
-                        self.saved_sgr = self.current_sgr.clone();
-                        self.saved_style = self.style;
-                    }
-                    i += 2;
-                    continue;
-                } else if next == '8' {
-                    if !self.in_alt_screen {
-                        self.cursor_row = self.saved_row.min(self.rows - 1);
-                        self.cursor_col = self.saved_col.min(self.cols - 1);
-                        self.style = self.saved_style;
-                        self.current_sgr = self.saved_sgr.clone();
-                        self.pending_wrap = false;
-                    }
-                    i += 2;
-                    continue;
-                } else if next == 'M' {
-                    if !self.in_alt_screen {
-                        if self.cursor_row == self.scroll_top {
-                            self.scroll_down(1);
-                        } else {
-                            self.cursor_row = self.cursor_row.saturating_sub(1);
-                        }
-                    }
-                    i += 2;
-                    continue;
-                } else if next == 'c' {
-                    // ESC c (RIS - Full Terminal Reset): always exits alt-screen back to primary buffer
-                    if self.in_alt_screen {
-                        self.in_alt_screen = false;
-                        result.alt_screen_transitions.push(false);
-                    }
-                    self.cursor_row = 0;
-                    self.cursor_col = 0;
-                    self.pending_wrap = false;
-                    self.cursor_hidden = false;
-                    self.current_sgr.clear();
-                    self.style = VtStyle::default();
-                    self.saved_style = VtStyle::default();
-                    self.g0_graphics = false;
-                    self.g1_graphics = false;
-                    self.shift_out = false;
-                    self.autowrap = true;
-                    self.mode_bracketed_paste = false;
-                    self.mode_app_cursor = false;
-                    self.mode_mouse_tracking = false;
-                    self.mode_focus_reporting = false;
-                    self.scroll_top = 0;
-                    self.scroll_bottom = self.rows - 1;
-                    self.tab_stops = (0..self.cols).map(|c| c > 0 && c % 8 == 0).collect();
-                    i += 2;
-                    continue;
-                } else {
-                    i += 2;
-                    continue;
-                }
-            }
-
-            if self.in_alt_screen {
-                i += 1;
-                continue;
-            }
-
-            match ch {
-                '\r' => {
-                    self.cursor_col = 0;
-                    self.pending_wrap = false;
-                }
-                '\n' | '\x0b' | '\x0c' => {
-                    let was_conpty_wrap = self.conpty_over_col_wrap;
-                    self.conpty_over_col_wrap = false;
-                    self.line_feed(was_conpty_wrap);
-                }
-                '\x08' => {
-                    self.cursor_col = self.cursor_col.saturating_sub(1);
-                    self.pending_wrap = false;
-                }
-                '\t' => {
-                    self.advance_tab();
-                }
-                '\x0e' => self.shift_out = true,
-                '\x0f' => self.shift_out = false,
-                '\x07' | '\x00' => {}
-                c if (c as u32) < 0x20 => {}
-                // DEL and 8-bit C1 controls (e.g. stray U+009B) are never printable
-                c if (0x7F..=0x9F).contains(&(c as u32)) => {}
-                c => {
-                    self.conpty_over_col_wrap = false;
-                    self.put_char(c);
-                    if c != ' ' {
-                        if self.pending_home_draw_check && self.cursor_hidden && self.cursor_row == 0 {
-                            result.tui_signals.hidden_cursor_home_draw = true;
-                            self.pending_home_draw_check = false;
-                        }
-                        let abs_r = self.abs_cursor_row();
-                        result.dirty_row_range = Some(match result.dirty_row_range {
-                            Some((lo, hi)) => (lo.min(abs_r), hi.max(abs_r)),
-                            None => (abs_r, abs_r),
-                        });
-                    }
-                }
-            }
-            i += 1;
-        }
-
-        // Windows ConPTY routinely wraps normal single-line echo and `\r` progress bar diffs
-        // (e.g. `curl -#`, `wget`) in `\x1b[?25l ... \x1b[?25h`. Discard `hidden_cursor_home_draw`
-        // when the cursor was restored visible in the same chunk and fewer than 3 distinct rows
-        // were painted, while preserving real full-screen TUIs (`top`, `claude`) that either keep
-        // the cursor hidden or repaint >= 3 viewport rows from row 0.
-        if result.tui_signals.hidden_cursor_home_draw && !self.cursor_hidden {
-            let dirty_span = result
-                .dirty_row_range
-                .map(|(lo, hi)| hi.saturating_sub(lo) + 1)
-                .unwrap_or(0);
-            if dirty_span < 3 {
-                result.tui_signals.hidden_cursor_home_draw = false;
-            }
-        }
-
-        result
-    }
-
-    /// Reconstructs logical lines (joining soft-wrapped physical rows) from `start_abs_row` up to
-    /// the last written row (inclusive of the active cursor row).
-    pub fn extract_logical_lines_since(&self, start_abs_row: usize) -> Vec<LogicalLine> {
-        let sb_len = self.scrollback.len();
-        let total_rows = self.dropped_scrollback + sb_len + self.rows;
-        let max_abs = (self.dropped_scrollback + sb_len + self.cursor_row).min(total_rows.saturating_sub(1));
-
-        // Find last non-empty screen row in case cursor moved up (e.g. progress bars)
-        let mut effective_end = max_abs;
-        for r in (self.cursor_row..self.rows).rev() {
-            if self.screen[r].cells.iter().any(|c| c.width != 0 && c.ch != ' ') {
-                effective_end = self.dropped_scrollback + sb_len + r;
-                break;
-            }
-        }
-
-        let mut clamped_start = start_abs_row.max(self.dropped_scrollback);
-        if clamped_start > effective_end {
-            return Vec::new();
-        }
-
-        let get_row = |abs_idx: usize| -> Option<&VtRow> {
-            let rel = abs_idx.checked_sub(self.dropped_scrollback)?;
-            if rel < sb_len {
-                self.scrollback.get(rel)
-            } else {
-                self.screen.get(rel - sb_len)
-            }
-        };
-
-        // If the requested start row landed in the middle of a soft-wrapped logical line
-        // (common for rolling recent-screen windows), rewind to the head of that wrapped line
-        // so protocol/bootstrap filters see the complete logical line rather than a bare tail slice.
-        let mut rewind = 0usize;
-        while clamped_start > self.dropped_scrollback
-            && rewind < 48
-            && get_row(clamped_start).map_or(false, |r| r.wrapped)
-        {
-            clamped_start -= 1;
-            rewind += 1;
-        }
-
-        let mut lines: Vec<LogicalLine> = Vec::new();
-        let mut cur_start = clamped_start;
-        let mut cur_end = clamped_start;
-        let mut cur_plain = String::new();
-        let mut cur_colored = String::new();
-        let mut has_cur = false;
-
-        for abs_idx in clamped_start..=effective_end {
-            let Some(row) = get_row(abs_idx) else { continue };
-            let next_wrapped = get_row(abs_idx + 1).map(|r| r.wrapped).unwrap_or(false);
-            let trim_this = !next_wrapped;
-
-            if row.wrapped && has_cur {
-                cur_plain.push_str(&row_to_string(row, false, trim_this));
-                cur_colored.push_str(&row_to_string(row, true, trim_this));
-                cur_end = abs_idx;
-            } else {
-                if has_cur {
-                    lines.push(LogicalLine {
-                        start_abs_row: cur_start,
-                        end_abs_row: cur_end,
-                        plain: std::mem::take(&mut cur_plain),
-                        colored: std::mem::take(&mut cur_colored),
-                    });
-                }
-                cur_start = abs_idx;
-                cur_end = abs_idx;
-                cur_plain = row_to_string(row, false, trim_this);
-                cur_colored = row_to_string(row, true, trim_this);
-                has_cur = true;
-            }
-        }
-
-        if has_cur {
-            lines.push(LogicalLine {
-                start_abs_row: cur_start,
-                end_abs_row: cur_end,
-                plain: cur_plain,
-                colored: cur_colored,
-            });
-        }
-
-        lines
-    }
-
-    /// Returns the plain text of every visible screen row (trailing spaces trimmed).
-    pub fn screen_lines_plain(&self) -> Vec<String> {
-        self.screen
-            .iter()
-            .map(|row| row_to_string(row, false, true))
-            .collect()
-    }
-
-    /// Returns the plain text on the currently active cursor row (joining any preceding wrapped rows).
-    pub fn active_cursor_line_plain(&self) -> String {
-        let cur_abs = self.abs_cursor_row();
-        let scan_start = cur_abs.saturating_sub(4);
-        let lines = self.extract_logical_lines_since(scan_start);
-        lines
-            .into_iter()
-            .rev()
-            .find(|l| l.start_abs_row <= cur_abs && cur_abs <= l.end_abs_row)
-            .map(|l| l.plain)
-            .unwrap_or_default()
-    }
-
-    /// Returns the plain text on the active cursor row up to `cursor_col`, preserving exact trailing spaces
-    /// (e.g. `"SQL> "` has length 5 when `cursor_col == 5`). Returns empty when `cursor_col == 0`.
-    pub fn current_cursor_line_plain(&self) -> String {
-        if self.cursor_col == 0 || self.cursor_row >= self.screen.len() {
-            return String::new();
-        }
-        let row = &self.screen[self.cursor_row];
-        let limit = self.cursor_col.min(row.cells.len());
-        let mut s = String::with_capacity(limit);
-        for cell in &row.cells[..limit] {
-            if cell.width == 0 {
-                continue;
-            }
-            s.push(cell.ch);
-        }
-        s
-    }
-}
-
-trait VecLenCompat {
-    fn length_compat(&self) -> usize;
-}
-impl<T> VecLenCompat for Vec<T> {
-    fn length_compat(&self) -> usize {
-        self.len()
-    }
-}
-
-fn percent_decode_simple(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-// ---------------------------------------------------------------------------
-// 3. Nonce-Framed Protocol Marker Parser & Switch Auto-Classifier
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProtocolFrame {
-    Ready {
-        cwd: String,
-        hostname: String,
-        user: String,
-        os_name: String,
-        os_kernel: String,
-        shell_kind: ShellKind,
-        prompt: String,
-    },
-    CommandStart {
-        seq: Option<u64>,
-    },
-    CommandEnd {
-        exit_code: i32,
-        cwd: String,
-        hostname: String,
-        user: String,
-        seq: Option<u64>,
-        prompt: String,
-    },
-}
-
-fn decode_b64_utf8(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    base64::engine::general_purpose::STANDARD
-        .decode(trimmed.as_bytes())
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default()
-}
-
-/// Parses a single logical plain-text line for our per-session nonce protocol markers.
-/// Format:
-/// - `__AITM_<nonce>_C__` or `__AITM_<nonce>_C_<seq>__`
-/// - `__AITM_<nonce>_D_<ec>|<cwdB64>|<hostB64>|<userB64>[|<seq>]__`
-/// - `__AITM_<nonce>_READY_<cwdB64>|<hostB64>|<userB64>|<osB64>|<kernelB64>|<shellKind>__`
-pub fn parse_protocol_frame(plain_line: &str, nonce: &str) -> Option<ProtocolFrame> {
-    let prefix = format!("__AITM_{}_", nonce);
-    let start = plain_line.find(&prefix)?;
-    let after_prefix = &plain_line[start + prefix.len()..];
-    let end = after_prefix.find("__")?;
-    let payload = &after_prefix[..end];
-
-    if payload == "C" {
-        return Some(ProtocolFrame::CommandStart { seq: None });
-    }
-    if let Some(seq_str) = payload.strip_prefix("C_") {
-        if let Ok(seq) = seq_str.trim().parse::<u64>() {
-            return Some(ProtocolFrame::CommandStart { seq: Some(seq) });
-        }
-    }
-
-    if let Some(rest) = payload.strip_prefix("D_") {
-        let parts: Vec<&str> = rest.split('|').collect();
-        let exit_code = parts
-            .first()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(0);
-        let cwd = parts.get(1).map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let hostname = parts.get(2).map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let user = parts.get(3).map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let seq = parts.get(4).and_then(|s| s.trim().parse::<u64>().ok());
-        let raw_prompt = parts.get(5).map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let prompt = normalize_shell_prompt(&raw_prompt, &user, &hostname, &cwd);
-        return Some(ProtocolFrame::CommandEnd {
-            exit_code,
-            cwd,
-            hostname,
-            user,
-            seq,
-            prompt,
-        });
-    }
-
-    if let Some(rest) = payload.strip_prefix("READY_") {
-        let parts: Vec<&str> = rest.split('|').collect();
-        let cwd = parts.first().map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let hostname = parts.get(1).map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let user = parts.get(2).map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let os_name = parts.get(3).map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let os_kernel = parts.get(4).map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let shell_kind = parts
-            .get(5)
-            .map(|s| ShellKind::from_tag(s))
-            .unwrap_or(ShellKind::Bash);
-        let raw_prompt = parts.get(6).map(|s| decode_b64_utf8(s)).unwrap_or_default();
-        let prompt = normalize_shell_prompt(&raw_prompt, &user, &hostname, &cwd);
-        return Some(ProtocolFrame::Ready {
-            cwd,
-            hostname,
-            user,
-            os_name,
-            os_kernel,
-            shell_kind,
-            prompt,
-        });
-    }
-
-    None
-}
-
-/// Normalizes a raw shell prompt (`PS1`/`PROMPT`) captured from a POSIX shell (`ksh`, `bash`, `zsh`, `sh`)
-/// into a clean single-line display prompt matching Native Terminal (e.g. `<toptst:/u1/toptst>`,
-/// `[root@ks ~]#`, `ubuntu@web01:~$`, `(venv) [root@ks app]#`).
-/// Strips readline `\x01`/`\x02` markers, CSI/OSC escape sequences (including window-title OSC 0),
-/// expands fallback Bash < 4.4 `\u`/`\h`/`\w`/`\W`/`\$` and unexpanded `$PWD` tokens, and returns `""`
-/// for bare/generic prompts (`$`, `#`, `bash-5.1$`) so the frontend uses its structured fallback.
-fn normalize_shell_prompt(raw: &str, user: &str, hostname: &str, cwd: &str) -> String {
-    if raw.trim().is_empty() {
-        return String::new();
-    }
-    let no_ctrl: String = raw
-        .chars()
-        .filter(|&c| c != '\x01' && c != '\x02' && c != '\r')
-        .collect();
-    let mut cleaned = strip_ansi_simple(&no_ctrl);
-
-    // Fallback expansion for Bash < 4.4 (where `${_ap@P}` is unavailable) or inherited Bash PS1
-    if cleaned.contains('\\') {
-        let short_host = hostname.split('.').next().unwrap_or(hostname);
-        let tilde_cwd = if cwd.is_empty() {
-            "~".to_string()
-        } else if (user == "root" && cwd == "/root")
-            || (!user.is_empty() && cwd == format!("/home/{}", user))
-        {
-            "~".to_string()
-        } else if user == "root" && cwd.starts_with("/root/") {
-            format!("~{}", &cwd["/root".len()..])
-        } else if !user.is_empty() && cwd.starts_with(&format!("/home/{}/", user)) {
-            format!("~{}", &cwd[format!("/home/{}", user).len()..])
-        } else {
-            cwd.to_string()
-        };
-        let short_dir = if tilde_cwd == "~" || tilde_cwd == "/" {
-            tilde_cwd.clone()
-        } else {
-            tilde_cwd
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("~")
-                .to_string()
-        };
-        let mut expanded = String::with_capacity(cleaned.len());
-        let chars: Vec<char> = cleaned.chars().collect();
-        let mut i = 0usize;
-        while i < chars.len() {
-            if chars[i] == '\\' && i + 1 < chars.len() {
-                match chars[i + 1] {
-                    '[' | ']' | 'a' => {
-                        i += 2;
-                        continue;
-                    }
-                    'u' => {
-                        expanded.push_str(user);
-                        i += 2;
-                        continue;
-                    }
-                    'h' => {
-                        expanded.push_str(short_host);
-                        i += 2;
-                        continue;
-                    }
-                    'H' => {
-                        expanded.push_str(hostname);
-                        i += 2;
-                        continue;
-                    }
-                    'w' => {
-                        expanded.push_str(&tilde_cwd);
-                        i += 2;
-                        continue;
-                    }
-                    'W' => {
-                        expanded.push_str(&short_dir);
-                        i += 2;
-                        continue;
-                    }
-                    '$' => {
-                        expanded.push(if user == "root" { '#' } else { '$' });
-                        i += 2;
-                        continue;
-                    }
-                    'n' => {
-                        expanded.push('\n');
-                        i += 2;
-                        continue;
-                    }
-                    '\\' => {
-                        expanded.push('\\');
-                        i += 2;
-                        continue;
-                    }
-                    'e' => {
-                        i += 2;
-                        if i < chars.len() && chars[i] == '[' {
-                            i += 1;
-                            while i < chars.len() {
-                                let code = chars[i] as u32;
-                                i += 1;
-                                if (0x40..=0x7E).contains(&code) {
-                                    break;
-                                }
-                            }
-                        } else if i < chars.len() && chars[i] == ']' {
-                            i += 1;
-                            while i < chars.len() {
-                                if chars[i] == '\x07' {
-                                    i += 1;
-                                    break;
-                                }
-                                if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == 'a' {
-                                    i += 2;
-                                    break;
-                                }
-                                i += 1;
-                            }
-                        }
-                        continue;
-                    }
-                    '0' if i + 3 < chars.len() && chars[i + 2] == '3' && chars[i + 3] == '3' => {
-                        i += 4;
-                        if i < chars.len() && chars[i] == '[' {
-                            i += 1;
-                            while i < chars.len() {
-                                let code = chars[i] as u32;
-                                i += 1;
-                                if (0x40..=0x7E).contains(&code) {
-                                    break;
-                                }
-                            }
-                        } else if i < chars.len() && chars[i] == ']' {
-                            i += 1;
-                            while i < chars.len() {
-                                if chars[i] == '\x07' {
-                                    i += 1;
-                                    break;
-                                }
-                                if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == 'a' {
-                                    i += 2;
-                                    break;
-                                }
-                                i += 1;
-                            }
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            expanded.push(chars[i]);
-            i += 1;
-        }
-        cleaned = expanded;
-    }
-
-    if !cwd.is_empty() && (cleaned.contains("$PWD") || cleaned.contains("${PWD}")) {
-        cleaned = cleaned.replace("${PWD}", cwd).replace("$PWD", cwd);
-    }
-    if !user.is_empty() && (cleaned.contains("$USER") || cleaned.contains("$LOGNAME")) {
-        cleaned = cleaned.replace("$USER", user).replace("$LOGNAME", user);
-    }
-
-    // Collapse multi-line prompts cleanly (joining 2-line Starship/Oh-My-Zsh prompts whose last line is a bare sigil)
-    let non_empty: Vec<&str> = cleaned
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let candidate = match non_empty.as_slice() {
-        [] => return String::new(),
-        [only] => (*only).to_string(),
-        [.., prev, last]
-            if matches!(*last, "$" | "#" | "%" | ">" | "❯" | "➜" | "λ") =>
-        {
-            format!("{} {}", prev, last)
-        }
-        [.., last] => (*last).to_string(),
-    };
-
-    let t = candidate.trim();
-    if t.is_empty() || t.len() > 160 {
-        return String::new();
-    }
-    // Reject bare/generic uncustomized prompts so minimal shells/containers keep `[user@host dir]$`
-    if matches!(t, "$" | "#" | "%" | ">" | ">>" | "❯" | "➜") {
-        return String::new();
-    }
-    let lower = t.to_ascii_lowercase();
-    let bare_shell = lower.trim_start_matches('-');
-    if let Some(stem) = bare_shell.strip_suffix(['$', '#', '%', '>']) {
-        let is_generic_name = matches!(stem, "bash" | "sh" | "dash" | "ash" | "ksh" | "zsh")
-            || stem
-                .strip_prefix("bash-")
-                .or_else(|| stem.strip_prefix("sh-"))
-                .or_else(|| stem.strip_prefix("ksh-"))
-                .map_or(false, |ver| {
-                    !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                });
-        if is_generic_name {
-            return String::new();
-        }
-    }
-
-    t.to_string()
-}
-
-/// Checks whether a remote SSH banner/initial prompt belongs to a network switch/router appliance
-/// (Huawei VRP, H3C Comware, Cisco IOS/NX-OS, Ruijie) rather than a POSIX Linux/macOS host.
-pub fn looks_like_network_switch_banner(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    if lower.contains("huawei")
-        || lower.contains("versatile routing platform")
-        || lower.contains("h3c")
-        || lower.contains("comware")
-        || lower.contains("ruijie")
-        || lower.contains("cisco ios")
-        || lower.contains("cisco nexus")
-        || lower.contains("nx-os")
-        || lower.contains("info: the max number of vty users")
-        || lower.contains("new h3c technologies")
-        || lower.contains("all rights reserved. without the owner's prior written consent")
-    {
-        return true;
-    }
-
-    // Check last non-empty trimmed line for classic switch prompts like `<H3C>`, `[Huawei]`, `Switch>`, `Router#`
-    if let Some(last) = text.lines().rev().find(|l| !l.trim().is_empty()) {
-        let t = last.trim();
-        // Exclude POSIX prompts containing `@` or `:` (like `[root@host ~]#` or `user@host:~$`)
-        if !t.contains('@') && !t.contains(':') && !t.contains('/') && t.len() <= 48 {
-            if (t.starts_with('<') && t.ends_with('>')) || (t.starts_with('[') && t.ends_with(']')) {
-                let inner = &t[1..t.len() - 1];
-                if !inner.is_empty()
-                    && inner
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
-}
-
-/// Detects custom Unix/ERP angle-bracket path prompts such as TIPTOP `<toptst:/u1/toptst>`,
-/// `<topprd:/u1/topprd>`, or `<user:~/work>`, excluding network switch prompts like `<H3C>`.
-fn looks_like_angle_path_prompt(cur: &str) -> bool {
-    if !(cur.starts_with('<') && cur.ends_with('>') && cur.len() >= 5 && cur.len() <= 96) {
-        return false;
-    }
-    let inner = &cur[1..cur.len() - 1];
-    !inner.is_empty()
-        && !inner.chars().any(char::is_whitespace)
-        && !inner.contains('?')
-        && !inner.contains('<')
-        && !inner.contains('>')
-        && (inner.contains(":/") || inner.contains(":~"))
-}
-
-/// Detects an interactive `.profile` / bastion / ERP login menu or input prompt emitted right after
-/// SSH authentication (e.g. TIPTOP ERP `Please Select (1)正式區:topprd ... *)Exit [1]:`, Oracle SID
-/// selectors, JumpServer menus, or OTP/choice prompts) where blindly injecting the POSIX shell
-/// bootstrap script would match `*)Exit` and immediately terminate the SSH connection.
-pub fn looks_like_interactive_login_menu(text: &str) -> bool {
-    let Some(last_raw) = text.lines().rev().find(|l| !l.trim().is_empty()) else {
-        return false;
-    };
-    let last = last_raw.trim();
-    if last.is_empty() {
-        return false;
-    }
-    // Standard POSIX or custom `<env:/path>` shell prompts (e.g. `<toptst:/u1/toptst>`) are ready
-    // for hook injection, never interactive login menus.
-    if looks_like_strict_posix_prompt(last)
-        || looks_like_angle_path_prompt(last)
-        || matches!(last, "$" | "#" | "%")
-    {
-        return false;
-    }
-    let last_lower = last.to_ascii_lowercase();
-    // Plain MOTD / Last-login lines before `.profile` finishes are not interactive prompts
-    if last_lower.starts_with("last login:")
-        || last_lower.starts_with("last failed login:")
-        || last_lower.starts_with("activate the web console")
-        || last_lower.starts_with("welcome to ")
-    {
-        return false;
-    }
-
-    // 1. Line ends with a classic prompt colon or question mark (`[1]:`, `请选择：`, `(yes/no)?`)
-    let ends_prompt_punct =
-        last.ends_with(':') || last.ends_with('：') || last.ends_with('?') || last.ends_with('？');
-    if ends_prompt_punct && last.len() <= 220 && !last_lower.ends_with("http:") && !last_lower.ends_with("https:") {
-        return true;
-    }
-
-    // 2. Numbered option list combined with menu/selection keywords
-    let lower = text.to_ascii_lowercase();
-    let has_numbered_choices = (text.contains("(1)") && text.contains("(2)"))
-        || (text.contains("[1]") && text.contains("[2]"))
-        || (text.contains("1)") && text.contains("2)"))
-        || (text.contains("1.") && text.contains("2."));
-    let has_menu_keyword = lower.contains("select")
-        || lower.contains("choose")
-        || lower.contains("choice")
-        || lower.contains("menu")
-        || lower.contains("exit")
-        || lower.contains("quit")
-        || text.contains("选择")
-        || text.contains("選擇")
-        || text.contains("选单")
-        || text.contains("選單")
-        || text.contains("请输入")
-        || text.contains("請輸入");
-    has_numbered_choices && has_menu_keyword
-}
-
-/// Detects SSH authentication failure text emitted by OpenSSH before reaching a remote shell.
-fn looks_like_ssh_auth_error(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let t = line.trim();
-        let lower = t.to_lowercase();
-        if lower.contains("permission denied")
-            || lower.contains("authentication failed")
-            || lower.contains("too many authentication failures")
-            || lower.contains("no more authentication methods")
-            || lower.contains("connection refused")
-            || lower.contains("connection timed out")
-            || lower.contains("could not resolve hostname")
-            || lower.contains("host key verification failed")
-            || lower.contains("kex_exchange_identification")
-        {
-            return Some(t.to_string());
-        }
-    }
-    None
-}
-
-/// Detects whether a visible prompt line is likely requesting a password/secret (zero-latency UI hint).
-pub fn line_looks_like_password_prompt(line: &str) -> bool {
-    let t = line.trim();
-    if t.is_empty() || t.len() > 140 || t.starts_with('%') {
-        return false;
-    }
-    let lower = t.to_lowercase();
-    let ends_prompt = t.ends_with(':') || t.ends_with('：');
-    if !ends_prompt {
-        return false;
-    }
-    lower.contains("password")
-        || lower.contains("passphrase")
-        || lower.contains("passcode")
-        || lower.contains("api key")
-        || lower.contains("apikey")
-        || lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("pin")
-        || lower.contains("verify")
-        || t.contains("密码")
-        || t.contains("口令")
-        || t.contains("密钥")
-}
-
-/// Deterministic execution plan for a user command on the Unified Real PTY engine.
-/// Zero command-name whitelists are used for TUIs or line-oriented REPLs:
-/// - Fullscreen/2D TUIs (`vim`, `top`, `claude`, `codex`, `watch`, etc.) promote dynamically via ANSI/VT CSI signals.
-/// - Line-oriented REPLs (`sqlplus`, `mysql`, `psql`, `python`, `gdb`, custom CLIs, etc.) promote dynamically
-///   via runtime idle-cursor stdin-wait / structural REPL prompt detection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LauncherPlan {
-    /// Normal command executed verbatim in block-stream `Running` mode
-    Normal,
-    /// Known nested POSIX shell launcher (`su`, `sudo -i/-s/su`, `ssh host`, `docker/podman/kubectl exec -it`,
-    /// bare `bash/zsh`) rewritten at launch time so the inner shell boots with our in-memory Hook deterministically.
-    HookedNested {
-        rewritten: String,
-        inner_nonce: String,
-        allow_raw_fallback: bool,
-    },
-}
-
-/// Runtime classification of an idle cursor line (`cursor_col > 0` with no trailing `\n` after PTY silence).
-/// Completely protocol/structure-driven with zero application-name whitelists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdleCursorKind {
-    /// Cursor is at column 0 or sitting on a transient progress bar, spinner, or status message
-    Streaming,
-    /// Single-turn inline prompt (`Password:`, `[y/N]`, `Enter name:`, etc.) — stay inline, pause spinner
-    InlineInputPrompt,
-    /// Multi-turn interactive line REPL or RFC 854 telnet session — promote to same-PTY NativeCanvas
-    ReplPrompt,
-}
-
-/// Classifies an idle cursor line after PTY silence (zero command-name whitelists).
-/// Distinguishes genuine multi-turn REPL prompts (`SQL> `, `mysql> `, `>>> `, `postgres=# `, `(gdb) `,
-/// `127.0.0.1:6379> `, custom `mycli> `) from single-turn inline prompts (`Password:`, `[y/N]`, `Name:`)
-/// and transient progress bars / status lines (`42.3%`, `12 MB/s`, `Compiling...`).
-pub fn classify_idle_cursor_line(cursor_line: &str, recent_output: &str) -> IdleCursorKind {
-    // 1. Standard RFC 854 TELNET connection handshake banner (protocol-level signal)
-    let recent_plain = strip_ansi_simple(recent_output);
-    if recent_plain.contains("Escape character is '^]'") {
-        return IdleCursorKind::ReplPrompt;
-    }
-
-    let trimmed = cursor_line.trim();
-    if trimmed.is_empty() {
-        return IdleCursorKind::Streaming;
-    }
-
-    // 2. Transient progress bars, transfer rates, spinners, and in-flight status messages
-    if trimmed.contains('%')
-        || trimmed.contains("/s")
-        || trimmed.contains("ETA")
-        || trimmed.contains("[===")
-        || trimmed.contains("###")
-        || trimmed.ends_with("...")
-        || trimmed.ends_with('…')
-        || trimmed.chars().any(|c| {
-            matches!(
-                c,
-                '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' | '█' | '▓' | '▒' | '░'
-            )
-        })
-    {
-        return IdleCursorKind::Streaming;
-    }
-
-    // 3. Single-turn password / confirmation prompts stay inline (no fullscreen jump)
-    if line_looks_like_password_prompt(trimmed)
-        || trimmed.ends_with('?')
-        || trimmed.contains("[y/N]")
-        || trimmed.contains("[Y/n]")
-        || trimmed.contains("[y/n]")
-        || trimmed.contains("[N/y]")
-        || trimmed.contains("[y/d/N]")
-        || trimmed.contains("(yes/no)")
-        || trimmed.contains("(y/n)")
-    {
-        return IdleCursorKind::InlineInputPrompt;
-    }
-
-    // 4. Universal structural REPL prompt detection (zero command-name hardcoding)
-    if trimmed.len() <= 48
-        && trimmed.split_whitespace().count() <= 3
-        && !trimmed.starts_with("http://")
-        && !trimmed.starts_with("https://")
-    {
-        // Exclude HTML/XML tags like `</div>`, `<html lang="en">`, `<tag/>`
-        let looks_like_markup_tag = trimmed.starts_with('<')
-            && trimmed.ends_with('>')
-            && (trimmed.contains('/') || trimmed.contains('=') || trimmed.contains(' '));
-        if !looks_like_markup_tag {
-            if trimmed.ends_with('>') {
-                return IdleCursorKind::ReplPrompt;
-            }
-            if trimmed.ends_with("=#") || trimmed.ends_with("-#") {
-                return IdleCursorKind::ReplPrompt;
-            }
-            if trimmed.starts_with('(')
-                && trimmed.ends_with(')')
-                && trimmed.len() >= 4
-                && trimmed.len() <= 24
-                && !trimmed.contains(' ')
-            {
-                return IdleCursorKind::ReplPrompt;
-            }
-            if trimmed.starts_with("In [") && trimmed.ends_with("]:") {
-                return IdleCursorKind::ReplPrompt;
-            }
-            // `virsh # `-style single-word prompts ending with ` #` (never shell `user@host:~# `)
-            if let Some(head) = trimmed.strip_suffix(" #") {
-                if !head.is_empty()
-                    && !head.contains(' ')
-                    && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    return IdleCursorKind::ReplPrompt;
-                }
-            }
-            // Bracketed device / tool prompts: `[bluetooth]# `, `[Huawei]`, `[~HUAWEI-GigabitEthernet0/0/1]`,
-            // `[zk: localhost:2181(CONNECTED) 0]` (excluding shell `[root@host ~]# `)
-            if trimmed.starts_with('[')
-                && !trimmed.contains('@')
-                && trimmed.chars().nth(1).map_or(false, |c| !c.is_whitespace())
-            {
-                let body_end = trimmed.trim_end_matches(['#', '>', '$']).trim_end();
-                if body_end.ends_with(']') && trimmed.len() <= 48 {
-                    return IdleCursorKind::ReplPrompt;
-                }
-            }
-            // ClickHouse `host :) ` and DuckDB `D ` prompts
-            if trimmed.ends_with(":)") || trimmed == "D" {
-                return IdleCursorKind::ReplPrompt;
-            }
-        }
-    }
-
-    // 5. Generic inline input prompts ending with `:` or `：` (`Enter name: `, `Command (m for help): `, `请选择：`):
-    // mark as waiting for inline input so the UI stops the misleading "Streaming output" spinner.
-    if trimmed.len() <= 80 && (trimmed.ends_with(':') || trimmed.ends_with('：')) {
-        return IdleCursorKind::InlineInputPrompt;
-    }
-
-    IdleCursorKind::Streaming
-}
-
-/// Returns true when `cursor_line` is a REPL continuation prompt for an unfinished statement
-/// (`    -> `, `postgres-# `, `... `, `   ...: `, `   ...> `, SQL*Plus `  2  `, sqlcmd `2> `),
-/// relative to the REPL's primary prompt fingerprint.
-pub fn is_repl_continuation_prompt(cursor_line: &str, primary_prompt: &str) -> bool {
-    let cur = cursor_line.trim_end();
-    let trimmed = cur.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let primary = primary_prompt.trim();
-    if !primary.is_empty() && trimmed == primary {
-        return false;
-    }
-    // MySQL / MariaDB / SQLite / Python / Node / mongosh / IPython / ClickHouse continuation shapes
-    if matches!(
-        trimmed,
-        "->" | "'>" | "\">" | "`>" | "/*>" | "..." | "...>" | "...:" | ":-]" | ">>"
-    ) {
-        return true;
-    }
-    if trimmed.ends_with("...:") && trimmed.starts_with("...") {
-        return true;
-    }
-    // PostgreSQL family: primary `db=#` / `db=>` -> continuation `db-#`, `db'#`, `db(#`, `db*#`, `db"#`, `db$#`
-    if let Some(stem) = primary.strip_suffix("=#").or_else(|| primary.strip_suffix("=>")) {
-        let term = if primary.ends_with('#') { '#' } else { '>' };
-        for marker in ['-', '\'', '(', '*', '"', '$'] {
-            if trimmed == format!("{}{}{}", stem, marker, term) {
-                return true;
-            }
-        }
-    }
-    // SQL*Plus / RMAN / DM line-number continuation (`  2  `)
-    if trimmed.chars().all(|c| c.is_ascii_digit()) && cur.starts_with(' ') {
-        return true;
-    }
-    // SQL Server sqlcmd `2>` while primary is `1>`
-    if let (Some(cur_n), Some(pri_n)) = (
-        trimmed.strip_suffix('>').and_then(|s| s.trim().parse::<u32>().ok()),
-        primary.strip_suffix('>').and_then(|s| s.trim().parse::<u32>().ok()),
-    ) {
-        return cur_n > pri_n;
-    }
-    // irb `irb(main):002:0*` nesting-level continuation
-    if trimmed.starts_with("irb(") && trimmed.ends_with('*') {
-        return true;
-    }
-    // Generic: indented continuation while the primary prompt is not indented
-    if !primary.is_empty()
-        && cur.starts_with(' ')
-        && !primary_prompt.starts_with(' ')
-        && trimmed.len() <= 16
-        && (trimmed.ends_with('>') || trimmed.ends_with(':') || trimmed.ends_with("..."))
-    {
-        return true;
-    }
-    false
-}
-
-/// Strict POSIX shell prompt detector used ONLY after a deterministic shell launcher
-/// (`user@host:~$ `, `[user@host dir]# `, `bash-5.1$ `, `sh-4.4# `, `/ # `, `~ $ `, `/app # `).
-/// Deliberately excludes REPL (`>`, `=#`) and network-device (`<X>`, `[X]`, `Router#`) prompts.
-pub fn looks_like_strict_posix_prompt(cursor_line: &str) -> bool {
-    let cur = cursor_line.trim_end();
-    if cur.is_empty() || cur.len() > 160 {
-        return false;
-    }
-    let last = cur.chars().last().unwrap_or(' ');
-    if last != '$' && last != '#' && last != '%' {
-        return false;
-    }
-    let body = cur[..cur.len() - 1].trim_end();
-    if body.is_empty() || body.ends_with('=') || body.ends_with('-') {
-        return false;
-    }
-    // user@host[:path] or [user@host dir]
-    if body.contains('@') {
-        let at = body.find('@').unwrap_or(0);
-        return at > 0 && !body.starts_with('<');
-    }
-    // bash-5.1 / sh-4.4 / zsh-5.8
-    if let Some((name, ver)) = body.split_once('-') {
-        if matches!(name, "bash" | "sh" | "zsh" | "ksh" | "dash")
-            && !ver.is_empty()
-            && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
-        {
-            return true;
-        }
-    }
-    // BusyBox / container prompts: `/ #`, `~ $`, `/app #`, `/var/www/html #`
-    let body_trim = body.trim();
-    (body_trim.starts_with('/') || body_trim.starts_with('~'))
-        && !body_trim.contains(' ')
-        && cur.ends_with(&format!(" {}", last))
-}
-
-/// Detects genuine post-login-menu shell prompts (standard POSIX prompts plus Unix/ERP custom
-/// `<env:/path>` prompts such as TIPTOP `<toptst:/u1/toptst>` or `<topprd:/u1/topprd>`), while
-/// strictly rejecting interactive login menus (`Please Select ... [1]:`), password/OTP prompts,
-/// and network switch prompts (`<H3C>`, `<Huawei>`, `[Switch]`).
-pub fn looks_like_post_menu_shell_prompt(cursor_line: &str) -> bool {
-    let cur = cursor_line.trim();
-    if cur.is_empty() || cur.len() > 160 {
-        return false;
-    }
-    if line_looks_like_password_prompt(cur) || looks_like_interactive_login_menu(cur) {
-        return false;
-    }
-    looks_like_strict_posix_prompt(cursor_line) || looks_like_angle_path_prompt(cur)
-}
-
-/// Returns true when cleaned text arriving on an idle Block Stream PTY contains genuine
-/// background/detached process output (e.g. TIPTOP `menu` / `fglrun` GUI timeout errors,
-/// `[1]+ Done ...` background job notices, `wall` broadcasts), rejecting empty chunks, bare `^C`,
-/// shell prompt redraws, and internal `__AITM_` protocol lines.
-pub fn is_meaningful_idle_async_output(clean_output: &str) -> bool {
-    for raw_line in clean_output.lines() {
-        let plain = strip_ansi_simple(raw_line);
-        let t = plain.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if matches!(t, "^C" | "^D" | "$" | "#" | "%" | ">") {
-            continue;
-        }
-        if is_aitm_protocol_or_bootstrap_line(t) {
-            continue;
-        }
-        if looks_like_strict_posix_prompt(t) || looks_like_post_menu_shell_prompt(t) {
-            continue;
-        }
-        // PowerShell bare idle prompt (`PS C:\Users\...>`)
-        if t.starts_with("PS ") && t.ends_with('>') && t.len() <= 160 && t.contains('\\') {
-            continue;
-        }
-        return true;
-    }
-    false
-}
-
-/// Looser end-of-statement prompt shape accepted only while a REPL statement is running
-/// (e.g. Cisco `Router#` after `enable`, `virsh #`): short line ending with a prompt sigil.
-pub fn looks_like_loose_repl_prompt(cursor_line: &str) -> bool {
-    let trimmed = cursor_line.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.split_whitespace().count() > 4 {
-        return false;
-    }
-    let last = trimmed.chars().last().unwrap_or(' ');
-    matches!(last, '>' | '#' | '$' | '%' | ']' | ')')
-}
-
-/// Primary-buffer pager prompt awaiting a single keystroke (`--More--`, `---- More ----`, `(END)`, `:`).
-pub fn looks_like_primary_pager_prompt(cursor_line: &str) -> bool {
-    let t = cursor_line.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let lower = t.to_ascii_lowercase();
-    t == ":"
-        || lower == "(end)"
-        || lower.contains("--more--")
-        || lower.contains("-- more --")
-        || lower.contains("---- more ----")
-        || (lower.starts_with("--more") && lower.ends_with(')'))
-}
-
-/// Derives a stable program key for per-program REPL view preferences from the launching command
-/// (`sudo -u postgres psql` -> `psql`, `docker exec -it db mysql -uroot -p` -> `mysql`).
-pub fn repl_program_key(raw_command: &str) -> String {
-    let tokens: Vec<&str> = raw_command.split_whitespace().collect();
-    let base = |t: &str| -> String {
-        let b = t.rsplit(['/', '\\']).next().unwrap_or(t).to_ascii_lowercase();
-        b.trim_end_matches(".exe").to_string()
-    };
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let t = tokens[idx];
-        let b = base(t);
-        if t.contains('=') && !t.starts_with('-') {
-            idx += 1;
-            continue;
-        }
-        match b.as_str() {
-            "sudo" | "env" | "nice" | "nohup" | "time" | "exec" | "command" => {
-                idx += 1;
-                while idx < tokens.len() && tokens[idx].starts_with('-') {
-                    let flag = tokens[idx];
-                    idx += 1;
-                    if matches!(flag, "-u" | "-g" | "-n" | "-C") && idx < tokens.len() {
-                        idx += 1;
-                    }
-                }
-                continue;
-            }
-            "docker" | "podman" | "nerdctl" | "kubectl" | "oc" | "crictl" => {
-                // Skip to the program after the container/pod target (or after `--`)
-                if let Some(dd) = tokens.iter().position(|x| *x == "--") {
-                    if dd + 1 < tokens.len() {
-                        return base(tokens[dd + 1]);
-                    }
-                    return b;
-                }
-                let needed = if matches!(tokens.get(idx + 1).copied(), Some("compose")) { 3 } else { 2 };
-                let mut j = idx + 1;
-                let mut positional = 0usize;
-                while j < tokens.len() {
-                    let tj = tokens[j];
-                    if tj.starts_with('-') {
-                        if matches!(
-                            tj,
-                            "-u" | "--user" | "-w" | "--workdir" | "-e" | "--env" | "-c" | "--container" | "-n" | "--namespace"
-                        ) && j + 1 < tokens.len()
-                        {
-                            j += 1;
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    positional += 1;
-                    if positional > needed {
-                        return base(tj);
-                    }
-                    j += 1;
-                }
-                return b;
-            }
-            _ => return b,
-        }
-    }
-    String::new()
-}
-
-fn is_clear_screen_command(raw_command: &str) -> bool {
-    let trimmed = raw_command.trim();
-    let first = trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(first.as_str(), "clear" | "cls" | "reset" | "clear-host")
-        || trimmed.eq_ignore_ascii_case("[console]::clear()")
-}
-
-/// Strong primary-buffer TUI protocol signals that are never emitted by shell command echo or
-/// line-oriented REPL editors (`libedit` `smkx` `?1h` and GNU Readline `?2004h`).
-/// Used to recover cleanly even if Windows ConPTY coalesces a fast TUI's opening clear-screen frame
-/// over the preceding `C` marker while still in `PendingStart`.
-fn has_unambiguous_primary_tui_signal(signals: &VtTuiSignals, raw_command: &str) -> bool {
-    if is_clear_screen_command(raw_command) {
-        return false;
-    }
-    signals.mouse_tracking
-        || signals.focus_reporting
-        || signals.sync_output
-        || signals.kitty_keyboard
-        || signals.hidden_cursor_clear_screen
-        || signals.hidden_cursor_home_draw
-}
-
-/// Protocol-standard Primary-Buffer Interactive TUI detector.
-/// Distinguishes 2D interactive primary-buffer TUIs (`top`, `claude`, `codex`, `gemini`, `opencode`,
-/// `fzf --height`, `inquirer`/`clack`, `bubbletea`, `ratatui`) from normal linear commands,
-/// progress bars, and line-oriented REPL editors (`mysql`, `psql`, `python3`, `sqlite3`, `gdb` that
-/// only toggle `libedit` `?1h` or readline `?2004h`) strictly via standard VT100/xterm/DEC mode signals.
-fn should_promote_primary_tui(
-    signals: &VtTuiSignals,
-    raw_command: &str,
-    output_start_abs_row: usize,
-) -> bool {
-    if is_clear_screen_command(raw_command) {
-        return false;
-    }
-    if signals.mouse_tracking
-        || signals.focus_reporting
-        || signals.sync_output
-        || signals.kitty_keyboard
-        || signals.hidden_cursor_clear_screen
-    {
-        return true;
-    }
-    if signals.hidden_cursor_home_draw
-        && signals
-            .min_repositioned_abs_row
-            .map_or(true, |min_row| min_row < output_start_abs_row)
-    {
-        return true;
-    }
-    // 2D viewport takeover on primary buffer: cursor jumped strictly above the command's own
-    // output start row by >= 2 rows (e.g. Windows ConPTY Ink/Claude/TUI redraws).
-    if let Some(min_row) = signals.min_repositioned_abs_row {
-        if min_row + 2 <= output_start_abs_row {
-            return true;
-        }
-    }
-    false
-}
-
-/// Splits `chunk` at the end of the active shell's `C` command-start protocol marker line
-/// (`__AITM_<nonce>_C...__\r?\n`), returning `(pre_c_including_marker, post_c_command_output)`.
-/// Feeding the two halves separately keeps pre-command shell echo (`CSI <row>;<col>H`) and
-/// Bash 5.1+ readline `?2004h` from contaminating the running command's `VtTuiSignals`.
-fn split_at_c_marker<'a>(chunk: &'a str, active_nonce: &str) -> Option<(&'a str, &'a str)> {
-    if active_nonce.is_empty() {
-        return None;
-    }
-    let prefix = format!("__AITM_{}_C", active_nonce);
-    let idx = chunk.find(&prefix)?;
-    let rest = &chunk[idx + prefix.len()..];
-    let end_rel = rest.find("__")?;
-    let mut split_pos = idx + prefix.len() + end_rel + 2;
-    if chunk[split_pos..].starts_with("\r\n") {
-        split_pos += 2;
-    } else if chunk[split_pos..].starts_with('\n') {
-        split_pos += 1;
-    }
-    Some((&chunk[..split_pos], &chunk[split_pos..]))
-}
-
-/// Returns only the slice of `chunk` strictly following the `C` marker line (when present in the
-/// same read chunk as the TUI's opening bytes), avoiding leaking pre-start echoed command text.
-fn slice_after_c_marker<'a>(chunk: &'a str, active_nonce: &str) -> &'a str {
-    split_at_c_marker(chunk, active_nonce)
-        .map(|(_, post)| post)
-        .unwrap_or(chunk)
-}
-
-/// Checks whether a rewritten `ssh` or `sudo` command failed because the remote appliance or
-/// strict `sudoers` policy rejected the launch-time exec payload, warranting clean raw fallback.
-fn looks_like_launcher_exec_rejection(output: &str) -> bool {
-    let lower = output.to_ascii_lowercase();
-    lower.contains("exec request failed")
-        || lower.contains("shell request failed")
-        || lower.contains("subsystem request failed")
-        || lower.contains("unrecognized command")
-        || lower.contains("invalid input")
-        || lower.contains("not allowed to execute")
-        || lower.contains("sorry, user")
-        || lower.contains("command not allowed")
-        || lower.contains("exec is not supported")
-        || lower.contains("unknown command")
-        || lower.contains("failed to run command")
-        || lower.contains("executable file not found")
-}
-
-/// Parses OpenSSH CLI options to determine whether `ssh [opts] <dest>` is an interactive login
-/// (i.e. NO remote command after `<dest>`, and no non-shell flags `-N`/`-f`/`-V`/`-G`/`-O`/`-T`).
-/// Returns `(has_tty_flag, destination)` when it is a pure interactive SSH login.
-fn parse_interactive_ssh_args(rest: &[&str]) -> Option<(bool, String)> {
-    if rest.is_empty() {
-        return None;
-    }
-    let mut i = 0usize;
-    let mut has_tty_flag = false;
-    let mut dest: Option<String> = None;
-
-    while i < rest.len() {
-        let tok = rest[i];
-        if tok == "--" {
-            i += 1;
-            if i < rest.len() {
-                dest = Some(rest[i].to_string());
-                i += 1;
-            }
-            break;
-        }
-        if tok.starts_with('-') && tok.len() > 1 {
-            // Options taking a separate argument
-            if matches!(
-                tok,
-                "-B" | "-b"
-                    | "-c"
-                    | "-D"
-                    | "-E"
-                    | "-e"
-                    | "-F"
-                    | "-I"
-                    | "-i"
-                    | "-J"
-                    | "-L"
-                    | "-l"
-                    | "-m"
-                    | "-O"
-                    | "-o"
-                    | "-P"
-                    | "-p"
-                    | "-Q"
-                    | "-R"
-                    | "-S"
-                    | "-W"
-                    | "-w"
-            ) {
-                if tok == "-O" || tok == "-W" || tok == "-Q" {
-                    return None;
-                }
-                i += 2;
-                continue;
-            }
-            // Clustered single-letter flags
-            let flags = &tok[1..];
-            if flags.contains('N')
-                || flags.contains('f')
-                || flags.contains('V')
-                || flags.contains('G')
-                || flags.contains('T')
-                || flags.contains('O')
-                || flags.contains('W')
-            {
-                return None;
-            }
-            if flags.contains('t') {
-                has_tty_flag = true;
-            }
-            i += 1;
-            continue;
-        }
-        // First non-option token is destination (`host` or `user@host`)
-        dest = Some(tok.to_string());
-        i += 1;
-        break;
-    }
-
-    // If any trailing token exists after destination, the user passed a one-shot remote command
-    if i < rest.len() {
-        return None;
-    }
-
-    dest.map(|d| (has_tty_flag, d))
-}
-
-/// Deterministically classifies and optionally rewrites a launcher command (`su`, `sudo -i/-s/su`,
-/// `ssh host`, `docker/podman/kubectl exec -it ... bash|sh`, bare `bash`/`zsh`) so the nested shell
-/// carries our in-memory Hook from process birth — zero prompt-guessing, zero temp files on disk.
-pub fn classify_and_rewrite_command(
-    command: &str,
-    shell_kind: ShellKind,
-    inner_nonce: &str,
-    cols: u16,
-    rows: u16,
-) -> LauncherPlan {
-    let raw = command.trim();
-    if raw.is_empty()
-        || raw.contains('\n')
-        || raw.contains('|')
-        || raw.contains("&&")
-        || raw.contains("||")
-        || raw.contains(';')
-        || raw.contains('>')
-        || raw.contains('<')
-    {
-        return LauncherPlan::Normal;
-    }
-
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    if tokens.is_empty() {
-        return LauncherPlan::Normal;
-    }
-
-    // Preserve any leading KEY=VALUE env assignments
-    let mut idx = 0usize;
-    while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('-') {
-        idx += 1;
-    }
-    if idx >= tokens.len() {
-        return LauncherPlan::Normal;
-    }
-    let env_prefix = if idx > 0 {
-        format!("{} ", tokens[..idx].join(" "))
-    } else {
-        String::new()
-    };
-
-    let first = tokens[idx].to_ascii_lowercase();
-    let rest = &tokens[idx + 1..];
-
-    // 1. `su` / `su -` / `su root` / `su - root` (exclude `su -c ...` / `--help`)
-    if first == "su" {
-        if rest
-            .iter()
-            .any(|t| *t == "-c" || t.starts_with("--command") || *t == "--help" || *t == "--version")
-        {
-            return LauncherPlan::Normal;
-        }
-        // Login `su -` already executes `/etc/profile` & `~/.bash_profile`; only source `~/.bashrc`
-        // to avoid running `/etc/profile.d/*.sh` twice (huge speedup on Oracle / enterprise servers).
-        let is_login_su = rest.iter().any(|t| matches!(*t, "-" | "-l" | "--login"));
-        let su_loader = build_nested_posix_loader_cmd(inner_nonce, cols, rows, !is_login_su);
-        let rewritten = if rest.is_empty() {
-            format!("{}su -c \"{}\"", env_prefix, su_loader)
-        } else {
-            // Place `-c "<loader>"` BEFORE `[-]` / `<user>` to match POSIX/util-linux/BSD `su [options] [-] [user]`
-            format!("{}su -c \"{}\" {}", env_prefix, su_loader, rest.join(" "))
-        };
-        return LauncherPlan::HookedNested {
-            rewritten,
-            inner_nonce: inner_nonce.to_string(),
-            allow_raw_fallback: false,
-        };
-    }
-
-    let loader = build_nested_posix_loader_cmd(inner_nonce, cols, rows, true);
-
-    // 2. `sudo -i`, `sudo -s`, `sudo su [...]`, `sudo ssh [...]`, `sudo docker exec -it ...`
-    if first == "sudo" {
-        if rest.is_empty() {
-            return LauncherPlan::Normal;
-        }
-        let mut r = 0usize;
-        let mut sudo_flags: Vec<&str> = Vec::new();
-        let mut is_login_or_shell = false;
-
-        while r < rest.len() {
-            let tok = rest[r];
-            if matches!(tok, "-i" | "-s" | "--login" | "--shell") {
-                is_login_or_shell = true;
-                r += 1;
-                continue;
-            }
-            if matches!(tok, "-u" | "-g" | "-p" | "-C" | "-T" | "-h") {
-                if r + 1 < rest.len() {
-                    sudo_flags.push(tok);
-                    sudo_flags.push(rest[r + 1]);
-                }
-                r += 2;
-                continue;
-            }
-            if tok.starts_with('-') {
-                sudo_flags.push(tok);
-                r += 1;
-                continue;
-            }
-            break;
-        }
-
-        // Pure `sudo -i` / `sudo -s` (with optional `-u user` / `-E` / `-H`)
-        if is_login_or_shell && r >= rest.len() {
-            let flag_str = if sudo_flags.is_empty() {
-                String::new()
-            } else {
-                format!("{} ", sudo_flags.join(" "))
-            };
-            let rewritten = format!("{}sudo {}sh -c \"{}\"", env_prefix, flag_str, loader);
-            return LauncherPlan::HookedNested {
-                rewritten,
-                inner_nonce: inner_nonce.to_string(),
-                allow_raw_fallback: true,
-            };
-        }
-
-        // `sudo <sublauncher>` (e.g. `sudo su -`, `sudo ssh host`, `sudo docker exec -it c bash`)
-        if r < rest.len() && !is_login_or_shell {
-            let inner_cmd = rest[r..].join(" ");
-            if let LauncherPlan::HookedNested {
-                rewritten: inner_rewritten,
-                inner_nonce: n,
-                ..
-            } = classify_and_rewrite_command(&inner_cmd, shell_kind, inner_nonce, cols, rows)
-            {
-                let flag_str = if sudo_flags.is_empty() {
-                    String::new()
-                } else {
-                    format!("{} ", sudo_flags.join(" "))
-                };
-                return LauncherPlan::HookedNested {
-                    rewritten: format!("{}sudo {}{}", env_prefix, flag_str, inner_rewritten),
-                    inner_nonce: n,
-                    allow_raw_fallback: true,
-                };
-            }
-        }
-        return LauncherPlan::Normal;
-    }
-
-    // 3. Interactive `ssh [opts] <dest>` (works from BOTH Linux/macOS Bash/Zsh AND Windows PowerShell!)
-    if first == "ssh" {
-        if let Some((has_tty_flag, _dest)) = parse_interactive_ssh_args(rest) {
-            let tty_prefix = if has_tty_flag { "" } else { "-t " };
-            let rewritten = format!(
-                "{}ssh {}{} \"{}\"",
-                env_prefix,
-                tty_prefix,
-                rest.join(" "),
-                loader
-            );
-            return LauncherPlan::HookedNested {
-                rewritten,
-                inner_nonce: inner_nonce.to_string(),
-                allow_raw_fallback: true,
-            };
-        }
-        return LauncherPlan::Normal;
-    }
-
-    // 4. Container / Kubernetes interactive shells:
-    //    `docker|podman|nerdctl exec|run -it <target> [--] <shell> [-l|-i|--login]`,
-    //    `docker compose exec <svc> <shell>` / `docker-compose exec <svc> <shell>` (TTY by default unless `-T`),
-    //    `kubectl|oc exec -it <pod> [-c x] -- <shell> [-l]`, `crictl exec -it <id> <shell>`,
-    //    `lxc|incus exec <ctr> -- <shell>`, `oc rsh <pod>` (defaults to `/bin/sh`).
-    let is_compose = (first == "docker" || first == "podman") && rest.first().copied() == Some("compose");
-    let is_compose_bin = first == "docker-compose" || first == "podman-compose";
-    if matches!(
-        first.as_str(),
-        "docker" | "podman" | "kubectl" | "nerdctl" | "crictl" | "oc" | "lxc" | "incus" | "docker-compose" | "podman-compose"
-    ) {
-        // Locate the trailing shell token, allowing only flag tokens (`-l`, `-i`, `--login`) after it
-        let mut shell_idx: Option<usize> = None;
-        for (k, t) in rest.iter().enumerate().rev() {
-            let b = t.rsplit('/').next().unwrap_or(t);
-            if matches!(b, "bash" | "sh" | "zsh" | "ash" | "dash") {
-                shell_idx = Some(k);
-                break;
-            }
-            if !t.starts_with('-') {
-                break;
-            }
-        }
-        let has_tty_flag = rest.iter().any(|t| {
-            *t == "-it"
-                || *t == "-ti"
-                || (t.starts_with('-') && !t.starts_with("--") && t.contains('i') && t.contains('t'))
-        }) || (rest.iter().any(|t| *t == "-i" || *t == "--interactive")
-            && rest.iter().any(|t| *t == "-t" || *t == "--tty"));
-        let no_tty = rest.iter().any(|t| *t == "-T" || *t == "--no-TTY" || *t == "--no-tty");
-        let sub_has = |s: &str| rest.iter().any(|t| *t == s);
-
-        // `oc rsh <pod>` without command -> `oc rsh <pod> sh -c "<loader>"`
-        if first == "oc" && rest.first().copied() == Some("rsh") && shell_idx.is_none() {
-            let positional = rest.iter().skip(1).filter(|t| !t.starts_with('-')).count();
-            if positional == 1 {
-                let rewritten = format!("{}oc {} sh -c \"{}\"", env_prefix, rest.join(" "), loader);
-                return LauncherPlan::HookedNested {
-                    rewritten,
-                    inner_nonce: inner_nonce.to_string(),
-                    allow_raw_fallback: false,
-                };
-            }
-            return LauncherPlan::Normal;
-        }
-
-        let interactive_ok = if is_compose || is_compose_bin {
-            sub_has("exec") && !no_tty
-        } else if first == "lxc" || first == "incus" {
-            sub_has("exec") && sub_has("--")
-        } else {
-            (sub_has("exec") || sub_has("run")) && has_tty_flag
-        };
-
-        if let Some(si) = shell_idx {
-            if interactive_ok && si >= 2 {
-                let last_base = rest[si].rsplit('/').next().unwrap_or(rest[si]);
-                let prefix_args = rest[..si].join(" ");
-                let effective_loader = if last_base == "zsh" {
-                    build_nested_zsh_loader_cmd(inner_nonce, cols, rows)
-                } else {
-                    loader.clone()
-                };
-                let rewritten = format!(
-                    "{}{} {} sh -c \"{}\"",
-                    env_prefix, first, prefix_args, effective_loader
-                );
-                return LauncherPlan::HookedNested {
-                    rewritten,
-                    inner_nonce: inner_nonce.to_string(),
-                    allow_raw_fallback: false,
-                };
-            }
-        }
-        return LauncherPlan::Normal;
-    }
-
-    // 4b. `chroot <dir>` / `nsenter <opts>` without a command run `$SHELL`: hook them deterministically
-    if (first == "chroot" || first == "nsenter") && shell_kind != ShellKind::PowerShell {
-        let bare_login = if first == "chroot" {
-            rest.iter().filter(|t| !t.starts_with('-')).count() == 1
-        } else {
-            let mut k = 0usize;
-            let mut has_cmd = false;
-            while k < rest.len() {
-                let t = rest[k];
-                if matches!(t, "-t" | "--target" | "-S" | "--setuid" | "-G" | "--setgid" | "-w" | "--wd" | "-r" | "--root") {
-                    k += 2;
-                    continue;
-                }
-                if !t.starts_with('-') {
-                    has_cmd = true;
-                    break;
-                }
-                k += 1;
-            }
-            !has_cmd
-        };
-        if bare_login {
-            let joined = rest.join(" ");
-            let rewritten = if joined.is_empty() {
-                format!("{}{} sh -c \"{}\"", env_prefix, first, loader)
-            } else {
-                format!("{}{} {} sh -c \"{}\"", env_prefix, first, joined, loader)
-            };
-            return LauncherPlan::HookedNested {
-                rewritten,
-                inner_nonce: inner_nonce.to_string(),
-                allow_raw_fallback: true,
-            };
-        }
-        return LauncherPlan::Normal;
-    }
-
-    // 5a. Windows PowerShell host: `bash` (WSL / Git Bash) and `wsl [-d <distro>] [-u <user>] [~]`.
-    //     Never rewrite to `sh` here: Windows has no `sh` on PATH by default.
-    if shell_kind == ShellKind::PowerShell {
-        if first == "bash" || first == "bash.exe" {
-            let has_cmd_or_script = rest.iter().any(|t| *t == "-c" || !t.starts_with('-'));
-            if !has_cmd_or_script {
-                let rewritten = format!("{}bash -c \"{}\"", env_prefix, loader);
-                return LauncherPlan::HookedNested {
-                    rewritten,
-                    inner_nonce: inner_nonce.to_string(),
-                    allow_raw_fallback: false,
-                };
-            }
-            return LauncherPlan::Normal;
-        }
-        if first == "wsl" || first == "wsl.exe" {
-            let mut k = 0usize;
-            let mut kept: Vec<&str> = Vec::new();
-            while k < rest.len() {
-                let t = rest[k];
-                match t {
-                    "-d" | "--distribution" | "-u" | "--user" | "--cd" => {
-                        if k + 1 >= rest.len() {
-                            return LauncherPlan::Normal;
-                        }
-                        kept.push(t);
-                        kept.push(rest[k + 1]);
-                        k += 2;
-                    }
-                    "~" => {
-                        kept.push("--cd");
-                        kept.push("~");
-                        k += 1;
-                    }
-                    // Any command / exec / management flag means this is not a bare interactive login
-                    _ => return LauncherPlan::Normal,
-                }
-            }
-            let opts = if kept.is_empty() { String::new() } else { format!("{} ", kept.join(" ")) };
-            let rewritten = format!("{}wsl {}-e sh -c \"{}\"", env_prefix, opts, loader);
-            return LauncherPlan::HookedNested {
-                rewritten,
-                inner_nonce: inner_nonce.to_string(),
-                allow_raw_fallback: false,
-            };
-        }
-        return LauncherPlan::Normal;
-    }
-
-    // 5. Bare POSIX subshell (`bash`, `bash -l`, `zsh`, `sh`) -> spawn child `sh -c "<loader>"` (never `exec` in parent!)
-    if matches!(first.as_str(), "bash" | "zsh" | "sh" | "dash" | "ash" | "ksh") {
-        let has_cmd_or_script = rest.iter().any(|t| *t == "-c" || !t.starts_with('-'));
-        if !has_cmd_or_script {
-            let effective_loader = if first == "zsh" {
-                build_nested_zsh_loader_cmd(inner_nonce, cols, rows)
-            } else {
-                loader
-            };
-            let rewritten = format!("{}sh -c \"{}\"", env_prefix, effective_loader);
-            return LauncherPlan::HookedNested {
-                rewritten,
-                inner_nonce: inner_nonce.to_string(),
-                allow_raw_fallback: false,
-            };
-        }
-    }
-
-    LauncherPlan::Normal
-}
-
-/// Classifies launchers whose interactive shell can only be hooked AFTER launch (no safe rewrite):
-/// - Deterministic: the launcher always ends in an interactive POSIX login shell.
-/// - Inspect: `docker|podman|nerdctl run -it <img>` without a command, `docker attach`, `docker start -ai`
-///   (the container's default program must be verified out-of-band before typing anything).
-/// - Offer: `telnet` (a login may or may not reach a POSIX shell): only a one-click chip, never auto-write.
-fn classify_deferred_hook(command: &str) -> DeferredHook {
-    let raw = command.trim();
-    if raw.is_empty()
-        || raw.contains('\n')
-        || raw.contains('|')
-        || raw.contains(';')
-        || raw.contains("&&")
-        || raw.contains('>')
-        || raw.contains('<')
-    {
-        return DeferredHook::None;
-    }
-    let mut tokens: Vec<&str> = raw.split_whitespace().collect();
-    // Strip `sudo [flags]` and leading env assignments
-    loop {
-        if tokens.first().map_or(false, |t| t.contains('=') && !t.starts_with('-')) {
-            tokens.remove(0);
-            continue;
-        }
-        if tokens.first().copied() == Some("sudo") {
-            tokens.remove(0);
-            while tokens.first().map_or(false, |t| t.starts_with('-')) {
-                let flag = tokens.remove(0);
-                if matches!(flag, "-u" | "-g" | "-p" | "-C" | "-h") && !tokens.is_empty() {
-                    tokens.remove(0);
-                }
-            }
-            continue;
-        }
-        break;
-    }
-    if tokens.is_empty() {
-        return DeferredHook::None;
-    }
-    let first = tokens[0].rsplit(['/', '\\']).next().unwrap_or(tokens[0]).to_ascii_lowercase();
-    let rest = &tokens[1..];
-    let has_flag = |f: &str| rest.iter().any(|t| *t == f);
-
-    match first.as_str() {
-        "vagrant" if rest.first().copied() == Some("ssh") && !has_flag("-c") && !has_flag("--command") && !has_flag("--") => {
-            DeferredHook::Deterministic
-        }
-        "distrobox" | "toolbox" if rest.first().copied() == Some("enter") && !has_flag("--") && !has_flag("-e") && !has_flag("--exec") => {
-            DeferredHook::Deterministic
-        }
-        "machinectl" if rest.first().copied() == Some("shell") && rest.len() <= 2 => DeferredHook::Deterministic,
-        "lxc" | "incus" | "multipass" if rest.first().copied() == Some("shell") && rest.len() == 2 => DeferredHook::Deterministic,
-        "minikube" if rest.first().copied() == Some("ssh") && rest.len() == 1 => DeferredHook::Deterministic,
-        "telnet" => DeferredHook::Offer,
-        "docker" | "podman" | "nerdctl" => {
-            let engine = first.clone();
-            if rest.first().copied() == Some("attach") && rest.len() >= 2 {
-                if let Some(target) = rest.iter().skip(1).rev().find(|t| !t.starts_with('-')) {
-                    return DeferredHook::Inspect { engine, target: target.to_string(), is_image: false };
-                }
-            }
-            if rest.first().copied() == Some("start")
-                && rest.iter().any(|t| t.starts_with('-') && !t.starts_with("--") && t.contains('a') && t.contains('i'))
-            {
-                if let Some(target) = rest.iter().skip(1).rev().find(|t| !t.starts_with('-')) {
-                    return DeferredHook::Inspect { engine, target: target.to_string(), is_image: false };
-                }
-            }
-            if rest.first().copied() == Some("run") {
-                let has_tty = rest.iter().any(|t| {
-                    *t == "-it" || *t == "-ti" || (t.starts_with('-') && !t.starts_with("--") && t.contains('i') && t.contains('t'))
-                }) || (has_flag("-i") && has_flag("-t"))
-                    || (has_flag("--interactive") && has_flag("--tty"));
-                if !has_tty {
-                    return DeferredHook::None;
-                }
-                // Skip option values to locate the image; anything after the image is a command
-                const BOOL_FLAGS: &[&str] = &[
-                    "-i", "-t", "-d", "-P", "--rm", "--privileged", "--init", "--read-only", "--interactive",
-                    "--tty", "--detach", "--publish-all", "--no-healthcheck", "--oom-kill-disable", "--sig-proxy",
-                ];
-                let mut k = 1usize;
-                let mut entrypoint: Option<String> = None;
-                while k < rest.len() {
-                    let t = rest[k];
-                    if t == "--" {
-                        k += 1;
-                        break;
-                    }
-                    if !t.starts_with('-') {
-                        break;
-                    }
-                    if let Some(v) = t.strip_prefix("--entrypoint=") {
-                        entrypoint = Some(v.to_string());
-                        k += 1;
-                        continue;
-                    }
-                    if t == "--entrypoint" {
-                        entrypoint = rest.get(k + 1).map(|s| s.to_string());
-                        k += 2;
-                        continue;
-                    }
-                    let is_bool = BOOL_FLAGS.contains(&t)
-                        || t.contains('=')
-                        || (!t.starts_with("--") && t.len() > 2 && t[1..].chars().all(|c| "itdP".contains(c)));
-                    k += if is_bool { 1 } else { 2 };
-                }
-                if k >= rest.len() {
-                    return DeferredHook::None;
-                }
-                let image = rest[k];
-                let has_command = k + 1 < rest.len();
-                if let Some(ep) = entrypoint {
-                    let base = ep.rsplit('/').next().unwrap_or(&ep).to_string();
-                    if matches!(base.as_str(), "bash" | "sh" | "zsh" | "ash" | "dash") && !has_command {
-                        return DeferredHook::Deterministic;
-                    }
-                    return DeferredHook::None;
-                }
-                if has_command {
-                    return DeferredHook::None;
-                }
-                return DeferredHook::Inspect { engine, target: image.to_string(), is_image: true };
-            }
-            DeferredHook::None
-        }
-        _ => DeferredHook::None,
-    }
-}
-
-/// Decides from `docker inspect` output (`<entrypoint json>|<cmd json>` or `<path json>|<args json>`)
-/// whether the container's default program is an interactive POSIX shell.
-fn inspect_output_is_interactive_shell(output: &str) -> bool {
-    let line = output.lines().map(str::trim).find(|l| l.contains('|')).unwrap_or("");
-    let Some((a, b)) = line.split_once('|') else {
-        return false;
-    };
-    let parse_list = |s: &str| -> Vec<String> {
-        let s = s.trim();
-        if s == "null" || s.is_empty() || s == "[]" {
-            return Vec::new();
-        }
-        if s.starts_with('[') {
-            return serde_json::from_str::<Vec<String>>(s).unwrap_or_default();
-        }
-        // `.Path` is a plain JSON string
-        serde_json::from_str::<String>(s).map(|v| vec![v]).unwrap_or_default()
-    };
-    let is_shell = |p: &str| {
-        let base = p.rsplit('/').next().unwrap_or(p);
-        matches!(base, "bash" | "sh" | "zsh" | "ash" | "dash")
-    };
-    let only_shell_flags = |args: &[String]| args.iter().all(|x| matches!(x.as_str(), "-l" | "-i" | "--login"));
-    let first = parse_list(a);
-    let second = parse_list(b);
-    if first.is_empty() {
-        // image: no entrypoint -> CMD decides
-        return !second.is_empty() && is_shell(&second[0]) && only_shell_flags(&second[1..]);
-    }
-    // image entrypoint (or container `.Path`) must itself be a shell with no command arguments
-    is_shell(&first[0]) && only_shell_flags(&first[1..]) && (second.is_empty() || only_shell_flags(&second))
-}
-
-// ---------------------------------------------------------------------------
-// 4. Shell Bootstrap Scripts (In-Memory Only, Zero Dotfiles Modified)
-// ---------------------------------------------------------------------------
-
-fn build_powershell_bootstrap(nonce: &str) -> String {
-    // Runs silently in-memory inside the active PowerShell ConPTY session.
-    // Removes PSReadLine redraw noise (AITerminal provides its own input bar & ghost completion),
-    // sets UTF-8 I/O, defines `__ait_c` (CommandStart) and `prompt` (emits one-shot `READY` on the
-    // first idle prompt so zero stale `D` frame ever races the first command, then emits `D` after
-    // every subsequent command with live CWD/Host/User).
-    format!(
-        "chcp 65001 >$null; \
-Remove-Module PSReadLine -ErrorAction SilentlyContinue; \
-$__ait_u8 = [System.Text.UTF8Encoding]::new($false); \
-[Console]::InputEncoding = $__ait_u8; \
-[Console]::OutputEncoding = $__ait_u8; \
-$OutputEncoding = $__ait_u8; \
-if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) {{ $PSStyle.OutputRendering = 'Ansi' }}; \
-function global:ll {{ Get-ChildItem -Force @args }}; \
-function global:la {{ Get-ChildItem -Force @args }}; \
-$global:__ait_tok = '{n}'; \
-$global:__ait_booted = $false; \
-$global:__ait_seq = 0; \
-$global:__ait_dseq = 0; \
-function global:__ait_b64([string]$s) {{ if ([string]::IsNullOrEmpty($s)) {{ return '' }}; return [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($s)) }}; \
-function global:__ait_c {{ $global:LASTEXITCODE = 0; $global:__ait_seq++; [Console]::Out.WriteLine(('__AITM_' + $global:__ait_tok + '_C_' + $global:__ait_seq + '__')); [Console]::Out.Flush() }}; \
-function global:prompt {{ $__ok = $?; $__ec = if ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) {{ [int]$global:LASTEXITCODE }} elseif (-not $__ok) {{ 1 }} else {{ 0 }}; $global:LASTEXITCODE = 0; try {{ [Console]::TreatControlCAsInput = $false; [Console]::Out.Write((([char]27) + '[?9001l')) }} catch {{}}; $__c = __ait_b64 ((Get-Location).Path); $__h = __ait_b64 ($env:COMPUTERNAME); $__u = __ait_b64 ($env:USERNAME); if (-not $global:__ait_booted) {{ $global:__ait_booted = $true; $__o = __ait_b64 'Windows PowerShell'; $__k = __ait_b64 ($PSVersionTable.PSVersion.ToString()); [Console]::Out.WriteLine(''); [Console]::Out.WriteLine(('__AITM_' + $global:__ait_tok + '_READY_' + $__c + '|' + $__h + '|' + $__u + '|' + $__o + '|' + $__k + '|powershell__')); [Console]::Out.Flush(); return ' ' }}; if ($global:__ait_seq -le $global:__ait_dseq) {{ $global:__ait_seq = $global:__ait_dseq + 1 }}; $global:__ait_dseq = $global:__ait_seq; [Console]::Out.WriteLine(''); [Console]::Out.WriteLine(('__AITM_' + $global:__ait_tok + '_D_' + $__ec + '|' + $__c + '|' + $__h + '|' + $__u + '|' + $global:__ait_dseq + '__')); [Console]::Out.Flush(); return ' ' }}\r",
-        n = nonce
-    )
-}
-
-/// Builds the core POSIX shell integration script (pure in-memory, zero dotfiles modified).
-/// Always prioritizes `id -un` over `$USER` so non-login `su` accurately reports `root`.
-/// Caches static per-shell metadata (`hostname`, `id -un`, OS, kernel) once at boot so every
-/// command completion spawns only one `base64` call for `$PWD`.
-fn build_posix_hook_script(nonce: &str, load_profile: bool, load_bashrc: bool, include_zsh: bool) -> String {
-    let mut rc = String::new();
-    rc.push_str(&format!("rm -f /tmp/.ait_r_{} 2>/dev/null\n", nonce));
-    if load_profile {
-        rc.push_str("[ -r /etc/profile ]&&. /etc/profile 2>/dev/null\n");
-    }
-    if load_bashrc {
-        rc.push_str("[ -r ~/.bashrc ]&&. ~/.bashrc 2>/dev/null\n");
-    }
-    rc.push_str("stty erase '^?' echoe echoke 2>/dev/null\n");
-    let zsh_branch = if include_zsh {
-        r#"elif [ -n "${ZSH_VERSION:-}" ];then
-_ak=zsh;_ap="$PROMPT"
-unsetopt PROMPT_SP PROMPT_CR 2>/dev/null
-setopt NO_BEEP HIST_IGNORE_SPACE 2>/dev/null
-eval 'precmd_functions=();preexec_functions=()'
-PROMPT=;RPROMPT=
-preexec(){ __ait_c;}
-precmd(){ __ait_emit_d;}
-"#
-    } else {
-        ""
-    };
-    let prompt_eval = if include_zsh {
-        r#"if [ "$_ak" = zsh ];then [ "$PROMPT" ]&&{ _ap=$PROMPT;PROMPT=;};_at=$_ap;eval '_at=${(%)_ap}' 2>/dev/null
-else [ "$PS1" ]&&{ case "${PS1% }" in *'#'|*'$'|*'>'|*'%'|*':'|*']') _ap=$PS1;;*) _ap="$PS1$_ap";;esac;PS1=;};_at=$_ap;[ $_ax = 1 ]&&eval '_at=${_ap@P}' 2>/dev/null;[ $_ak = sh ]&&case $_ap in *'"'*|*'\');;*) eval "_at=\"$_ap\"" 2>/dev/null;;esac;fi"#
-    } else {
-        r#"[ "$PS1" ]&&{ _ap=$PS1;PS1=;};_at=$_ap;[ $_ax = 1 ]&&eval '_at=${_ap@P}' 2>/dev/null;[ $_ak = sh ]&&case $_ap in *'"'*|*'\');;*) eval "_at=\"$_ap\"" 2>/dev/null;;esac"#
-    };
-    format!(
-        r#"{rc}_ab=0;_as=0;_ad=0;_ax=0;__ait_c_next=1;_ak=sh;_ap=$PS1
-_a6(){{ printf %s "$1"|base64|tr -d '\r\n';}}
-_ah="$(_a6 "$( (hostname -s||hostname||echo $HOSTNAME)2>/dev/null)")|$(_a6 "$(id -un 2>/dev/null||printf '%s' "${{USER:-}}")")"
-__ait_c(){{ _as=$((_as+1));printf '\n__AITM_{n}_C_%d__\n' $_as;}}
-__ait_emit_d(){{
-_ae=$?;_ai=0;_ac=$(_a6 "$PWD")
-{peval}
-_am=$(_a6 "$_at")
-if [ $_ab = 0 ];then _ab=1
-printf '\n__AITM_{n}_READY_%s__\n' "$_ac|$_ah|$(_a6 "$( (. /etc/os-release 2>/dev/null&&echo "${{PRETTY_NAME:-$NAME}}")||uname -s)")|$(_a6 "$(uname -r)")|$_ak|$_am"
-return;fi
-[ $_as -le $_ad ]&&_as=$((_ad+1))
-_ad=$_as;__ait_c_next=$((_ad+1))
-printf '\n__AITM_{n}_D_%s__\n' "$_ae|$_ac|$_ah|$_ad|$_am"
-}}
-if [ "${{BASH_VERSION:-}}" ];then
-_ak=bash
-HISTCONTROL=${{HISTCONTROL:+$HISTCONTROL:}}ignorespace
-PS1=;PS2=;PROMPT_COMMAND=__ait_emit_d
-case $BASH_VERSION in
-[5-9].*|[1-9]?.*|4.[4-9].*) _ax=1;shopt -s promptvars 2>/dev/null;PS0='\n__AITM_{n}_C_${{__ait_c_next}}__\n';;
-*) set +T 2>/dev/null;_ai=0;trap 'case $BASH_COMMAND in __ait_*);;*) [ $_ai = 0 ]&&{{ _ai=1;__ait_c;}};;esac' DEBUG;;
-esac
-{zsh}else
-PS1=;PS2=;__ait_emit_d
-fi
-"#,
-        rc = rc,
-        n = nonce,
-        zsh = zsh_branch,
-        peval = prompt_eval,
-    )
-}
-
-fn build_posix_bootstrap_line(nonce: &str, cols: u16, rows: u16) -> String {
-    let script = build_posix_hook_script(nonce, false, false, true);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
-    // Leading space respects HISTCONTROL=ignorespace so the hook never pollutes shell history.
-    // `printf '\033[2J\033[H'` wipes the echoed base64 bootstrap out of Windows ConPTY's Win32
-    // screen buffer before `READY` so future ConPTY resize repaints never contain bootstrap lines.
-    format!(
-        " stty cols {} rows {} 2>/dev/null; printf '\\033[2J\\033[H'; eval \"$(printf '%s' '{}' | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))\"\r",
-        cols, rows, b64
-    )
-}
-
-/// Chunked runtime POSIX bootstrap (each line <= 540 bytes) so shells with small interactive line
-/// buffers (e.g. BusyBox `ash` editline ~1024-byte cap) never truncate the injected line mid-quote.
-/// If `base64` is absent, `eval ""` finishes cleanly as a no-op and returns to the primary prompt.
-fn build_posix_bootstrap_chunks(nonce: &str, cols: u16, rows: u16) -> Vec<String> {
-    let script = build_posix_hook_script(nonce, false, false, true);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
-    let mut lines = Vec::new();
-    for (i, chunk) in b64.as_bytes().chunks(500).enumerate() {
-        let s = std::str::from_utf8(chunk).unwrap_or("");
-        if i == 0 {
-            lines.push(format!(" unset _ahb; _ahb='{}'\r", s));
-        } else {
-            lines.push(format!(" _ahb=\"$_ahb\"'{}'\r", s));
-        }
-    }
-    lines.push(format!(
-        " stty cols {} rows {} 2>/dev/null; printf '\\033[2J\\033[H'; eval \"$(printf '%s' \"$_ahb\" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))\"; unset _ahb\r",
-        cols, rows
-    ));
-    lines
-}
-
-/// Builds a compact, ZERO-`$`, ZERO-`"` POSIX loader command carried at launch time inside
-/// `su -c "..."`, `ssh -t host "..."`, `sudo sh -c "..."`, and `docker/kubectl exec -it ... sh -c "..."`.
-/// Encodes `b64` ONCE (~2.3KB total, well under Linux `N_TTY_BUF_SIZE = 4096`) into a self-deleting
-/// `0600` `/tmp/.ait_r_<nonce>` file (removed on line 1 of the hook script).
-/// When `su -c` detaches `/dev/tty` (`setsid()` under util-linux CVE-2017-2616), automatically wraps
-/// the inner bash in `script -q -c ... /dev/null` so the nested shell gets a real controlling TTY and
-/// full POSIX job control (`Ctrl+C` interrupts only child commands instead of killing the `su` shell).
-fn build_nested_posix_loader_cmd(nonce: &str, cols: u16, rows: u16, load_profile: bool) -> String {
-    let script = build_posix_hook_script(nonce, load_profile, true, false);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
-    format!(
-        "stty cols {} rows {} erase '^?' 2>/dev/null;if (umask 077;printf %s {}|(base64 -d||base64 -D)>/tmp/.ait_r_{})2>/dev/null&&[ -s /tmp/.ait_r_{} ];then if command -v bash>/dev/null;then if ! (: </dev/tty)2>/dev/null&&command -v script>/dev/null;then exec script -q -c 'exec bash --rcfile /tmp/.ait_r_{} -i' /dev/null;else exec bash --rcfile /tmp/.ait_r_{} -i;fi;else ENV=/tmp/.ait_r_{} exec sh -i;fi;elif command -v bash>/dev/null;then exec bash -i;else exec sh -i;fi",
-        cols, rows, b64, nonce, nonce, nonce, nonce, nonce
-    )
-}
-
-/// Builds a ZERO-`$`, ZERO-`"` Zsh nested loader command used when the user explicitly requests `zsh`
-/// (e.g. bare `zsh`, `zsh -l`, or `docker/podman/kubectl exec -it <container> zsh`).
-/// Uses a self-deleting `0700` `ZDOTDIR=/tmp/.ait_z_<nonce>` containing `.zshrc` that immediately
-/// removes the temp directory, unsets `ZDOTDIR`, sources `~/.zshrc`, and installs the Zsh `preexec`/`precmd` hook.
-/// Falls back cleanly to `sh -i` (via POSIX `ENV`) if `zsh` is absent inside minimal containers.
-fn build_nested_zsh_loader_cmd(nonce: &str, cols: u16, rows: u16) -> String {
-    let hook_body = build_posix_hook_script(nonce, false, false, true);
-    let zsh_script = format!(
-        "rm -rf \"/tmp/.ait_z_{n}\" 2>/dev/null\nunset ZDOTDIR\nif [ -n \"${{ZSH_VERSION:-}}\" ]; then [ -r \"$HOME/.zshrc\" ] && . \"$HOME/.zshrc\" 2>/dev/null; else [ -r /etc/profile ] && . /etc/profile 2>/dev/null; [ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\" 2>/dev/null; fi\n{body}",
-        n = nonce,
-        body = hook_body
-    );
-    let b64 = base64::engine::general_purpose::STANDARD.encode(zsh_script.as_bytes());
-    format!(
-        "stty cols {} rows {} 2>/dev/null; if command -v base64 >/dev/null 2>&1 && (umask 077; printf %s {} | (base64 -d 2>/dev/null || base64 -D 2>/dev/null) > /tmp/.ait_r_{} 2>/dev/null); then if command -v zsh >/dev/null 2>&1 && (umask 077; mkdir -p /tmp/.ait_z_{} && mv /tmp/.ait_r_{} /tmp/.ait_z_{}/.zshrc 2>/dev/null); then ZDOTDIR=/tmp/.ait_z_{} exec zsh -i; else ENV=/tmp/.ait_r_{} exec sh -i; fi; elif command -v zsh >/dev/null 2>&1; then exec zsh -i; else exec sh -i; fi",
-        cols, rows, b64, nonce, nonce, nonce, nonce, nonce, nonce
-    )
-}
+mod bootstrap;
+use bootstrap::{
+    build_nested_posix_loader_cmd, build_nested_zsh_loader_cmd, build_posix_bootstrap_chunks,
+    build_posix_bootstrap_line, build_powershell_bootstrap,
+};
 
 // ---------------------------------------------------------------------------
 // 5. Persistent Session State Machine & Reader Loop
@@ -3651,6 +103,10 @@ struct ShellFrame {
     os_kernel: String,
     prompt: String,
     is_local: bool,
+    /// True when this frame uses native `OSC 133;A/B/C/D` (e.g. `fish`, `nushell`, Starship-only
+    /// unhooked shells) instead of our `__AITM_<nonce>` hook. Hooked frames (`false`) strictly
+    /// ignore native `OSC 133;C/D` so foreign Starship/WezTerm hooks never race `__AITM_` markers.
+    native_osc133: bool,
     /// Highest consumed `C` sequence ID on this shell frame (prevents ConPTY repaint replay)
     last_c_seq: u64,
     /// Highest consumed `D` sequence ID on this shell frame (prevents ConPTY repaint replay)
@@ -3718,6 +174,10 @@ struct ActiveCommandState {
     /// `CSI 2J` or row-0 full redraw), vs inline primary-buffer TUIs (`claude` on Windows ConPTY)
     /// that draw incrementally at the current viewport row and must never drop ConPTY resize diffs.
     promoted_fullscreen_tui: bool,
+    /// True once a promoted full-screen primary-buffer TUI has actually cleared or painted its
+    /// opening frame into `rt.vt`, so `rt.vt.render_viewport_ansi()` holds live TUI rows rather
+    /// than the preceding shell prompt.
+    fullscreen_tui_drew_frame: bool,
     /// True when promoted into `NativeCanvas` as a line-oriented interactive REPL (`sqlplus`, `mysql`,
     /// `psql`, `python`, `gdb`, `telnet`, etc.) that does NOT emit full-screen SIGWINCH redraws, so
     /// Windows ConPTY OS resizes are deferred until exiting the REPL (while `xterm.js` reflows locally).
@@ -3781,6 +241,7 @@ impl Default for ActiveCommandState {
             entered_alt_screen: false,
             promoted_primary_tui: false,
             promoted_fullscreen_tui: false,
+            fullscreen_tui_drew_frame: false,
             promoted_repl: false,
             saw_app_cursor_keys: false,
             saw_bracketed_paste: false,
@@ -3814,22 +275,6 @@ enum DeferredHook {
     Inspect { engine: String, target: String, is_image: bool },
     /// Non-deterministic (e.g. `telnet` login): never auto-write, only offer a one-click chip
     Offer,
-}
-
-/// View mode of an active Smart REPL session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplViewMode {
-    Blocks,
-    Canvas,
-}
-
-impl ReplViewMode {
-    fn as_str(&self) -> &'static str {
-        match self {
-            ReplViewMode::Blocks => "blocks",
-            ReplViewMode::Canvas => "canvas",
-        }
-    }
 }
 
 /// A statement currently executing inside the foreground REPL.
@@ -3871,730 +316,6 @@ struct ReplSession {
     in_continuation: bool,
     /// Absolute row where the canvas view was entered (archived as a raw block when returning to Blocks)
     canvas_entered_abs: Option<usize>,
-}
-
-/// Result of a statement executed through the Smart REPL engine.
-#[derive(Debug, Clone, Serialize)]
-pub struct ReplStatementResult {
-    pub exec_id: String,
-    pub stdout: String,
-    pub stdout_plain: String,
-    pub error_line: Option<String>,
-    pub rows: Option<u64>,
-    pub elapsed: Option<String>,
-    pub prompt_after: String,
-    pub continuation: bool,
-    pub repl_exited: bool,
-    pub pager_partial: bool,
-    pub cancelled: bool,
-    pub duration_ms: u64,
-    pub dialect: String,
-}
-
-/// Payload of `unified-pty-repl` (REPL entered / exited / prompt or view mode changed).
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedReplEvent {
-    pub session_id: String,
-    pub active: bool,
-    pub mode: String,
-    pub dialect: String,
-    pub prompt: String,
-    pub launch_command: String,
-    pub program_key: String,
-    pub banner: String,
-    pub banner_version: Option<String>,
-    pub outer_exec_id: String,
-    pub is_shell_fallback: bool,
-    /// Raw transcript produced while in Canvas view, archived when switching back to Blocks
-    pub archived_transcript: Option<String>,
-}
-
-/// Payload of `unified-pty-repl-stmt` (statement lifecycle, used to mirror non-input-bar origins).
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedReplStmtEvent {
-    pub session_id: String,
-    pub exec_id: String,
-    pub origin: String,
-    pub statement: String,
-    pub prompt: String,
-    pub phase: String,
-    pub result: Option<ReplStatementResult>,
-}
-
-/// Payload of `unified-pty-shell-offer` (non-deterministic POSIX shell detected; user may enable blocks).
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedShellOfferEvent {
-    pub session_id: String,
-    pub prompt: String,
-}
-
-/// Payload of `unified-pty-async-output` (background/detached process output while idle, or raw shell archive).
-#[derive(Debug, Clone, Serialize)]
-pub struct UnifiedAsyncOutputEvent {
-    pub session_id: String,
-    pub block_id: String,
-    pub output: String,
-    pub is_archive: bool,
-}
-
-/// Detects CSI Cursor Position (`CSI H`, `CSI r;c H`, `CSI r;c f`) sequences commonly emitted
-/// by Windows ConPTY during full-viewport resize repaints.
-fn contains_csi_cursor_position(chunk: &str) -> bool {
-    let bytes = chunk.as_bytes();
-    let mut i = 0usize;
-    while i + 2 < bytes.len() {
-        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-                j += 1;
-            }
-            if j < bytes.len() && (bytes[j] == b'H' || bytes[j] == b'f') {
-                return true;
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-/// Detects CSI Cursor Position targeting viewport row 1 (`CSI H`, `CSI ;cH`, `CSI 1H`, `CSI 1;cH`,
-/// or `f` equivalents) — the hallmark of a full-viewport Windows ConPTY resize repaint.
-#[allow(dead_code)]
-fn contains_csi_home_row(chunk: &str) -> bool {
-    let bytes = chunk.as_bytes();
-    let mut i = 0usize;
-    while i + 2 < bytes.len() {
-        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
-            let start = i + 2;
-            let mut j = start;
-            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-                j += 1;
-            }
-            if j < bytes.len() && (bytes[j] == b'H' || bytes[j] == b'f') {
-                let params = &chunk[start..j];
-                let row_part = params.split(';').next().unwrap_or("");
-                if row_part.is_empty() || row_part == "1" {
-                    return true;
-                }
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-/// Returns true if `chunk` contains a genuinely NEW, unconsumed protocol frame (`CommandStart`
-/// with `seq > last_c_seq`, `CommandEnd` with `seq > last_d_seq`, or `Ready` matching
-/// `pending_nest_nonce`). Old/already-consumed `__AITM_` markers (`C_1` where `1 <= last_c_seq`,
-/// `D_1` where `1 <= last_d_seq`, `READY_`, `RAWON__`, `%s_RAWON__`) repainted from Windows
-/// ConPTY's stale Win32 screen buffer return `false` so they never bypass resize-repaint suppression!
-fn chunk_has_unconsumed_protocol_frame(
-    chunk: &str,
-    shell_stack: &[ShellFrame],
-    pending_nest_nonce: &Option<String>,
-) -> bool {
-    if !chunk.contains("__AITM_") {
-        return false;
-    }
-    let plain = strip_ansi_simple(chunk);
-    for line in plain.lines() {
-        let t = line.trim();
-        if let Some(pn) = pending_nest_nonce {
-            if matches!(parse_protocol_frame(t, pn), Some(ProtocolFrame::Ready { .. })) {
-                return true;
-            }
-        }
-        for f in shell_stack {
-            match parse_protocol_frame(t, &f.nonce) {
-                Some(ProtocolFrame::CommandStart { seq: Some(s) }) if s > f.last_c_seq => {
-                    return true;
-                }
-                Some(ProtocolFrame::CommandEnd { seq: Some(s), .. }) if s > f.last_d_seq => {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-/// Evaluates a PTY chunk arriving within `drop_repl_resize_until` after `ResizePseudoConsole`.
-/// Returns `(should_drop_chunk, should_end_suppression_window)`.
-/// - Any genuinely new unconsumed protocol frame (`D` exit / `Ready`) ends suppression immediately
-///   and is processed normally `(false, true)`.
-/// - Any ConPTY synthetic repaint chunk (starting with `CSI r;c H`, `CSI ?25l`, `CSI 2J`, stale
-///   already-consumed `__AITM_` markers, internal bootstrap/`PS1=`/`history -s` lines, or any
-///   continuation chunk once `in_burst` is true) is dropped atomically `(true, false)`.
-fn classify_conpty_resize_chunk(
-    chunk: &str,
-    shell_stack: &[ShellFrame],
-    pending_nest_nonce: &Option<String>,
-    in_burst: bool,
-) -> (bool, bool) {
-    if chunk_has_unconsumed_protocol_frame(chunk, shell_stack, pending_nest_nonce) {
-        return (false, true);
-    }
-    if in_burst
-        || contains_csi_cursor_position(chunk)
-        || chunk.contains("\x1b[?25l")
-        || chunk.contains("\x1b[2J")
-        || chunk.contains("__AITM_")
-    {
-        return (true, false);
-    }
-    let plain = strip_ansi_simple(chunk);
-    if plain.lines().any(|l| is_aitm_protocol_or_bootstrap_line(l)) {
-        return (true, false);
-    }
-    (false, false)
-}
-
-/// Lightweight VT100/ConPTY viewport cursor tracker used on Windows to translate absolute
-/// `CSI <r>;<c>H` / `CSI <r>;<c>f` / `CSI <r>d` sequences emitted by ConPTY's `VtRenderer`
-/// into relative cursor moves for `xterm.js` line-oriented REPL canvases (`mysql>`, `SQL>`, `psql`, `>>>`).
-///
-/// When `UnifiedAltScreenCanvas` opens for a Smart REPL, `initialHistory` prepends prior Block Stream
-/// lines above the REPL banner, so `mysql>` sits at a different viewport row in `xterm.js` (e.g. row 28)
-/// than inside Windows ConPTY's Win32 console buffer (e.g. row 22). Plain typed characters advance
-/// sequentially, but as soon as `libedit` / `readline` refreshes the edit line (`;`, Backspace, Up/Left
-/// arrow), ConPTY emits an absolute CUP targeting ConPTY's row (e.g. `\x1b[22;8Hexit;\x1b[K`), which
-/// jumps `xterm.js` up onto the banner and overwrites earlier rows.
-///
-/// Tracking ConPTY's exact `(row, col, pending_wrap)` across EVERY PTY chunk (including dropped
-/// resize-repaint bursts) and rewriting `CUP`/`HVP`/`VPA` + downward relative moves into exact
-/// relative `CUU` (`\x1b[nA`), scroll-safe `LF` (`\n`), and `CHA` (`\x1b[cG`) keeps `xterm.js`
-/// permanently locked onto the active prompt row regardless of history length or resizes.
-#[derive(Debug, Clone, Default)]
-#[cfg_attr(not(windows), allow(dead_code))]
-struct ConptyCursor {
-    row: usize,
-    col: usize,
-    pending_wrap: bool,
-    saved_row: usize,
-    saved_col: usize,
-    saved_pending_wrap: bool,
-    in_alt_screen: bool,
-    alt_saved_row: usize,
-    alt_saved_col: usize,
-    alt_saved_pending_wrap: bool,
-    last_printed: Option<char>,
-    pending_escape: String,
-    in_string_seq: bool,
-    string_esc_pending: bool,
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-impl ConptyCursor {
-    fn on_resize(&mut self, cols: usize, rows: usize) {
-        self.row = self.row.min(rows.saturating_sub(1));
-        self.col = self.col.min(cols.saturating_sub(1));
-        self.pending_wrap = false;
-    }
-
-    fn advance(&mut self, chunk: &str, cols: usize, rows: usize) {
-        let _ = self.process(chunk, cols, rows, false);
-    }
-
-    fn relativize(&mut self, chunk: &str, cols: usize, rows: usize) -> String {
-        self.process(chunk, cols, rows, true).unwrap_or_default()
-    }
-
-    fn advance_char(&mut self, ch: char, cols: usize, rows: usize) {
-        if is_zero_width_char(ch) {
-            return;
-        }
-        let w = char_display_width(ch) as usize;
-        if self.pending_wrap {
-            self.col = 0;
-            if self.row + 1 < rows {
-                self.row += 1;
-            }
-            self.pending_wrap = false;
-        }
-        if w == 2 && self.col == cols - 1 {
-            self.col = 0;
-            if self.row + 1 < rows {
-                self.row += 1;
-            }
-        }
-        self.last_printed = Some(ch);
-        if self.col + w >= cols {
-            self.col = cols - 1;
-            self.pending_wrap = true;
-        } else {
-            self.col += w;
-        }
-    }
-
-    fn process(&mut self, chunk: &str, cols: usize, rows: usize, relativize: bool) -> Option<String> {
-        use std::fmt::Write as _;
-
-        let cols = cols.max(1);
-        let rows = rows.max(1);
-        self.row = self.row.min(rows - 1);
-        self.col = self.col.min(cols - 1);
-
-        if chunk.is_empty() && self.pending_escape.is_empty() {
-            return if relativize { Some(String::new()) } else { None };
-        }
-
-        let owned: String;
-        let data: &str = if self.pending_escape.is_empty() {
-            chunk
-        } else {
-            let mut combined = std::mem::take(&mut self.pending_escape);
-            combined.push_str(chunk);
-            owned = combined;
-            &owned
-        };
-
-        // Explicit full-screen clears (e.g. `Ctrl+L` emitting `CSI 2J CSI H`) intentionally
-        // reset the canvas to row 1, col 1 — pass through verbatim while still updating state.
-        let allow_rewrite = relativize && !data.contains("\x1b[2J") && !data.contains("\x1b[3J");
-        let mut out = if relativize {
-            Some(String::with_capacity(data.len() + 16))
-        } else {
-            None
-        };
-
-        let chars: Vec<char> = data.chars().collect();
-        let len = chars.len();
-        let mut i = 0usize;
-
-        while i < len {
-            if self.in_string_seq {
-                let c = chars[i];
-                if self.string_esc_pending {
-                    self.string_esc_pending = false;
-                    self.in_string_seq = false;
-                    if c == '\\' {
-                        if let Some(ref mut o) = out {
-                            o.push(c);
-                        }
-                        i += 1;
-                        continue;
-                    }
-                    // ESC followed by non-backslash terminates string; reprocess `c`
-                    continue;
-                }
-                if let Some(ref mut o) = out {
-                    o.push(c);
-                }
-                if c == '\x07' || c == '\u{9c}' {
-                    self.in_string_seq = false;
-                } else if c == '\x1b' {
-                    self.string_esc_pending = true;
-                }
-                i += 1;
-                continue;
-            }
-
-            let ch = chars[i];
-            if ch == '\x1b' {
-                if i + 1 >= len {
-                    self.pending_escape.push('\x1b');
-                    break;
-                }
-                let next = chars[i + 1];
-                if next == '[' {
-                    let mut j = i + 2;
-                    let mut complete = false;
-                    while j < len {
-                        let code = chars[j] as u32;
-                        if (0x40..=0x7E).contains(&code) {
-                            complete = true;
-                            break;
-                        }
-                        if j - i > 64 {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if !complete {
-                        if j >= len && (len - i) <= 64 {
-                            self.pending_escape.extend(&chars[i..]);
-                            break;
-                        }
-                        if let Some(ref mut o) = out {
-                            o.push(chars[i]);
-                            o.push(chars[i + 1]);
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    let raw_params: String = chars[(i + 2)..j].iter().collect();
-                    let final_ch = chars[j];
-                    let raw_seq: String = chars[i..=j].iter().collect();
-                    i = j + 1;
-
-                    let is_private = raw_params.starts_with('?');
-                    if is_private && (final_ch == 'h' || final_ch == 'l') {
-                        let enabling = final_ch == 'h';
-                        for p in raw_params[1..].split(';') {
-                            if matches!(p.trim(), "1049" | "1047" | "47") {
-                                if enabling && !self.in_alt_screen {
-                                    self.alt_saved_row = self.row;
-                                    self.alt_saved_col = self.col;
-                                    self.alt_saved_pending_wrap = self.pending_wrap;
-                                    self.in_alt_screen = true;
-                                } else if !enabling && self.in_alt_screen {
-                                    self.row = self.alt_saved_row.min(rows - 1);
-                                    self.col = self.alt_saved_col.min(cols - 1);
-                                    self.pending_wrap = self.alt_saved_pending_wrap;
-                                    self.in_alt_screen = false;
-                                }
-                            }
-                        }
-                        if let Some(ref mut o) = out {
-                            o.push_str(&raw_seq);
-                        }
-                        continue;
-                    }
-
-                    if self.in_alt_screen
-                        || is_private
-                        || raw_params.starts_with('>')
-                        || raw_params.starts_with('!')
-                        || raw_params.starts_with('<')
-                        || raw_params.starts_with('=')
-                        || raw_params.contains('$')
-                        || raw_params.contains('"')
-                        || raw_params.contains(' ')
-                    {
-                        if let Some(ref mut o) = out {
-                            o.push_str(&raw_seq);
-                        }
-                        continue;
-                    }
-
-                    let nums: Vec<usize> = if raw_params.is_empty() {
-                        Vec::new()
-                    } else {
-                        raw_params
-                            .split(';')
-                            .map(|s| s.parse::<usize>().unwrap_or(0))
-                            .collect()
-                    };
-                    let p0 = |def: usize| -> usize {
-                        nums.first().copied().filter(|&v| v > 0).unwrap_or(def)
-                    };
-                    let p1 = |def: usize| -> usize {
-                        nums.get(1).copied().filter(|&v| v > 0).unwrap_or(def)
-                    };
-
-                    match final_ch {
-                        'H' | 'f' => {
-                            let target_row = p0(1).saturating_sub(1).min(rows - 1);
-                            let target_col = p1(1).saturating_sub(1).min(cols - 1);
-                            let delta = target_row as isize - self.row as isize;
-                            if let Some(ref mut o) = out {
-                                if allow_rewrite {
-                                    if delta < 0 {
-                                        let _ = write!(o, "\x1b[{}A", -delta);
-                                    } else if delta > 0 {
-                                        for _ in 0..delta {
-                                            o.push('\n');
-                                        }
-                                    }
-                                    let _ = write!(o, "\x1b[{}G", target_col + 1);
-                                } else {
-                                    o.push_str(&raw_seq);
-                                }
-                            }
-                            self.row = target_row;
-                            self.col = target_col;
-                            self.pending_wrap = false;
-                        }
-                        'd' => {
-                            let target_row = p0(1).saturating_sub(1).min(rows - 1);
-                            let delta = target_row as isize - self.row as isize;
-                            if let Some(ref mut o) = out {
-                                if allow_rewrite {
-                                    if delta < 0 {
-                                        let _ = write!(o, "\x1b[{}A", -delta);
-                                    } else if delta > 0 {
-                                        for _ in 0..delta {
-                                            o.push('\n');
-                                        }
-                                    }
-                                } else {
-                                    o.push_str(&raw_seq);
-                                }
-                            }
-                            self.row = target_row;
-                            self.pending_wrap = false;
-                        }
-                        'B' | 'e' => {
-                            let n = p0(1);
-                            let new_row = (self.row + n).min(rows - 1);
-                            let delta = new_row.saturating_sub(self.row);
-                            if let Some(ref mut o) = out {
-                                if allow_rewrite {
-                                    for _ in 0..delta {
-                                        o.push('\n');
-                                    }
-                                } else {
-                                    o.push_str(&raw_seq);
-                                }
-                            }
-                            self.row = new_row;
-                            self.pending_wrap = false;
-                        }
-                        'E' => {
-                            let n = p0(1);
-                            let new_row = (self.row + n).min(rows - 1);
-                            let delta = new_row.saturating_sub(self.row);
-                            if let Some(ref mut o) = out {
-                                if allow_rewrite {
-                                    for _ in 0..delta {
-                                        o.push('\n');
-                                    }
-                                    o.push('\r');
-                                } else {
-                                    o.push_str(&raw_seq);
-                                }
-                            }
-                            self.row = new_row;
-                            self.col = 0;
-                            self.pending_wrap = false;
-                        }
-                        'A' => {
-                            self.row = self.row.saturating_sub(p0(1));
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'F' => {
-                            self.row = self.row.saturating_sub(p0(1));
-                            self.col = 0;
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'C' | 'a' => {
-                            self.col = (self.col + p0(1)).min(cols - 1);
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'D' => {
-                            self.col = self.col.saturating_sub(p0(1));
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'G' | '`' => {
-                            self.col = p0(1).saturating_sub(1).min(cols - 1);
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'K' | 'J' => {
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'L' | 'M' => {
-                            self.col = 0;
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'b' => {
-                            if let Some(last) = self.last_printed {
-                                let n = p0(1).min(cols * rows);
-                                for _ in 0..n {
-                                    self.advance_char(last, cols, rows);
-                                }
-                            }
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'I' => {
-                            for _ in 0..p0(1) {
-                                let next_tab = ((self.col / 8) + 1) * 8;
-                                self.col = next_tab.min(cols - 1);
-                            }
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'Z' => {
-                            for _ in 0..p0(1) {
-                                if self.col > 0 {
-                                    self.col = ((self.col - 1) / 8) * 8;
-                                }
-                            }
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'r' => {
-                            self.row = 0;
-                            self.col = 0;
-                            self.pending_wrap = false;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        's' => {
-                            self.saved_row = self.row;
-                            self.saved_col = self.col;
-                            self.saved_pending_wrap = self.pending_wrap;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        'u' => {
-                            self.row = self.saved_row.min(rows - 1);
-                            self.col = self.saved_col.min(cols - 1);
-                            self.pending_wrap = self.saved_pending_wrap;
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                        _ => {
-                            if let Some(ref mut o) = out {
-                                o.push_str(&raw_seq);
-                            }
-                        }
-                    }
-                    continue;
-                } else if matches!(next, ']' | 'P' | '_' | '^' | 'X') {
-                    if let Some(ref mut o) = out {
-                        o.push(ch);
-                        o.push(next);
-                    }
-                    self.in_string_seq = true;
-                    self.string_esc_pending = false;
-                    i += 2;
-                    continue;
-                } else if matches!(next, '(' | ')' | '*' | '+' | '#' | '%' | ' ') {
-                    if i + 2 >= len {
-                        self.pending_escape.extend(&chars[i..]);
-                        break;
-                    }
-                    if let Some(ref mut o) = out {
-                        o.push(chars[i]);
-                        o.push(chars[i + 1]);
-                        o.push(chars[i + 2]);
-                    }
-                    i += 3;
-                    continue;
-                } else {
-                    if !self.in_alt_screen {
-                        match next {
-                            'D' => {
-                                if self.row + 1 < rows {
-                                    self.row += 1;
-                                }
-                                self.pending_wrap = false;
-                            }
-                            'E' => {
-                                self.col = 0;
-                                if self.row + 1 < rows {
-                                    self.row += 1;
-                                }
-                                self.pending_wrap = false;
-                            }
-                            'M' => {
-                                self.row = self.row.saturating_sub(1);
-                                self.pending_wrap = false;
-                            }
-                            '7' => {
-                                self.saved_row = self.row;
-                                self.saved_col = self.col;
-                                self.saved_pending_wrap = self.pending_wrap;
-                            }
-                            '8' => {
-                                self.row = self.saved_row.min(rows - 1);
-                                self.col = self.saved_col.min(cols - 1);
-                                self.pending_wrap = self.saved_pending_wrap;
-                            }
-                            'c' => {
-                                self.row = 0;
-                                self.col = 0;
-                                self.pending_wrap = false;
-                            }
-                            _ => {}
-                        }
-                    } else if next == 'c' {
-                        self.in_alt_screen = false;
-                        self.row = 0;
-                        self.col = 0;
-                        self.pending_wrap = false;
-                    }
-                    if let Some(ref mut o) = out {
-                        o.push(ch);
-                        o.push(next);
-                    }
-                    i += 2;
-                    continue;
-                }
-            }
-
-            if let Some(ref mut o) = out {
-                o.push(ch);
-            }
-            if !self.in_alt_screen {
-                match ch {
-                    '\r' => {
-                        self.col = 0;
-                        self.pending_wrap = false;
-                    }
-                    '\n' | '\x0b' | '\x0c' => {
-                        if self.row + 1 < rows {
-                            self.row += 1;
-                        }
-                        self.pending_wrap = false;
-                    }
-                    '\x08' => {
-                        self.col = self.col.saturating_sub(1);
-                        self.pending_wrap = false;
-                    }
-                    '\t' => {
-                        let next_tab = ((self.col / 8) + 1) * 8;
-                        self.col = next_tab.min(cols - 1);
-                        self.pending_wrap = false;
-                    }
-                    c if (c as u32) < 0x20 || (0x7F..=0x9F).contains(&(c as u32)) => {}
-                    c => self.advance_char(c, cols, rows),
-                }
-            }
-            i += 1;
-        }
-
-        out
-    }
-}
-
-/// Returns true when a PTY chunk arriving immediately after resizing a line-oriented REPL
-/// (`sqlplus`, `mysql`, `psql`, `python`, `gdb`) is a Windows ConPTY full-viewport primary-buffer
-/// repaint (`CSI r;c H`, `CSI H`, `CSI 2J`, `CSI ?25l`) containing stale prior commands / history,
-/// rather than genuine REPL output or an authenticated shell protocol marker (`__AITM_`).
-#[allow(dead_code)]
-fn is_conpty_repl_resize_repaint(chunk: &str) -> bool {
-    if chunk.contains("__AITM_") {
-        return false;
-    }
-    contains_csi_cursor_position(chunk)
-        || chunk.contains("\x1b[?25l")
-        || chunk.contains("\x1b[2J")
 }
 
 /// Auto-injects `-e LANG=C.UTF-8` into interactive `docker`/`podman`/`nerdctl` `exec` commands
@@ -4911,15 +632,13 @@ struct SessionRuntime {
     alt_screen_buf: String,
     /// Monotonically increasing sequence counter for `alt_screen_buf` chunks to prevent duplicate hydration in xterm.js
     alt_screen_seq: u64,
+    /// Monotonically increasing epoch incremented on every interactive canvas enter/leave transition
+    canvas_epoch: u64,
     /// Rolling raw PTY bytes captured since the active command's `C` marker so dynamic protocol-driven
     /// promotion to `NativeCanvas` (e.g. `top`, `claude`, `codex`, `gemini`) seeds the entire opening TUI frame cleanly.
     cmd_raw_since_start: String,
     /// Timestamp of the last PTY resize (used to ignore transient ConPTY resize repaints when checking cursor-up jumps)
     last_resize_at: Instant,
-    /// Brief deadline after resizing an active primary-buffer TUI (`top`, etc.) during which
-    /// Windows ConPTY's stale pre-command buffer repaint is suppressed until the TUI emits its
-    /// clean full-screen `SIGWINCH` redraw (`CSI 2J` / `CSI H CSI J`).
-    drop_native_until_redraw: Option<Instant>,
     /// Brief deadline after resizing an active line-oriented REPL (`sqlplus`, `mysql`, `psql`, `python`)
     /// or manual raw shell during which Windows ConPTY's multi-chunk stale full-viewport buffer repaint
     /// (`CSI 1;1H` / `CSI H` / `CSI ?25l` + continuation chunks) is discarded so prior commands,
@@ -4945,9 +664,527 @@ struct SessionRuntime {
     needs_win_input_flush: bool,
     /// Active Smart REPL session layered on the running launcher command
     repl: Option<ReplSession>,
+    /// True once any native `OSC 133;A` or `133;B` prompt signal has been observed on this PTY
+    saw_native_osc133_prompt: bool,
+    /// True once `OSC 133;B` (prompt end) has arrived (used for clean boot readiness)
+    saw_native_osc133_prompt_end: bool,
+    /// Latest plain-text prompt line captured right at `OSC 133;B`
+    native_osc133_prompt_hint: String,
+    /// Set when `OSC 133;A` arrives while a non-native parent command is launching a nested OSC 133 shell
+    nested_osc133_saw_prompt_start: bool,
+}
+
+#[derive(Default)]
+struct Osc133ProcessOutcome {
+    emit_alt_transitions: Vec<(bool, &'static str, bool, bool, u64, Option<String>)>,
+    state_event: Option<UnifiedSessionStateEvent>,
+    repl_exit_event: Option<UnifiedReplEvent>,
+    flush_pending_resize: bool,
+    notify_waiters: bool,
 }
 
 impl SessionRuntime {
+    /// Promotes the root frame (depth 0) into Native `OSC 133` Smart Block Stream mode for
+    /// non-POSIX / unhooked shells (`fish`, `nushell`, or Starship/WezTerm shells where POSIX
+    /// bootstrap is unsupported), avoiding any degradation to raw canvas or legacy fallback.
+    fn promote_root_to_native_osc133(
+        &mut self,
+        session_id: &str,
+        kind: ShellKind,
+        default_host: &str,
+        default_user: &str,
+        default_os: &str,
+        nonce: &str,
+        is_local: bool,
+    ) -> UnifiedSessionInfo {
+        let host = if !self.hostname.is_empty() {
+            self.hostname.clone()
+        } else {
+            default_host.to_string()
+        };
+        let user = if !self.user.is_empty() {
+            self.user.clone()
+        } else {
+            default_user.to_string()
+        };
+        let cwd = if self.cwd.is_empty() {
+            "~".to_string()
+        } else {
+            self.cwd.clone()
+        };
+        let os_name = if !self.os_name.is_empty() {
+            self.os_name.clone()
+        } else {
+            default_os.to_string()
+        };
+        let raw_prompt = if !self.native_osc133_prompt_hint.is_empty() {
+            self.native_osc133_prompt_hint.clone()
+        } else {
+            self.vt.current_cursor_line_plain()
+        };
+        let prompt = raw_prompt.trim().to_string();
+        let banner = build_welcome_banner(&self.pre_ready_plain, nonce)
+            .lines()
+            .filter(|ln| {
+                let low = ln.trim().to_ascii_lowercase();
+                !(low.contains("fish: unknown command")
+                    || low.contains("fish: unsupported use of")
+                    || low.contains("fish: expected a command")
+                    || low.contains("unsupported use of '||'")
+                    || low.contains("unsupported use of '&&'")
+                    || low.contains("nu::parser::")
+                    || low.contains("nu::shell::")
+                    || low.starts_with("error: nu::"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+
+        self.shell_kind = kind;
+        self.cwd = cwd.clone();
+        self.hostname = host.clone();
+        self.user = user.clone();
+        self.os_name = os_name.clone();
+        self.prompt = prompt.clone();
+        if let Some(root) = self.shell_stack.get_mut(0) {
+            root.shell_kind = kind;
+            root.native_osc133 = true;
+            root.cwd = cwd.clone();
+            root.hostname = host.clone();
+            root.user = user.clone();
+            root.os_name = os_name.clone();
+            root.prompt = prompt.clone();
+            root.is_local = is_local;
+        }
+        let info = UnifiedSessionInfo {
+            session_id: session_id.to_string(),
+            cwd,
+            hostname: host,
+            user,
+            os_name,
+            os_kernel: self.os_kernel.clone(),
+            welcome_banner: banner,
+            shell_kind: kind.as_str().to_string(),
+            is_switch: false,
+            prompt,
+        };
+        self.ready_info = Some(info.clone());
+        let async_floor = self.vt.abs_cursor_row() + 1;
+        self.idle_async_start_abs_row = async_floor;
+        self.idle_async_committed_end_row = async_floor;
+        self.idle_async_burst_id = None;
+        self.idle_async_last_emitted.clear();
+        info
+    }
+
+    /// Processes cursor-stamped native `OSC 133` events (`PromptStart`/`PromptEnd`/`CommandStart`/`CommandEnd`).
+    ///
+    /// **Coexistence invariant**: when the active top frame is a hooked POSIX/PowerShell frame
+    /// (`native_osc133 == false`), native `CommandStart` and `CommandEnd` are strictly ignored so
+    /// third-party Starship/WezTerm/Oh-My-Zsh `OSC 133` hooks never race `__AITM_<nonce>` markers.
+    fn process_native_osc133_events(
+        &mut self,
+        sid: &str,
+        events: &[OscSignalEvent],
+        was_native_before_chunk: bool,
+        split_c_in_chunk: bool,
+    ) -> Osc133ProcessOutcome {
+        let mut out = Osc133ProcessOutcome::default();
+        if events.is_empty() {
+            return out;
+        }
+
+        for ev in events {
+            match &ev.signal {
+                OscNativeSignal::PromptStart => {
+                    self.saw_native_osc133_prompt = true;
+                    if self.ready_info.is_none() {
+                        out.notify_waiters = true;
+                    }
+                    let top_native = self.shell_stack.last().map_or(false, |f| f.native_osc133);
+                    if !top_native
+                        && self.active_cmd.phase == ActiveCmdPhase::Running
+                        && !self.active_cmd.silent_internal
+                        && self.pending_nest_nonce.is_none()
+                        && is_osc133_shell_launcher(&self.active_cmd.raw_command).is_some()
+                    {
+                        self.nested_osc133_saw_prompt_start = true;
+                    }
+                }
+                OscNativeSignal::PromptEnd => {
+                    self.saw_native_osc133_prompt = true;
+                    self.saw_native_osc133_prompt_end = true;
+                    if let Some(ref p) = ev.line_prefix_plain {
+                        let trimmed = p.trim();
+                        if !trimmed.is_empty() {
+                            self.native_osc133_prompt_hint = trimmed.to_string();
+                        }
+                    }
+                    if self.ready_info.is_none() {
+                        out.notify_waiters = true;
+                    }
+
+                    let top_native = self.shell_stack.last().map_or(false, |f| f.native_osc133);
+
+                    // Nested OSC 133 shell promotion (`fish` / `nu` / `ssh` fallback launched inside a hooked shell)
+                    if !top_native
+                        && self.nested_osc133_saw_prompt_start
+                        && self.active_cmd.phase == ActiveCmdPhase::Running
+                        && !self.active_cmd.silent_internal
+                        && self.pending_nest_nonce.is_none()
+                    {
+                        if let Some(launcher_kind) =
+                            is_osc133_shell_launcher(&self.active_cmd.raw_command)
+                        {
+                            self.nested_osc133_saw_prompt_start = false;
+                            let nonces_snapshot = self.all_nonces();
+                            let extract_from = self.active_cmd.output_start_abs_row;
+                            let banner_lines: Vec<LogicalLine> = self
+                                .vt
+                                .extract_logical_lines_since(extract_from)
+                                .into_iter()
+                                .filter(|row| row.end_abs_row < ev.logical_start_abs_row)
+                                .collect();
+                            let (raw_banner, _) =
+                                build_clean_output(&banner_lines, &nonces_snapshot, true);
+                            let detected_kind = detect_explicit_osc133_shell_banner(&raw_banner)
+                                .unwrap_or(launcher_kind);
+                            let prompt_str = self.native_osc133_prompt_hint.clone();
+                            let parent_frame = self.shell_stack.last().cloned();
+                            let new_frame = ShellFrame {
+                                nonce: format!("osc133-{}", self.shell_stack.len()),
+                                shell_kind: detected_kind,
+                                cwd: self.cwd.clone(),
+                                hostname: parent_frame
+                                    .as_ref()
+                                    .map(|f| f.hostname.clone())
+                                    .unwrap_or_else(|| self.hostname.clone()),
+                                user: parent_frame
+                                    .as_ref()
+                                    .map(|f| f.user.clone())
+                                    .unwrap_or_else(|| self.user.clone()),
+                                os_name: parent_frame
+                                    .as_ref()
+                                    .map(|f| f.os_name.clone())
+                                    .unwrap_or_else(|| self.os_name.clone()),
+                                os_kernel: parent_frame
+                                    .as_ref()
+                                    .map(|f| f.os_kernel.clone())
+                                    .unwrap_or_else(|| self.os_kernel.clone()),
+                                prompt: prompt_str.clone(),
+                                is_local: parent_frame.as_ref().map_or(false, |f| f.is_local),
+                                native_osc133: true,
+                                last_c_seq: 0,
+                                last_d_seq: 0,
+                            };
+                            self.shell_stack.push(new_frame);
+                            self.shell_kind = detected_kind;
+                            self.prompt = prompt_str;
+                            self.pending_native_canvas = None;
+                            if self.in_native_canvas {
+                                self.in_native_canvas = false;
+                                self.canvas_epoch = next_canvas_epoch();
+                                self.alt_screen_buf.clear();
+                                self.alt_screen_seq = 0;
+                                self.vt.clear_below_cursor();
+                                if self.pending_pty_resize.is_some() {
+                                    out.flush_pending_resize = true;
+                                }
+                                out.emit_alt_transitions.push((
+                                    false,
+                                    "native",
+                                    false,
+                                    false,
+                                    self.canvas_epoch,
+                                    None,
+                                ));
+                            }
+                            let duration_ms = self.active_cmd.started_at.elapsed().as_millis() as u64;
+                            let host_key = self.active_host_key();
+                            let nesting_depth = self.shell_stack.len().saturating_sub(1);
+                            self.active_cmd.completed = Some(UnifiedCommandResult {
+                                stdout: raw_banner.trim().to_string(),
+                                stderr: String::new(),
+                                exit_code: 0,
+                                duration_ms,
+                                cwd: if self.cwd.is_empty() {
+                                    None
+                                } else {
+                                    Some(self.cwd.clone())
+                                },
+                                hostname: if self.hostname.is_empty() {
+                                    None
+                                } else {
+                                    Some(self.hostname.clone())
+                                },
+                                user: if self.user.is_empty() {
+                                    None
+                                } else {
+                                    Some(self.user.clone())
+                                },
+                                os_name: if self.os_name.is_empty() {
+                                    None
+                                } else {
+                                    Some(self.os_name.clone())
+                                },
+                                host_key: Some(host_key),
+                                nesting_depth,
+                                used_interactive_canvas: self.active_cmd.used_interactive_canvas,
+                                prompt: Some(self.prompt.clone()),
+                            });
+                            self.active_cmd.phase = ActiveCmdPhase::Idle;
+                            self.cmd_raw_since_start.clear();
+                            let async_floor = (ev.abs_row + 1).max(self.vt.abs_cursor_row());
+                            self.idle_async_start_abs_row = async_floor;
+                            self.idle_async_committed_end_row = async_floor;
+                            self.idle_async_burst_id = None;
+                            self.idle_async_last_emitted.clear();
+                            out.state_event = Some(self.state_snapshot(sid));
+                            out.notify_waiters = true;
+                            continue;
+                        }
+                    }
+
+                    if top_native {
+                        let prompt_str = self.native_osc133_prompt_hint.clone();
+                        if !prompt_str.is_empty() && self.prompt != prompt_str {
+                            self.prompt = prompt_str.clone();
+                            if let Some(top) = self.shell_stack.last_mut() {
+                                top.prompt = prompt_str;
+                            }
+                            if self.active_cmd.phase == ActiveCmdPhase::Idle {
+                                out.state_event = Some(self.state_snapshot(sid));
+                            }
+                        }
+                        // Safety valve: if the user hit Ctrl+C and the shell returned to prompt
+                        // (`133;B`) without emitting `133;D`, resolve the cancelled command cleanly.
+                        if self.active_cmd.phase != ActiveCmdPhase::Idle
+                            && self.active_cmd.cancel_requested
+                        {
+                            self.complete_native_osc133_command(
+                                sid,
+                                130,
+                                ev.logical_start_abs_row,
+                                0,
+                                None,
+                                was_native_before_chunk,
+                                &mut out,
+                            );
+                        }
+                    }
+                }
+                OscNativeSignal::CommandStart => {
+                    let top_native = self.shell_stack.last().map_or(false, |f| f.native_osc133);
+                    if !top_native || self.ready_info.is_none() {
+                        continue;
+                    }
+                    if self.active_cmd.phase == ActiveCmdPhase::PendingStart {
+                        self.active_cmd.phase = ActiveCmdPhase::Running;
+                        self.active_cmd.output_start_abs_row = if ev.cursor_col == 0 {
+                            ev.abs_row
+                        } else {
+                            ev.abs_row + 1
+                        };
+                        self.active_cmd.last_output_at = Instant::now();
+                        self.active_cmd.waiting_for_input = false;
+                        self.cmd_raw_since_start.clear();
+                        if !split_c_in_chunk {
+                            self.active_cmd.cmd_start_vp_row = self.vt.cursor_row;
+                            self.active_cmd.cmd_start_vp_col = self.vt.cursor_col;
+                        }
+                        if !self.active_cmd.silent_internal {
+                            out.state_event = Some(self.state_snapshot(sid));
+                        }
+                    }
+                }
+                OscNativeSignal::CommandEnd(exit_code) => {
+                    let top_native = self.shell_stack.last().map_or(false, |f| f.native_osc133);
+                    if !top_native || self.ready_info.is_none() {
+                        continue;
+                    }
+                    if self.active_cmd.phase != ActiveCmdPhase::Idle {
+                        self.complete_native_osc133_command(
+                            sid,
+                            *exit_code,
+                            ev.logical_start_abs_row,
+                            ev.cursor_col,
+                            ev.line_prefix_colored.as_deref(),
+                            was_native_before_chunk,
+                            &mut out,
+                        );
+                    }
+                }
+                OscNativeSignal::Cwd(_) => {}
+            }
+        }
+
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_native_osc133_command(
+        &mut self,
+        sid: &str,
+        exit_code: i32,
+        d_logical_start_abs_row: usize,
+        d_cursor_col: usize,
+        partial_tail_colored: Option<&str>,
+        was_native_before_d: bool,
+        out: &mut Osc133ProcessOutcome,
+    ) {
+        let nonces_snapshot = self.all_nonces();
+        self.pending_native_canvas = None;
+        self.drop_repl_resize_until = None;
+        self.in_conpty_repaint_burst = false;
+        self.cmd_raw_since_start.clear();
+
+        if self.in_native_canvas {
+            self.in_native_canvas = false;
+            self.canvas_epoch = next_canvas_epoch();
+            self.alt_screen_buf.clear();
+            self.alt_screen_seq = 0;
+            self.vt.clear_below_cursor();
+            if self.pending_pty_resize.is_some() {
+                out.flush_pending_resize = true;
+            }
+            out.emit_alt_transitions.push((
+                false,
+                "native",
+                false,
+                false,
+                self.canvas_epoch,
+                None,
+            ));
+        }
+
+        let was_silent = self.active_cmd.silent_internal;
+        let base_extract_from = if self.active_cmd.phase == ActiveCmdPhase::Running {
+            self.active_cmd.output_start_abs_row
+        } else {
+            self.active_cmd.sent_abs_row + 1
+        };
+        let extract_from = if self.active_cmd.promoted_fullscreen_tui && was_native_before_d {
+            d_logical_start_abs_row
+        } else if self.active_cmd.promoted_primary_tui {
+            base_extract_from
+                .max(self.active_cmd.tui_suppress_until_abs_row)
+                .min(d_logical_start_abs_row)
+        } else {
+            base_extract_from
+        };
+
+        let all_cmd_lines = self.vt.extract_logical_lines_since(extract_from);
+        let repl_ranges = self
+            .repl
+            .as_ref()
+            .map(|r| (r.banner_end_abs_row, r.last_stmt_end_abs_row));
+        let cmd_slice: Vec<LogicalLine> = all_cmd_lines
+            .into_iter()
+            .filter(|row| row.end_abs_row < d_logical_start_abs_row)
+            .filter(|row| match repl_ranges {
+                Some((banner_end, last_end)) => {
+                    row.end_abs_row < banner_end
+                        || (last_end != usize::MAX && row.start_abs_row > last_end)
+                }
+                None => true,
+            })
+            .collect();
+        let (mut clean_stdout, _) = build_clean_output(&cmd_slice, &nonces_snapshot, true);
+
+        // Append partial final line when the command wrote output without a trailing newline
+        // (captured at the exact moment `133;D` fired, before fish's `⏎` or next prompt overwrote it).
+        if d_cursor_col > 0 && d_logical_start_abs_row >= extract_from {
+            if let Some(tail) = partial_tail_colored {
+                let tail_trimmed = tail.trim_end();
+                if !tail_trimmed.is_empty() {
+                    if !clean_stdout.is_empty() {
+                        clean_stdout.push('\n');
+                    }
+                    clean_stdout.push_str(tail_trimmed);
+                }
+            }
+        }
+
+        if let Some(repl) = self.repl.take() {
+            out.repl_exit_event = Some(UnifiedReplEvent {
+                session_id: sid.to_string(),
+                active: false,
+                mode: repl.mode.as_str().to_string(),
+                dialect: repl.dialect,
+                prompt: String::new(),
+                launch_command: repl.launch_command,
+                program_key: repl.program_key,
+                banner: String::new(),
+                banner_version: repl.banner_version,
+                outer_exec_id: self.active_cmd.exec_id.clone(),
+                is_shell_fallback: repl.is_shell_fallback,
+                archived_transcript: None,
+            });
+        }
+
+        let effective_ec = if self.active_cmd.cancel_requested
+            || exit_code == 130
+            || exit_code == -1073741510
+        {
+            130
+        } else {
+            exit_code
+        };
+        let duration_ms = self.active_cmd.started_at.elapsed().as_millis() as u64;
+        let final_cwd = if self.cwd.is_empty() {
+            None
+        } else {
+            Some(self.cwd.clone())
+        };
+        let final_hn = if self.hostname.is_empty() {
+            None
+        } else {
+            Some(self.hostname.clone())
+        };
+        let final_user = if self.user.is_empty() {
+            None
+        } else {
+            Some(self.user.clone())
+        };
+        let final_os = if self.os_name.is_empty() {
+            None
+        } else {
+            Some(self.os_name.clone())
+        };
+        let host_key = self.active_host_key();
+        let nesting_depth = self.shell_stack.len().saturating_sub(1);
+
+        self.active_cmd.completed = Some(UnifiedCommandResult {
+            stdout: clean_stdout,
+            stderr: if effective_ec == 130 {
+                "^C".to_string()
+            } else {
+                String::new()
+            },
+            exit_code: effective_ec,
+            duration_ms,
+            cwd: final_cwd,
+            hostname: final_hn,
+            user: final_user,
+            os_name: final_os,
+            host_key: Some(host_key),
+            nesting_depth,
+            used_interactive_canvas: self.active_cmd.used_interactive_canvas,
+            prompt: Some(self.prompt.clone()),
+        });
+        self.active_cmd.phase = ActiveCmdPhase::Idle;
+        self.vt.saw_win32_input_mode = false;
+        let async_floor = (d_logical_start_abs_row + 1).max(self.vt.abs_cursor_row());
+        self.idle_async_start_abs_row = async_floor;
+        self.idle_async_committed_end_row = async_floor;
+        self.idle_async_burst_id = None;
+        self.idle_async_last_emitted.clear();
+        if !was_silent {
+            out.state_event = Some(self.state_snapshot(sid));
+        }
+        out.notify_waiters = true;
+    }
     fn all_nonces(&self) -> Vec<String> {
         let mut out: Vec<String> = self.shell_stack.iter().map(|f| f.nonce.clone()).collect();
         if let Some(ref pn) = self.pending_nest_nonce {
@@ -5004,6 +1241,8 @@ impl SessionRuntime {
             stack,
             active_depth,
             session_chain,
+            is_fullscreen_tui: self.in_native_canvas && self.active_cmd.promoted_fullscreen_tui,
+            canvas_epoch: self.canvas_epoch,
         }
     }
 }
@@ -5574,7 +1813,30 @@ impl UnifiedPtyManager {
                 (false, None, None, None, false)
             };
 
-        let (live_output, active_line, recent_screen) = if rt.in_native_canvas || rt.vt.in_alt_screen {
+        let (live_output, active_line, recent_screen) = if rt.in_native_canvas
+            && rt.active_cmd.promoted_fullscreen_tui
+            && rt.active_cmd.fullscreen_tui_drew_frame
+        {
+            // Read directly from the authoritative live VT viewport grid so long-running full-screen
+            // primary-buffer TUIs (`top`, `watch`) never lose static header rows (`Tasks:`, `PID USER`)
+            // when the raw rolling byte buffer wraps past 64 KB.
+            let mut lines = rt.vt.screen_lines_plain();
+            while lines.last().map_or(false, |l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            let rendered_plain = lines.join("\n");
+            let last_line = lines
+                .iter()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+                .unwrap_or_default();
+            (
+                truncate_tail_utf8(&rendered_plain, 12_000),
+                last_line,
+                truncate_tail_utf8(&rendered_plain, 8_000),
+            )
+        } else if rt.in_native_canvas || rt.vt.in_alt_screen {
             // Render the raw alt-screen / native-canvas stream through an ephemeral VT grid
             // so 2D cursor positioning (`vim`, `less`, `top`, `telnet`, `sqlite3`) produces an
             // accurate visual screen snapshot for MCP & AI diagnostics.
@@ -5667,6 +1929,15 @@ impl UnifiedPtyManager {
         let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sess) = guard.get(session_id) {
             let rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.in_native_canvas
+                && rt.active_cmd.promoted_fullscreen_tui
+                && rt.active_cmd.fullscreen_tui_drew_frame
+            {
+                return UnifiedAltDataChunk {
+                    data: rt.vt.render_viewport_ansi(),
+                    seq: rt.alt_screen_seq,
+                };
+            }
             return UnifiedAltDataChunk {
                 data: rt.alt_screen_buf.clone(),
                 seq: rt.alt_screen_seq,
@@ -5733,12 +2004,11 @@ impl UnifiedPtyManager {
                 rt.pending_pty_resize = None;
                 // Record resize timestamp BEFORE `ResizePseudoConsole` fires so the reader
                 // thread's transient ConPTY repaint guard never races the OS resize call.
+                // Never drop ConPTY differential bytes for full-screen primary TUIs (`top`):
+                // `procps-ng top` sends bare `CSI H` (not `CSI 2J`) on SIGWINCH, and ConPTY emits
+                // differential updates assuming every chunk was applied; instead, `get_alt_buffer()`
+                // serves the lossless `rt.vt.render_viewport_ansi()` snapshot for self-healing sync.
                 rt.last_resize_at = Instant::now();
-                if rt.in_native_canvas && rt.active_cmd.promoted_fullscreen_tui {
-                    // Arm ConPTY stale-buffer repaint guard BEFORE `ResizePseudoConsole` fires
-                    // strictly for full-screen clear TUIs (e.g. `top`) that emit `CSI 2J` on SIGWINCH.
-                    rt.drop_native_until_redraw = Some(Instant::now() + Duration::from_millis(450));
-                }
                 #[cfg(windows)]
                 if rt.in_native_canvas
                     && !rt.vt.in_alt_screen
@@ -5924,472 +2194,6 @@ impl UnifiedPtyManager {
             let _ = sess.write_raw(b"\x03");
         }
         should_interrupt
-    }
-}
-
-/// Returns true when a standalone SQL CLI line (at an empty statement buffer) should be submitted
-/// as its own statement without waiting for a trailing `;` (e.g. SQL*Plus `SET LINESIZE 200`,
-/// `SHOW USER`, `DESC emp`, `psql` `\dt`, `sqlite3` `.tables`, `exit`/`quit`).
-fn is_standalone_sql_meta_line(trimmed: &str) -> bool {
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with('\\') || trimmed.starts_with('.') {
-        return true;
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.ends_with(',') || upper.ends_with('(') || upper.ends_with(" AND") || upper.ends_with(" OR") {
-        return false;
-    }
-    let first_word = upper.split_whitespace().next().unwrap_or("");
-    matches!(
-        first_word,
-        "SET"
-            | "COL"
-            | "COLUMN"
-            | "SPOOL"
-            | "PROMPT"
-            | "TIMING"
-            | "HOST"
-            | "DEFINE"
-            | "UNDEFINE"
-            | "WHENEVER"
-            | "BREAK"
-            | "COMPUTE"
-            | "TTITLE"
-            | "BTITLE"
-            | "CLEAR"
-            | "DESC"
-            | "DESCRIBE"
-            | "SHOW"
-            | "USE"
-            | "STATUS"
-            | "HELP"
-            | "EXIT"
-            | "QUIT"
-            | "CONN"
-            | "CONNECT"
-            | "DISC"
-            | "DISCONNECT"
-            | "STARTUP"
-            | "SHUTDOWN"
-            | "ARCHIVE"
-            | "RECOVER"
-    )
-}
-
-/// Returns true when the opening line of a SQL statement starts an Oracle PL/SQL block that
-/// contains internal `;` terminators and ends with a standalone `/` line.
-fn starts_plsql_block(trimmed: &str) -> bool {
-    let upper = trimmed.to_ascii_uppercase();
-    let words: Vec<&str> = upper.split_whitespace().collect();
-    if words.is_empty() {
-        return false;
-    }
-    if matches!(words[0], "BEGIN" | "DECLARE") {
-        return true;
-    }
-    if words[0] == "CREATE" {
-        let mut idx = 1;
-        if words.get(idx) == Some(&"OR") && words.get(idx + 1) == Some(&"REPLACE") {
-            idx += 2;
-        }
-        if words.get(idx) == Some(&"EDITIONABLE") || words.get(idx) == Some(&"NONEDITIONABLE") {
-            idx += 1;
-        }
-        if let Some(obj) = words.get(idx) {
-            return matches!(
-                *obj,
-                "PROCEDURE" | "FUNCTION" | "TRIGGER" | "PACKAGE" | "TYPE"
-            );
-        }
-    }
-    false
-}
-
-/// Splits a multi-line SQL payload into logical statements so each statement can be submitted
-/// sequentially after the REPL prompt returns, avoiding TTY echo interleaving, phantom `SQL> SQL>`
-/// double prompts from blank lines, and SQL*Plus buffer cancellation on blank lines.
-#[allow(dead_code)]
-fn split_sql_repl_statements(input: &str) -> Vec<String> {
-    split_sql_repl_statements_ex(input, "")
-}
-
-/// Returns the byte length of a PostgreSQL dollar-quote opener/closer (`$$` or `$tag$`) starting at
-/// `i`, or `None` when the `$` at `i` is not a dollar-quote delimiter (e.g. Oracle `v$session`).
-fn dollar_quote_tag_len(bytes: &[u8], i: usize) -> Option<usize> {
-    if bytes.get(i) != Some(&b'$') {
-        return None;
-    }
-    if i > 0 {
-        let prev = bytes[i - 1];
-        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
-            return None;
-        }
-    }
-    let mut j = i + 1;
-    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-        if j == i + 1 && bytes[j].is_ascii_digit() {
-            return None;
-        }
-        j += 1;
-    }
-    if j < bytes.len() && bytes[j] == b'$' {
-        Some(j - i + 1)
-    } else {
-        None
-    }
-}
-
-/// Dialect-aware SQL statement splitter. `dialect`: `"oracle"` enables PL/SQL `/` terminators,
-/// `"postgres"` disables them (PostgreSQL `CREATE FUNCTION ... $$ ... $$;` ends with `;`),
-/// `"sqlserver"` splits on standalone `GO` batch separators only, `""` = auto (legacy behavior
-/// plus PostgreSQL dollar-quote awareness).
-fn split_sql_repl_statements_ex(input: &str, dialect: &str) -> Vec<String> {
-    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
-    if dialect == "sqlserver" {
-        // sqlcmd executes nothing until `GO`: keep each batch (including its `GO` line) as one unit
-        let mut out: Vec<String> = Vec::new();
-        let mut buf: Vec<&str> = Vec::new();
-        for line in normalized.lines() {
-            if buf.is_empty() && line.trim().is_empty() {
-                continue;
-            }
-            buf.push(line);
-            if line.trim().eq_ignore_ascii_case("go") {
-                out.push(buf.join("\n").trim().to_string());
-                buf.clear();
-            }
-        }
-        if !buf.is_empty() {
-            let tail = buf.join("\n").trim().to_string();
-            if !tail.is_empty() {
-                out.push(tail);
-            }
-        }
-        return out;
-    }
-    let allow_plsql_slash = dialect != "postgres";
-    let allow_dollar_quotes = dialect != "oracle" && dialect != "mysql";
-    let mut out: Vec<String> = Vec::new();
-    let mut buf: Vec<String> = Vec::new();
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut in_block_comment = false;
-    let mut in_plsql_block = false;
-    let mut delimiter = ";".to_string();
-    // Active PostgreSQL dollar-quote tag (`$$` or `$fn$`) spanning lines
-    let mut dollar_tag: Option<String> = None;
-
-    let flush_buf = |buf: &mut Vec<String>, out: &mut Vec<String>| {
-        let joined = buf.join("\n").trim().to_string();
-        if !joined.is_empty() {
-            out.push(joined);
-        }
-        buf.clear();
-    };
-
-    for raw_line in normalized.lines() {
-        let trimmed = raw_line.trim();
-        let outside_state =
-            !in_single_quote && !in_double_quote && !in_block_comment && dollar_tag.is_none();
-
-        if buf.is_empty() && outside_state {
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Drop standalone `-- ...` comment lines between statements so SQL*Plus never echoes extra `SQL>`
-            if trimmed.starts_with("--") {
-                continue;
-            }
-            // Support MySQL `DELIMITER //` ... `DELIMITER ;`
-            let upper = trimmed.to_ascii_uppercase();
-            if upper.starts_with("DELIMITER ") {
-                let new_delim = trimmed[10..].trim();
-                if !new_delim.is_empty() {
-                    out.push(trimmed.to_string());
-                    delimiter = new_delim.to_string();
-                    continue;
-                }
-            }
-            if allow_plsql_slash && starts_plsql_block(trimmed) {
-                in_plsql_block = true;
-            } else if is_standalone_sql_meta_line(trimmed) && !trimmed.contains(&delimiter) {
-                out.push(trimmed.to_string());
-                continue;
-            }
-        } else if !buf.is_empty() && outside_state && !in_plsql_block && trimmed.is_empty() {
-            // Drop blank lines inside plain SQL statements so SQL*Plus never cancels the buffer
-            continue;
-        }
-
-        if in_plsql_block && outside_state && trimmed == "/" {
-            buf.push("/".to_string());
-            flush_buf(&mut buf, &mut out);
-            in_plsql_block = false;
-            continue;
-        }
-
-        // Scan line character-by-character so delimiters inside quotes or comments never split statements
-        let bytes = raw_line.as_bytes();
-        let delim_bytes = delimiter.as_bytes();
-        let mut seg_start = 0usize;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if let Some(ref tag) = dollar_tag {
-                let tb = tag.as_bytes();
-                if i + tb.len() <= bytes.len() && &bytes[i..i + tb.len()] == tb {
-                    i += tb.len();
-                    dollar_tag = None;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_block_comment {
-                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    in_block_comment = false;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_single_quote {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_single_quote = false;
-                }
-                i += 1;
-                continue;
-            }
-            if in_double_quote {
-                if bytes[i] == b'"' {
-                    in_double_quote = false;
-                }
-                i += 1;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-                break;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                in_block_comment = true;
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                in_single_quote = true;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_double_quote = true;
-                i += 1;
-                continue;
-            }
-            if allow_dollar_quotes && bytes[i] == b'$' {
-                if let Some(tag_len) = dollar_quote_tag_len(bytes, i) {
-                    dollar_tag = Some(raw_line[i..i + tag_len].to_string());
-                    i += tag_len;
-                    continue;
-                }
-            }
-            if !in_plsql_block
-                && !delim_bytes.is_empty()
-                && i + delim_bytes.len() <= bytes.len()
-                && &bytes[i..i + delim_bytes.len()] == delim_bytes
-            {
-                let piece = raw_line[seg_start..i + delim_bytes.len()].trim_end();
-                if !piece.trim().is_empty() {
-                    buf.push(piece.trim_start().to_string());
-                }
-                flush_buf(&mut buf, &mut out);
-                i += delim_bytes.len();
-                seg_start = i;
-                continue;
-            }
-            i += 1;
-        }
-
-        let tail = raw_line[seg_start..].trim_end();
-        if !tail.trim().is_empty() {
-            if buf.is_empty() {
-                buf.push(tail.trim_start().to_string());
-            } else {
-                buf.push(tail.to_string());
-            }
-        }
-    }
-
-    flush_buf(&mut buf, &mut out);
-    if out.is_empty() {
-        let fallback = normalized.trim();
-        if !fallback.is_empty() {
-            out.push(fallback.to_string());
-        }
-    }
-    out
-}
-
-/// Splits a Python REPL (`>>>`) payload into top-level executable units while keeping indented blocks
-/// (`def`/`class`/`for`/`if`/`while`/`with`/`try` + `elif`/`else`/`except`/`finally`) intact with a
-/// trailing blank line so CPython commits each compound block before the next statement.
-fn split_python_repl_statements(input: &str) -> Vec<String> {
-    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out: Vec<String> = Vec::new();
-    let mut block: Vec<String> = Vec::new();
-    let mut block_indented = false;
-
-    let flush = |block: &mut Vec<String>, block_indented: &mut bool, out: &mut Vec<String>| {
-        if !block.is_empty() {
-            let mut joined = block.join("\n");
-            if *block_indented {
-                // Extra newline commits indented blocks at `...` prompt in CPython REPL
-                joined.push('\n');
-            }
-            out.push(joined);
-            block.clear();
-            *block_indented = false;
-        }
-    };
-
-    for raw_line in normalized.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            flush(&mut block, &mut block_indented, &mut out);
-            continue;
-        }
-        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
-        let is_clause_cont = matches!(
-            trimmed.split([' ', ':']).next().unwrap_or(""),
-            "elif" | "else" | "except" | "finally"
-        );
-        if is_indented || (is_clause_cont && !block.is_empty()) {
-            block.push(raw_line.trim_end().to_string());
-            if is_indented {
-                block_indented = true;
-            }
-        } else {
-            flush(&mut block, &mut block_indented, &mut out);
-            block.push(raw_line.trim_end().to_string());
-        }
-    }
-    flush(&mut block, &mut block_indented, &mut out);
-    out
-}
-
-/// Splits a multi-line interactive REPL command into sequential logical units based on the active
-/// prompt (`SQL>`, `mysql>`, `postgres=#`, `>>>`, `sqlite>`, `redis>`, switch prompts, etc.).
-fn split_repl_statements(input: &str, prompt_hint: &str) -> Vec<String> {
-    split_repl_statements_for(input, prompt_hint, "")
-}
-
-/// Infers the SQL splitting dialect from the live prompt when no explicit dialect is known.
-fn sql_split_dialect_from_prompt(prompt_hint: &str) -> &'static str {
-    let p = prompt_hint.trim();
-    let low = p.to_ascii_lowercase();
-    if p.ends_with("SQL>") || low.starts_with("rman>") {
-        "oracle"
-    } else if low.ends_with("=#") || low.ends_with("=>") || low.contains("postgres") {
-        "postgres"
-    } else if low.contains("mysql") || low.contains("mariadb") || low.contains("obclient") {
-        "mysql"
-    } else if p.strip_suffix('>').map_or(false, |n| !n.is_empty() && n.trim().chars().all(|c| c.is_ascii_digit())) {
-        "sqlserver"
-    } else {
-        ""
-    }
-}
-
-/// Dialect-aware variant of [`split_repl_statements`]; `dialect` comes from the Smart REPL session
-/// (`mysql`, `postgres`, `oracle`, `sqlserver`, `sqlite`, `python`, ...) and overrides prompt sniffing.
-fn split_repl_statements_for(input: &str, prompt_hint: &str, dialect: &str) -> Vec<String> {
-    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    if dialect == "python" {
-        return split_python_repl_statements(&normalized);
-    }
-    let explicit_sql = matches!(
-        dialect,
-        "mysql" | "postgres" | "oracle" | "sqlserver" | "sqlite" | "clickhouse" | "duckdb"
-    );
-    if explicit_sql {
-        return split_sql_repl_statements_ex(&normalized, dialect);
-    }
-    if matches!(dialect, "redis" | "mongo" | "node") {
-        let lines: Vec<String> = normalized
-            .lines()
-            .map(|l| l.trim_end().to_string())
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        return if lines.is_empty() { vec![trimmed.to_string()] } else { lines };
-    }
-    let p_low = prompt_hint.trim().to_ascii_lowercase();
-    let is_python = p_low.ends_with(">>>") || p_low.ends_with("...") || p_low.starts_with("in [");
-    if is_python {
-        return split_python_repl_statements(&normalized);
-    }
-    let is_sql_prompt = p_low.contains("sql>")
-        || p_low.contains("mysql>")
-        || p_low.contains("mariadb")
-        || p_low.contains("postgres")
-        || p_low.ends_with("=#")
-        || p_low.ends_with("=>")
-        || p_low.contains("sqlite>")
-        || p_low.contains("clickhouse")
-        || p_low.contains("duckdb")
-        || p_low.contains("db2")
-        || p_low.contains("trino>")
-        || p_low.contains("presto>")
-        || p_low.contains("hive>");
-    let looks_like_sql = trimmed.contains(';')
-        && normalized.lines().any(|l| {
-            let w = l.trim().split_whitespace().next().unwrap_or("").to_ascii_uppercase();
-            matches!(
-                w.as_str(),
-                "SELECT"
-                    | "SHOW"
-                    | "DESC"
-                    | "DESCRIBE"
-                    | "SET"
-                    | "COL"
-                    | "COLUMN"
-                    | "WITH"
-                    | "INSERT"
-                    | "UPDATE"
-                    | "DELETE"
-                    | "CREATE"
-                    | "ALTER"
-                    | "DROP"
-                    | "BEGIN"
-                    | "DECLARE"
-                    | "EXPLAIN"
-                    | "USE"
-                    | "GRANT"
-                    | "REVOKE"
-            )
-        });
-    if is_sql_prompt || looks_like_sql {
-        return split_sql_repl_statements_ex(&normalized, sql_split_dialect_from_prompt(prompt_hint));
-    }
-
-    // Generic line-oriented REPL (`redis-cli`, `gdb`, `telnet`, switch CLI): execute non-empty lines sequentially
-    let lines: Vec<String> = normalized
-        .lines()
-        .map(|l| l.trim_end().to_string())
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    if lines.is_empty() {
-        vec![trimmed.to_string()]
-    } else {
-        lines
     }
 }
 
@@ -6726,114 +2530,8 @@ impl UnifiedPtyManager {
 
 // ---------------------------------------------------------------------------
 // Smart REPL Blocks engine (statement-level blocks for line-oriented REPLs)
+// Pure helpers extracted to `pty_shell/repl_helpers.rs`.
 // ---------------------------------------------------------------------------
-
-/// Outcome of waiting for a submitted REPL statement to settle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplSettle {
-    /// The REPL returned to a primary prompt
-    Complete,
-    /// The REPL is waiting at a continuation prompt (`->`, `...`) for the rest of the statement
-    Continuation,
-    /// The REPL (outer launcher command) exited or the session closed
-    Exited,
-}
-
-/// Removes the REPL's echo of the submitted statement (`mysql> SELECT 1;`, `    -> FROM t;`) from the
-/// head of the statement output, comparing plain text so syntax-highlighted echoes still match.
-fn strip_statement_echo(lines: Vec<LogicalLine>, prompt: &str, statement: &str, primary: &str) -> Vec<LogicalLine> {
-    let stmt_lines: Vec<&str> = statement
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    let prompt_trim = prompt.trim();
-    let mut skip = 0usize;
-    let mut s_idx = 0usize;
-    while skip < lines.len() && s_idx < stmt_lines.len() {
-        let plain = lines[skip].plain.trim_end();
-        let s = stmt_lines[s_idx];
-        if !plain.ends_with(s) {
-            break;
-        }
-        let raw_prefix = &plain[..plain.len() - s.len()];
-        let prefix = raw_prefix.trim();
-        let prefix_ok = prefix.is_empty()
-            || prefix == prompt_trim
-            || (prefix.len() <= 48
-                && (is_repl_continuation_prompt(raw_prefix, primary)
-                    || is_repl_continuation_prompt(prefix, primary)
-                    || classify_idle_cursor_line(prefix, "") == IdleCursorKind::ReplPrompt
-                    || looks_like_loose_repl_prompt(prefix)));
-        if !prefix_ok {
-            break;
-        }
-        skip += 1;
-        s_idx += 1;
-    }
-    let mut rest: Vec<LogicalLine> = lines.into_iter().skip(skip).collect();
-    // A bare primary prompt echo (empty statement) or bare continuation prompt residue (`...`, `->`)
-    // left after closing an indented Python/SQL block carries no user-facing output.
-    while let Some(first) = rest.first() {
-        let t = first.plain.trim();
-        let is_bare_primary = !prompt_trim.is_empty() && t == prompt_trim;
-        let is_bare_cont = !t.is_empty()
-            && t.len() <= 8
-            && is_repl_continuation_prompt(&first.plain, primary);
-        if is_bare_primary || is_bare_cont {
-            rest.remove(0);
-        } else {
-            break;
-        }
-    }
-    rest
-}
-
-/// Rebuilds the pages a user actually viewed inside an Alt-Screen pager (`less` spawned by `psql`)
-/// from the raw chunks: renders each chunk through an ephemeral grid, snapshots the screen whenever the
-/// cursor rests on the pager status row, and stitches consecutive pages by their overlapping lines.
-/// The result is explicitly partial: rows the user never paged to were never transmitted.
-fn merge_pager_snapshots(chunks: &[String], cols: usize, rows: usize) -> String {
-    let mut vt = VtGrid::new(cols, rows);
-    vt.ignore_alt_mode = true;
-    let mut acc: Vec<String> = Vec::new();
-    for chunk in chunks {
-        vt.feed(chunk);
-        if vt.cursor_row + 1 < vt.rows {
-            continue;
-        }
-        let mut snap = vt.screen_lines_plain();
-        // Drop the pager status / prompt row (`:`, `(END)`, `lines 1-23`)
-        snap.pop();
-        while snap.last().map_or(false, |l| l.trim().is_empty() || l.trim() == "~") {
-            snap.pop();
-        }
-        if snap.is_empty() {
-            continue;
-        }
-        if acc.is_empty() {
-            acc = snap;
-            continue;
-        }
-        // Largest k such that the tail of `acc` equals the head of `snap`
-        let max_k = snap.len().min(acc.len()).min(400);
-        let mut overlap = 0usize;
-        for k in (1..=max_k).rev() {
-            if acc[acc.len() - k..] == snap[..k] {
-                overlap = k;
-                break;
-            }
-        }
-        if overlap == snap.len() {
-            continue;
-        }
-        acc.extend(snap.into_iter().skip(overlap));
-        if acc.len() > 20_000 {
-            break;
-        }
-    }
-    acc.join("\n")
-}
 
 impl UnifiedPtyManager {
     /// Types the eval-only POSIX bootstrap (no temp files, works on read-only root filesystems) into a
@@ -7001,6 +2699,7 @@ impl UnifiedPtyManager {
             // frontend's `initialHistory`, preventing any banner/history duplication across views.
             let seed_str = build_native_canvas_seed_from(rt, cur_abs);
             rt.in_native_canvas = true;
+            rt.canvas_epoch = next_canvas_epoch();
             rt.drop_repl_resize_until = None;
             rt.in_conpty_repaint_burst = false;
             rt.alt_screen_buf = seed_str.clone();
@@ -7010,6 +2709,8 @@ impl UnifiedPtyManager {
                 active: true,
                 mode: "native".to_string(),
                 allow_hook_inject: false,
+                is_fullscreen_tui: false,
+                canvas_epoch: rt.canvas_epoch,
                 initial_data: if seed_str.is_empty() { None } else { Some(seed_str) },
             })
         } else {
@@ -7382,7 +3083,9 @@ impl UnifiedPtyManager {
                 return ReplSettle::Exited;
             }
             let (run_cancel, start_abs, prompt_at_submit, stmt_text, primary) = {
-                let repl = rt.repl.as_ref().unwrap();
+                let Some(repl) = rt.repl.as_ref() else {
+                    return ReplSettle::Exited;
+                };
                 let run = repl.running.as_ref();
                 (
                     run.map_or(false, |r| r.cancel_requested),
@@ -7419,7 +3122,9 @@ impl UnifiedPtyManager {
             let mut waiting = false;
             let mut settled: Option<ReplSettle> = None;
             if saw_output && cur_abs > step_abs {
-                let repl = rt.repl.as_ref().unwrap();
+                let Some(repl) = rt.repl.as_ref() else {
+                    return ReplSettle::Exited;
+                };
                 if is_repl_continuation_prompt(&cur_line, &primary) {
                     if idle_ms >= 150 {
                         settled = Some(ReplSettle::Continuation);
@@ -7528,14 +3233,20 @@ impl UnifiedPtyManager {
         #[cfg(not(target_os = "windows"))]
         let (program, args, default_kind) = {
             let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-            let kind = if sh.ends_with("zsh") {
-                ShellKind::Zsh
-            } else if sh.ends_with("bash") {
-                ShellKind::Bash
-            } else {
-                ShellKind::Sh
+            let base = sh.rsplit('/').next().unwrap_or(&sh);
+            let kind = match base {
+                "zsh" => ShellKind::Zsh,
+                "bash" => ShellKind::Bash,
+                "fish" => ShellKind::Fish,
+                "nu" | "nushell" => ShellKind::Nushell,
+                _ => ShellKind::Sh,
             };
-            (sh, vec!["-i".to_string()], kind)
+            let launch_args = if kind == ShellKind::Nushell {
+                vec!["--interactive".to_string()]
+            } else {
+                vec!["-i".to_string()]
+            };
+            (sh, launch_args, kind)
         };
 
         let resolved_cwd = initial_cwd
@@ -7572,23 +3283,68 @@ impl UnifiedPtyManager {
             None,
         )?;
 
-        // Inject in-memory shell integration bootstrap immediately
-        let bootstrap = if cfg!(target_os = "windows") {
-            build_powershell_bootstrap(&nonce)
-        } else {
-            build_posix_bootstrap_line(&nonce, c, r)
-        };
-        sess.write_raw(bootstrap.as_bytes())?;
+        // Inject in-memory shell integration bootstrap for POSIX / PowerShell shells;
+        // native OSC 133 shells (`fish`, `nushell`) emit `OSC 133;A/B/C/D` natively without a POSIX hook.
+        if !default_kind.is_native_osc133() {
+            let bootstrap = if cfg!(target_os = "windows") {
+                build_powershell_bootstrap(&nonce)
+            } else {
+                build_posix_bootstrap_line(&nonce, c, r)
+            };
+            sess.write_raw(bootstrap.as_bytes())?;
+        }
 
-        // Wait up to 8s for READY frame
-        let deadline = Instant::now() + Duration::from_secs(8);
+        // Wait up to 8s for READY frame (or native OSC 133 prompt readiness)
+        let started_wait = Instant::now();
+        let deadline = started_wait + Duration::from_secs(8);
         let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
         while rt.ready_info.is_none() && rt.alive && rt.boot_error.is_none() {
+            if rt.saw_native_osc133_prompt
+                && (default_kind.is_native_osc133()
+                    && (rt.saw_native_osc133_prompt_end
+                        || started_wait.elapsed() >= Duration::from_millis(900))
+                    || (!default_kind.is_native_osc133()
+                        && (looks_like_non_posix_bootstrap_error(&rt.pre_ready_plain).is_some()
+                            || started_wait.elapsed() >= Duration::from_millis(3500))))
+            {
+                let kind = detect_explicit_osc133_shell_banner(&rt.pre_ready_plain)
+                    .or_else(|| looks_like_non_posix_bootstrap_error(&rt.pre_ready_plain))
+                    .unwrap_or_else(|| {
+                        if default_kind.is_native_osc133() {
+                            default_kind
+                        } else {
+                            ShellKind::OscNative
+                        }
+                    });
+                let local_host = std::env::var("HOSTNAME")
+                    .or_else(|_| std::env::var("COMPUTERNAME"))
+                    .unwrap_or_else(|_| "localhost".to_string());
+                let local_user = std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_default();
+                let local_os = std::env::consts::OS.to_string();
+                let info = rt.promote_root_to_native_osc133(
+                    &session_id,
+                    kind,
+                    &local_host,
+                    &local_user,
+                    &local_os,
+                    &nonce,
+                    true,
+                );
+                let state_ev = rt.state_snapshot(&session_id);
+                drop(rt);
+                let _ = sess.app.emit("unified-pty-state", state_ev);
+                return Ok(info);
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
             }
-            let (guard, _) = sess.notify.wait_timeout(rt, rem).unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = sess
+                .notify
+                .wait_timeout(rt, rem.min(Duration::from_millis(100)))
+                .unwrap_or_else(|e| e.into_inner());
             rt = guard;
         }
 
@@ -7656,9 +3412,10 @@ impl UnifiedPtyManager {
         )?;
 
         // Phase A: wait briefly for initial SSH handshake & remote prompt/banner (detecting auth
-        // errors, switch prompts, or interactive `.profile`/ERP/bastion login menus).
+        // errors, switch prompts, native OSC 133 non-POSIX shells, or interactive login menus).
         let handshake_deadline = Instant::now() + Duration::from_secs(12);
         let mut injected = false;
+        let mut injected_at: Option<Instant> = None;
         let mut last_len = 0usize;
         let mut quiet_since: Option<Instant> = None;
 
@@ -7674,6 +3431,37 @@ impl UnifiedPtyManager {
                     quiet_since = Some(Instant::now());
                 }
 
+                // If POSIX bootstrap was already injected and rejected (or timed out after 3s) on a
+                // remote shell that emits native `OSC 133;A/B` (e.g. `fish` with empty greeting,
+                // `nushell`, or no-`base64` Starship container), promote straight into Native OSC 133
+                // Smart Block Stream instead of degrading to a non-POSIX legacy fallback!
+                if injected && rt.saw_native_osc133_prompt {
+                    let boot_err_kind = looks_like_non_posix_bootstrap_error(&rt.pre_ready_plain);
+                    let timed_out = injected_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(3))
+                        .unwrap_or(false);
+                    if boot_err_kind.is_some() || timed_out {
+                        let kind = boot_err_kind
+                            .or_else(|| detect_explicit_osc133_shell_banner(&rt.pre_ready_plain))
+                            .unwrap_or(ShellKind::OscNative);
+                        let host_str = sess_cfg.host.clone().unwrap_or_default();
+                        let user_str = sess_cfg.user.clone().unwrap_or_default();
+                        let info = rt.promote_root_to_native_osc133(
+                            &session_id,
+                            kind,
+                            &host_str,
+                            &user_str,
+                            "Linux",
+                            &nonce,
+                            false,
+                        );
+                        let state_ev = rt.state_snapshot(&session_id);
+                        drop(rt);
+                        let _ = app.emit("unified-pty-state", state_ev);
+                        return Ok(info);
+                    }
+                }
+
                 if !injected && cur_len > 0 {
                     if looks_like_network_switch_banner(&rt.pre_ready_plain) {
                         rt.detected_switch = true;
@@ -7682,6 +3470,35 @@ impl UnifiedPtyManager {
                     if let Some(auth_err) = looks_like_ssh_auth_error(&rt.pre_ready_plain) {
                         rt.boot_error = Some(auth_err);
                         break;
+                    }
+                    // Explicit `fish` / `nushell` greeting WITH active native OSC 133 signals:
+                    // skip POSIX bootstrap entirely and enter Smart Block Stream cleanly!
+                    if rt.saw_native_osc133_prompt {
+                        if let Some(explicit_kind) =
+                            detect_explicit_osc133_shell_banner(&rt.pre_ready_plain)
+                        {
+                            let ready_now = rt.saw_native_osc133_prompt_end
+                                || quiet_since
+                                    .map(|t| t.elapsed() >= Duration::from_millis(120))
+                                    .unwrap_or(false);
+                            if ready_now {
+                                let host_str = sess_cfg.host.clone().unwrap_or_default();
+                                let user_str = sess_cfg.user.clone().unwrap_or_default();
+                                let info = rt.promote_root_to_native_osc133(
+                                    &session_id,
+                                    explicit_kind,
+                                    &host_str,
+                                    &user_str,
+                                    "Linux",
+                                    &nonce,
+                                    false,
+                                );
+                                let state_ev = rt.state_snapshot(&session_id);
+                                drop(rt);
+                                let _ = app.emit("unified-pty-state", state_ev);
+                                return Ok(info);
+                            }
+                        }
                     }
                     let last_non_empty = rt
                         .pre_ready_plain
@@ -7736,6 +3553,7 @@ impl UnifiedPtyManager {
                                 root.os_name = "Interactive Login SSH".to_string();
                             }
                             rt.in_native_canvas = true;
+                            rt.canvas_epoch = next_canvas_epoch();
                             rt.root_hook_pending = true;
                             rt.auto_hook_after_menu = prefer_block_stream_after_menu;
                             rt.login_menu_submitted = false;
@@ -7756,6 +3574,7 @@ impl UnifiedPtyManager {
                                 prompt: String::new(),
                             };
                             rt.ready_info = Some(info.clone());
+                            let epoch = rt.canvas_epoch;
                             let state_ev = rt.state_snapshot(&session_id);
                             drop(rt);
                             let _ = app.emit(
@@ -7765,6 +3584,8 @@ impl UnifiedPtyManager {
                                     active: true,
                                     mode: "native".to_string(),
                                     allow_hook_inject: true,
+                                    is_fullscreen_tui: false,
+                                    canvas_epoch: epoch,
                                     initial_data: if seed.is_empty() { None } else { Some(seed) },
                                 },
                             );
@@ -7772,6 +3593,7 @@ impl UnifiedPtyManager {
                             return Ok(info);
                         }
                         injected = true;
+                        injected_at = Some(Instant::now());
                         drop(rt);
                         let hook = build_posix_bootstrap_line(&nonce, c, r);
                         if let Err(e) = sess.write_raw(hook.as_bytes()) {
@@ -7814,6 +3636,29 @@ impl UnifiedPtyManager {
             }
 
             if let Some(info) = rt.ready_info.clone() {
+                return Ok(info);
+            }
+
+            // Final rescue before deadline fallback: if the remote shell stayed alive and emitted
+            // native `OSC 133` prompt markers, keep it in Smart Block Stream instead of downgrading.
+            if rt.alive && rt.saw_native_osc133_prompt {
+                let kind = looks_like_non_posix_bootstrap_error(&rt.pre_ready_plain)
+                    .or_else(|| detect_explicit_osc133_shell_banner(&rt.pre_ready_plain))
+                    .unwrap_or(ShellKind::OscNative);
+                let host_str = sess_cfg.host.clone().unwrap_or_default();
+                let user_str = sess_cfg.user.clone().unwrap_or_default();
+                let info = rt.promote_root_to_native_osc133(
+                    &session_id,
+                    kind,
+                    &host_str,
+                    &user_str,
+                    "Linux",
+                    &nonce,
+                    false,
+                );
+                let state_ev = rt.state_snapshot(&session_id);
+                drop(rt);
+                let _ = app.emit("unified-pty-state", state_ev);
                 return Ok(info);
             }
 
@@ -7952,6 +3797,7 @@ impl UnifiedPtyManager {
                     os_kernel: String::new(),
                     prompt: String::new(),
                     is_local: !is_ssh,
+                    native_osc133: default_kind.is_native_osc133(),
                     last_c_seq: 0,
                     last_d_seq: 0,
                 }],
@@ -7963,9 +3809,9 @@ impl UnifiedPtyManager {
                 pre_ready_plain: String::new(),
                 alt_screen_buf: String::new(),
                 alt_screen_seq: 0,
+                canvas_epoch: 0,
                 cmd_raw_since_start: String::new(),
                 last_resize_at: Instant::now() - Duration::from_secs(10),
-                drop_native_until_redraw: None,
                 drop_repl_resize_until: None,
                 in_conpty_repaint_burst: false,
                 pending_pty_resize: None,
@@ -7973,6 +3819,10 @@ impl UnifiedPtyManager {
                 needs_win_console_reset: false,
                 needs_win_input_flush: false,
                 repl: None,
+                saw_native_osc133_prompt: false,
+                saw_native_osc133_prompt_end: false,
+                native_osc133_prompt_hint: String::new(),
+                nested_osc133_saw_prompt_start: false,
             }),
             notify: Condvar::new(),
             cmd_exec_lock: Mutex::new(()),
@@ -8007,6 +3857,7 @@ impl UnifiedPtyManager {
         }
 
         // Spawn dedicated background reader thread for this unified PTY
+        let stream_encoding = session.ssh_cfg.as_ref().and_then(|c| c.encoding.clone());
         let sess_reader = Arc::clone(&session);
         let sessions_map = Arc::clone(&self.sessions);
         let app_reader = app;
@@ -8015,36 +3866,24 @@ impl UnifiedPtyManager {
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
-            let mut utf8_carry: Vec<u8> = Vec::new();
+            let mut stream_decoder = crate::pty::PtyStreamDecoder::new(stream_encoding.as_deref());
             let mut last_stream_emit = Instant::now() - Duration::from_secs(1);
 
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        utf8_carry.extend_from_slice(&buf[..n]);
-                        let valid_up_to = match std::str::from_utf8(&utf8_carry) {
-                            Ok(_) => utf8_carry.len(),
-                            Err(e) => {
-                                if e.error_len().is_some() {
-                                    utf8_carry.len()
-                                } else {
-                                    e.valid_up_to()
-                                }
-                            }
-                        };
-                        if valid_up_to == 0 {
+                        let text = stream_decoder.decode_chunk(&buf[..n]);
+                        if text.is_empty() {
                             continue;
                         }
-                        let chunk_bytes: Vec<u8> = utf8_carry.drain(..valid_up_to).collect();
-                        let text = String::from_utf8_lossy(&chunk_bytes).to_string();
 
                         // Forward into vector session recorder (.cast) if active
                         if let Some(rec) = app_reader.try_state::<crate::recorder::SessionRecorderManager>() {
                             rec.record_output(&sid_reader, &text);
                         }
 
-                        let mut emit_alt_transitions: Vec<(bool, &'static str, bool, Option<String>)> = Vec::new();
+                        let mut emit_alt_transitions: Vec<(bool, &'static str, bool, bool, u64, Option<String>)> = Vec::new();
                         let mut forward_alt_chunk: Option<UnifiedAltDataChunk> = None;
                         let mut stream_update: Option<UnifiedStreamUpdate> = None;
                         let mut async_output_event: Option<UnifiedAsyncOutputEvent> = None;
@@ -8067,9 +3906,10 @@ impl UnifiedPtyManager {
                                 if has_own_marker {
                                     rt.vt.in_alt_screen = false;
                                     if !rt.in_native_canvas {
+                                        rt.canvas_epoch = next_canvas_epoch();
                                         rt.alt_screen_buf.clear();
                                         rt.alt_screen_seq = 0;
-                                        emit_alt_transitions.push((false, "alt_screen", false, None));
+                                        emit_alt_transitions.push((false, "alt_screen", false, false, rt.canvas_epoch, None));
                                     }
                                     state_event = Some(rt.state_snapshot(&sid_reader));
                                 }
@@ -8123,18 +3963,21 @@ impl UnifiedPtyManager {
                             // or Bash 5.1+ readline `?2004h`) together with the `C` start marker and initial
                             // command output, split the feed strictly at the `C` marker line so pre-command
                             // cursor moves never contaminate the running command's TUI promotion signals.
-                            let active_nonce_for_split = rt
+                            let (active_nonce_for_split, top_is_native_osc133) = rt
                                 .shell_stack
                                 .last()
-                                .map(|f| f.nonce.clone())
+                                .map(|f| (f.nonce.clone(), f.native_osc133))
                                 .unwrap_or_default();
                             let (feed_res, split_c_in_chunk) = if was_pending_start
                                 && !was_alt
                                 && !was_native
                             {
-                                if let Some((pre_c, post_c)) =
+                                let c_split = if top_is_native_osc133 {
+                                    split_at_osc133_c(&text)
+                                } else {
                                     split_at_c_marker(&text, &active_nonce_for_split)
-                                {
+                                };
+                                if let Some((pre_c, post_c)) = c_split {
                                     let pre_res = rt.vt.feed(pre_c);
                                     rt.vt.clear_pending_home_draw();
                                     // Snapshot exact viewport cursor right after the `C` marker line
@@ -8150,6 +3993,8 @@ impl UnifiedPtyManager {
                                     merged_alt.extend(post_res.alt_screen_transitions);
                                     let mut merged_osc = pre_res.osc_signals;
                                     merged_osc.extend(post_res.osc_signals);
+                                    let mut merged_osc_events = pre_res.osc_events;
+                                    merged_osc_events.extend(post_res.osc_events);
                                     let merged_dirty = match (pre_res.dirty_row_range, post_res.dirty_row_range) {
                                         (Some((a_lo, a_hi)), Some((b_lo, b_hi))) => {
                                             Some((a_lo.min(b_lo), a_hi.max(b_hi)))
@@ -8161,6 +4006,7 @@ impl UnifiedPtyManager {
                                         VtFeedResult {
                                             alt_screen_transitions: merged_alt,
                                             osc_signals: merged_osc,
+                                            osc_events: merged_osc_events,
                                             tui_signals: post_res.tui_signals,
                                             dirty_row_range: merged_dirty,
                                         },
@@ -8173,6 +4019,25 @@ impl UnifiedPtyManager {
                                 (rt.vt.feed(&text), false)
                             };
                             let now_alt = rt.vt.in_alt_screen;
+
+                            // Consume standard native OSC 7 CWD notifications (`ESC ] 7 ; file://host/path BEL`)
+                            // only when no nested launcher is mid-handshake so breadcrumb CWD, SFTP File Manager,
+                            // and AI context stay live across unhooked/exotic shells (`fish`, `nushell`, Starship).
+                            if rt.pending_nest_nonce.is_none() {
+                                for sig in &feed_res.osc_signals {
+                                    if let OscNativeSignal::Cwd(raw_cwd) = sig {
+                                        if let Some(norm_cwd) = normalize_osc7_cwd(raw_cwd) {
+                                            if rt.cwd != norm_cwd {
+                                                rt.cwd = norm_cwd.clone();
+                                                if let Some(top) = rt.shell_stack.last_mut() {
+                                                    top.cwd = norm_cwd;
+                                                }
+                                                state_event = Some(rt.state_snapshot(&sid_reader));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
 
                             // Immediately answer standard DSR Cursor Position Request (`CSI 6n`) when xterm.js
                             // is not currently mounted so interactive CLIs (Claude Code, fzf, Node, prompt_toolkit)
@@ -8196,10 +4061,11 @@ impl UnifiedPtyManager {
                                         flush_pending_resize = true;
                                     }
                                     if !was_native {
+                                        rt.canvas_epoch = next_canvas_epoch();
                                         rt.alt_screen_buf.clear();
                                         rt.alt_screen_seq = 1;
                                         rt.alt_screen_buf.push_str(&text);
-                                        emit_alt_transitions.push((true, "alt_screen", false, Some(text.clone())));
+                                        emit_alt_transitions.push((true, "alt_screen", false, false, rt.canvas_epoch, Some(text.clone())));
                                     }
                                     state_event = Some(rt.state_snapshot(&sid_reader));
                                 } else {
@@ -8209,7 +4075,7 @@ impl UnifiedPtyManager {
                                         // to Block Stream immediately instead of stranding in NativeCanvas
                                         // while async process teardown / telemetry flush finishes.
                                         rt.in_native_canvas = false;
-                                        rt.drop_native_until_redraw = None;
+                                        rt.canvas_epoch = next_canvas_epoch();
                                         rt.alt_screen_buf.clear();
                                         rt.alt_screen_seq = 0;
                                         rt.vt.clear_below_cursor();
@@ -8219,11 +4085,12 @@ impl UnifiedPtyManager {
                                         if rt.shell_kind == ShellKind::PowerShell {
                                             rt.needs_ps_pre_clear = true;
                                         }
-                                        emit_alt_transitions.push((false, "alt_screen", false, None));
+                                        emit_alt_transitions.push((false, "alt_screen", false, false, rt.canvas_epoch, None));
                                     } else if !rt.in_native_canvas {
+                                        rt.canvas_epoch = next_canvas_epoch();
                                         rt.alt_screen_buf.clear();
                                         rt.alt_screen_seq = 0;
-                                        emit_alt_transitions.push((false, "alt_screen", false, None));
+                                        emit_alt_transitions.push((false, "alt_screen", false, false, rt.canvas_epoch, None));
                                     }
                                     state_event = Some(rt.state_snapshot(&sid_reader));
                                 }
@@ -8249,47 +4116,38 @@ impl UnifiedPtyManager {
                                 let cleaned_native =
                                     strip_native_canvas_protocol_noise(&text, awaiting_start);
                                 if !cleaned_native.is_empty() {
-                                    let mut payload_to_send: Option<String> = None;
-                                    if let Some(deadline) = rt.drop_native_until_redraw {
-                                        if Instant::now() >= deadline {
-                                            rt.drop_native_until_redraw = None;
-                                            payload_to_send = Some(cleaned_native);
-                                        } else if let Some(redraw) = slice_from_fullscreen_redraw(&cleaned_native) {
-                                            // Fresh SIGWINCH full-screen redraw arrived: drop any leading
-                                            // stale ConPTY repaint bytes and replace alt_screen_buf cleanly.
-                                            rt.drop_native_until_redraw = None;
-                                            rt.alt_screen_buf.clear();
-                                            payload_to_send = Some(redraw.to_string());
-                                        }
-                                        // Otherwise discard stale ConPTY resize-repaint chunk before SIGWINCH redraw
-                                    } else if rt.active_cmd.promoted_primary_tui {
-                                        if let Some(redraw) = slice_from_fullscreen_redraw(&cleaned_native) {
-                                            // Keep alt_screen_buf anchored to the latest full-screen clear
-                                            rt.alt_screen_buf.clear();
-                                            payload_to_send = Some(redraw.to_string());
-                                        } else {
-                                            payload_to_send = Some(cleaned_native);
-                                        }
-                                    } else {
-                                        payload_to_send = Some(cleaned_native);
+                                    let saw_fullscreen_frame = feed_res.tui_signals.hidden_cursor_clear_screen
+                                        || feed_res.tui_signals.hidden_cursor_home_draw
+                                        || slice_from_fullscreen_redraw(&cleaned_native).is_some();
+                                    if rt.active_cmd.promoted_primary_tui && saw_fullscreen_frame {
+                                        rt.active_cmd.promoted_fullscreen_tui = true;
+                                        rt.active_cmd.fullscreen_tui_drew_frame = true;
                                     }
-                                    if let Some(out_chunk) = payload_to_send {
+                                    let out_chunk = {
                                         #[cfg(windows)]
-                                        let out_chunk = if (rt.repl.is_some()
-                                            || rt.active_cmd.promoted_repl)
-                                            && !was_alt
-                                            && !rt.vt.in_alt_screen
-                                            && !rt.active_cmd.promoted_primary_tui
                                         {
-                                            pre_conpty_cursor.relativize(
-                                                &out_chunk,
-                                                rt.vt.cols,
-                                                rt.vt.rows,
-                                            )
-                                        } else {
-                                            out_chunk
-                                        };
-                                        if !out_chunk.is_empty() {
+                                            if (rt.repl.is_some()
+                                                || rt.active_cmd.promoted_repl)
+                                                && !was_alt
+                                                && !rt.vt.in_alt_screen
+                                                && !rt.active_cmd.promoted_primary_tui
+                                            {
+                                                pre_conpty_cursor.relativize(
+                                                    &cleaned_native,
+                                                    rt.vt.cols,
+                                                    rt.vt.rows,
+                                                )
+                                            } else {
+                                                cleaned_native
+                                            }
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            cleaned_native
+                                        }
+                                    };
+                                    if !out_chunk.is_empty() {
+                                        if !rt.active_cmd.promoted_fullscreen_tui {
                                             rt.alt_screen_buf.push_str(&out_chunk);
                                             if rt.alt_screen_buf.len() > 65536 {
                                                 rt.alt_screen_buf = truncate_tail_ansi_safe(
@@ -8297,12 +4155,14 @@ impl UnifiedPtyManager {
                                                     48000,
                                                 );
                                             }
-                                            rt.alt_screen_seq += 1;
-                                            forward_alt_chunk = Some(UnifiedAltDataChunk {
-                                                data: out_chunk,
-                                                seq: rt.alt_screen_seq,
-                                            });
+                                        } else if !rt.active_cmd.fullscreen_tui_drew_frame {
+                                            rt.alt_screen_buf.push_str(&out_chunk);
                                         }
+                                        rt.alt_screen_seq += 1;
+                                        forward_alt_chunk = Some(UnifiedAltDataChunk {
+                                            data: out_chunk,
+                                            seq: rt.alt_screen_seq,
+                                        });
                                     }
                                 }
                             } else if let Some(pending) = rt.pending_native_canvas.clone() {
@@ -8323,6 +4183,7 @@ impl UnifiedPtyManager {
                                     {
                                         rt.pending_native_canvas = None;
                                         rt.in_native_canvas = true;
+                                        rt.canvas_epoch = next_canvas_epoch();
                                         rt.active_cmd.used_interactive_canvas = true;
                                         rt.active_cmd.promoted_repl = true;
                                         rt.alt_screen_seq = 1;
@@ -8331,6 +4192,8 @@ impl UnifiedPtyManager {
                                             true,
                                             "native",
                                             pending.allow_hook_inject,
+                                            false,
+                                            rt.canvas_epoch,
                                             Some(seed),
                                         ));
                                         state_event = Some(rt.state_snapshot(&sid_reader));
@@ -8366,19 +4229,31 @@ impl UnifiedPtyManager {
                                 }
                             }
 
-                            // Handle native OSC 7 CWD hints only when no nested launcher is mid-handshake
-                            if rt.pending_nest_nonce.is_none() {
-                                for sig in &feed_res.osc_signals {
-                                    if let OscNativeSignal::Cwd(c) = sig {
-                                        if !c.is_empty() {
-                                            rt.cwd = c.clone();
-                                        }
-                                    }
-                                }
-                            }
-
                             // Scan newly written logical lines for protocol markers across root + nested shell stack
                             if !now_alt {
+                                // Process native `OSC 133;A/B/C/D` events (strictly scoped to `native_osc133` frames
+                                // or nested non-POSIX shell launches so hooked Bash/Zsh/PowerShell never race Starship).
+                                if !feed_res.osc_events.is_empty() {
+                                    let osc_out = rt.process_native_osc133_events(
+                                        &sid_reader,
+                                        &feed_res.osc_events,
+                                        was_native,
+                                        split_c_in_chunk,
+                                    );
+                                    emit_alt_transitions.extend(osc_out.emit_alt_transitions);
+                                    if osc_out.state_event.is_some() {
+                                        state_event = osc_out.state_event;
+                                    }
+                                    if osc_out.repl_exit_event.is_some() {
+                                        repl_exit_event = osc_out.repl_exit_event;
+                                    }
+                                    if osc_out.flush_pending_resize {
+                                        flush_pending_resize = true;
+                                    }
+                                    if osc_out.notify_waiters {
+                                        sess_reader.notify.notify_all();
+                                    }
+                                }
                                 // Recover cleanly when PowerShell `Clear-Host` (or a TUI) repositions cursor
                                 // back to row 0 via `CSI 1;1H` without `CSI 2J`, causing new markers to land
                                 // at an abs_row strictly below `last_marker_scan_row`. Only lower the scan
@@ -8478,6 +4353,7 @@ impl UnifiedPtyManager {
                                                 os_kernel: next_kn.clone(),
                                                 prompt: next_prompt.clone(),
                                                 is_local: false,
+                                                native_osc133: false,
                                                 last_c_seq: 0,
                                                 last_d_seq: 0,
                                             };
@@ -8513,6 +4389,7 @@ impl UnifiedPtyManager {
                                             // If user manually activated block stream from NativeCanvas, fold canvas back!
                                             if rt.in_native_canvas {
                                                 rt.in_native_canvas = false;
+                                                rt.canvas_epoch = next_canvas_epoch();
                                                 rt.alt_screen_buf.clear();
                                                 rt.alt_screen_seq = 0;
                                                 rt.vt.clear_below_cursor();
@@ -8522,7 +4399,7 @@ impl UnifiedPtyManager {
                                                 if rt.shell_kind == ShellKind::PowerShell {
                                                     rt.needs_ps_pre_clear = true;
                                                 }
-                                                emit_alt_transitions.push((false, "native", false, None));
+                                                emit_alt_transitions.push((false, "native", false, false, rt.canvas_epoch, None));
                                             }
 
                                             if rt.active_cmd.phase != ActiveCmdPhase::Idle {
@@ -8703,12 +4580,12 @@ impl UnifiedPtyManager {
                                             // If we were in (or pending) NativeCanvas, automatically fold/cancel back to Block Stream
                                             let was_native_before_d = rt.in_native_canvas;
                                             rt.pending_native_canvas = None;
-                                            rt.drop_native_until_redraw = None;
                                             rt.drop_repl_resize_until = None;
                                             rt.in_conpty_repaint_burst = false;
                                             rt.cmd_raw_since_start.clear();
                                             if rt.in_native_canvas {
                                                 rt.in_native_canvas = false;
+                                                rt.canvas_epoch = next_canvas_epoch();
                                                 rt.alt_screen_buf.clear();
                                                 rt.alt_screen_seq = 0;
                                                 rt.vt.clear_below_cursor();
@@ -8718,7 +4595,7 @@ impl UnifiedPtyManager {
                                                 if rt.shell_kind == ShellKind::PowerShell {
                                                     rt.needs_ps_pre_clear = true;
                                                 }
-                                                emit_alt_transitions.push((false, "native", false, None));
+                                                emit_alt_transitions.push((false, "native", false, false, rt.canvas_epoch, None));
                                             }
 
                                             if popped_nested {
@@ -8894,6 +4771,17 @@ impl UnifiedPtyManager {
                                     }
                                 }
 
+                                // Advance marker scan floor past already-scanned non-marker rows so high-throughput
+                                // output (`yes`, `seq`, large logs) stays O(1) per 8KB chunk instead of re-scanning
+                                // all 6,000 scrollback rows on every read. Keep a 4-row lookback above the cursor so
+                                // wrapped or split `__AITM_` markers are never missed, and preserve full pre-ready scans.
+                                if rt.ready_info.is_some() {
+                                    let safe_floor = rt.vt.abs_cursor_row().saturating_sub(4);
+                                    if safe_floor > rt.last_marker_scan_row {
+                                        rt.last_marker_scan_row = safe_floor;
+                                    }
+                                }
+
                                 // Protocol-standard Primary-Buffer Interactive TUI promotion:
                                 // When a running command (not a nested shell handshake or internal query) emits
                                 // standard VT/DEC TUI signals (`?1h`, `?1000..1006h`, `?1004h`, `?2004h`, `?2026h`,
@@ -8999,12 +4887,16 @@ impl UnifiedPtyManager {
                                         let repl_allows = rt.repl.is_none();
                                         if repl_allows && (strong_now || soft_window_hit) {
                                             rt.in_native_canvas = true;
+                                            rt.canvas_epoch = next_canvas_epoch();
                                             rt.active_cmd.used_interactive_canvas = true;
                                             rt.active_cmd.promoted_primary_tui = true;
-                                            let is_fullscreen_tui = sigs.hidden_cursor_clear_screen
+                                            let drew_fullscreen_frame = sigs.hidden_cursor_clear_screen
                                                 || sigs.hidden_cursor_home_draw
                                                 || slice_from_fullscreen_redraw(&rt.cmd_raw_since_start).is_some();
+                                            let is_fullscreen_tui = drew_fullscreen_frame
+                                                || is_known_fullscreen_primary_tui_cmd(&rt.active_cmd.raw_command);
                                             rt.active_cmd.promoted_fullscreen_tui = is_fullscreen_tui;
+                                            rt.active_cmd.fullscreen_tui_drew_frame = drew_fullscreen_frame;
                                             if let Some(max_nb) = rt.vt.max_nonblank_abs_row() {
                                                 rt.active_cmd.tui_suppress_until_abs_row = rt
                                                     .active_cmd
@@ -9019,16 +4911,28 @@ impl UnifiedPtyManager {
                                                     rt.active_cmd.cmd_start_vp_col + 1,
                                                 )
                                             };
-                                            rt.alt_screen_buf = format!(
-                                                "\x1b[2J\x1b[{};{}H{}",
-                                                start_r, start_c, rt.cmd_raw_since_start
-                                            );
+                                            if is_fullscreen_tui && drew_fullscreen_frame {
+                                                rt.alt_screen_buf = rt.vt.render_viewport_ansi();
+                                            } else {
+                                                let seed_body = if is_fullscreen_tui {
+                                                    slice_from_fullscreen_redraw(&rt.cmd_raw_since_start)
+                                                        .unwrap_or(&rt.cmd_raw_since_start)
+                                                } else {
+                                                    &rt.cmd_raw_since_start
+                                                };
+                                                rt.alt_screen_buf = format!(
+                                                    "\x1b[2J\x1b[{};{}H{}",
+                                                    start_r, start_c, seed_body
+                                                );
+                                            }
                                             rt.alt_screen_seq = 1;
                                             let seed = rt.alt_screen_buf.clone();
                                             emit_alt_transitions.push((
                                                 true,
                                                 "native",
                                                 false,
+                                                is_fullscreen_tui,
+                                                rt.canvas_epoch,
                                                 Some(seed),
                                             ));
                                             state_event = Some(rt.state_snapshot(&sid_reader));
@@ -9167,7 +5071,7 @@ impl UnifiedPtyManager {
                                 }
                             });
                         }
-                        for (active, mode, allow_hook_inject, initial_data) in emit_alt_transitions {
+                        for (active, mode, allow_hook_inject, is_fullscreen_tui, canvas_epoch, initial_data) in emit_alt_transitions {
                             let _ = app_reader.emit(
                                 "unified-pty-alt-screen",
                                 UnifiedAltScreenEvent {
@@ -9175,6 +5079,8 @@ impl UnifiedPtyManager {
                                     active,
                                     mode: mode.to_string(),
                                     allow_hook_inject,
+                                    is_fullscreen_tui,
+                                    canvas_epoch,
                                     initial_data,
                                 },
                             );
@@ -9355,7 +5261,11 @@ impl UnifiedPtyManager {
         let ps_pre_clear = (open_native_canvas || consume_ps_clear)
             && !silent_internal
             && shell_kind == ShellKind::PowerShell;
-        let effective_exec = if open_native_canvas && !silent_internal && shell_kind != ShellKind::PowerShell {
+        let effective_exec = if open_native_canvas
+            && !silent_internal
+            && shell_kind != ShellKind::PowerShell
+            && !shell_kind.is_native_osc133()
+        {
             format!("printf '\\033[2J\\033[3J\\033[H'; {}", exec_command)
         } else {
             exec_command.to_string()
@@ -9378,6 +5288,7 @@ impl UnifiedPtyManager {
             let cur_vp_col = rt.vt.cursor_col;
             let pending_nest_nonce_is_some = pending_nest_nonce.is_some();
             rt.pending_nest_nonce = pending_nest_nonce;
+            rt.nested_osc133_saw_prompt_start = false;
             if !silent_internal {
                 rt.repl = None;
                 rt.idle_async_burst_id = None;
@@ -9412,6 +5323,7 @@ impl UnifiedPtyManager {
                 entered_alt_screen: false,
                 promoted_primary_tui: false,
                 promoted_fullscreen_tui: false,
+                fullscreen_tui_drew_frame: false,
                 promoted_repl: false,
                 saw_app_cursor_keys: false,
                 saw_bracketed_paste: false,
@@ -9467,13 +5379,25 @@ impl UnifiedPtyManager {
             }
         }
 
-        let wire = build_wire_command(
-            shell_kind,
-            &effective_exec,
-            if is_rewritten { Some(display_command) } else { None },
-            silent_internal,
-            ps_pre_clear,
-        );
+        let wire = {
+            let bracketed = {
+                let rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.vt.mode_bracketed_paste
+            };
+            if shell_kind.is_native_osc133() && bracketed && effective_exec.contains('\n') {
+                let normalized = effective_exec.replace("\r\n", "\n").replace('\r', "\n");
+                let trimmed = normalized.trim_end_matches('\n');
+                format!("\x1b[200~{}\x1b[201~\r", trimmed)
+            } else {
+                build_wire_command(
+                    shell_kind,
+                    &effective_exec,
+                    if is_rewritten { Some(display_command) } else { None },
+                    silent_internal,
+                    ps_pre_clear,
+                )
+            }
+        };
         if let Err(e) = sess.write_raw(wire.as_bytes()) {
             let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.active_cmd.phase = ActiveCmdPhase::Idle;
@@ -9510,6 +5434,7 @@ impl UnifiedPtyManager {
                         } else {
                             rt.pending_native_canvas = None;
                             rt.in_native_canvas = true;
+                            rt.canvas_epoch = next_canvas_epoch();
                             rt.active_cmd.used_interactive_canvas = true;
                             rt.active_cmd.promoted_repl = true;
                             rt.alt_screen_seq = if rt.alt_screen_buf.is_empty() { 0 } else { 1 };
@@ -9518,6 +5443,7 @@ impl UnifiedPtyManager {
                             } else {
                                 Some(rt.alt_screen_buf.clone())
                             };
+                            let epoch = rt.canvas_epoch;
                             let st = rt.state_snapshot(session_id);
                             drop(rt);
                             let _ = app.emit(
@@ -9527,6 +5453,8 @@ impl UnifiedPtyManager {
                                     active: true,
                                     mode: "native".to_string(),
                                     allow_hook_inject: pending.allow_hook_inject,
+                                    is_fullscreen_tui: false,
+                                    canvas_epoch: epoch,
                                     initial_data: seed,
                                 },
                             );
@@ -9549,12 +5477,21 @@ impl UnifiedPtyManager {
                 && rt.repl.is_none()
                 && last_flush.elapsed() >= Duration::from_millis(80)
             {
+                let idle_ms = rt.active_cmd.last_output_at.elapsed().as_millis();
+                // While high-throughput output is actively arriving (`idle_ms < 200`), the reader
+                // thread already emits throttled `unified-pty-stream` snapshots every 25ms. Skip
+                // redundant full-grid extraction here unless waiting-state or hook-timeout checks apply.
+                if idle_ms < 200
+                    && rt.active_cmd.hook_injected_at.is_none()
+                    && rt.active_cmd.waiting_for_input == last_emitted_waiting
+                {
+                    last_flush = Instant::now();
+                } else {
                 let nonces = rt.all_nonces();
                 let live_lines = rt
                     .vt
                     .extract_logical_lines_since(rt.active_cmd.output_start_abs_row);
                 let (live_out, active_line) = build_clean_output(&live_lines, &nonces, false);
-                let idle_ms = rt.active_cmd.last_output_at.elapsed().as_millis();
 
                 // Runtime Hook READY timeout (no base64 / exotic shell): fall back to prompt segmentation
                 if let Some(at) = rt.active_cmd.hook_injected_at {
@@ -9697,6 +5634,7 @@ impl UnifiedPtyManager {
                     continue;
                 }
                 last_flush = Instant::now();
+                }
             }
 
             let (guard, _) = sess
@@ -9717,7 +5655,7 @@ impl UnifiedPtyManager {
                 .cloned()
                 .ok_or_else(|| format!("Unified PTY session {} not found", session_id))?
         };
-        let (initial_data, state_ev, repl_ev, allow_hook_inject) = {
+        let (initial_data, state_ev, repl_ev, allow_hook_inject, is_fullscreen_tui, canvas_epoch) = {
             let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if !rt.alive {
                 return Err("Unified PTY session is no longer alive".to_string());
@@ -9774,7 +5712,10 @@ impl UnifiedPtyManager {
                 None
             };
             let allow_hook = !repl_active;
-            (seed, rt.state_snapshot(session_id), repl_ev, allow_hook)
+            rt.canvas_epoch = next_canvas_epoch();
+            let epoch = rt.canvas_epoch;
+            let is_fs = rt.active_cmd.promoted_fullscreen_tui;
+            (seed, rt.state_snapshot(session_id), repl_ev, allow_hook, is_fs, epoch)
         };
         sess.apply_pending_pty_resize();
         let _ = app.emit(
@@ -9784,6 +5725,8 @@ impl UnifiedPtyManager {
                 active: true,
                 mode: "native".to_string(),
                 allow_hook_inject,
+                is_fullscreen_tui,
+                canvas_epoch,
                 initial_data,
             },
         );
@@ -9814,6 +5757,7 @@ impl UnifiedPtyManager {
             rt.in_conpty_repaint_burst = false;
             rt.in_native_canvas = false;
             rt.vt.in_alt_screen = false;
+            rt.canvas_epoch = next_canvas_epoch();
             rt.alt_screen_buf.clear();
             rt.alt_screen_seq = 0;
 
@@ -10009,6 +5953,9 @@ impl UnifiedPtyManager {
             ShellKind::Bash | ShellKind::Sh => {
                 "tail -n 150 \"${HISTFILE:-$HOME/.bash_history}\" 2>/dev/null"
             }
+            ShellKind::Fish => "history --max=150 2>/dev/null",
+            ShellKind::Nushell => "history | last 150 | get command | str join (char nl)",
+            ShellKind::OscNative => return Ok(Vec::new()),
         };
 
         let res = self.run_single_attempt(
@@ -10121,6 +6068,11 @@ fn slice_from_fullscreen_redraw(chunk: &str) -> Option<&str> {
         "\x1b[2J\x1b[1;1H",
         "\x1b[H\x1b[J",
         "\x1b[1;1H\x1b[J",
+        "\x1b[H\x1b[0J",
+        "\x1b[1;1H\x1b[0J",
+        // Standalone `CSI 2J` catches ConPTY / `top` sequences that place `\x1b[m` or `\x1b[?25l`
+        // between `CSI 2J` and `CSI H` (e.g. `\x1b[2J\x1b[m\x1b[H`) without ever matching delta `\x1b[H`.
+        "\x1b[2J",
     ];
     let mut best: Option<usize> = None;
     for pat in &patterns {
@@ -10246,25 +6198,36 @@ fn build_wire_command(
                     format!("{}\r", trimmed)
                 }
             } else {
-                // Multi-line compound script: decode & dot-source via temp file in current shell so
-                // `PS0` fires ONCE, `PROMPT_COMMAND` fires ONCE, and variables/CWD/read persist cleanly!
+                // Multi-line compound script: decode & dot-source via `$TMPDIR`/`/tmp` temp file in current shell
+                // so `PS0` fires ONCE, `PROMPT_COMMAND` fires ONCE, and variables/CWD/read persist cleanly;
+                // falls back automatically to pure in-memory `eval` on read-only `/tmp` containers (e.g. K8s).
                 let b64 = base64::engine::general_purpose::STANDARD.encode(trimmed.as_bytes());
                 format!(
-                    " __ait_mf=\"/tmp/.ait_ml_$$.sh\"; printf '%s' '{}' | base64 -d > \"$__ait_mf\"; . \"$__ait_mf\"; __ait_mrc=$?; rm -f \"$__ait_mf\" 2>/dev/null; (exit $__ait_mrc)\r",
+                    " __ait_b='{}'; __ait_mf=\"${{TMPDIR:-/tmp}}/.ait_ml_$$.sh\"; if (umask 077; printf '%s' \"$__ait_b\" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null) > \"$__ait_mf\") 2>/dev/null && [ -s \"$__ait_mf\" ]; then . \"$__ait_mf\"; __ait_mrc=$?; elif __ait_ms=\"$(printf '%s' \"$__ait_b\" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))\" && [ -n \"$__ait_ms\" ]; then eval \"$__ait_ms\"; __ait_mrc=$?; else __ait_mrc=127; fi; rm -f \"$__ait_mf\" 2>/dev/null; unset __ait_b __ait_ms; (exit $__ait_mrc)\r",
                     b64
                 )
             }
         }
         ShellKind::Sh => {
-            if !trimmed.contains('\n') {
+            let trimmed_ws = trimmed.trim_end();
+            // In POSIX `sh`/`ksh`/`dash`, wrapping `cmd` inline as `__ait_c; <cmd>; __ait_emit_d`
+            // fails if `<cmd>` ends with `&` (`&;` syntax error) or contains `#` (comments out `; __ait_emit_d`).
+            let needs_file_wrap = trimmed.contains('\n')
+                || trimmed.contains('#')
+                || (trimmed_ws.ends_with('&') && !trimmed_ws.ends_with("&&"));
+            if !needs_file_wrap {
                 format!("__ait_c; {}; __ait_emit_d\r", trimmed)
             } else {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(trimmed.as_bytes());
                 format!(
-                    "__ait_c; __ait_mf=\"/tmp/.ait_ml_$$.sh\"; printf '%s' '{}' | base64 -d > \"$__ait_mf\"; . \"$__ait_mf\"; __ait_mrc=$?; rm -f \"$__ait_mf\" 2>/dev/null; (exit $__ait_mrc); __ait_emit_d\r",
+                    "__ait_c; __ait_b='{}'; __ait_mf=\"${{TMPDIR:-/tmp}}/.ait_ml_$$.sh\"; if (umask 077; printf '%s' \"$__ait_b\" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null) > \"$__ait_mf\") 2>/dev/null && [ -s \"$__ait_mf\" ]; then . \"$__ait_mf\"; __ait_mrc=$?; elif __ait_ms=\"$(printf '%s' \"$__ait_b\" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))\" && [ -n \"$__ait_ms\" ]; then eval \"$__ait_ms\"; __ait_mrc=$?; else __ait_mrc=127; fi; rm -f \"$__ait_mf\" 2>/dev/null; unset __ait_b __ait_ms; (exit $__ait_mrc); __ait_emit_d\r",
                     b64
                 )
             }
+        }
+        ShellKind::Fish | ShellKind::Nushell | ShellKind::OscNative => {
+            // Native OSC 133 shells emit `133;C`/`133;D` directly without POSIX wrappers.
+            format!("{}\r", trimmed)
         }
     }
 }
@@ -10316,11 +6279,6 @@ fn build_unified_ssh_args_and_envs(
         None => host.to_string(),
     };
 
-    #[cfg(target_os = "windows")]
-    let null_host = "NUL";
-    #[cfg(not(target_os = "windows"))]
-    let null_host = "/dev/null";
-
     let mut envs: Vec<(String, String)> = vec![
         ("TERM".into(), "xterm-256color".into()),
         ("COLORTERM".into(), "truecolor".into()),
@@ -10331,10 +6289,9 @@ fn build_unified_ssh_args_and_envs(
         "-tt".into(),
         "-p".into(),
         port.to_string(),
-        "-o".into(),
-        "StrictHostKeyChecking=no".into(),
-        "-o".into(),
-        format!("UserKnownHostsFile={}", null_host),
+    ];
+    args.extend(remote::get_ssh_host_key_args());
+    args.extend([
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-o".into(),
@@ -10343,8 +6300,6 @@ fn build_unified_ssh_args_and_envs(
         "ServerAliveInterval=15".into(),
         "-o".into(),
         "GSSAPIAuthentication=no".into(),
-        "-o".into(),
-        "AddressFamily=inet".into(),
         "-o".into(),
         "NumberOfPasswordPrompts=1".into(),
         "-o".into(),
@@ -10357,7 +6312,7 @@ fn build_unified_ssh_args_and_envs(
         "CanonicalizeHostname=no".into(),
         "-o".into(),
         "CheckHostIP=no".into(),
-    ];
+    ]);
 
     for arg in remote::get_ssh_algorithm_args(resolved.ssh_algorithms.as_deref()) {
         args.push(arg);
@@ -10427,6 +6382,7 @@ fn build_unified_ssh_args_and_envs(
             remote::create_ssh_askpass_dir_with_otp(pass, otp_code.as_deref(), "upty")
         {
             envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
+            envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
             envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
             if resolved_x11_display.is_none() {
                 envs.push(("DISPLAY".into(), "1".into()));
@@ -10438,6 +6394,7 @@ fn build_unified_ssh_args_and_envs(
             remote::create_ssh_askpass_dir_with_otp("", otp_code.as_deref(), "upty_otp")
         {
             envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
+            envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
             envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
             if resolved_x11_display.is_none() {
                 envs.push(("DISPLAY".into(), "1".into()));
@@ -10461,6 +6418,7 @@ fn build_unified_ssh_args_and_envs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::bootstrap::build_posix_hook_script;
 
     #[test]
     fn parses_protocol_frames_with_cjk_base64_cwd() {
@@ -11562,6 +7520,7 @@ mod tests {
             os_kernel: "5.14".to_string(),
             prompt: "[root@ks ~]#".to_string(),
             is_local: false,
+            native_osc133: false,
             last_c_seq: 1,
             last_d_seq: 1,
         }];
@@ -11819,6 +7778,537 @@ mod tests {
         assert!(looks_like_interactive_login_menu(
             "Please Select (1)正式區:topprd (2)測試區:toptst (3)標準區:topstd (4)Patch:toppth *)Exit [1]:"
         ));
+    }
+
+    #[test]
+    fn round1_pty_hardening_wire_cmd_flood_and_utf8_carry() {
+        // 1. macOS/BSD base64 compatibility + `umask 077` on multi-line Bash/Zsh and Sh commands
+        let bash_ml = build_wire_command(ShellKind::Bash, "echo a\necho b", None, false, false);
+        assert!(bash_ml.contains("umask 077"));
+        assert!(bash_ml.contains("base64 -d 2>/dev/null || base64 -D 2>/dev/null"));
+
+        // 2. POSIX `Sh` trailing `&` and inline `# comment` wrap safely via temp file (no `&;` syntax
+        // error and no swallowed `; __ait_emit_d` hang), while normal single-line commands stay fast.
+        let sh_fast = build_wire_command(ShellKind::Sh, "echo ok && pwd", None, false, false);
+        assert_eq!(sh_fast, "__ait_c; echo ok && pwd; __ait_emit_d\r");
+
+        let sh_bg = build_wire_command(ShellKind::Sh, "sleep 0.1 &", None, false, false);
+        assert!(sh_bg.contains("umask 077") && sh_bg.contains("__ait_emit_d"));
+
+        let sh_comment = build_wire_command(ShellKind::Sh, "echo hi # trailing comment", None, false, false);
+        assert!(sh_comment.contains("umask 077") && sh_comment.contains("__ait_emit_d"));
+
+        // Execute the generated `Sh` wire command with `# comment` in real POSIX `sh` when available
+        let sh_bin = ["/bin/sh", r"C:\Program Files\Git\bin\sh.exe"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+        if let Some(sh_bin) = sh_bin {
+            let wire_no_cr = sh_comment.trim_end_matches('\r');
+            let test_script = format!(
+                "__ait_c(){{ echo MARK_C; }}; __ait_emit_d(){{ echo MARK_D_$?; }}; {}",
+                wire_no_cr
+            );
+            let out = std::process::Command::new(sh_bin)
+                .arg("-c")
+                .arg(&test_script)
+                .output()
+                .expect("run Sh wire command with comment");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("MARK_C") && stdout.contains("hi") && stdout.contains("MARK_D_0"),
+                "Sh wire command with # comment failed: status={:?}, stdout={:?}, stderr={:?}",
+                out.status,
+                stdout,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // 3. High-throughput VecDeque scrollback flood: 15,000 lines (> 2.5x VT_MAX_SCROLLBACK)
+        let mut vt = VtGrid::new(80, 24);
+        let mut payload = String::with_capacity(15_000 * 16);
+        for i in 0..15_000 {
+            use std::fmt::Write as _;
+            let _ = writeln!(payload, "line-{:05}", i);
+        }
+        vt.feed(&payload);
+        assert_eq!(vt.scrollback.len(), VT_MAX_SCROLLBACK);
+        assert!(vt.dropped_scrollback > 8_000);
+        let tail_start = vt.abs_cursor_row().saturating_sub(5);
+        let tail = vt.extract_logical_lines_since(tail_start);
+        assert!(tail.iter().any(|l| l.plain.contains("line-14999")));
+
+        // 4. UTF-8 8KB boundary carry preserves split CJK char EVEN after an earlier invalid byte
+        let mut bytes = vec![b'A', 0xFF, b'B'];
+        let cjk = "中".as_bytes(); // 3 bytes: E4 B8 AD
+        bytes.extend_from_slice(&cjk[..2]); // incomplete trailing 2 bytes
+        let prefix = crate::pty::utf8_complete_prefix_len(&bytes);
+        assert_eq!(prefix, 3, "must hold back incomplete trailing CJK bytes even with prior invalid byte");
+    }
+
+    #[test]
+    fn round2_fullscreen_tui_shell_hooks_and_quote_tokenizer() {
+        // 1. Quote-preserving tokenizer keeps paths & env values containing spaces intact
+        let ssh_words = split_shell_words_preserving_quotes(
+            r#"ssh -i "/my keys/id_ed25519" -o 'ProxyCommand=nc %h %p' root@10.0.2.200"#,
+        );
+        assert_eq!(
+            ssh_words,
+            vec![
+                "ssh",
+                "-i",
+                "\"/my keys/id_ed25519\"",
+                "-o",
+                "'ProxyCommand=nc %h %p'",
+                "root@10.0.2.200",
+            ]
+        );
+        match classify_and_rewrite_command(
+            r#"ssh -i "/my keys/id_ed25519" root@10.0.2.200"#,
+            ShellKind::Bash,
+            "r2ssh",
+            100,
+            30,
+        ) {
+            LauncherPlan::HookedNested { rewritten, .. } => {
+                assert!(
+                    rewritten.contains("\"/my keys/id_ed25519\""),
+                    "rewritten ssh command must preserve quoted key path: {}",
+                    rewritten
+                );
+            }
+            other => panic!("expected HookedNested for quoted ssh key, got {:?}", other),
+        }
+        match classify_and_rewrite_command(
+            r#"docker exec -it -e "FOO=hello world" app_ctr bash"#,
+            ShellKind::Bash,
+            "r2doc",
+            100,
+            30,
+        ) {
+            LauncherPlan::HookedNested { rewritten, .. } => {
+                assert!(
+                    rewritten.contains("\"FOO=hello world\""),
+                    "rewritten docker exec must preserve quoted env arg: {}",
+                    rewritten
+                );
+            }
+            other => panic!("expected HookedNested for docker exec with quoted env, got {:?}", other),
+        }
+
+        // 2. Multilingual launcher rejection detector catches zh_CN / ja_JP / en_US errors
+        assert!(looks_like_launcher_exec_rejection("su: 权限不够"));
+        assert!(looks_like_launcher_exec_rejection("sudo: 不允许执行该命令"));
+        assert!(looks_like_launcher_exec_rejection("ssh: 无效选项 -- t"));
+        assert!(looks_like_launcher_exec_rejection("su: 不正なオプション -- c"));
+        assert!(looks_like_launcher_exec_rejection("docker: unrecognized option '--bad'"));
+        assert!(!looks_like_launcher_exec_rejection("Last login: Sat Dec 5 2026"));
+
+        // 3. Nested loader length budget stays compact (< 2400 bytes for standard, < 2600 bytes with /etc/profile)
+        let nested_loader = build_nested_posix_loader_cmd("r2nest01", 100, 30, false);
+        assert!(
+            nested_loader.len() < 2400,
+            "nested loader exceeded 2400 byte budget: {} bytes",
+            nested_loader.len()
+        );
+        let nested_profile_loader = build_nested_posix_loader_cmd("r2nest01", 100, 30, true);
+        assert!(
+            nested_profile_loader.len() < 2600,
+            "nested profile loader exceeded 2600 byte budget: {} bytes",
+            nested_profile_loader.len()
+        );
+
+        // 4. Full POSIX hook preserves Zsh precmd_functions / preexec_functions & chains Bash PROMPT_COMMAND
+        let full_hook = build_posix_hook_script("r2hook01", false, false, true);
+        assert!(
+            full_hook.contains("${precmd_functions:#__ait_emit_d}"),
+            "Zsh hook must preserve existing precmd_functions"
+        );
+        assert!(
+            full_hook.contains("${preexec_functions:#__ait_c}"),
+            "Zsh hook must preserve existing preexec_functions"
+        );
+        assert!(full_hook.contains("_apc="), "Bash hook must save pre-existing PROMPT_COMMAND");
+
+        // 5. Real Bash execution test: verify pre-existing PROMPT_COMMAND runs AND exit code `$?` is intact
+        let bash_candidates = [
+            "C:\\Program Files\\Git\\bin\\bash.exe",
+            "/bin/bash",
+            "/usr/bin/bash",
+        ];
+        if let Some(bash_bin) = bash_candidates.iter().find(|p| std::path::Path::new(p).exists()) {
+            let syntax_out = std::process::Command::new(bash_bin)
+                .args(["-n", "-c", &full_hook])
+                .output()
+                .expect("bash -n on full hook");
+            assert!(
+                syntax_out.status.success(),
+                "bash -n failed on full POSIX hook: {}",
+                String::from_utf8_lossy(&syntax_out.stderr)
+            );
+
+            // Simulate a Starship/direnv user who already set PROMPT_COMMAND before AITerminal loads its hook:
+            // call __ait_emit_d once for READY boot, then run `false` and call __ait_emit_d for D_1.
+            let chain_test = format!(
+                "AIT_CHAIN_COUNT=0\nPROMPT_COMMAND='AIT_CHAIN_COUNT=$((AIT_CHAIN_COUNT+1)); printf \"CHAIN=%s\\n\" \"$AIT_CHAIN_COUNT\"'\n{}\n__ait_emit_d\nfalse\n__ait_emit_d\n",
+                full_hook
+            );
+            let out = std::process::Command::new(bash_bin)
+                .args(["-c", &chain_test])
+                .output()
+                .expect("run Bash PROMPT_COMMAND chaining test");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success()
+                    && stdout.contains("CHAIN=1")
+                    && stdout.contains("CHAIN=2")
+                    && stdout.contains("__AITM_r2hook01_READY_")
+                    && stdout.contains("__AITM_r2hook01_D_1|"),
+                "Bash PROMPT_COMMAND chaining or exit-code capture failed: status={:?}, stdout={:?}, stderr={:?}",
+                out.status,
+                stdout,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn round3_readonly_tmp_canvas_epoch_and_vt_fuzz() {
+        // 1. Monotonic global canvas_epoch never goes backwards across transitions/reconnects
+        let e1 = next_canvas_epoch();
+        let e2 = next_canvas_epoch();
+        let e3 = next_canvas_epoch();
+        assert!(e1 < e2 && e2 < e3, "canvas_epoch must strictly increase: {} {} {}", e1, e2, e3);
+
+        // 2. Zsh hook enables INTERACTIVE_COMMENTS so standalone `# comment` lines never error in Zsh
+        let zsh_hook = build_posix_hook_script("r3zsh01", false, false, true);
+        assert!(
+            zsh_hook.contains("INTERACTIVE_COMMENTS"),
+            "Zsh hook must enable INTERACTIVE_COMMENTS"
+        );
+
+        // 3. Read-only / non-existent TMPDIR falls back seamlessly to pure in-memory `eval` in real Bash & Sh
+        let bash_candidates = [
+            "C:\\Program Files\\Git\\bin\\bash.exe",
+            "/bin/bash",
+            "/usr/bin/bash",
+        ];
+        if let Some(bash_bin) = bash_candidates.iter().find(|p| std::path::Path::new(p).exists()) {
+            let multi_script = "# comment line\nX=hello_ro\necho \"VAL=$X\"\n(exit 42)";
+            let wire_bash = build_wire_command(ShellKind::Bash, multi_script, None, false, false);
+            let test_bash = format!(
+                "TMPDIR=/nonexistent_ro_dir_ait_test_999\n{}\necho \"RC=$?\"\n",
+                wire_bash.trim_end_matches('\r')
+            );
+            let out_bash = std::process::Command::new(bash_bin)
+                .args(["-c", &test_bash])
+                .output()
+                .expect("run Bash read-only TMPDIR fallback test");
+            let stdout_bash = String::from_utf8_lossy(&out_bash.stdout);
+            assert!(
+                out_bash.status.success()
+                    && stdout_bash.contains("VAL=hello_ro")
+                    && stdout_bash.contains("RC=42"),
+                "Bash read-only TMPDIR fallback failed: status={:?}, stdout={:?}, stderr={:?}",
+                out_bash.status,
+                stdout_bash,
+                String::from_utf8_lossy(&out_bash.stderr)
+            );
+
+            let wire_sh = build_wire_command(ShellKind::Sh, multi_script, None, false, false);
+            let test_sh = format!(
+                "__ait_c(){{ echo MARK_C; }}\n__ait_emit_d(){{ echo \"MARK_D_$?\"; }}\nTMPDIR=/nonexistent_ro_dir_ait_test_999\n{}\n",
+                wire_sh.trim_end_matches('\r')
+            );
+            let out_sh = std::process::Command::new(bash_bin)
+                .args(["-c", &test_sh])
+                .output()
+                .expect("run Sh read-only TMPDIR fallback test");
+            let stdout_sh = String::from_utf8_lossy(&out_sh.stdout);
+            assert!(
+                out_sh.status.success()
+                    && stdout_sh.contains("MARK_C")
+                    && stdout_sh.contains("VAL=hello_ro")
+                    && stdout_sh.contains("MARK_D_42"),
+                "Sh read-only TMPDIR fallback failed: status={:?}, stdout={:?}, stderr={:?}",
+                out_sh.status,
+                stdout_sh,
+                String::from_utf8_lossy(&out_sh.stderr)
+            );
+        }
+
+        // 4. Deterministic VT100 random-chunk fragmentation fuzz test:
+        //    Verify VtGrid produces identical logical output, CWD OSC-7, OSC-133, and alt-screen
+        //    transitions regardless of arbitrary TCP/PTY split boundaries across 32 pseudo-random schedules.
+        let sample_stream = concat!(
+            "\x1b]133;A\x07\x1b]7;file://host/var/log/app\x07",
+            "\x1b[38;2;56;189;248m[root@ks /var/log/app]# \x1b[0m",
+            "echo 中文测试 & progress\r\n",
+            "\x1b]133;C\x07",
+            "Downloading 10%\rDownloading 50%\rDownloading 100% 完成\r\n",
+            "\x1b[?1049h\x1b[2J\x1b[1;1HALT SCREEN FRAME\x1b[?1049l",
+            "\x1b[1;32mOK: 多字节宽字符表格对齐检查\x1b[0m\r\n",
+            "\x1b]133;D;0\x07",
+            "__AITM_fuzznonce_D_0|L3Zhci9sb2cvYXBw|a3M=|cm9vdA==|1|__\r\n"
+        );
+        let mut baseline_vt = VtGrid::new(80, 24);
+        let baseline_res = baseline_vt.feed(sample_stream);
+        let baseline_lines: Vec<String> = baseline_vt
+            .extract_logical_lines_since(0)
+            .into_iter()
+            .map(|l| l.plain)
+            .collect();
+        assert_eq!(baseline_res.alt_screen_transitions, vec![true, false]);
+        assert!(!baseline_vt.in_alt_screen);
+
+        let chars: Vec<char> = sample_stream.chars().collect();
+        for seed in 1u64..=32u64 {
+            let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut vt = VtGrid::new(80, 24);
+            let mut alt_events = Vec::new();
+            let mut osc_events = Vec::new();
+            let mut pos = 0usize;
+            while pos < chars.len() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let step = ((state >> 33) as usize % 11) + 1;
+                let end = (pos + step).min(chars.len());
+                let piece: String = chars[pos..end].iter().collect();
+                let res = vt.feed(&piece);
+                alt_events.extend(res.alt_screen_transitions);
+                osc_events.extend(res.osc_signals);
+                pos = end;
+            }
+            let lines: Vec<String> = vt
+                .extract_logical_lines_since(0)
+                .into_iter()
+                .map(|l| l.plain)
+                .collect();
+            assert_eq!(lines, baseline_lines, "VT fragmentation mismatch on seed {}", seed);
+            assert_eq!(alt_events, baseline_res.alt_screen_transitions, "Alt-screen mismatch on seed {}", seed);
+            assert_eq!(osc_events.len(), baseline_res.osc_signals.len(), "OSC signal count mismatch on seed {}", seed);
+            assert!(!vt.in_alt_screen);
+        }
+
+        // 5. OSC 7 CWD normalization handles POSIX paths, Windows `/C:/...` file URIs, and rejects blanks
+        assert_eq!(normalize_osc7_cwd("/var/log/app"), Some("/var/log/app".to_string()));
+        assert_eq!(normalize_osc7_cwd("/C:/Users/ops/project"), Some("C:/Users/ops/project".to_string()));
+        assert_eq!(normalize_osc7_cwd("   "), None);
+
+        // 6. Fullscreen redraw slicer matches ConPTY split `CSI 2J CSI m CSI H` and never matches delta `CSI H`
+        assert_eq!(
+            slice_from_fullscreen_redraw("stale\x1b[2J\x1b[m\x1b[Htop - 08:30:19"),
+            Some("\x1b[2J\x1b[m\x1b[Htop - 08:30:19")
+        );
+        assert_eq!(
+            slice_from_fullscreen_redraw("stale\x1b[H\x1b[0Jtop - 08:30:19"),
+            Some("\x1b[H\x1b[0Jtop - 08:30:19")
+        );
+        assert_eq!(
+            slice_from_fullscreen_redraw("\x1b[?25l\x1b[Htop - 08:30:19"),
+            None
+        );
+    }
+
+    fn make_test_runtime(kind: ShellKind, native_osc133: bool) -> SessionRuntime {
+        SessionRuntime {
+            vt: VtGrid::new(80, 24),
+            alive: true,
+            ready_info: Some(UnifiedSessionInfo {
+                session_id: "sess-osc".into(),
+                cwd: "/home/dev".into(),
+                hostname: "fishbox".into(),
+                user: "dev".into(),
+                os_name: "Linux".into(),
+                os_kernel: "6.8".into(),
+                welcome_banner: String::new(),
+                shell_kind: kind.as_str().into(),
+                is_switch: false,
+                prompt: "dev@fishbox ~>".into(),
+            }),
+            boot_error: None,
+            detected_switch: false,
+            root_hook_pending: false,
+            auto_hook_after_menu: false,
+            login_menu_submitted: false,
+            auto_hook_gen: 0,
+            hook_inject_in_progress: false,
+            pre_hook_prompt_hint: String::new(),
+            conpty_cursor: ConptyCursor::default(),
+            idle_async_start_abs_row: 0,
+            idle_async_committed_end_row: 0,
+            idle_async_burst_id: None,
+            idle_async_last_emitted: String::new(),
+            idle_async_last_at: Instant::now() - Duration::from_secs(10),
+            idle_async_seq: 0,
+            cwd: "/home/dev".into(),
+            hostname: "fishbox".into(),
+            user: "dev".into(),
+            os_name: "Linux".into(),
+            os_kernel: "6.8".into(),
+            prompt: "dev@fishbox ~>".into(),
+            shell_kind: kind,
+            shell_stack: vec![ShellFrame {
+                nonce: "deadbeef".into(),
+                shell_kind: kind,
+                cwd: "/home/dev".into(),
+                hostname: "fishbox".into(),
+                user: "dev".into(),
+                os_name: "Linux".into(),
+                os_kernel: "6.8".into(),
+                prompt: "dev@fishbox ~>".into(),
+                is_local: false,
+                native_osc133,
+                last_c_seq: 0,
+                last_d_seq: 0,
+            }],
+            pending_nest_nonce: None,
+            in_native_canvas: false,
+            pending_native_canvas: None,
+            active_cmd: ActiveCommandState::default(),
+            last_marker_scan_row: 0,
+            pre_ready_plain: String::new(),
+            alt_screen_buf: String::new(),
+            alt_screen_seq: 0,
+            canvas_epoch: 0,
+            cmd_raw_since_start: String::new(),
+            last_resize_at: Instant::now() - Duration::from_secs(10),
+            drop_repl_resize_until: None,
+            in_conpty_repaint_burst: false,
+            pending_pty_resize: None,
+            needs_ps_pre_clear: false,
+            needs_win_console_reset: false,
+            needs_win_input_flush: false,
+            repl: None,
+            saw_native_osc133_prompt: native_osc133,
+            saw_native_osc133_prompt_end: native_osc133,
+            native_osc133_prompt_hint: "dev@fishbox ~>".into(),
+            nested_osc133_saw_prompt_start: false,
+        }
+    }
+
+    #[test]
+    fn osc133_full_lifecycle_coalesced_and_partial_line_nonzero_exit() {
+        let mut rt = make_test_runtime(ShellKind::Fish, true);
+        // Initial prompt on row 0
+        let boot = rt.vt.feed("\x1b]133;A\x07dev@fishbox ~> \x1b]133;B\x07");
+        rt.process_native_osc133_events("sess-osc", &boot.osc_events, false, false);
+        assert_eq!(rt.prompt, "dev@fishbox ~>");
+
+        // 1. Coalesced single chunk: command echo + 133;C + colored stdout + OSC 7 + 133;D;0 + next prompt
+        rt.active_cmd.phase = ActiveCmdPhase::PendingStart;
+        rt.active_cmd.raw_command = "cd /var/log; ls".into();
+        rt.active_cmd.sent_abs_row = rt.vt.abs_cursor_row();
+        let coalesced = "cd /var/log; ls\r\n\x1b]133;C\x07\x1b[32msyslog\x1b[0m\r\nauth.log\r\n\x1b]7;file://fishbox/var/log\x07\x1b]133;D;0\x07\x1b]133;A\x07dev@fishbox /var/log> \x1b]133;B\x07";
+        let feed = rt.vt.feed(coalesced);
+        for sig in &feed.osc_signals {
+            if let OscNativeSignal::Cwd(c) = sig {
+                if let Some(norm) = normalize_osc7_cwd(c) {
+                    rt.cwd = norm.clone();
+                    rt.shell_stack[0].cwd = norm;
+                }
+            }
+        }
+        let outcome = rt.process_native_osc133_events("sess-osc", &feed.osc_events, false, false);
+        assert!(outcome.notify_waiters);
+        assert_eq!(rt.active_cmd.phase, ActiveCmdPhase::Idle);
+        let res = rt.active_cmd.completed.take().expect("command completed");
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.cwd.as_deref(), Some("/var/log"));
+        let plain_out = strip_ansi_simple(&res.stdout);
+        assert_eq!(plain_out, "syslog\nauth.log");
+        assert!(!plain_out.contains("dev@fishbox"), "next prompt must not leak into stdout");
+        assert_eq!(rt.prompt, "dev@fishbox /var/log>");
+
+        // 2. Partial line without trailing newline (`printf "bad"`) overwritten by fish `⏎` + non-zero exit 42
+        rt.active_cmd.phase = ActiveCmdPhase::PendingStart;
+        rt.active_cmd.raw_command = "printf bad; return 42".into();
+        rt.active_cmd.sent_abs_row = rt.vt.abs_cursor_row();
+        let partial = "printf bad; return 42\r\n\x1b]133;C\x07bad\x1b]133;D;42\x07⏎\r\n\x1b]133;A\x07dev@fishbox /var/log> \x1b]133;B\x07";
+        let feed2 = rt.vt.feed(partial);
+        rt.process_native_osc133_events("sess-osc", &feed2.osc_events, false, false);
+        let res2 = rt.active_cmd.completed.take().expect("partial command completed");
+        assert_eq!(res2.exit_code, 42);
+        assert_eq!(strip_ansi_simple(&res2.stdout), "bad");
+    }
+
+    #[test]
+    fn osc133_hooked_bash_strictly_ignores_foreign_starship_c_and_d() {
+        let mut rt = make_test_runtime(ShellKind::Bash, false);
+        rt.active_cmd.phase = ActiveCmdPhase::PendingStart;
+        rt.active_cmd.raw_command = "echo hi".into();
+        rt.active_cmd.sent_abs_row = 0;
+
+        let feed = rt.vt.feed("echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07\x1b]133;A\x07❯ \x1b]133;B\x07");
+        rt.process_native_osc133_events("sess-osc", &feed.osc_events, false, false);
+        // Hooked Bash frame MUST stay PendingStart and never complete from foreign Starship OSC 133!
+        assert_eq!(rt.active_cmd.phase, ActiveCmdPhase::PendingStart);
+        assert!(rt.active_cmd.completed.is_none());
+    }
+
+    #[test]
+    fn osc133_nested_fish_pushes_native_frame_cleanly() {
+        let mut rt = make_test_runtime(ShellKind::Bash, false);
+        rt.active_cmd.phase = ActiveCmdPhase::Running;
+        rt.active_cmd.raw_command = "fish".into();
+        rt.active_cmd.output_start_abs_row = 0;
+
+        let feed = rt.vt.feed("Welcome to fish, the friendly interactive shell\r\n\x1b]133;A\x07dev@fishbox ~> \x1b]133;B\x07");
+        let outcome = rt.process_native_osc133_events("sess-osc", &feed.osc_events, false, false);
+        assert!(outcome.notify_waiters);
+        assert_eq!(rt.shell_stack.len(), 2);
+        assert!(rt.shell_stack[1].native_osc133);
+        assert_eq!(rt.shell_stack[1].shell_kind, ShellKind::Fish);
+        assert_eq!(rt.shell_kind, ShellKind::Fish);
+        assert_eq!(rt.active_cmd.phase, ActiveCmdPhase::Idle);
+        let res = rt.active_cmd.completed.take().expect("nested fish launch completed");
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout.contains("Welcome to fish"));
+        assert_eq!(res.nesting_depth, 1);
+    }
+
+    #[test]
+    fn osc133_detection_split_and_wire_command_helpers() {
+        assert_eq!(
+            detect_explicit_osc133_shell_banner("Welcome to fish, the friendly interactive shell\n"),
+            Some(ShellKind::Fish)
+        );
+        assert_eq!(
+            detect_explicit_osc133_shell_banner("Welcome to Nushell 0.99.1 (https://nushell.sh)\n"),
+            Some(ShellKind::Nushell)
+        );
+        assert_eq!(detect_explicit_osc133_shell_banner("Welcome to Ubuntu 24.04\n"), None);
+
+        assert_eq!(
+            looks_like_non_posix_bootstrap_error("fish: Unsupported use of '&&'."),
+            Some(ShellKind::Fish)
+        );
+        assert_eq!(
+            looks_like_non_posix_bootstrap_error("Error: nu::parser::unexpected_eof"),
+            Some(ShellKind::Nushell)
+        );
+
+        assert_eq!(is_osc133_shell_launcher("fish"), Some(ShellKind::Fish));
+        assert_eq!(is_osc133_shell_launcher("sudo /usr/bin/fish -l"), Some(ShellKind::Fish));
+        assert_eq!(is_osc133_shell_launcher("fish -c 'echo hi'"), None);
+        assert_eq!(is_osc133_shell_launcher("nu"), Some(ShellKind::Nushell));
+        assert_eq!(is_osc133_shell_launcher("docker exec -it dev fish"), Some(ShellKind::Fish));
+        assert_eq!(is_osc133_shell_launcher("echo fish"), None);
+
+        let (pre, post) = split_at_osc133_c("ls\r\n\x1b]133;C\x07\x1b[?25ltop").expect("split BEL");
+        assert_eq!(pre, "ls\r\n\x1b]133;C\x07");
+        assert_eq!(post, "\x1b[?25ltop");
+        let (pre2, post2) = split_at_osc133_c("ls\r\n\x1b]133;C;cmdline=ls\x1b\\ok").expect("split ST");
+        assert_eq!(pre2, "ls\r\n\x1b]133;C;cmdline=ls\x1b\\");
+        assert_eq!(post2, "ok");
+
+        // Native OSC 133 wire command must NEVER inject bash `history -s` or POSIX `/tmp/.ait_ml_` wrappers
+        let wire_fish = build_wire_command(ShellKind::Fish, "set x 1; echo $x", Some("orig"), false, false);
+        assert_eq!(wire_fish, "set x 1; echo $x\r");
+        let wire_nu = build_wire_command(ShellKind::Nushell, "ls | where size > 10kb", None, true, false);
+        assert_eq!(wire_nu, "ls | where size > 10kb\r");
+        assert_eq!(
+            classify_and_rewrite_command("su -", ShellKind::Nushell, "abc123", 120, 36),
+            LauncherPlan::Normal
+        );
     }
 }
 
@@ -12126,3 +8616,5 @@ mod win_console {
         terminated
     }
 }
+
+

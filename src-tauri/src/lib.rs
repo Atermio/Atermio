@@ -16,11 +16,16 @@ pub mod recorder;
 pub mod remote;
 pub mod repl_dialect;
 pub mod session_import;
+pub mod session_logs;
+pub mod sftp_client;
 pub mod ssh_config;
+pub mod storage_prefs;
 pub mod toolbox;
 pub mod totp;
 pub mod vault;
 pub mod x11;
+
+pub use session_logs::strip_ansi_and_control_chars;
 
 use ai::{
     AiAttachmentPayload, AiChatMessage, AiChatResponse, AiEngine, AiSuggestion, ExecutionReview,
@@ -30,7 +35,7 @@ use device::{DeviceSessionManager, RawSerialManager, SerialOpenConfig};
 use graphical::GraphicalSessionManager;
 use pty::{PtyManager, SpawnPtyOptions};
 use pty_shell::{UnifiedPtyManager, UnifiedSessionInfo};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use x11::X11ServerManager;
 
@@ -183,11 +188,6 @@ pub fn build_ssh_pty_args_and_envs(
         None => host.clone(),
     };
 
-    #[cfg(target_os = "windows")]
-    let null_host = "NUL";
-    #[cfg(not(target_os = "windows"))]
-    let null_host = "/dev/null";
-
     let mut envs: Vec<(String, String)> = vec![
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
@@ -198,10 +198,9 @@ pub fn build_ssh_pty_args_and_envs(
         "-tt".into(),
         "-p".into(),
         port.to_string(),
-        "-o".into(),
-        "StrictHostKeyChecking=no".into(),
-        "-o".into(),
-        format!("UserKnownHostsFile={}", null_host),
+    ];
+    args.extend(remote::get_ssh_host_key_args());
+    args.extend([
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-o".into(),
@@ -224,7 +223,7 @@ pub fn build_ssh_pty_args_and_envs(
         "CanonicalizeHostname=no".into(),
         "-o".into(),
         "CheckHostIP=no".into(),
-    ];
+    ]);
     let algo_args = remote::get_ssh_algorithm_args(sess.ssh_algorithms.as_deref());
     for arg in algo_args {
         args.push(arg);
@@ -279,6 +278,7 @@ pub fn build_ssh_pty_args_and_envs(
     if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
         if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "pty") {
             envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
+            envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
             envs.push(("SSH_ASKPASS_REQUIRE".into(), "prefer".into()));
             if resolved_x11_display.is_none() {
                 envs.push(("DISPLAY".into(), "1".into()));
@@ -315,7 +315,7 @@ fn prewarm_interactive_session(
             &session,
             "export PS1='' PS2='' PROMPT_COMMAND='' LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; stty -echo 2>/dev/null; if [ -x /bin/bash ]; then exec /bin/bash --norc --noprofile -s; elif command -v bash >/dev/null 2>&1; then exec bash --norc --noprofile -s; else exec sh -s; fi",
         );
-        state.prewarm_ssh_pty(app, session.id, prog, args, envs, cleanup);
+        state.prewarm_ssh_pty(app, session.id, prog, args, envs, cleanup, session.encoding);
     }
 }
 
@@ -360,6 +360,7 @@ fn spawn_interactive_command(
             flow_control: sess.flow_control.clone().unwrap_or_else(|| "none".to_string()),
             dtr: true,
             rts: true,
+            encoding: sess.encoding.clone(),
         };
         // Release any active Smart/Device or prior RawSerial holder on this COM port
         // before acquiring exclusive OS serial access.
@@ -387,7 +388,18 @@ fn spawn_interactive_command(
             "telnet".to_string(),
             vec![host, port.to_string()],
         );
-        return state.spawn_program(app, id, cols, rows, program, args, envs, None, None);
+        return state.spawn_program(
+            app,
+            id,
+            cols,
+            rows,
+            program,
+            args,
+            envs,
+            None,
+            None,
+            sess.encoding.clone(),
+        );
     }
 
     if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
@@ -435,7 +447,15 @@ fn spawn_interactive_command(
                     &sess_prewarm,
                     "export PS1='' PS2='' PROMPT_COMMAND='' LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; stty -echo 2>/dev/null; if [ -x /bin/bash ]; then exec /bin/bash --norc --noprofile -s; elif command -v bash >/dev/null 2>&1; then exec bash --norc --noprofile -s; else exec sh -s; fi",
                 );
-                state_prewarm.prewarm_ssh_pty(app_prewarm, sess_prewarm.id, prog, args, envs, cleanup);
+                state_prewarm.prewarm_ssh_pty(
+                    app_prewarm,
+                    sess_prewarm.id,
+                    prog,
+                    args,
+                    envs,
+                    cleanup,
+                    sess_prewarm.encoding,
+                );
             });
             return Ok(());
         }
@@ -452,12 +472,7 @@ fn spawn_interactive_command(
                 if !trimmed_cmd.contains("ConnectTimeout") {
                     fast_opts.push_str(" -o ConnectTimeout=10");
                 }
-                if !trimmed_cmd.contains("StrictHostKeyChecking") {
-                    fast_opts.push_str(" -o StrictHostKeyChecking=no");
-                }
-                if !trimmed_cmd.contains("UserKnownHostsFile") {
-                    fast_opts.push_str(" -o UserKnownHostsFile=/dev/null");
-                }
+                fast_opts.push_str(&remote::get_nested_ssh_host_key_opts(trimmed_cmd));
                 if !trimmed_cmd.contains("LogLevel") {
                     fast_opts.push_str(" -o LogLevel=ERROR");
                 }
@@ -545,7 +560,18 @@ fn spawn_interactive_command(
             }
         }
         let (program, args, envs, cleanup) = build_ssh_pty_args_and_envs(&resolved_sess, &remote_cmd);
-        return state.spawn_program(app, id, cols, rows, program, args, envs, None, cleanup);
+        return state.spawn_program(
+            app,
+            id,
+            cols,
+            rows,
+            program,
+            args,
+            envs,
+            None,
+            cleanup,
+            resolved_sess.encoding,
+        );
 
     }
 
@@ -586,7 +612,7 @@ fn spawn_interactive_command(
         ("bash".to_string(), vec!["-lc".to_string(), command.clone()])
     };
 
-    state.spawn_program(app, id, cols, rows, program, args, envs, local_cwd, None)
+    state.spawn_program(app, id, cols, rows, program, args, envs, local_cwd, None, None)
 }
 
 /// Displays main window after first frame renders to eliminate startup flicker
@@ -907,7 +933,7 @@ impl WindowBehaviorState {
 
     fn persist_to_disk(&self, app: &tauri::AppHandle) {
         let snapshot = {
-            let mut guard = self.saved.lock().unwrap();
+            let mut guard = self.saved.lock().unwrap_or_else(|e| e.into_inner());
             guard.close_to_tray = self.close_to_tray.load(Ordering::Relaxed);
             guard.clone()
         };
@@ -925,7 +951,7 @@ impl WindowBehaviorState {
             return;
         }
         let is_max = window.is_maximized().unwrap_or(false);
-        let mut guard = self.saved.lock().unwrap();
+        let mut guard = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         guard.maximized = is_max;
         if !is_max {
             if let Ok(size) = window.inner_size() {
@@ -962,13 +988,23 @@ fn get_close_to_tray(state: tauri::State<'_, WindowBehaviorState>) -> bool {
 }
 
 #[tauri::command]
+fn set_ssh_host_key_policy(policy: String) -> String {
+    remote::set_global_ssh_host_key_policy(&policy).to_string()
+}
+
+#[tauri::command]
+fn get_ssh_host_key_policy() -> String {
+    remote::get_global_ssh_host_key_policy().to_string()
+}
+
+#[tauri::command]
 fn set_tray_language(
     app: AppHandle,
     state: tauri::State<'_, WindowBehaviorState>,
     language: String,
 ) -> Result<(), String> {
     {
-        let mut guard = state.saved.lock().unwrap();
+        let mut guard = state.saved.lock().unwrap_or_else(|e| e.into_inner());
         guard.language = language.clone();
     }
     state.persist_to_disk(&app);
@@ -982,6 +1018,21 @@ fn set_tray_language(
     Ok(())
 }
 
+fn cleanup_all_runtime_processes(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(tb_mgr) = app.try_state::<toolbox::ToolboxManager>() {
+        tb_mgr.stop_all();
+    }
+    if let Some(upty_mgr) = app.try_state::<UnifiedPtyManager>() {
+        upty_mgr.close_all();
+    }
+    if let Some(pty_mgr) = app.try_state::<PtyManager>() {
+        pty_mgr.close_all();
+    }
+    sftp_client::close_all_channels();
+    remote::stop_all_session_monitors();
+}
+
 #[tauri::command]
 fn quit_app(app: AppHandle, state: tauri::State<'_, WindowBehaviorState>) {
     use tauri::Manager;
@@ -993,12 +1044,7 @@ fn quit_app(app: AppHandle, state: tauri::State<'_, WindowBehaviorState>) {
         }
     }
     state.persist_to_disk(&app);
-    if let Some(tb_mgr) = app.try_state::<toolbox::ToolboxManager>() {
-        tb_mgr.stop_all();
-    }
-    if let Some(upty_mgr) = app.try_state::<UnifiedPtyManager>() {
-        upty_mgr.close_all();
-    }
+    cleanup_all_runtime_processes(&app);
     state.quitting.store(true, Ordering::SeqCst);
     app.exit(0);
 }
@@ -1868,21 +1914,9 @@ async fn stop_session_monitor(
     device_state.close_session(&session_id);
     remote::close_telnet_session(&session_id);
     graphical_state.close_all_for_session(&session_id);
-    close_session_log_internal(&session_id);
+    sftp_client::close_session_channel(&session_id);
+    session_logs::close_session_log_internal(&session_id);
     Ok(())
-}
-
-#[tauri::command]
-fn close_session_log(session_id: String) -> Result<(), String> {
-    close_session_log_internal(&session_id);
-    Ok(())
-}
-
-fn close_session_log_internal(session_id: &str) {
-    let mut guard = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = guard.as_mut() {
-        map.remove(session_id);
-    }
 }
 
 #[tauri::command]
@@ -2074,531 +2108,6 @@ async fn get_session_command_history(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 // ==========================================
-// Session log persistent storage and management
-// ==========================================
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LogFileInfo {
-    pub name: String,
-    pub path: String,
-    pub size_bytes: u64,
-    pub modified_ts: u64,
-}
-
-fn sanitize_log_filename(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
-        .collect()
-}
-
-fn epoch_secs_to_datetime_str(secs: u64) -> (String, String) {
-    let days = secs / 86400;
-    let rem_secs = secs % 86400;
-    let hours = rem_secs / 3600;
-    let minutes = (rem_secs % 3600) / 60;
-    let seconds = rem_secs % 60;
-
-    let z = days as i64 + 719468;
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-
-    let date_str = format!("{:04}-{:02}-{:02}", y, m, d);
-    let time_str = format!("{:02}:{:02}:{:02}", hours, minutes, seconds);
-    (date_str, time_str)
-}
-
-fn resolve_log_dir(custom_dir: Option<String>) -> Result<std::path::PathBuf, String> {
-    if let Some(d) = custom_dir.filter(|s| !s.trim().is_empty()) {
-        Ok(std::path::PathBuf::from(d.trim()))
-    } else {
-        #[cfg(target_os = "windows")]
-        let base = std::env::var("USERPROFILE")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir());
-        #[cfg(not(target_os = "windows"))]
-        let base = std::env::var("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir());
-        Ok(base.join("Documents").join("AITerminal").join("logs"))
-    }
-}
-
-static SESSION_LOG_FILES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
-    std::sync::Mutex::new(None);
-
-#[tauri::command]
-fn get_default_log_dir() -> Result<String, String> {
-    resolve_log_dir(None).map(|p| p.to_string_lossy().to_string())
-}
-
-/// Strips ANSI escape sequences (CSI, OSC, 2-char escapes) and control characters
-/// from terminal output while preserving standard whitespace, tabs, newlines and UTF-8 characters.
-/// Returns true when `[` at `bracket_idx` is immediately preceded by a literal escape notation
-/// in source code / Python repr / shell commands (e.g. `\x1b[`, `\033[`, `\e[`, `\u001b[`, `^[`),
-/// so orphaned-CSI cleanup never corrupts printable escape-string literals.
-fn is_literal_escape_notation_before(bytes: &[u8], bracket_idx: usize) -> bool {
-    let prefix = &bytes[..bracket_idx];
-    prefix.ends_with(b"\\x1b")
-        || prefix.ends_with(b"\\x1B")
-        || prefix.ends_with(b"\\033")
-        || prefix.ends_with(b"\\e")
-        || prefix.ends_with(b"\\u001b")
-        || prefix.ends_with(b"\\u001B")
-        || prefix.ends_with(b"^[")
-}
-
-pub fn strip_ansi_and_control_chars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        let b = bytes[i];
-
-        // 1. Check for ESC (0x1b / 27) sequences
-        if b == 0x1b {
-            i += 1;
-            if i >= len {
-                break;
-            }
-            match bytes[i] {
-                // CSI: ESC [ ... (terminates on byte 0x40..=0x7E, like 'm', 'K', 'H', 'J', etc., or '=')
-                b'[' => {
-                    i += 1;
-                    while i < len {
-                        let c = bytes[i];
-                        if (0x40..=0x7E).contains(&c) || c == b'=' {
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                // OSC: ESC ] ... (terminates on BEL (0x07) or ST (ESC \))
-                b']' => {
-                    i += 1;
-                    while i < len {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                // 2-character escape sequences (e.g. ESC ( B, ESC ) 0, ESC # 8, ESC % G)
-                b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' => {
-                    i += 2;
-                }
-                // Single-character ESC codes (ESC =, ESC >, ESC M, ESC 7, ESC 8, etc.)
-                _ => {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-
-        // 2. Control characters: keep only '\n' (0x0A) and '\t' (0x09)
-        // Skip null (0x00), bell (0x07), backspace (0x08), vertical tab (0x0B), form feed (0x0C), carriage return (0x0D), DEL (0x7F)
-        if b < 0x20 {
-            if b == b'\n' {
-                out.push('\n');
-            } else if b == b'\t' {
-                out.push('\t');
-            }
-            i += 1;
-            continue;
-        } else if b == 0x7F {
-            // DEL
-            i += 1;
-            continue;
-        }
-
-        // 2.1 Corrupted CSI sequence where ESC became '0' (e.g. 0[0m, 0[1m, 0[01;34m, 0[K, 0[H, 0[2J, 0[?25h, 0[?2004l)
-        // Guard against stripping normal indexed expressions or tags like `10[MCP]` or `arr0[foo]`.
-        if b == b'0' && i + 1 < len && bytes[i + 1] == b'[' && !is_literal_escape_notation_before(bytes, i + 1) {
-            let mut j = i + 2;
-            let has_q = j < len && bytes[j] == b'?';
-            if has_q {
-                j += 1;
-            }
-            let digit_start = j;
-            while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-                j += 1;
-            }
-            let has_digits = j > digit_start;
-            let followed_by_word_or_close = j + 1 < len
-                && (bytes[j + 1].is_ascii_alphanumeric() || bytes[j + 1] == b'_' || bytes[j + 1] == b']');
-            if j < len
-                && ((has_digits && (0x40..=0x7E).contains(&bytes[j]))
-                    || (has_q && has_digits && (matches!(bytes[j], b'h' | b'l') || bytes[j] == b'='))
-                    || (!has_q
-                        && !has_digits
-                        && matches!(bytes[j], b'm' | b'K' | b'H' | b'J')
-                        && !followed_by_word_or_close))
-                && !(j + 1 < len && bytes[j + 1] == b']')
-            {
-                i = j + 1;
-                continue;
-            }
-        }
-
-        // 2.2 Orphaned unescaped CSI sequences (e.g. [0m, [1m, [01;34m, [2J, bare [K/[H)
-        // Preserve normal bracketed tags (`[MCP]`, `[AI PROMPT]`, `[Hello]`, `[mysql]`, `[==== 100%]`).
-        if b == b'[' && !is_literal_escape_notation_before(bytes, i) {
-            let mut j = i + 1;
-            let has_q = j < len && bytes[j] == b'?';
-            if has_q {
-                j += 1;
-            }
-            let digit_start = j;
-            while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-                j += 1;
-            }
-            let has_digits = j > digit_start;
-            let followed_by_word_or_close = j + 1 < len
-                && (bytes[j + 1].is_ascii_alphanumeric() || bytes[j + 1] == b']');
-            if j < len
-                && ((has_digits && matches!(bytes[j], b'm' | b'K' | b'H' | b'J'))
-                    || (has_q && has_digits && matches!(bytes[j], b'h' | b'l'))
-                    || (!has_q
-                        && !has_digits
-                        && matches!(bytes[j], b'K' | b'H' | b'J')
-                        && !followed_by_word_or_close))
-                && !(j + 1 < len && bytes[j + 1] == b']')
-            {
-                i = j + 1;
-                continue;
-            }
-        }
-
-        // 3. Normal UTF-8 codepoint
-        let ch_len = if (b & 0x80) == 0 {
-            1
-        } else if (b & 0xE0) == 0xC0 {
-            2
-        } else if (b & 0xF0) == 0xE0 {
-            3
-        } else if (b & 0xF8) == 0xF0 {
-            4
-        } else {
-            1
-        };
-
-        if i + ch_len <= len {
-            if let Ok(s) = std::str::from_utf8(&bytes[i..i + ch_len]) {
-                out.push_str(s);
-            }
-            i += ch_len;
-        } else {
-            i += 1;
-        }
-    }
-
-    // 4. Secondary pass: strip any orphaned unescaped CSI sequences (e.g. [0m, [01;34m, [1m, [K, [H, [2J, [?25h, [?2004l, [?1h=)
-    // that might have lost their initial ESC byte or were generated by fragmented stream chunks.
-    // IMPORTANT: Operate on raw UTF-8 byte buffer (`Vec<u8>`) rather than `out_bytes[j] as char`,
-    // otherwise multi-byte UTF-8 characters (e.g. Chinese) get corrupted into Latin-1 mojibake!
-    let mut cleaned_bytes: Vec<u8> = Vec::with_capacity(out.len());
-    let out_bytes = out.as_bytes();
-    let out_len = out_bytes.len();
-    let mut j = 0;
-    while j < out_len {
-        if out_bytes[j] == b'[' && !is_literal_escape_notation_before(out_bytes, j) {
-            let mut k = j + 1;
-            let has_q = k < out_len && out_bytes[k] == b'?';
-            if has_q {
-                k += 1;
-            }
-            while k < out_len && (out_bytes[k].is_ascii_digit() || out_bytes[k] == b';') {
-                k += 1;
-            }
-            let followed_by_close_bracket = k + 1 < out_len && out_bytes[k + 1] == b']';
-            if k < out_len && !followed_by_close_bracket && (
-                (out_bytes[k] == b'm' && (k > j + 1 || k + 1 == out_len || !out_bytes[k + 1].is_ascii_alphanumeric()))
-                || ((out_bytes[k] == b'K' || out_bytes[k] == b'H' || out_bytes[k] == b'J')
-                    && (k > j + 1 || k + 1 == out_len || !out_bytes[k + 1].is_ascii_alphanumeric()))
-                || (has_q && (out_bytes[k] == b'h' || out_bytes[k] == b'l' || out_bytes[k] == b'=') && k > j + 2)
-            ) {
-                // Consume the terminating sequence byte (`m`/`K`/`H`/`J`/`h`/`l`/`=`)
-                j = k + 1;
-                continue;
-            }
-        }
-        cleaned_bytes.push(out_bytes[j]);
-        j += 1;
-    }
-    let cleaned_orphans = String::from_utf8_lossy(&cleaned_bytes);
-
-    // Collapse excessive consecutive blank lines produced by full screen redraws (e.g. top/htop/clear)
-    let mut cleaned_lines = Vec::new();
-    let mut consecutive_empty = 0;
-    for line in cleaned_orphans.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            consecutive_empty += 1;
-            if consecutive_empty <= 1 {
-                cleaned_lines.push("");
-            }
-        } else {
-            consecutive_empty = 0;
-            cleaned_lines.push(line);
-        }
-    }
-    cleaned_lines.join("\n")
-}
-
-#[tauri::command]
-fn append_session_log(
-    session_id: String,
-    session_name: String,
-    host: Option<String>,
-    custom_dir: Option<String>,
-    content: String,
-) -> Result<(), String> {
-    if content.is_empty() {
-        return Ok(());
-    }
-
-    let cleaned_content = strip_ansi_and_control_chars(&content);
-    if cleaned_content.trim().is_empty() {
-        return Ok(());
-    }
-
-    let log_dir = resolve_log_dir(custom_dir)?;
-    std::fs::create_dir_all(&log_dir).map_err(|e| format!("Failed to create log directory: {}", e))?;
-
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let (date_str, time_str) = epoch_secs_to_datetime_str(now_secs);
-
-    // Each session has its own independent log file based on session_id
-    // Commands within session lifetime append to dedicated file; new sessions create new log files
-    let filename = {
-        let mut guard = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        let map = guard.get_or_insert_with(std::collections::HashMap::new);
-        if let Some(existing) = map.get(&session_id) {
-            existing.clone()
-        } else {
-            let time_file_str = time_str.replace(':', "-");
-            let clean_target = host.as_deref().unwrap_or(&session_name);
-            let clean_name = sanitize_log_filename(clean_target);
-            let candidate = format!("{}_{}_{}.log", clean_name, date_str, time_file_str);
-            let final_name = if log_dir.join(&candidate).exists() {
-                let short_id: String = session_id
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .take(6)
-                    .collect();
-                format!("{}_{}_{}_{}.log", clean_name, date_str, time_file_str, short_id)
-            } else {
-                candidate
-            };
-            map.insert(session_id.clone(), final_name.clone());
-            final_name
-        }
-    };
-    let file_path = log_dir.join(&filename);
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&file_path)
-        .map_err(|e| format!("Failed to open log file: {}", e))?;
-
-    use std::io::Write;
-    let trimmed = cleaned_content.trim_start();
-    let has_timestamp = trimmed.starts_with('[') && trimmed.len() > 9 && trimmed[1..9].chars().all(|c| c.is_ascii_digit() || c == ':');
-    let formatted_chunk = if has_timestamp {
-        format!("{}\n", cleaned_content.trim_end())
-    } else {
-        format!("[{}] {}\n", time_str, cleaned_content.trim_end())
-    };
-
-    file.write_all(formatted_chunk.as_bytes())
-        .map_err(|e| format!("Failed to write log file: {}", e))?;
-    Ok(())
-}
-
-#[tauri::command]
-fn list_session_logs(
-    session_id: String,
-    session_name: String,
-    host: Option<String>,
-    custom_dir: Option<String>,
-) -> Result<Vec<LogFileInfo>, String> {
-    let log_dir = resolve_log_dir(custom_dir)?;
-    if !log_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let clean_target = host.as_deref().unwrap_or(&session_name);
-    let target_prefix = sanitize_log_filename(clean_target).to_lowercase();
-    let name_prefix = sanitize_log_filename(&session_name).to_lowercase();
-    let id_clean = sanitize_log_filename(&session_id).to_lowercase();
-
-    // Check if session is local terminal
-    let is_local_session = host.as_deref().map(|h| h.trim().is_empty()).unwrap_or(true)
-        && (name_prefix.contains("local")
-            || name_prefix.contains("本地")
-            || name_prefix.contains("powershell")
-            || id_clean.contains("local"));
-
-    let mut logs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&log_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                let lower_name = fname.to_lowercase();
-                if lower_name.ends_with(".log") {
-                    let is_match = lower_name.starts_with(&target_prefix)
-                        || lower_name.starts_with(&name_prefix)
-                        || lower_name.contains(&id_clean)
-                        || (is_local_session && (lower_name.contains("本地") || lower_name.contains("local") || lower_name.contains("powershell")));
-                    if is_match {
-                        let metadata = entry.metadata().ok();
-                        let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-                        let modified_ts = metadata
-                            .and_then(|m| m.modified().ok())
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        logs.push(LogFileInfo {
-                            name: fname,
-                            path: path.to_string_lossy().to_string(),
-                            size_bytes,
-                            modified_ts,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    logs.sort_by(|a, b| b.modified_ts.cmp(&a.modified_ts));
-    Ok(logs)
-}
-
-#[tauri::command]
-fn list_all_session_logs(custom_dir: Option<String>) -> Result<Vec<LogFileInfo>, String> {
-    let log_dir = resolve_log_dir(custom_dir)?;
-    if !log_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut logs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&log_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                let lower_name = fname.to_lowercase();
-                if lower_name.ends_with(".log") {
-                    let metadata = entry.metadata().ok();
-                    let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-                    let modified_ts = metadata
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    logs.push(LogFileInfo {
-                        name: fname,
-                        path: path.to_string_lossy().to_string(),
-                        size_bytes,
-                        modified_ts,
-                    });
-                }
-            }
-        }
-    }
-    logs.sort_by(|a, b| b.modified_ts.cmp(&a.modified_ts));
-    Ok(logs)
-}
-
-#[tauri::command]
-fn read_session_log_content(path: String, max_bytes: Option<usize>) -> Result<String, String> {
-    let p = std::path::Path::new(&path);
-    if !p.is_file() {
-        return Err("Log file does not exist".to_string());
-    }
-    let mut file = std::fs::File::open(p).map_err(|e| format!("Failed to open log file: {}", e))?;
-    use std::io::Read;
-    let limit = max_bytes.unwrap_or(2 * 1024 * 1024);
-    let mut buf = Vec::new();
-    let _ = (&mut file).take(limit as u64).read_to_end(&mut buf);
-    let raw_text = String::from_utf8_lossy(&buf).to_string();
-    Ok(strip_ansi_and_control_chars(&raw_text))
-}
-
-#[tauri::command]
-fn delete_session_log(path: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
-    if p.is_file() {
-        std::fs::remove_file(p).map_err(|e| format!("Failed to delete log file: {}", e))?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn open_log_folder(path: Option<String>) -> Result<(), String> {
-    let target_dir = resolve_log_dir(path)?;
-    std::fs::create_dir_all(&target_dir).map_err(|e| format!("Failed to create log directory: {}", e))?;
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(&target_dir)
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&target_dir).spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&target_dir).spawn();
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn pick_log_directory() -> Result<Option<String>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let ps_cmd = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$d = New-Object System.Windows.Forms.FolderBrowserDialog
-$d.Description = "Select AITerminal Session Log Directory"
-if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-    Write-Output $d.SelectedPath
-}
-"#;
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", ps_cmd])
-            .output()
-            .map_err(|e| format!("Failed to open directory picker: {}", e))?;
-        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !res.is_empty() && std::path::Path::new(&res).is_dir() {
-            return Ok(Some(res));
-        }
-        return Ok(None);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(None)
-    }
-}
-
 pub fn run() {
     log_debug("[RUST RUN] Entered run()!".to_string());
     let pty_manager = PtyManager::new();
@@ -2672,17 +2181,13 @@ pub fn run() {
                     if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
                         rdp_mgr.close_all_on_window(window);
                     }
-                    if let Some(tb_mgr) = window.try_state::<toolbox::ToolboxManager>() {
-                        tb_mgr.stop_all();
-                    }
+                    cleanup_all_runtime_processes(window.app_handle());
                 }
                 tauri::WindowEvent::Destroyed => {
                     if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
                         rdp_mgr.close_all_on_window(window);
                     }
-                    if let Some(tb_mgr) = window.try_state::<toolbox::ToolboxManager>() {
-                        tb_mgr.stop_all();
-                    }
+                    cleanup_all_runtime_processes(window.app_handle());
                 }
                 _ => {}
             }
@@ -2823,11 +2328,7 @@ pub fn run() {
                                 wb.persist_to_disk(app_handle);
                                 wb.quitting.store(true, Ordering::SeqCst);
                             }
-                            if let Some(tb_mgr) =
-                                app_handle.try_state::<toolbox::ToolboxManager>()
-                            {
-                                tb_mgr.stop_all();
-                            }
+                            cleanup_all_runtime_processes(app_handle);
                             app_handle.exit(0);
                         }
                         _ => {}
@@ -2908,6 +2409,16 @@ pub fn run() {
             log_debug,
             set_close_to_tray,
             get_close_to_tray,
+            storage_prefs::get_data_storage_info,
+            storage_prefs::set_custom_data_directory,
+            storage_prefs::save_portable_sessions_file,
+            storage_prefs::load_portable_sessions_file,
+            storage_prefs::save_portable_preferences_file,
+            storage_prefs::load_portable_preferences_file,
+            storage_prefs::get_portable_preferences_path,
+            session_logs::pick_directory,
+            set_ssh_host_key_policy,
+            get_ssh_host_key_policy,
             set_tray_language,
             quit_app,
             spawn_pty,
@@ -2980,16 +2491,16 @@ pub fn run() {
             spawn_interactive_command,
             prewarm_interactive_session,
             show_main_window,
-            get_default_log_dir,
-            append_session_log,
-            close_session_log,
+            session_logs::get_default_log_dir,
+            session_logs::append_session_log,
+            session_logs::close_session_log,
             append_native_command_history,
-            list_session_logs,
-            list_all_session_logs,
-            read_session_log_content,
-            delete_session_log,
-            open_log_folder,
-            pick_log_directory,
+            session_logs::list_session_logs,
+            session_logs::list_all_session_logs,
+            session_logs::read_session_log_content,
+            session_logs::delete_session_log,
+            session_logs::open_log_folder,
+            session_logs::pick_log_directory,
             connect_telnet_session,
             send_telnet_login_credential,
             close_telnet_session,
@@ -3050,6 +2561,7 @@ pub fn run() {
             file_manager::start_file_upload,
             file_manager::pause_file_transfer,
             file_manager::cancel_file_transfer,
+            file_manager::cleanup_partial_transfer,
             file_manager::pick_local_file_to_upload,
             file_manager::pick_local_folder_to_upload,
             file_manager::pick_local_save_path,
@@ -3156,46 +2668,4 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
-
-#[cfg(test)]
-mod lib_tests {
-    use super::*;
-
-    #[test]
-    fn test_strip_ansi_preserves_utf8_chinese_idempotently() {
-        let sample = "[08:21:19] $ grep -Ec '(vmx|svm)' /proc/cpuinfo # 大于 0 才行\n\x1b[32m测试通过\x1b[0m\n[01;34morphaned_csi[0m";
-        let once = strip_ansi_and_control_chars(sample);
-        assert!(once.contains("# 大于 0 才行"), "once={}", once);
-        assert!(once.contains("测试通过"), "once={}", once);
-        assert!(once.contains("orphaned_csi"), "once={}", once);
-        assert!(!once.contains("[0m"), "once={}", once);
-        // Repeated pass (append_session_log + read_session_log_content) must stay identical
-        let twice = strip_ansi_and_control_chars(&once);
-        assert_eq!(once, twice);
-    }
-
-    #[test]
-    fn test_strip_ansi_preserves_literal_escape_text_and_brackets() {
-        let sample = r"HEAD= b'\x1b[?1h\x1b=\x1b[?25l\x1b[H\x1b[2J\x1b[0m'
-printf '\033[38;5;82m%s\033[0m\n' 'OK'
-[10m] task completed in [5h] with [2l] retries";
-        let out = strip_ansi_and_control_chars(sample);
-        assert!(out.contains(r"\x1b[?1h\x1b=\x1b[?25l\x1b[H\x1b[2J\x1b[0m"), "out={}", out);
-        assert!(out.contains(r"\033[38;5;82m%s\033[0m"), "out={}", out);
-        assert!(out.contains("[10m] task completed in [5h] with [2l] retries"), "out={}", out);
-    }
-
-    #[test]
-    fn test_strip_ansi_preserves_mcp_tags_and_brackets() {
-        let sample = "[21:43:20] [MCP] $ Write-Output \"test\" (Exit: 0, 24ms)\nPython 3.10.11 (Apr  5 2023, 00:38:17) [MSC v.1929 64 bit (AMD64)] on win32\n10[MCP] arr0[foo] [AAA] [zzz] [==== 100%] [AI PROMPT]\n0[0mhello0[1;32m world0[?25h[01;34mtext[0m0[K [H";
-        let out = strip_ansi_and_control_chars(sample);
-        assert!(out.contains("[21:43:20] [MCP] $ Write-Output \"test\""), "out={}", out);
-        assert!(out.contains("[MSC v.1929 64 bit (AMD64)] on win32"), "out={}", out);
-        assert!(out.contains("10[MCP] arr0[foo] [AAA] [zzz] [==== 100%] [AI PROMPT]"), "out={}", out);
-        assert!(out.contains("hello worldtext"), "out={}", out);
-        assert!(!out.contains("0[0m") && !out.contains("0[?25h") && !out.contains("[01;34m"), "out={}", out);
-    }
-}
-
-
 

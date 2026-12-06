@@ -59,17 +59,41 @@ export default defineConfig(() => ({
     rolldownOptions: {
       output: {
         manualChunks(id: string) {
-          if (id.includes("node_modules/@xterm")) {
+          const normalized = id.replace(/\\/g, "/");
+          if (normalized.includes("node_modules/@xterm")) {
             return "vendor-xterm";
           }
-          if (id.includes("node_modules/rrweb") || id.includes("node_modules/@rrweb") || id.includes("node_modules/rrdom")) {
+          if (
+            normalized.includes("node_modules/rrweb") ||
+            normalized.includes("node_modules/@rrweb") ||
+            normalized.includes("node_modules/rrdom")
+          ) {
             return "vendor-rrweb";
           }
-          if (id.includes("node_modules/lucide-react")) {
+          if (normalized.includes("node_modules/lucide-react")) {
             return "vendor-icons";
           }
-          if (id.includes("node_modules/react")) {
+          if (normalized.includes("node_modules/react")) {
             return "vendor-react";
+          }
+          if (
+            normalized.includes("node_modules/@tauri-apps") ||
+            normalized.includes("node_modules/@crabnebula") ||
+            normalized.includes("node_modules/zmodem.js") ||
+            normalized.includes("node_modules/jsqr")
+          ) {
+            return "vendor-platform";
+          }
+          if (normalized.endsWith("/src/utils/i18n.ts")) {
+            return "app-i18n";
+          }
+          if (
+            normalized.endsWith("/src/utils/structuredOutput.ts") ||
+            normalized.endsWith("/src/components/StructuredOutputCard.tsx") ||
+            normalized.endsWith("/src/utils/codeHighlighter.ts") ||
+            normalized.endsWith("/src/utils/terminalColorizer.ts")
+          ) {
+            return "app-renderers";
           }
         },
       },

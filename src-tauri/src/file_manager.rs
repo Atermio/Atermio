@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +8,18 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::remote::{self, RemoteSessionConfig};
+use crate::sftp_client::{self, LiveSftpChannel, SftpError};
+
+pub mod ftp;
+pub mod parsers;
+
+pub use ftp::SimpleFtpClient;
+pub(crate) use parsers::posix_single_quote;
+pub use parsers::{parse_ls_output, parse_switch_dir_output};
+use parsers::{
+    decode_base64, is_switch_binary_extension, is_switch_text_extension, is_valid_posix_mode,
+    looks_like_switch_banner, sanitize_switch_cli_path,
+};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RemoteFileInfo {
@@ -82,7 +93,7 @@ impl FileManagerState {
     pub fn register_task(&self, task_id: &str) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
         let cancel = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.insert(
             task_id.to_string(),
             TransferTaskControl {
@@ -94,7 +105,7 @@ impl FileManagerState {
     }
 
     pub fn pause_task(&self, task_id: &str) -> bool {
-        let tasks = self.tasks.lock().unwrap();
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ctrl) = tasks.get(task_id) {
             ctrl.pause_flag.store(true, Ordering::SeqCst);
             true
@@ -104,7 +115,7 @@ impl FileManagerState {
     }
 
     pub fn cancel_task(&self, task_id: &str) -> bool {
-        let tasks = self.tasks.lock().unwrap();
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ctrl) = tasks.get(task_id) {
             ctrl.cancel_flag.store(true, Ordering::SeqCst);
             true
@@ -114,9 +125,48 @@ impl FileManagerState {
     }
 
     pub fn unregister_task(&self, task_id: &str) {
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.remove(task_id);
     }
+}
+
+/// Safely deletes only the temporary `.ait_part` companion file for an incomplete local download.
+/// Never removes the final destination file itself.
+fn cleanup_local_partial_file(local_path: &str) -> bool {
+    let trimmed = local_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let part_path = format!("{}.ait_part", trimmed);
+    std::fs::remove_file(&part_path).is_ok()
+}
+
+/// Safely removes an incomplete remote `.ait_part` upload file using the pooled binary SFTP v3
+/// channel (with a safe POSIX `rm -f` fallback when SFTP subsystem is unavailable).
+/// Refuses to remove any path that does not end with `.ait_part`.
+fn remove_remote_partial_file(session: &RemoteSessionConfig, remote_part: &str) {
+    let trimmed = remote_part.trim();
+    if !trimmed.ends_with(".ait_part") {
+        return;
+    }
+    let sftp_removed = match sftp_client::with_pooled_channel(session, |wire| {
+        let resolved = sftp_client::resolve_sftp_path(&wire.home_dir, trimmed);
+        wire.remove_file(&resolved)
+    }) {
+        Ok(()) => true,
+        Err(SftpError::Status { code: 2, .. }) => true, // SSH_FX_NO_SUCH_FILE: already gone
+        Err(_) => false,
+    };
+
+    if !sftp_removed {
+        let quoted = posix_single_quote(trimmed);
+        let cmd = format!(
+            r#"p={}; case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac; rm -f -- "$p" 2>/dev/null || true"#,
+            quoted
+        );
+        let _ = run_sftp_ssh_cmd(session, &cmd, 10);
+    }
+    invalidate_remote_dir_cache(&session.id);
 }
 
 // ---------------------------------------------------------------------------
@@ -136,20 +186,13 @@ pub fn spawn_sftp_ssh_cmd(
         None => host.to_string(),
     };
 
-    #[cfg(target_os = "windows")]
-    let null_host = "NUL";
-    #[cfg(not(target_os = "windows"))]
-    let null_host = "/dev/null";
-    let known_hosts_arg = format!("UserKnownHostsFile={}", null_host);
-
     let mut cmd = std::process::Command::new(crate::resolve_ssh_binary());
     let mut args = vec![
         "-p".to_string(),
         port.to_string(),
-        "-o".into(),
-        "StrictHostKeyChecking=no".into(),
-        "-o".into(),
-        known_hosts_arg,
+    ];
+    args.extend(crate::remote::get_ssh_host_key_args());
+    args.extend([
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-o".into(),
@@ -163,7 +206,7 @@ pub fn spawn_sftp_ssh_cmd(
         "-o".into(),
         "BatchMode=no".into(),
         "-T".into(),
-    ];
+    ]);
     if !pipe_stdin {
         args.push("-n".into());
     }
@@ -199,6 +242,7 @@ pub fn spawn_sftp_ssh_cmd(
     if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
         if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "sftp") {
             cmd.env("SSH_ASKPASS", &script_path);
+            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
             cmd.env("DISPLAY", "1");
             temp_askpass = Some(auth_dir);
@@ -336,214 +380,8 @@ pub fn run_sftp_ssh_cmd(sess: &RemoteSessionConfig, command: &str, timeout_secs:
     })
 }
 
-/// Validates that a token is a genuine POSIX `ls -la` permission mode string (e.g. `-rw-r--r--`, `drwxr-xr-x+`).
-fn is_valid_posix_mode(mode: &str) -> bool {
-    let bytes = mode.as_bytes();
-    if bytes.len() < 10 {
-        return false;
-    }
-    if !matches!(bytes[0], b'-' | b'd' | b'l' | b'c' | b'b' | b'p' | b's') {
-        return false;
-    }
-    if !bytes[1..10]
-        .iter()
-        .all(|b| matches!(b, b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'))
-    {
-        return false;
-    }
-    // Optional trailing ACL/SELinux indicators (`+`, `@`, `.`)
-    bytes[10..].iter().all(|b| matches!(b, b'+' | b'@' | b'.'))
-}
-
-/// Validates that a token is a network switch `dir` permission/attribute field (e.g. `-rw-`, `drw-`, `-rwx`, `drwx`).
-fn is_valid_switch_mode(mode: &str) -> bool {
-    let bytes = mode.as_bytes();
-    if bytes.len() < 3 || bytes.len() > 10 {
-        return false;
-    }
-    if !matches!(bytes[0], b'-' | b'd') {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|b| matches!(b.to_ascii_lowercase(), b'r' | b'w' | b'x' | b'-' | b's' | b't' | b'h' | b'a' | b'l'))
-}
-
-fn is_month_abbrev(s: &str) -> bool {
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "jan" | "feb" | "mar" | "apr" | "may" | "jun" | "jul" | "aug" | "sep" | "oct" | "nov" | "dec"
-    )
-}
-
-fn normalize_switch_base_dir(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches(|c| c == '\r' || c == '\n');
-    if trimmed.is_empty() {
-        return "flash:/".to_string();
-    }
-    if trimmed.ends_with(':') {
-        format!("{}/", trimmed)
-    } else if trimmed.ends_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("{}/", trimmed)
-    }
-}
-
-/// Parses network switch `dir` output (H3C Comware, Huawei VRP, Cisco IOS/IOS-XE, Ruijie) into RemoteFileInfo.
-pub fn parse_switch_dir_output(stdout: &str, fallback_dir: &str) -> (String, Vec<RemoteFileInfo>) {
-    let mut base_dir = normalize_switch_base_dir(fallback_dir);
-    let mut files = Vec::new();
-
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Detect header line: `Directory of flash:` or `Directory of flash:/diagfile/`
-        if let Some(rest) = trimmed
-            .strip_prefix("Directory of ")
-            .or_else(|| trimmed.strip_prefix("directory of "))
-        {
-            let dir_token = rest.trim().trim_end_matches(|c| c == '\r' || c == '\n');
-            if !dir_token.is_empty() {
-                base_dir = normalize_switch_base_dir(dir_token);
-            }
-            continue;
-        }
-
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 6 {
-            continue;
-        }
-
-        // Column 0: numeric index (0, 1, 2, ...), Column 1: switch attr (-rw-, drw-, -rwx, drwx)
-        if !parts[0].chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        if !is_valid_switch_mode(parts[1]) {
-            continue;
-        }
-
-        let permissions = parts[1].to_string();
-        let is_dir = permissions.starts_with('d');
-
-        // Column 2: byte size (or '-' for directories, or comma-formatted numbers like 1,234,567)
-        let size_clean = parts[2].replace(',', "");
-        let size = if size_clean == "-" {
-            0
-        } else {
-            match size_clean.parse::<u64>() {
-                Ok(n) => n,
-                Err(_) => continue,
-            }
-        };
-
-        // Parse date/time and extract filename index:
-        // Format A (ISO): 2024-06-09 00:02:37 [+00:00] <filename>
-        // Format B (Mon DD YYYY HH:MM:SS): Jan 01 2013 00:00:00 [+00:00] <filename>
-        let (modified_str, mut name_start_idx) = if parts[3].contains('-') && parts[3].len() >= 8 && parts.len() >= 6 {
-            (Some(format!("{} {}", parts[3], parts[4])), 5usize)
-        } else if is_month_abbrev(parts[3]) && parts.len() >= 8 {
-            (Some(format!("{} {} {} {}", parts[3], parts[4], parts[5], parts[6])), 7usize)
-        } else {
-            continue;
-        };
-
-        // Optional timezone token (e.g. Cisco IOS `+00:00` or `-05:00`)
-        if name_start_idx < parts.len() {
-            let maybe_tz = parts[name_start_idx];
-            if (maybe_tz.starts_with('+') || maybe_tz.starts_with('-')) && maybe_tz.contains(':') {
-                name_start_idx += 1;
-            }
-        }
-
-        if name_start_idx >= parts.len() {
-            continue;
-        }
-
-        let name = parts[name_start_idx..].join(" ").trim().to_string();
-        if name.is_empty() || name == "." || name == ".." {
-            continue;
-        }
-
-        let full_path = format!("{}{}", base_dir, name);
-        files.push(RemoteFileInfo {
-            name,
-            path: full_path,
-            is_dir,
-            is_symlink: false,
-            size: if is_dir { 0 } else { size },
-            modified: 0,
-            modified_str,
-            permissions,
-            owner: "switch".to_string(),
-            group: "flash".to_string(),
-            target: None,
-        });
-    }
-
-    files.sort_by(|a, b| {
-        if a.is_dir && !b.is_dir {
-            std::cmp::Ordering::Less
-        } else if !a.is_dir && b.is_dir {
-            std::cmp::Ordering::Greater
-        } else {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
-        }
-    });
-
-    (base_dir, files)
-}
-
 fn is_switch_session(sess: &RemoteSessionConfig) -> bool {
     remote::is_ssh_session_switch(&sess.id) || remote::is_network_device_session(sess)
-}
-
-fn looks_like_switch_banner(output: &str) -> bool {
-    let lower = output.to_ascii_lowercase();
-    lower.contains("new h3c")
-        || lower.contains("h3c technologies")
-        || lower.contains("huawei")
-        || lower.contains("cisco")
-        || lower.contains("ruijie")
-        || lower.contains("comware")
-        || lower.contains("unrecognized command")
-        || lower.contains("% invalid input")
-        || lower.contains("directory of flash")
-        || (lower.contains("copyright") && lower.contains("all rights reserved"))
-}
-
-fn sanitize_switch_cli_path(path: &str) -> Result<String, String> {
-    let mut trimmed = path.trim();
-    // Strip accidental leading slash before switch storage prefix like `/flash:/diagfile`
-    if let Some(stripped) = trimmed.strip_prefix('/') {
-        if stripped.contains(':') {
-            trimmed = stripped;
-        }
-    }
-    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains(';') || trimmed.contains('|') || trimmed.contains('&') {
-        return Err("Invalid characters in switch file path".to_string());
-    }
-    Ok(trimmed.replace("://", ":/"))
-}
-
-fn is_switch_binary_extension(path: &str) -> bool {
-    let lower = path.trim().to_ascii_lowercase();
-    [
-        ".bin", ".zip", ".tar", ".gz", ".tgz", ".mdb", ".dat", ".img", ".pkg", ".ipe", ".cc", ".elf", ".so", ".exe",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-}
-
-fn is_switch_text_extension(path: &str) -> bool {
-    let lower = path.trim().to_ascii_lowercase();
-    [
-        ".cfg", ".txt", ".log", ".conf", ".ini", ".xml", ".json", ".csv", ".pem", ".crt", ".key", ".pub", ".sh", ".py",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
 }
 
 fn resolve_sftp_binary() -> String {
@@ -571,20 +409,12 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
     std::fs::write(&batch_file, batch_commands.as_bytes())
         .map_err(|e| format!("Failed to write temporary SFTP batch file: {}", e))?;
 
-    #[cfg(target_os = "windows")]
-    let null_host = "NUL";
-    #[cfg(not(target_os = "windows"))]
-    let null_host = "/dev/null";
-    let known_hosts_arg = format!("UserKnownHostsFile={}", null_host);
-
     let mut cmd = std::process::Command::new(resolve_sftp_binary());
+    cmd.args(["-P", &port.to_string()]);
+    for arg in crate::remote::get_ssh_host_key_args() {
+        cmd.arg(arg);
+    }
     cmd.args([
-        "-P",
-        &port.to_string(),
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        &known_hosts_arg,
         "-o",
         "LogLevel=ERROR",
         "-o",
@@ -623,6 +453,7 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
     if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
         if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "sftp_native") {
             cmd.env("SSH_ASKPASS", &script_path);
+            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
             cmd.env("DISPLAY", "1");
             temp_askpass = Some(auth_dir);
@@ -712,111 +543,6 @@ fn list_switch_directory(sess: &RemoteSessionConfig, path: &str) -> Result<Remot
     })
 }
 
-/// Parses POSIX ls -la or ls -la --full-time output into RemoteFileInfo
-pub fn parse_ls_output(stdout: &str, dir_path: &str) -> Vec<RemoteFileInfo> {
-    let mut files = Vec::new();
-    let base_dir = if dir_path.ends_with('/') {
-        dir_path.to_string()
-    } else {
-        format!("{}/", dir_path)
-    };
-
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("total ") {
-            continue;
-        }
-
-        // Standard ls -la fields:
-        // [0: mode, 1: links, 2: owner, 3: group, 4: size, ...]
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 8 {
-            continue;
-        }
-
-        // Strictly validate POSIX mode string and numeric link count to prevent misparsing banners/errors
-        if !is_valid_posix_mode(parts[0]) {
-            continue;
-        }
-        if !parts[1].chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-
-        let permissions = parts[0].to_string();
-        let is_dir = permissions.starts_with('d');
-        let is_symlink = permissions.starts_with('l');
-
-        let owner = parts[2].to_string();
-        let group = parts[3].to_string();
-        let size = parts[4].parse::<u64>().unwrap_or(0);
-
-        // Find file name portion
-        // Either full-time (YYYY-MM-DD HH:MM:SS.NNNN +ZZZZ name) or standard (Mon DD HH:MM name)
-        let name_start_idx;
-        let modified = 0u64;
-
-        if parts[5].contains('-') && parts.len() >= 9 {
-            // Full-time format: date time tz name...
-            name_start_idx = 8;
-        } else {
-            // Standard format: month day time name...
-            name_start_idx = 8.min(parts.len().saturating_sub(1));
-        }
-
-        if name_start_idx >= parts.len() {
-            continue;
-        }
-
-        let full_name_raw = parts[name_start_idx..].join(" ");
-        let (name, target) = if is_symlink && full_name_raw.contains(" -> ") {
-            let mut split = full_name_raw.split(" -> ");
-            let link_name = split.next().unwrap_or("").trim().to_string();
-            let link_target = split.next().map(|s| s.trim().to_string());
-            (link_name, link_target)
-        } else {
-            (full_name_raw, None)
-        };
-
-        if name == "." || name == ".." || name.is_empty() {
-            continue;
-        }
-
-        let full_path = format!("{}{}", base_dir, name);
-        let modified_str = if parts.len() >= 8 {
-            Some(format!("{} {}", parts[5], parts[6]))
-        } else {
-            None
-        };
-
-        files.push(RemoteFileInfo {
-            name,
-            path: full_path,
-            is_dir,
-            is_symlink,
-            size: if is_dir { 0 } else { size },
-            modified,
-            modified_str,
-            permissions,
-            owner,
-            group,
-            target,
-        });
-    }
-
-    // Sort folders first, then alphabetical
-    files.sort_by(|a, b| {
-        if a.is_dir && !b.is_dir {
-            std::cmp::Ordering::Less
-        } else if !a.is_dir && b.is_dir {
-            std::cmp::Ordering::Greater
-        } else {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
-        }
-    });
-
-    files
-}
-
 const PYTHON_DIR_LIST_B64: &str = "aW1wb3J0IG9zLCBzeXMsIHN0YXQsIGpzb24KdHJ5OgogICAgaW1wb3J0IHB3ZCwgZ3JwCiAgICBoYXNfcHdkID0gVHJ1ZQpleGNlcHQgRXhjZXB0aW9uOgogICAgaGFzX3B3ZCA9IEZhbHNlCgp0cnk6CiAgICByYXdfcCA9IHN5cy5hcmd2WzFdCiAgICBwID0gb3MucGF0aC5hYnNwYXRoKG9zLnBhdGguZXhwYW5kdXNlcihyYXdfcCkpCiAgICByZXMgPSBbXQogICAgd2l0aCBvcy5zY2FuZGlyKHApIGFzIGl0OgogICAgICAgIGZvciBlIGluIGl0OgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBzdCA9IGUuc3RhdChmb2xsb3dfc3ltbGlua3M9RmFsc2UpCiAgICAgICAgICAgICAgICBpc19kaXIgPSBzdGF0LlNfSVNESVIoc3Quc3RfbW9kZSkKICAgICAgICAgICAgICAgIGlzX3N5bSA9IHN0YXQuU19JU0xOSyhzdC5zdF9tb2RlKQogICAgICAgICAgICAgICAgdGFyZ2V0ID0gb3MucmVhZGxpbmsoZS5wYXRoKSBpZiBpc19zeW0gZWxzZSBOb25lCiAgICAgICAgICAgICAgICBvd25lciA9IHB3ZC5nZXRwd3VpZChzdC5zdF91aWQpLnB3X25hbWUgaWYgaGFzX3B3ZCBlbHNlIHN0cihzdC5zdF91aWQpCiAgICAgICAgICAgICAgICBncm91cCA9IGdycC5nZXRncmdpZChzdC5zdF9naWQpLmdyX25hbWUgaWYgaGFzX3B3ZCBlbHNlIHN0cihzdC5zdF9naWQpCiAgICAgICAgICAgICAgICByZXMuYXBwZW5kKHsKICAgICAgICAgICAgICAgICAgICAibmFtZSI6IGUubmFtZSwKICAgICAgICAgICAgICAgICAgICAicGF0aCI6IG9zLnBhdGguam9pbihwLCBlLm5hbWUpLnJlcGxhY2UoIlxcIiwgIi8iKSwKICAgICAgICAgICAgICAgICAgICAiaXNfZGlyIjogaXNfZGlyLAogICAgICAgICAgICAgICAgICAgICJpc19zeW1saW5rIjogaXNfc3ltLAogICAgICAgICAgICAgICAgICAgICJzaXplIjogMCBpZiBpc19kaXIgZWxzZSBzdC5zdF9zaXplLAogICAgICAgICAgICAgICAgICAgICJtb2RpZmllZCI6IGludChzdC5zdF9tdGltZSksCiAgICAgICAgICAgICAgICAgICAgIm1vZGlmaWVkX3N0ciI6IE5vbmUsCiAgICAgICAgICAgICAgICAgICAgInBlcm1pc3Npb25zIjogc3RhdC5maWxlbW9kZShzdC5zdF9tb2RlKSwKICAgICAgICAgICAgICAgICAgICAib3duZXIiOiBzdHIob3duZXIpLAogICAgICAgICAgICAgICAgICAgICJncm91cCI6IHN0cihncm91cCksCiAgICAgICAgICAgICAgICAgICAgInRhcmdldCI6IHRhcmdldAogICAgICAgICAgICAgICAgfSkKICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgICAgIHBhc3MKICAgIHByaW50KCJfX0pTT05fU1RBUlRfXyIgKyBqc29uLmR1bXBzKHsiY3VycmVudF9wYXRoIjogcCwgIml0ZW1zIjogcmVzfSkgKyAiX19KU09OX0VORF9fIikKZXhjZXB0IEV4Y2VwdGlvbjoKICAgIHN5cy5leGl0KDEpCg==";
 
 const PYTHON_SINGLE_UPLOAD_B64: &str = "aW1wb3J0IG9zLCBzeXMKcGFydF9wYXRoID0gb3MucGF0aC5hYnNwYXRoKG9zLnBhdGguZXhwYW5kdXNlcihzeXMuYXJndlsxXSkpCnRhcmdldF9wYXRoID0gb3MucGF0aC5hYnNwYXRoKG9zLnBhdGguZXhwYW5kdXNlcihzeXMuYXJndlsyXSkpCnJlc3VtZSA9IHN5cy5hcmd2WzNdID09ICIxIgoKb3MubWFrZWRpcnMob3MucGF0aC5kaXJuYW1lKHBhcnRfcGF0aCksIGV4aXN0X29rPVRydWUpCm9zLm1ha2VkaXJzKG9zLnBhdGguZGlybmFtZSh0YXJnZXRfcGF0aCksIGV4aXN0X29rPVRydWUpCgpvZmZzZXQgPSAwCmlmIHJlc3VtZSBhbmQgb3MucGF0aC5leGlzdHMocGFydF9wYXRoKToKICAgIHRyeToKICAgICAgICBvZmZzZXQgPSBvcy5wYXRoLmdldHNpemUocGFydF9wYXRoKQogICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICBvZmZzZXQgPSAwCgpzeXMuc3Rkb3V0LndyaXRlKGYiT0ZGU0VUIHtvZmZzZXR9XG4iKQpzeXMuc3Rkb3V0LmZsdXNoKCkKCm1vZGUgPSAnYWInIGlmIG9mZnNldCA+IDAgZWxzZSAnd2InCndpdGggb3BlbihwYXJ0X3BhdGgsIG1vZGUpIGFzIGY6CiAgICB3aGlsZSBUcnVlOgogICAgICAgIGNodW5rID0gc3lzLnN0ZGluLmJ1ZmZlci5yZWFkKDY1NTM2KQogICAgICAgIGlmIG5vdCBjaHVuazoKICAgICAgICAgICAgYnJlYWsKICAgICAgICBmLndyaXRlKGNodW5rKQoKdHJ5OgogICAgb3MucmVwbGFjZShwYXJ0X3BhdGgsIHRhcmdldF9wYXRoKQogICAgZmluYWxfc3ogPSBvcy5wYXRoLmdldHNpemUodGFyZ2V0X3BhdGgpCiAgICBzeXMuc3Rkb3V0LndyaXRlKGYiT0sge2ZpbmFsX3N6fVxuIikKICAgIHN5cy5zdGRvdXQuZmx1c2goKQpleGNlcHQgRXhjZXB0aW9uIGFzIGU6CiAgICBzeXMuc3Rkb3V0LndyaXRlKGYiRVJSIHtlfVxuIikKICAgIHN5cy5zdGRvdXQuZmx1c2goKQogICAgc3lzLmV4aXQoMSkK";
@@ -865,13 +591,37 @@ pub fn list_sftp_directory(sess: &RemoteSessionConfig, path: &str, force: bool) 
         return Ok(dir_res);
     }
 
-    let escaped = clean_path.replace('\'', "'\\''");
+    // Prefer persistent binary SFTP v3 channel (supports `internal-sftp`/chroot hosts and avoids per-click SSH handshakes).
+    // Automatically falls back to POSIX shell probing only when the remote server lacks an SFTP subsystem.
+    match sftp_client::with_pooled_channel(sess, |wire| wire.list_dir(clean_path)) {
+        Ok(dir_res) => {
+            let mut guard = REMOTE_DIR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(std::collections::HashMap::new);
+            map.insert(cache_key, (dir_res.clone(), Instant::now()));
+            return Ok(dir_res);
+        }
+        Err(SftpError::Status { code, message }) => {
+            return Err(if message.is_empty() {
+                format!("SFTP directory listing failed (status {})", code)
+            } else {
+                message
+            });
+        }
+        Err(SftpError::AuthOrNetwork(msg)) => {
+            return Err(msg);
+        }
+        Err(SftpError::SubsystemUnavailable(_)) | Err(SftpError::Transport(_)) => {
+            // Fall through cleanly to POSIX shell / switch CLI probe below
+        }
+    }
+
+    let quoted_path = posix_single_quote(clean_path);
 
     // Clean probe command using base64-encoded Python script with reliable POSIX sh fallback.
-    // Do not silence `cd` / `ls` stderr on the final fallback so real permission/not-found errors surface cleanly.
+    // Strictly single-quoted path prevents `$`/`"`/`` ` `` expansion and remote shell injection.
     let probe_cmd = format!(
-        r#"python3 -c "import base64; exec(base64.b64decode('{}').decode('utf-8'))" "{}" 2>/dev/null || (LC_ALL=C; export LC_ALL; p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && cd "$p" && pwd && (ls -la --full-time 2>/dev/null || ls -la))"#,
-        PYTHON_DIR_LIST_B64, escaped, escaped
+        r#"python3 -c "import base64; exec(base64.b64decode('{}').decode('utf-8'))" {} 2>/dev/null || (LC_ALL=C; export LC_ALL; p={} && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && cd -- "$p" && pwd && (ls -la --full-time 2>/dev/null || ls -la))"#,
+        PYTHON_DIR_LIST_B64, quoted_path, quoted_path
     );
 
     for probe_attempt in 0..2 {
@@ -979,45 +729,6 @@ pub fn list_sftp_directory(sess: &RemoteSessionConfig, path: &str, force: bool) 
     Err("Failed to read remote directory listing".to_string())
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input.bytes().filter(|&b| b != b'=' && !b.is_ascii_whitespace()).collect();
-    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
-    let val = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-
-    let mut chunks = clean.chunks_exact(4);
-    for chunk in chunks.by_ref() {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        let c = val(chunk[2])?;
-        let d = val(chunk[3])?;
-        out.push((a << 2) | (b >> 4));
-        out.push((b << 4) | (c >> 2));
-        out.push((c << 6) | d);
-    }
-    let rem = chunks.remainder();
-    if rem.len() == 2 {
-        let a = val(rem[0])?;
-        let b = val(rem[1])?;
-        out.push((a << 2) | (b >> 4));
-    } else if rem.len() == 3 {
-        let a = val(rem[0])?;
-        let b = val(rem[1])?;
-        let c = val(rem[2])?;
-        out.push((a << 2) | (b >> 4));
-        out.push((b << 4) | (c >> 2));
-    }
-    Some(out)
-}
-
 pub fn read_sftp_file(sess: &RemoteSessionConfig, path: &str, max_bytes: Option<u64>) -> Result<FileContentResult, String> {
     let limit = max_bytes.unwrap_or(2 * 1024 * 1024); // 2MB default limit
     if is_switch_session(sess) {
@@ -1043,19 +754,39 @@ pub fn read_sftp_file(sess: &RemoteSessionConfig, path: &str, max_bytes: Option<
             truncated,
         });
     }
-    let escaped = path.replace('\'', "'\\''");
+
+    match sftp_client::with_pooled_channel(sess, |wire| wire.read_file(path, limit)) {
+        Ok((raw_bytes, size, truncated)) => {
+            return Ok(FileContentResult {
+                content: String::from_utf8_lossy(&raw_bytes).to_string(),
+                size,
+                truncated,
+            });
+        }
+        Err(SftpError::Status { code, message }) => {
+            return Err(if message.is_empty() {
+                format!("Failed to read remote file (SFTP status {})", code)
+            } else {
+                message
+            });
+        }
+        Err(SftpError::AuthOrNetwork(msg)) => return Err(msg),
+        Err(SftpError::SubsystemUnavailable(_)) | Err(SftpError::Transport(_)) => {}
+    }
+
+    let quoted_path = posix_single_quote(path);
 
     // Check size first
     let stat_cmd = format!(
-        r#"python3 -c "import os,sys; p=os.path.expanduser(sys.argv[1]); print(os.path.getsize(p) if os.path.exists(p) else 0)" "{}" 2>/dev/null || (p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && wc -c < "$p" 2>/dev/null || echo 0)"#,
-        escaped, escaped
+        r#"python3 -c "import os,sys; p=os.path.expanduser(sys.argv[1]); print(os.path.getsize(p) if os.path.exists(p) else 0)" {} 2>/dev/null || (p={} && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && wc -c < "$p" 2>/dev/null || echo 0)"#,
+        quoted_path, quoted_path
     );
     let size_out = run_sftp_ssh_cmd(sess, &stat_cmd, 10).unwrap_or_else(|_| "0".into());
     let size = size_out.trim().parse::<u64>().unwrap_or(0);
 
     let cmd = format!(
-        r#"python3 -c "import sys,os,base64; p=os.path.expanduser(sys.argv[1]); f=open(p, 'rb'); sys.stdout.buffer.write(base64.b64encode(f.read({}))); f.close()" "{}" 2>/dev/null || (p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && head -c {} "$p" | base64)"#,
-        limit, escaped, escaped, limit
+        r#"python3 -c "import sys,os,base64; p=os.path.expanduser(sys.argv[1]); f=open(p, 'rb'); sys.stdout.buffer.write(base64.b64encode(f.read({}))); f.close()" {} 2>/dev/null || (p={} && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && head -c {} "$p" | base64)"#,
+        limit, quoted_path, quoted_path, limit
     );
 
     let b64_output = run_sftp_ssh_cmd(sess, &cmd, 15)?;
@@ -1075,11 +806,25 @@ pub fn read_sftp_file(sess: &RemoteSessionConfig, path: &str, max_bytes: Option<
 
 pub fn read_sftp_file_bytes(sess: &RemoteSessionConfig, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, String> {
     let limit = max_bytes.unwrap_or(50 * 1024 * 1024);
-    let escaped = path.replace('\'', "'\\''");
+    if !is_switch_session(sess) {
+        match sftp_client::with_pooled_channel(sess, |wire| wire.read_file(path, limit)) {
+            Ok((raw_bytes, _, _)) => return Ok(raw_bytes),
+            Err(SftpError::Status { code, message }) => {
+                return Err(if message.is_empty() {
+                    format!("Failed to read remote binary file (SFTP status {})", code)
+                } else {
+                    message
+                });
+            }
+            Err(SftpError::AuthOrNetwork(msg)) => return Err(msg),
+            Err(SftpError::SubsystemUnavailable(_)) | Err(SftpError::Transport(_)) => {}
+        }
+    }
+    let quoted_path = posix_single_quote(path);
 
     let cmd = format!(
-        r#"python3 -c "import sys,os,base64; p=os.path.expanduser(sys.argv[1]); f=open(p, 'rb'); sys.stdout.buffer.write(base64.b64encode(f.read({}))); f.close()" "{}" 2>/dev/null || (p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && head -c {} "$p" | base64)"#,
-        limit, escaped, escaped, limit
+        r#"python3 -c "import sys,os,base64; p=os.path.expanduser(sys.argv[1]); f=open(p, 'rb'); sys.stdout.buffer.write(base64.b64encode(f.read({}))); f.close()" {} 2>/dev/null || (p={} && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && head -c {} "$p" | base64)"#,
+        limit, quoted_path, quoted_path, limit
     );
 
     let b64_output = run_sftp_ssh_cmd(sess, &cmd, 30)?;
@@ -1092,28 +837,87 @@ pub fn write_sftp_file(sess: &RemoteSessionConfig, path: &str, content: &str) ->
     if is_switch_session(sess) {
         return Err("Direct inline saving is not supported on network switches; upload the edited file via SFTP (requires 'sftp server enable') or FTP.".to_string());
     }
-    let escaped = path.replace('\'', "'\\''");
+    match sftp_client::with_pooled_channel(sess, |wire| wire.write_file(path, content.as_bytes())) {
+        Ok(()) => {
+            invalidate_remote_dir_cache(&sess.id);
+            return Ok(());
+        }
+        Err(SftpError::Status { code, message }) => {
+            return Err(if message.is_empty() {
+                format!("Remote write failed (SFTP status {})", code)
+            } else {
+                format!("Remote write failed: {}", message)
+            });
+        }
+        Err(SftpError::AuthOrNetwork(msg)) => return Err(msg),
+        Err(SftpError::SubsystemUnavailable(_)) | Err(SftpError::Transport(_)) => {}
+    }
+    let quoted_path = posix_single_quote(path);
     let cmd = format!(
-        r#"python3 -c "import sys,os; p=os.path.expanduser(sys.argv[1]); f=open(p, 'wb'); f.write(sys.stdin.buffer.read()); f.close()" "{}" 2>/dev/null || (p="{}" && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && cat > "$p")"#,
-        escaped, escaped
+        r#"python3 -c "import sys,os; p=os.path.expanduser(sys.argv[1]); f=open(p, 'wb'); f.write(sys.stdin.buffer.read()); f.close()" {} 2>/dev/null || (p={} && case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac && cat > "$p")"#,
+        quoted_path, quoted_path
     );
 
     let (mut child, temp_askpass) = spawn_sftp_ssh_cmd(sess, &cmd, true)?;
+    // Drain stdout/stderr concurrently to avoid pipe deadlocks on large writes
+    let stdout_drain = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = s.read_to_end(&mut sink);
+        })
+    });
+    let stderr_drain = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut err = String::new();
+            let _ = s.read_to_string(&mut err);
+            err
+        })
+    });
+
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(content.as_bytes())
-            .map_err(|e| format!("Failed to write content to remote file: {}", e))?;
+        let write_res = stdin.write_all(content.as_bytes());
+        drop(stdin);
+        if let Err(e) = write_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(ref p) = temp_askpass {
+                let _ = std::fs::remove_dir_all(p);
+            }
+            return Err(format!("Failed to write content to remote file: {}", e));
+        }
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("Failed to complete remote write: {}", e))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("Remote file write timed out after 30s".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => break Err(format!("Failed to complete remote write: {}", e)),
+        }
+    };
+
+    if let Some(h) = stdout_drain {
+        let _ = h.join();
+    }
+    let stderr_text = stderr_drain.and_then(|h| h.join().ok()).unwrap_or_default();
 
     if let Some(ref p) = temp_askpass {
         let _ = std::fs::remove_dir_all(p);
     }
 
-    if !status.success() {
+    let exit_status = status?;
+    if !exit_status.success() {
+        let detail = stderr_text.trim();
+        if !detail.is_empty() {
+            return Err(format!("Remote write failed: {}", detail));
+        }
         return Err("Remote write process returned non-zero exit code".to_string());
     }
 
@@ -1127,8 +931,23 @@ pub fn create_sftp_directory(sess: &RemoteSessionConfig, path: &str) -> Result<(
         invalidate_remote_dir_cache(&sess.id);
         return Ok(());
     }
-    let escaped = path.replace('\'', "'\\''");
-    let cmd = format!(r#"sh -c 'mkdir -p '\''{}'\'''"#, escaped);
+    match sftp_client::with_pooled_channel(sess, |wire| wire.mkdir_p(path)) {
+        Ok(()) => {
+            invalidate_remote_dir_cache(&sess.id);
+            return Ok(());
+        }
+        Err(SftpError::Status { code, message }) => {
+            return Err(if message.is_empty() {
+                format!("Failed to create directory (SFTP status {})", code)
+            } else {
+                message
+            });
+        }
+        Err(SftpError::AuthOrNetwork(msg)) => return Err(msg),
+        Err(SftpError::SubsystemUnavailable(_)) | Err(SftpError::Transport(_)) => {}
+    }
+    let quoted_path = posix_single_quote(path);
+    let cmd = format!(r#"p={}; case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac; mkdir -p -- "$p""#, quoted_path);
     run_sftp_ssh_cmd(sess, &cmd, 10)?;
     invalidate_remote_dir_cache(&sess.id);
     Ok(())
@@ -1138,8 +957,23 @@ pub fn create_sftp_file(sess: &RemoteSessionConfig, path: &str) -> Result<(), St
     if is_switch_session(sess) {
         return Err("Creating blank files directly on network switch flash is not supported via CLI; upload a file via SFTP or FTP.".to_string());
     }
-    let escaped = path.replace('\'', "'\\''");
-    let cmd = format!(r#"sh -c 'touch '\''{}'\'''"#, escaped);
+    match sftp_client::with_pooled_channel(sess, |wire| wire.create_file(path)) {
+        Ok(()) => {
+            invalidate_remote_dir_cache(&sess.id);
+            return Ok(());
+        }
+        Err(SftpError::Status { code, message }) => {
+            return Err(if message.is_empty() {
+                format!("Failed to create remote file (SFTP status {})", code)
+            } else {
+                message
+            });
+        }
+        Err(SftpError::AuthOrNetwork(msg)) => return Err(msg),
+        Err(SftpError::SubsystemUnavailable(_)) | Err(SftpError::Transport(_)) => {}
+    }
+    let quoted_path = posix_single_quote(path);
+    let cmd = format!(r#"p={}; case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac; touch -- "$p""#, quoted_path);
     run_sftp_ssh_cmd(sess, &cmd, 10)?;
     invalidate_remote_dir_cache(&sess.id);
     Ok(())
@@ -1157,8 +991,23 @@ pub fn delete_sftp_item(sess: &RemoteSessionConfig, path: &str, is_dir: bool) ->
         invalidate_remote_dir_cache(&sess.id);
         return Ok(());
     }
-    let escaped = path.replace('\'', "'\\''");
-    let cmd = format!(r#"sh -c 'rm -rf -- '\''{}'\'''"#, escaped);
+    match sftp_client::with_pooled_channel(sess, |wire| wire.delete_item(path, is_dir)) {
+        Ok(()) => {
+            invalidate_remote_dir_cache(&sess.id);
+            return Ok(());
+        }
+        Err(SftpError::Status { code, message }) => {
+            return Err(if message.is_empty() {
+                format!("Failed to delete remote item (SFTP status {})", code)
+            } else {
+                message
+            });
+        }
+        Err(SftpError::AuthOrNetwork(msg)) => return Err(msg),
+        Err(SftpError::SubsystemUnavailable(_)) | Err(SftpError::Transport(_)) => {}
+    }
+    let quoted_path = posix_single_quote(path);
+    let cmd = format!(r#"p={}; case "$p" in "~"|"~/"*) p="$HOME${{p#\~}}" ;; esac; rm -rf -- "$p""#, quoted_path);
     run_sftp_ssh_cmd(sess, &cmd, 15)?;
     invalidate_remote_dir_cache(&sess.id);
     Ok(())
@@ -1172,270 +1021,597 @@ pub fn rename_sftp_item(sess: &RemoteSessionConfig, old_path: &str, new_path: &s
         invalidate_remote_dir_cache(&sess.id);
         return Ok(());
     }
-    let old_escaped = old_path.replace('\'', "'\\''");
-    let new_escaped = new_path.replace('\'', "'\\''");
-    let cmd = format!(r#"sh -c 'mv -f -- '\''{}'\'' '\''{}'\'''"#, old_escaped, new_escaped);
+    match sftp_client::with_pooled_channel(sess, |wire| wire.rename_item(old_path, new_path)) {
+        Ok(()) => {
+            invalidate_remote_dir_cache(&sess.id);
+            return Ok(());
+        }
+        Err(SftpError::Status { code, message }) => {
+            return Err(if message.is_empty() {
+                format!("Failed to rename remote item (SFTP status {})", code)
+            } else {
+                message
+            });
+        }
+        Err(SftpError::AuthOrNetwork(msg)) => return Err(msg),
+        Err(SftpError::SubsystemUnavailable(_)) | Err(SftpError::Transport(_)) => {}
+    }
+    let old_q = posix_single_quote(old_path);
+    let new_q = posix_single_quote(new_path);
+    let cmd = format!(
+        r#"o={}; n={}; case "$o" in "~"|"~/"*) o="$HOME${{o#\~}}" ;; esac; case "$n" in "~"|"~/"*) n="$HOME${{n#\~}}" ;; esac; mv -f -- "$o" "$n""#,
+        old_q, new_q
+    );
     run_sftp_ssh_cmd(sess, &cmd, 15)?;
     invalidate_remote_dir_cache(&sess.id);
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust RFC 959 FTP Client Implementation
+// Resumable Download & Upload with Breakpoint Continuation
 // ---------------------------------------------------------------------------
 
-pub struct SimpleFtpClient {
-    stream: TcpStream,
-    peer_addr: SocketAddr,
-}
-
-impl SimpleFtpClient {
-    pub fn connect(host: &str, port: u16, user: Option<&str>, pass: Option<&str>) -> Result<Self, String> {
-        let addr_str = format!("{}:{}", host, port);
-        let socket_addrs: Vec<SocketAddr> = addr_str
-            .to_socket_addrs()
-            .map_err(|e| format!("Failed to resolve FTP host [{}]: {}", addr_str, e))?
-            .collect();
-
-        if socket_addrs.is_empty() {
-            return Err(format!("Host could not be resolved: {}", host));
-        }
-
-        let stream = TcpStream::connect_timeout(&socket_addrs[0], Duration::from_secs(6))
-            .map_err(|e| format!("Failed to connect to FTP server [{}]: {}", addr_str, e))?;
-
-        stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .map_err(|e| format!("Failed to set read timeout: {}", e))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| format!("Failed to set write timeout: {}", e))?;
-
-        let mut client = Self {
-            stream,
-            peer_addr: socket_addrs[0],
-        };
-
-        // Read banner (220)
-        let (code, banner) = client.read_response()?;
-        if code != 220 {
-            return Err(format!("FTP banner error (code {}): {}", code, banner));
-        }
-
-        // Login
-        let u = user.unwrap_or("anonymous");
-        let (user_code, user_resp) = client.send_cmd(&format!("USER {}", u))?;
-        if user_code == 331 {
-            let p = pass.unwrap_or("anonymous@aiterminal.com");
-            let (pass_code, pass_resp) = client.send_cmd(&format!("PASS {}", p))?;
-            if pass_code != 230 {
-                return Err(format!("FTP authentication failed: {}", pass_resp));
-            }
-        } else if user_code != 230 {
-            return Err(format!("FTP USER command rejected: {}", user_resp));
-        }
-
-        // Set binary transfer mode
-        let (type_code, _) = client.send_cmd("TYPE I")?;
-        if type_code != 200 {
-            return Err("Failed to set binary transfer mode (TYPE I)".to_string());
-        }
-
-        Ok(client)
+/// Attempts a binary SFTP v3 streaming download (supporting `internal-sftp` / chroot hosts,
+/// breakpoint resume via `.ait_part`, pause, cancel, and 250ms progress updates).
+/// Returns `None` ONLY when the remote host has no SFTP subsystem so the caller falls back
+/// seamlessly to the POSIX shell streaming path.
+#[allow(clippy::too_many_arguments)]
+fn try_download_via_sftp_v3(
+    app: &AppHandle,
+    state: &FileManagerState,
+    task_id: &str,
+    session: &RemoteSessionConfig,
+    remote_path: &str,
+    local_path: &str,
+    resume: bool,
+) -> Option<Result<(), String>> {
+    if sftp_client::is_subsystem_marked_unavailable(&session.id) {
+        return None;
     }
 
-    pub fn read_response(&mut self) -> Result<(u32, String), String> {
-        let mut reader = BufReader::new(&mut self.stream);
-        let mut full_output = String::new();
-
-        loop {
-            let mut line = String::new();
-            let bytes_read = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("FTP read error: {}", e))?;
-
-            if bytes_read == 0 {
-                return Err("FTP server closed connection unexpectedly".to_string());
-            }
-
-            full_output.push_str(&line);
-
-            // Multiline response ends with 3 digits followed by a space
-            if line.len() >= 4 {
-                let code_part = &line[..3];
-                let delim = line.as_bytes()[3];
-                if code_part.chars().all(|c| c.is_ascii_digit()) && delim == b' ' {
-                    let code: u32 = code_part.parse().unwrap_or(0);
-                    return Ok((code, full_output.trim().to_string()));
-                }
-            }
+    let mut ch = match LiveSftpChannel::connect(session) {
+        Ok(c) => c,
+        Err(e) if e.should_fallback_to_shell() => {
+            sftp_client::mark_subsystem_unavailable(&session.id);
+            return None;
         }
-    }
-
-    pub fn send_cmd(&mut self, cmd: &str) -> Result<(u32, String), String> {
-        let payload = format!("{}\r\n", cmd);
-        self.stream
-            .write_all(payload.as_bytes())
-            .map_err(|e| format!("FTP write command error: {}", e))?;
-        self.read_response()
-    }
-
-    pub fn pwd(&mut self) -> Result<String, String> {
-        let (code, resp) = self.send_cmd("PWD")?;
-        if code != 257 {
-            return Err(format!("PWD failed: {}", resp));
+        Err(e) if e.is_transport() => return None,
+        Err(e) => {
+            let err_msg = e.to_string();
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id: session.id.clone(),
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "download".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes: 0,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "error".into(),
+                    error: Some(err_msg.clone()),
+                },
+            );
+            return Some(Err(err_msg));
         }
-        if let Some(start) = resp.find('"') {
-            if let Some(end) = resp[start + 1..].find('"') {
-                return Ok(resp[start + 1..start + 1 + end].to_string());
-            }
+    };
+
+    let (cancel_flag, pause_flag) = state.register_task(task_id);
+    let session_id = session.id.clone();
+    let part_path = format!("{}.ait_part", local_path);
+    let resolved_remote = sftp_client::resolve_sftp_path(&ch.wire.home_dir, remote_path);
+
+    let emit_err = |err_msg: &str, transferred: u64, total: u64| {
+        let _ = app.emit(
+            "file-transfer-progress",
+            TransferProgressEvent {
+                task_id: task_id.to_string(),
+                session_id: session_id.clone(),
+                remote_path: remote_path.to_string(),
+                local_path: local_path.to_string(),
+                direction: "download".into(),
+                protocol: "sftp".into(),
+                transferred_bytes: transferred,
+                total_bytes: total,
+                speed_bps: 0,
+                percentage: if total > 0 {
+                    (transferred as f64 / total as f64) * 100.0
+                } else {
+                    0.0
+                },
+                status: "error".into(),
+                error: Some(err_msg.to_string()),
+            },
+        );
+    };
+
+    let stat_size = ch
+        .wire
+        .stat(&resolved_remote, true)
+        .ok()
+        .and_then(|a| a.size);
+    let total_bytes = stat_size.unwrap_or(0);
+
+    let handle = match ch.wire.open_file(&resolved_remote, sftp_client::SSH_FXF_READ) {
+        Ok(h) => h,
+        Err(e) => {
+            let msg = format!("Failed to open remote file for download: {}", e);
+            state.unregister_task(task_id);
+            emit_err(&msg, 0, total_bytes);
+            return Some(Err(msg));
         }
-        Ok("/".to_string())
-    }
+    };
 
-    pub fn cwd(&mut self, path: &str) -> Result<(), String> {
-        let (code, resp) = self.send_cmd(&format!("CWD {}", path))?;
-        if code != 250 {
-            return Err(format!("CWD failed: {}", resp));
-        }
-        Ok(())
-    }
-
-    pub fn open_pasv_data_stream(&mut self) -> Result<TcpStream, String> {
-        let (code, resp) = self.send_cmd("PASV")?;
-        if code != 227 {
-            return Err(format!("PASV failed (code {}): {}", code, resp));
-        }
-
-        // Parse (h1,h2,h3,h4,p1,p2)
-        let open_paren = resp.find('(').ok_or("Invalid PASV response format")?;
-        let close_paren = resp.rfind(')').ok_or("Invalid PASV response format")?;
-        let inner = &resp[open_paren + 1..close_paren];
-        let nums: Result<Vec<u16>, _> = inner.split(',').map(|s| s.trim().parse::<u16>()).collect();
-        let nums = nums.map_err(|_| "Failed to parse PASV numbers")?;
-
-        if nums.len() != 6 {
-            return Err("Invalid number of octets in PASV response".to_string());
-        }
-
-        let port = (nums[4] << 8) + nums[5];
-        let mut ip = IpAddr::V4(Ipv4Addr::new(
-            nums[0] as u8,
-            nums[1] as u8,
-            nums[2] as u8,
-            nums[3] as u8,
-        ));
-
-        // If server returns local 127.0.0.1 or 0.0.0.0, use the control connection's remote IP
-        if ip.is_loopback() || ip.is_unspecified() {
-            ip = self.peer_addr.ip();
-        }
-
-        let data_addr = SocketAddr::new(ip, port);
-        let data_stream = TcpStream::connect_timeout(&data_addr, Duration::from_secs(6))
-            .map_err(|e| format!("Failed to open PASV data channel [{}]: {}", data_addr, e))?;
-
-        data_stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .map_err(|e| format!("Failed to set data read timeout: {}", e))?;
-        data_stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| format!("Failed to set data write timeout: {}", e))?;
-
-        Ok(data_stream)
-    }
-
-    pub fn list(&mut self, path: &str) -> Result<RemoteDirectoryResult, String> {
-        let mut data_stream = self.open_pasv_data_stream()?;
-        let target_path = if path.trim().is_empty() { "." } else { path.trim() };
-
-        let (code, _) = self.send_cmd(&format!("LIST -la {}", target_path))?;
-        if code != 150 && code != 125 {
-            // Network switch FTP servers (H3C/Huawei/Cisco) often reject POSIX flags like `-la`
-            drop(data_stream);
-            data_stream = self.open_pasv_data_stream()?;
-            let fallback_cmd = if target_path == "." || target_path == "~" || target_path == "/" {
-                "LIST".to_string()
-            } else {
-                format!("LIST {}", target_path)
-            };
-            let (c2, r2) = self.send_cmd(&fallback_cmd)?;
-            if c2 != 150 && c2 != 125 {
-                return Err(format!("LIST command rejected (code {}): {}", c2, r2));
-            }
-        }
-
-        let mut data = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match data_stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => data.extend_from_slice(&buf[..n]),
-                Err(e) => return Err(format!("Error reading FTP data: {}", e)),
-            }
-        }
-        drop(data_stream);
-
-        // Read 226 Transfer complete from control connection
-        let (complete_code, complete_resp) = self.read_response()?;
-        if complete_code != 226 && complete_code != 250 {
-            return Err(format!("FTP transfer not complete: {}", complete_resp));
-        }
-
-        let raw_list = String::from_utf8_lossy(&data).to_string();
-        let pwd = self.pwd().unwrap_or_else(|_| target_path.to_string());
-        let mut items = parse_ls_output(&raw_list, &pwd);
-        let mut current_path = pwd.clone();
-        if items.is_empty() {
-            let (sw_dir, sw_items) = parse_switch_dir_output(&raw_list, &pwd);
-            if !sw_items.is_empty() {
-                current_path = sw_dir;
-                items = sw_items;
-            }
-        }
-        Ok(RemoteDirectoryResult {
-            current_path,
-            items,
-        })
-    }
-
-    pub fn delete(&mut self, path: &str, is_dir: bool) -> Result<(), String> {
-        let cmd = if is_dir {
-            format!("RMD {}", path)
+    let mut offset = 0u64;
+    let mut local_file = match if resume && Path::new(&part_path).exists() {
+        let existing_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        if total_bytes == 0 || existing_len < total_bytes {
+            offset = existing_len;
+            std::fs::OpenOptions::new().create(true).append(true).open(&part_path)
         } else {
-            format!("DELE {}", path)
-        };
-        let (code, resp) = self.send_cmd(&cmd)?;
-        if code != 250 {
-            return Err(format!("Delete failed: {}", resp));
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
         }
-        Ok(())
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+    } {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = ch.wire.close_handle(&handle);
+            let msg = format!("Failed to create/open local download destination: {}", e);
+            state.unregister_task(task_id);
+            emit_err(&msg, 0, total_bytes);
+            return Some(Err(msg));
+        }
+    };
+
+    let mut transferred_bytes = offset;
+    let mut last_emit = Instant::now();
+    let mut last_bytes = transferred_bytes;
+
+    let stream_outcome = ch.wire.stream_read_pipelined(
+        &handle,
+        offset,
+        None,
+        stat_size,
+        Some(&cancel_flag),
+        Some(&pause_flag),
+        |chunk| {
+            local_file.write_all(chunk)?;
+            transferred_bytes += chunk.len() as u64;
+
+            let now = Instant::now();
+            if now.duration_since(last_emit) >= Duration::from_millis(250) {
+                let elapsed = now.duration_since(last_emit).as_secs_f64();
+                let speed = if elapsed > 0.0 {
+                    ((transferred_bytes - last_bytes) as f64 / elapsed) as u64
+                } else {
+                    0
+                };
+                last_emit = now;
+                last_bytes = transferred_bytes;
+                let percentage = if total_bytes > 0 {
+                    ((transferred_bytes as f64 / total_bytes as f64) * 100.0).min(99.0)
+                } else {
+                    0.0
+                };
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id: task_id.to_string(),
+                        session_id: session_id.clone(),
+                        remote_path: remote_path.to_string(),
+                        local_path: local_path.to_string(),
+                        direction: "download".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes,
+                        total_bytes,
+                        speed_bps: speed,
+                        percentage,
+                        status: "transferring".into(),
+                        error: None,
+                    },
+                );
+            }
+            Ok(())
+        },
+    );
+
+    match stream_outcome {
+        Ok(sftp_client::SftpStreamOutcome::Completed) => {}
+        Ok(sftp_client::SftpStreamOutcome::Cancelled) => {
+            ch.kill_now();
+            drop(local_file);
+            let _ = std::fs::remove_file(&part_path);
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "download".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "cancelled".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+        Ok(sftp_client::SftpStreamOutcome::Paused) => {
+            ch.kill_now();
+            drop(local_file);
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "download".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: if total_bytes > 0 {
+                        (transferred_bytes as f64 / total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    },
+                    status: "paused".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+        Err(sftp_client::SftpStreamError::LocalIo(e)) => {
+            let _ = ch.wire.close_handle(&handle);
+            let msg = format!("Failed to write to local file: {}", e);
+            state.unregister_task(task_id);
+            emit_err(&msg, transferred_bytes, total_bytes);
+            return Some(Err(msg));
+        }
+        Err(sftp_client::SftpStreamError::Sftp(e)) => {
+            let _ = ch.wire.close_handle(&handle);
+            let msg = format!("SFTP read error during download: {}", e);
+            state.unregister_task(task_id);
+            emit_err(&msg, transferred_bytes, total_bytes);
+            return Some(Err(msg));
+        }
     }
 
-    pub fn mkdir(&mut self, path: &str) -> Result<(), String> {
-        let (code, resp) = self.send_cmd(&format!("MKD {}", path))?;
-        if code != 257 && code != 250 {
-            return Err(format!("MKD failed: {}", resp));
-        }
-        Ok(())
+    let _ = ch.wire.close_handle(&handle);
+    drop(local_file);
+
+    if let Err(e) = std::fs::rename(&part_path, local_path) {
+        let msg = format!("Failed to rename downloaded file to destination: {}", e);
+        state.unregister_task(task_id);
+        emit_err(&msg, transferred_bytes, total_bytes);
+        return Some(Err(msg));
     }
 
-    pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
-        let (c1, r1) = self.send_cmd(&format!("RNFR {}", old_path))?;
-        if c1 != 350 {
-            return Err(format!("RNFR failed: {}", r1));
-        }
-        let (c2, r2) = self.send_cmd(&format!("RNTO {}", new_path))?;
-        if c2 != 250 {
-            return Err(format!("RNTO failed: {}", r2));
-        }
-        Ok(())
-    }
+    state.unregister_task(task_id);
+    let _ = app.emit(
+        "file-transfer-progress",
+        TransferProgressEvent {
+            task_id: task_id.to_string(),
+            session_id,
+            remote_path: remote_path.to_string(),
+            local_path: local_path.to_string(),
+            direction: "download".into(),
+            protocol: "sftp".into(),
+            transferred_bytes,
+            total_bytes: transferred_bytes.max(total_bytes),
+            speed_bps: 0,
+            percentage: 100.0,
+            status: "completed".into(),
+            error: None,
+        },
+    );
+    Some(Ok(()))
 }
 
-// ---------------------------------------------------------------------------
-// Resumable Download & Upload with Breakpoint Continuation (断点续传)
-// ---------------------------------------------------------------------------
+/// Attempts a binary SFTP v3 streaming upload (supporting `internal-sftp` / chroot hosts,
+/// breakpoint resume via `.ait_part`, atomic rename, pause, cancel, and 250ms progress updates).
+#[allow(clippy::too_many_arguments)]
+fn try_upload_via_sftp_v3(
+    app: &AppHandle,
+    state: &FileManagerState,
+    task_id: &str,
+    session: &RemoteSessionConfig,
+    local_path: &str,
+    remote_path: &str,
+    resume: bool,
+) -> Option<Result<(), String>> {
+    if sftp_client::is_subsystem_marked_unavailable(&session.id) {
+        return None;
+    }
+
+    let mut ch = match LiveSftpChannel::connect(session) {
+        Ok(c) => c,
+        Err(e) if e.should_fallback_to_shell() => {
+            sftp_client::mark_subsystem_unavailable(&session.id);
+            return None;
+        }
+        Err(e) if e.is_transport() => return None,
+        Err(e) => {
+            let err_msg = e.to_string();
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id: session.id.clone(),
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "upload".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes: 0,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "error".into(),
+                    error: Some(err_msg.clone()),
+                },
+            );
+            return Some(Err(err_msg));
+        }
+    };
+
+    let (cancel_flag, pause_flag) = state.register_task(task_id);
+    let session_id = session.id.clone();
+
+    let emit_err = |err_msg: &str, transferred: u64, total: u64| {
+        let _ = app.emit(
+            "file-transfer-progress",
+            TransferProgressEvent {
+                task_id: task_id.to_string(),
+                session_id: session_id.clone(),
+                remote_path: remote_path.to_string(),
+                local_path: local_path.to_string(),
+                direction: "upload".into(),
+                protocol: "sftp".into(),
+                transferred_bytes: transferred,
+                total_bytes: total,
+                speed_bps: 0,
+                percentage: if total > 0 {
+                    (transferred as f64 / total as f64) * 100.0
+                } else {
+                    0.0
+                },
+                status: "error".into(),
+                error: Some(err_msg.to_string()),
+            },
+        );
+    };
+
+    let total_bytes = match std::fs::metadata(local_path).map(|m| m.len()) {
+        Ok(len) => len,
+        Err(e) => {
+            let msg = format!("Failed to read local file size: {}", e);
+            state.unregister_task(task_id);
+            emit_err(&msg, 0, 0);
+            return Some(Err(msg));
+        }
+    };
+    let mut local_file = match std::fs::File::open(local_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("Failed to open local file for upload: {}", e);
+            state.unregister_task(task_id);
+            emit_err(&msg, 0, total_bytes);
+            return Some(Err(msg));
+        }
+    };
+
+    let resolved_remote = sftp_client::resolve_sftp_path(&ch.wire.home_dir, remote_path);
+    if let Some(slash) = resolved_remote.rfind('/') {
+        let parent = &resolved_remote[..slash];
+        if !parent.is_empty() && parent != "/" {
+            let _ = ch.wire.mkdir_p(parent);
+        }
+    }
+    let remote_part = format!("{}.ait_part", resolved_remote);
+
+    let mut offset = 0u64;
+    if resume {
+        if let Ok(st) = ch.wire.stat(&remote_part, false) {
+            let existing = st.size.unwrap_or(0);
+            if existing > 0 && existing < total_bytes {
+                offset = existing;
+            }
+        }
+    }
+    if offset > 0 {
+        if let Err(e) = local_file.seek(SeekFrom::Start(offset)) {
+            let msg = format!("Failed to seek local file to offset {}: {}", offset, e);
+            state.unregister_task(task_id);
+            emit_err(&msg, 0, total_bytes);
+            return Some(Err(msg));
+        }
+    }
+
+    let pflags = if offset > 0 {
+        sftp_client::SSH_FXF_WRITE | sftp_client::SSH_FXF_CREAT
+    } else {
+        sftp_client::SSH_FXF_WRITE | sftp_client::SSH_FXF_CREAT | sftp_client::SSH_FXF_TRUNC
+    };
+    let handle = match ch.wire.open_file(&remote_part, pflags) {
+        Ok(h) => h,
+        Err(e) => {
+            let msg = format!("Failed to open remote file for upload: {}", e);
+            state.unregister_task(task_id);
+            emit_err(&msg, offset, total_bytes);
+            return Some(Err(msg));
+        }
+    };
+
+    let mut transferred_bytes = offset;
+    let mut last_emit = Instant::now();
+    let mut last_bytes = transferred_bytes;
+
+    let stream_outcome = ch.wire.stream_write_pipelined(
+        &handle,
+        offset,
+        &mut local_file,
+        Some(&cancel_flag),
+        Some(&pause_flag),
+        |acked| {
+            transferred_bytes += acked;
+
+            let now = Instant::now();
+            if now.duration_since(last_emit) >= Duration::from_millis(250) {
+                let elapsed = now.duration_since(last_emit).as_secs_f64();
+                let speed = if elapsed > 0.0 {
+                    ((transferred_bytes - last_bytes) as f64 / elapsed) as u64
+                } else {
+                    0
+                };
+                last_emit = now;
+                last_bytes = transferred_bytes;
+                let percentage = if total_bytes > 0 {
+                    ((transferred_bytes as f64 / total_bytes as f64) * 100.0).min(99.0)
+                } else {
+                    0.0
+                };
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id: task_id.to_string(),
+                        session_id: session_id.clone(),
+                        remote_path: remote_path.to_string(),
+                        local_path: local_path.to_string(),
+                        direction: "upload".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes,
+                        total_bytes,
+                        speed_bps: speed,
+                        percentage,
+                        status: "transferring".into(),
+                        error: None,
+                    },
+                );
+            }
+        },
+    );
+
+    match stream_outcome {
+        Ok(sftp_client::SftpStreamOutcome::Completed) => {}
+        Ok(sftp_client::SftpStreamOutcome::Cancelled) => {
+            ch.kill_now();
+            remove_remote_partial_file(session, &remote_part);
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "upload".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "cancelled".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+        Ok(sftp_client::SftpStreamOutcome::Paused) => {
+            ch.kill_now();
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "upload".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: if total_bytes > 0 {
+                        (transferred_bytes as f64 / total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    },
+                    status: "paused".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+        Err(sftp_client::SftpStreamError::LocalIo(e)) => {
+            let _ = ch.wire.close_handle(&handle);
+            let msg = format!("Local read error: {}", e);
+            state.unregister_task(task_id);
+            emit_err(&msg, transferred_bytes, total_bytes);
+            return Some(Err(msg));
+        }
+        Err(sftp_client::SftpStreamError::Sftp(e)) => {
+            let _ = ch.wire.close_handle(&handle);
+            let msg = format!("SFTP write error during upload: {}", e);
+            state.unregister_task(task_id);
+            emit_err(&msg, transferred_bytes, total_bytes);
+            return Some(Err(msg));
+        }
+    }
+
+    if let Err(e) = ch.wire.close_handle(&handle) {
+        let msg = format!("Failed to flush remote SFTP file: {}", e);
+        state.unregister_task(task_id);
+        emit_err(&msg, transferred_bytes, total_bytes);
+        return Some(Err(msg));
+    }
+
+    if let Err(e) = ch.wire.rename_item(&remote_part, &resolved_remote) {
+        let msg = format!("Failed to finalize uploaded file: {}", e);
+        state.unregister_task(task_id);
+        emit_err(&msg, transferred_bytes, total_bytes);
+        return Some(Err(msg));
+    }
+
+    invalidate_remote_dir_cache(&session_id);
+    state.unregister_task(task_id);
+    let _ = app.emit(
+        "file-transfer-progress",
+        TransferProgressEvent {
+            task_id: task_id.to_string(),
+            session_id,
+            remote_path: remote_path.to_string(),
+            local_path: local_path.to_string(),
+            direction: "upload".into(),
+            protocol: "sftp".into(),
+            transferred_bytes: total_bytes,
+            total_bytes,
+            speed_bps: 0,
+            percentage: 100.0,
+            status: "completed".into(),
+            error: None,
+        },
+    );
+    Some(Ok(()))
+}
 
 pub fn download_sftp_file(
     app: AppHandle,
@@ -1528,11 +1704,23 @@ pub fn download_sftp_file(
         }
     }
 
+    if let Some(res) = try_download_via_sftp_v3(
+        &app,
+        &state,
+        &task_id,
+        &session,
+        &remote_path,
+        &local_path,
+        resume,
+    ) {
+        return res;
+    }
+
     let (cancel_flag, pause_flag) = state.register_task(&task_id);
     let session_id = session.id.clone();
     let part_path = format!("{}.ait_part", local_path);
 
-    // 1. Check local part file for breakpoint continuation (断点续传)
+    // 1. Check local part file for breakpoint continuation
     let mut offset = 0u64;
     let mut file = match if resume && Path::new(&part_path).exists() {
         let existing_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
@@ -1623,9 +1811,12 @@ pub fn download_sftp_file(
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = child.kill();
+            let _ = child.wait();
             if let Some(ref p) = temp_askpass {
                 let _ = std::fs::remove_dir_all(p);
             }
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
             state.unregister_task(&task_id);
             let _ = app.emit(
                 "file-transfer-progress",
@@ -1636,10 +1827,10 @@ pub fn download_sftp_file(
                     local_path,
                     direction: "download".into(),
                     protocol: "sftp".into(),
-                    transferred_bytes,
+                    transferred_bytes: 0,
                     total_bytes,
                     speed_bps: 0,
-                    percentage: if total_bytes > 0 { (transferred_bytes as f64 / total_bytes as f64) * 100.0 } else { 0.0 },
+                    percentage: 0.0,
                     status: "cancelled".into(),
                     error: None,
                 },
@@ -1870,6 +2061,18 @@ pub fn upload_sftp_file(
         }
     }
 
+    if let Some(res) = try_upload_via_sftp_v3(
+        &app,
+        &state,
+        &task_id,
+        &session,
+        &local_path,
+        &remote_path,
+        resume,
+    ) {
+        return res;
+    }
+
     let (cancel_flag, pause_flag) = state.register_task(&task_id);
     let session_id = session.id.clone();
     let total_bytes = match std::fs::metadata(&local_path).map(|m| m.len()) {
@@ -1990,9 +2193,11 @@ pub fn upload_sftp_file(
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = child.kill();
+            let _ = child.wait();
             if let Some(ref p) = temp_askpass {
                 let _ = std::fs::remove_dir_all(p);
             }
+            remove_remote_partial_file(&session, &remote_part);
             state.unregister_task(&task_id);
             let _ = app.emit(
                 "file-transfer-progress",
@@ -2003,10 +2208,10 @@ pub fn upload_sftp_file(
                     local_path,
                     direction: "upload".into(),
                     protocol: "sftp".into(),
-                    transferred_bytes,
+                    transferred_bytes: 0,
                     total_bytes,
                     speed_bps: 0,
-                    percentage: if total_bytes > 0 { (transferred_bytes as f64 / total_bytes as f64) * 100.0 } else { 0.0 },
+                    percentage: 0.0,
                     status: "cancelled".into(),
                     error: None,
                 },
@@ -2155,7 +2360,9 @@ pub fn upload_sftp_file(
     }
 
     let res_str = String::from_utf8_lossy(&res_line);
-    if res_str.starts_with("ERR ") || (child_status.is_ok() && !child_status.as_ref().unwrap().success() && !res_str.starts_with("OK")) {
+    if res_str.starts_with("ERR ")
+        || (child_status.as_ref().is_ok_and(|s| !s.success()) && !res_str.starts_with("OK"))
+    {
         let err_msg = format!("Remote upload failed: {}", if res_str.trim().is_empty() { "process exited unexpectedly".to_string() } else { res_str.trim().to_string() });
         state.unregister_task(&task_id);
         let _ = app.emit(
@@ -2262,11 +2469,12 @@ pub async fn list_remote_directory(
 
 #[tauri::command]
 pub async fn read_remote_file(
+    app: AppHandle,
     session: Option<RemoteSessionConfig>,
     path: String,
     max_bytes: Option<u64>,
 ) -> Result<FileContentResult, String> {
-    let sess = session.ok_or("Session required")?;
+    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
     tokio::task::spawn_blocking(move || read_sftp_file(&sess, &path, max_bytes))
         .await
         .map_err(|e| format!("SFTP read task failed: {}", e))?
@@ -2274,11 +2482,12 @@ pub async fn read_remote_file(
 
 #[tauri::command]
 pub async fn write_remote_file(
+    app: AppHandle,
     session: Option<RemoteSessionConfig>,
     path: String,
     content: String,
 ) -> Result<(), String> {
-    let sess = session.ok_or("Session required")?;
+    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
     tokio::task::spawn_blocking(move || write_sftp_file(&sess, &path, &content))
         .await
         .map_err(|e| format!("SFTP write task failed: {}", e))?
@@ -2286,6 +2495,7 @@ pub async fn write_remote_file(
 
 #[tauri::command]
 pub async fn create_remote_directory(
+    app: AppHandle,
     session: Option<RemoteSessionConfig>,
     ftp_config: Option<FtpConfig>,
     path: String,
@@ -2302,7 +2512,7 @@ pub async fn create_remote_directory(
         .await
         .map_err(|e| format!("FTP mkdir task failed: {}", e))?
     } else {
-        let sess = session.ok_or("Session required")?;
+        let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
         tokio::task::spawn_blocking(move || create_sftp_directory(&sess, &path))
             .await
             .map_err(|e| format!("SFTP mkdir task failed: {}", e))?
@@ -2311,10 +2521,11 @@ pub async fn create_remote_directory(
 
 #[tauri::command]
 pub async fn create_remote_file(
+    app: AppHandle,
     session: Option<RemoteSessionConfig>,
     path: String,
 ) -> Result<(), String> {
-    let sess = session.ok_or("Session required")?;
+    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
     tokio::task::spawn_blocking(move || create_sftp_file(&sess, &path))
         .await
         .map_err(|e| format!("SFTP touch task failed: {}", e))?
@@ -2322,6 +2533,7 @@ pub async fn create_remote_file(
 
 #[tauri::command]
 pub async fn delete_remote_item(
+    app: AppHandle,
     session: Option<RemoteSessionConfig>,
     ftp_config: Option<FtpConfig>,
     path: String,
@@ -2339,7 +2551,7 @@ pub async fn delete_remote_item(
         .await
         .map_err(|e| format!("FTP delete task failed: {}", e))?
     } else {
-        let sess = session.ok_or("Session required")?;
+        let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
         tokio::task::spawn_blocking(move || delete_sftp_item(&sess, &path, is_dir))
             .await
             .map_err(|e| format!("SFTP delete task failed: {}", e))?
@@ -2348,6 +2560,7 @@ pub async fn delete_remote_item(
 
 #[tauri::command]
 pub async fn rename_remote_item(
+    app: AppHandle,
     session: Option<RemoteSessionConfig>,
     ftp_config: Option<FtpConfig>,
     old_path: String,
@@ -2365,11 +2578,834 @@ pub async fn rename_remote_item(
         .await
         .map_err(|e| format!("FTP rename task failed: {}", e))?
     } else {
-        let sess = session.ok_or("Session required")?;
+        let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
         tokio::task::spawn_blocking(move || rename_sftp_item(&sess, &old_path, &new_path))
             .await
             .map_err(|e| format!("SFTP rename task failed: {}", e))?
     }
+}
+
+/// Attempts a binary SFTP v3 recursive folder upload over a single dedicated SFTP channel.
+/// Supports `ForceCommand internal-sftp` / Python-less hosts, 8-deep pipelined file streaming,
+/// resume (skipping already-completed equal-size files and resuming `.ait_part`), clean pause,
+/// and safe rollback of files/directories created by this run when cancelled.
+#[allow(clippy::too_many_arguments)]
+fn try_upload_folder_via_sftp_v3(
+    app: &AppHandle,
+    state: &FileManagerState,
+    task_id: &str,
+    session: &RemoteSessionConfig,
+    local_path: &str,
+    remote_path: &str,
+    resume: bool,
+) -> Option<Result<(), String>> {
+    if sftp_client::is_subsystem_marked_unavailable(&session.id) {
+        return None;
+    }
+
+    let mut ch = match LiveSftpChannel::connect(session) {
+        Ok(c) => c,
+        Err(e) if e.should_fallback_to_shell() => {
+            sftp_client::mark_subsystem_unavailable(&session.id);
+            return None;
+        }
+        Err(e) if e.is_transport() => return None,
+        Err(e) => {
+            let err_msg = e.to_string();
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id: session.id.clone(),
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "upload".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes: 0,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "error".into(),
+                    error: Some(err_msg.clone()),
+                },
+            );
+            return Some(Err(err_msg));
+        }
+    };
+
+    let (cancel_flag, pause_flag) = state.register_task(task_id);
+    let session_id = session.id.clone();
+    let root = Path::new(local_path);
+
+    let mut dirs_to_create: Vec<String> = Vec::new();
+    let mut files_to_upload: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "upload".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes: 0,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "cancelled".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+
+        let entries = match std::fs::read_dir(&current) {
+            Ok(e) => e,
+            Err(e) => {
+                let msg = format!("Failed to read local folder: {}", e);
+                state.unregister_task(task_id);
+                return Some(Err(msg));
+            }
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = match path.strip_prefix(root) {
+                Ok(r) => r.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() {
+                    dirs_to_create.push(rel);
+                    stack.push(path);
+                } else if ft.is_file() || ft.is_symlink() {
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    total_bytes = total_bytes.saturating_add(sz);
+                    files_to_upload.push((path, rel, sz));
+                }
+            }
+        }
+    }
+
+    let resolved_root = sftp_client::resolve_sftp_path(&ch.wire.home_dir, remote_path);
+    let root_existed = ch.wire.stat(&resolved_root, true).is_ok();
+    let mut created_files: Vec<String> = Vec::new();
+    let mut created_dirs: Vec<String> = Vec::new();
+
+    if !root_existed {
+        if let Err(e) = ch.wire.mkdir_p(&resolved_root) {
+            let msg = format!("Failed to create remote root folder: {}", e);
+            state.unregister_task(task_id);
+            return Some(Err(msg));
+        }
+    }
+
+    dirs_to_create.sort_by_key(|d| d.matches('/').count());
+    for rel_dir in &dirs_to_create {
+        let full_dir = sftp_client::join_sftp_path(&resolved_root, rel_dir);
+        if ch.wire.stat(&full_dir, true).is_err() {
+            let _ = ch.wire.mkdir_p(&full_dir);
+            created_dirs.push(full_dir);
+        }
+    }
+
+    let rollback_remote = |sess: &RemoteSessionConfig,
+                           active_part: Option<&str>,
+                           files: &[String],
+                           dirs: &[String],
+                           root_path: &str,
+                           existed_before: bool| {
+        if let Some(p) = active_part {
+            remove_remote_partial_file(sess, p);
+        }
+        let _ = sftp_client::with_pooled_channel(sess, |wire| {
+            for f in files.iter().rev() {
+                let _ = wire.remove_file(f);
+            }
+            for d in dirs.iter().rev() {
+                let _ = wire.rmdir(d);
+            }
+            if !existed_before {
+                let _ = wire.rmdir(root_path);
+            }
+            Ok(())
+        });
+        invalidate_remote_dir_cache(&sess.id);
+    };
+
+    let mut transferred_bytes = 0u64;
+    let mut last_emit = Instant::now();
+    let mut last_bytes = 0u64;
+
+    for (local_file_path, rel_file, file_size) in files_to_upload {
+        if cancel_flag.load(Ordering::SeqCst) {
+            ch.kill_now();
+            rollback_remote(session, None, &created_files, &created_dirs, &resolved_root, root_existed);
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "upload".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "cancelled".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+
+        if pause_flag.load(Ordering::SeqCst) {
+            ch.kill_now();
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "upload".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: if total_bytes > 0 {
+                        (transferred_bytes as f64 / total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    },
+                    status: "paused".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+
+        let remote_file = sftp_client::join_sftp_path(&resolved_root, &rel_file);
+        let remote_part = format!("{}.ait_part", remote_file);
+
+        if resume {
+            if let Ok(st) = ch.wire.stat(&remote_file, true) {
+                if !st.is_dir() && st.size == Some(file_size) {
+                    transferred_bytes = transferred_bytes.saturating_add(file_size);
+                    continue;
+                }
+            }
+        }
+
+        let mut local_file = match std::fs::File::open(&local_file_path) {
+            Ok(f) => f,
+            Err(_) => {
+                transferred_bytes = transferred_bytes.saturating_add(file_size);
+                continue;
+            }
+        };
+
+        let mut file_offset = 0u64;
+        if resume {
+            if let Ok(st) = ch.wire.stat(&remote_part, false) {
+                let existing = st.size.unwrap_or(0);
+                if existing > 0 && existing < file_size {
+                    if local_file.seek(SeekFrom::Start(existing)).is_ok() {
+                        file_offset = existing;
+                        transferred_bytes = transferred_bytes.saturating_add(existing);
+                    }
+                }
+            }
+        }
+
+        let pflags = if file_offset > 0 {
+            sftp_client::SSH_FXF_WRITE | sftp_client::SSH_FXF_CREAT
+        } else {
+            sftp_client::SSH_FXF_WRITE | sftp_client::SSH_FXF_CREAT | sftp_client::SSH_FXF_TRUNC
+        };
+        let handle = match ch.wire.open_file(&remote_part, pflags) {
+            Ok(h) => h,
+            Err(e) => {
+                let msg = format!("SFTP folder upload failed opening '{}': {}", remote_part, e);
+                state.unregister_task(task_id);
+                return Some(Err(msg));
+            }
+        };
+
+        let stream_res = ch.wire.stream_write_pipelined(
+            &handle,
+            file_offset,
+            &mut local_file,
+            Some(&cancel_flag),
+            Some(&pause_flag),
+            |acked| {
+                transferred_bytes = transferred_bytes.saturating_add(acked);
+                let now = Instant::now();
+                if now.duration_since(last_emit) >= Duration::from_millis(250) {
+                    let elapsed = now.duration_since(last_emit).as_secs_f64();
+                    let speed = if elapsed > 0.0 {
+                        ((transferred_bytes.saturating_sub(last_bytes)) as f64 / elapsed) as u64
+                    } else {
+                        0
+                    };
+                    last_emit = now;
+                    last_bytes = transferred_bytes;
+                    let percentage = if total_bytes > 0 {
+                        ((transferred_bytes as f64 / total_bytes as f64) * 100.0).min(99.0)
+                    } else {
+                        0.0
+                    };
+                    let _ = app.emit(
+                        "file-transfer-progress",
+                        TransferProgressEvent {
+                            task_id: task_id.to_string(),
+                            session_id: session_id.clone(),
+                            remote_path: remote_path.to_string(),
+                            local_path: local_path.to_string(),
+                            direction: "upload".into(),
+                            protocol: "sftp".into(),
+                            transferred_bytes,
+                            total_bytes,
+                            speed_bps: speed,
+                            percentage,
+                            status: "transferring".into(),
+                            error: None,
+                        },
+                    );
+                }
+            },
+        );
+
+        match stream_res {
+            Ok(sftp_client::SftpStreamOutcome::Completed) => {
+                if let Err(e) = ch.wire.close_handle(&handle) {
+                    let msg = format!("Failed to flush remote folder file '{}': {}", remote_file, e);
+                    state.unregister_task(task_id);
+                    return Some(Err(msg));
+                }
+                if let Err(e) = ch.wire.rename_item(&remote_part, &remote_file) {
+                    let msg = format!("Failed to finalize remote folder file '{}': {}", remote_file, e);
+                    state.unregister_task(task_id);
+                    return Some(Err(msg));
+                }
+                created_files.push(remote_file);
+            }
+            Ok(sftp_client::SftpStreamOutcome::Cancelled) => {
+                ch.kill_now();
+                rollback_remote(
+                    session,
+                    Some(&remote_part),
+                    &created_files,
+                    &created_dirs,
+                    &resolved_root,
+                    root_existed,
+                );
+                state.unregister_task(task_id);
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id: task_id.to_string(),
+                        session_id,
+                        remote_path: remote_path.to_string(),
+                        local_path: local_path.to_string(),
+                        direction: "upload".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes: 0,
+                        total_bytes,
+                        speed_bps: 0,
+                        percentage: 0.0,
+                        status: "cancelled".into(),
+                        error: None,
+                    },
+                );
+                return Some(Ok(()));
+            }
+            Ok(sftp_client::SftpStreamOutcome::Paused) => {
+                ch.kill_now();
+                state.unregister_task(task_id);
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id: task_id.to_string(),
+                        session_id,
+                        remote_path: remote_path.to_string(),
+                        local_path: local_path.to_string(),
+                        direction: "upload".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes,
+                        total_bytes,
+                        speed_bps: 0,
+                        percentage: if total_bytes > 0 {
+                            (transferred_bytes as f64 / total_bytes as f64) * 100.0
+                        } else {
+                            0.0
+                        },
+                        status: "paused".into(),
+                        error: None,
+                    },
+                );
+                return Some(Ok(()));
+            }
+            Err(sftp_client::SftpStreamError::LocalIo(e)) => {
+                let _ = ch.wire.close_handle(&handle);
+                let msg = format!("Local read error during folder upload: {}", e);
+                state.unregister_task(task_id);
+                return Some(Err(msg));
+            }
+            Err(sftp_client::SftpStreamError::Sftp(e)) => {
+                let _ = ch.wire.close_handle(&handle);
+                let msg = format!("SFTP write error during folder upload: {}", e);
+                state.unregister_task(task_id);
+                return Some(Err(msg));
+            }
+        }
+    }
+
+    invalidate_remote_dir_cache(&session_id);
+    state.unregister_task(task_id);
+    let _ = app.emit(
+        "file-transfer-progress",
+        TransferProgressEvent {
+            task_id: task_id.to_string(),
+            session_id,
+            remote_path: remote_path.to_string(),
+            local_path: local_path.to_string(),
+            direction: "upload".into(),
+            protocol: "sftp".into(),
+            transferred_bytes: total_bytes,
+            total_bytes,
+            speed_bps: 0,
+            percentage: 100.0,
+            status: "completed".into(),
+            error: None,
+        },
+    );
+    Some(Ok(()))
+}
+
+/// Attempts a binary SFTP v3 recursive folder download over a single dedicated SFTP channel.
+/// Supports `ForceCommand internal-sftp` / Python-less hosts, symlink-cycle protection,
+/// 8-deep pipelined streaming, resumable skipping, clean pause, and safe rollback on cancel.
+#[allow(clippy::too_many_arguments)]
+fn try_download_folder_via_sftp_v3(
+    app: &AppHandle,
+    state: &FileManagerState,
+    task_id: &str,
+    session: &RemoteSessionConfig,
+    remote_path: &str,
+    local_path: &str,
+    resume: bool,
+) -> Option<Result<(), String>> {
+    if sftp_client::is_subsystem_marked_unavailable(&session.id) {
+        return None;
+    }
+
+    let mut ch = match LiveSftpChannel::connect(session) {
+        Ok(c) => c,
+        Err(e) if e.should_fallback_to_shell() => {
+            sftp_client::mark_subsystem_unavailable(&session.id);
+            return None;
+        }
+        Err(e) if e.is_transport() => return None,
+        Err(e) => {
+            let err_msg = e.to_string();
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id: session.id.clone(),
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "download".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes: 0,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "error".into(),
+                    error: Some(err_msg.clone()),
+                },
+            );
+            return Some(Err(err_msg));
+        }
+    };
+
+    let (cancel_flag, pause_flag) = state.register_task(task_id);
+    let session_id = session.id.clone();
+
+    let resolved_root = sftp_client::resolve_sftp_path(&ch.wire.home_dir, remote_path);
+    let canonical_root = ch.wire.realpath(&resolved_root).unwrap_or(resolved_root);
+
+    let mut visited_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rel_dirs: Vec<String> = Vec::new();
+    let mut remote_files: Vec<(String, String, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut dir_stack: Vec<(String, String, usize)> = vec![(canonical_root.clone(), String::new(), 0)];
+    visited_dirs.insert(canonical_root);
+
+    while let Some((cur_remote, rel_prefix, depth)) = dir_stack.pop() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "download".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes: 0,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "cancelled".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+        if depth > 32 {
+            continue;
+        }
+        let listing = match ch.wire.list_dir(&cur_remote) {
+            Ok(l) => l,
+            Err(e) => {
+                if rel_prefix.is_empty() {
+                    let msg = format!("Failed to list remote folder '{}': {}", remote_path, e);
+                    state.unregister_task(task_id);
+                    return Some(Err(msg));
+                }
+                continue;
+            }
+        };
+        for item in listing.items {
+            let rel = if rel_prefix.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{}/{}", rel_prefix, item.name)
+            };
+            if item.is_dir {
+                if item.is_symlink {
+                    continue;
+                }
+                let canon = ch.wire.realpath(&item.path).unwrap_or_else(|_| item.path.clone());
+                if visited_dirs.insert(canon) {
+                    rel_dirs.push(rel.clone());
+                    dir_stack.push((item.path, rel, depth + 1));
+                }
+            } else {
+                total_bytes = total_bytes.saturating_add(item.size);
+                remote_files.push((item.path, rel, item.size));
+            }
+        }
+    }
+
+    let local_root = Path::new(local_path);
+    let root_existed = local_root.exists();
+    if let Err(e) = std::fs::create_dir_all(local_root) {
+        let msg = format!("Failed to create local download folder: {}", e);
+        state.unregister_task(task_id);
+        return Some(Err(msg));
+    }
+
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    rel_dirs.sort_by_key(|d| d.matches('/').count());
+    for rel_dir in &rel_dirs {
+        let full_local = local_root.join(rel_dir);
+        if !full_local.exists() {
+            let _ = std::fs::create_dir_all(&full_local);
+            created_dirs.push(full_local);
+        }
+    }
+
+    let rollback_local = |active_part: Option<&Path>,
+                          files: &[PathBuf],
+                          dirs: &[PathBuf],
+                          root_dir: &Path,
+                          existed_before: bool| {
+        if let Some(p) = active_part {
+            let _ = std::fs::remove_file(p);
+        }
+        for f in files.iter().rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        for d in dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+        if !existed_before {
+            let _ = std::fs::remove_dir(root_dir);
+        }
+    };
+
+    let mut transferred_bytes = 0u64;
+    let mut last_emit = Instant::now();
+    let mut last_bytes = 0u64;
+
+    for (remote_file, rel_file, file_size) in remote_files {
+        if cancel_flag.load(Ordering::SeqCst) {
+            ch.kill_now();
+            rollback_local(None, &created_files, &created_dirs, local_root, root_existed);
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "download".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "cancelled".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+        if pause_flag.load(Ordering::SeqCst) {
+            ch.kill_now();
+            state.unregister_task(task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id: task_id.to_string(),
+                    session_id,
+                    remote_path: remote_path.to_string(),
+                    local_path: local_path.to_string(),
+                    direction: "download".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: if total_bytes > 0 {
+                        (transferred_bytes as f64 / total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    },
+                    status: "paused".into(),
+                    error: None,
+                },
+            );
+            return Some(Ok(()));
+        }
+
+        let local_dest = local_root.join(&rel_file);
+        if let Some(parent) = local_dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let part_path = PathBuf::from(format!("{}.ait_part", local_dest.to_string_lossy()));
+
+        if resume && local_dest.is_file() {
+            if let Ok(meta) = std::fs::metadata(&local_dest) {
+                if meta.len() == file_size {
+                    transferred_bytes = transferred_bytes.saturating_add(file_size);
+                    continue;
+                }
+            }
+        }
+
+        let handle = match ch.wire.open_file(&remote_file, sftp_client::SSH_FXF_READ) {
+            Ok(h) => h,
+            Err(_) => {
+                transferred_bytes = transferred_bytes.saturating_add(file_size);
+                continue;
+            }
+        };
+
+        let mut file_offset = 0u64;
+        let mut local_file = match if resume && part_path.exists() {
+            let existing = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+            if file_size == 0 || existing < file_size {
+                file_offset = existing;
+                transferred_bytes = transferred_bytes.saturating_add(existing);
+                std::fs::OpenOptions::new().create(true).append(true).open(&part_path)
+            } else {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&part_path)
+            }
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+        } {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = ch.wire.close_handle(&handle);
+                let msg = format!("Failed creating local file '{}': {}", local_dest.display(), e);
+                state.unregister_task(task_id);
+                return Some(Err(msg));
+            }
+        };
+
+        let stream_res = ch.wire.stream_read_pipelined(
+            &handle,
+            file_offset,
+            None,
+            Some(file_size),
+            Some(&cancel_flag),
+            Some(&pause_flag),
+            |chunk| {
+                local_file.write_all(chunk)?;
+                transferred_bytes = transferred_bytes.saturating_add(chunk.len() as u64);
+                let now = Instant::now();
+                if now.duration_since(last_emit) >= Duration::from_millis(250) {
+                    let elapsed = now.duration_since(last_emit).as_secs_f64();
+                    let speed = if elapsed > 0.0 {
+                        ((transferred_bytes.saturating_sub(last_bytes)) as f64 / elapsed) as u64
+                    } else {
+                        0
+                    };
+                    last_emit = now;
+                    last_bytes = transferred_bytes;
+                    let percentage = if total_bytes > 0 {
+                        ((transferred_bytes as f64 / total_bytes as f64) * 100.0).min(99.0)
+                    } else {
+                        0.0
+                    };
+                    let _ = app.emit(
+                        "file-transfer-progress",
+                        TransferProgressEvent {
+                            task_id: task_id.to_string(),
+                            session_id: session_id.clone(),
+                            remote_path: remote_path.to_string(),
+                            local_path: local_path.to_string(),
+                            direction: "download".into(),
+                            protocol: "sftp".into(),
+                            transferred_bytes,
+                            total_bytes,
+                            speed_bps: speed,
+                            percentage,
+                            status: "transferring".into(),
+                            error: None,
+                        },
+                    );
+                }
+                Ok(())
+            },
+        );
+
+        match stream_res {
+            Ok(sftp_client::SftpStreamOutcome::Completed) => {
+                let _ = ch.wire.close_handle(&handle);
+                drop(local_file);
+                if let Err(e) = std::fs::rename(&part_path, &local_dest) {
+                    let msg = format!("Failed finalizing local file '{}': {}", local_dest.display(), e);
+                    state.unregister_task(task_id);
+                    return Some(Err(msg));
+                }
+                created_files.push(local_dest);
+            }
+            Ok(sftp_client::SftpStreamOutcome::Cancelled) => {
+                ch.kill_now();
+                drop(local_file);
+                rollback_local(
+                    Some(&part_path),
+                    &created_files,
+                    &created_dirs,
+                    local_root,
+                    root_existed,
+                );
+                state.unregister_task(task_id);
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id: task_id.to_string(),
+                        session_id,
+                        remote_path: remote_path.to_string(),
+                        local_path: local_path.to_string(),
+                        direction: "download".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes: 0,
+                        total_bytes,
+                        speed_bps: 0,
+                        percentage: 0.0,
+                        status: "cancelled".into(),
+                        error: None,
+                    },
+                );
+                return Some(Ok(()));
+            }
+            Ok(sftp_client::SftpStreamOutcome::Paused) => {
+                ch.kill_now();
+                drop(local_file);
+                state.unregister_task(task_id);
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    TransferProgressEvent {
+                        task_id: task_id.to_string(),
+                        session_id,
+                        remote_path: remote_path.to_string(),
+                        local_path: local_path.to_string(),
+                        direction: "download".into(),
+                        protocol: "sftp".into(),
+                        transferred_bytes,
+                        total_bytes,
+                        speed_bps: 0,
+                        percentage: if total_bytes > 0 {
+                            (transferred_bytes as f64 / total_bytes as f64) * 100.0
+                        } else {
+                            0.0
+                        },
+                        status: "paused".into(),
+                        error: None,
+                    },
+                );
+                return Some(Ok(()));
+            }
+            Err(sftp_client::SftpStreamError::LocalIo(e)) => {
+                let _ = ch.wire.close_handle(&handle);
+                let msg = format!("Local write error during folder download: {}", e);
+                state.unregister_task(task_id);
+                return Some(Err(msg));
+            }
+            Err(sftp_client::SftpStreamError::Sftp(e)) => {
+                let _ = ch.wire.close_handle(&handle);
+                let msg = format!("SFTP read error during folder download: {}", e);
+                state.unregister_task(task_id);
+                return Some(Err(msg));
+            }
+        }
+    }
+
+    state.unregister_task(task_id);
+    let _ = app.emit(
+        "file-transfer-progress",
+        TransferProgressEvent {
+            task_id: task_id.to_string(),
+            session_id,
+            remote_path: remote_path.to_string(),
+            local_path: local_path.to_string(),
+            direction: "download".into(),
+            protocol: "sftp".into(),
+            transferred_bytes: total_bytes,
+            total_bytes,
+            speed_bps: 0,
+            percentage: 100.0,
+            status: "completed".into(),
+            error: None,
+        },
+    );
+    Some(Ok(()))
 }
 
 pub fn upload_sftp_folder(
@@ -2379,7 +3415,20 @@ pub fn upload_sftp_folder(
     session: RemoteSessionConfig,
     local_path: String,
     remote_path: String,
+    resume: bool,
 ) -> Result<(), String> {
+    if let Some(res) = try_upload_folder_via_sftp_v3(
+        &app,
+        &state,
+        &task_id,
+        &session,
+        &local_path,
+        &remote_path,
+        resume,
+    ) {
+        return res;
+    }
+
     let (cancel_flag, pause_flag) = state.register_task(&task_id);
     let session_id = session.id.clone();
     let root = Path::new(&local_path);
@@ -2469,19 +3518,56 @@ pub fn upload_sftp_folder(
     for (local_file_path, rel_file, file_size) in files_to_upload {
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = child.kill();
+            let _ = child.wait();
             if let Some(ref p) = temp_askpass { let _ = std::fs::remove_dir_all(p); }
             state.unregister_task(&task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id,
+                    session_id,
+                    remote_path,
+                    local_path,
+                    direction: "upload".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "cancelled".into(),
+                    error: None,
+                },
+            );
             return Ok(());
         }
 
-        while pause_flag.load(Ordering::SeqCst) {
-            if cancel_flag.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                if let Some(ref p) = temp_askpass { let _ = std::fs::remove_dir_all(p); }
-                state.unregister_task(&task_id);
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        if pause_flag.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(ref p) = temp_askpass { let _ = std::fs::remove_dir_all(p); }
+            state.unregister_task(&task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id,
+                    session_id,
+                    remote_path,
+                    local_path,
+                    direction: "upload".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: if total_bytes > 0 {
+                        (transferred_bytes as f64 / total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    },
+                    status: "paused".into(),
+                    error: None,
+                },
+            );
+            return Ok(());
         }
 
         let header = format!("F {} {}\n", file_size, rel_file);
@@ -2596,7 +3682,20 @@ pub fn download_sftp_folder(
     session: RemoteSessionConfig,
     remote_path: String,
     local_path: String,
+    resume: bool,
 ) -> Result<(), String> {
+    if let Some(res) = try_download_folder_via_sftp_v3(
+        &app,
+        &state,
+        &task_id,
+        &session,
+        &remote_path,
+        &local_path,
+        resume,
+    ) {
+        return res;
+    }
+
     let (cancel_flag, pause_flag) = state.register_task(&task_id);
     let session_id = session.id.clone();
     let local_dest = Path::new(&local_path);
@@ -2639,19 +3738,56 @@ pub fn download_sftp_folder(
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = child.kill();
+            let _ = child.wait();
             if let Some(ref p) = temp_askpass { let _ = std::fs::remove_dir_all(p); }
             state.unregister_task(&task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id,
+                    session_id,
+                    remote_path,
+                    local_path,
+                    direction: "download".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes: 0,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: 0.0,
+                    status: "cancelled".into(),
+                    error: None,
+                },
+            );
             return Ok(());
         }
 
-        while pause_flag.load(Ordering::SeqCst) {
-            if cancel_flag.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                if let Some(ref p) = temp_askpass { let _ = std::fs::remove_dir_all(p); }
-                state.unregister_task(&task_id);
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        if pause_flag.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(ref p) = temp_askpass { let _ = std::fs::remove_dir_all(p); }
+            state.unregister_task(&task_id);
+            let _ = app.emit(
+                "file-transfer-progress",
+                TransferProgressEvent {
+                    task_id,
+                    session_id,
+                    remote_path,
+                    local_path,
+                    direction: "download".into(),
+                    protocol: "sftp".into(),
+                    transferred_bytes,
+                    total_bytes,
+                    speed_bps: 0,
+                    percentage: if total_bytes > 0 {
+                        (transferred_bytes as f64 / total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    },
+                    status: "paused".into(),
+                    error: None,
+                },
+            );
+            return Ok(());
         }
 
         line_buf.clear();
@@ -2804,7 +3940,7 @@ pub async fn start_file_download(
     _protocol: Option<String>,
     is_dir: Option<bool>,
 ) -> Result<(), String> {
-    let sess = session.ok_or("Session configuration required")?;
+    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session configuration required")?);
     let should_resume = resume.unwrap_or(true);
     let state_inner = state.inner().clone();
     let is_directory = is_dir.unwrap_or(false);
@@ -2818,6 +3954,7 @@ pub async fn start_file_download(
                 sess,
                 remote_path,
                 local_path,
+                should_resume,
             )
         } else {
             download_sftp_file(
@@ -2848,7 +3985,7 @@ pub async fn start_file_upload(
     _protocol: Option<String>,
     is_dir: Option<bool>,
 ) -> Result<(), String> {
-    let sess = session.ok_or("Session configuration required")?;
+    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session configuration required")?);
     let should_resume = resume.unwrap_or(true);
     let state_inner = state.inner().clone();
     let is_directory = is_dir.unwrap_or_else(|| Path::new(&local_path).is_dir());
@@ -2862,6 +3999,7 @@ pub async fn start_file_upload(
                 sess,
                 local_path,
                 remote_path,
+                should_resume,
             )
         } else {
             upload_sftp_file(
@@ -2887,6 +4025,36 @@ pub fn pause_file_transfer(state: State<'_, FileManagerState>, task_id: String) 
 #[tauri::command]
 pub fn cancel_file_transfer(state: State<'_, FileManagerState>, task_id: String) -> Result<bool, String> {
     Ok(state.cancel_task(&task_id))
+}
+
+/// Cleans up incomplete `.ait_part` temporary data left by a paused, failed, or cancelled transfer.
+/// Never deletes completed destination files or pre-existing directories.
+#[tauri::command]
+pub async fn cleanup_partial_transfer(
+    app: AppHandle,
+    session: Option<RemoteSessionConfig>,
+    remote_path: String,
+    local_path: String,
+    direction: String,
+    is_dir: Option<bool>,
+) -> Result<(), String> {
+    if is_dir.unwrap_or(false) {
+        return Ok(());
+    }
+    let resolved_sess = session.map(|s| resolve_sftp_session_with_vault(&app, &s));
+    tokio::task::spawn_blocking(move || {
+        if direction == "download" {
+            let _ = cleanup_local_partial_file(&local_path);
+        } else if direction == "upload" {
+            if let Some(sess) = resolved_sess.filter(|s| s.session_type == "ssh") {
+                let remote_part = format!("{}.ait_part", remote_path);
+                remove_remote_partial_file(&sess, &remote_part);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Cleanup partial transfer task error: {}", e))?
 }
 
 #[tauri::command]
@@ -3414,6 +4582,7 @@ pub struct DiffApplyResult {
 
 #[tauri::command]
 pub async fn read_file_for_diff(
+    app: AppHandle,
     session: Option<RemoteSessionConfig>,
     path: String,
 ) -> Result<DiffReadResult, String> {
@@ -3421,7 +4590,8 @@ pub async fn read_file_for_diff(
     if trimmed.is_empty() {
         return Err("File path cannot be empty".to_string());
     }
-    if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
+    if let Some(raw_sess) = session.filter(|s| s.session_type == "ssh") {
+        let sess = resolve_sftp_session_with_vault(&app, &raw_sess);
         let p = trimmed.clone();
         return tokio::task::spawn_blocking(move || match read_sftp_file(&sess, &p, Some(2 * 1024 * 1024)) {
             Ok(res) => Ok(DiffReadResult {
@@ -3463,6 +4633,7 @@ pub async fn read_file_for_diff(
 
 #[tauri::command]
 pub async fn apply_file_with_backup(
+    app: AppHandle,
     session: Option<RemoteSessionConfig>,
     path: String,
     content: String,
@@ -3478,7 +4649,8 @@ pub async fn apply_file_with_backup(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
+    if let Some(raw_sess) = session.filter(|s| s.session_type == "ssh") {
+        let sess = resolve_sftp_session_with_vault(&app, &raw_sess);
         let p = trimmed.clone();
         return tokio::task::spawn_blocking(move || {
             let mut backup_created = None;
@@ -3604,6 +4776,50 @@ Directory of flash:/
         assert_eq!(cfg.size, 5675);
         let vrp = items.iter().find(|f| f.name == "vrpcfg.zip").expect("vrpcfg.zip missing");
         assert_eq!(vrp.size, 1_234_567);
+    }
+
+    #[test]
+    fn posix_single_quote_blocks_remote_shell_injection() {
+        let hostile = "/tmp/foo'bar $(echo PWNED) `whoami` \"$HOME\"; rm -rf /";
+        let quoted = posix_single_quote(hostile);
+        assert!(quoted.starts_with('\'') && quoted.ends_with('\''));
+        assert!(quoted.contains("'\\''"));
+
+        let sh_bin = ["/bin/sh", r"C:\Program Files\Git\bin\sh.exe"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+        if let Some(sh_bin) = sh_bin {
+            let cmd = format!("printf '%s' {}", quoted);
+            let out = std::process::Command::new(sh_bin)
+                .arg("-c")
+                .arg(&cmd)
+                .output()
+                .expect("verify posix_single_quote in sh");
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), hostile);
+        }
+    }
+
+    #[test]
+    fn cleanup_local_partial_file_only_removes_ait_part_and_never_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "aiterminal_partial_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let final_file = dir.join("rocky.iso");
+        let part_file = dir.join("rocky.iso.ait_part");
+
+        std::fs::write(&final_file, b"completed-data").expect("write final");
+        std::fs::write(&part_file, b"partial-data").expect("write part");
+
+        let removed = cleanup_local_partial_file(&final_file.to_string_lossy());
+        assert!(removed);
+        assert!(!part_file.exists(), "partial .ait_part file must be deleted");
+        assert!(final_file.exists(), "completed destination file must NEVER be deleted");
+
+        assert!(!cleanup_local_partial_file(&final_file.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

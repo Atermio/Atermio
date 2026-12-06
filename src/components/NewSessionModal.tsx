@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { SessionType, SessionGroup, SavedSession, SerialPortDetail, TotpEntrySummary, ManagedSshKeySummary } from '../types';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { SessionType, SessionEncoding, SessionGroup, SavedSession, SerialPortDetail, TotpEntrySummary, ManagedSshKeySummary } from '../types';
 import { listManagedSshKeys, listTotpEntries } from '../utils/vault';
 import { useI18n } from '../utils/i18n';
 import {
@@ -104,6 +104,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [proxyCommand, setProxyCommand] = useState('');
   const [remoteCommand, setRemoteCommand] = useState('');
   const [sshAlgorithms, setSshAlgorithms] = useState<'legacy' | 'standard' | 'all'>('legacy');
+  const [encoding, setEncoding] = useState<SessionEncoding>('auto');
   const [defaultMode, setDefaultMode] = useState<'native' | 'shell' | 'agent'>('agent');
   const [showPassword, setShowPassword] = useState(false);
   const [savePassword, setSavePassword] = useState(true);
@@ -164,13 +165,15 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     }
   };
 
-  const refreshPorts = async () => {
+  const refreshPorts = useCallback(async () => {
     setIsRefreshingPorts(true);
     try {
       const detailed = await invoke<SerialPortDetail[]>('list_serial_ports_detailed');
       setAvailablePorts(detailed || []);
-      if (detailed && detailed.length > 0 && !detailed.some((d) => d.port_name === serialPort)) {
-        setSerialPort(detailed[0].port_name);
+      if (detailed && detailed.length > 0) {
+        setSerialPort((prev) =>
+          detailed.some((d) => d.port_name === prev) ? prev : detailed[0].port_name
+        );
       }
     } catch {
       try {
@@ -187,13 +190,13 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     } finally {
       setIsRefreshingPorts(false);
     }
-  };
+  }, [t]);
 
   useEffect(() => {
     if (isOpen && type === 'serial') {
       refreshPorts();
     }
-  }, [isOpen, type]);
+  }, [isOpen, type, refreshPorts]);
 
   const getDefaultPort = (proto: SessionType): number => {
     if (proto === 'telnet') return 23;
@@ -226,6 +229,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setProxyCommand(initialData.proxyCommand || '');
       setRemoteCommand(initialData.remoteCommand || '');
       setSshAlgorithms(initialData.sshAlgorithms || 'legacy');
+      setEncoding(initialData.encoding || 'auto');
       setDefaultMode(initialData.defaultMode || 'agent');
       setSerialPort(initialData.serialPort || 'COM1');
       setBaudRate(initialData.baudRate || 9600);
@@ -268,6 +272,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setProxyCommand('');
       setRemoteCommand('');
       setSshAlgorithms('legacy');
+      setEncoding('auto');
       setDefaultMode('agent');
       setSerialPort('COM1');
       setBaudRate(9600);
@@ -486,6 +491,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           (initialData?.remoteCommand || '') === remoteCommand.trim(),
         tags: initialData?.tags,
         sshAlgorithms: type === 'ssh' ? sshAlgorithms : undefined,
+        encoding:
+          type === 'ssh' || type === 'telnet' || type === 'serial'
+            ? encoding
+            : undefined,
         defaultMode: !isGraphicalType ? defaultMode : undefined,
         serialPort: type === 'serial' ? serialPort : undefined,
         baudRate: type === 'serial' ? Number(baudRate) : undefined,
@@ -1471,6 +1480,27 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   </select>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Per-Session Character Encoding (SSH / Telnet / Serial) */}
+          {(type === 'ssh' || type === 'telnet' || type === 'serial') && (
+            <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800/80">
+              <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                {t('session_encoding_label')}
+              </label>
+              <select
+                value={encoding}
+                onChange={(e) => setEncoding(e.target.value as SessionEncoding)}
+                className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+              >
+                <option value="auto">{t('session_encoding_auto')}</option>
+                <option value="utf-8">{t('session_encoding_utf8')}</option>
+                <option value="gb18030">{t('session_encoding_gb18030')}</option>
+                <option value="big5">{t('session_encoding_big5')}</option>
+                <option value="shift_jis">{t('session_encoding_shift_jis')}</option>
+                <option value="euc-kr">{t('session_encoding_euc_kr')}</option>
+              </select>
             </div>
           )}
 

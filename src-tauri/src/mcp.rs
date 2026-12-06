@@ -1177,10 +1177,36 @@ async fn execute_inbound_mcp_tool(
                 .map(|s| {
                     let is_open = ws_snapshot.open_session_ids.is_empty()
                         || ws_snapshot.open_session_ids.iter().any(|id| id == &s.id);
-                    let upty_active = upty_mgr
+                    let upty_snap = upty_mgr
                         .as_ref()
-                        .map(|m| m.has_session(&s.id))
-                        .unwrap_or(false);
+                        .and_then(|m| m.get_live_snapshot(&s.id));
+                    let upty_active = upty_snap.is_some();
+                    let top_frame = upty_snap.as_ref().and_then(|sn| sn.state.stack.last());
+                    let live_cwd = top_frame
+                        .map(|f| f.cwd.as_str())
+                        .filter(|c| !c.is_empty())
+                        .map(|c| {
+                            if ws_snapshot.privacy_masking {
+                                mask_sensitive_text(c)
+                            } else {
+                                c.to_string()
+                            }
+                        });
+                    let live_os = top_frame
+                        .map(|f| f.os_name.as_str())
+                        .filter(|o| !o.is_empty())
+                        .map(str::to_string);
+                    let live_chain = upty_snap
+                        .as_ref()
+                        .map(|sn| sn.state.session_chain.as_str())
+                        .filter(|c| !c.is_empty())
+                        .map(|c| {
+                            if ws_snapshot.privacy_masking {
+                                mask_sensitive_text(c)
+                            } else {
+                                c.to_string()
+                            }
+                        });
                     serde_json::json!({
                         "id": s.id,
                         "name": s.name,
@@ -1194,6 +1220,12 @@ async fn execute_inbound_mcp_tool(
                         "is_active_tab": s.id == active_id,
                         "unified_pty_active": upty_active,
                         "has_live_snapshot": ws_snapshot.pane_snapshots.contains_key(&s.id),
+                        "cwd": live_cwd,
+                        "os_name": live_os,
+                        "phase": upty_snap.as_ref().map(|sn| sn.state.phase.as_str()),
+                        "is_busy": upty_snap.as_ref().map(|sn| sn.is_busy).unwrap_or(false),
+                        "repl_dialect": upty_snap.as_ref().and_then(|sn| sn.repl_dialect.as_deref()),
+                        "session_chain": live_chain,
                     })
                 })
                 .collect();
@@ -2143,6 +2175,8 @@ mod tests {
                 stack: Vec::new(),
                 active_depth: 0,
                 session_chain: "root@db:~".to_string(),
+                is_fullscreen_tui: false,
+                canvas_epoch: 0,
             },
             is_busy: true,
             active_command: active_command.to_string(),

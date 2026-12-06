@@ -16,6 +16,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '../utils/i18n';
 import {
   collectCurrentBackupData,
+  collectFullBackupDataAsync,
   createBackupFile,
   exportBackupFile,
   parseBackupFile,
@@ -80,8 +81,9 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
     setIsExporting(true);
     try {
+      const exportPayload = await collectFullBackupDataAsync(isEncryptedExport);
       const content = await createBackupFile(
-        currentData,
+        exportPayload,
         isEncryptedExport ? exportPassword : undefined
       );
       const res = await exportBackupFile(

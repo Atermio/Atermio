@@ -48,6 +48,9 @@ sha1 = "0.10"
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 tauri-plugin-single-instance = "2"
 
+[dev-dependencies]
+proptest = "1"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

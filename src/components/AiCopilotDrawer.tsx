@@ -135,6 +135,7 @@ function buildRemoteSessionPayload(session?: Session | null) {
     key_path: session.keyPath || null,
     jump_host: session.jumpHost || null,
     ssh_algorithms: session.sshAlgorithms || null,
+    encoding: session.encoding || null,
     serial_port: session.serialPort || null,
     baud_rate: session.baudRate || null,
     data_bits: session.dataBits || null,
@@ -224,7 +225,7 @@ const CopilotCodeBlockCard: React.FC<CopilotCodeCardProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [codeBody, canExecuteAsCommand]);
+  }, [codeBody, canExecuteAsCommand, langTag]);
 
   const handleCopy = () => {
     navigator.clipboard.writeText(codeBody);
@@ -1435,6 +1436,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       buildTerminalContextText,
       approvalMode,
       lang,
+      t,
       toolsOn,
       kbOn,
       handleStartRunWithApproval,

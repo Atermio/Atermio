@@ -1,4 +1,6 @@
 import { AiConfig } from '../types';
+import { encryptSecret, decryptSecret } from './sessionStorage';
+import { ENC_V2_PREFIX, isVaultHydrated } from './vault';
 
 export const STORAGE_KEY_AI_PROVIDER_PROFILES = 'aiterminal_ai_provider_profiles';
 export const AI_PROVIDER_PROFILES_UPDATED_EVENT = 'aiterminal_ai_provider_profiles_updated';
@@ -226,7 +228,15 @@ export function getSavedProviderProfiles(): Record<string, AiProviderProfile> {
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, AiProviderProfile>;
+      const decrypted: Record<string, AiProviderProfile> = {};
+      for (const [id, profile] of Object.entries(parsed as Record<string, AiProviderProfile>)) {
+        if (!profile || typeof profile !== 'object') continue;
+        decrypted[id] = {
+          ...profile,
+          apiKey: typeof profile.apiKey === 'string' ? decryptSecret(profile.apiKey) : '',
+        };
+      }
+      return decrypted;
     }
   } catch {
     // Fallback to empty map on corrupt storage
@@ -236,7 +246,36 @@ export function getSavedProviderProfiles(): Record<string, AiProviderProfile> {
 
 export function saveAllProviderProfiles(profiles: Record<string, AiProviderProfile>): void {
   try {
-    localStorage.setItem(STORAGE_KEY_AI_PROVIDER_PROFILES, JSON.stringify(profiles));
+    let existingRawMap: Record<string, Partial<AiProviderProfile>> = {};
+    if (!isVaultHydrated()) {
+      try {
+        const existingRaw = localStorage.getItem(STORAGE_KEY_AI_PROVIDER_PROFILES);
+        if (existingRaw) {
+          const parsed = JSON.parse(existingRaw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            existingRawMap = parsed;
+          }
+        }
+      } catch {
+        // Ignore corrupt existing storage
+      }
+    }
+    const encrypted: Record<string, AiProviderProfile> = {};
+    for (const [id, profile] of Object.entries(profiles)) {
+      if (!profile || typeof profile !== 'object') continue;
+      let storedKey = profile.apiKey ? encryptSecret(profile.apiKey) : '';
+      if (!profile.apiKey && !isVaultHydrated()) {
+        const prevRawKey = existingRawMap[id]?.apiKey;
+        if (typeof prevRawKey === 'string' && prevRawKey.startsWith(ENC_V2_PREFIX)) {
+          storedKey = prevRawKey;
+        }
+      }
+      encrypted[id] = {
+        ...profile,
+        apiKey: storedKey,
+      };
+    }
+    localStorage.setItem(STORAGE_KEY_AI_PROVIDER_PROFILES, JSON.stringify(encrypted));
   } catch {
     // Ignore storage write error
   }

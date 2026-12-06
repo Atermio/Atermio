@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   X,
@@ -210,15 +210,17 @@ export const FileDiffApprovalModal: React.FC<FileDiffApprovalModalProps> = ({
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const isRemoteSsh = session?.type === 'ssh';
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
 
-  const loadOriginalFile = async (pathToRead: string) => {
+  const loadOriginalFile = useCallback(async (pathToRead: string) => {
     const clean = pathToRead.trim();
     if (!clean) return;
     setLoadingOrig(true);
     setStatusMsg(null);
     try {
       const res = await invoke<DiffReadResult>('read_file_for_diff', {
-        session: buildRemoteSessionPayload(session),
+        session: buildRemoteSessionPayload(sessionRef.current),
         path: clean,
       });
       setFileExists(res.exists);
@@ -230,7 +232,7 @@ export const FileDiffApprovalModal: React.FC<FileDiffApprovalModalProps> = ({
     } finally {
       setLoadingOrig(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (isOpen) {
@@ -244,7 +246,7 @@ export const FileDiffApprovalModal: React.FC<FileDiffApprovalModalProps> = ({
         setFileExists(false);
       }
     }
-  }, [isOpen, initialPath, initialProposedContent]);
+  }, [isOpen, initialPath, initialProposedContent, loadOriginalFile]);
 
   const diffStats = useMemo(
     () => computeLineDiff(originalContent, proposedContent),

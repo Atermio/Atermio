@@ -78,7 +78,8 @@ fn get_local_windows_commands() -> Vec<String> {
         "tar", "git", "docker", "kubectl", "node", "npm", "npx", "pnpm", "yarn", "python", "pip",
         "cargo", "rustc", "go", "java", "javac", "mvn", "code", "notepad", "explorer", "tasklist",
         "taskkill", "systeminfo", "whoami", "hostname", "where", "findstr", "sc", "net", "winget",
-        "choco", " scoop", "wsl", "powershell", "pwsh", "cmd", "history", "exit",
+        "choco", "scoop", "wsl", "powershell", "pwsh", "cmd", "nu", "fish", "podman", "nerdctl",
+        "uv", "bun", "deno", "rg", "fd", "jq", "yq", "history", "exit",
         "Get-ChildItem", "Set-Location", "Get-Location", "Get-Content", "Set-Content", "Add-Content",
         "Select-String", "Get-Process", "Stop-Process", "Get-Service", "Start-Service", "Stop-Service",
         "Restart-Service", "Invoke-WebRequest", "Invoke-RestMethod", "Test-Connection", "Test-NetConnection",
@@ -814,6 +815,47 @@ fn extract_subcommands_from_help_text(text: &str) -> Vec<String> {
 }
 
 /// Queries a remote SSH probe and caches the line-separated token list in `REMOTE_TAB_CACHE`.
+/// Inserts a completion cache entry into `REMOTE_TAB_CACHE` while keeping memory strictly bounded.
+fn insert_remote_tab_cache(key: String, items: Vec<String>) {
+    if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= 256 {
+            map.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(600));
+            if map.len() >= 512 {
+                map.clear();
+            }
+        }
+        map.insert(key, (items, Instant::now()));
+    }
+}
+
+/// Extracts a safe Kubernetes `-n <ns>` / `--namespace=<ns>` argument from prior CLI tokens.
+fn extract_kubectl_namespace<'a>(prior_words: &[&'a str]) -> Option<&'a str> {
+    let mut i = 0;
+    while i < prior_words.len() {
+        let w = prior_words[i];
+        let candidate = if matches!(w, "-n" | "--namespace") {
+            i += 1;
+            prior_words.get(i).copied()
+        } else if let Some(val) = w.strip_prefix("--namespace=") {
+            Some(val)
+        } else {
+            None
+        };
+        if let Some(ns) = candidate {
+            if !ns.is_empty()
+                && ns
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Some(ns);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn query_remote_cached_tokens(
     sess: &crate::remote::RemoteSessionConfig,
     cache_suffix: &str,
@@ -823,7 +865,9 @@ fn query_remote_cached_tokens(
     let Some(ref host) = sess.host else {
         return Vec::new();
     };
-    let cache_key = format!("{}:dyn:{}", host, cache_suffix);
+    let port = sess.port.unwrap_or(22);
+    let user = sess.user.as_deref().unwrap_or("root");
+    let cache_key = format!("{}:{}:{}:dyn:{}", host, port, user, cache_suffix);
     if let Ok(guard) = REMOTE_TAB_CACHE.lock() {
         if let Some(ref map) = *guard {
             if let Some((items, instant)) = map.get(&cache_key) {
@@ -842,10 +886,7 @@ fn query_remote_cached_tokens(
         items.sort();
         items.dedup();
         if !items.is_empty() {
-            if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
-                let map = guard.get_or_insert_with(HashMap::new);
-                map.insert(cache_key, (items.clone(), Instant::now()));
-            }
+            insert_remote_tab_cache(cache_key, items.clone());
         }
         items
     } else {
@@ -870,8 +911,8 @@ fn parse_prior_cli_context<'a>(base_cmd: &str, prior_words: &[&'a str]) -> (Vec<
                         | ("systemctl", "-t" | "--type" | "--state" | "-H" | "-M")
                         | ("journalctl", "-u" | "--unit" | "-n" | "--lines" | "-p" | "-o" | "-S" | "-U")
                         | ("git", "-C" | "-c" | "--git-dir" | "--work-tree")
-                        | ("docker" | "podman", "-H" | "--host" | "--context" | "--config" | "-l")
-                        | ("kubectl", "-n" | "--namespace" | "--context" | "--kubeconfig" | "-o")
+                        | ("docker" | "podman" | "nerdctl", "-H" | "--host" | "--context" | "--config" | "-l")
+                        | ("kubectl" | "helm", "-n" | "--namespace" | "--context" | "--kubeconfig" | "-o")
                 )
             {
                 skip_next = true;
@@ -928,7 +969,7 @@ fn get_cli_subcommand_completions(
         out
     };
 
-    // Flag-value completion (e.g. `journalctl -u <unit>`)
+    // Flag-value completion (e.g. `journalctl -u <unit>`, `kubectl -n <namespace>`)
     if base_cmd == "journalctl" && matches!(last_flag, Some("-u" | "--unit")) {
         if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
             let units = query_remote_cached_tokens(
@@ -938,6 +979,19 @@ fn get_cli_subcommand_completions(
                 15,
             );
             return Some((filter_owned(units), true));
+        }
+    }
+    if matches!(base_cmd, "kubectl" | "helm") && matches!(last_flag, Some("-n" | "--namespace")) {
+        if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+            let namespaces = query_remote_cached_tokens(
+                sess,
+                "k8s_namespaces",
+                "kubectl get namespaces -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\\n'",
+                20,
+            );
+            if !namespaces.is_empty() {
+                return Some((filter_owned(namespaces), true));
+            }
         }
     }
 
@@ -1149,24 +1203,111 @@ fn get_cli_subcommand_completions(
             }
             None
         }
-        "docker" | "podman" => {
+        "docker" | "podman" | "nerdctl" => {
             if pos_args.is_empty() {
                 return Some((
                     filter_static(&[
-                        "ps", "images", "run", "exec", "logs", "stop", "start", "restart", "rm", "rmi",
-                        "pull", "push", "build", "compose", "inspect", "network", "volume", "system",
-                        "stats", "top", "cp", "login", "logout", "tag", "info", "version",
+                        "ps", "image", "images", "run", "exec", "logs", "stop", "start", "restart",
+                        "rm", "rmi", "pull", "push", "build", "compose", "inspect", "network",
+                        "volume", "system", "stats", "top", "cp", "login", "logout", "tag", "info",
+                        "version", "history",
                     ]),
                     true,
                 ));
             }
-            if pos_args.len() == 1 && pos_args[0] == "compose" {
-                return Some((
-                    filter_static(&[
-                        "up", "down", "ps", "logs", "restart", "pull", "build", "exec", "stop", "start", "config",
-                    ]),
-                    true,
-                ));
+            if pos_args.len() == 1 {
+                match pos_args[0] {
+                    "image" => {
+                        return Some((
+                            filter_static(&[
+                                "ls", "inspect", "rm", "prune", "pull", "push", "tag", "history", "build",
+                            ]),
+                            true,
+                        ));
+                    }
+                    "compose" => {
+                        return Some((
+                            filter_static(&[
+                                "up", "down", "ps", "logs", "restart", "pull", "build", "exec", "stop", "start", "config",
+                            ]),
+                            true,
+                        ));
+                    }
+                    "network" => {
+                        return Some((
+                            filter_static(&["ls", "inspect", "create", "rm", "prune", "connect", "disconnect"]),
+                            true,
+                        ));
+                    }
+                    "volume" => {
+                        return Some((
+                            filter_static(&["ls", "inspect", "create", "rm", "prune"]),
+                            true,
+                        ));
+                    }
+                    "system" => {
+                        return Some((filter_static(&["df", "info", "prune", "events"]), true));
+                    }
+                    "logs" | "exec" | "stop" | "start" | "restart" | "rm" | "inspect" | "top"
+                    | "stats" | "pause" | "unpause" | "kill" => {
+                        if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                            let cache_key = format!("{}_containers", base_cmd);
+                            let probe = format!("{} ps -a --format '{{{{.Names}}}}' 2>/dev/null", base_cmd);
+                            let names = query_remote_cached_tokens(sess, &cache_key, &probe, 8);
+                            if !names.is_empty() {
+                                return Some((filter_owned(names), true));
+                            }
+                        }
+                    }
+                    "rmi" | "tag" | "push" | "history" => {
+                        if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                            let cache_key = format!("{}_images", base_cmd);
+                            let probe = format!(
+                                "{} images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' 2>/dev/null | grep -v '<none>'",
+                                base_cmd
+                            );
+                            let imgs = query_remote_cached_tokens(sess, &cache_key, &probe, 15);
+                            if !imgs.is_empty() {
+                                return Some((filter_owned(imgs), true));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if pos_args.len() == 2 {
+                if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                    match (pos_args[0], pos_args[1]) {
+                        ("network", "inspect" | "rm" | "connect" | "disconnect") => {
+                            let cache_key = format!("{}_networks", base_cmd);
+                            let probe = format!("{} network ls --format '{{{{.Name}}}}' 2>/dev/null", base_cmd);
+                            let nets = query_remote_cached_tokens(sess, &cache_key, &probe, 15);
+                            if !nets.is_empty() {
+                                return Some((filter_owned(nets), true));
+                            }
+                        }
+                        ("volume", "inspect" | "rm") => {
+                            let cache_key = format!("{}_volumes", base_cmd);
+                            let probe = format!("{} volume ls --format '{{{{.Name}}}}' 2>/dev/null", base_cmd);
+                            let vols = query_remote_cached_tokens(sess, &cache_key, &probe, 15);
+                            if !vols.is_empty() {
+                                return Some((filter_owned(vols), true));
+                            }
+                        }
+                        ("image", "inspect" | "rm" | "history" | "tag" | "push") => {
+                            let cache_key = format!("{}_images", base_cmd);
+                            let probe = format!(
+                                "{} images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' 2>/dev/null | grep -v '<none>'",
+                                base_cmd
+                            );
+                            let imgs = query_remote_cached_tokens(sess, &cache_key, &probe, 15);
+                            if !imgs.is_empty() {
+                                return Some((filter_owned(imgs), true));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             None
         }
@@ -1193,6 +1334,109 @@ fn get_cli_subcommand_completions(
                     true,
                 ));
             }
+            if (pos_args.len() == 1 && matches!(pos_args[0], "logs" | "exec" | "port-forward"))
+                || (pos_args.len() == 2
+                    && matches!(pos_args[0], "describe" | "delete" | "edit")
+                    && matches!(pos_args[1], "pod" | "pods" | "po"))
+            {
+                if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                    let ns_opt = extract_kubectl_namespace(prior_words);
+                    let cache_key = match ns_opt {
+                        Some(ns) => format!("k8s_pods_{}", ns),
+                        None => "k8s_pods_default".to_string(),
+                    };
+                    let probe = match ns_opt {
+                        Some(ns) => format!(
+                            "kubectl get pods -n {} -o jsonpath='{{.items[*].metadata.name}}' 2>/dev/null | tr ' ' '\\n'",
+                            ns
+                        ),
+                        None => "kubectl get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\\n'".to_string(),
+                    };
+                    let pods = query_remote_cached_tokens(sess, &cache_key, &probe, 8);
+                    if !pods.is_empty() {
+                        return Some((filter_owned(pods), true));
+                    }
+                }
+            }
+            None
+        }
+        "helm" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "list", "install", "upgrade", "uninstall", "rollback", "status", "history",
+                        "repo", "search", "show", "template", "get", "dependency", "lint", "version",
+                    ]),
+                    true,
+                ));
+            }
+            if pos_args.len() == 1 && pos_args[0] == "repo" {
+                return Some((filter_static(&["add", "list", "remove", "update", "index"]), true));
+            }
+            if pos_args.len() == 1
+                && matches!(
+                    pos_args[0],
+                    "status" | "history" | "upgrade" | "uninstall" | "rollback" | "get"
+                )
+            {
+                if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                    let ns_opt = extract_kubectl_namespace(prior_words);
+                    let cache_key = match ns_opt {
+                        Some(ns) => format!("helm_releases_{}", ns),
+                        None => "helm_releases_default".to_string(),
+                    };
+                    let probe = match ns_opt {
+                        Some(ns) => format!("helm list -q -n {} 2>/dev/null", ns),
+                        None => "helm list -q 2>/dev/null".to_string(),
+                    };
+                    let rels = query_remote_cached_tokens(sess, &cache_key, &probe, 10);
+                    if !rels.is_empty() {
+                        return Some((filter_owned(rels), true));
+                    }
+                }
+            }
+            None
+        }
+        "uv" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "run", "sync", "add", "remove", "venv", "pip", "tool", "python", "lock",
+                        "init", "build", "publish", "tree", "cache", "self",
+                    ]),
+                    true,
+                ));
+            }
+            None
+        }
+        "tmux" => {
+            if pos_args.is_empty() {
+                return Some((
+                    filter_static(&[
+                        "new-session", "attach-session", "list-sessions", "kill-session", "ls", "a",
+                        "detach-client", "split-window", "rename-session", "source-file",
+                    ]),
+                    true,
+                ));
+            }
+            if pos_args.len() == 1
+                && matches!(
+                    pos_args[0],
+                    "attach-session" | "a" | "attach" | "kill-session" | "rename-session"
+                )
+            {
+                if let Some(sess) = sess_opt.filter(|s| s.session_type == "ssh") {
+                    let tmux_sessions = query_remote_cached_tokens(
+                        sess,
+                        "tmux_sessions",
+                        "tmux list-sessions -F '#{session_name}' 2>/dev/null",
+                        8,
+                    );
+                    if !tmux_sessions.is_empty() {
+                        return Some((filter_owned(tmux_sessions), true));
+                    }
+                }
+            }
             None
         }
         "git" => {
@@ -1201,10 +1445,33 @@ fn get_cli_subcommand_completions(
                     filter_static(&[
                         "status", "add", "commit", "push", "pull", "fetch", "checkout", "switch", "branch",
                         "merge", "rebase", "log", "diff", "stash", "reset", "restore", "clone", "remote",
-                        "tag", "cherry-pick", "show", "blame", "init",
+                        "tag", "cherry-pick", "show", "blame", "init", "worktree",
                     ]),
                     true,
                 ));
+            }
+            if pos_args.len() == 1 {
+                match pos_args[0] {
+                    "stash" => {
+                        return Some((
+                            filter_static(&["list", "push", "pop", "apply", "drop", "show", "clear"]),
+                            true,
+                        ));
+                    }
+                    "remote" => {
+                        return Some((
+                            filter_static(&["add", "remove", "rename", "set-url", "show", "prune", "-v"]),
+                            true,
+                        ));
+                    }
+                    "worktree" => {
+                        return Some((
+                            filter_static(&["add", "list", "remove", "prune", "move"]),
+                            true,
+                        ));
+                    }
+                    _ => {}
+                }
             }
             None
         }
@@ -1428,10 +1695,7 @@ pub fn complete_input(
                                     all_opts.extend(parsed_opts);
                                     all_opts.sort();
                                     all_opts.dedup();
-                                    if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
-                                        let map = guard.get_or_insert_with(HashMap::new);
-                                        map.insert(opt_cache_key, (all_opts.clone(), Instant::now()));
-                                    }
+                                    insert_remote_tab_cache(opt_cache_key, all_opts.clone());
                                 }
                             }
                         }
@@ -1513,59 +1777,128 @@ pub fn complete_input(
                         };
                     }
 
-                    // Split into (display_dir_prefix, file_prefix) and build a tilde-safe shell directory expression.
-                    // Never single-quote a leading `~`, because POSIX shells do not perform tilde expansion inside quotes.
+                    // Split into (display_dir_prefix, file_prefix) and check per-directory raw-entry cache first
+                    // so narrowing prefixes (`/var/log/a` -> `/var/log/au`) hit memory in 0ms.
                     let (display_dir_prefix, file_prefix) = if let Some(slash_idx) = clean_token.rfind('/') {
                         (&clean_token[..=slash_idx], &clean_token[slash_idx + 1..])
                     } else {
                         ("", clean_token.as_str())
                     };
 
-                    let resolved_shell_dir = if display_dir_prefix.is_empty() {
-                        ".".to_string()
-                    } else if display_dir_prefix == "~/" {
-                        "\"$HOME\"/".to_string()
-                    } else if let Some(sub_path) = display_dir_prefix.strip_prefix("~/") {
-                        format!("\"$HOME\"/'{}'", sub_path.replace('\'', "'\\''"))
-                    } else if let Some(after_tilde) = display_dir_prefix.strip_prefix('~') {
-                        if let Some(first_slash) = after_tilde.find('/') {
-                            let uname = &after_tilde[..first_slash];
-                            let rest_sub = &after_tilde[first_slash + 1..];
-                            if !uname.is_empty()
-                                && uname
-                                    .chars()
-                                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-                            {
-                                if rest_sub.is_empty() {
-                                    format!("~{}/", uname)
+                    let port = sess.port.unwrap_or(22);
+                    let user_key = sess.user.as_deref().unwrap_or("root");
+                    let dir_cache_key = format!(
+                        "{}:{}:{}:dir:{}:{}",
+                        host, port, user_key, remote_cwd_str, display_dir_prefix
+                    );
+
+                    let mut raw_entries_opt: Option<Vec<String>> = None;
+                    if let Ok(guard) = REMOTE_TAB_CACHE.lock() {
+                        if let Some(ref map) = *guard {
+                            if let Some((items, instant)) = map.get(&dir_cache_key) {
+                                if instant.elapsed() < Duration::from_secs(5) {
+                                    raw_entries_opt = Some(items.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    // Fast path: persistent pooled binary SFTP v3 channel (~15ms single-RTT, works on bash/zsh/fish/nushell/internal-sftp)
+                    if raw_entries_opt.is_none()
+                        && !crate::sftp_client::is_subsystem_marked_unavailable(&sess.id)
+                        && (!display_dir_prefix.starts_with('~') || display_dir_prefix.starts_with("~/"))
+                    {
+                        let sftp_entries = crate::sftp_client::with_pooled_channel(sess, |wire| {
+                            let Some(target_dir) = resolve_remote_completion_dir(
+                                &wire.home_dir,
+                                &remote_cwd_str,
+                                display_dir_prefix,
+                            ) else {
+                                return Err(crate::sftp_client::SftpError::Transport(
+                                    "Requires shell tilde expansion".into(),
+                                ));
+                            };
+                            let listing = wire.list_dir(&target_dir)?;
+                            let entries: Vec<String> = listing
+                                .items
+                                .into_iter()
+                                .map(|item| {
+                                    if item.is_dir {
+                                        format!("{}/", item.name)
+                                    } else {
+                                        item.name
+                                    }
+                                })
+                                .collect();
+                            Ok(entries)
+                        });
+                        match sftp_entries {
+                            Ok(entries) => {
+                                raw_entries_opt = Some(entries);
+                            }
+                            Err(e) if e.should_fallback_to_shell() => {
+                                crate::sftp_client::mark_subsystem_unavailable(&sess.id);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+
+                    // Fallback: POSIX shell `ls -1 -a -p` (handles `~otheruser/` and SFTP-disabled BusyBox/Dropbear hosts)
+                    if raw_entries_opt.is_none() {
+                        let resolved_shell_dir = if display_dir_prefix.is_empty() {
+                            ".".to_string()
+                        } else if display_dir_prefix == "~/" {
+                            "\"$HOME\"/".to_string()
+                        } else if let Some(sub_path) = display_dir_prefix.strip_prefix("~/") {
+                            format!("\"$HOME\"/'{}'", sub_path.replace('\'', "'\\''"))
+                        } else if let Some(after_tilde) = display_dir_prefix.strip_prefix('~') {
+                            if let Some(first_slash) = after_tilde.find('/') {
+                                let uname = &after_tilde[..first_slash];
+                                let rest_sub = &after_tilde[first_slash + 1..];
+                                if !uname.is_empty()
+                                    && uname
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                                {
+                                    if rest_sub.is_empty() {
+                                        format!("~{}/", uname)
+                                    } else {
+                                        format!("~{}/'{}'", uname, rest_sub.replace('\'', "'\\''"))
+                                    }
                                 } else {
-                                    format!("~{}/'{}'", uname, rest_sub.replace('\'', "'\\''"))
+                                    format!("'{}'", display_dir_prefix.replace('\'', "'\\''"))
                                 }
                             } else {
                                 format!("'{}'", display_dir_prefix.replace('\'', "'\\''"))
                             }
                         } else {
                             format!("'{}'", display_dir_prefix.replace('\'', "'\\''"))
+                        };
+
+                        let probe_cmd = format!("ls -1 -a -p {} 2>/dev/null", resolved_shell_dir);
+                        if let Ok(stdout) =
+                            crate::remote::run_ssh_quick_probe(sess, &probe_cmd, Some(&remote_cwd_str))
+                        {
+                            let parsed: Vec<String> = stdout
+                                .lines()
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| {
+                                    !l.is_empty()
+                                        && l != "."
+                                        && l != "./"
+                                        && l != ".."
+                                        && l != "../"
+                                        && !l.contains("__AITERMINAL_")
+                                })
+                                .collect();
+                            raw_entries_opt = Some(parsed);
                         }
-                    } else {
-                        format!("'{}'", display_dir_prefix.replace('\'', "'\\''"))
-                    };
+                    }
 
-                    let probe_cmd = format!("ls -1 -a -p {} 2>/dev/null", resolved_shell_dir);
-
-                    if let Ok(stdout) = crate::remote::run_ssh_quick_probe(sess, &probe_cmd, Some(&remote_cwd_str)) {
-                        let raw_entries: Vec<String> = stdout
-                            .lines()
-                            .map(|l| l.trim().to_string())
-                            .filter(|l| {
-                                !l.is_empty()
-                                    && l != "."
-                                    && l != "./"
-                                    && l != ".."
-                                    && l != "../"
-                                    && !l.contains("__AITERMINAL_")
-                            })
-                            .collect();
+                    if let Some(raw_entries) = raw_entries_opt {
+                        if !raw_entries.is_empty() {
+                            insert_remote_tab_cache(dir_cache_key, raw_entries.clone());
+                        }
 
                         let mut matched: Vec<String> = if file_prefix.is_empty() {
                             // Standard POSIX Bash behavior: hide `.dotfiles` on empty prefix unless directory has only dotfiles
@@ -1608,10 +1941,7 @@ pub fn complete_input(
                         }
 
                         if !candidates.is_empty() {
-                            if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
-                                let map = guard.get_or_insert_with(HashMap::new);
-                                map.insert(cache_key, (candidates.clone(), Instant::now()));
-                            }
+                            insert_remote_tab_cache(cache_key, candidates.clone());
 
                             return TabCompletionResult {
                                 token: raw_token.to_string(),
@@ -1651,10 +1981,7 @@ pub fn complete_input(
                                         );
                                         if let Ok(help_out) = crate::remote::run_ssh_quick_probe(sess, &help_probe, None) {
                                             let parsed = extract_subcommands_from_help_text(&help_out);
-                                            if let Ok(mut guard) = REMOTE_TAB_CACHE.lock() {
-                                                let map = guard.get_or_insert_with(HashMap::new);
-                                                map.insert(sub_cache_key, (parsed.clone(), Instant::now()));
-                                            }
+                                            insert_remote_tab_cache(sub_cache_key, parsed.clone());
                                             help_subs = Some(parsed);
                                         }
                                     }
@@ -1841,8 +2168,94 @@ pub fn complete_input(
     }
 }
 
+/// Resolves the target remote directory path for SFTP v3 Tab completion.
+/// Returns `None` for `~otheruser/` paths that require remote shell `/etc/passwd` lookup.
+fn resolve_remote_completion_dir(
+    home_dir: &str,
+    remote_cwd: &str,
+    display_dir_prefix: &str,
+) -> Option<String> {
+    let home = if home_dir.is_empty() {
+        "/"
+    } else {
+        let trimmed = home_dir.trim_end_matches('/');
+        if trimmed.is_empty() { "/" } else { trimmed }
+    };
+    let cwd_resolved = if remote_cwd.is_empty() || remote_cwd == "~" {
+        home.to_string()
+    } else if let Some(rest) = remote_cwd.strip_prefix("~/") {
+        crate::sftp_client::join_sftp_path(home, rest)
+    } else if remote_cwd.starts_with('/') {
+        remote_cwd.to_string()
+    } else {
+        crate::sftp_client::join_sftp_path(home, remote_cwd)
+    };
+
+    if display_dir_prefix.is_empty() {
+        return Some(cwd_resolved);
+    }
+    if display_dir_prefix == "~/" {
+        return Some(home.to_string());
+    }
+    if let Some(sub) = display_dir_prefix.strip_prefix("~/") {
+        return Some(crate::sftp_client::join_sftp_path(
+            home,
+            sub.trim_end_matches('/'),
+        ));
+    }
+    if display_dir_prefix.starts_with('~') {
+        return None;
+    }
+    if display_dir_prefix.starts_with('/') {
+        let trimmed = display_dir_prefix.trim_end_matches('/');
+        return Some(if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        });
+    }
+    Some(crate::sftp_client::join_sftp_path(
+        &cwd_resolved,
+        display_dir_prefix.trim_end_matches('/'),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::resolve_remote_completion_dir;
+
+    #[test]
+    fn test_resolve_remote_completion_dir_handles_tilde_relative_and_absolute() {
+        assert_eq!(
+            resolve_remote_completion_dir("/root", "/var/log", ""),
+            Some("/var/log".to_string())
+        );
+        assert_eq!(
+            resolve_remote_completion_dir("/root", "~", ""),
+            Some("/root".to_string())
+        );
+        assert_eq!(
+            resolve_remote_completion_dir("/root", "/etc", "nginx/"),
+            Some("/etc/nginx".to_string())
+        );
+        assert_eq!(
+            resolve_remote_completion_dir("/root", "/etc", "/usr/local/"),
+            Some("/usr/local".to_string())
+        );
+        assert_eq!(
+            resolve_remote_completion_dir("/root", "/etc", "/"),
+            Some("/".to_string())
+        );
+        assert_eq!(
+            resolve_remote_completion_dir("/home/ops", "/tmp", "~/scripts/"),
+            Some("/home/ops/scripts".to_string())
+        );
+        // `~otheruser/` must return None so caller falls back cleanly to POSIX shell
+        assert_eq!(
+            resolve_remote_completion_dir("/root", "/tmp", "~oracle/"),
+            None
+        );
+    }
 
     #[test]
     fn test_parse_live_switch_help_candidates() {
@@ -1867,5 +2280,40 @@ mod tests {
         let h3c_di = "  diagnostic-logfile  Diagnostic log file configuration\r\n  dir                 Display files and directories on the storage media\r\n  display             Display current system information";
         let cands_h3c = parse_switch_help_candidates(h3c_di, "di");
         assert_eq!(cands_h3c, vec!["diagnostic-logfile".to_string(), "dir".to_string(), "display".to_string()]);
+    }
+
+    #[test]
+    fn test_modern_cli_subcommands_and_kubectl_namespace_extraction() {
+        use super::{extract_kubectl_namespace, get_cli_subcommand_completions};
+
+        assert_eq!(extract_kubectl_namespace(&["logs", "-n", "prod-api"]), Some("prod-api"));
+        assert_eq!(extract_kubectl_namespace(&["get", "--namespace=kube-system"]), Some("kube-system"));
+        // Reject hostile injection payloads in namespace extraction
+        assert_eq!(extract_kubectl_namespace(&["logs", "-n", "prod;rm -rf /"]), None);
+
+        let (nerd_subs, auth) =
+            get_cli_subcommand_completions("nerdctl", &["network"], "in", None).unwrap();
+        assert!(auth);
+        assert_eq!(nerd_subs, vec!["inspect".to_string()]);
+
+        let (helm_subs, auth_h) =
+            get_cli_subcommand_completions("helm", &["repo"], "up", None).unwrap();
+        assert!(auth_h);
+        assert_eq!(helm_subs, vec!["update".to_string()]);
+
+        let (uv_subs, _) = get_cli_subcommand_completions("uv", &[], "sy", None).unwrap();
+        assert_eq!(uv_subs, vec!["sync".to_string()]);
+
+        let (tmux_subs, _) = get_cli_subcommand_completions("tmux", &[], "at", None).unwrap();
+        assert_eq!(tmux_subs, vec!["attach-session".to_string()]);
+
+        let (img_subs, _) = get_cli_subcommand_completions("docker", &["image"], "in", None).unwrap();
+        assert_eq!(img_subs, vec!["inspect".to_string()]);
+
+        let (git_stash, _) = get_cli_subcommand_completions("git", &["stash"], "p", None).unwrap();
+        assert_eq!(git_stash, vec!["pop".to_string(), "push".to_string()]);
+
+        let (git_wt, _) = get_cli_subcommand_completions("git", &["worktree"], "pr", None).unwrap();
+        assert_eq!(git_wt, vec!["prune".to_string()]);
     }
 }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   X,
@@ -73,49 +73,62 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
 
   const autoLogging = isAutoLogEnabled();
 
-  const loadLogs = async (mode: 'current' | 'all' = filterMode) => {
-    setIsLoading(true);
-    try {
-      let list: LogFileInfo[] = [];
-      if (mode === 'current' && session) {
-        list = await listSessionLogs(session.id, session.name, session.host);
-      } else {
-        list = await listAllSessionLogs();
+  const selectedLogRef = useRef(selectedLog);
+  selectedLogRef.current = selectedLog;
+  const selectedRecRef = useRef(selectedRec);
+  selectedRecRef.current = selectedRec;
+
+  const loadContent = useCallback(
+    async (path: string) => {
+      try {
+        const content = await readSessionLogContent(path);
+        setLogContent(content);
+      } catch {
+        setLogContent(t('log_load_failed'));
       }
-      setLogs(list);
-      if (list.length > 0) {
-        if (!selectedLog || !list.some((l) => l.path === selectedLog.path)) {
-          setSelectedLog(list[0]);
-          loadContent(list[0].path);
+    },
+    [t]
+  );
+
+  const loadLogs = useCallback(
+    async (mode: 'current' | 'all') => {
+      setIsLoading(true);
+      try {
+        let list: LogFileInfo[] = [];
+        if (mode === 'current' && session) {
+          list = await listSessionLogs(session.id, session.name, session.host);
+        } else {
+          list = await listAllSessionLogs();
         }
-      } else {
-        setSelectedLog(null);
-        setLogContent('');
+        setLogs(list);
+        if (list.length > 0) {
+          const curSel = selectedLogRef.current;
+          if (!curSel || !list.some((l) => l.path === curSel.path)) {
+            setSelectedLog(list[0]);
+            loadContent(list[0].path);
+          }
+        } else {
+          setSelectedLog(null);
+          setLogContent('');
+        }
+      } catch (e) {
+        console.error(e);
+      } finally {
+        setIsLoading(false);
       }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+    },
+    [session, loadContent]
+  );
 
-  const loadContent = async (path: string) => {
-    try {
-      const content = await readSessionLogContent(path);
-      setLogContent(content);
-    } catch {
-      setLogContent(t('log_load_failed'));
-    }
-  };
-
-  const loadRecordings = async () => {
+  const loadRecordings = useCallback(async () => {
     setIsLoading(true);
     try {
       const custom = getCustomLogDir() || null;
       const list = await invoke<RecordingMeta[]>('list_recordings', { customLogDir: custom });
       setRecordings(list);
       if (list.length > 0) {
-        if (!selectedRec || !list.some((r) => r.path === selectedRec.path)) {
+        const curSel = selectedRecRef.current;
+        if (!curSel || !list.some((r) => r.path === curSel.path)) {
           setSelectedRec(list[0]);
         }
       } else {
@@ -126,7 +139,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (isOpen) {
@@ -140,7 +153,7 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
         getDefaultLogDir().then(setActiveLogDir);
       }
     }
-  }, [isOpen, session, filterMode, initialView]);
+  }, [isOpen, session, filterMode, initialView, loadLogs, loadRecordings]);
 
   if (!isOpen) return null;
 

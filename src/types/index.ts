@@ -1,4 +1,5 @@
 export type SessionType = 'local' | 'ssh' | 'telnet' | 'serial' | 'rdp' | 'vnc' | 'spice' | 'x11';
+export type SessionEncoding = 'auto' | 'utf-8' | 'gb18030' | 'big5' | 'shift_jis' | 'euc-kr';
 
 export interface SessionGroup {
   id: string;
@@ -45,6 +46,7 @@ export interface Session {
   sshConfigSourcePath?: string;
   sshConfigRemoteCommandManaged?: boolean;
   sshAlgorithms?: 'legacy' | 'standard' | 'all';
+  encoding?: SessionEncoding;
   defaultMode?: 'native' | 'shell' | 'agent';
   // Serial Console parameters
   serialPort?: string;

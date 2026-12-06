@@ -123,7 +123,7 @@ export async function readSessionLogContent(path: string, maxBytes?: number): Pr
     });
     return stripAnsi(raw);
   } catch (err) {
-    throw new Error(String(err));
+    throw new Error(String(err), { cause: err });
   }
 }
 
@@ -131,7 +131,7 @@ export async function deleteSessionLog(path: string): Promise<void> {
   try {
     await invoke('delete_session_log', { path });
   } catch (err) {
-    throw new Error(String(err));
+    throw new Error(String(err), { cause: err });
   }
 }
 

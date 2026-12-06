@@ -13,6 +13,7 @@ import { keyTokensToBytes } from '../utils/replSession';
 interface CanvasAiDockProps {
   session: Session;
   aiConfig: AiConfig;
+  isActive?: boolean;
   isAgentActive: boolean;
   approvalMode: ApprovalMode;
   /** Pending AI / Copilot approval cards created while the raw canvas covers the block stream */
@@ -33,6 +34,7 @@ interface CanvasAiDockProps {
 export const CanvasAiDock: React.FC<CanvasAiDockProps> = ({
   session,
   aiConfig,
+  isActive = true,
   isAgentActive,
   approvalMode,
   pendingApprovals,
@@ -60,6 +62,7 @@ export const CanvasAiDock: React.FC<CanvasAiDockProps> = ({
 
   // Ctrl+Alt+I toggles the dock (Ctrl+I is Tab inside terminals and must stay with the TUI)
   useEffect(() => {
+    if (!isActive) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.ctrlKey && ev.altKey && (ev.key === 'i' || ev.key === 'I')) {
         ev.preventDefault();
@@ -70,7 +73,7 @@ export const CanvasAiDock: React.FC<CanvasAiDockProps> = ({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, []);
+  }, [isActive]);
 
   const askAi = useCallback(async () => {
     const q = question.trim();

@@ -3,13 +3,35 @@ import {
   ENC_V2_PREFIX,
   getCachedCipherForPlaintext,
   getCachedDecryptedSecret,
+  hydrateVaultSecretsFromStorage,
   isVaultHydrated,
   vaultEncryptSecret,
 } from './vault';
+import { UI_TIMINGS } from './timings';
 
 const STORAGE_KEY_GROUPS = 'aiterminal_session_groups';
 const STORAGE_KEY_SESSIONS = 'aiterminal_saved_sessions';
 const STORAGE_KEY_CUSTOM_DATA_DIR = 'aiterminal_custom_data_dir';
+
+export const SESSIONS_STORAGE_SYNCED_EVENT = 'aiterminal_sessions_storage_synced';
+
+export interface DataStorageInfo {
+  activeDir: string;
+  defaultDir: string;
+  customDir: string | null;
+  isCustom: boolean;
+  sessionsFilePath: string;
+  preferencesFilePath: string;
+  hasSessionsFile: boolean;
+  hasPreferencesFile: boolean;
+}
+
+export interface PortableSessionsFile {
+  version: number;
+  updatedAt: string;
+  groups: SessionGroup[];
+  sessions: SavedSession[];
+}
 
 const ENC_PREFIX = 'enc:v1:';
 
@@ -125,6 +147,7 @@ export function getSavedGroups(): SessionGroup[] {
 export function saveGroups(groups: SessionGroup[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_GROUPS, JSON.stringify(groups));
+    scheduleSessionsMirrorSync();
   } catch (err) {
     console.error('Failed to save groups:', err);
   }
@@ -198,6 +221,7 @@ export function deleteGroup(id: string): void {
   const updated = rawSessions.map((s) => (s.groupId && toDelete.has(s.groupId) ? { ...s, groupId: 'default' } : s));
   try {
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(updated));
+    scheduleSessionsMirrorSync();
   } catch (err) {
     console.error('Failed to persist sessions:', err);
   }
@@ -277,6 +301,7 @@ export function saveAllSessions(sessions: SavedSession[]): void {
       };
     });
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(secured));
+    scheduleSessionsMirrorSync();
   } catch (err) {
     console.error('Failed to persist sessions:', err);
   }
@@ -297,6 +322,7 @@ export function addSavedSession(session: Omit<SavedSession, 'id' | 'savedAt'>): 
   };
   try {
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify([...base, securedNew]));
+    scheduleSessionsMirrorSync();
   } catch (err) {
     console.error('Failed to persist added session:', err);
   }
@@ -326,6 +352,7 @@ export function updateSavedSession(session: SavedSession): void {
     };
     try {
       localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(rawSessions));
+      scheduleSessionsMirrorSync();
     } catch (err) {
       console.error('Failed to persist updated session:', err);
     }
@@ -336,6 +363,7 @@ export function deleteSavedSession(id: string): void {
   const remaining = readRawStoredSessions().filter((s) => s.id !== id);
   try {
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(remaining));
+    scheduleSessionsMirrorSync();
   } catch (err) {
     console.error('Failed to persist deleted session:', err);
   }
@@ -347,6 +375,7 @@ export function batchDeleteSavedSessions(ids: string[]): void {
   const remaining = readRawStoredSessions().filter((s) => !idSet.has(s.id));
   try {
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(remaining));
+    scheduleSessionsMirrorSync();
   } catch (err) {
     console.error('Failed to persist batch deleted sessions:', err);
   }
@@ -360,7 +389,167 @@ export function batchMoveSessionsToGroup(ids: string[], targetGroupId: string): 
   );
   try {
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(updated));
+    scheduleSessionsMirrorSync();
   } catch (err) {
     console.error('Failed to persist batch moved sessions:', err);
+  }
+}
+
+let sessionsMirrorDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Collects the current saved groups and Vault-encrypted sessions payload (never plaintext passwords)
+ * suitable for atomic mirroring to `<active_data_dir>/sessions.json`.
+ */
+export function collectPortableSessionsSnapshot(): PortableSessionsFile {
+  let groups: SessionGroup[] = [];
+  try {
+    const rawGroups = localStorage.getItem(STORAGE_KEY_GROUPS);
+    if (rawGroups) {
+      const parsed = JSON.parse(rawGroups);
+      if (Array.isArray(parsed)) groups = parsed;
+    }
+  } catch {
+    groups = [];
+  }
+  const sessions = readRawStoredSessions();
+  return {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    groups: groups.length > 0 ? groups : DEFAULT_GROUPS,
+    sessions,
+  };
+}
+
+/**
+ * Immediately mirrors saved groups & Vault-encrypted sessions to `<active_data_dir>/sessions.json`.
+ */
+export async function syncSessionsToDiskMirrorNow(): Promise<string | null> {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return null;
+  try {
+    const payload = collectPortableSessionsSnapshot();
+    const json = JSON.stringify(payload, null, 2);
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<string>('save_portable_sessions_file', { json });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Debounced mirror write so rapid session/group operations coalesce into one atomic disk write.
+ */
+export function scheduleSessionsMirrorSync(
+  delayMs: number = UI_TIMINGS.SESSIONS_MIRROR_DEBOUNCE_MS
+): void {
+  if (typeof window === 'undefined') return;
+  if (sessionsMirrorDebounceTimer) {
+    clearTimeout(sessionsMirrorDebounceTimer);
+  }
+  sessionsMirrorDebounceTimer = setTimeout(() => {
+    sessionsMirrorDebounceTimer = null;
+    void syncSessionsToDiskMirrorNow();
+  }, delayMs);
+}
+
+/**
+ * Returns active/default persistent data directory metadata from Rust (`sessions.json` + `preferences.json`).
+ */
+export async function getDataStorageInfo(): Promise<DataStorageInfo | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const info = await invoke<DataStorageInfo>('get_data_storage_info');
+    if (info) {
+      setCustomDataDir(info.customDir || '');
+    }
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persists a custom persistent data directory (or resets to default when `dir` is null/empty).
+ */
+export async function setCustomDataDirectory(dir: string | null): Promise<DataStorageInfo> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const info = await invoke<DataStorageInfo>('set_custom_data_directory', {
+    dir: dir && dir.trim() ? dir.trim() : null,
+  });
+  setCustomDataDir(info.customDir || '');
+  return info;
+}
+
+/**
+ * Opens the native OS folder picker dialog for choosing a custom session & preferences storage directory.
+ */
+export async function pickCustomDataDirectory(title?: string): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<string | null>('pick_directory', { title: title || null });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Loads `<active_data_dir>/sessions.json` from disk, applies groups and Vault-encrypted sessions
+ * into localStorage, re-hydrates Vault cache, and notifies listeners to refresh live UI state.
+ */
+export async function reloadSessionsFromDiskMirror(): Promise<'applied' | 'not_found' | 'invalid'> {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return 'not_found';
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<string | null>('load_portable_sessions_file');
+    if (!raw || !raw.trim()) return 'not_found';
+    const parsed = JSON.parse(raw) as Partial<PortableSessionsFile>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'invalid';
+
+    let appliedAny = false;
+    if (Array.isArray(parsed.groups) && parsed.groups.length > 0) {
+      localStorage.setItem(STORAGE_KEY_GROUPS, JSON.stringify(parsed.groups));
+      appliedAny = true;
+    }
+    if (Array.isArray(parsed.sessions)) {
+      localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(parsed.sessions));
+      appliedAny = true;
+    }
+    if (!appliedAny) return 'invalid';
+
+    await hydrateVaultSecretsFromStorage();
+    window.dispatchEvent(new CustomEvent(SESSIONS_STORAGE_SYNCED_EVENT));
+    return 'applied';
+  } catch {
+    return 'invalid';
+  }
+}
+
+function hasOnlyFactoryDefaultSessions(list: SavedSession[]): boolean {
+  if (list.length === 0) return true;
+  const defaultIds = new Set(DEFAULT_SAVED_SESSIONS.map((s) => s.id));
+  return list.length <= defaultIds.size && list.every((s) => defaultIds.has(s.id));
+}
+
+/**
+ * Startup hydration & mirror synchronization for `<active_data_dir>/sessions.json`:
+ * - If localStorage has no user sessions yet (fresh install or cleared WebView2 cache) and
+ *   `<active_data_dir>/sessions.json` exists, restores groups & sessions automatically.
+ * - Otherwise ensures `<active_data_dir>/sessions.json` stays mirrored to current state.
+ */
+export async function initSessionsDiskMirror(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
+  try {
+    const info = await getDataStorageInfo();
+    const localRaw = readRawStoredSessions();
+    if (info?.hasSessionsFile && hasOnlyFactoryDefaultSessions(localRaw)) {
+      const res = await reloadSessionsFromDiskMirror();
+      if (res === 'applied') return true;
+    }
+    await syncSessionsToDiskMirrorNow();
+    return false;
+  } catch {
+    return false;
   }
 }

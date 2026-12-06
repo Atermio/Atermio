@@ -2,33 +2,22 @@ import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMe
 import { Session, AiConfig, AiSuggestion, AgentToolStepSummary, AiAttachment, AiSkill, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult } from '../types';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
-import { AttachmentChip } from './AttachmentChip';
 import { TerminalContextMenu } from './TerminalContextMenu';
-import { isAiIntent, detectSubCliKind, detectSubCliEnvironmentLabel } from '../utils/aiIntent';
+import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
 import {
   suggestCommandFix,
-  computeGhostSuggestions,
-  computeInlineTypoHint,
   CommandFixSuggestion,
-  GhostCandidate,
 } from '../utils/commandCorrector';
-import {
-  getSharedGhostHistory,
-  recordSharedGhostHistory,
-  getSnippetGhostCommands,
-  getEnabledPackCommands,
-  GHOST_SOURCES_UPDATED_EVENT,
-} from '../utils/ghostTemplates';
+import { recordSharedGhostHistory } from '../utils/ghostTemplates';
 import { colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine, stripTerminalEscapes, isPagerMarker } from '../utils/terminalColorizer';
 import { SubshellVtEmulator } from '../utils/subshellVt';
 import { highlightShellCommand, highlightReplStatement } from '../utils/codeHighlighter';
 import { isSubshellCommand, isFullscreenTuiCommand, isInteractiveCommand, rememberInteractiveCommand, splitMultilineShellCommands } from '../utils/interactiveCommands';
-import { InteractiveTerminal } from './InteractiveTerminal';
-import { UnifiedAltScreenCanvas } from './UnifiedAltScreenCanvas';
 import { TerminalFlowBlock } from './TerminalFlowBlock';
+import { BLOCK_WINDOW_STEP } from '../utils/blockWindow';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Loader2, RotateCcw, XCircle, ShieldCheck, ShieldAlert, RefreshCw, AlertTriangle, Bot, Sparkles, Terminal, Play, Paperclip, Wrench, Zap, X, BookOpen, History, Code2, Package, Eye, EyeOff, Lock, Unlock, ChevronDown, ChevronRight, Database } from 'lucide-react';
+import { Bot, History, ChevronDown, ChevronRight } from 'lucide-react';
 import {
   UnifiedSessionInfo,
   UnifiedCommandResult,
@@ -51,234 +40,54 @@ import {
   replDialectLabel,
 } from '../utils/unifiedPty';
 import { loadReplHistory, recordReplHistory, replCompletionCandidates } from '../utils/replSession';
-import { CanvasAiDock } from './CanvasAiDock';
 import { RemoteStatusBar } from './RemoteStatusBar';
 import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { extractPartialJsonString, extractPartialJsonStringArray } from '../utils/partialJsonStream';
-import { getSavedAiSkills, isAiToolsEnabled, setAiToolsEnabled, resolveSlashSkillFromInput, getLocalizedSkillText } from '../utils/aiSkills';
+import { getSavedAiSkills, isAiToolsEnabled, setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
-
-function utf8ToBase64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-function stripAnsiForPrompt(str: string): string {
-  return stripTerminalEscapes(str, false);
-}
-
-function cleanSubshellVtLines(rawLines: string[], cmd?: string, prompt?: string): string {
-  let lines = rawLines.slice();
-
-  if (cmd && lines.length > 0) {
-    const firstClean = stripTerminalEscapes(lines[0], false).trim();
-    const cmdClean = cmd.trim();
-    if (cmdClean && (firstClean === cmdClean || firstClean.endsWith(cmdClean))) {
-      lines.shift();
-    }
-  }
-
-  if (prompt && lines.length > 0) {
-    const lastClean = stripTerminalEscapes(lines[lines.length - 1], false).trim();
-    const promptClean = stripTerminalEscapes(prompt, false).trim();
-    if (promptClean && (lastClean === promptClean || lastClean.endsWith(promptClean))) {
-      lines.pop();
-    }
-  }
-
-  lines = lines
-    .filter((line) => {
-      if (line.includes('export LINES=') && (line.includes('stty sane') || line.includes('HISTFILE'))) {
-        return false;
-      }
-      const clean = stripTerminalEscapes(line, false).trim();
-      if (!clean && (line.includes('\x1b') || line.trim() === '[m' || line.trim() === '[0m')) {
-        return false;
-      }
-      return true;
-    })
-    .map((line) => line.replace(/[ \t]+$/, ''));
-
-  while (lines.length > 0 && !stripTerminalEscapes(lines[0], false).trim()) {
-    lines.shift();
-  }
-  while (lines.length > 0 && !stripTerminalEscapes(lines[lines.length - 1], false).trim()) {
-    lines.pop();
-  }
-
-  return lines.join('\n');
-}
-
-function cleanSubshellStreamText(raw: string, cmd?: string, prompt?: string): string {
-  // Preserve horizontal spacing when Windows ConPTY optimizes space/tab runs
-  // into CSI Cursor Forward (`\x1b[nC`) before stripping non-SGR escape codes.
-  const expanded = raw.replace(/\x1b\[(\d*)C/g, (_m, n) => {
-    const count = Math.min(Math.max(parseInt(n || '1', 10) || 1, 1), 200);
-    return ' '.repeat(count);
-  });
-  let text = stripTerminalEscapes(expanded, true)
-    .replace(/\r\r\n/g, '\n')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n');
-  let lines = text.split('\n');
-
-  if (cmd && lines.length > 0) {
-    const firstClean = stripTerminalEscapes(lines[0], false).trim();
-    const cmdClean = cmd.trim();
-    if (firstClean === cmdClean || firstClean.endsWith(cmdClean)) {
-      lines.shift();
-    }
-  }
-
-  if (prompt && lines.length > 0) {
-    const lastClean = stripTerminalEscapes(lines[lines.length - 1], false).trim();
-    const promptClean = stripTerminalEscapes(prompt, false).trim();
-    if (lastClean === promptClean || lastClean.endsWith(promptClean)) {
-      lines.pop();
-    }
-  }
-
-  // Filter out stray lines that contain ONLY ANSI color resets or internal shell startup lines
-  lines = lines
-    .filter((line) => {
-      if (line.includes('export LINES=') && (line.includes('stty sane') || line.includes('HISTFILE'))) {
-        return false;
-      }
-      const clean = stripTerminalEscapes(line, false).trim();
-      if (!clean && (line.includes('\x1b') || line.trim() === '[m' || line.trim() === '[0m')) {
-        return false;
-      }
-      return true;
-    })
-    // Trim trailing padding spaces so padded table rows never wrap onto spurious blank lines
-    .map((line) => line.replace(/[ \t]+$/, ''));
-
-  return lines.join('\n').trim();
-}
-
-/**
- * Display-only helper: when an interactive prompt (e.g. `API Key:`, `Password:`,
- * Cisco setup `[yes/no]:`, or 3-step switch `save` prompts) is actively shown in-place
- * on the live command input bar right below, omit the matching trailing line from the
- * preceding block's rendered text so the prompt never appears twice.
- * Underlying `block.data.output`, logs, and state-machine detection remain untouched.
- */
-function stripTrailingDuplicatePromptLine(
-  output: string,
-  activePrompt: string | null | undefined
-): string {
-  if (!output || !activePrompt) return output;
-  const target = stripAnsiForPrompt(activePrompt).trim();
-  if (!target) return output;
-  const lines = output.replace(/\r\n/g, '\n').split('\n');
-  let lastIdx = lines.length - 1;
-  while (lastIdx >= 0 && !stripAnsiForPrompt(lines[lastIdx]).trim()) {
-    lastIdx--;
-  }
-  if (lastIdx < 0) return output;
-  const lastClean = stripAnsiForPrompt(lines[lastIdx]).trim();
-  if (
-    lastClean === target ||
-    (target.length >= 4 && lastClean.endsWith(target) && lastClean.length - target.length <= 4)
-  ) {
-    return lines.slice(0, lastIdx).join('\n');
-  }
-  return output;
-}
-
-// Stopwatch + live progress bar badge component to avoid full viewport re-renders
-interface RunningCommandBadgeProps {
-  command?: string;
-  hasOutput: boolean;
-  latestOutput?: string;
-  onCancel: () => void;
-}
-
-function extractProgressPercent(output?: string): number | null {
-  if (!output) return null;
-  const tail = output.slice(-800);
-  const lines = tail.split('\n').filter((l) => l.trim().length > 0);
-  const scanCount = Math.min(3, lines.length);
-  for (let i = 0; i < scanCount; i++) {
-    const stripped = stripTerminalEscapes(lines[lines.length - 1 - i] || '', false);
-    const matches = stripped.match(/(?:^|\s|\[|\()(\d{1,3}(?:\.\d+)?)%/g);
-    if (matches && matches.length > 0) {
-      const rawNum = parseFloat(matches[matches.length - 1].replace(/[^\d.]/g, ''));
-      if (!Number.isNaN(rawNum) && rawNum >= 0 && rawNum <= 100) {
-        return Math.round(rawNum);
-      }
-    }
-  }
-  return null;
-}
-
-const RunningCommandBadge: React.FC<RunningCommandBadgeProps> = React.memo(({
-  command,
-  hasOutput,
-  latestOutput,
-  onCancel,
-}) => {
-  const { t } = useI18n();
-  const [elapsed, setElapsed] = useState(0);
-  const progressPct = useMemo(() => extractProgressPercent(latestOutput), [latestOutput]);
-
-  useEffect(() => {
-    const startTime = Date.now();
-    const timer = setInterval(() => {
-      setElapsed((Date.now() - startTime) / 1000);
-    }, 100);
-    return () => clearInterval(timer);
-  }, []);
-
-  return (
-    <div className="flex items-center justify-between gap-2 py-1 px-2.5 my-1 rounded bg-[#101726]/90 border border-cyan-800/50 shadow-sm text-xs font-mono select-none">
-      <div className="flex items-center gap-2 text-cyan-400 min-w-0 flex-1">
-        <Loader2 className="w-3 h-3 animate-spin flex-shrink-0" />
-        <span className="text-slate-300 font-medium flex-shrink-0">
-          {hasOutput ? t('streaming_output') : t('executing_cmd')}
-        </span>
-        {command && (
-          <code className="px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 font-mono text-[11px] border border-slate-700 font-semibold truncate max-w-[340px]">
-            {command}
-          </code>
-        )}
-        {progressPct !== null && (
-          <div className="flex items-center gap-1.5 flex-shrink-0">
-            <div className="w-24 h-1.5 rounded-full bg-slate-800 border border-slate-700/80 overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all duration-150"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-            <span className="text-cyan-300 text-[11px] font-semibold tabular-nums">
-              {progressPct}%
-            </span>
-          </div>
-        )}
-        <span className="text-slate-400 text-[11px] font-mono flex-shrink-0">
-          ({elapsed.toFixed(1)}s)
-        </span>
-      </div>
-      <button
-        type="button"
-        onClick={onCancel}
-        className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-600/70 text-rose-300 hover:text-white text-[11px] font-medium cursor-pointer transition-colors shadow-xs ml-2 flex-shrink-0"
-        title={t('stop_cmd_tip')}
-      >
-        <XCircle className="w-3 h-3 text-rose-400" />
-        <span>{t('stop_cmd_btn')}</span>
-      </button>
-    </div>
-  );
-});
+import {
+  utf8ToBase64,
+  cleanSubshellVtLines,
+  cleanSubshellStreamText,
+  stripTrailingDuplicatePromptLine,
+  buildTargetEnvironmentDescription,
+} from '../utils/streamHelpers';
+import {
+  confirmPromptRequiresExplicitChoice,
+  mergeStreamOutputChunks,
+} from '../utils/streamChunkMerger';
+import {
+  appendCtrlCMarker as appendCtrlC,
+  detectInlineShellRead,
+  detectInteractivePromptInfo,
+  formatTerminalColumns,
+  isCommandNotFoundOutput as checkCommandNotFoundOutput,
+  isNonErrorNonZeroExit,
+} from '../utils/streamExecutionHelpers';
+import { RunningCommandBadge } from './RunningCommandBadge';
+import { AiThinkingPreview } from './AiThinkingPreview';
+import { StreamCompletionPopovers } from './StreamCompletionPopovers';
+import { StreamStatusFooter } from './StreamStatusFooter';
+import { StreamPreInputBanners } from './StreamPromptHelperBanners';
+import { StreamCommandInputBar } from './StreamCommandInputBar';
+import { StreamCanvasOverlay } from './StreamCanvasOverlay';
+import {
+  StreamCommandPrefixBadges,
+  StreamSessionBannerCard,
+  StreamCommandPostFixCards,
+} from './StreamCommandMetaCards';
+import { useStreamAutoScroll } from '../hooks/useStreamAutoScroll';
+import { useTerminalMetrics } from '../hooks/useTerminalMetrics';
+import { useStreamAutocomplete } from '../hooks/useStreamAutocomplete';
+import { useSwitchPager } from '../hooks/useSwitchPager';
+import { useBlockDisplayState } from '../hooks/useBlockDisplayState';
+import { useCopilotMirrorListener } from '../hooks/useCopilotMirrorListener';
+import { useSessionLivelinessMonitor } from '../hooks/useSessionLivelinessMonitor';
+import { useDeviceEventListeners } from '../hooks/useDeviceEventListeners';
 
 interface AgentStreamViewProps {
   session: Session;
@@ -317,7 +126,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 }) => {
   const { theme } = useTheme();
   const { t, lang } = useI18n();
+  const isEffectivelyActiveRef = useRef<boolean>(isActive && isViewSelected);
+  isEffectivelyActiveRef.current = isActive && isViewSelected;
+  const handleReplCtrlCRef = useRef<() => boolean>(() => false);
+  const handleCancelExecutionRef = useRef<(blockId: string) => Promise<void> | void>(() => {});
   const [blocks, setBlocks] = useState<StreamBlock[]>([]);
+  const blocksRef = useRef<StreamBlock[]>(blocks);
+  blocksRef.current = blocks;
 
   const [input, setInput] = useState<string>('');
   const [isAiThinking, setIsAiThinking] = useState<boolean>(false);
@@ -334,11 +149,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     Array<AgentToolStepSummary & { step_id: string }>
   >([]);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
+  const isExecutingRef = useRef<boolean>(isExecuting);
+  isExecutingRef.current = isExecuting;
+  const handleSubmitRef = useRef<(overrideText?: string, forceAi?: boolean) => Promise<void>>(
+    async () => {}
+  );
   const [showPendingBar, setShowPendingBar] = useState<boolean>(false);
   const [showAiProcess, setShowAiProcess] = useState<boolean>(() =>
     localStorage.getItem('aiterminal_show_ai_process') !== 'false'
   );
-  const [collapsedOutputBlocks, setCollapsedOutputBlocks] = useState<Record<string, boolean>>({});
   const aiOperationTokenRef = useRef<number>(0);
   const aiBusyRef = useRef<boolean>(false);
   const hasPendingApprovalRef = useRef<boolean>(false);
@@ -349,25 +168,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [kbEnabled, setKbEnabledState] = useState<boolean>(() => getKbConfig().enabled);
   const [savedSkills, setSavedSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
   const [skillsPopoverOpen, setSkillsPopoverOpen] = useState<boolean>(false);
-  const [slashPaletteDismissed, setSlashPaletteDismissed] = useState<boolean>(false);
-  const [slashMenuIdx, setSlashMenuIdx] = useState<number>(0);
-  const [slashPopoverPos, setSlashPopoverPos] = useState<{
-    left: number;
-    top?: number;
-    bottom?: number;
-    width: number;
-  } | null>(null);
-  // Multi-source Ghost Autocomplete Candidate List state (strictly non-intrusive, zero history conflict)
-  const [ghostListAutoShow, setGhostListAutoShow] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('aiterminal_ghost_list_auto') !== 'false';
-    } catch {
-      return true;
-    }
-  });
-  const [ghostListDismissed, setGhostListDismissed] = useState<boolean>(false);
-  const [ghostListManualOpen, setGhostListManualOpen] = useState<boolean>(false);
-  const [ghostListIdx, setGhostListIdx] = useState<number>(-1);
   const [isHistoryBrowsing, setIsHistoryBrowsing] = useState<boolean>(false);
   const [isImeComposing, setIsImeComposing] = useState<boolean>(false);
 
@@ -382,6 +182,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     active: boolean;
     mode?: 'alt_screen' | 'native';
     allowHookInject?: boolean;
+    isFullscreenTui?: boolean;
     initialData?: string;
     openId?: number;
   }>({
@@ -391,6 +192,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [isEnablingBlocks, setIsEnablingBlocks] = useState<boolean>(false);
   const unifiedAltScreenRef = useRef<boolean>(false);
   unifiedAltScreenRef.current = unifiedAltScreen.active;
+  const lastCanvasEpochRef = useRef<number>(0);
   // Smart REPL Blocks session (mysql / psql / sqlplus / redis-cli / python ...) layered on the running launcher
   const [replSession, setReplSession] = useState<{
     dialect: string;
@@ -456,13 +258,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const activeHostKeyRef = useRef<string>('');
   const hostHistoriesRef = useRef<Map<string, string[]>>(new Map());
   const fetchedHostHistoryKeysRef = useRef<Set<string>>(new Set());
-  const [ghostPopoverPos, setGhostPopoverPos] = useState<{
-    left: number;
-    top?: number;
-    bottom?: number;
-    width: number;
-  } | null>(null);
-  const ghostListContainerRef = useRef<HTMLDivElement>(null);
   const skillsPopoverRef = useRef<HTMLDivElement>(null);
   const skillsBtnRef = useRef<HTMLButtonElement>(null);
   const attachFileInputRef = useRef<HTMLInputElement>(null);
@@ -640,11 +435,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const bufferReaderRef = useRef<(() => string) | null>(null);
   const [isInteractivePasswordPrompt, setIsInteractivePasswordPrompt] = useState<boolean>(false);
 
-  const userScrolledUpRef = useRef<boolean>(false);
-  const lastScrollTopRef = useRef<number>(0);
-  const programmaticScrollUntilRef = useRef<number>(0);
-  const lastUserScrollUpAtRef = useRef<number>(0);
-
   // Remote terminal login / setup stage ('idle': normal execution; 'need_user': waiting for username; 'need_password': waiting for password; 'need_setup_input': device setup wizard / confirm dialog; 'authenticating': authenticating)
   type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'need_setup_input' | 'authenticating';
 
@@ -667,6 +457,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const lastConnectNonceRef = useRef<number | undefined>(session.connectNonce);
   const runningExecutionIdRef = useRef<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const {
+    userScrolledUpRef,
+    scrollToBottom,
+    handleWheel,
+    handleScroll,
+    resetScrollLock,
+    syncLastScrollTop,
+  } = useStreamAutoScroll(scrollContainerRef);
+  const {
+    handleCanvasSizeMeasured,
+    calculateTermCols,
+    calculateTermRows,
+    invalidateGlyphMetrics,
+  } = useTerminalMetrics(scrollContainerRef);
   const candidatesListRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
   const activeGoalRef = useRef<string>('');
@@ -684,113 +488,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [intentRouteOverride, setIntentRouteOverride] = useState<'auto' | 'force_cli' | 'force_ai'>('auto');
   const [interactivePromptLabel, setInteractivePromptLabel] = useState<string>('');
 
-  // Deduplicate SIGINT ^C indicator in terminal output
-  const appendCtrlC = (currentText: string | undefined): string => {
-    const trimmed = (currentText || '').replace(/^\r?\n+/, '').trimEnd();
-    if (!trimmed) return '^C';
-    if (trimmed.endsWith('^C') || /(?:^|\n)\^C(?:\n|$)/.test(trimmed)) return trimmed;
-    return `${trimmed}\n^C`;
-  };
-
-  const isCommandNotFoundOutput = (out?: string, switchMode?: boolean): boolean => {
-    if (!out) return false;
-    const isShellNotFound =
-      out.includes('CommandNotFoundException') ||
-      out.includes('command not found') ||
-      out.includes('未找到命令') ||
-      out.includes('找不到命令') ||
-      out.includes('命令未找到') ||
-      out.includes('未找到该命令') ||
-      out.includes('无此命令') ||
-      /无法将[“"'‘].*项识别为/.test(out) ||
-      out.includes('不是内部或外部命令') ||
-      out.includes('is not recognized as an internal or external command');
-    if (isShellNotFound) return true;
-    const allowSwitchPhrases = switchMode !== undefined ? switchMode : isSwitch;
-    if (!allowSwitchPhrases) return false;
-    return (
-      out.includes('Unknown command') ||
-      out.includes('% Ambiguous command') ||
-      out.includes('% Unrecognized command') ||
-      out.includes('% Incomplete command') ||
-      out.includes('% Invalid input') ||
-      out.includes('% Wrong parameter') ||
-      out.includes('% Too many parameters') ||
-      out.includes('% Bad command') ||
-      out.includes('Ambiguous command') ||
-      out.includes('Unrecognized command') ||
-      out.includes('Incomplete command') ||
-      out.includes('Invalid input') ||
-      out.includes('Wrong parameter') ||
-      out.includes('Too many parameters')
-    );
-  };
-
-  /**
-   * Filters out well-known non-error non-zero exit codes (e.g. `systemctl status` returning 3 for an
-   * inactive service, `diff` returning 1 when files differ, or cleanly closed interactive sessions
-   * like `telnet`/`vim`/`less`/`exit`) so the AI error troubleshooting banner never misfires.
-   */
-  const isNonErrorNonZeroExit = (
-    cmd: string,
-    exitCode: number,
-    output: string,
-    usedInteractiveCanvas: boolean = false
-  ): boolean => {
-    if (exitCode === 0 || exitCode === 130) return true;
-    const trimmed = cmd.trim();
-    if (!trimmed) return false;
-    const tokens = trimmed.split(/\s+/);
-    const first = tokens[0].toLowerCase();
-    const second = (tokens[1] || '').toLowerCase();
-    const lowerOut = output.toLowerCase();
-
-    // Normal shell exit / logout
-    if (first === 'exit' || first === 'logout' || first === 'quit') {
-      return true;
-    }
-
-    // `diff` / `cmp`: exit code 1 means differences were found (normal), >= 2 is a real error
-    if ((first === 'diff' || first === 'cmp') && exitCode === 1) {
-      return true;
-    }
-
-    // `systemctl status` / `service <name> status`: LSB exit code 3 means unit is inactive/stopped
-    const isSystemctlStatus =
-      (first === 'systemctl' && second === 'status') ||
-      (first === 'sudo' && second === 'systemctl' && (tokens[2] || '').toLowerCase() === 'status') ||
-      (first === 'service' && tokens.some((tk) => tk.toLowerCase() === 'status'));
-    if (
-      isSystemctlStatus &&
-      exitCode === 3 &&
-      !lowerOut.includes('could not be found') &&
-      !lowerOut.includes('not-found')
-    ) {
-      return true;
-    }
-
-    // Any command that ran interactively inside Alt-Screen or NativeCanvas (dynamically promoted via CSI
-    // or runtime REPL detection, reported by the PTY backend as `usedInteractiveCanvas`) or nested shell
-    // (`ssh`/`su`/`sudo -i`) — exiting non-zero on user Esc / Cancel / Ctrl+C is normal unless an explicit
-    // launch/connection error occurred.
-    const isInteractiveCli =
-      usedInteractiveCanvas ||
-      first === 'ssh' ||
-      first === 'su' ||
-      (first === 'sudo' && (second === '-i' || second === '-s' || second === 'su'));
-    if (isInteractiveCli) {
-      const hasExplicitLaunchOrConnFailure =
-        isCommandNotFoundOutput(output, false) ||
-        /(?:connection refused|unable to connect|no route to host|could not resolve|name or service not known|network is unreachable|permission denied|authentication fail|认证失败|鉴定故障|access denied|can't connect|cannot execute|timed out|operation timed out)/i.test(
-          lowerOut
-        );
-      if (!hasExplicitLaunchOrConnFailure) {
-        return true;
-      }
-    }
-
-    return false;
-  };
+  const isCommandNotFoundOutput = (out?: string, switchMode?: boolean): boolean =>
+    checkCommandNotFoundOutput(out, switchMode !== undefined ? switchMode : isSwitch);
 
   // Current working directory and remote hostname state
   const [currentCwd, setCurrentCwd] = useState<string>('~');
@@ -828,6 +527,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     isRemoteSwitch ||
     (remoteHostname && !remoteHostname.includes('@') && (remoteHostname.trim().startsWith('<') || remoteHostname.trim().startsWith('[') || remoteHostname.trim().endsWith('#') || remoteHostname.trim().endsWith('>')))
   );
+  const isSwitchRef = useRef<boolean>(isSwitch);
+  isSwitchRef.current = isSwitch;
 
   // Query backend whether the persistent SSH session is connected to a network switch
   useEffect(() => {
@@ -896,7 +597,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [session.id, session.type, session.connectionStatus, isSwitch, hasSshBgJobs, isExecuting]);
+  }, [session.id, session.type, session.connectionStatus, isSwitch, hasSshBgJobs, isExecuting, scrollToBottom]);
 
   // Scroll to bottom and focus input on tab activation
   useEffect(() => {
@@ -909,9 +610,43 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }, 50);
     }
-  }, [isActive]);
+  }, [isActive, scrollToBottom]);
+
+  const connectBootstrapRef = useRef<{
+    session: Session;
+    lang: string;
+    t: typeof t;
+    onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
+    scrollToBottom: (force?: boolean) => void;
+    connectWithCredentials: (user: string, pass: string) => void;
+    handleConnectSerialSession: (user: string, pass: string) => void;
+    handleConnectTelnetSession: (user: string, pass: string) => void;
+  }>({
+    session,
+    lang,
+    t,
+    onUpdateSessionStatus,
+    scrollToBottom,
+    connectWithCredentials: () => {},
+    handleConnectSerialSession: () => {},
+    handleConnectTelnetSession: () => {},
+  });
+  connectBootstrapRef.current.session = session;
+  connectBootstrapRef.current.lang = lang;
+  connectBootstrapRef.current.t = t;
+  connectBootstrapRef.current.onUpdateSessionStatus = onUpdateSessionStatus;
+  connectBootstrapRef.current.scrollToBottom = scrollToBottom;
 
   useEffect(() => {
+    const {
+      session: curSess,
+      lang: curLang,
+      t: translate,
+      onUpdateSessionStatus: updateStatus,
+      scrollToBottom: scrollFn,
+    } = connectBootstrapRef.current;
+    const hostHistories = hostHistoriesRef.current;
+    const fetchedHostHistoryKeys = fetchedHostHistoryKeysRef.current;
     if (lastConnectNonceRef.current !== session.connectNonce) {
       lastConnectNonceRef.current = session.connectNonce;
       hasConnectedOnceRef.current = false;
@@ -929,18 +664,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     hasAppendedTimeoutNoticeRef.current = false;
     isCancellingRef.current = false;
 
-    const initialUser = (session.user || '').trim();
-    const initialPass = session.password || '';
+    const initialUser = (curSess.user || '').trim();
+    const initialPass = curSess.password || '';
     setRuntimeUser(initialUser);
     setRuntimePassword(initialPass);
 
-    if (session.type === 'ssh' || session.type === 'telnet') {
-      const host = (session.host || '').trim();
-      const port = session.port || (session.type === 'telnet' ? 23 : 22);
+    if (curSess.type === 'ssh' || curSess.type === 'telnet') {
+      const host = (curSess.host || '').trim();
+      const port = curSess.port || (curSess.type === 'telnet' ? 23 : 22);
 
       if (!host) {
         setLoginPromptStage('idle');
-        onUpdateSessionStatus?.('error');
+        updateStatus?.('error');
         setDisconnectReason('No remote host specified');
         setBlocks((prev) => [
           ...prev,
@@ -950,7 +685,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             timestamp: Date.now(),
             data: {
               command: '',
-              output: t('no_remote_host_specified'),
+              output: translate('no_remote_host_specified'),
               status: 'error',
             },
           },
@@ -958,7 +693,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         return;
       }
 
-      onUpdateSessionStatus?.('connecting');
+      updateStatus?.('connecting');
       setLoginPromptStage('idle');
 
       let cancelled = false;
@@ -968,8 +703,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         host,
         port,
         timeoutMs: 3000,
-        jumpHost: session.jumpHost || null,
-        language: lang,
+        jumpHost: curSess.jumpHost || null,
+        language: curLang,
       })
         .then((reachable) => {
           if (cancelled || lastConnectNonceRef.current !== probeNonce) return;
@@ -978,10 +713,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           }
 
           // Telnet appliances provide interactive login prompts over the channel
-          if (session.type === 'telnet') {
+          if (curSess.type === 'telnet') {
             if (!hasConnectedOnceRef.current) {
               hasConnectedOnceRef.current = true;
-              handleConnectTelnetSession(initialUser || '', initialPass || '');
+              connectBootstrapRef.current.handleConnectTelnetSession(initialUser || '', initialPass || '');
             }
             return;
           }
@@ -992,7 +727,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             return;
           }
 
-          const needsPass = session.authType !== 'key' && !initialPass;
+          const needsPass = curSess.authType !== 'key' && !initialPass;
           if (needsPass) {
             setLoginPromptStage('need_password');
             return;
@@ -1001,7 +736,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           // Auto-connect configured sessions on open
           if (!hasConnectedOnceRef.current) {
             hasConnectedOnceRef.current = true;
-            connectWithCredentials(initialUser, initialPass);
+            connectBootstrapRef.current.connectWithCredentials(initialUser, initialPass);
           }
         })
         .catch((err) => {
@@ -1009,7 +744,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           const errMsg = typeof err === 'string' ? err : err?.message || String(err);
           setLoginPromptStage('idle');
           setDisconnectReason(errMsg);
-          onUpdateSessionStatus?.('error');
+          connectBootstrapRef.current.onUpdateSessionStatus?.('error');
           setBlocks((prev) => [
             ...prev,
             {
@@ -1018,19 +753,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               timestamp: Date.now(),
               data: {
                 command: '',
-                output: `${session.type}: ${errMsg}`,
+                output: `${curSess.type}: ${errMsg}`,
                 status: 'error',
               },
             },
           ]);
-          scrollToBottom(true);
+          scrollFn(true);
         });
 
       return () => {
         cancelled = true;
-        if (session.type === 'telnet') {
+        if (curSess.type === 'telnet') {
           invoke('close_telnet_session', { sessionId: session.id }).catch(() => {});
-        } else if (session.type === 'ssh') {
+        } else if (curSess.type === 'ssh') {
           invoke('unified_pty_close', { sessionId: session.id }).catch(() => {});
           setUnifiedActive(false);
           setUnifiedAltScreen({ active: false });
@@ -1038,10 +773,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       };
     }
 
-    if (session.type === 'serial') {
+    if (curSess.type === 'serial') {
       if (!hasConnectedOnceRef.current) {
         hasConnectedOnceRef.current = true;
-        handleConnectSerialSession(initialUser || '', initialPass || '');
+        connectBootstrapRef.current.handleConnectSerialSession(initialUser || '', initialPass || '');
       }
       return () => {
         invoke('close_telnet_session', { sessionId: session.id }).catch(() => {});
@@ -1080,10 +815,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setUnifiedSessionChain('');
       setUnifiedOsName('');
       activeHostKeyRef.current = '';
-      hostHistoriesRef.current.clear();
-      fetchedHostHistoryKeysRef.current.clear();
+      hostHistories.clear();
+      fetchedHostHistoryKeys.clear();
     };
-  }, [session.id, session.connectNonce]);
+  }, [session.id, session.connectNonce, setUnifiedActive]);
 
   // Switch frontend command history cleanly per nested host frame (`host_key` = `user@hostname`)
   const switchActiveHostHistory = useCallback(
@@ -1185,7 +920,31 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [session.id, session.type, session.connectNonce, setUnifiedActive]);
+  }, [session.id, session.type, session.connectNonce, setUnifiedActive, calculateTermCols, calculateTermRows]);
+
+  const unifiedEventsRef = useRef<{
+    sessionType: Session['type'];
+    sessionName?: string;
+    sessionHost?: string;
+    t: typeof t;
+    onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
+    scrollToBottom: (force?: boolean) => void;
+    getFormattedPrompt: (cwdOverride?: string, hostOverride?: string) => string;
+  }>({
+    sessionType: session.type,
+    sessionName: session.name,
+    sessionHost: session.host,
+    t,
+    onUpdateSessionStatus,
+    scrollToBottom,
+    getFormattedPrompt: () => '$ ',
+  });
+  unifiedEventsRef.current.sessionType = session.type;
+  unifiedEventsRef.current.sessionName = session.name;
+  unifiedEventsRef.current.sessionHost = session.host;
+  unifiedEventsRef.current.t = t;
+  unifiedEventsRef.current.onUpdateSessionStatus = onUpdateSessionStatus;
+  unifiedEventsRef.current.scrollToBottom = scrollToBottom;
 
   // Subscribe to Unified Real PTY streaming output, state machine updates, Alt-Screen/NativeCanvas, and unexpected exit
   useEffect(() => {
@@ -1257,23 +1016,38 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           switchActiveHostHistory(top.host_key, st.active_depth || 0);
         }
       }
-      // Self-heal interactive canvas visibility if an alt-screen/native-canvas transition event ever raced mount/reconnect
-      if (st.phase === 'native_canvas' || st.phase === 'alt_screen') {
+      // Self-heal interactive canvas visibility only when `canvas_epoch` advances past the latest
+      // processed transition, preventing dual-event races between `unified-pty-state` and `unified-pty-alt-screen`.
+      const stEpoch = typeof st.canvas_epoch === 'number' ? st.canvas_epoch : 0;
+      const isNewerStateEpoch = stEpoch === 0 || stEpoch > lastCanvasEpochRef.current;
+      if (isNewerStateEpoch && (st.phase === 'native_canvas' || st.phase === 'alt_screen')) {
+        if (stEpoch > lastCanvasEpochRef.current) {
+          lastCanvasEpochRef.current = stEpoch;
+        }
         const expectedMode: 'native' | 'alt_screen' =
           st.phase === 'native_canvas' ? 'native' : 'alt_screen';
-        setUnifiedAltScreen((prev) =>
-          prev.active
-            ? prev
-            : {
-                active: true,
-                mode: expectedMode,
-                allowHookInject: false,
-                openId: (prev.openId || 0) + 1,
-              }
-        );
-      } else if (st.phase === 'idle' && unifiedAltScreenRef.current) {
+        const expectedFullscreen = Boolean(st.is_fullscreen_tui);
+        setUnifiedAltScreen((prev) => {
+          if (prev.active) {
+            return prev.mode === expectedMode && Boolean(prev.isFullscreenTui) === expectedFullscreen
+              ? prev
+              : { ...prev, mode: expectedMode, isFullscreenTui: expectedFullscreen };
+          }
+          return {
+            active: true,
+            mode: expectedMode,
+            allowHookInject: false,
+            isFullscreenTui: expectedFullscreen,
+            openId: (prev.openId || 0) + 1,
+          };
+        });
+      } else if (isNewerStateEpoch && st.phase === 'idle' && unifiedAltScreenRef.current) {
+        if (stEpoch > lastCanvasEpochRef.current) {
+          lastCanvasEpochRef.current = stEpoch;
+        }
         setUnifiedAltScreen((prev) => (prev.active ? { active: false, openId: prev.openId || 0 } : prev));
         setTimeout(() => {
+          if (!isEffectivelyActiveRef.current) return;
           inputRef.current?.focus({ preventScroll: true });
           setIsInputFocused(true);
         }, 30);
@@ -1285,19 +1059,45 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     listen<UnifiedAltScreenEvent>('unified-pty-alt-screen', (ev) => {
       if (!mounted || ev.payload?.session_id !== session.id) return;
+      const evEpoch = typeof ev.payload.canvas_epoch === 'number' ? ev.payload.canvas_epoch : 0;
+      if (evEpoch > 0 && evEpoch < lastCanvasEpochRef.current) {
+        return;
+      }
+      if (evEpoch > lastCanvasEpochRef.current) {
+        lastCanvasEpochRef.current = evEpoch;
+      }
       if (ev.payload.active) {
         setUnifiedWaitingForInput(false);
-        setUnifiedAltScreen((prev) => ({
-          active: true,
-          mode: ev.payload.mode || 'alt_screen',
-          allowHookInject: Boolean(ev.payload.allow_hook_inject),
-          initialData: ev.payload.initial_data || undefined,
-          openId: (prev.openId || 0) + 1,
-        }));
+        const nextMode = ev.payload.mode || 'alt_screen';
+        const nextAllowHook = Boolean(ev.payload.allow_hook_inject);
+        const nextFullscreenTui = Boolean(ev.payload.is_fullscreen_tui);
+        const nextInitialData = ev.payload.initial_data || undefined;
+        setUnifiedAltScreen((prev) => {
+          // Avoid destroying and remounting xterm.js when `unified-pty-state` just opened the
+          // exact same canvas milliseconds earlier for the same transition.
+          const isRedundantOpen =
+            prev.active &&
+            prev.mode === nextMode &&
+            prev.allowHookInject === nextAllowHook &&
+            Boolean(prev.isFullscreenTui) === nextFullscreenTui &&
+            !nextInitialData;
+          if (isRedundantOpen) {
+            return prev;
+          }
+          return {
+            active: true,
+            mode: nextMode,
+            allowHookInject: nextAllowHook,
+            isFullscreenTui: nextFullscreenTui,
+            initialData: nextInitialData,
+            openId: (prev.openId || 0) + 1,
+          };
+        });
       } else {
         setIsEnablingBlocks(false);
         setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
         setTimeout(() => {
+          if (!isEffectivelyActiveRef.current) return;
           inputRef.current?.focus({ preventScroll: true });
           setIsInputFocused(true);
         }, 30);
@@ -1372,7 +1172,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               timestamp: Date.now(),
               data: {
                 promptText: p.launch_command,
-                promptPrefix: getFormattedPrompt(),
+                promptPrefix: unifiedEventsRef.current.getFormattedPrompt(),
                 isAiIntent: false,
               },
             });
@@ -1454,7 +1254,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           setIsInputFocused(true);
         }, 30);
       }
-      scrollToBottom(true);
+      unifiedEventsRef.current.scrollToBottom(true);
     }).then((fn) => {
       if (mounted) unlisteners.push(fn);
       else fn();
@@ -1498,7 +1298,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               },
             ];
           });
-          scrollToBottom(true);
+          unifiedEventsRef.current.scrollToBottom(true);
         }
         return;
       }
@@ -1520,10 +1320,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           const statusNote = r.cancelled ? ' (Cancelled)' : r.error_line ? ' (Error)' : '';
           const promptPrefix = (p.prompt || '').trim();
           const logText = `[${new Date().toLocaleTimeString()}] ${originTag} ${promptPrefix ? `${promptPrefix} ` : ''}${p.statement}${statusNote} (${r.duration_ms}ms)\n${r.stdout_plain || ''}\n`;
+          const { sessionName, sessionHost, sessionType } = unifiedEventsRef.current;
           appendSessionLog(
             session.id,
-            session.name || session.host || session.type,
-            session.host,
+            sessionName || sessionHost || sessionType,
+            sessionHost,
             logText
           ).catch(() => {});
         }
@@ -1617,9 +1418,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setUnifiedShellStack([]);
       setUnifiedSessionChain('');
       // If an idle remote SSH unified PTY drops unexpectedly, update connection status immediately
-      if (session.type === 'ssh' && !runningExecutionIdRef.current) {
-        onUpdateSessionStatus?.('disconnected');
-        setDisconnectReason(t('ssh_session_timed_out_reconnect'));
+      if (unifiedEventsRef.current.sessionType === 'ssh' && !runningExecutionIdRef.current) {
+        unifiedEventsRef.current.onUpdateSessionStatus?.('disconnected');
+        setDisconnectReason(unifiedEventsRef.current.t('ssh_session_timed_out_reconnect'));
       }
     }).then((fn) => {
       if (mounted) unlisteners.push(fn);
@@ -1632,7 +1433,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (rafId !== null) cancelAnimationFrame(rafId);
       for (const u of unlisteners) u();
     };
-  }, [session.id, setUnifiedActive, switchActiveHostHistory, syncRootCwdToSftp]);
+  }, [session.id, setUnifiedActive, switchActiveHostHistory, syncRootCwdToSftp, markUnifiedExecFinalized]);
 
   // Keep Unified Real PTY columns synchronized with viewport width when in block stream mode
   useEffect(() => {
@@ -1643,6 +1444,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const syncSize = () => {
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
+        if (el.clientWidth < 80 || el.clientHeight < 60) return;
         const cols = calculateTermCols();
         const rows = calculateTermRows();
         invoke('unified_pty_resize', { sessionId: session.id, cols, rows }).catch(() => {});
@@ -1654,13 +1456,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (resizeTimer) clearTimeout(resizeTimer);
       obs.disconnect();
     };
-  }, [session.id, unifiedPtyActive, unifiedAltScreen.active]);
+  }, [session.id, unifiedPtyActive, unifiedAltScreen.active, calculateTermCols, calculateTermRows]);
 
   // Global keyboard listener：
   // 1. Ctrl+C: Cancel running streaming command immediately
   // 2. Ctrl+E / Shift+End: Extend text selection to end of buffer
   useEffect(() => {
     const onGlobalKeyDown = (ev: KeyboardEvent) => {
+      // Strictly ignore keystrokes when this tab/pane is hidden behind another tab or Native view
+      if (!isEffectivelyActiveRef.current) return;
       const isCtrlC =
         (ev.ctrlKey || ev.metaKey) &&
         !ev.altKey &&
@@ -1686,7 +1490,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         // Smart REPL: Ctrl+C targets the running statement only (handled before the launcher SIGINT path)
         if (!sel && !unifiedAltScreenRef.current && replSessionRef.current) {
           ev.preventDefault();
-          handleReplCtrlC();
+          handleReplCtrlCRef.current();
           return;
         }
         // Pass Ctrl+C as SIGINT when no text is selected (skip when inside same-PTY Alt-Screen xterm, which forwards Ctrl+C natively)
@@ -1697,7 +1501,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           !isCancellingRef.current
         ) {
           ev.preventDefault();
-          handleCancelExecution(
+          handleCancelExecutionRef.current(
             runningExecutionIdRef.current || activeSubshellRef.current?.id || ''
           );
         }
@@ -1745,123 +1549,39 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       if (batchMap.size === 0) return;
 
+      let detectedRemoteSwitch = false;
       setBlocks((prev) =>
         prev.map((b) => {
           if (b.type !== 'command_output' || b.data.status !== 'running') return b;
           const rawBatch = batchMap.get(b.id);
           if (!rawBatch || rawBatch.length === 0) return b;
 
-          let out = b.data.output || '';
-          let lastWasCr = Boolean(inPlaceLineState[b.id]);
-          let awaitingInlinePrompt = Boolean(b.data.awaitingInlinePrompt);
-
-          for (const rawLine of rawBatch) {
-            if (rawLine === '\x1f__AITERM_RESET__') {
-              // Seamless backend retry (e.g. auto-upgrading an unlisted command to inline PTY)
-              out = '';
-              lastWasCr = false;
-              awaitingInlinePrompt = false;
-              continue;
-            }
-            if (rawLine === '\n') {
-              // Commit preceding CR line so subsequent output starts on a new line
-              lastWasCr = false;
-              continue;
-            }
-            const isLivePromptChunk = rawLine.startsWith('\x1e');
-            const payloadLine = isLivePromptChunk ? rawLine.slice(1) : rawLine;
-            const isCrUpdate = !isLivePromptChunk && payloadLine.startsWith('\r');
-            const strippedLine = stripTerminalEscapes(
-              cleanPagerLine(isCrUpdate ? payloadLine.slice(1) : payloadLine),
-              true
-            );
-            if (isLivePromptChunk) {
-              awaitingInlinePrompt = true;
-            } else if (!isCrUpdate && strippedLine.trim().length > 0) {
-              awaitingInlinePrompt = false;
-            }
-
-            if (
-              strippedLine.includes('---- More') ||
-              strippedLine.includes('--More--') ||
-              strippedLine.includes('<BL3F-') ||
-              strippedLine.includes('[BL3F-')
-            ) {
-              setIsRemoteSwitch(true);
-            }
-            if (isSwitch && (strippedLine.trim() === '^C' || strippedLine.trim().startsWith('^C'))) {
-              continue;
-            }
-
-            if (out.includes('---- More') || out.includes('--More--')) {
-              const prevLines = out.split('\n');
-              while (prevLines.length > 0) {
-                const last = prevLines[prevLines.length - 1].trim();
-                if (last === '' || isPagerMarker(last)) {
-                  prevLines.pop();
-                } else {
-                  break;
-                }
-              }
-              out = prevLines.join('\n');
-            }
-
-            if (lastWasCr) {
-              // Overwrite the trailing in-place progress line smoothly
-              const lastNl = out.lastIndexOf('\n');
-              out = lastNl >= 0 ? `${out.slice(0, lastNl + 1)}${strippedLine}` : strippedLine;
-              lastWasCr = isCrUpdate;
-              continue;
-            }
-
-            if (!strippedLine) {
-              lastWasCr = isCrUpdate;
-              continue;
-            }
-
-            const prevNonEmpty = out
-              .split('\n')
-              .filter((l: string) => l.trim().length > 0)
-              .pop()
-              ?.trim();
-            if (
-              !isCrUpdate &&
-              prevNonEmpty &&
-              ((!out.endsWith('\n') &&
-                (strippedLine.trim() === prevNonEmpty ||
-                  strippedLine.trim().replace(/\s+/g, '') === prevNonEmpty.replace(/\s+/g, ''))) ||
-                (out.endsWith('\n') &&
-                  /[:：?？]\s+\S+$/.test(prevNonEmpty) &&
-                  (strippedLine.trim() === prevNonEmpty ||
-                    prevNonEmpty.endsWith(`: ${strippedLine.trim()}`) ||
-                    prevNonEmpty.endsWith(`:${strippedLine.trim()}`))))
-            ) {
-              continue;
-            }
-
-            const isPromptContinuation =
-              !out.endsWith('\n') &&
-              (/[:：?？][ \t]*$/.test(out) ||
-                /\b(?:\[y\/n\]|\(y\/n\)|\[yes\/no\]|\(yes\/no\))[ \t]*$/i.test(out));
-            out = out
-              ? isPromptContinuation
-                ? `${out}${out.endsWith(' ') ? '' : ' '}${strippedLine}`
-                : `${out.endsWith('\n') ? out : `${out}\n`}${strippedLine}`
-              : strippedLine;
-            lastWasCr = isCrUpdate;
+          const merged = mergeStreamOutputChunks(
+            {
+              output: b.data.output || '',
+              lastWasCr: Boolean(inPlaceLineState[b.id]),
+              awaitingInlinePrompt: Boolean(b.data.awaitingInlinePrompt),
+            },
+            rawBatch,
+            isSwitchRef.current
+          );
+          if (merged.detectedRemoteSwitch) {
+            detectedRemoteSwitch = true;
           }
-
-          inPlaceLineState[b.id] = lastWasCr;
+          inPlaceLineState[b.id] = merged.lastWasCr;
           return {
             ...b,
             data: {
               ...b.data,
-              output: out,
-              awaitingInlinePrompt,
+              output: merged.output,
+              awaitingInlinePrompt: merged.awaitingInlinePrompt,
             },
           };
         })
       );
+      if (detectedRemoteSwitch) {
+        setIsRemoteSwitch(true);
+      }
     };
 
     const seenFirstFlush = new Set<string>();
@@ -1995,7 +1715,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         return hn.endsWith(' ') ? hn : `${hn} `;
       }
       const host = hn || session.host || 'localhost';
-      let shortDir = '~';
+      let shortDir: string;
       if (dirRaw === '~' || dirRaw === `/root` || dirRaw === `/home/${user}`) {
         shortDir = '~';
       } else if (dirRaw === '/') {
@@ -2022,6 +1742,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const localHost = hostOverride || remoteHostname;
     return localHost ? `[${user}@${localHost} ${shortLocalDir}]❯ ` : `${user} ${shortLocalDir} ❯ `;
   };
+  unifiedEventsRef.current.getFormattedPrompt = getFormattedPrompt;
 
   const [isAiReviewing, setIsAiReviewing] = useState<boolean>(false);
   const [autoReview, setAutoReview] = useState<boolean>(aiConfig.autoReviewResult ?? true);
@@ -2065,211 +1786,21 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const isBusy = isExecuting || isAiThinking || isAiReviewing;
 
-  // Track whether the current running command has encountered device pagination
-  const [hasPagerTriggered, setHasPagerTriggered] = useState<boolean>(false);
-
-  // Real-time detection of switch pagination pause (---- More ----)
-  const isPagerPaused = Boolean(
-    isExecuting &&
-    isSwitch &&
-    (() => {
-      const runningBlock = blocks.slice().reverse().find((b) => b.type === 'command_output' && b.data.status === 'running');
-      if (!runningBlock || runningBlock.type !== 'command_output') return false;
-      const out = (runningBlock.data.output || '').trimEnd();
-      const lastLine = out.split('\n').pop()?.trim() || '';
-      return (
-        lastLine.includes('---- More') ||
-        lastLine.includes('--More--') ||
-        out.endsWith('---- More ----') ||
-        out.endsWith('--More--')
-      );
-    })()
-  );
-
-  // Detect interactive shell `read` statements (bare `read`, `read x`, `read -s x`, `read -p ...`)
-  // so bare/promptless `read` commands immediately unlock interactive stdin instead of deadlocking.
-  const detectInlineShellRead = useCallback((cmd?: string): {
-    isRead: boolean;
-    isSecret: boolean;
-    hasPromptFlag: boolean;
-  } => {
-    const raw = (cmd || '').trim();
-    if (!raw) return { isRead: false, isSecret: false, hasPromptFlag: false };
-    const segments = raw.split(/(?:[;\n]|&&|\|\|)/);
-    for (const seg of segments) {
-      const s = seg.trim();
-      if (!s || s.startsWith('#') || s.includes('|') || s.includes('<<<') || /\s</.test(s)) {
-        continue;
-      }
-      const tokens = s.split(/\s+/);
-      let i = 0;
-      while (i < tokens.length && (tokens[i] === 'builtin' || tokens[i] === 'command' || (/^[A-Za-z_]\w*=/.test(tokens[i])))) {
-        i++;
-      }
-      if (tokens[i] !== 'read') continue;
-      let isSecret = false;
-      let hasPromptFlag = false;
-      let hasZeroTimeout = false;
-      for (let j = i + 1; j < tokens.length; j++) {
-        const tok = tokens[j];
-        if (tok === '--') break;
-        if (!tok.startsWith('-') || tok.length < 2) break;
-        const flags = tok.slice(1);
-        if (flags.includes('s')) isSecret = true;
-        if (flags.includes('p')) hasPromptFlag = true;
-        if (flags.endsWith('t') && tokens[j + 1] === '0') hasZeroTimeout = true;
-        if (/[padinNtu]$/.test(flags)) j++;
-      }
-      if (!hasZeroTimeout) {
-        return { isRead: true, isSecret, hasPromptFlag };
-      }
-    }
-    return { isRead: false, isSecret: false, hasPromptFlag: false };
-  }, []);
-
   // Real-time detection of switch / command interactive confirmation or credential prompt
-  // e.g. switch save -> [Y/N]:, vncpasswd -> Password: / Verify: / (y/n)?, ssh-keygen -> Enter file...:
   // Subshells manage their own dedicated prompt states (`isSubshellPasswordPrompt` / `subshellConfirmPrompt`),
   // so skip `interactivePromptInfo` whenever a subshell is active to prevent duplicate prompts or misrouted input.
   const interactivePromptInfo = useMemo(() => {
     if (!isExecuting || activeSubshell) return null;
     const runningBlock = blocks.slice().reverse().find((b) => b.type === 'command_output' && b.data.status === 'running');
     if (!runningBlock || runningBlock.type !== 'command_output') return null;
-    const rawOut = runningBlock.data.output || '';
-    const readInfo =
-      session.type === 'ssh' && !isSwitch
-        ? detectInlineShellRead(runningBlock.data.command)
-        : { isRead: false, isSecret: false, hasPromptFlag: false };
-
-    // If output is empty or ends with '\n':
-    // - For bare/promptless `read` (e.g. `read`, `read x`, `read -s pwd`) or `echo "Enter:"; read x`,
-    //   immediately unlock interactive stdin so the command never deadlocks with a disabled input bar!
-    // - For regular commands, ending with '\n' means awaiting next output/prompt.
-    if (!rawOut || rawOut.endsWith('\n')) {
-      if (readInfo.isRead && (!readInfo.hasPromptFlag || rawOut.endsWith('\n'))) {
-        return { type: readInfo.isSecret ? ('password' as const) : ('text' as const), prompt: '' };
-      }
-      return null;
-    }
-    const out = rawOut.trimEnd();
-    const lastLine = out.split('\n').pop()?.trim() || '';
-    const lower = lastLine.toLowerCase();
-
-    if (readInfo.isRead && readInfo.isSecret && lastLine && !lastLine.startsWith('%')) {
-      return { type: 'password' as const, prompt: lastLine };
-    }
-
-    if (
-      lower.includes('[y/n]') ||
-      lower.includes('[y/d/n]') ||
-      lower.includes('(y/n)') ||
-      lower.includes('[yes/no]') ||
-      lower.includes('(yes/no)') ||
-      lower.includes('(yes/no/[fingerprint])') ||
-      lower.includes('[confirm]') ||
-      lower.includes('are you sure') ||
-      lower.includes('confirm to replace') ||
-      lower.includes('overwrite?[y/n]') ||
-      lower.includes('overwrite? [y/n]') ||
-      /^(?:rm|cp|mv):\s+.*\?\s*$/i.test(lastLine) ||
-      /\b(?:y\/n|y\/d\/n|yes\/no)\b/i.test(lastLine)
-    ) {
-      return { type: 'confirm' as const, prompt: lastLine };
-    }
-
-    if (
-      lastLine.length <= 120 &&
-      !lastLine.startsWith('%') &&
-      /(?:password|passphrase|passcode|api\s*key|secret|token|verify|pin|密码|口令|密钥)[^:\n：]*[：:]\s*$/i.test(lastLine)
-    ) {
-      return { type: 'password' as const, prompt: lastLine };
-    }
-
-    if (/(?:login|username|user name)[：:]\s*$/i.test(lastLine)) {
-      return { type: 'username' as const, prompt: lastLine };
-    }
-
-    // Any-key / Press RETURN wakeup prompts (e.g. Cisco console "Press RETURN to get started.")
-    if (
-      !lastLine.startsWith('%') &&
-      (lower.includes('press return') || lower.includes('press enter') || lower.includes('press any key'))
-    ) {
-      return { type: 'text' as const, prompt: lastLine };
-    }
-
-    // Universal fallback for any unlisted script/CLI prompt flushed via live-prompt sentinel (\x1e)
-    // (e.g. `read -p "请输入端口号: "`, `Enter API token> `, `Choose option [1-3]:`)
-    if (runningBlock.data.awaitingInlinePrompt && lastLine && !lastLine.startsWith('%')) {
-      if (/(?:secret|token|key|pin|密码|口令|密钥)[^:\n：]*[：:]\s*$/i.test(lastLine)) {
-        return { type: 'password' as const, prompt: lastLine };
-      }
-      if (/(?:是否|确认|继续)[?？:：\s]*$/.test(lastLine)) {
-        return { type: 'confirm' as const, prompt: lastLine };
-      }
-      if (/(?:用户名|账号)[：:]\s*$/i.test(lastLine)) {
-        return { type: 'username' as const, prompt: lastLine };
-      }
-      return { type: 'text' as const, prompt: lastLine };
-    }
-
-    // Explicit interactive query prompts ending with ':', '：', '?', or containing bracketed defaults like
-    // [flash:/startup.cfg], "Address or name of remote host [192.168.1.1]?", "Enter file in which to save the key (/root/.ssh/id_rsa):"
-    if (
-      lastLine.endsWith(':') ||
-      lastLine.endsWith('：') ||
-      lastLine.endsWith('?') ||
-      /\[.*\]\??$/.test(lastLine) ||
-      /\(.*\)\??$/.test(lastLine)
-    ) {
-      if (
-        !lastLine.startsWith('%') &&
-        (
-          lower.includes('login') ||
-          lower.includes('username') ||
-          lower.includes('user name') ||
-          lower.includes('password') ||
-          lower.includes('passphrase') ||
-          lower.includes('passcode') ||
-          lower.includes('please input') ||
-          lower.includes('press the enter key') ||
-          lower.includes('enter key') ||
-          lower.includes('enter file') ||
-          lower.includes('save the key') ||
-          lower.includes("type 'yes'") ||
-          lower.includes('full name') ||
-          lower.includes('room number') ||
-          lower.includes('work phone') ||
-          lower.includes('home phone') ||
-          lower.includes('file name') ||
-          lower.includes('filename') ||
-          lower.includes('remote host') ||
-          lower.includes('address or name') ||
-          lower.includes('destination') ||
-          lower.includes('source') ||
-          lower.includes('host name') ||
-          lower.includes('ip address') ||
-          lower.includes('vrf') ||
-          lower.includes('tftp') ||
-          lower.includes('ftp') ||
-          lower.includes('delete') ||
-          lower.includes('reload') ||
-          lower.includes('erase') ||
-          lower.includes('.cfg') ||
-          lower.includes('modulus') ||
-          lower.includes('default =') ||
-          lower.includes('default:') ||
-          lower.includes('confirm') ||
-          lower.includes('sure') ||
-          lower.includes('[y/n]') ||
-          lower.includes('(y/n)')
-        )
-      ) {
-        return { type: 'text' as const, prompt: lastLine };
-      }
-    }
-
-    return null;
-  }, [isExecuting, activeSubshell, blocks, session.type, isSwitch, detectInlineShellRead]);
+    return detectInteractivePromptInfo({
+      rawOut: runningBlock.data.output || '',
+      command: runningBlock.data.command,
+      awaitingInlinePrompt: runningBlock.data.awaitingInlinePrompt,
+      sessionType: session.type,
+      isSwitch,
+    });
+  }, [isExecuting, activeSubshell, blocks, session.type, isSwitch]);
 
   const isInteractivePromptWaiting = Boolean(interactivePromptInfo);
 
@@ -2283,224 +1814,31 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }, 15);
       return () => clearTimeout(timer);
     }
-  }, [interactivePromptInfo]);
+  }, [interactivePromptInfo, scrollToBottom]);
 
-  useEffect(() => {
-    if (isPagerPaused && !hasPagerTriggered) {
-      setHasPagerTriggered(true);
-    }
-  }, [isPagerPaused, hasPagerTriggered]);
+  const {
+    hasPagerTriggered,
+    setHasPagerTriggered,
+    isPagerPaused,
+    isPagerActive,
+    isAutoPagingAllRef,
+    handleAutoPageAll,
+    handleStopAutoPage,
+    handlePagerAdvance,
+    handleStopSwitchPager,
+  } = useSwitchPager({
+    sessionId: session.id,
+    isActive,
+    isViewSelected,
+    isExecuting,
+    isSwitch,
+    isInteractivePromptWaiting,
+    blocks,
+    setBlocks,
+    runningExecutionIdRef,
+    setShowPendingBar,
+  });
 
-  // Keep pager mode active continuously while paginated command is running to prevent prompt bar height jitter
-  const isPagerActive = isExecuting && isSwitch && (hasPagerTriggered || isPagerPaused);
-
-  // Auto-pagination state ('Show All' continuous output mode)
-  const [isAutoPagingAll, setIsAutoPagingAll] = useState<boolean>(false);
-  const isAutoPagingAllRef = useRef<boolean>(false);
-  useEffect(() => {
-    isAutoPagingAllRef.current = isAutoPagingAll;
-  }, [isAutoPagingAll]);
-
-  // Turn off auto-paging and reset pager trigger whenever execution finishes or stops
-  useEffect(() => {
-    if (!isExecuting) {
-      setHasPagerTriggered(false);
-      setIsAutoPagingAll(false);
-      isAutoPagingAllRef.current = false;
-    }
-  }, [isExecuting]);
-
-  const handleAutoPageAll = () => {
-    setIsAutoPagingAll(true);
-    isAutoPagingAllRef.current = true;
-    invoke('send_telnet_input', { sessionId: session.id, input: 'AUTO_PAGE_ALL' }).catch(() => {});
-  };
-
-  const handleStopAutoPage = () => {
-    setIsAutoPagingAll(false);
-    isAutoPagingAllRef.current = false;
-    invoke('send_telnet_input', { sessionId: session.id, input: 'STOP_AUTO_PAGE' }).catch(() => {});
-  };
-
-  // Automatically advance to the next page when pager pauses during 'Show All'
-  useEffect(() => {
-    if (isPagerPaused && isAutoPagingAllRef.current) {
-      const timer = setTimeout(() => {
-        if (isAutoPagingAllRef.current && isPagerPaused) {
-          invoke('send_telnet_input', { sessionId: session.id, input: 'AUTO_PAGE_ALL' }).catch(() => {
-            setIsAutoPagingAll(false);
-            isAutoPagingAllRef.current = false;
-          });
-        }
-      }, 50);
-      return () => clearTimeout(timer);
-    }
-  }, [isPagerPaused, isAutoPagingAll, session.id]);
-
-  // Periodic proactive liveliness check for network switch (Telnet), Serial & SSH connections
-  useEffect(() => {
-    if (
-      !isActive ||
-      (session.type !== 'telnet' && session.type !== 'ssh' && session.type !== 'serial') ||
-      session.connectionStatus !== 'connected' ||
-      isExecuting ||
-      loginPromptStage !== 'idle'
-    ) {
-      return;
-    }
-    const timer = setInterval(() => {
-      invoke<boolean>('check_session_alive', { sessionId: session.id, sessionType: session.type })
-        .then((alive) => {
-          if (!alive && session.connectionStatus === 'connected') {
-            if (!isPasswordConfiguredRef.current) {
-              setRuntimePassword('');
-            }
-            onUpdateSessionStatus?.('error');
-            const reason =
-              session.type === 'telnet'
-                ? t('telnet_closed_by_remote')
-                : session.type === 'serial'
-                  ? t('serial_disconnected')
-                  : t('ssh_session_timed_out_reconnect');
-            setDisconnectReason(reason);
-            notifySessionTimeoutInTerminal(reason);
-          }
-        })
-        .catch(() => {});
-    }, 3000);
-    return () => clearInterval(timer);
-  }, [session.id, session.type, session.connectionStatus, isExecuting, loginPromptStage, t]);
-
-  // Immediately abort pagination and terminate switch command without trailing More or ^C
-  const handleStopSwitchPager = useCallback(async () => {
-    handleStopAutoPage();
-    setHasPagerTriggered(false);
-    setShowPendingBar(false);
-    const blockId = runningExecutionIdRef.current;
-
-    // Optimistically clean the running block in UI: strip ---- More ----, --More--, and any ^C
-    if (blockId && isSwitch) {
-      setBlocks((prev) =>
-        prev.map((b) => {
-          if (b.id !== blockId || b.type !== 'command_output') return b;
-          const raw = b.data.output || '';
-          const cleaned = raw
-            .split('\n')
-            .map((l: string) => cleanPagerLine(l))
-            .filter((l: string) => {
-              const t = l.trim();
-              return (
-                t !== '^C' &&
-                !t.startsWith('^C') &&
-                !isPagerMarker(t)
-              );
-            })
-            .join('\n')
-            .replace(/\n?\^C$/, '')
-            .trimEnd();
-          return {
-            ...b,
-            data: {
-              ...b.data,
-              output: cleaned,
-            },
-          };
-        })
-      );
-    }
-
-    if (session.id && isSwitch) {
-      try {
-        await invoke('send_telnet_input', { sessionId: session.id, input: 'PAGER_STOP' });
-      } catch (err) {
-        console.warn('Stop pager error:', err);
-      }
-    }
-  }, [session.id, session.type, handleStopAutoPage]);
-
-  useEffect(() => {
-    if (!isPagerActive || isInteractivePromptWaiting) return;
-    const handlePagerKey = (e: KeyboardEvent) => {
-      // Ctrl+C, single Q, or single C terminates switch pagination immediately
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'c' || e.key === 'C' || e.code === 'KeyC')) {
-        const winSel = window.getSelection()?.toString() || '';
-        if (winSel) {
-          return;
-        }
-        e.preventDefault();
-        e.stopPropagation();
-        handleStopSwitchPager();
-        return;
-      }
-      if (e.key === 'q' || e.key === 'Q' || e.key === 'c' || e.key === 'C') {
-        e.preventDefault();
-        e.stopPropagation();
-        handleStopSwitchPager();
-        return;
-      }
-      if (e.key === ' ' || e.code === 'Space') {
-        e.preventDefault();
-        handleStopAutoPage();
-        const blockId = runningExecutionIdRef.current;
-        if (blockId && isSwitch) {
-          setBlocks((prev) =>
-            prev.map((b) => {
-              if (b.id !== blockId || b.type !== 'command_output') return b;
-              const raw = b.data.output || '';
-              const lines = raw.split('\n');
-              while (lines.length > 0) {
-                const t = lines[lines.length - 1].trim();
-                if (t === '' || isPagerMarker(t)) {
-                  lines.pop();
-                } else {
-                  break;
-                }
-              }
-              return { ...b, data: { ...b.data, output: lines.join('\n') } };
-            })
-          );
-        }
-        invoke('send_telnet_input', { sessionId: session.id, input: ' ' });
-        return;
-      }
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        handleStopAutoPage();
-        const blockId = runningExecutionIdRef.current;
-        if (blockId && isSwitch) {
-          setBlocks((prev) =>
-            prev.map((b) => {
-              if (b.id !== blockId || b.type !== 'command_output') return b;
-              const raw = b.data.output || '';
-              const lines = raw.split('\n');
-              while (lines.length > 0) {
-                const t = lines[lines.length - 1].trim();
-                if (t === '' || isPagerMarker(t)) {
-                  lines.pop();
-                } else {
-                  break;
-                }
-              }
-              return { ...b, data: { ...b.data, output: lines.join('\n') } };
-            })
-          );
-        }
-        invoke('send_telnet_input', { sessionId: session.id, input: '\r' });
-        return;
-      }
-      if (e.key === 'a' || e.key === 'A') {
-        e.preventDefault();
-        if (isAutoPagingAllRef.current) {
-          handleStopAutoPage();
-        } else {
-          handleAutoPageAll();
-        }
-        return;
-      }
-    };
-    window.addEventListener('keydown', handlePagerKey, true);
-    return () => window.removeEventListener('keydown', handlePagerKey, true);
-  }, [isPagerActive, isInteractivePromptWaiting, session.id, handleStopSwitchPager]);
   const isRemoteNotConnected = session.type !== 'local' && session.connectionStatus !== 'connected';
   const isLoginPrompt = loginPromptStage !== 'idle';
   const isUnifiedStdinPassthrough =
@@ -2616,61 +1954,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return isAiIntent(trimmedLive, session.type, isSwitch, activeSubCliLive);
   }, [input, isAgentActive, savedSkills, pendingAttachments.length, intentRouteOverride, session.type, isSwitch, replSession]);
 
-  // Subscribe to Ghost Autocomplete source updates (shared history, custom snippets, imported packs)
-  const [ghostSourcesVersion, setGhostSourcesVersion] = useState(0);
-  useEffect(() => {
-    const bump = () => setGhostSourcesVersion((v) => v + 1);
-    window.addEventListener(GHOST_SOURCES_UPDATED_EVENT, bump);
-    window.addEventListener('storage', bump);
-    return () => {
-      window.removeEventListener(GHOST_SOURCES_UPDATED_EVENT, bump);
-      window.removeEventListener('storage', bump);
-    };
-  }, []);
-
-  const ghostExtraSources = useMemo(
-    () => ({
-      sharedHistory: getSharedGhostHistory(isSwitch),
-      snippetCommands: getSnippetGhostCommands(),
-      packCommands: getEnabledPackCommands(isSwitch),
-    }),
-    [isSwitch, ghostSourcesVersion]
-  );
-
-  // Sync Ghost Candidate List auto-show preference across split panes
-  useEffect(() => {
-    const syncPref = () => {
-      try {
-        setGhostListAutoShow(localStorage.getItem('aiterminal_ghost_list_auto') !== 'false');
-      } catch {
-        setGhostListAutoShow(true);
-      }
-    };
-    window.addEventListener('aiterminal_ghost_list_auto_changed', syncPref);
-    window.addEventListener('storage', syncPref);
-    return () => {
-      window.removeEventListener('aiterminal_ghost_list_auto_changed', syncPref);
-      window.removeEventListener('storage', syncPref);
-    };
-  }, []);
-
-  const toggleGhostListAutoShow = useCallback(() => {
-    setGhostListAutoShow((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('aiterminal_ghost_list_auto', next ? 'true' : 'false');
-        window.dispatchEvent(new CustomEvent('aiterminal_ghost_list_auto_changed'));
-      } catch {
-        // Ignore storage quota errors
-      }
-      if (!next) {
-        setGhostListManualOpen(false);
-        setGhostListIdx(-1);
-      }
-      return next;
-    });
-  }, []);
-
   const activeSubCliKind = useMemo(
     () =>
       activeSubshell
@@ -2679,139 +1962,63 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     [activeSubshell]
   );
 
-  // Adaptive debounced query for Ghost Autocomplete so rapid typing or holding Backspace never stalls
-  // the input textarea: 0ms on clear (<2 chars), 120ms while deleting, 35ms while typing forward.
-  const [ghostQueryInput, setGhostQueryInput] = useState<string>('');
-  const prevGhostInputLenRef = useRef<number>(0);
-  useEffect(() => {
-    const prevLen = prevGhostInputLenRef.current;
-    prevGhostInputLenRef.current = input.length;
+  // Context Menu state
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
 
-    if (!input || input.length < 2 || input.includes('\n')) {
-      setGhostQueryInput('');
-      return;
-    }
-
-    const isDeleting = input.length < prevLen;
-    const delayMs = isDeleting ? 120 : 35;
-    const timer = setTimeout(() => {
-      setGhostQueryInput(input);
-    }, delayMs);
-    return () => clearTimeout(timer);
-  }, [input]);
-
-  const ghostCandidates = useMemo<GhostCandidate[]>(() => {
-    if (
-      !ghostQueryInput ||
-      liveWillUseAi ||
-      isBusy ||
-      isInputDisabled ||
-      isRemoteNotConnected ||
-      Boolean(activeInteractiveSession) ||
-      Boolean(activeSubCliKind) ||
-      Boolean(replSession) ||
-      isImeComposing ||
-      isHistoryBrowsing ||
-      activeTabCandidates.length > 0 ||
-      loginPromptStage !== 'idle' ||
-      isInteractivePasswordPrompt ||
-      isSubshellPasswordPrompt ||
-      Boolean(subshellConfirmPrompt) ||
-      isInteractivePromptWaiting ||
-      isPagerActive
-    ) {
-      return [];
-    }
-    return computeGhostSuggestions(ghostQueryInput, historyRef.current, isSwitch, ghostExtraSources, 12);
-  }, [
-    ghostQueryInput,
-    liveWillUseAi,
+  const {
+    setSlashPaletteDismissed,
+    slashMenuIdx,
+    setSlashMenuIdx,
+    slashPopoverPos,
+    slashMenuItems,
+    applySlashPaletteItem,
+    ghostListAutoShow,
+    toggleGhostListAutoShow,
+    ghostListDismissed,
+    setGhostListDismissed,
+    setGhostListManualOpen,
+    ghostListIdx,
+    setGhostListIdx,
+    ghostPopoverPos,
+    ghostListContainerRef,
+    ghostCandidates,
+    ghostSuggestion,
+    inlineTypoHint,
+    showGhostList,
+    applyGhostCandidate,
+  } = useStreamAutocomplete({
+    input,
+    setInput,
+    setIsInputFocused,
+    setIsHistoryBrowsing,
+    inputRef,
+    scrollContainerRef,
+    historyRef,
+    historyIndexRef,
+    isInputFocused,
+    isAgentActive,
     isBusy,
     isInputDisabled,
     isRemoteNotConnected,
-    activeInteractiveSession,
-    activeSubCliKind,
-    replSession,
+    isSwitch,
+    liveWillUseAi,
+    hasActiveInteractiveSession: Boolean(activeInteractiveSession),
+    hasActiveSubCli: Boolean(activeSubCliKind),
+    hasReplSession: Boolean(replSession),
     isImeComposing,
     isHistoryBrowsing,
-    activeTabCandidates.length,
+    hasContextMenu: Boolean(contextMenu),
     loginPromptStage,
     isInteractivePasswordPrompt,
     isSubshellPasswordPrompt,
-    subshellConfirmPrompt,
+    hasSubshellConfirmPrompt: Boolean(subshellConfirmPrompt),
     isInteractivePromptWaiting,
     isPagerActive,
-    isSwitch,
-    ghostExtraSources,
-    blocks.length,
-    hostHistoryVersion,
-  ]);
-
-  const ghostSuggestion = useMemo<GhostCandidate | null>(() => {
-    if (ghostCandidates.length === 0 || !input || input.length < 2) return null;
-    const candidate =
-      ghostListIdx >= 0 && ghostListIdx < ghostCandidates.length
-        ? ghostCandidates[ghostListIdx].matchKind === 'prefix'
-          ? ghostCandidates[ghostListIdx]
-          : null
-        : ghostCandidates.find((c) => c.matchKind === 'prefix') || null;
-    if (!candidate) return null;
-    // Always verify live alignment with current `input` during the adaptive debounce window
-    if (
-      candidate.fullText.length <= input.length ||
-      !candidate.fullText.toLowerCase().startsWith(input.toLowerCase())
-    ) {
-      return null;
-    }
-    return {
-      ...candidate,
-      suffix: candidate.fullText.slice(input.length),
-    };
-  }, [ghostCandidates, ghostListIdx, input]);
-
-  const inlineTypoHint = useMemo(() => {
-    if (
-      !ghostQueryInput ||
-      ghostQueryInput !== input ||
-      liveWillUseAi ||
-      ghostSuggestion ||
-      isBusy ||
-      isInputDisabled ||
-      isRemoteNotConnected ||
-      Boolean(activeInteractiveSession) ||
-      Boolean(activeSubCliKind) ||
-      Boolean(replSession) ||
-      isImeComposing ||
-      loginPromptStage !== 'idle' ||
-      isInteractivePasswordPrompt ||
-      isSubshellPasswordPrompt ||
-      Boolean(subshellConfirmPrompt) ||
-      isInteractivePromptWaiting ||
-      isPagerActive
-    ) {
-      return null;
-    }
-    return computeInlineTypoHint(ghostQueryInput, isSwitch);
-  }, [
-    ghostQueryInput,
-    input,
-    liveWillUseAi,
-    ghostSuggestion,
-    isBusy,
-    isInputDisabled,
-    isRemoteNotConnected,
-    activeInteractiveSession,
-    activeSubCliKind,
-    replSession,
-    isImeComposing,
-    loginPromptStage,
-    isInteractivePasswordPrompt,
-    isSubshellPasswordPrompt,
-    subshellConfirmPrompt,
-    isInteractivePromptWaiting,
-    isPagerActive,
-    isSwitch,
-  ]);
+    skillsPopoverOpen,
+    activeTabCandidateCount: activeTabCandidates.length,
+    savedSkills,
+    historyRevision: blocks.length + hostHistoryVersion,
+  });
 
   const formatFixReason = useCallback(
     (fix: CommandFixSuggestion): string => {
@@ -2825,9 +2032,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     },
     [t]
   );
-
-  // Context Menu state
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
 
   // Load system command history from local shell or remote Linux (~/.bash_history / ~/.zsh_history)
   const loadNativeCommandHistory = async (remoteSessObj: any | null) => {
@@ -2853,72 +2057,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   // Identify current terminal target environment (including active nested host OS & full session chain)
-  const getEnvironmentDescription = (): string => {
-    const baseEnv = (() => {
-      if (session.type === 'ssh') {
-        const u = runtimeUser || session.user || 'root';
-        const hn = remoteHostname || session.host || '127.0.0.1';
-        const osLabel = unifiedOsName || 'Linux / Unix Server';
-        return `${osLabel} (Bash/sh, Remote SSH Host: ${hn}:${session.port || 22}, User: ${u})`;
-      }
-      if (session.type === 'telnet') {
-        const p = (remoteHostname || session.host || '127.0.0.1').trim();
-        const cliHint =
-          p.startsWith('<') || p.startsWith('[')
-            ? 'H3C Comware / Huawei VRP CLI (use display / system-view / tftp <ip> put)'
-            : p.endsWith('#') || p.endsWith('>')
-            ? 'Cisco IOS / Ruijie RGOS CLI (use show / configure terminal / copy running-config tftp://<ip>/<file>; DO NOT use H3C display or tftp put)'
-            : 'H3C Comware / Huawei VRP / Cisco IOS';
-        return `Network Appliance / Switch Console (Telnet, CLI: ${cliHint}, Remote Host: ${session.host || '127.0.0.1'}:${session.port || 23}, Device Prompt: ${p})`;
-      }
-      if (session.type === 'serial') {
-        const p = (remoteHostname || '').trim();
-        const cliHint =
-          p.startsWith('<') || p.startsWith('[')
-            ? ', CLI: H3C Comware / Huawei VRP (use display / system-view / tftp <ip> put)'
-            : p.endsWith('#') || p.endsWith('>')
-            ? ', CLI: Cisco IOS / Ruijie RGOS (use show / configure terminal / copy running-config tftp://<ip>/<file>; DO NOT use H3C display or tftp put)'
-            : '';
-        return `Hardware Device Console (Serial COM Port: ${session.serialPort || 'COM1'}, Baud: ${session.baudRate || 9600}${cliHint}${p ? `, Device Prompt: ${p}` : ''})`;
-      }
-      const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent);
-      if (isWindows) {
-        return 'Windows 11 (PowerShell UTF-8)';
-      }
-      return 'Linux / macOS (Bash/Zsh)';
-    })();
-
-    // Smart REPL in the foreground: the AI must generate statements for that client, not host shell commands
-    if (replSession) {
-      const top = unifiedShellStack.length > 0 ? unifiedShellStack[unifiedShellStack.length - 1] : null;
-      const hostNote = top
-        ? `${top.user || runtimeUser || 'root'}@${top.hostname || remoteHostname || 'host'}`
-        : baseEnv;
-      const versionNote = replSession.bannerVersion ? `, Version: ${replSession.bannerVersion}` : '';
-      return `${replDialectLabel(replSession.dialect)} Interactive Session (Prompt: ${replSession.prompt || '>'}${versionNote}, dialect:${replSession.dialect}, Launched by: ${replSession.launchCommand}, Host: ${hostNote})`;
-    }
-
-    // When nested inside another POSIX host/container via Unified Real PTY, report exact top-of-stack host & full chain
-    if (unifiedNestingDepth > 0 && unifiedShellStack.length > 0) {
-      const top = unifiedShellStack[unifiedShellStack.length - 1];
-      const targetOs = top.os_name || unifiedOsName || 'Linux / Unix';
-      const targetUser = top.user || runtimeUser || 'root';
-      const targetHost = top.hostname || remoteHostname || 'nested-host';
-      const chainNote = unifiedSessionChain ? `, Session Chain: ${unifiedSessionChain}` : '';
-      return `${targetOs} (${top.shell_kind || 'bash'}, Active Nested Target: ${targetUser}@${targetHost}, CWD: ${top.cwd || currentCwd}${chainNote})`;
-    }
-
-    if (activeInteractiveSession) {
-      const kind = detectSubCliKind(activeInteractiveSession.command, interactivePromptLabel);
-      const subLabel = detectSubCliEnvironmentLabel(
-        kind,
-        activeInteractiveSession.command,
-        interactivePromptLabel
-      );
-      if (subLabel) return `${subLabel} (Host: ${baseEnv})`;
-    }
-    return baseEnv;
-  };
+  const getEnvironmentDescription = (): string =>
+    buildTargetEnvironmentDescription({
+      session,
+      runtimeUser,
+      remoteHostname,
+      currentCwd,
+      unifiedOsName,
+      unifiedNestingDepth,
+      unifiedShellStack,
+      unifiedSessionChain,
+      replSession,
+      activeInteractiveSession,
+      interactivePromptLabel,
+    });
 
   useEffect(() => {
     if (aiConfig.autoReviewResult !== undefined) {
@@ -2926,88 +2078,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [aiConfig]);
 
-  // Safe auto-scroll: scroll to bottom on new output unless user scrolled up to view history
-  const scrollToBottom = (force: boolean = false) => {
-    if (!force) {
-      const sel = window.getSelection();
-      if (sel && sel.toString().length > 0) {
-        return;
-      }
-      if (userScrolledUpRef.current) {
-        return;
-      }
-    } else {
-      userScrolledUpRef.current = false;
-    }
-    const snapToBottom = () => {
-      const el = scrollContainerRef.current;
-      if (!el || (!force && userScrolledUpRef.current)) return;
-      programmaticScrollUntilRef.current = performance.now() + 80;
-      el.scrollTop = el.scrollHeight;
-      lastScrollTopRef.current = el.scrollTop;
-    };
-    snapToBottom();
-    requestAnimationFrame(() => {
-      snapToBottom();
-    });
-    if (force) {
-      setTimeout(() => {
-        snapToBottom();
-      }, 35);
-    }
-  };
-
   // Auto-scroll when blocks change or content refreshes
   useEffect(() => {
     if (!userScrolledUpRef.current) {
       scrollToBottom();
     }
-  }, [blocks]);
-
-  // Wheel listener: immediately lock auto-scroll on any upward scroll notch so high-frequency
-  // progress bars (`\r` updates) never fight or yank the viewport back to the bottom.
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.deltaY < 0) {
-      userScrolledUpRef.current = true;
-      lastUserScrollUpAtRef.current = performance.now();
-    } else if (e.deltaY > 0) {
-      const el = scrollContainerRef.current;
-      if (el) {
-        const distanceFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight);
-        if (distanceFromBottom <= 8) {
-          userScrolledUpRef.current = false;
-        }
-      }
-    }
-  };
-
-  // Scroll listener: catches scrollbar thumb drag / PageUp / touchpad upward scroll as well as
-  // wheel scrolling, and only resumes auto-follow once truly back at the bottom (<= 8px).
-  const handleScroll = () => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const now = performance.now();
-    const curTop = el.scrollTop;
-    if (now < programmaticScrollUntilRef.current) {
-      lastScrollTopRef.current = curTop;
-      return;
-    }
-    const distanceFromBottom = el.scrollHeight - (curTop + el.clientHeight);
-    if (curTop < lastScrollTopRef.current - 1) {
-      userScrolledUpRef.current = true;
-      lastUserScrollUpAtRef.current = now;
-    } else if (distanceFromBottom <= 8 && now - lastUserScrollUpAtRef.current > 250) {
-      userScrolledUpRef.current = false;
-    }
-    lastScrollTopRef.current = curTop;
-  };
+  }, [blocks, scrollToBottom, userScrolledUpRef]);
 
   // Auto-scroll terminal to bottom when Tab completion popover opens to prevent occlusion
   useEffect(() => {
     if (activeTabCandidates.length > 1) {
       scrollToBottom(true);
     }
-  }, [activeTabCandidates]);
+  }, [activeTabCandidates, scrollToBottom]);
 
   // Completion popover internal scroll follows focused item to keep it visible
   useEffect(() => {
@@ -3030,275 +2113,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [selectedCandidateIndex, activeTabCandidates]);
 
-  // Smart `/` inline directive & AI skill palette (Agent mode only; zero conflict with `/ai` or Linux `/usr/...` paths)
-  const slashMenuItems = useMemo(() => {
-    if (
-      !isAgentActive ||
-      isInputDisabled ||
-      isBusy ||
-      loginPromptStage !== 'idle' ||
-      slashPaletteDismissed ||
-      activeTabCandidates.length > 0
-    ) {
-      return [];
-    }
-    // Only trigger when input begins with `/` and has no whitespace and no second `/` (so `/etc/...` never triggers)
-    if (!input.startsWith('/') || /\s/.test(input) || input.indexOf('/', 1) !== -1) {
-      return [];
-    }
-    const query = input.slice(1).toLowerCase();
-    const list: Array<{
-      id: string;
-      slash: string;
-      name: string;
-      desc: string;
-      scope?: string;
-      isBuiltinAi: boolean;
-    }> = [
-      {
-        id: '__builtin_ai__',
-        slash: '/ai',
-        name: 'AI Agent',
-        desc: t('slash_ai_desc'),
-        isBuiltinAi: true,
-      },
-      ...savedSkills
-        .filter((s) => s.enabled && s.slashCommand?.startsWith('/'))
-        .map((s) => {
-          const loc = getLocalizedSkillText(s, lang);
-          return {
-            id: s.id,
-            slash: s.slashCommand,
-            name: loc.name,
-            desc: loc.description,
-            scope: s.scope,
-            isBuiltinAi: false,
-          };
-        }),
-    ];
-
-    if (!query) return list;
-    return list.filter(
-      (item) =>
-        item.slash.slice(1).toLowerCase().includes(query) ||
-        item.name.toLowerCase().includes(query)
-    );
-  }, [
-    isAgentActive,
-    isInputDisabled,
-    isBusy,
-    loginPromptStage,
-    slashPaletteDismissed,
-    activeTabCandidates.length,
-    input,
-    savedSkills,
-    lang,
-    t,
-  ]);
-
-  useEffect(() => {
-    if (slashMenuItems.length === 0) {
-      setSlashMenuIdx(0);
-      setSlashPopoverPos(null);
-      return;
-    }
-    if (slashMenuIdx >= slashMenuItems.length) {
-      setSlashMenuIdx(0);
-    }
-
-    const updatePosition = () => {
-      const el = inputRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const popoverW = Math.min(460, window.innerWidth - 24);
-      const estimatedH = Math.min(244, 38 + slashMenuItems.length * 32);
-      const bottomSafeMargin = 62; // reserve space for pinned bar & status toolbar
-      const spaceBelow = window.innerHeight - rect.bottom - bottomSafeMargin;
-      const flipAbove = spaceBelow < estimatedH && rect.top > estimatedH + 40;
-      const left = Math.min(Math.max(12, rect.left), Math.max(12, window.innerWidth - popoverW - 12));
-      setSlashPopoverPos(
-        flipAbove
-          ? { left, bottom: Math.max(12, window.innerHeight - rect.top + 6), width: popoverW }
-          : { left, top: rect.bottom + 6, width: popoverW }
-      );
-    };
-
-    updatePosition();
-    const scrollEl = scrollContainerRef.current;
-    scrollEl?.addEventListener('scroll', updatePosition, { passive: true });
-    window.addEventListener('resize', updatePosition);
-    return () => {
-      scrollEl?.removeEventListener('scroll', updatePosition);
-      window.removeEventListener('resize', updatePosition);
-    };
-  }, [slashMenuItems.length, slashMenuIdx]);
-
-  const applySlashPaletteItem = useCallback((slashCmd: string) => {
-    const nextVal = `${slashCmd} `;
-    setInput(nextVal);
-    setSlashPaletteDismissed(false);
-    setSlashMenuIdx(0);
-    setTimeout(() => {
-      if (inputRef.current) {
-        inputRef.current.focus({ preventScroll: true });
-        inputRef.current.setSelectionRange(nextVal.length, nextVal.length);
-        setIsInputFocused(true);
-      }
-    }, 0);
-  }, []);
-
-  // Multi-source Ghost Candidate Popover visibility, floating coordinates, and acceptance
-  const showGhostList = useMemo(() => {
-    if (
-      !isInputFocused ||
-      isBusy ||
-      isInputDisabled ||
-      isRemoteNotConnected ||
-      Boolean(activeInteractiveSession) ||
-      Boolean(activeSubCliKind) ||
-      isImeComposing ||
-      Boolean(contextMenu) ||
-      isHistoryBrowsing ||
-      ghostListDismissed ||
-      loginPromptStage !== 'idle' ||
-      isInteractivePasswordPrompt ||
-      isSubshellPasswordPrompt ||
-      Boolean(subshellConfirmPrompt) ||
-      isInteractivePromptWaiting ||
-      isPagerActive ||
-      slashMenuItems.length > 0 ||
-      skillsPopoverOpen ||
-      activeTabCandidates.length > 0
-    ) {
-      return false;
-    }
-    if (ghostListManualOpen) {
-      return ghostCandidates.length >= 1;
-    }
-    return ghostListAutoShow && ghostCandidates.length >= 2;
-  }, [
-    isInputFocused,
-    isBusy,
-    isInputDisabled,
-    isRemoteNotConnected,
-    activeInteractiveSession,
-    activeSubCliKind,
-    isImeComposing,
-    contextMenu,
-    isHistoryBrowsing,
-    ghostListDismissed,
-    loginPromptStage,
-    isInteractivePasswordPrompt,
-    isSubshellPasswordPrompt,
-    subshellConfirmPrompt,
-    isInteractivePromptWaiting,
-    isPagerActive,
-    slashMenuItems.length,
-    skillsPopoverOpen,
-    activeTabCandidates.length,
-    ghostListManualOpen,
-    ghostListAutoShow,
-    ghostCandidates.length,
-  ]);
-
-  // Clamp or reset active keyboard selection when candidate count shrinks or popover closes
-  useEffect(() => {
-    if (!showGhostList) {
-      setGhostListIdx(-1);
-    } else if (ghostListIdx >= ghostCandidates.length) {
-      setGhostListIdx(ghostCandidates.length - 1);
-    }
-  }, [showGhostList, ghostCandidates.length, ghostListIdx]);
-
-  // Compute floating popover coordinates lazily via rAF with shallow deduplication (zero extra re-renders)
-  useEffect(() => {
-    if (!showGhostList) {
-      setGhostPopoverPos((prev) => (prev === null ? prev : null));
-      return;
-    }
-
-    let rafId: number | null = null;
-    const updatePosition = () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        const el = inputRef.current;
-        if (!el) return;
-        const rect = el.getBoundingClientRect();
-        const popoverW = Math.min(540, window.innerWidth - 24);
-        const visibleRows = Math.min(ghostCandidates.length, 6.5);
-        const estimatedH = Math.min(228, 28 + Math.ceil(visibleRows * 28));
-        const bottomSafeMargin = 62; // reserve space for pinned bar & status toolbar
-        const spaceBelow = window.innerHeight - rect.bottom - bottomSafeMargin;
-        const flipAbove = spaceBelow < estimatedH && rect.top > estimatedH + 40;
-        const left = Math.round(Math.min(Math.max(12, rect.left), Math.max(12, window.innerWidth - popoverW - 12)));
-        const nextPos = flipAbove
-          ? { left, bottom: Math.round(Math.max(12, window.innerHeight - rect.top + 5)), width: popoverW }
-          : { left, top: Math.round(rect.bottom + 5), width: popoverW };
-        setGhostPopoverPos((prev) =>
-          prev &&
-          prev.left === nextPos.left &&
-          prev.top === nextPos.top &&
-          prev.bottom === nextPos.bottom &&
-          prev.width === nextPos.width
-            ? prev
-            : nextPos
-        );
-      });
-    };
-
-    updatePosition();
-    const scrollEl = scrollContainerRef.current;
-    scrollEl?.addEventListener('scroll', updatePosition, { passive: true });
-    window.addEventListener('resize', updatePosition);
-    return () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      scrollEl?.removeEventListener('scroll', updatePosition);
-      window.removeEventListener('resize', updatePosition);
-    };
-  }, [showGhostList, ghostCandidates.length]);
-
-  // Keep keyboard-selected ghost candidate scrolled into view
-  useEffect(() => {
-    if (showGhostList && ghostListIdx >= 0 && ghostListContainerRef.current) {
-      const activeEl = ghostListContainerRef.current.querySelector(
-        `[data-ghost-idx="${ghostListIdx}"]`
-      ) as HTMLElement | null;
-      activeEl?.scrollIntoView({ block: 'nearest' });
-    }
-  }, [showGhostList, ghostListIdx]);
-
-  // Fill a chosen Ghost candidate into input without blind-executing; auto-selects first `<placeholder>` if present
-  const applyGhostCandidate = useCallback((candidate: GhostCandidate) => {
-    const nextVal = candidate.fullText;
-    setInput(nextVal);
-    setGhostListIdx(-1);
-    setGhostListDismissed(true);
-    setGhostListManualOpen(false);
-    setIsHistoryBrowsing(false);
-    historyIndexRef.current = historyRef.current.length;
-    setTimeout(() => {
-      const el = inputRef.current;
-      if (!el) return;
-      el.focus({ preventScroll: true });
-      setIsInputFocused(true);
-      const placeholderMatch = nextVal.match(/<[a-zA-Z0-9_.\-\/|]+>/);
-      if (placeholderMatch && placeholderMatch.index !== undefined) {
-        el.setSelectionRange(
-          placeholderMatch.index,
-          placeholderMatch.index + placeholderMatch[0].length
-        );
-      } else {
-        const len = nextVal.length;
-        el.setSelectionRange(len, len);
-      }
-      if (el.tagName === 'TEXTAREA') {
-        el.style.height = 'auto';
-        el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
-      }
-    }, 0);
-  }, []);
-
   // Ensure viewport scrolls to bottom and input is focused when execution or AI thinking finishes
   useEffect(() => {
     if (!isExecuting && !isAiThinking && !isAiReviewing && !isInputDisabled) {
@@ -3306,7 +2120,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       inputRef.current?.focus({ preventScroll: true });
     setIsInputFocused(true);
     }
-  }, [isExecuting, isAiThinking, isAiReviewing, isInputDisabled]);
+  }, [isExecuting, isAiThinking, isAiReviewing, isInputDisabled, scrollToBottom]);
 
   /**
    * Quickly extend terminal selection to bottom (Ctrl+E, Shift+End, Ctrl+Shift+End)
@@ -3375,25 +2189,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setIsInputFocused(true);
   };
 
-  // Dynamically adjust command textarea height only when multiline or long (avoiding forced reflows on every keystroke)
-  useEffect(() => {
-    const el = inputRef.current;
-    if (!el || !(el instanceof HTMLTextAreaElement)) return;
-    if (!input.includes('\n') && input.length <= 60) {
-      if (el.style.height) {
-        el.style.height = '';
-      }
-      return;
-    }
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
-  }, [input]);
-
   // Restore focus to command input when an interactive program (top, htop, etc.) exits
   const prevInteractiveSessionRef = useRef<any>(null);
   useEffect(() => {
-    if (prevInteractiveSessionRef.current && !activeInteractiveSession) {
+    const hadPrevious = Boolean(prevInteractiveSessionRef.current);
+    prevInteractiveSessionRef.current = activeInteractiveSession;
+    if (hadPrevious && !activeInteractiveSession) {
       const timer = setTimeout(() => {
+        if (!isEffectivelyActiveRef.current) return;
         try {
           window.focus();
         } catch {}
@@ -3404,7 +2207,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }, 60);
       return () => clearTimeout(timer);
     }
-    prevInteractiveSessionRef.current = activeInteractiveSession;
   }, [activeInteractiveSession]);
 
   // Paste text into terminal input box (smart cursor positioning + CRLF normalization)
@@ -3489,6 +2291,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
     return true;
   };
+  handleReplCtrlCRef.current = handleReplCtrlC;
 
   const handleCancelExecution = async (blockId: string) => {
     // Stop buttons on Smart REPL statement blocks cancel that statement only
@@ -3620,6 +2423,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     }, 1800);
   };
+  handleCancelExecutionRef.current = handleCancelExecution;
+  const handleCancelExecutionStable = useCallback((blockId: string) => {
+    void handleCancelExecutionRef.current(blockId);
+  }, []);
 
   // Establish persistent Serial Console connection via DeviceSessionManager
   const handleConnectSerialSession = async (userToUse: string, passToUse: string) => {
@@ -3644,6 +2451,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       parity: session.parity || 'none',
       flow_control: session.flowControl || 'none',
       ssh_algorithms: 'legacy',
+      encoding: session.encoding || null,
     };
 
     try {
@@ -3768,6 +2576,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
       ssh_algorithms: session.sshAlgorithms || 'legacy',
+      encoding: session.encoding || null,
       proxy_command: session.proxyCommand || null,
       managed_key_id: session.managedKeyId || null,
       totp_entry_id: session.totpEntryId || null,
@@ -3902,6 +2711,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         stop_bits: session.stopBits || null,
         parity: session.parity || null,
         ssh_algorithms: session.sshAlgorithms || 'legacy',
+        encoding: session.encoding || null,
         device_type: isSwitch ? 'switch' : null,
         proxy_command: session.proxyCommand || null,
         managed_key_id: session.managedKeyId || null,
@@ -4137,6 +2947,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }, 50);
     }
   };
+  connectBootstrapRef.current.connectWithCredentials = connectWithCredentials;
+  connectBootstrapRef.current.handleConnectSerialSession = handleConnectSerialSession;
+  connectBootstrapRef.current.handleConnectTelnetSession = handleConnectTelnetSession;
 
   // Append session timeout/disconnect notice into terminal stream
   const notifySessionTimeoutInTerminal = (reason: string, force = false) => {
@@ -4269,6 +3082,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         stop_bits: session.stopBits || null,
         parity: session.parity || null,
         ssh_algorithms: session.sshAlgorithms || 'legacy',
+        encoding: session.encoding || null,
         device_type: isSwitch ? 'switch' : null,
         proxy_command: session.proxyCommand || null,
         managed_key_id: session.managedKeyId || null,
@@ -4420,113 +3234,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
-  // Measure real rendered xterm.js glyph metrics directly in the DOM using the exact same
-  // font stack / size / lineHeight as UnifiedAltScreenCanvas so initial PTY cols/rows match
-  // xterm.js FitAddon to the single cell (preventing ConPTY line-wrap & row-coordinate drift).
-  const measuredGlyphMetricsRef = useRef<{ charW: number; lineH: number } | null>(null);
-  const measureMonoGlyphMetrics = (): { charW: number; lineH: number } => {
-    if (measuredGlyphMetricsRef.current) {
-      return measuredGlyphMetricsRef.current;
-    }
-    if (scrollContainerRef.current && typeof document !== 'undefined') {
-      try {
-        const probe = document.createElement('span');
-        probe.style.fontFamily = "'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace";
-        probe.style.fontSize = '12px';
-        probe.style.lineHeight = '1.2';
-        probe.style.position = 'absolute';
-        probe.style.visibility = 'hidden';
-        probe.style.whiteSpace = 'pre';
-        probe.style.pointerEvents = 'none';
-        probe.style.top = '-9999px';
-        probe.textContent = '01234567890123456789';
-        scrollContainerRef.current.appendChild(probe);
-        const rect = probe.getBoundingClientRect();
-        probe.remove();
-        const charW = rect.width / 20;
-        const lineH = rect.height;
-        if (charW >= 5 && charW <= 14 && lineH >= 10 && lineH <= 32) {
-          const metrics = { charW, lineH };
-          measuredGlyphMetricsRef.current = metrics;
-          return metrics;
-        }
-      } catch {}
-    }
-    return { charW: 7.22, lineH: 14.4 };
-  };
-
-  useEffect(() => {
-    if (typeof document !== 'undefined' && document.fonts?.ready) {
-      document.fonts.ready.then(() => {
-        measuredGlyphMetricsRef.current = null;
-      }).catch(() => {});
-    }
-  }, []);
-
-  // Cache the exact measured xterm.js canvas (cols, rows) for the current viewport size so
-  // Block Mode and UnifiedAltScreenCanvas agree to the single cell (preventing ConPTY resize repaints).
-  const measuredCanvasSizeRef = useRef<{ cols: number; rows: number; w: number; h: number } | null>(null);
-  const handleCanvasSizeMeasured = useCallback(
-    (cols: number, rows: number, widthPx?: number, heightPx?: number) => {
-      const el = scrollContainerRef.current;
-      const parent = el?.parentElement;
-      // When UnifiedAltScreenCanvas is active, `scrollContainerRef` is `hidden` (`clientHeight === 0`)
-      // and `parent` includes the 28px bottom status bar; prefer the exact `flex-1` canvas wrapper dimensions.
-      const w = widthPx && widthPx > 120 ? widthPx : (el && el.clientWidth > 0 ? el.clientWidth : parent?.clientWidth) || 0;
-      const h =
-        heightPx && heightPx > 80
-          ? heightPx
-          : (el && el.clientHeight > 0 ? el.clientHeight : parent?.clientHeight ? parent.clientHeight - 28 : 0) || 0;
-      if (cols >= 20 && rows >= 5 && w > 120 && h > 80) {
-        measuredCanvasSizeRef.current = { cols, rows, w, h };
-      }
-    },
-    []
-  );
-
-  const calculateTermCols = (): number => {
-    if (scrollContainerRef.current) {
-      const cw = scrollContainerRef.current.clientWidth;
-      const ch = scrollContainerRef.current.clientHeight;
-      const cached = measuredCanvasSizeRef.current;
-      if (cached && cw > 0 && Math.abs(cw - cached.w) <= 18 && Math.abs(ch - cached.h) <= 18) {
-        return cached.cols;
-      }
-      const style = window.getComputedStyle(scrollContainerRef.current);
-      const padLeft = parseFloat(style.paddingLeft || '16') || 16;
-      const padRight = parseFloat(style.paddingRight || '16') || 16;
-      const widthPx = cw - padLeft - padRight;
-      if (widthPx > 120) {
-        const { charW } = measureMonoGlyphMetrics();
-        // Leave a 1-column safety margin so full-width CLI tables (ss, ps, ls, systemctl)
-        // never wrap onto a second line due to subpixel rounding.
-        const cols = Math.floor(widthPx / charW) - 1;
-        return Math.max(60, Math.min(260, cols));
-      }
-    }
-    return 120;
-  };
-
-  const calculateTermRows = (): number => {
-    if (scrollContainerRef.current) {
-      const cw = scrollContainerRef.current.clientWidth;
-      const ch = scrollContainerRef.current.clientHeight;
-      const cached = measuredCanvasSizeRef.current;
-      if (cached && ch > 0 && Math.abs(cw - cached.w) <= 18 && Math.abs(ch - cached.h) <= 18) {
-        return cached.rows;
-      }
-      // Match UnifiedAltScreenCanvas vertical padding (`h-7` 28px header + `py-1` 8px) so
-      // entering raw canvas agrees with FitAddon rows from frame 1 without a mount-time resize.
-      const heightPx = ch - 8 - 28;
-      if (heightPx > 80) {
-        const { lineH } = measureMonoGlyphMetrics();
-        const rows = Math.floor(heightPx / lineH);
-        return Math.max(18, Math.min(100, rows));
-      }
-    }
-    return 28;
-  };
-
   // Keep active subshell PTY (nested ssh, su, sudo -i) synced with viewport resize / split toggles
   useEffect(() => {
     const subshellId = activeSubshell?.id;
@@ -4539,6 +3246,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     const syncResize = () => {
       if (activeSubshellRef.current?.id !== subshellId) return;
+      if (container.clientWidth < 80 || container.clientHeight < 60) return;
       const cols = calculateTermCols();
       const rows = calculateTermRows();
       if (cols === lastCols && rows === lastRows) return;
@@ -4557,7 +3265,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     // Re-check once custom monospace fonts finish loading so glyph width is exact
     if (typeof document !== 'undefined' && document.fonts?.ready) {
       document.fonts.ready.then(() => {
-        measuredGlyphMetricsRef.current = null;
+        invalidateGlyphMetrics();
         syncResize();
       }).catch(() => {});
     }
@@ -4566,7 +3274,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       observer.disconnect();
       if (timer) clearTimeout(timer);
     };
-  }, [activeSubshell?.id]);
+  }, [activeSubshell?.id, calculateTermCols, calculateTermRows, invalidateGlyphMetrics]);
 
   // Handle exit of interactive PTY sessions:
   // - Full-screen alternate-screen TUIs (vim, top, htop, less): discard redraw frames (keep errors only)
@@ -4745,238 +3453,46 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [session.id, buildTerminalContextForAi]);
 
-  // Subscribe to real-time asynchronous Serial/Telnet console output, late setup prompts, and prompt discovery
-  useEffect(() => {
-    if (session.type !== 'serial' && session.type !== 'telnet') return;
+  useDeviceEventListeners({
+    sessionId: session.id,
+    sessionType: session.type,
+    inputRef,
+    setBlocks,
+    setSetupPromptLabel,
+    setLoginPromptStage,
+    setRemoteHostname,
+    setIsInputFocused,
+    onUpdateSessionStatus,
+    notifySessionTimeoutInTerminal,
+    scrollToBottom,
+    t,
+  });
 
-    let disposed = false;
-    let unlistenOut: (() => void) | null = null;
-    let unlistenNeed: (() => void) | null = null;
-    let unlistenReady: (() => void) | null = null;
-    let unlistenDisc: (() => void) | null = null;
+  useSessionLivelinessMonitor({
+    isActive,
+    sessionId: session.id,
+    sessionType: session.type,
+    connectionStatus: session.connectionStatus,
+    isExecuting,
+    loginPromptStage,
+    isPasswordConfiguredRef,
+    setRuntimePassword,
+    setDisconnectReason,
+    onUpdateSessionStatus,
+    notifySessionTimeoutInTerminal,
+    t,
+  });
 
-    listen<{ session_id: string; lines: string[] }>('device-unsolicited-output', (ev) => {
-      if (disposed) return;
-      const p = ev.payload;
-      if (!p || p.session_id !== session.id || !p.lines || p.lines.length === 0) return;
-      const filteredLines = p.lines.filter((line) => {
-        const t = line.trim();
-        if (!t) return false;
-        return true;
-      });
-      if (filteredLines.length === 0) return;
-      const text = filteredLines.join('\n');
-      setBlocks((prev) => {
-        const last = prev[prev.length - 1];
-        if (last && last.type === 'command_output' && last.id.startsWith('dev-async-')) {
-          const prevOut = last.data.output || '';
-          const merged = prevOut ? `${prevOut}\n${text}` : text;
-          return [
-            ...prev.slice(0, -1),
-            {
-              ...last,
-              data: {
-                ...last.data,
-                output: merged,
-              },
-            },
-          ];
-        }
-        return [
-          ...prev,
-          {
-            id: `dev-async-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            type: 'command_output',
-            timestamp: Date.now(),
-            data: {
-              command: '',
-              output: text,
-              status: 'info',
-            },
-          },
-        ];
-      });
-      scrollToBottom(true);
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenOut = fn;
-        }
-      })
-      .catch(() => {});
-
-    listen<{ session_id: string; id: number; prompt: string; kind: string }>(
-      'device-need-input',
-      (ev) => {
-        if (disposed) return;
-        const p = ev.payload;
-        if (!p || p.session_id !== session.id) return;
-        if (p.kind === 'anykey') {
-          invoke('send_telnet_input', { sessionId: session.id, input: '\r' }).catch(() => {});
-          return;
-        }
-        setSetupPromptLabel(p.prompt);
-        if (p.kind === 'password') {
-          setLoginPromptStage('need_password');
-        } else if (p.kind === 'login') {
-          setLoginPromptStage('need_user');
-        } else {
-          setLoginPromptStage('need_setup_input');
-        }
-        scrollToBottom(true);
-        setTimeout(() => {
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }, 40);
-      }
-    )
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenNeed = fn;
-        }
-      })
-      .catch(() => {});
-
-    listen<{ session_id: string; prompt: string }>('device-ready', (ev) => {
-      if (disposed) return;
-      const p = ev.payload;
-      if (!p || p.session_id !== session.id) return;
-      if (p.prompt) {
-        setRemoteHostname(p.prompt);
-      }
-      setLoginPromptStage('idle');
-      setSetupPromptLabel('');
-      onUpdateSessionStatus?.('connected');
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenReady = fn;
-        }
-      })
-      .catch(() => {});
-
-    listen<{ session_id: string; reason?: string }>('device-disconnected', (ev) => {
-      if (disposed) return;
-      const p = ev.payload;
-      if (!p || p.session_id !== session.id) return;
-      const fallbackReason =
-        session.type === 'serial' ? t('serial_disconnected') : t('telnet_closed_by_remote');
-      const reason = (p.reason || '').trim() || fallbackReason;
-      setLoginPromptStage('idle');
-      setSetupPromptLabel('');
-      notifySessionTimeoutInTerminal(reason, true);
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenDisc = fn;
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      disposed = true;
-      unlistenOut?.();
-      unlistenNeed?.();
-      unlistenReady?.();
-      unlistenDisc?.();
-    };
-  }, [session.id, session.type]);
-
-  const seenCopilotMirrorStepsRef = useRef<Set<string>>(new Set());
-
-  // Mirror commands auto-executed or manually-approved inside AI Copilot Drawer into the terminal stream
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    listen<{
-      step_id?: string;
-      session_id: string;
-      command: string;
-      explanation: string;
-      risk_level: RiskLevel;
-      approval_state: string;
-      exit_code: number;
-      duration_ms: number;
-      output: string;
-    }>('copilot-mirror-terminal-block', (ev) => {
-      if (disposed) return;
-      const payload = ev.payload;
-      if (!payload) return;
-      const matchesSession = payload.session_id
-        ? payload.session_id === session.id
-        : session.type === 'local' && isActiveViewRef.current;
-      if (!matchesSession) return;
-
-      // Idempotency guard: ensure each Copilot execution step is mirrored at most once
-      if (payload.step_id) {
-        if (seenCopilotMirrorStepsRef.current.has(payload.step_id)) {
-          return;
-        }
-        seenCopilotMirrorStepsRef.current.add(payload.step_id);
-      }
-
-      const isMcpOrigin = Boolean(payload.explanation?.startsWith('[MCP:'));
-      if (isAutoLogEnabled()) {
-        const originTag = isMcpOrigin ? '[MCP]' : '[Copilot]';
-        const logText = `[${new Date().toLocaleTimeString()}] ${originTag} $ ${payload.command} (Exit: ${payload.exit_code}, ${payload.duration_ms}ms)\n${payload.output || ''}\n`;
-        appendSessionLog(
-          session.id,
-          session.name || session.host || session.type,
-          session.host,
-          logText
-        ).catch(() => {});
-      }
-
-      const blockId = `copilot-mirror-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setBlocks((prev) => [
-        ...prev,
-        {
-          id: `${blockId}-prompt`,
-          type: 'user_prompt',
-          timestamp: Date.now(),
-          data: {
-            promptText: payload.command,
-            promptPrefix: `[${isMcpOrigin ? t('repl_origin_mcp') : t('copilot_cmd_mirror_tag')}] $ `,
-            isAiIntent: false,
-          },
-        },
-        {
-          id: blockId,
-          type: 'command_output',
-          timestamp: Date.now(),
-          data: {
-            command: payload.command,
-            output: payload.output || '',
-            exitCode: payload.exit_code,
-            durationMs: payload.duration_ms,
-            status: payload.exit_code === 0 ? 'success' : 'error',
-          },
-        },
-      ]);
-      scrollToBottom(true);
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [session.id, session.type, t]);
+  useCopilotMirrorListener({
+    sessionId: session.id,
+    sessionType: session.type,
+    sessionName: session.name,
+    sessionHost: session.host,
+    isActiveViewRef,
+    setBlocks,
+    scrollToBottom,
+    t,
+  });
 
   // Unified trigger for AI execution review (with incremental SSE streaming preview)
   const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string, dialect?: string) => {
@@ -5172,6 +3688,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
       ssh_algorithms: session.sshAlgorithms || 'legacy',
+      encoding: session.encoding || null,
       proxy_command: session.proxyCommand || null,
       managed_key_id: session.managedKeyId || null,
       totp_entry_id: session.totpEntryId || null,
@@ -5368,6 +3885,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       stop_bits: session.stopBits || null,
       parity: session.parity || null,
       ssh_algorithms: session.sshAlgorithms || 'legacy',
+      encoding: session.encoding || null,
       proxy_command: session.proxyCommand || null,
       managed_key_id: session.managedKeyId || null,
       totp_entry_id: session.totpEntryId || null,
@@ -6030,7 +4548,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setUnifiedPasswordHint(false);
       setUnifiedWaitingForInput(false);
       setManualPasswordMask(false);
-      setUnifiedAltScreen({ active: false });
+      setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
       setReplSession(null);
       setShellOfferPrompt(null);
       if (pendingAiOuterExecRef.current?.execId === outputBlockId) {
@@ -6039,8 +4557,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       runningExecutionIdRef.current = null;
       requestAnimationFrame(() => {
         scrollToBottom(true);
-        inputRef.current?.focus({ preventScroll: true });
-        setIsInputFocused(true);
+        if (isEffectivelyActiveRef.current) {
+          inputRef.current?.focus({ preventScroll: true });
+          setIsInputFocused(true);
+        }
       });
     }
   };
@@ -6104,6 +4624,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (isExecuting && isInteractivePromptWaiting) {
       const enteredVal = overrideText !== undefined ? overrideText : input;
       const isPasswordAnswer = interactivePromptInfo?.type === 'password';
+      // On strict no-default switch confirmations (e.g. H3C/Huawei `[Y/N]:`), ignore empty Enter
+      // so the device does not repeatedly re-prompt the identical `[Y/N]:` line when user has not typed y/n yet.
+      if (
+        interactivePromptInfo?.type === 'confirm' &&
+        !enteredVal.trim() &&
+        confirmPromptRequiresExplicitChoice(interactivePromptInfo.prompt)
+      ) {
+        inputRef.current?.focus({ preventScroll: true });
+        return;
+      }
       setInput('');
       // Visually display user's typed confirmation/input (e.g. 'y' or Enter) in the running command terminal output,
       // while NEVER echoing password answers in plaintext.
@@ -6883,7 +5413,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
 
     // Reset user scroll lock when executing new command
-    userScrolledUpRef.current = false;
+    resetScrollLock();
 
     // Advance prompt line on empty Enter key press (and send wakeup CR on Serial / Telnet consoles)
     if (!raw) {
@@ -7027,6 +5557,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           },
         ]);
         scrollToBottom(true);
+
+        // Standalone `# ...` comment lines in batch-pasted scripts are displayed visibly in order
+        // without a shell round-trip so they render instantaneously, work identically in Zsh/Bash/sh/PS,
+        // and preserve `$?` for subsequent statements.
+        if (trimmedStmt.startsWith('#') && !trimmedStmt.includes('\n')) {
+          if (isAutoLogEnabled()) {
+            const logLine = `[${new Date().toLocaleTimeString()}] ${stmtPrompt}${trimmedStmt}\n`;
+            appendSessionLog(session.id, session.name || session.host || session.type, session.host, logLine).catch(() => {});
+          }
+          continue;
+        }
 
         if (session.type === 'ssh' && !isSwitch && /(?:^|[^&<>|\\])&\s*$/.test(trimmedStmt)) {
           hasSshBgJobsRef.current = true;
@@ -7264,6 +5805,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 parity: session.parity || null,
                 flow_control: session.flowControl || null,
                 ssh_algorithms: session.sshAlgorithms || 'legacy',
+                encoding: session.encoding || null,
       x11_forwarding: Boolean(session.x11Forwarding),
       x11_display: session.x11Display || null,
               }
@@ -7460,23 +6002,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setGlobalApprovalMode(mode);
   };
 
-  // Format completion candidates into neatly aligned multi-column text
-  const formatTerminalColumns = (items: string[], maxLineWidth: number = 84): string => {
-    if (items.length === 0) return '';
-    const displayItems = items.length > 80 ? items.slice(0, 80) : items;
-    const maxLen = Math.max(...displayItems.map((it) => it.length)) + 2;
-    const cols = Math.max(1, Math.floor(maxLineWidth / maxLen));
-    const rows: string[] = [];
-    for (let i = 0; i < displayItems.length; i += cols) {
-      const chunk = displayItems.slice(i, i + cols);
-      rows.push(chunk.map((it) => it.padEnd(maxLen)).join(''));
-    }
-    if (items.length > 80) {
-      rows.push(`... (Total ${items.length} matches, showing first 80)`);
-    }
-    return rows.join('\n');
-  };
-
   // Trigger Tab completion (single Tab opens popover/fills prefix, double Tab prints multi-column list)
   const handleTabPress = async (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     e.preventDefault();
@@ -7562,6 +6087,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         stop_bits: session.stopBits || null,
         parity: session.parity || null,
         ssh_algorithms: session.sshAlgorithms || 'legacy',
+        encoding: session.encoding || null,
       x11_forwarding: Boolean(session.x11Forwarding),
       x11_display: session.x11Display || null,
       } : null;
@@ -7877,52 +6403,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (isPagerActive && !isInteractivePromptWaiting) {
       if (e.key === ' ' || e.code === 'Space') {
         e.preventDefault();
-        handleStopAutoPage();
-        const blockId = runningExecutionIdRef.current;
-        if (blockId && isSwitch) {
-          setBlocks((prev) =>
-            prev.map((b) => {
-              if (b.id !== blockId || b.type !== 'command_output') return b;
-              const raw = b.data.output || '';
-              const lines = raw.split('\n');
-              while (lines.length > 0) {
-                const t = lines[lines.length - 1].trim();
-                if (t === '' || isPagerMarker(t)) {
-                  lines.pop();
-                } else {
-                  break;
-                }
-              }
-              return { ...b, data: { ...b.data, output: lines.join('\n') } };
-            })
-          );
-        }
-        invoke('send_telnet_input', { sessionId: session.id, input: ' ' });
+        handlePagerAdvance(' ');
         return;
       }
       if (e.key === 'Enter') {
         e.preventDefault();
-        handleStopAutoPage();
-        const blockId = runningExecutionIdRef.current;
-        if (blockId && isSwitch) {
-          setBlocks((prev) =>
-            prev.map((b) => {
-              if (b.id !== blockId || b.type !== 'command_output') return b;
-              const raw = b.data.output || '';
-              const lines = raw.split('\n');
-              while (lines.length > 0) {
-                const t = lines[lines.length - 1].trim();
-                if (t === '' || isPagerMarker(t)) {
-                  lines.pop();
-                } else {
-                  break;
-                }
-              }
-              return { ...b, data: { ...b.data, output: lines.join('\n') } };
-            })
-          );
-        }
-        invoke('send_telnet_input', { sessionId: session.id, input: '\r' });
+        handlePagerAdvance('\r');
         return;
       }
       if (e.key === 'q' || e.key === 'Q' || e.key === 'c' || e.key === 'C') {
@@ -8730,61 +7216,67 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     };
   }, [session.id]);
 
-  // Clear terminal stream history
-  const handleClearHistory = () => {
-    setBlocks([]);
-    setCollapsedOutputBlocks({});
-    scrollToBottom(true);
-  };
+  const {
+    collapsedOutputBlocks,
+    visibleBlockWindow,
+    lastBlockIndices,
+    foldableOutputBlockIds,
+    allOutputsCollapsed,
+    hasCollapsedOutputs,
+    handleClearHistory,
+    expandVisibleBlocks,
+    toggleBlockCollapse,
+    handleCollapseAllOutputs,
+    handleExpandAllOutputs,
+  } = useBlockDisplayState({
+    blocks,
+    setBlocks,
+    scrollContainerRef,
+    scrollToBottom,
+    syncLastScrollTop,
+  });
 
-  // Foldable finished command output block IDs for per-block & right-click batch folding
-  const foldableOutputBlockIds = useMemo(() => {
-    const ids: string[] = [];
-    for (let i = 0; i < blocks.length; i++) {
-      const b = blocks[i];
-      if (
-        b &&
-        b.type === 'command_output' &&
-        b.data &&
-        !b.data.bannerInfo &&
-        b.data.status !== 'running' &&
-        typeof b.data.output === 'string' &&
-        b.data.output.trim().length > 0
-      ) {
-        ids.push(b.id);
+  const handleFillCardCommand = useCallback((cmd: string) => {
+    setInput(cmd);
+    setTimeout(() => {
+      if (inputRef.current) {
+        const len = cmd.length;
+        inputRef.current.selectionStart = len;
+        inputRef.current.selectionEnd = len;
+        inputRef.current.focus({ preventScroll: true });
       }
-    }
-    return ids;
-  }, [blocks]);
+      setIsInputFocused(true);
+    }, 10);
+  }, []);
 
-  const collapsedFoldableCount = useMemo(
-    () => foldableOutputBlockIds.filter((id) => Boolean(collapsedOutputBlocks[id])).length,
-    [foldableOutputBlockIds, collapsedOutputBlocks]
+  handleSubmitRef.current = handleSubmit;
+
+  const handleRunCardCommand = useCallback(
+    (cmd: string) => {
+      if (isExecutingRef.current) {
+        handleFillCardCommand(cmd);
+        return;
+      }
+      handleSubmitRef.current(cmd, false).catch(() => {});
+    },
+    [handleFillCardCommand]
   );
-  const allOutputsCollapsed =
-    foldableOutputBlockIds.length > 0 && collapsedFoldableCount === foldableOutputBlockIds.length;
-  const hasCollapsedOutputs = collapsedFoldableCount > 0;
 
-  const toggleBlockCollapse = useCallback((blockId: string) => {
-    setCollapsedOutputBlocks((prev) => ({
-      ...prev,
-      [blockId]: !prev[blockId],
-    }));
-  }, []);
-
-  const handleCollapseAllOutputs = useCallback(() => {
-    setCollapsedOutputBlocks((prev) => {
-      const next: Record<string, boolean> = { ...prev };
-      for (const id of foldableOutputBlockIds) {
-        next[id] = true;
-      }
-      return next;
-    });
-  }, [foldableOutputBlockIds]);
-
-  const handleExpandAllOutputs = useCallback(() => {
-    setCollapsedOutputBlocks({});
-  }, []);
+  const handleAnalyzeBlockById = useCallback(
+    (blockId: string) => {
+      if (aiBusyRef.current) return;
+      const target = blocksRef.current.find((b) => b && b.id === blockId && b.type === 'command_output');
+      if (!target || !target.data) return;
+      const cleanOut = stripTerminalEscapes(target.data.output || '', false).trim();
+      if (!cleanOut) return;
+      const cmd = (target.data.command || '').trim();
+      const dialect = target.data.replMeta?.dialect || replSessionRef.current?.dialect;
+      triggerAiReviewRef
+        .current(cleanOut, cmd, t('terminal_analyze_block_goal'), dialect)
+        .catch(() => {});
+    },
+    [t]
+  );
 
   // Active in-place prompt text rendered on the bottom input bar (used for display-only deduplication
   // so prompts like `API Key:`, Cisco setup `[yes/no]:`, and 3-step switch `save` never appear twice)
@@ -8804,449 +7296,126 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     ? setupPromptLabel
     : '';
 
-  // Keep the command textarea height cleanly fitted to its content across typing, history recall,
-  // AI fill-in, snippet paste, and Smart REPL mode transitions so long commands are never clipped.
+  // Single unified pre-paint textarea height sync across typing, history recall, AI fill-in,
+  // snippet paste, narrow split-pane wrapping, and Smart REPL transitions (zero post-paint jitter).
   useLayoutEffect(() => {
     const el = inputRef.current;
-    if (el && el.tagName === 'TEXTAREA') {
-      el.style.height = 'auto';
-      el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
+    if (!el || el.tagName !== 'TEXTAREA') return;
+    if (!input) {
+      if (el.style.height) {
+        el.style.height = '';
+      }
+      return;
     }
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
   }, [input, replSession?.mode, isInputDisabled]);
 
   // Unified command line input component (reused in both default stream mode and interactive sessions)
   const renderCommandLineInput = () => (
-    <div
-      className={`flex flex-col pt-0.5 pb-6 min-w-0 ${
-        isInputDisabled ? 'cursor-not-allowed opacity-60' : ''
-      }`}
-      onClick={(e) => {
-        e.stopPropagation();
-        if (!isInputDisabled) {
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }
+    <StreamCommandInputBar
+      session={session}
+      isLightTheme={theme.isLight}
+      input={input}
+      inputRef={inputRef}
+      isInputDisabled={isInputDisabled}
+      isInputFocused={isInputFocused}
+      isAgentActive={isAgentActive}
+      isExecuting={isExecuting}
+      isAiThinking={isAiThinking}
+      isAiReviewing={isAiReviewing}
+      isRemoteNotConnected={isRemoteNotConnected}
+      isLoginPrompt={isLoginPrompt}
+      loginPromptStage={loginPromptStage}
+      isInteractivePasswordPrompt={isInteractivePasswordPrompt}
+      isSubshellPasswordPrompt={isSubshellPasswordPrompt}
+      subshellPasswordPromptLabel={subshellPasswordPromptLabel}
+      subshellConfirmPrompt={subshellConfirmPrompt}
+      interactivePromptInfo={interactivePromptInfo}
+      isInteractivePromptWaiting={isInteractivePromptWaiting}
+      isPagerActive={isPagerActive}
+      isUnifiedStdinPassthrough={isUnifiedStdinPassthrough}
+      isUnifiedSecretInput={isUnifiedSecretInput}
+      isReplIdle={isReplIdle}
+      replSession={replSession}
+      promptLabel={activeSubshell?.prompt ? activeSubshell.prompt.trim() : getFormattedPrompt().trim()}
+      ghostSuggestion={ghostSuggestion}
+      ghostCandidatesCount={ghostCandidates.length}
+      showGhostList={showGhostList}
+      inlineTypoHint={inlineTypoHint}
+      showShellOffer={shellOfferPrompt !== null && !replSession && isExecuting}
+      liveWillUseAi={liveWillUseAi}
+      intentRouteOverride={intentRouteOverride}
+      onFocusInput={() => setIsInputFocused(true)}
+      onBlurInput={() => {
+        setIsInputFocused(false);
+        setIsImeComposing(false);
+        setGhostListIdx(-1);
+        setGhostListManualOpen(false);
       }}
-    >
-      {/* Dedicated slim Smart REPL status bar placed right above the input row (REPL mode only) */}
-      {replSession && replSession.mode === 'blocks' && (
-        <div className="flex flex-wrap items-center gap-1.5 mb-1.5 select-none">
-          <span
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-sans ${
-              theme.isLight
-                ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
-                : 'bg-indigo-950/50 border-indigo-500/40 text-indigo-300'
-            }`}
-            title={replSession.launchCommand}
-          >
-            <Database className="w-3 h-3" />
-            <span>
-              {replDialectLabel(replSession.dialect)}
-              {replSession.bannerVersion ? ` · ${replSession.bannerVersion}` : ''}
-            </span>
-          </span>
-          {replSession.inContinuation && !replSession.runningExecId && (
-            <button
-              type="button"
-              onMouseDown={(ev) => ev.preventDefault()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                invoke('unified_pty_repl_cancel', { sessionId: session.id }).catch(() => {});
-              }}
-              title={t('repl_cancel_buffer_tip')}
-              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer ${
-                theme.isLight
-                  ? 'bg-amber-50 border-amber-300 text-amber-700 hover:bg-amber-100'
-                  : 'bg-amber-950/50 border-amber-500/40 text-amber-300 hover:bg-amber-900/60'
-              }`}
-            >
-              <XCircle className="w-3 h-3" />
-              <span>{t('repl_cancel_buffer')}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onMouseDown={(ev) => ev.preventDefault()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              switchReplView('canvas');
-            }}
-            title={t('repl_switch_canvas_tip')}
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer ${
-              theme.isLight
-                ? 'bg-slate-100 border-slate-300 text-slate-600 hover:text-indigo-700 hover:border-indigo-300'
-                : 'bg-slate-900/80 border-slate-700/70 text-slate-400 hover:text-cyan-300 hover:border-cyan-500/45'
-            }`}
-          >
-            <Terminal className="w-3 h-3" />
-            <span>{t('repl_switch_canvas')}</span>
-          </button>
-        </div>
-      )}
-
-      <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
-      <div className="flex items-center max-w-full font-mono text-xs select-none">
-        <span
-          className={`${
-            isRemoteNotConnected && !isLoginPrompt
-              ? 'text-slate-400'
-              : isUnifiedStdinPassthrough
-              ? 'text-cyan-400'
-              : 'text-emerald-400'
-          } font-semibold whitespace-pre-wrap break-words`}
-        >
-          {isSubshellPasswordPrompt
-            ? (subshellPasswordPromptLabel || t('interactive_pwd_prompt'))
-            : subshellConfirmPrompt
-            ? subshellConfirmPrompt
-            : isUnifiedStdinPassthrough
-            ? '› '
-            : interactivePromptInfo
-            ? (interactivePromptInfo.prompt
-                ? `${interactivePromptInfo.prompt.trim()} `
-                : interactivePromptInfo.type === 'confirm'
-                ? '[Y/N] > '
-                : interactivePromptInfo.type === 'password'
-                ? t('interactive_pwd_prompt')
-                : interactivePromptInfo.type === 'username'
-                ? t('interactive_user_prompt')
-                : '> ')
-            : (activeSubshell?.prompt ? activeSubshell.prompt.trim() : getFormattedPrompt().trim())}
-        </span>
-        {(loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt || interactivePromptInfo?.type === 'password' || isUnifiedSecretInput) && (
-          <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5 flex-shrink-0" />
-        )}
-        {loginPromptStage === 'authenticating' && (
-          <div className="inline-flex items-center gap-1.5 text-[11px] text-cyan-300 font-mono ml-2 py-0.5">
-            <RefreshCw className="w-3 h-3 animate-spin text-cyan-400 flex-shrink-0" />
-            <span className="opacity-90">{t('input_placeholder_auth')}</span>
-          </div>
-        )}
-      </div>
-
-      <div className="flex-1 min-w-[140px] relative flex items-start">
-        {loginPromptStage === 'need_password' || isInteractivePasswordPrompt || isSubshellPasswordPrompt || interactivePromptInfo?.type === 'password' || isUnifiedSecretInput ? (
-          <input
-            ref={inputRef as React.RefObject<HTMLInputElement>}
-            type="password"
-            value={input}
-            disabled={isInputDisabled}
-            onChange={(e) => {
-              if (isInputDisabled) return;
-              setInput(e.target.value);
-              lastTabTimeRef.current = 0;
-              lastTabCandidatesRef.current = [];
-              pendingDoubleTabRef.current = false;
-              setActiveTabCandidates([]);
-              setSelectedCandidateIndex(-1);
-            }}
-            onKeyDown={handleKeyDown}
-            readOnly={isInputDisabled}
-            className="w-full bg-transparent border-none outline-none font-mono text-xs opacity-0 caret-transparent selection:bg-transparent p-0 m-0 pointer-events-auto"
-            placeholder=""
-            autoComplete="new-password"
-            autoCorrect="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            data-lpignore="true"
-            data-1p-ignore="true"
-            autoFocus
-          />
-        ) : (
-          <>
-            {/* Mirrored inline Ghost-Text autocomplete layer (strictly CLI-only, hidden in AI mode) */}
-            {ghostSuggestion && (
-              <div
-                aria-hidden="true"
-                className="absolute inset-0 pointer-events-none select-none font-mono text-xs leading-relaxed whitespace-pre-wrap break-all overflow-hidden"
-              >
-                <span className="invisible">{input}</span>
-                <span className={theme.isLight ? 'text-slate-400' : 'text-slate-500/75'}>
-                  {ghostSuggestion.suffix}
-                </span>
-                <span
-                  className={`ml-1.5 inline-flex items-center px-1 py-0 rounded border text-[9px] font-sans align-middle ${
-                    theme.isLight
-                      ? 'bg-slate-100 border-slate-300/80 text-slate-500'
-                      : 'bg-slate-800/70 border-slate-700/60 text-slate-400'
-                  }`}
-                >
-                  →
-                </span>
-                {!showGhostList && ghostCandidates.length >= 2 && (
-                  <span
-                    className={`ml-1 inline-flex items-center px-1 py-0 rounded border text-[9px] font-sans align-middle ${
-                      theme.isLight
-                        ? 'bg-slate-100 border-slate-300/80 text-slate-400'
-                        : 'bg-slate-800/50 border-slate-700/50 text-slate-500'
-                    }`}
-                    title={t('ghost_list_expand_tip')}
-                  >
-                    ↓ {ghostCandidates.length}
-                  </span>
-                )}
-              </div>
-            )}
-            <textarea
-              ref={inputRef as React.RefObject<HTMLTextAreaElement>}
-              data-terminal-input="true"
-              rows={1}
-              value={input}
-              disabled={isInputDisabled}
-              readOnly={isInputDisabled}
-              onFocus={() => setIsInputFocused(true)}
-              onBlur={() => {
-                setIsInputFocused(false);
-                setIsImeComposing(false);
-                setGhostListIdx(-1);
-                setGhostListManualOpen(false);
-              }}
-              onCompositionStart={() => setIsImeComposing(true)}
-              onCompositionEnd={() => setIsImeComposing(false)}
-              onPaste={(e) => {
-                if (!isAgentActive || isInputDisabled) return;
-                const items = e.clipboardData?.items;
-                if (!items) return;
-                for (let i = 0; i < items.length; i++) {
-                  if (items[i].type.startsWith('image/')) {
-                    const imgFile = items[i].getAsFile();
-                    if (imgFile) {
-                      e.preventDefault();
-                      addFileAsAttachment(imgFile);
-                      return;
-                    }
-                  }
-                }
-              }}
-              onChange={(e) => {
-                if (isInputDisabled) return;
-                setInput(e.target.value);
-                setSlashPaletteDismissed(false);
-                setSlashMenuIdx(0);
-                setIsHistoryBrowsing(false);
-                historyIndexRef.current = historyRef.current.length;
-                setGhostListDismissed(false);
-                setGhostListManualOpen(false);
-                setGhostListIdx(-1);
-                lastTabTimeRef.current = 0;
-                lastTabCandidatesRef.current = [];
-                pendingDoubleTabRef.current = false;
-                setActiveTabCandidates([]);
-                setSelectedCandidateIndex(-1);
-              }}
-              onKeyDown={handleKeyDown}
-              className={`relative z-[1] w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 ${
-                input === '' ? 'caret-transparent' : 'caret-cyan-400'
-              } selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all ${
-                isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
-              }`}
-              placeholder={
-                loginPromptStage === 'authenticating' || loginPromptStage === 'need_setup_input'
-                  ? ''
-                  : loginPromptStage === 'need_user'
-                  ? t('input_placeholder_user')
-                  : isSubshellPasswordPrompt
-                  ? ''
-                  : subshellConfirmPrompt
-                  ? t('input_placeholder_subshell_confirm')
-                  : isInteractivePromptWaiting
-                  ? interactivePromptInfo?.type === 'confirm'
-                    ? t('input_placeholder_interactive_confirm')
-                    : interactivePromptInfo?.type === 'username'
-                    ? t('input_placeholder_user')
-                    : t('input_placeholder_interactive_input')
-                  : isRemoteNotConnected && !isLoginPrompt
-                  ? session.connectionStatus === 'connecting'
-                    ? t('input_placeholder_connecting')
-                    : t('input_placeholder_disconnected')
-                  : isAiThinking
-                  ? t('input_placeholder_ai_thinking')
-                  : isPagerActive
-                  ? t('pager_placeholder')
-                  : isUnifiedStdinPassthrough
-                  ? t('stdin_passthrough_placeholder')
-                  : isReplIdle
-                  ? replSession?.inContinuation
-                    ? t('repl_placeholder_continuation')
-                    : isAgentActive
-                    ? t('repl_placeholder_agent')
-                    : t('repl_placeholder')
-                  : isExecuting
-                  ? t('input_placeholder_executing')
-                  : isAiReviewing
-                  ? t('input_placeholder_ai_reviewing')
-                  : isAgentActive
-                  ? t('input_placeholder_agent')
-                  : t('input_placeholder_shell')
-              }
-              autoFocus={!isInputDisabled}
-              spellCheck={false}
-            />
-            {/* Dedicated hardware-accelerated blinking terminal cursor bar when input is empty and focused */}
-            {input === '' && !isInputDisabled && isInputFocused && !isSubshellPasswordPrompt && (loginPromptStage === 'idle' || loginPromptStage === 'need_setup_input' || loginPromptStage === 'need_user') && (
-              <span
-                className="absolute left-0 top-[2px] w-[2px] h-[15px] bg-cyan-400 terminal-cursor-blink pointer-events-none select-none z-10 shadow-[0_0_4px_rgba(6,182,212,0.8)]"
-                aria-hidden="true"
-              />
-            )}
-          </>
-        )}
-      </div>
-
-      {/* Pre-execution Inline Typo Correction Pill (e.g. `gti → git`, clickable 1-tap fix) */}
-      {inlineTypoHint && (
-        <button
-          type="button"
-          onMouseDown={(ev) => ev.preventDefault()}
-          onClick={(ev) => {
-            ev.stopPropagation();
-            setInput(inlineTypoHint.correctedInput);
-            setTimeout(() => {
-              if (inputRef.current) {
-                const len = inlineTypoHint.correctedInput.length;
-                inputRef.current.selectionStart = len;
-                inputRef.current.selectionEnd = len;
-                inputRef.current.focus({ preventScroll: true });
-              }
-            }, 0);
-          }}
-          title={`${t('typo_hint_tip')} ${inlineTypoHint.suggestedToken}`}
-          className="flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-950/50 text-amber-300 hover:bg-amber-900/60 text-[10px] font-mono transition-all cursor-pointer select-none"
-        >
-          <Zap className="w-2.5 h-2.5 text-amber-400" />
-          <span>
-            {inlineTypoHint.typoToken} → {inlineTypoHint.suggestedToken}
-          </span>
-        </button>
-      )}
-
-      {/* Unverified POSIX shell prompt (e.g. after telnet login): one-click smart blocks (never auto-typed) */}
-      {shellOfferPrompt !== null && !replSession && isExecuting && (
-        <button
-          type="button"
-          onMouseDown={(ev) => ev.preventDefault()}
-          onClick={(ev) => {
-            ev.stopPropagation();
-            setShellOfferPrompt(null);
-            invoke('unified_pty_inject_hook', { sessionId: session.id }).catch(() => {});
-          }}
-          title={t('shell_offer_tip')}
-          className={`flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-sans transition-colors cursor-pointer select-none ${
-            theme.isLight
-              ? 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
-              : 'bg-indigo-950/60 border-indigo-500/40 text-indigo-300 hover:bg-indigo-900/60'
-          }`}
-        >
-          <Sparkles className="w-3 h-3" />
-          <span>{t('shell_offer_enable')}</span>
-        </button>
-      )}
-
-      {/* Compact running command action controls (Password Mask toggle + Ctrl+D EOF + Native View escape hatch) */}
-      {isUnifiedStdinPassthrough && (
-        <div className="flex-shrink-0 inline-flex items-center gap-1 select-none">
-          <button
-            type="button"
-            onMouseDown={(ev) => ev.preventDefault()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              setManualPasswordMask((prev) => !prev);
-              setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
-            }}
-            title={t('stdin_password_toggle_tip')}
-            className={`inline-flex items-center justify-center p-1 rounded border text-[10px] transition-colors cursor-pointer ${
-              isUnifiedSecretInput
-                ? theme.isLight
-                  ? 'bg-amber-50 border-amber-300 text-amber-700'
-                  : 'bg-amber-950/60 border-amber-500/45 text-amber-300'
-                : theme.isLight
-                ? 'bg-slate-100 border-slate-300 text-slate-500 hover:text-slate-700'
-                : 'bg-slate-900/80 border-slate-700/70 text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            {isUnifiedSecretInput ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
-          </button>
-          <button
-            type="button"
-            onMouseDown={(ev) => ev.preventDefault()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              invoke('unified_pty_write_stdin', { sessionId: session.id, data: '\x04' }).catch(() => {});
-              setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
-            }}
-            title={t('stdin_send_eof_tip')}
-            className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-mono transition-colors cursor-pointer ${
-              theme.isLight
-                ? 'bg-slate-100 border-slate-300 text-slate-600 hover:bg-slate-200'
-                : 'bg-slate-900/80 border-slate-700/70 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-            }`}
-          >
-            ^D
-          </button>
-          <button
-            type="button"
-            onMouseDown={(ev) => ev.preventDefault()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              invoke('unified_pty_enter_native_canvas', { sessionId: session.id }).catch(() => {});
-            }}
-            title={t('running_switch_native_tip')}
-            className={`inline-flex items-center justify-center p-1 rounded border text-[10px] transition-colors cursor-pointer ${
-              theme.isLight
-                ? 'bg-slate-100 border-slate-300 text-slate-500 hover:text-indigo-700 hover:border-indigo-300'
-                : 'bg-slate-900/80 border-slate-700/70 text-slate-400 hover:text-cyan-300 hover:border-cyan-500/45'
-            }`}
-          >
-            <Terminal className="w-3 h-3" />
-          </button>
-        </div>
-      )}
-
-      {/* Live Intent Route Preview Pill ([>_ CLI] / [✨ AI]) with 1-click & Alt+Enter override */}
-      {isAgentActive &&
-        input.trim().length > 0 &&
-        (!isExecuting || isReplIdle) &&
-        loginPromptStage === 'idle' &&
-        !isSubshellPasswordPrompt &&
-        !subshellConfirmPrompt &&
-        !isInteractivePromptWaiting &&
-        !isPagerActive && (() => {
-          const willUseAi = liveWillUseAi;
-          const label =
-            intentRouteOverride === 'force_ai'
-              ? t('intent_pill_override_ai')
-              : intentRouteOverride === 'force_cli'
-              ? t('intent_pill_override_cli')
-              : willUseAi
-              ? t('intent_pill_ai')
-              : t('intent_pill_cli');
-          return (
-            <button
-              type="button"
-              onMouseDown={(ev) => ev.preventDefault()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                setIntentRouteOverride((prev) => {
-                  if (prev === 'auto') return willUseAi ? 'force_cli' : 'force_ai';
-                  if (prev === 'force_cli') return 'force_ai';
-                  return 'auto';
-                });
-                inputRef.current?.focus({ preventScroll: true });
-              }}
-              title={t('intent_pill_override_tip')}
-              className={`flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-sans font-medium transition-all cursor-pointer select-none ${
-                willUseAi
-                  ? 'bg-indigo-500/20 border-indigo-400/50 text-cyan-300 hover:bg-indigo-500/30'
-                  : 'bg-slate-800/80 border-slate-700/80 text-emerald-300 hover:bg-slate-700/80'
-              }`}
-            >
-              {willUseAi ? <Sparkles className="w-2.5 h-2.5" /> : <Terminal className="w-2.5 h-2.5" />}
-              <span>{label}</span>
-            </button>
-          );
-        })()}
-      </div>
-    </div>
+      onCompositionStart={() => setIsImeComposing(true)}
+      onCompositionEnd={() => setIsImeComposing(false)}
+      onPasswordChange={(val) => {
+        setInput(val);
+        lastTabTimeRef.current = 0;
+        lastTabCandidatesRef.current = [];
+        pendingDoubleTabRef.current = false;
+        setActiveTabCandidates([]);
+        setSelectedCandidateIndex(-1);
+      }}
+      onTextChange={(val) => {
+        setInput(val);
+        setSlashPaletteDismissed(false);
+        setSlashMenuIdx(0);
+        setIsHistoryBrowsing(false);
+        historyIndexRef.current = historyRef.current.length;
+        setGhostListDismissed(false);
+        setGhostListManualOpen(false);
+        setGhostListIdx(-1);
+        lastTabTimeRef.current = 0;
+        lastTabCandidatesRef.current = [];
+        pendingDoubleTabRef.current = false;
+        setActiveTabCandidates([]);
+        setSelectedCandidateIndex(-1);
+      }}
+      onKeyDown={handleKeyDown}
+      onPasteImage={addFileAsAttachment}
+      onSwitchReplToCanvas={() => switchReplView('canvas')}
+      onApplyTypoFix={(correctedInput) => {
+        setInput(correctedInput);
+        setTimeout(() => {
+          if (inputRef.current) {
+            const len = correctedInput.length;
+            inputRef.current.selectionStart = len;
+            inputRef.current.selectionEnd = len;
+            inputRef.current.focus({ preventScroll: true });
+          }
+        }, 0);
+      }}
+      onAcceptShellOffer={() => {
+        setShellOfferPrompt(null);
+        invoke('unified_pty_inject_hook', { sessionId: session.id }).catch(() => {});
+      }}
+      onTogglePasswordMask={() => {
+        setManualPasswordMask((prev) => !prev);
+        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
+      }}
+      onSendStdinEof={() => {
+        invoke('unified_pty_write_stdin', { sessionId: session.id, data: '\x04' }).catch(() => {});
+        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
+      }}
+      onEnterNativeCanvas={() => {
+        invoke('unified_pty_enter_native_canvas', { sessionId: session.id }).catch(() => {});
+      }}
+      onCycleIntentRoute={() => {
+        setIntentRouteOverride((prev) => {
+          if (prev === 'auto') return liveWillUseAi ? 'force_cli' : 'force_ai';
+          if (prev === 'force_cli') return 'force_ai';
+          return 'auto';
+        });
+        inputRef.current?.focus({ preventScroll: true });
+      }}
+    />
   );
 
   // Snapshot recent Block Stream history once per primary-buffer NativeCanvas open so scrolling up
@@ -9303,12 +7472,64 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           activeInteractiveSession || unifiedAltScreen.active ? 'hidden' : ''
         }`}
       >
+        {visibleBlockWindow.hiddenCount > 0 && (
+          <div
+            className={`mb-2 px-3 py-1.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-[11px] font-sans select-none ${
+              theme.isLight
+                ? 'bg-slate-100/90 border-slate-200/90 text-slate-600'
+                : 'bg-slate-900/75 border-slate-800/80 text-slate-400'
+            }`}
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <History className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <span className="truncate">
+                {t('blocks_hidden_summary').replace('{count}', String(visibleBlockWindow.hiddenCount))}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  expandVisibleBlocks(BLOCK_WINDOW_STEP);
+                }}
+                className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer ${
+                  theme.isLight
+                    ? 'bg-white hover:bg-indigo-50 border-slate-300 hover:border-indigo-400 text-indigo-700'
+                    : 'bg-slate-800/80 hover:bg-indigo-500/20 border-slate-700/80 hover:border-indigo-500/50 text-indigo-300'
+                }`}
+              >
+                {t('blocks_show_earlier').replace(
+                  '{count}',
+                  String(Math.min(BLOCK_WINDOW_STEP, visibleBlockWindow.hiddenCount))
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  expandVisibleBlocks('all');
+                }}
+                className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer ${
+                  theme.isLight
+                    ? 'bg-white hover:bg-slate-200/70 border-slate-300 text-slate-600'
+                    : 'bg-slate-800/60 hover:bg-slate-700/80 border-slate-700/70 text-slate-300'
+                }`}
+              >
+                {t('blocks_show_all')}
+              </button>
+            </div>
+          </div>
+        )}
         {(() => {
-          const lastReviewIndex = blocks.map((b) => b?.type).lastIndexOf('ai_review');
-          const lastApprovalIndex = blocks.map((b) => b?.type).lastIndexOf('ai_approval');
-          const lastPromptIndex = blocks.map((b) => b?.type).lastIndexOf('user_prompt');
+          const { lastReviewIndex, lastApprovalIndex, lastPromptIndex } = lastBlockIndices;
+          const visibleSlice =
+            visibleBlockWindow.startIdx > 0
+              ? blocks.slice(visibleBlockWindow.startIdx)
+              : blocks;
 
-          return blocks.map((block, idx) => {
+          return visibleSlice.map((block, localIdx) => {
+            const idx = visibleBlockWindow.startIdx + localIdx;
             if (!block || !block.data) return null;
             if (
               !showAiProcess &&
@@ -9477,106 +7698,17 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     block.data.replStatement || block.data.replArchive ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
                   }`}
                 >
-                  {isReplHeader && (
-                    <div className="mb-0.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-indigo-500/35 bg-indigo-950/40 text-[10px] text-indigo-300 font-sans select-none">
-                      <Database className="w-3 h-3" />
-                      <span className="font-medium">{replDialectLabel(block.data.replHeader.dialect)}</span>
-                      {block.data.replHeader.version && (
-                        <span className="text-indigo-400/80">{block.data.replHeader.version}</span>
-                      )}
-                      <span className="text-slate-500">·</span>
-                      <span>
-                        {block.data.status === 'running' ? t('repl_session_active') : t('repl_session_ended')}
-                      </span>
-                    </div>
-                  )}
-                  {(block.data.replArchive || block.data.rawShellArchive) && (
-                    <div className="mb-0.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-slate-700/70 bg-slate-900/60 text-[10px] text-slate-400 font-sans select-none">
-                      <Terminal className="w-3 h-3" />
-                      <span>{t('repl_canvas_archive_label')}</span>
-                    </div>
-                  )}
-                  {block.data.isAsyncOutput && (
-                    <div className="mb-0.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-950/35 text-[10px] text-amber-300 font-sans select-none">
-                      <Terminal className="w-3 h-3" />
-                      <span>{t('async_output_label')}</span>
-                    </div>
-                  )}
-                  {block.data.tuiSummary && (
-                    <div className="my-0.5 inline-flex flex-col max-w-full rounded-md border border-slate-700/70 bg-slate-900/50 px-2.5 py-1.5 text-[11px] font-sans select-text">
-                      <div className="flex items-center gap-2 text-slate-300">
-                        <Terminal className="w-3.5 h-3.5 text-cyan-400" />
-                        <span className="font-medium">{t('tui_summary_title').replace('{program}', block.data.tuiSummary.program || '')}</span>
-                        <span className="text-slate-500">
-                          {t('tui_summary_meta')
-                            .replace('{duration}', String(Math.max(0, Math.round((block.data.tuiSummary.durationMs || 0) / 1000))))
-                            .replace('{code}', String(block.data.tuiSummary.exitCode ?? 0))}
-                        </span>
-                        {isAgentActive && block.data.tuiSummary.lastFrame && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleSubmit(
-                                `@ai ${t('tui_summary_ask_ai_prompt').replace('{program}', block.data.tuiSummary.program || '')}\n${block.data.tuiSummary.lastFrame.slice(-3000)}`,
-                                true
-                              )
-                            }
-                            className="inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/60 cursor-pointer"
-                          >
-                            <Sparkles className="w-3 h-3" />
-                            <span>{t('tui_summary_ask_ai')}</span>
-                          </button>
-                        )}
-                      </div>
-                      {block.data.tuiSummary.lastFrame && (
-                        <details className="mt-1">
-                          <summary className="cursor-pointer text-slate-500 hover:text-slate-300 select-none">
-                            {t('tui_summary_last_frame')}
-                          </summary>
-                          <pre className="mt-1 max-h-64 overflow-auto whitespace-pre font-mono text-[11px] text-slate-300">
-                            {block.data.tuiSummary.lastFrame}
-                          </pre>
-                        </details>
-                      )}
-                    </div>
-                  )}
+                  <StreamCommandPrefixBadges
+                    replHeader={block.data.replHeader}
+                    status={block.data.status}
+                    isArchive={Boolean(block.data.replArchive || block.data.rawShellArchive)}
+                    isAsyncOutput={Boolean(block.data.isAsyncOutput)}
+                    tuiSummary={block.data.tuiSummary}
+                    isAgentActive={isAgentActive}
+                    onAskAiAboutTuiSummary={(prompt) => handleSubmit(prompt, true)}
+                  />
                   {block.data.bannerInfo ? (
-                    <div className="my-0.5 inline-flex flex-col min-w-[420px] max-w-full rounded border border-emerald-500/35 bg-[#0c1322] px-3 py-1.5 font-mono text-xs shadow-sm select-text">
-                      <div className="flex items-center justify-between gap-4 leading-snug">
-                        <div className="flex items-center gap-2 text-emerald-400 font-semibold">
-                          <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />
-                          <span>
-                            [{block.data.bannerInfo.protocol} SESSION {block.data.bannerInfo.isReconnect ? 'RESTORED' : 'ESTABLISHED'}]
-                          </span>
-                          <span className="text-slate-200 font-medium">
-                            {block.data.bannerInfo.isReconnect ? t('session_reconnected') : t('session_ready')}
-                          </span>
-                        </div>
-                        <span className="text-[10px] text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.2 rounded font-medium">
-                          Connected
-                        </span>
-                      </div>
-                      <div className="flex items-center flex-wrap gap-x-2.5 gap-y-0.5 mt-1 pt-1 border-t border-slate-800/80 text-[11px] text-slate-300 leading-snug">
-                        <span>
-                          <span className="text-slate-500">Target: </span>
-                          <span className="text-cyan-300 font-medium">{block.data.bannerInfo.target}</span>
-                        </span>
-                        <span className="text-slate-700">│</span>
-                        <span>
-                          <span className="text-slate-500">Host: </span>
-                          <span className="text-slate-200 font-medium">{block.data.bannerInfo.hostname}</span>
-                        </span>
-                        {block.data.bannerInfo.osInfo && (
-                          <>
-                            <span className="text-slate-700">│</span>
-                            <span>
-                              <span className="text-slate-500">System: </span>
-                              <span className="text-slate-300">{block.data.bannerInfo.osInfo}</span>
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
+                    <StreamSessionBannerCard bannerInfo={block.data.bannerInfo} />
                   ) : block.data.status === 'running' ? (
                     <>
                       {/* Real-time streaming output rendering via Flow Canvas TerminalFlowBlock */}
@@ -9591,10 +7723,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                       ) : null}
                       {showRunningBadge ? (
                         <RunningCommandBadge
+                          blockId={block.id}
                           command={block.data.command}
                           hasOutput={!!block.data.output}
                           latestOutput={block.data.output}
-                          onCancel={() => handleCancelExecution(block.id)}
+                          onCancelById={handleCancelExecutionStable}
                         />
                       ) : showWaitingInputHint ? (
                         <div className="mt-1.5 inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-cyan-500/30 bg-cyan-950/25 text-[11px] text-cyan-300/90">
@@ -9606,6 +7739,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   ) : (
                     <>
                       <TerminalFlowBlock
+                        blockId={block.id}
                         command={block.data.command}
                         output={displayOutput}
                         status={block.data.status}
@@ -9613,192 +7747,56 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                         executionTimeMs={block.data.durationMs}
                         promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
                         isCollapsed={Boolean(collapsedOutputBlocks[block.id])}
-                        onToggleCollapse={() => toggleBlockCollapse(block.id)}
+                        onToggleCollapseById={toggleBlockCollapse}
+                        onAnalyzeBlockById={isAgentActive ? handleAnalyzeBlockById : undefined}
+                        onRunCommand={handleRunCardCommand}
+                        onFillCommand={handleFillCardCommand}
                       />
-                      {replMeta && (
-                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] font-sans select-none">
-                          {typeof replMeta.rows === 'number' && (
-                            <span className="px-1.5 py-0 rounded border border-slate-700/70 bg-slate-900/60 text-slate-400">
-                              {t('repl_rows_badge').replace('{rows}', String(replMeta.rows))}
-                            </span>
-                          )}
-                          {replMeta.elapsed && (
-                            <span className="px-1.5 py-0 rounded border border-slate-700/70 bg-slate-900/60 text-slate-400">
-                              {replMeta.elapsed}
-                            </span>
-                          )}
-                          {replMeta.pagerPartial && (
-                            <span
-                              className="px-1.5 py-0 rounded border border-amber-500/40 bg-amber-950/40 text-amber-300"
-                              title={t('repl_pager_partial_tip')}
-                            >
-                              {t('repl_pager_partial')}
-                            </span>
-                          )}
-                          {replMeta.continuation && (
-                            <span className="px-1.5 py-0 rounded border border-amber-500/40 bg-amber-950/40 text-amber-300">
-                              {t('repl_statement_incomplete')}
-                            </span>
-                          )}
-                          {replMeta.errorLine && isAgentActive && (
-                            <button
-                              type="button"
-                              disabled={!isReplIdle}
-                              onClick={() =>
-                                handleSubmit(
-                                  `@ai ${t('repl_ai_fix_prompt')}\n${block.data.command || ''}\n${replMeta.errorLine}`,
-                                  true
-                                )
-                              }
-                              className="inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/60 disabled:opacity-50 cursor-pointer"
-                            >
-                              <Sparkles className="w-3 h-3" />
-                              <span>{t('repl_ai_fix')}</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
-                      {block.data.quickFix && (() => {
-                        const fix: CommandFixSuggestion = block.data.quickFix;
-                        const isRisky = fix.riskLevel === 'warning' || fix.riskLevel === 'critical';
-                        const applied = Boolean(block.data.quickFixApplied);
-                        return (
-                          <div
-                            className={`mt-1.5 mb-1 inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border text-xs ${
-                              fix.riskLevel === 'critical'
-                                ? 'bg-rose-950/40 border-rose-500/40'
-                                : fix.riskLevel === 'warning'
-                                ? 'bg-amber-950/40 border-amber-500/35'
-                                : 'bg-emerald-950/35 border-emerald-500/30'
-                            }`}
-                          >
-                            {isRisky ? (
-                              <ShieldAlert
-                                className={`w-3.5 h-3.5 flex-shrink-0 ${
-                                  fix.riskLevel === 'critical' ? 'text-rose-400' : 'text-amber-400'
-                                }`}
-                              />
-                            ) : (
-                              <Zap className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
-                            )}
-                            <span className="text-slate-300 font-sans">
-                              <span
-                                className={`font-medium mr-1.5 ${
-                                  fix.riskLevel === 'critical'
-                                    ? 'text-rose-300'
-                                    : fix.riskLevel === 'warning'
-                                    ? 'text-amber-300'
-                                    : 'text-emerald-300'
-                                }`}
-                              >
-                                {t('fix_bar_title')}:
-                              </span>
-                              {formatFixReason(fix)}
-                            </span>
-                            {isRisky && (
-                              <span
-                                className={`px-1.5 py-0.2 rounded text-[10px] font-sans font-medium border ${
-                                  fix.riskLevel === 'critical'
-                                    ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
-                                    : 'bg-amber-500/20 border-amber-400/40 text-amber-200'
-                                }`}
-                              >
-                                {t('fix_high_risk_badge')}
-                              </span>
-                            )}
-                            <code className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-700/70 font-mono text-[11px] text-cyan-300">
-                              {fix.correctedCommand}
-                            </code>
-                            <button
-                              type="button"
-                              disabled={applied || isExecuting}
-                              onClick={() => {
-                                setBlocks((prev) =>
-                                  prev.map((b) =>
-                                    b.id === block.id ? { ...b, data: { ...b.data, quickFixApplied: true } } : b
-                                  )
-                                );
-                                if (isSwitch && fix.correctedCommand.endsWith('?')) {
-                                  handleSubmit(fix.correctedCommand, false);
-                                } else {
-                                  setBlocks((prev) => [
-                                    ...prev,
-                                    {
-                                      id: `fix-run-prompt-${Date.now()}`,
-                                      type: 'user_prompt',
-                                      timestamp: Date.now(),
-                                      data: {
-                                        promptText: fix.correctedCommand,
-                                        promptPrefix: getFormattedPrompt(),
-                                        isAiIntent: false,
-                                      },
-                                    },
-                                  ]);
-                                  executeCommand(fix.correctedCommand, '', false);
-                                }
-                              }}
-                              className={`px-2 py-0.5 rounded font-sans font-medium text-[11px] transition-colors flex items-center gap-1 cursor-pointer shadow-xs disabled:opacity-50 disabled:cursor-not-allowed ${
-                                fix.riskLevel === 'critical'
-                                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                                  : fix.riskLevel === 'warning'
-                                  ? 'bg-amber-600 hover:bg-amber-500 text-white'
-                                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                              }`}
-                            >
-                              <Play className="w-3 h-3" />
-                              <span>{applied ? t('fix_applied') : t('fix_run_now')}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setInput(fix.correctedCommand);
-                                setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 10);
-                              }}
-                              className="px-2 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/80 font-sans text-[11px] transition-colors cursor-pointer"
-                            >
-                              {t('fix_fill_input')}
-                            </button>
-                            {aiConfig.enabled && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const diagQuery = t('ask_ai_diagnose_command_error').replace('{cmd}', block.data.command);
-                                  handleSubmit(diagQuery, true);
-                                }}
-                                className="px-2 py-0.5 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white font-sans text-[11px] transition-colors flex items-center gap-1 cursor-pointer"
-                              >
-                                <Sparkles className="w-3 h-3" />
-                                <span>{t('fix_ask_ai_fallback')}</span>
-                              </button>
-                            )}
-                            <span className="text-[10px] text-slate-400/90 font-sans ml-0.5 select-none">
-                              {t('fix_shortcut_tip')}
-                            </span>
-                          </div>
-                        );
-                      })()}
-                      {aiConfig.enabled && !block.data.quickFix && block.data.status === 'error' && block.data.exitCode !== 130 && Boolean(block.data.command?.trim()) && Boolean(block.data.output?.trim()) && (
-                        <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-950/40 border border-indigo-500/30 text-xs">
-                          <Bot className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0 animate-pulse" />
-                          <span className="text-slate-300">
-                            {(isCommandNotFoundOutput(block.data.output)
-                              ? t('cmd_unrecognized_ask_ai')
-                              : t('cmd_error_ask_ai')
-                            ).replace('{cmd}', block.data.command)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const diagQuery = t('ask_ai_diagnose_command_error').replace('{cmd}', block.data.command);
-                              handleSubmit(diagQuery, true);
-                            }}
-                            className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-[11px] transition-colors flex items-center gap-1 cursor-pointer shadow-xs"
-                          >
-                            <Sparkles className="w-3 h-3" />
-                            <span>{t('ask_ai_to_solve')}</span>
-                          </button>
-                        </div>
-                      )}
+                      <StreamCommandPostFixCards
+                        command={block.data.command || ''}
+                        output={block.data.output || ''}
+                        status={block.data.status}
+                        exitCode={block.data.exitCode}
+                        replMeta={replMeta}
+                        quickFix={block.data.quickFix}
+                        quickFixApplied={block.data.quickFixApplied}
+                        isAgentActive={isAgentActive}
+                        isReplIdle={isReplIdle}
+                        isExecuting={isExecuting}
+                        aiEnabled={aiConfig.enabled}
+                        isCommandNotFound={isCommandNotFoundOutput(block.data.output || '')}
+                        formatFixReason={formatFixReason}
+                        onRunQuickFix={(fix) => {
+                          setBlocks((prev) =>
+                            prev.map((b) =>
+                              b.id === block.id ? { ...b, data: { ...b.data, quickFixApplied: true } } : b
+                            )
+                          );
+                          if (isSwitch && fix.correctedCommand.endsWith('?')) {
+                            handleSubmit(fix.correctedCommand, false);
+                          } else {
+                            setBlocks((prev) => [
+                              ...prev,
+                              {
+                                id: `fix-run-prompt-${Date.now()}`,
+                                type: 'user_prompt',
+                                timestamp: Date.now(),
+                                data: {
+                                  promptText: fix.correctedCommand,
+                                  promptPrefix: getFormattedPrompt(),
+                                  isAiIntent: false,
+                                },
+                              },
+                            ]);
+                            executeCommand(fix.correctedCommand, '', false);
+                          }
+                        }}
+                        onFillQuickFix={(correctedCommand) => {
+                          setInput(correctedCommand);
+                          setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 10);
+                        }}
+                        onAskAiPrompt={(prompt) => handleSubmit(prompt, true)}
+                      />
                     </>
                   )}
                 </div>
@@ -9840,582 +7838,115 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           });
         })()}
 
-        {/* Display thinking badge, real-time AI tool trace & streaming plan preview */}
-        {isAiThinking && (
-          <div className="py-1.5 space-y-1.5 select-none">
-            <div className="flex items-center gap-2 text-cyan-400 text-xs">
-              <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
-              <span className="font-mono text-slate-300">
-                {livePlanPreview ? t('rec_ai_streaming') : t('ai_thinking_prompt')}
-              </span>
-            </div>
-            {liveAgentToolSteps.length > 0 && (
-              <div className="ml-5 max-w-2xl rounded-lg bg-slate-950/80 border border-cyan-800/40 px-2.5 py-1.5 space-y-1">
-                {liveAgentToolSteps.map((step) => {
-                  const i18nKey = `ai_tool_name_${step.tool_name}` as any;
-                  const translated = t(i18nKey);
-                  const label =
-                    translated && translated !== i18nKey ? translated : step.tool_name;
-                  const isRunning = step.status === 'running';
-                  const isErr = step.status === 'error';
-                  return (
-                    <div
-                      key={step.step_id}
-                      className="flex items-center justify-between gap-2 text-[11px] font-mono"
-                    >
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        {isRunning ? (
-                          <Loader2 className="w-3 h-3 text-cyan-400 animate-spin flex-shrink-0" />
-                        ) : isErr ? (
-                          <AlertTriangle className="w-3 h-3 text-amber-400 flex-shrink-0" />
-                        ) : (
-                          <ShieldCheck className="w-3 h-3 text-emerald-400 flex-shrink-0" />
-                        )}
-                        <span className="text-slate-200 font-sans font-medium flex-shrink-0">
-                          {label}
-                        </span>
-                        {step.action && (
-                          <span className="px-1.5 py-0.2 rounded bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-[10px]">
-                            {step.action}
-                          </span>
-                        )}
-                        <span className="text-cyan-300/90 truncate">
-                          {isRunning ? t('ai_tool_running') : step.summary}
-                        </span>
-                      </div>
-                      {!isRunning && (
-                        <span className="text-[10px] text-slate-500 flex-shrink-0">
-                          {step.duration_ms}ms
-                        </span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-            {livePlanPreview && (livePlanPreview.command || livePlanPreview.explanation) && (
-              <div className="ml-5 max-w-3xl rounded-lg bg-[#0b1324]/95 border border-indigo-500/40 px-3 py-2 space-y-1.5 text-xs select-text shadow-md">
-                {livePlanPreview.command && (
-                  <div className="space-y-0.5">
-                    <div className="text-[10px] text-indigo-300/80 font-medium">
-                      {t('ai_stream_planned_cmd')}
-                    </div>
-                    <div className="font-mono text-xs text-emerald-300 bg-[#060a14] border border-slate-800/80 rounded px-2.5 py-1.5 whitespace-pre-wrap break-all">
-                      $ {livePlanPreview.command}
-                    </div>
-                  </div>
-                )}
-                {livePlanPreview.explanation && (
-                  <div className="text-[11px] text-slate-300 leading-relaxed whitespace-pre-wrap">
-                    <span className="text-slate-400 mr-1.5">{t('ai_stream_explanation')}:</span>
-                    {livePlanPreview.explanation}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        {/* Display thinking badge, real-time AI tool trace, streaming plan & review previews */}
+        <AiThinkingPreview
+          isAiThinking={isAiThinking}
+          liveAgentToolSteps={liveAgentToolSteps}
+          livePlanPreview={livePlanPreview}
+          isAiReviewing={isAiReviewing}
+          liveReviewPreview={liveReviewPreview}
+        />
 
-        {/* Post-execution AI review and diagnostic panel (with incremental SSE streaming preview) */}
-        {isAiReviewing && (
-          <div className="py-2 px-3 my-1.5 rounded-lg bg-[#10192e] border border-cyan-800/60 shadow-lg text-xs space-y-2">
-            <div className="flex items-center justify-between font-mono select-none">
-              <div className="flex items-center gap-2 text-cyan-400">
-                <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
-                <span className="text-cyan-300 font-semibold">
-                  {t('ai_reviewing_prompt')}
-                </span>
-              </div>
-              <span className="text-slate-400 text-[11px]">
-                {liveReviewPreview ? t('rec_ai_streaming') : t('ai_waiting_prompt')}
-              </span>
-            </div>
-            {liveReviewPreview && (
-              <div className="space-y-1.5 pt-1 border-t border-slate-800/80 text-[11px] select-text">
-                {liveReviewPreview.summary && (
-                  <div className="text-slate-100 leading-relaxed">
-                    <span className="text-cyan-400 font-semibold mr-1.5">
-                      {t('ai_stream_summary')}:
-                    </span>
-                    {liveReviewPreview.summary}
-                  </div>
-                )}
-                {liveReviewPreview.analysis.length > 0 && (
-                  <ul className="space-y-0.5 pl-4 list-disc text-slate-300 leading-relaxed">
-                    {liveReviewPreview.analysis.map((item, idx) => (
-                      <li key={idx}>{item}</li>
-                    ))}
-                  </ul>
-                )}
-                {liveReviewPreview.recommendation && (
-                  <div className="text-emerald-300/95 leading-relaxed">
-                    <span className="text-emerald-400 font-semibold mr-1.5">
-                      {t('ai_stream_recommendation')}:
-                    </span>
-                    {liveReviewPreview.recommendation}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        {/* Floating completion popovers: Slash palette, multi-source Ghost list & Tab candidates */}
+        <StreamCompletionPopovers
+          theme={theme}
+          slashMenuItems={slashMenuItems}
+          slashPopoverPos={slashPopoverPos}
+          slashMenuIdx={slashMenuIdx}
+          onHoverSlashIndex={setSlashMenuIdx}
+          onApplySlashItem={applySlashPaletteItem}
+          showGhostList={showGhostList}
+          ghostPopoverPos={ghostPopoverPos}
+          ghostCandidates={ghostCandidates}
+          ghostListIdx={ghostListIdx}
+          ghostListContainerRef={ghostListContainerRef}
+          ghostListAutoShow={ghostListAutoShow}
+          onApplyGhostCandidate={applyGhostCandidate}
+          onToggleGhostListAutoShow={toggleGhostListAutoShow}
+          activeTabCandidates={activeTabCandidates}
+          selectedCandidateIndex={selectedCandidateIndex}
+          candidatesListRef={candidatesListRef}
+          onDismissTabCandidates={() => {
+            setActiveTabCandidates([]);
+            lastTabCandidatesRef.current = [];
+            setSelectedCandidateIndex(-1);
+          }}
+          onSelectTabCandidate={(cand) => {
+            const range = tabReplaceRangeRef.current;
+            const nextInput = input.slice(0, range.start) + cand + input.slice(range.end);
+            setInput(nextInput);
+            tabReplaceRangeRef.current = { start: range.start, end: range.start + cand.length };
+            setActiveTabCandidates([]);
+            lastTabCandidatesRef.current = [];
+            setSelectedCandidateIndex(-1);
+            setTimeout(() => {
+              const pos = range.start + cand.length;
+              inputRef.current?.setSelectionRange(pos, pos);
+              inputRef.current?.focus({ preventScroll: true });
+              setIsInputFocused(true);
+            }, 0);
+          }}
+        />
 
-        {/* Smart `/` Quick Directives & AI Skills floating popover (fixed layer: zero page jump, below input by default, auto-flips above near screen bottom) */}
-        {slashMenuItems.length > 0 && slashPopoverPos && (
-          <div
-            onMouseDown={(e) => e.preventDefault()}
-            style={{
-              left: `${slashPopoverPos.left}px`,
-              top: slashPopoverPos.top !== undefined ? `${slashPopoverPos.top}px` : undefined,
-              bottom: slashPopoverPos.bottom !== undefined ? `${slashPopoverPos.bottom}px` : undefined,
-              width: `${slashPopoverPos.width}px`,
-            }}
-            className="fixed z-50 flex flex-col py-1.5 px-2 bg-[#09101d]/98 border border-indigo-500/45 rounded-xl text-xs select-none shadow-2xl backdrop-blur-md"
-          >
-            <div className="flex items-center justify-between px-1.5 pb-1.5 mb-1 border-b border-slate-800/80">
-              <span className="text-indigo-300 font-semibold text-[11px] flex items-center gap-1.5">
-                <Zap className="w-3 h-3 text-amber-400" />
-                <span>{t('slash_palette_header')}</span>
-              </span>
-              <span className="text-[10px] text-slate-500 hidden sm:inline">
-                {t('slash_palette_hint')}
-              </span>
-            </div>
-            <div className="max-h-48 overflow-y-auto space-y-0.5 custom-scrollbar">
-              {slashMenuItems.map((item, idx) => {
-                const isSelected = idx === slashMenuIdx;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onMouseEnter={() => setSlashMenuIdx(idx)}
-                    onClick={() => applySlashPaletteItem(item.slash)}
-                    className={`w-full px-2 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'bg-indigo-600/30 border border-indigo-500/50 text-white'
-                        : 'border border-transparent hover:bg-slate-800/70 text-slate-300'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      {item.isBuiltinAi ? (
-                        <Sparkles className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                      ) : (
-                        <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                      )}
-                      <code className="font-mono text-[11px] font-semibold text-indigo-300 shrink-0">
-                        {item.slash}
-                      </code>
-                      <span className="text-[11px] text-slate-200 truncate">{item.name}</span>
-                    </div>
-                    <span className="text-[10px] text-slate-400 truncate max-w-[200px] hidden sm:inline">
-                      {item.desc}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Multi-source Ghost Autocomplete floating candidate list (Ghost-First minimalist styling, zero page jump) */}
-        {showGhostList && ghostPopoverPos && ghostCandidates.length > 0 && (
-          <div
-            onMouseDown={(e) => e.preventDefault()}
-            style={{
-              left: `${ghostPopoverPos.left}px`,
-              top: ghostPopoverPos.top !== undefined ? `${ghostPopoverPos.top}px` : undefined,
-              bottom: ghostPopoverPos.bottom !== undefined ? `${ghostPopoverPos.bottom}px` : undefined,
-              width: `${ghostPopoverPos.width}px`,
-            }}
-            className={`fixed z-50 flex flex-col py-1 px-1.5 rounded-lg text-xs select-none ${
-              theme.isLight
-                ? 'bg-white/98 border border-slate-200/90 shadow-md'
-                : 'bg-[#0a101d]/96 border border-slate-800/80 shadow-lg'
-            }`}
-          >
-            <div
-              ref={ghostListContainerRef}
-              className="max-h-[192px] overflow-y-auto space-y-0.5 custom-scrollbar"
-            >
-              {ghostCandidates.map((cand, idx) => {
-                const isSelected = idx === ghostListIdx;
-                const sourceLabel =
-                  cand.source === 'history' || cand.source === 'shared_history'
-                    ? t('ghost_list_source_history')
-                    : cand.source === 'snippet'
-                    ? t('ghost_list_source_snippet')
-                    : cand.source === 'pack'
-                    ? t('ghost_list_source_pack')
-                    : t('ghost_list_source_template');
-
-                const sourceColorClass =
-                  cand.source === 'history' || cand.source === 'shared_history'
-                    ? theme.isLight
-                      ? 'text-slate-400'
-                      : 'text-slate-500/80'
-                    : cand.source === 'snippet'
-                    ? theme.isLight
-                      ? 'text-indigo-500/75'
-                      : 'text-indigo-400/70'
-                    : cand.source === 'pack'
-                    ? theme.isLight
-                      ? 'text-emerald-600/75'
-                      : 'text-emerald-400/70'
-                    : theme.isLight
-                    ? 'text-sky-600/75'
-                    : 'text-cyan-400/65';
-
-                // Split command text into matched / ghost segments using cand.matchRanges
-                const segments: React.ReactNode[] = [];
-                let cursor = 0;
-                for (let r = 0; r < cand.matchRanges.length; r++) {
-                  const [start, end] = cand.matchRanges[r];
-                  if (start > cursor) {
-                    segments.push(
-                      <span
-                        key={`u-${r}`}
-                        className={
-                          isSelected
-                            ? theme.isLight
-                              ? 'text-slate-700'
-                              : 'text-slate-200'
-                            : theme.isLight
-                            ? 'text-slate-400'
-                            : 'text-slate-500/90'
-                        }
-                      >
-                        {cand.fullText.slice(cursor, start)}
-                      </span>
-                    );
-                  }
-                  segments.push(
-                    <span
-                      key={`m-${r}`}
-                      className={
-                        isSelected
-                          ? theme.isLight
-                            ? 'text-indigo-700 font-semibold'
-                            : 'text-cyan-200 font-semibold'
-                          : theme.isLight
-                          ? 'text-slate-700 font-medium'
-                          : 'text-slate-200/90 font-medium'
-                      }
-                    >
-                      {cand.fullText.slice(start, end)}
-                    </span>
-                  );
-                  cursor = end;
-                }
-                if (cursor < cand.fullText.length) {
-                  segments.push(
-                    <span
-                      key="tail"
-                      className={
-                        isSelected
-                          ? theme.isLight
-                            ? 'text-slate-700'
-                            : 'text-slate-200'
-                          : theme.isLight
-                          ? 'text-slate-400'
-                          : 'text-slate-500/90'
-                      }
-                    >
-                      {cand.fullText.slice(cursor)}
-                    </span>
-                  );
-                }
-
-                return (
-                  <button
-                    key={`${cand.source}-${cand.fullText}-${idx}`}
-                    data-ghost-idx={idx}
-                    type="button"
-                    onClick={() => applyGhostCandidate(cand)}
-                    className={`w-full px-2 py-1 rounded-md text-left flex items-center justify-between gap-2.5 transition-colors cursor-pointer ${
-                      isSelected
-                        ? theme.isLight
-                          ? 'bg-indigo-50 border border-indigo-200/90'
-                          : 'bg-indigo-500/18 border border-indigo-400/35'
-                        : theme.isLight
-                        ? 'border border-transparent hover:bg-slate-100/85'
-                        : 'border border-transparent hover:bg-slate-800/45'
-                    }`}
-                  >
-                    <code className="font-mono text-[11px] leading-snug truncate min-w-0">
-                      {segments}
-                    </code>
-                    <span
-                      className={`shrink-0 inline-flex items-center gap-1 text-[10px] font-sans ${sourceColorClass}`}
-                    >
-                      {cand.source === 'history' || cand.source === 'shared_history' ? (
-                        <History className="w-2.5 h-2.5 opacity-80" />
-                      ) : cand.source === 'snippet' ? (
-                        <Code2 className="w-2.5 h-2.5 opacity-80" />
-                      ) : cand.source === 'pack' ? (
-                        <Package className="w-2.5 h-2.5 opacity-80" />
-                      ) : (
-                        <Terminal className="w-2.5 h-2.5 opacity-80" />
-                      )}
-                      <span>{sourceLabel}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            <div
-              className={`mt-1 pt-1 px-1.5 flex items-center justify-between gap-2 border-t text-[10px] font-sans ${
-                theme.isLight
-                  ? 'border-slate-200/80 text-slate-400'
-                  : 'border-slate-800/75 text-slate-500/85'
-              }`}
-            >
-              <span className="truncate">
-                {ghostListIdx >= 0 ? t('ghost_list_hint_active') : t('ghost_list_hint_passive')}
-              </span>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <span className="tabular-nums opacity-80">
-                  {ghostListIdx >= 0
-                    ? `${ghostListIdx + 1}/${ghostCandidates.length}`
-                    : ghostCandidates.length}
-                </span>
-                <button
-                  type="button"
-                  onClick={toggleGhostListAutoShow}
-                  title={
-                    ghostListAutoShow
-                      ? t('ghost_list_mode_auto_tip')
-                      : t('ghost_list_mode_manual_tip')
-                  }
-                  className={`p-0.5 rounded transition-colors cursor-pointer ${
-                    theme.isLight
-                      ? 'hover:bg-slate-200/70 text-slate-400 hover:text-slate-600'
-                      : 'hover:bg-slate-800/80 text-slate-500 hover:text-slate-300'
-                  }`}
-                >
-                  {ghostListAutoShow ? (
-                    <Eye className="w-3 h-3" />
-                  ) : (
-                    <EyeOff className="w-3 h-3" />
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Tab completion candidate floating popover */}
-        {activeTabCandidates.length > 1 && (
-          <div className="flex flex-col py-1.5 px-2.5 mb-2 bg-[#09101d]/95 border border-cyan-800/80 rounded-md text-xs select-none shadow-2xl backdrop-blur-md">
-            <div className="flex items-center justify-between pb-1.5 mb-1 border-b border-slate-800/80">
-              <span className="text-cyan-400 font-semibold text-[11px] flex items-center gap-1 flex-shrink-0">
-                <span>⚡ {t('tab_candidates_label')} ({activeTabCandidates.length}):</span>
-              </span>
-              <div className="flex items-center gap-2 flex-shrink-0">
-                <span className="text-[10px] text-slate-400 select-none hidden sm:inline">
-                  {t('tab_candidates_nav')}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTabCandidates([]);
-                    lastTabCandidatesRef.current = [];
-                    setSelectedCandidateIndex(-1);
-                  }}
-                  className="text-[11px] text-slate-500 hover:text-slate-200 px-1 cursor-pointer font-bold"
-                  title={t('close_esc')}
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-            <div
-              ref={candidatesListRef}
-              className="relative flex items-center gap-1.5 flex-wrap max-h-36 overflow-y-auto pr-1 py-0.5 scroll-smooth"
-            >
-              {activeTabCandidates.map((cand, idx) => (
-                <button
-                  key={`${cand}-${idx}`}
-                  data-cand-idx={idx}
-                  type="button"
-                  onClick={() => {
-                    const range = tabReplaceRangeRef.current;
-                    const nextInput = input.slice(0, range.start) + cand + input.slice(range.end);
-                    setInput(nextInput);
-                    tabReplaceRangeRef.current = { start: range.start, end: range.start + cand.length };
-                    setActiveTabCandidates([]);
-                    lastTabCandidatesRef.current = [];
-                    setSelectedCandidateIndex(-1);
-                    setTimeout(() => {
-                      const pos = range.start + cand.length;
-                      inputRef.current?.setSelectionRange(pos, pos);
-                      inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
-                    }, 0);
-                  }}
-                  className={`px-2 py-0.5 rounded text-[11px] font-mono transition-all cursor-pointer ${
-                    selectedCandidateIndex === idx
-                      ? 'bg-cyan-500 text-slate-950 font-bold shadow-[0_0_8px_rgba(6,182,212,0.8)] ring-1 ring-cyan-200 scale-105'
-                      : 'bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 border border-slate-700/60'
-                  }`}
-                  title={t('tab_hint_tooltip')}
-                >
-                  {cand}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Session disconnected banner and manual reconnect action bar - only shown when established session drops */}
-        {disconnectReason && session.type !== 'local' && loginPromptStage === 'idle' && (
-          <div className="flex items-center justify-between gap-3 py-2 px-3 my-2 rounded-md bg-rose-950/40 border border-rose-600/60 text-xs font-mono select-none shadow-lg">
-            <div className="flex items-center gap-2 text-rose-300 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0 animate-pulse" />
-              <div className="truncate">
-                <span className="font-semibold text-rose-200">{t('session_disconnected_hint')}</span>
-                <span className="text-rose-400/90 ml-2 text-[11px]">({disconnectReason})</span>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 flex-shrink-0">
-              {onSwitchToNativeMode && (
-                <button
-                  type="button"
-                  onClick={onSwitchToNativeMode}
-                  className="flex items-center gap-1.5 px-3 py-1 rounded bg-emerald-600/80 hover:bg-emerald-600 text-white text-xs font-semibold cursor-pointer transition-colors shadow-sm"
-                  title={t('switch_to_native_mode')}
-                >
-                  <Terminal className="w-3.5 h-3.5" />
-                  <span>{t('switch_to_native_mode')}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={handleManualReconnect}
-                disabled={isReconnecting}
-                className="flex items-center gap-1.5 px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer transition-colors shadow-sm"
-                title={t('reconnect_btn_tip')}
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isReconnecting ? 'animate-spin' : ''}`} />
-                <span>{isReconnecting ? t('reconnecting') : t('manual_reconnect')}</span>
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Pending Multimodal Attachment Chips (Logs / Configs / Screenshots) */}
-        {pendingAttachments.length > 0 && (
-          <div className="flex items-center flex-wrap gap-1.5 py-1.5 px-2 my-1 rounded-lg bg-[#0d1424] border border-indigo-500/40 text-xs select-none">
-            {pendingAttachments.map((att) => (
-              <AttachmentChip
-                key={att.id}
-                attachment={att}
-                compact
-                showSize
-                onRemove={() =>
-                  setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
-                }
-              />
-            ))}
-            <button
-              type="button"
-              onClick={() => setPendingAttachments([])}
-              className="text-[10px] text-slate-400 hover:text-rose-300 px-1.5 cursor-pointer"
-            >
-              {t('ai_clear_attachments')}
-            </button>
-          </div>
-        )}
+        <StreamPreInputBanners
+          showDisconnectBanner={session.type !== 'local' && loginPromptStage === 'idle'}
+          disconnectReason={disconnectReason}
+          isReconnecting={isReconnecting}
+          onSwitchToNativeMode={onSwitchToNativeMode}
+          onManualReconnect={handleManualReconnect}
+          pendingAttachments={pendingAttachments}
+          onRemoveAttachment={(id) =>
+            setPendingAttachments((prev) => prev.filter((item) => item.id !== id))
+          }
+          onClearAttachments={() => setPendingAttachments([])}
+        />
 
         {/* Unified Native command line input */}
         {renderCommandLineInput()}
       </div>
 
-      {/* Same-PTY Alt-Screen TUI / Native Interactive Canvas (`CSI ?1049h` or `telnet`/`mysql`/`redis-cli`/manual toggle) */}
-      {unifiedAltScreen.active && !activeInteractiveSession && (
-        <div className="relative flex-1 min-h-0 flex flex-col">
-        <UnifiedAltScreenCanvas
-          key={`${session.id}-${unifiedAltScreen.openId || 0}`}
-          sessionId={session.id}
-          mode={unifiedAltScreen.mode}
-          initialData={unifiedAltScreen.initialData}
-          initialHistory={unifiedAltScreen.mode === 'native' ? nativeCanvasHistorySeed : undefined}
-          isActive={isActive}
-          onMeasuredSize={handleCanvasSizeMeasured}
-          onFinalSnapshot={(text) => {
-            lastCanvasFrameRef.current = text;
-          }}
-          onSwitchToBlocks={
-            replSession && unifiedAltScreen.mode === 'native'
-              ? () => switchReplView('blocks')
-              : undefined
-          }
-          onEnableBlockStream={
-            unifiedAltScreen.mode === 'native' && unifiedAltScreen.allowHookInject
-              ? handleEnableBlockStreamFromCanvas
-              : undefined
-          }
-          enablingBlocks={isEnablingBlocks}
-          onForceFold={
-            (replSession && unifiedAltScreen.mode === 'native') ||
-            (unifiedAltScreen.mode === 'native' &&
-              unifiedAltScreen.allowHookInject &&
-              unifiedOsName === 'Interactive Login SSH')
-              ? undefined
-              : () => {
-                  invoke('unified_pty_leave_native_canvas', { sessionId: session.id }).catch(() => {});
-                  setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
-                  setTimeout(() => {
-                    inputRef.current?.focus({ preventScroll: true });
-                    setIsInputFocused(true);
-                  }, 30);
-                }
-          }
-        />
-        <CanvasAiDock
-          session={session}
-          aiConfig={aiConfig}
-          isAgentActive={isAgentActive}
-          approvalMode={approvalMode}
-          pendingApprovals={blocks.filter(
-            (b) => b && b.type === 'ai_approval' && b.data && b.data.status === 'pending'
-          )}
-          environment={getEnvironmentDescription()}
-          notice={canvasNotice}
-          onDismissNotice={() => setCanvasNotice(null)}
-          onApprove={(blockId, cmd, goal) => handleApproveBlock(blockId, cmd, goal)}
-          onReject={(blockId) => handleCancelBlock(blockId)}
-        />
-        </div>
-      )}
-
-      {/* Full-screen interactive PTY viewport */}
-      {activeInteractiveSession && (
-        <div
-          className="flex-1 min-h-0 relative w-full h-full"
-          style={{
-            backgroundColor: theme.terminal.background || '#0c1220',
-          }}
-        >
-          <InteractiveTerminal
-            id={activeInteractiveSession.id}
-            remoteSession={activeInteractiveSession.remoteSession}
-            command={activeInteractiveSession.command}
-            cwd={activeInteractiveSession.cwd}
-            isActive={isActive}
-            isAgentActive={isAgentActive}
-            aiConfig={aiConfig}
-            parentSessionId={session.id}
-            parentSessionName={session.name || session.host || session.id}
-            environmentLabel={getEnvironmentDescription()}
-            initialHistory={activeInteractiveSession.initialHistory}
-            onPromptChange={(prompt) => setInteractivePromptLabel(prompt)}
-            onRegisterBufferReader={(fn) => {
-              bufferReaderRef.current = fn;
-            }}
-            onExit={handleInteractiveExit}
-          />
-        </div>
-      )}
+      <StreamCanvasOverlay
+        session={session}
+        aiConfig={aiConfig}
+        isActive={isActive}
+        isViewSelected={isViewSelected}
+        isAgentActive={isAgentActive}
+        approvalMode={approvalMode}
+        terminalBackground={theme.terminal.background || '#0c1220'}
+        environmentDescription={getEnvironmentDescription()}
+        unifiedAltScreen={unifiedAltScreen}
+        nativeCanvasHistorySeed={nativeCanvasHistorySeed}
+        hasActiveRepl={Boolean(replSession)}
+        unifiedOsName={unifiedOsName}
+        isEnablingBlocks={isEnablingBlocks}
+        pendingApprovalBlocks={blocks.filter(
+          (b) => b && b.type === 'ai_approval' && b.data && b.data.status === 'pending'
+        )}
+        canvasNotice={canvasNotice}
+        onDismissCanvasNotice={() => setCanvasNotice(null)}
+        onMeasuredCanvasSize={handleCanvasSizeMeasured}
+        onFinalCanvasSnapshot={(text) => {
+          lastCanvasFrameRef.current = text;
+        }}
+        onSwitchReplToBlocks={() => switchReplView('blocks')}
+        onEnableBlockStreamFromCanvas={handleEnableBlockStreamFromCanvas}
+        onForceFoldCanvas={() => {
+          invoke('unified_pty_leave_native_canvas', { sessionId: session.id }).catch(() => {});
+          setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
+          setTimeout(() => {
+            inputRef.current?.focus({ preventScroll: true });
+            setIsInputFocused(true);
+          }, 30);
+        }}
+        onApproveBlock={(blockId, cmd, goal) => handleApproveBlock(blockId, cmd, goal)}
+        onRejectBlock={(blockId) => handleCancelBlock(blockId)}
+        activeInteractiveSession={activeInteractiveSession}
+        onInteractivePromptChange={(prompt) => setInteractivePromptLabel(prompt)}
+        onRegisterBufferReader={(fn) => {
+          bufferReaderRef.current = fn;
+        }}
+        onInteractiveExit={handleInteractiveExit}
+      />
 
       {/* Terminal right-click context menu */}
       {contextMenu && (
@@ -10492,331 +8023,55 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         />
       )}
 
-      {/* Floating Custom Skills Quick Picker Popover */}
-      {skillsPopoverOpen && isAgentActive && (
-        <div
-          ref={skillsPopoverRef}
-          className="absolute bottom-8 right-6 z-50 w-72 rounded-xl bg-[#0d1424]/98 border border-slate-700/90 shadow-2xl p-2 space-y-1 text-xs backdrop-blur-md select-none"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="px-2 py-1 flex items-center justify-between border-b border-slate-800">
-            <span className="font-semibold text-indigo-300 flex items-center gap-1.5">
-              <Zap className="w-3.5 h-3.5 text-amber-400" />
-              <span>{t('ai_skills_tab')}</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => setSkillsPopoverOpen(false)}
-              className="text-slate-400 hover:text-slate-200 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <div className="max-h-52 overflow-y-auto space-y-1 py-0.5">
-            {savedSkills
-              .filter((s) => s.enabled)
-              .map((skill) => {
-                const loc = getLocalizedSkillText(skill, lang);
-                return (
-                <button
-                  key={skill.id}
-                  type="button"
-                  onClick={() => {
-                    setInput((prev) =>
-                      prev.trim()
-                        ? `${skill.slashCommand} ${prev.replace(/^\/[a-zA-Z0-9_-]+\s*/, '')}`
-                        : `${skill.slashCommand} `
-                    );
-                    setSkillsPopoverOpen(false);
-                    setTimeout(() => {
-                      inputRef.current?.focus({ preventScroll: true });
-                      setIsInputFocused(true);
-                    }, 20);
-                  }}
-                  title={loc.description}
-                  className="w-full px-2.5 py-1.5 rounded-lg hover:bg-slate-800/90 text-left flex flex-col gap-0.5 transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center justify-between">
-                    <code className="text-[11px] font-mono text-indigo-300 font-semibold">{skill.slashCommand}</code>
-                    <span className="text-[10px] text-slate-500 uppercase">{skill.scope}</span>
-                  </div>
-                  <span className="text-[11px] text-slate-300 truncate">{loc.name}</span>
-                </button>
-                );
-              })}
-          </div>
-        </div>
-      )}
-
-      {/* Slim bottom status bar (28px) */}
-      <div
-        className="h-7 border-t px-3 flex items-center justify-between text-xs select-none flex-shrink-0 whitespace-nowrap overflow-x-auto overflow-y-hidden custom-scrollbar"
-        style={{
-          backgroundColor: theme.ui.topbarBg,
-          borderColor: theme.ui.borderColor,
-          color: theme.ui.textColor,
+      {/* Floating Custom Skills Quick Picker Popover + Slim bottom status bar (28px) */}
+      <StreamStatusFooter
+        theme={theme}
+        isAgentActive={isAgentActive}
+        isSplitMode={isSplitMode}
+        unifiedNestingDepth={unifiedNestingDepth}
+        unifiedSessionChain={unifiedSessionChain}
+        approvalMode={approvalMode}
+        onSetApprovalMode={handleSetApprovalMode}
+        onClearHistory={handleClearHistory}
+        attachFileInputRef={attachFileInputRef}
+        pendingAttachmentCount={pendingAttachments.length}
+        onAttachFiles={(files) => files.forEach((f) => addFileAsAttachment(f))}
+        kbEnabled={kbEnabled}
+        onToggleKb={() => {
+          const cur = getKbConfig();
+          const next = !kbEnabled;
+          setKbEnabledState(next);
+          saveKbConfig({ ...cur, enabled: next });
         }}
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <button
-            type="button"
-            onClick={handleClearHistory}
-            className="flex items-center gap-1 text-slate-500 hover:text-slate-300 transition-colors cursor-pointer text-[11px] whitespace-nowrap flex-shrink-0"
-            title={t('clear_screen_tip')}
-          >
-            <RotateCcw className="w-2.5 h-2.5" />
-            <span>{t('clear_screen')}</span>
-          </button>
-          {unifiedNestingDepth > 0 && unifiedSessionChain && (
-            <span
-              className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-mono text-[10px] truncate max-w-[320px] select-none ${
-                theme.isLight
-                  ? 'bg-cyan-50 border-cyan-200 text-cyan-700'
-                  : 'bg-cyan-950/60 border-cyan-500/35 text-cyan-300'
-              }`}
-              title={`${t('approval_target_host_tip')}: ${unifiedSessionChain}`}
-            >
-              <Terminal className="w-2.5 h-2.5 flex-shrink-0" />
-              <span className="truncate">{unifiedSessionChain}</span>
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 whitespace-nowrap flex-shrink-0">
-          {/* Approval mode switcher pills */}
-          {isAgentActive && (
-            <div
-              className={`flex items-center rounded border p-0.5 text-[11px] whitespace-nowrap flex-shrink-0 leading-none ${
-                theme.isLight ? 'bg-slate-100 border-indigo-200' : 'bg-slate-900/90 border-indigo-500/30'
-              }`}
-            >
-              <span
-                className={`inline-flex items-center gap-1 pl-1.5 pr-0.5 text-[10px] font-semibold whitespace-nowrap flex-shrink-0 ${
-                  theme.isLight ? 'text-indigo-700' : 'text-indigo-300'
-                }`}
-              >
-                <ShieldCheck className={`w-2.5 h-2.5 ${theme.isLight ? 'text-indigo-600' : 'text-indigo-400'}`} />
-                <span>{t('approval_label')}:</span>
-              </span>
-              <button
-                type="button"
-                onClick={() => handleSetApprovalMode('manual')}
-                className={`px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
-                  approvalMode === 'manual'
-                    ? theme.isLight
-                      ? 'bg-white text-slate-800 font-semibold shadow-xs border border-slate-300'
-                      : 'bg-slate-700 text-slate-100 font-medium shadow-xs'
-                    : theme.isLight
-                    ? 'text-slate-600 hover:text-slate-900'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-                title={t('mode_manual_title')}
-              >
-                {t('approval_manual_short')}
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSetApprovalMode('safe')}
-                className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
-                  approvalMode === 'safe'
-                    ? 'bg-blue-600 text-white font-medium shadow-xs'
-                    : theme.isLight
-                    ? 'text-slate-600 hover:text-blue-600'
-                    : 'text-slate-400 hover:text-blue-300'
-                }`}
-                title={t('mode_safe_title')}
-              >
-                <ShieldCheck className="w-2.5 h-2.5 text-blue-300" />
-                <span>{t('approval_safe_short')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSetApprovalMode('full')}
-                className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
-                  approvalMode === 'full'
-                    ? 'bg-emerald-600 text-white font-medium shadow-xs'
-                    : theme.isLight
-                    ? 'text-slate-600 hover:text-emerald-600'
-                    : 'text-slate-400 hover:text-emerald-300'
-                }`}
-                title={t('mode_full_title')}
-              >
-                <ShieldAlert className="w-2.5 h-2.5 text-emerald-300" />
-                <span>{t('approval_full_short')}</span>
-              </button>
-            </div>
-          )}
-
-          {isAgentActive && (
-            <>
-              <input
-                ref={attachFileInputRef}
-                type="file"
-                multiple
-                accept=".log,.txt,.conf,.cfg,.yaml,.yml,.json,.toml,.ini,.sh,.ps1,.py,.md,.csv,.xml,image/*"
-                onChange={(e) => {
-                  const files = Array.from(e.target.files || []);
-                  files.forEach((f) => addFileAsAttachment(f));
-                  e.target.value = '';
-                }}
-                className="hidden"
-              />
-              <button
-                type="button"
-                onClick={() => attachFileInputRef.current?.click()}
-                className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                  pendingAttachments.length > 0
-                    ? 'bg-indigo-600 text-white border-indigo-500 font-semibold'
-                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-indigo-500/50'
-                }`}
-                title={t('ai_attach_tip')}
-              >
-                <Paperclip className="w-2.5 h-2.5 text-indigo-400" />
-                {!isSplitMode ? (
-                  <span>
-                    {t('ai_attach_btn')}
-                    {pendingAttachments.length > 0 ? ` (${pendingAttachments.length})` : ''}
-                  </span>
-                ) : pendingAttachments.length > 0 ? (
-                  <span>{pendingAttachments.length}</span>
-                ) : null}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const cur = getKbConfig();
-                  const next = !kbEnabled;
-                  setKbEnabledState(next);
-                  saveKbConfig({ ...cur, enabled: next });
-                }}
-                className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                  kbEnabled
-                    ? theme.isLight
-                      ? 'bg-emerald-100 border-emerald-300 text-emerald-900 font-semibold'
-                      : 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
-                    : theme.isLight
-                    ? 'bg-slate-100 border-slate-300 text-slate-600'
-                    : 'bg-slate-900 border-slate-800 text-slate-500'
-                }`}
-                title={`KB · ${t('kb_enable_desc')}`}
-              >
-                <BookOpen className="w-2.5 h-2.5" />
-                {!isSplitMode && <span>KB</span>}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !agentToolsEnabled;
-                  setAgentToolsEnabledState(next);
-                  setAiToolsEnabled(next);
-                }}
-                className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                  agentToolsEnabled
-                    ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
-                    : 'bg-slate-900 border-slate-800 text-slate-500'
-                }`}
-                title={`${t('ai_tools_label')}: ${agentToolsEnabled ? t('status_on') : t('status_off')} · ${t('ai_tools_tip')}`}
-              >
-                <Wrench className="w-2.5 h-2.5" />
-                {!isSplitMode && (
-                  <span>
-                    {t('ai_tools_label')}: {agentToolsEnabled ? t('status_on') : t('status_off')}
-                  </span>
-                )}
-              </button>
-
-              <div className="relative">
-                <button
-                  ref={skillsBtnRef}
-                  type="button"
-                  onClick={() => setSkillsPopoverOpen((prev) => !prev)}
-                  className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                    skillsPopoverOpen
-                      ? 'bg-indigo-600 text-white border-indigo-500'
-                      : 'bg-slate-900 border-slate-800 text-indigo-300 hover:border-indigo-500/50'
-                  }`}
-                  title={`${t('ai_skills_btn')} · ${t('ai_skills_tip')}`}
-                >
-                  <Zap className="w-2.5 h-2.5 text-amber-400" />
-                  {!isSplitMode && <span>{t('ai_skills_btn')}</span>}
-                </button>
-              </div>
-            </>
-          )}
-
-          {isAgentActive && (
-            <button
-              type="button"
-              onClick={() => setAutoReview(!autoReview)}
-              className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                autoReview
-                  ? theme.isLight
-                    ? 'bg-cyan-100 border-cyan-300 text-cyan-900 font-semibold'
-                    : 'bg-cyan-950/60 border-cyan-700/60 text-cyan-300'
-                  : theme.isLight
-                  ? 'bg-slate-100 border-slate-300 text-slate-600'
-                  : 'bg-slate-900 border-slate-800 text-slate-500'
-              }`}
-              title={`${t('review_label')}: ${autoReview ? t('status_on') : t('status_off')} · ${t('auto_review_toggle_tip')}`}
-            >
-              {isSplitMode && <Sparkles className="w-2.5 h-2.5" />}
-              {!isSplitMode && (
-                <span>
-                  {t('review_label')}: {autoReview ? t('status_on') : t('status_off')}
-                </span>
-              )}
-            </button>
-          )}
-
-          {isAgentActive && (
-            <span
-              className={`w-px h-3 mx-0.5 flex-shrink-0 ${
-                theme.isLight ? 'bg-slate-300' : 'bg-slate-800'
-              }`}
-            />
-          )}
-
-          {(() => {
-            const base = (aiConfig.baseUrl || '').trim();
-            const isLocalKeyless =
-              /(?:localhost|127\.0\.0\.1|0\.0\.0\.0|::1)(?::\d+)?/i.test(base) ||
-              /11434/.test(base);
-            const isAiConfigured = Boolean(
-              aiConfig.enabled &&
-                base.length > 0 &&
-                (aiConfig.model || '').trim().length > 0 &&
-                ((aiConfig.apiKey || '').trim().length > 0 || isLocalKeyless)
-            );
-            const dotClass = !aiConfig.enabled
-              ? 'bg-slate-500'
-              : isAiConfigured
-              ? 'bg-emerald-500'
-              : 'bg-amber-400';
-            const label = !aiConfig.enabled
-              ? t('ai_status_disabled')
-              : isAiConfigured
-              ? t('ai_status_ready')
-              : t('ai_status_unconfigured');
-            return (
-              <button
-                type="button"
-                onClick={onOpenSettings}
-                className={`flex items-center gap-1 transition-colors cursor-pointer text-[10px] whitespace-nowrap flex-shrink-0 ml-0.5 ${
-                  aiConfig.enabled && !isAiConfigured
-                    ? 'text-amber-300/90 hover:text-amber-200'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-                title={t('ai_settings_status_tip')}
-              >
-                <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
-                <span>{label}</span>
-              </button>
-            );
-          })()}
-        </div>
-      </div>
+        agentToolsEnabled={agentToolsEnabled}
+        onToggleAgentTools={() => {
+          const next = !agentToolsEnabled;
+          setAgentToolsEnabledState(next);
+          setAiToolsEnabled(next);
+        }}
+        savedSkills={savedSkills}
+        skillsPopoverOpen={skillsPopoverOpen}
+        skillsPopoverRef={skillsPopoverRef}
+        skillsBtnRef={skillsBtnRef}
+        onToggleSkillsPopover={() => setSkillsPopoverOpen((prev) => !prev)}
+        onCloseSkillsPopover={() => setSkillsPopoverOpen(false)}
+        onPickSkill={(slashCommand) => {
+          setInput((prev) =>
+            prev.trim()
+              ? `${slashCommand} ${prev.replace(/^\/[a-zA-Z0-9_-]+\s*/, '')}`
+              : `${slashCommand} `
+          );
+          setSkillsPopoverOpen(false);
+          setTimeout(() => {
+            inputRef.current?.focus({ preventScroll: true });
+            setIsInputFocused(true);
+          }, 20);
+        }}
+        autoReview={autoReview}
+        onToggleAutoReview={() => setAutoReview(!autoReview)}
+        aiConfig={aiConfig}
+        onOpenSettings={onOpenSettings}
+      />
     </div>
   );
 };

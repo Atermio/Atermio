@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   X,
@@ -202,14 +202,17 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     [activeTab]
   );
 
-  const loadSshConfig = async (customPathOverride?: string) => {
+  const sshCustomPathRef = useRef(sshSettings.customPath);
+  sshCustomPathRef.current = sshSettings.customPath;
+
+  const loadSshConfig = useCallback(async (customPathOverride?: string) => {
     setSshLoading(true);
     setSshError('');
     try {
       const defPath = await invoke<string>('get_default_ssh_config_path');
       setDefaultSshPath(defPath);
       const pathArg =
-        customPathOverride !== undefined ? customPathOverride : sshSettings.customPath;
+        customPathOverride !== undefined ? customPathOverride : sshCustomPathRef.current;
       const res = await invoke<SshConfigParseResult>('parse_ssh_config_hosts', {
         customPath: pathArg.trim() ? pathArg.trim() : null,
       });
@@ -222,16 +225,17 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     } finally {
       setSshLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
-    setSshSettings(getSshConfigSyncSettings());
+    const freshSettings = getSshConfigSyncSettings();
+    setSshSettings(freshSettings);
     setSshMessage('');
     setThirdPartyError('');
     setThirdPartySuccess('');
-    loadSshConfig();
-  }, [isOpen]);
+    loadSshConfig(freshSettings.customPath);
+  }, [isOpen, loadSshConfig]);
 
   // Reset third-party preview when switching client source tabs
   const handleSelectTab = (tab: ImportTabId) => {

@@ -107,6 +107,7 @@ export const DeployRunnerDrawer: React.FC<DeployRunnerDrawerProps> = ({
     proxy_command: s.proxyCommand || null,
     remote_command: s.remoteCommand || null,
     ssh_algorithms: s.sshAlgorithms || 'legacy',
+    encoding: s.encoding || null,
   });
 
   const renderCommand = (template: string) => {

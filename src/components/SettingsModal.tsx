@@ -87,6 +87,23 @@ import {
   setModernProgressBarEnabled,
 } from '../utils/terminalProgressBar';
 import {
+  SshHostKeyPolicy,
+  getPortablePreferencesFilePath,
+  getSshHostKeyPolicy,
+  reloadPreferencesFromDiskMirror,
+  setSshHostKeyPolicy,
+  schedulePreferencesMirrorSync,
+  syncPreferencesToDiskMirrorNow,
+} from '../utils/preferencesSync';
+import {
+  DataStorageInfo,
+  getDataStorageInfo,
+  pickCustomDataDirectory,
+  reloadSessionsFromDiskMirror,
+  setCustomDataDirectory,
+  syncSessionsToDiskMirrorNow,
+} from '../utils/sessionStorage';
+import {
   AiProviderProfile,
   getSavedProviderProfiles,
   saveAllProviderProfiles,
@@ -140,6 +157,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [rightClickAction, setRightClickAction] = useState<'smart' | 'paste' | 'menu'>('smart');
   const [closeToTray, setCloseToTray] = useState<boolean>(true);
   const [modernProgressBar, setModernProgressBarState] = useState<boolean>(true);
+  const [sshHostKeyPolicy, setSshHostKeyPolicyState] = useState<SshHostKeyPolicy>('accept-new');
+  const [prefsMirrorPath, setPrefsMirrorPath] = useState<string>('');
+  const [prefsMirrorNotice, setPrefsMirrorNotice] = useState<string>('');
+  const [dataStorageInfo, setDataStorageInfo] = useState<DataStorageInfo | null>(null);
+  const [dataDirInput, setDataDirInput] = useState<string>('');
+  const [dataStorageBusy, setDataStorageBusy] = useState<boolean>(false);
+  const [dataStorageNotice, setDataStorageNotice] = useState<string>('');
+  const [dataStorageError, setDataStorageError] = useState<string>('');
+  const [pendingExistingDirChoice, setPendingExistingDirChoice] = useState<DataStorageInfo | null>(null);
 
   // Session logging configuration state
   const [autoLog, setAutoLogState] = useState<boolean>(true);
@@ -339,6 +365,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
       setCloseToTray(savedCloseToTray === null ? true : savedCloseToTray !== 'false');
       setModernProgressBarState(isModernProgressBarEnabled());
+      setSshHostKeyPolicyState(getSshHostKeyPolicy());
+      setPrefsMirrorNotice('');
+      setDataStorageNotice('');
+      setDataStorageError('');
+      setPendingExistingDirChoice(null);
+      getDataStorageInfo()
+        .then((info) => {
+          if (info) {
+            setDataStorageInfo(info);
+            setDataDirInput(info.activeDir);
+            if (info.preferencesFilePath) {
+              setPrefsMirrorPath(info.preferencesFilePath);
+            }
+          }
+        })
+        .catch(() => {});
+      getPortablePreferencesFilePath()
+        .then((p) => {
+          if (p) setPrefsMirrorPath(p);
+        })
+        .catch(() => {});
       invoke<boolean>('get_close_to_tray')
         .then((val) => setCloseToTray(Boolean(val)))
         .catch(() => {});
@@ -685,12 +732,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     localStorage.setItem('aiterminal_right_click_action', rightClickAction);
     localStorage.setItem('aiterminal_close_to_tray', closeToTray ? 'true' : 'false');
     setModernProgressBarEnabled(modernProgressBar);
+    setSshHostKeyPolicy(sshHostKeyPolicy);
     invoke('set_close_to_tray', { enabled: closeToTray }).catch(() => {});
     setAutoLogEnabled(autoLog);
     setAutoLogAiEnabled(autoLogAi);
     setCustomLogDir(logDir);
     setPrivacyMaskingEnabled(privacyMasking);
     setAiToolsEnabled(toolsEnabled);
+    schedulePreferencesMirrorSync();
     saveAiSkills(skills);
     saveKbConfig(kbConfig);
     saveMcpServers(mcpServers);
@@ -876,6 +925,89 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleResetLogDir = () => {
     setLogDirState('');
+  };
+
+  const applyCustomDataDirTarget = async (nextDir: string | null) => {
+    setDataStorageBusy(true);
+    setDataStorageError('');
+    setDataStorageNotice('');
+    setPendingExistingDirChoice(null);
+    try {
+      const info = await setCustomDataDirectory(nextDir);
+      setDataStorageInfo(info);
+      setDataDirInput(info.activeDir);
+      if (info.preferencesFilePath) {
+        setPrefsMirrorPath(info.preferencesFilePath);
+      }
+      if (nextDir && info.hasSessionsFile) {
+        setPendingExistingDirChoice(info);
+      } else {
+        await Promise.all([syncSessionsToDiskMirrorNow(), syncPreferencesToDiskMirrorNow()]);
+        const refreshed = await getDataStorageInfo();
+        if (refreshed) {
+          setDataStorageInfo(refreshed);
+          setDataDirInput(refreshed.activeDir);
+          if (refreshed.preferencesFilePath) {
+            setPrefsMirrorPath(refreshed.preferencesFilePath);
+          }
+        }
+        setDataStorageNotice(nextDir ? t('data_storage_updated_msg') : t('data_storage_reset_msg'));
+      }
+    } catch (err: unknown) {
+      setDataStorageError(typeof err === 'string' ? err : (err as Error)?.message || String(err));
+    } finally {
+      setDataStorageBusy(false);
+    }
+  };
+
+  const handlePickDataStorageDir = async () => {
+    const picked = await pickCustomDataDirectory(t('data_storage_picker_title'));
+    if (picked) {
+      await applyCustomDataDirTarget(picked);
+    }
+  };
+
+  const handleLoadExistingFromDataDir = async () => {
+    setDataStorageBusy(true);
+    setDataStorageError('');
+    try {
+      await reloadSessionsFromDiskMirror();
+      if (pendingExistingDirChoice?.hasPreferencesFile) {
+        const prefRes = await reloadPreferencesFromDiskMirror();
+        if (prefRes === 'applied') {
+          setSshHostKeyPolicyState(getSshHostKeyPolicy());
+          setModernProgressBarState(isModernProgressBarEnabled());
+        }
+      }
+      setPendingExistingDirChoice(null);
+      setDataStorageNotice(t('data_storage_loaded_msg'));
+    } catch (err: unknown) {
+      setDataStorageError(typeof err === 'string' ? err : (err as Error)?.message || String(err));
+    } finally {
+      setDataStorageBusy(false);
+    }
+  };
+
+  const handleOverwriteExistingInDataDir = async () => {
+    setDataStorageBusy(true);
+    setDataStorageError('');
+    try {
+      await Promise.all([syncSessionsToDiskMirrorNow(), syncPreferencesToDiskMirrorNow()]);
+      setPendingExistingDirChoice(null);
+      setDataStorageNotice(t('data_storage_overwritten_msg'));
+    } catch (err: unknown) {
+      setDataStorageError(typeof err === 'string' ? err : (err as Error)?.message || String(err));
+    } finally {
+      setDataStorageBusy(false);
+    }
+  };
+
+  const handleOpenDataStorageDir = () => {
+    const target = dataStorageInfo?.activeDir || dataDirInput.trim();
+    if (!target) return;
+    invoke('open_path_in_os', { path: target }).catch((err) =>
+      console.warn('Failed opening session storage directory:', err)
+    );
   };
 
   return (
@@ -2589,6 +2721,78 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* SSH Host Key Verification Policy (TOFU / Strict / Compatibility) */}
+              <div className="border border-slate-800 rounded-lg p-3 bg-slate-950/40">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-1">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{t('ssh_host_key_policy_title')}</span>
+                </div>
+                <p className="text-[10px] text-slate-400 mb-2 leading-relaxed">
+                  {t('ssh_host_key_policy_desc')}
+                </p>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSshHostKeyPolicyState('accept-new')}
+                    className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                      sshHostKeyPolicy === 'accept-new'
+                        ? 'bg-emerald-600/20 border-emerald-500/60 text-emerald-200 shadow-xs'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-slate-200 flex items-center justify-between gap-1">
+                      <span>{t('ssh_host_key_accept_new')}</span>
+                      {sshHostKeyPolicy === 'accept-new' && (
+                        <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      )}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-1 leading-normal">
+                      {t('ssh_host_key_accept_new_desc')}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSshHostKeyPolicyState('yes')}
+                    className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                      sshHostKeyPolicy === 'yes'
+                        ? 'bg-indigo-600/20 border-indigo-500/60 text-indigo-200 shadow-xs'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-slate-200 flex items-center justify-between gap-1">
+                      <span>{t('ssh_host_key_yes')}</span>
+                      {sshHostKeyPolicy === 'yes' && (
+                        <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      )}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-1 leading-normal">
+                      {t('ssh_host_key_yes_desc')}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSshHostKeyPolicyState('no')}
+                    className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                      sshHostKeyPolicy === 'no'
+                        ? 'bg-amber-600/20 border-amber-500/60 text-amber-200 shadow-xs'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-slate-200 flex items-center justify-between gap-1">
+                      <span>{t('ssh_host_key_no')}</span>
+                      {sshHostKeyPolicy === 'no' && (
+                        <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      )}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-1 leading-normal">
+                      {t('ssh_host_key_no_desc')}
+                    </div>
+                  </button>
+                </div>
+              </div>
+
               {/* Modern graphical progress bar toggle card */}
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2">
                 <div className="flex items-center justify-between gap-3">
@@ -2784,7 +2988,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('lang_switch')}</span>
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    {lang === 'zh-CN' ? '采用纯中文或纯英文本地化文案，杜绝中英夹杂与生硬翻译' : 'Pure localized UI without mixed or raw translations'}
+                    {t('settings_lang_desc')}
                   </p>
                 </div>
 
@@ -2802,7 +3006,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="text-xs font-bold text-slate-200">简体中文 (zh-CN)</span>
                       {lang === 'zh-CN' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
                     </div>
-                    <p className="text-[10px] text-slate-400 mt-1">{lang === 'zh-CN' ? '纯中文界面与原生操作指引' : 'Simplified Chinese Interface'}</p>
+                    <p className="text-[10px] text-slate-400 mt-1">{t('settings_lang_zh_desc')}</p>
                   </button>
 
                   <button
@@ -2818,7 +3022,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="text-xs font-bold text-slate-200">English (en-US)</span>
                       {lang === 'en-US' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
                     </div>
-                    <p className="text-[10px] text-slate-400 mt-1">Pure English UI and hints</p>
+                    <p className="text-[10px] text-slate-400 mt-1">{t('settings_lang_en_desc')}</p>
                   </button>
                 </div>
               </div>
@@ -2831,7 +3035,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('theme_switch')}</span>
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    {lang === 'zh-CN' ? '内置 7 款精选专业终端主题，主窗体与全屏 TUI 终端色彩无缝同步' : '7 curated themes with synchronized window and terminal colors'}
+                    {t('settings_theme_desc')}
                   </p>
                 </div>
 
@@ -2893,18 +3097,200 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* ==================== Tab 6: Backup & Credentials ==================== */}
           {activeTab === 'backup' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
-              {/* Session persistent storage location */}
-              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2">
-                <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                  <FolderOpen className="w-4 h-4 text-emerald-400" />
-                  <span>{t('data_storage_path_title')}</span>
+              {/* Session persistent storage location (customizable directory for sessions.json + preferences.json) */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                    <FolderOpen className="w-4 h-4 text-emerald-400" />
+                    <span>{t('data_storage_path_title')}</span>
+                  </div>
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${
+                      dataStorageInfo?.isCustom
+                        ? 'bg-indigo-950/70 text-indigo-300 border-indigo-500/40'
+                        : 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
+                    }`}
+                  >
+                    {dataStorageInfo?.isCustom
+                      ? t('data_storage_badge_custom')
+                      : t('data_storage_badge_default')}
+                  </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
                   {t('data_storage_path_desc')}
                 </p>
-                <div className="p-2.5 bg-slate-900/90 rounded border border-slate-800 text-[11px] font-mono text-emerald-300 break-all select-all">
-                  %LOCALAPPDATA%\aiterminal\EBWebView\Default\Local Storage\leveldb\
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={dataDirInput}
+                    onChange={(e) => setDataDirInput(e.target.value)}
+                    placeholder={dataStorageInfo?.defaultDir || '%APPDATA%\\com.baiyong.aiterminal'}
+                    className="flex-1 px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-[11px] font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={dataStorageBusy}
+                    onClick={handlePickDataStorageDir}
+                    className="px-3 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-50 text-emerald-300 border border-emerald-500/40 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    {dataStorageBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FolderOpen className="w-3.5 h-3.5" />
+                    )}
+                    <span>{t('data_storage_change_btn')}</span>
+                  </button>
                 </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={dataStorageBusy}
+                      onClick={handleOpenDataStorageDir}
+                      className="text-xs text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>{t('data_storage_open_btn')}</span>
+                    </button>
+                    {dataDirInput.trim() &&
+                      dataDirInput.trim() !== (dataStorageInfo?.activeDir || '').trim() && (
+                        <button
+                          type="button"
+                          disabled={dataStorageBusy}
+                          onClick={() => applyCustomDataDirTarget(dataDirInput.trim())}
+                          className="px-2.5 py-1 rounded-md bg-indigo-600/25 hover:bg-indigo-600/35 text-indigo-200 border border-indigo-500/40 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          <Check className="w-3 h-3" />
+                          <span>{t('data_storage_apply_btn')}</span>
+                        </button>
+                      )}
+                  </div>
+                  {dataStorageInfo?.isCustom && (
+                    <button
+                      type="button"
+                      disabled={dataStorageBusy}
+                      onClick={() => applyCustomDataDirTarget(null)}
+                      className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>{t('data_storage_reset_btn')}</span>
+                    </button>
+                  )}
+                </div>
+
+                {pendingExistingDirChoice && (
+                  <div className="p-3 rounded-lg border border-amber-500/40 bg-amber-950/30 space-y-2">
+                    <div className="text-[11px] text-amber-200 flex items-start gap-1.5 leading-relaxed">
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                      <span>{t('data_storage_existing_banner')}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={dataStorageBusy}
+                        onClick={handleLoadExistingFromDataDir}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                      >
+                        {t('data_storage_load_existing_btn')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={dataStorageBusy}
+                        onClick={handleOverwriteExistingInDataDir}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/40 text-[11px] font-medium transition-colors cursor-pointer"
+                      >
+                        {t('data_storage_overwrite_existing_btn')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {dataStorageNotice && (
+                  <div className="text-[11px] text-emerald-300 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>{dataStorageNotice}</span>
+                  </div>
+                )}
+                {dataStorageError && (
+                  <div className="text-[11px] text-rose-400 flex items-center gap-1.5 break-all">
+                    <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                    <span>{dataStorageError}</span>
+                  </div>
+                )}
+                <p className="text-[10px] text-slate-500 leading-relaxed">
+                  {t('data_storage_vault_note')}
+                </p>
+              </div>
+
+              {/* Readable portable preferences mirror (preferences.json) */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2.5">
+                <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-sky-400" />
+                  <span>{t('prefs_mirror_title')}</span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  {t('prefs_mirror_desc')}
+                </p>
+                <div className="p-2.5 bg-slate-900/90 rounded border border-slate-800 text-[11px] font-mono text-sky-300 break-all select-all">
+                  {prefsMirrorPath || '%APPDATA%\\com.baiyong.aiterminal\\preferences.json'}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const target = prefsMirrorPath || (await syncPreferencesToDiskMirrorNow()) || '';
+                      if (target) {
+                        setPrefsMirrorPath(target);
+                        invoke('open_path_in_os', { path: target }).catch((err) =>
+                          console.warn('Failed opening preferences.json location:', err)
+                        );
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-sky-400" />
+                    <span>{t('prefs_mirror_open_btn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const saved = await syncPreferencesToDiskMirrorNow();
+                      if (saved) {
+                        setPrefsMirrorPath(saved);
+                        setPrefsMirrorNotice(t('prefs_mirror_synced_msg'));
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{t('prefs_mirror_sync_btn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await reloadPreferencesFromDiskMirror();
+                      if (res === 'applied') {
+                        setSshHostKeyPolicyState(getSshHostKeyPolicy());
+                        setModernProgressBarState(isModernProgressBarEnabled());
+                        setPrefsMirrorNotice(t('prefs_mirror_reloaded_msg'));
+                      } else {
+                        setPrefsMirrorNotice(t('prefs_mirror_not_found_msg'));
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>{t('prefs_mirror_reload_btn')}</span>
+                  </button>
+                </div>
+                {prefsMirrorNotice && (
+                  <div className="text-[11px] text-emerald-300 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>{prefsMirrorNotice}</span>
+                  </div>
+                )}
               </div>
 
               <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
@@ -2914,9 +3300,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('backup_title')}</span>
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    {lang === 'zh-CN'
-                      ? (lang === 'zh-CN' ? '会话配置包含服务器 IP、SSH 账号密码及认证私钥。系统提供高强度 AES-256-GCM + PBKDF2 加密保护，严防凭据外泄。' : 'Session configs contain host IPs, passwords, and private keys. AES-256-GCM + PBKDF2 encryption protects against data leakage.')
-                      : 'Session configurations include hosts, SSH credentials, and private keys. High-strength AES-256-GCM + PBKDF2 encryption is supported.'}
+                    {t('backup_card_desc')}
                   </p>
                 </div>
 
@@ -2956,11 +3340,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="p-3.5 rounded-lg border border-slate-800 bg-slate-950/40 text-[11px] text-slate-400 space-y-2">
-                <div className="font-semibold text-slate-300">{lang === 'zh-CN' ? '安全设计说明：' : 'Security Architecture:'}</div>
+                <div className="font-semibold text-slate-300">{t('backup_sec_title')}</div>
                 <ul className="list-disc list-inside space-y-1 text-slate-400">
-                  <li><strong>{lang === 'zh-CN' ? '加密导出：' : 'Encrypted Export: '}</strong>{lang === 'zh-CN' ? '使用主密码作为密钥派生源，经 100,000 次 PBKDF2 迭代派生密钥，以 AES-256-GCM 封装输出。' : 'Derives key from master password via 100,000 PBKDF2 iterations and encrypts using AES-256-GCM.'}</li>
-                  <li><strong>{lang === 'zh-CN' ? '明文导出：' : 'Plain Export: '}</strong>{lang === 'zh-CN' ? '适合在纯本地隔离环境内批量阅读、审查或通过脚本生成配置。' : 'Suitable for offline isolated environments or automation scripts.'}</li>
-                  <li><strong>{lang === 'zh-CN' ? '导入还原：' : 'Import: '}</strong>{lang === 'zh-CN' ? '支持增量合并或全量覆盖已有会话配置。' : 'Supports merge or full overwrite modes.'}</li>
+                  <li><strong>{t('backup_sec_enc_label')}</strong>{t('backup_sec_enc_desc')}</li>
+                  <li><strong>{t('backup_sec_plain_label')}</strong>{t('backup_sec_plain_desc')}</li>
+                  <li><strong>{t('backup_sec_import_label')}</strong>{t('backup_sec_import_desc')}</li>
                 </ul>
               </div>
             </div>
@@ -2976,9 +3360,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>{t('check_update')}</span>
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    {lang === 'zh-CN'
-                      ? (lang === 'zh-CN' ? '预先实现程序在线升级更新的能力。支持配置自定义升级服务器端点，在发布新版本时即刻获得新特性与安全补丁。' : 'Software online updates. Supports custom endpoints to receive updates and security patches.')
-                      : 'Built-in software update system. Supports custom update server endpoints to retrieve latest features and patches.'}
+                    {t('settings_updater_desc')}
                   </p>
                 </div>
 
@@ -2989,7 +3371,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
                   >
                     <ArrowUpCircle className="w-4 h-4" />
-                    <span>{lang === 'zh-CN' ? '立即检查新版本' : 'Check for Updates Now'}</span>
+                    <span>{t('settings_updater_check_now')}</span>
                   </button>
                 </div>
               </div>
@@ -3016,7 +3398,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               ) : (
                 <div className="text-[11px] text-slate-500 font-mono">
-                  AITerminal v0.1.0 · {lang === 'zh-CN' ? '设置实时生效' : 'Settings take effect immediately'}
+                  AITerminal v0.1.0 · {t('settings_live_effect_note')}
                 </div>
               )}
 

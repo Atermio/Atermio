@@ -1,10 +1,16 @@
-import React, { useState, useCallback, useMemo, useEffect } from 'react';
-import { Copy, Check, ChevronDown, ChevronRight, WrapText } from 'lucide-react';
+import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
+import { Copy, Check, ChevronDown, ChevronRight, WrapText, Table2, Sparkles } from 'lucide-react';
 import {
   detectTabularOutput,
   renderTerminalColorizedOutput,
   stripTerminalEscapes,
 } from '../utils/terminalColorizer';
+import {
+  parseStructuredCommandOutput,
+  getStructuredCardPreference,
+  setStructuredCardPreference,
+} from '../utils/structuredOutput';
+import { StructuredOutputCard } from './StructuredOutputCard';
 import {
   isModernProgressBarEnabled,
   TERMINAL_PREFS_UPDATED_EVENT,
@@ -20,9 +26,17 @@ interface TerminalFlowBlockProps {
   executionTimeMs?: number;
   className?: string;
   promptPrefix?: string;
+  /** Stable block ID used with `onToggleCollapseById` so `React.memo` avoids inline closures */
+  blockId?: string;
   /** Controlled collapsed state from parent (enables right-click Collapse/Expand All) */
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
+  onToggleCollapseById?: (blockId: string) => void;
+  /** Stable block-ID callback triggering one-click AI diagnostic analysis on this output block */
+  onAnalyzeBlockById?: (blockId: string) => void;
+  /** Stable callbacks allowing interactive structured cards to run read-only diagnostics or prefill commands */
+  onRunCommand?: (cmd: string) => void;
+  onFillCommand?: (cmd: string) => void;
   /**
    * Line wrapping policy: 'wrap' soft-wraps long lines, 'nowrap' keeps column alignment with
    * horizontal scrolling, 'auto' (default) picks nowrap for tabular output.
@@ -38,14 +52,21 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
   executionTimeMs,
   className = '',
   promptPrefix,
+  blockId,
   isCollapsed: controlledCollapsed,
   onToggleCollapse,
+  onToggleCollapseById,
+  onAnalyzeBlockById,
+  onRunCommand,
+  onFillCommand,
   wrapMode = 'auto',
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
   const [copied, setCopied] = useState(false);
   const [uncontrolledCollapsed, setUncontrolledCollapsed] = useState(false);
+  const [viewAsCard, setViewAsCard] = useState(false);
+  const userToggledCardRef = useRef(false);
   const [modernProgressBars, setModernProgressBars] = useState<boolean>(() =>
     isModernProgressBarEnabled()
   );
@@ -59,12 +80,14 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
   const isCollapsed =
     controlledCollapsed !== undefined ? controlledCollapsed : uncontrolledCollapsed;
   const toggleCollapse = useCallback(() => {
-    if (onToggleCollapse) {
+    if (onToggleCollapseById && blockId) {
+      onToggleCollapseById(blockId);
+    } else if (onToggleCollapse) {
       onToggleCollapse();
     } else {
       setUncontrolledCollapsed((prev) => !prev);
     }
-  }, [onToggleCollapse]);
+  }, [onToggleCollapseById, blockId, onToggleCollapse]);
 
   const { lineCount, firstLinePreview } = useMemo(() => {
     if (!output) return { lineCount: 0, firstLinePreview: '' };
@@ -107,9 +130,35 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
     [effectiveWrapMode]
   );
 
+  const structuredData = useMemo(
+    () => (status !== 'running' && !isCollapsed ? parseStructuredCommandOutput(command, output) : null),
+    [status, isCollapsed, command, output]
+  );
+
+  // Restore saved card/raw preference automatically once structured output becomes available
+  const structuredKind = structuredData?.kind ?? null;
+  useEffect(() => {
+    if (structuredKind && !userToggledCardRef.current) {
+      setViewAsCard(getStructuredCardPreference(structuredKind) === 'card');
+    }
+  }, [structuredKind]);
+
+  const handleSetCardMode = useCallback(
+    (nextCardMode: boolean) => {
+      userToggledCardRef.current = true;
+      setViewAsCard(nextCardMode);
+      if (structuredKind) {
+        setStructuredCardPreference(structuredKind, nextCardMode ? 'card' : 'raw');
+      }
+    },
+    [structuredKind]
+  );
+
+  const isCardRendered = Boolean(!isCollapsed && viewAsCard && structuredData);
+
   const renderedOutput = useMemo(
     () =>
-      isCollapsed
+      isCollapsed || isCardRendered
         ? null
         : renderTerminalColorizedOutput(
             output,
@@ -120,7 +169,7 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
             modernProgressBars,
             effectiveWrapMode
           ),
-    [isCollapsed, output, isSwitch, promptPrefix, command, theme, modernProgressBars, effectiveWrapMode]
+    [isCollapsed, isCardRendered, output, isSwitch, promptPrefix, command, theme, modernProgressBars, effectiveWrapMode]
   );
 
   const handleCopy = useCallback(async (e: React.MouseEvent) => {
@@ -138,74 +187,127 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
 
   return (
     <div className={`group/flowblock relative my-0.5 w-full bg-transparent border-none ${className}`}>
-      {/* Floating top action bar on hover */}
-      <div
-        className={`absolute top-0 right-2 z-10 flex items-center gap-1 opacity-0 group-hover/flowblock:opacity-100 transition-opacity backdrop-blur-sm border rounded-md px-1.5 py-0.5 shadow-md pointer-events-auto ${
-          theme.isLight
-            ? 'bg-white/95 border-slate-300/90'
-            : 'bg-slate-900/90 border-slate-800/80'
-        }`}
-      >
-        {executionTimeMs !== undefined && executionTimeMs > 0 && (
-          <span className="text-[10px] text-slate-500 font-mono px-1 py-0.2">
-            {executionTimeMs}ms
-          </span>
-        )}
-        <button
-          type="button"
-          onClick={handleCopy}
-          title={copied ? t('copied') : t('copy')}
-          className={`p-1 rounded transition-colors cursor-pointer ${
+      {/* Floating top action bar — strictly hidden until hovered, and omitted in Card View so it never covers card header controls */}
+      {!isCardRendered && (
+        <div
+          className={`absolute top-0 right-2 z-10 flex items-center gap-1 opacity-0 pointer-events-none group-hover/flowblock:opacity-100 group-hover/flowblock:pointer-events-auto transition-opacity backdrop-blur-sm border rounded-md px-1.5 py-0.5 shadow-md ${
             theme.isLight
-              ? 'hover:bg-slate-100 text-slate-500 hover:text-slate-900'
-              : 'hover:bg-slate-800 text-slate-400 hover:text-white'
+              ? 'bg-white/95 border-slate-300/90'
+              : 'bg-slate-900/90 border-slate-800/80'
           }`}
         >
-          {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-        </button>
-        {lineCount > 0 && !isCollapsed && (
+          {executionTimeMs !== undefined && executionTimeMs > 0 && (
+            <span className="text-[10px] text-slate-500 font-mono px-1 py-0.2">
+              {executionTimeMs}ms
+            </span>
+          )}
+          {structuredData && !isCollapsed && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleSetCardMode(true);
+              }}
+              title={t('structured_card_toggle_card')}
+              className={`p-1 rounded transition-colors cursor-pointer ${
+                theme.isLight
+                  ? 'hover:bg-slate-100 text-indigo-600'
+                  : 'hover:bg-slate-800 text-cyan-400 hover:text-cyan-300'
+              }`}
+            >
+              <Table2 className="w-3 h-3" />
+            </button>
+          )}
+          {onAnalyzeBlockById && blockId && status !== 'running' && lineCount > 0 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAnalyzeBlockById(blockId);
+              }}
+              title={t('terminal_analyze_block_ai')}
+              className={`p-1 rounded transition-colors cursor-pointer ${
+                theme.isLight
+                  ? 'hover:bg-indigo-50 text-indigo-600 hover:text-indigo-700'
+                  : 'hover:bg-indigo-500/20 text-indigo-400 hover:text-cyan-300'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+            </button>
+          )}
           <button
             type="button"
-            onClick={toggleWrapMode}
-            title={effectiveWrapMode === 'wrap' ? t('terminal_no_wrap_lines') : t('terminal_wrap_lines')}
-            aria-pressed={effectiveWrapMode === 'wrap'}
-            className={`p-1 rounded transition-colors cursor-pointer ${
-              effectiveWrapMode === 'wrap'
-                ? theme.isLight
-                  ? 'text-indigo-600 hover:bg-slate-100'
-                  : 'text-indigo-400 hover:bg-slate-800'
-                : theme.isLight
-                  ? 'hover:bg-slate-100 text-slate-500 hover:text-slate-900'
-                  : 'hover:bg-slate-800 text-slate-400 hover:text-white'
-            }`}
-          >
-            <WrapText className="w-3 h-3" />
-          </button>
-        )}
-        {canCollapse && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleCollapse();
-            }}
-            title={isCollapsed ? t('terminal_expand_output') : t('terminal_collapse_output')}
+            onClick={handleCopy}
+            title={copied ? t('copied') : t('copy')}
             className={`p-1 rounded transition-colors cursor-pointer ${
               theme.isLight
                 ? 'hover:bg-slate-100 text-slate-500 hover:text-slate-900'
                 : 'hover:bg-slate-800 text-slate-400 hover:text-white'
             }`}
           >
-            {isCollapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+            {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
           </button>
-        )}
-      </div>
+          {lineCount > 0 && !isCollapsed && (
+            <button
+              type="button"
+              onClick={toggleWrapMode}
+              title={effectiveWrapMode === 'wrap' ? t('terminal_no_wrap_lines') : t('terminal_wrap_lines')}
+              aria-pressed={effectiveWrapMode === 'wrap'}
+              className={`p-1 rounded transition-colors cursor-pointer ${
+                effectiveWrapMode === 'wrap'
+                  ? theme.isLight
+                    ? 'text-indigo-600 hover:bg-slate-100'
+                    : 'text-indigo-400 hover:bg-slate-800'
+                  : theme.isLight
+                    ? 'hover:bg-slate-100 text-slate-500 hover:text-slate-900'
+                    : 'hover:bg-slate-800 text-slate-400 hover:text-white'
+              }`}
+            >
+              <WrapText className="w-3 h-3" />
+            </button>
+          )}
+          {canCollapse && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleCollapse();
+              }}
+              title={isCollapsed ? t('terminal_expand_output') : t('terminal_collapse_output')}
+              className={`p-1 rounded transition-colors cursor-pointer ${
+                theme.isLight
+                  ? 'hover:bg-slate-100 text-slate-500 hover:text-slate-900'
+                  : 'hover:bg-slate-800 text-slate-400 hover:text-white'
+              }`}
+            >
+              {isCollapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Terminal View Container - Seamless with terminal flow, 100% selectable across blocks */}
       {!isCollapsed ? (
-        <div className="w-full select-text">
-          {renderedOutput}
-        </div>
+        isCardRendered && structuredData ? (
+          <StructuredOutputCard
+            data={structuredData}
+            command={command}
+            executionTimeMs={executionTimeMs}
+            onSwitchToRaw={() => handleSetCardMode(false)}
+            onAnalyzeBlock={
+              onAnalyzeBlockById && blockId && status !== 'running'
+                ? () => onAnalyzeBlockById(blockId)
+                : undefined
+            }
+            onToggleCollapse={canCollapse ? toggleCollapse : undefined}
+            onRunCommand={onRunCommand}
+            onFillCommand={onFillCommand}
+          />
+        ) : (
+          <div className="w-full select-text">
+            {renderedOutput}
+          </div>
+        )
       ) : (
         <button
           type="button"

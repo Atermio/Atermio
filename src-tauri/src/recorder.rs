@@ -625,7 +625,9 @@ impl SessionRecorderManager {
                 .map_err(|e| format!("Failed opening rrweb sidecar file: {}", e))?;
             rec.rrweb_writer = Some(BufWriter::new(file));
         }
-        let writer = rec.rrweb_writer.as_mut().unwrap();
+        let Some(writer) = rec.rrweb_writer.as_mut() else {
+            return Err("rrweb sidecar writer not initialized".to_string());
+        };
         let mut written = 0usize;
         for raw in events_json {
             let trimmed = raw.trim();

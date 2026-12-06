@@ -1,0 +1,264 @@
+//! OpenSSH host key verification policy, legacy algorithm profiles,
+//! and shell-free internal `SSH_ASKPASS` / OTP credential provisioning.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Once;
+
+/// Global configurable SSH host key verification policy:
+/// - `0`: `accept-new` (Trust on First Use / TOFU — default)
+/// - `1`: `yes` (Strict verification against `~/.ssh/known_hosts`)
+/// - `2`: `no` (Compatibility mode — skips check and writes known_hosts to null device)
+static SSH_HOST_KEY_POLICY: AtomicU8 = AtomicU8::new(0);
+static ENSURE_SSH_DIR_ONCE: Once = Once::new();
+static ASKPASS_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn ensure_user_ssh_dir_exists() {
+    ENSURE_SSH_DIR_ONCE.call_once(|| {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from);
+        if let Some(h) = home {
+            let _ = std::fs::create_dir_all(h.join(".ssh"));
+        }
+    });
+}
+
+/// Sets the global SSH host key verification policy (`accept-new` | `yes` | `no`).
+pub fn set_global_ssh_host_key_policy(policy: &str) -> &'static str {
+    let (code, canonical) = match policy.trim().to_ascii_lowercase().as_str() {
+        "yes" | "strict" => (1, "yes"),
+        "no" | "off" | "disabled" => (2, "no"),
+        _ => (0, "accept-new"),
+    };
+    SSH_HOST_KEY_POLICY.store(code, Ordering::Relaxed);
+    canonical
+}
+
+/// Returns the current canonical global SSH host key policy (`accept-new` | `yes` | `no`).
+pub fn get_global_ssh_host_key_policy() -> &'static str {
+    match SSH_HOST_KEY_POLICY.load(Ordering::Relaxed) {
+        1 => "yes",
+        2 => "no",
+        _ => "accept-new",
+    }
+}
+
+/// Builds OpenSSH CLI arguments (`-o StrictHostKeyChecking=...` and optional `-o UserKnownHostsFile=...`)
+/// for an explicit policy value.
+pub fn get_ssh_host_key_args_for_policy(policy: &str) -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    let null_host = "NUL";
+    #[cfg(not(target_os = "windows"))]
+    let null_host = "/dev/null";
+
+    match policy.trim().to_ascii_lowercase().as_str() {
+        "yes" | "strict" => vec![
+            "-o".to_string(),
+            "StrictHostKeyChecking=yes".to_string(),
+        ],
+        "no" | "off" | "disabled" => vec![
+            "-o".to_string(),
+            "StrictHostKeyChecking=no".to_string(),
+            "-o".to_string(),
+            format!("UserKnownHostsFile={}", null_host),
+        ],
+        _ => {
+            ensure_user_ssh_dir_exists();
+            vec![
+                "-o".to_string(),
+                "StrictHostKeyChecking=accept-new".to_string(),
+            ]
+        }
+    }
+}
+
+/// Builds OpenSSH CLI arguments according to the current global SSH host key verification policy.
+pub fn get_ssh_host_key_args() -> Vec<String> {
+    get_ssh_host_key_args_for_policy(get_global_ssh_host_key_policy())
+}
+
+/// Builds shell-inline SSH host key options for nested remote `ssh` invocations,
+/// preserving any explicit `-o StrictHostKeyChecking` / `UserKnownHostsFile` passed by the user.
+pub fn get_nested_ssh_host_key_opts(trimmed_cmd: &str) -> String {
+    let policy = get_global_ssh_host_key_policy();
+    let mut out = String::new();
+    if !trimmed_cmd.contains("StrictHostKeyChecking") {
+        out.push_str(&format!(" -o StrictHostKeyChecking={}", policy));
+    }
+    if policy == "no" && !trimmed_cmd.contains("UserKnownHostsFile") {
+        out.push_str(" -o UserKnownHostsFile=/dev/null");
+    }
+    out
+}
+
+pub fn get_ssh_algorithm_args(mode: Option<&str>) -> Vec<String> {
+    let mode_str = mode.unwrap_or("legacy");
+    match mode_str {
+        "standard" => Vec::new(),
+        "all" => vec![
+            "-o".into(),
+            "HostKeyAlgorithms=+ssh-rsa,ssh-dss".into(),
+            "-o".into(),
+            "PubkeyAcceptedKeyTypes=+ssh-rsa,ssh-dss".into(),
+            "-o".into(),
+            "PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-dss".into(),
+            "-o".into(),
+            "KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1,diffie-hellman-group-exchange-sha256".into(),
+            "-o".into(),
+            "Ciphers=+3des-cbc,aes128-cbc,aes192-cbc,aes256-cbc,aes128-ctr,aes192-ctr,aes256-ctr".into(),
+            "-o".into(),
+            "MACs=+hmac-sha1,hmac-sha1-96,hmac-md5,hmac-md5-96,hmac-sha2-256,hmac-sha2-512".into(),
+        ],
+        _ => vec![
+            // "legacy" (default compatible)
+            "-o".into(),
+            "HostKeyAlgorithms=+ssh-rsa".into(),
+            "-o".into(),
+            "PubkeyAcceptedKeyTypes=+ssh-rsa".into(),
+            "-o".into(),
+            "PubkeyAcceptedAlgorithms=+ssh-rsa".into(),
+            "-o".into(),
+            "KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1,diffie-hellman-group-exchange-sha256".into(),
+            "-o".into(),
+            "Ciphers=+aes128-cbc,3des-cbc,aes192-cbc,aes256-cbc,aes128-ctr,aes192-ctr,aes256-ctr".into(),
+            "-o".into(),
+            "MACs=+hmac-sha1,hmac-sha1-96,hmac-md5,hmac-md5-96,hmac-sha2-256,hmac-sha2-512".into(),
+        ],
+    }
+}
+
+/// Native, shell-free SSH_ASKPASS handler invoked directly by OpenSSH via `AITERMINAL_ASKPASS_DIR`.
+/// Evaluates prompt arguments purely in Rust (immune to CVE-2024-24576 `cmd.exe` injection) and
+/// writes the matching secret (`otp.txt` for 2FA/OTP prompts, else `pwd.txt`) directly to stdout.
+pub fn run_internal_askpass(auth_dir: &std::path::Path, prompt_args: &[String]) -> i32 {
+    use std::io::Write as _;
+    let prompt_lower = prompt_args.join(" ").to_ascii_lowercase();
+    let is_otp_prompt = prompt_lower.contains("verification")
+        || prompt_lower.contains("otp")
+        || prompt_lower.contains("mfa")
+        || prompt_lower.contains("authenticator")
+        || prompt_lower.contains("token")
+        || prompt_lower.contains("passcode");
+    let otp_file = auth_dir.join("otp.txt");
+    let target = if is_otp_prompt && otp_file.is_file() {
+        otp_file
+    } else {
+        auth_dir.join("pwd.txt")
+    };
+    match std::fs::read(&target) {
+        Ok(bytes) => {
+            let mut out = std::io::stdout().lock();
+            if out.write_all(&bytes).is_ok() && out.flush().is_ok() {
+                0
+            } else {
+                1
+            }
+        }
+        Err(_) => 1,
+    }
+}
+
+/// Creates an askpass script and temporary password file in an isolated directory.
+/// When `otp_code` is provided, the askpass script inspects OpenSSH's prompt argument
+/// and returns the OTP code for 2FA/MFA/Verification/OTP challenges while returning
+/// the regular password for standard password prompts.
+pub fn create_ssh_askpass_dir_with_otp(
+    pass: &str,
+    otp_code: Option<&str>,
+    tag: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let temp_dir = std::env::temp_dir();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = ASKPASS_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let auth_dir = temp_dir.join(format!("aiterminal_auth_{}_{}_{}_{}", tag, std::process::id(), ts, seq));
+    if std::fs::create_dir_all(&auth_dir).is_err() {
+        return None;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let pwd_file = auth_dir.join("pwd.txt");
+    if std::fs::write(&pwd_file, pass.as_bytes()).is_err() {
+        let _ = std::fs::remove_dir_all(&auth_dir);
+        return None;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&pwd_file, std::fs::Permissions::from_mode(0o600));
+    }
+    let has_otp = otp_code.map(|c| !c.trim().is_empty()).unwrap_or(false);
+    if let Some(code) = otp_code.filter(|c| !c.trim().is_empty()) {
+        let otp_file = auth_dir.join("otp.txt");
+        if std::fs::write(&otp_file, code.trim().as_bytes()).is_err() {
+            let _ = std::fs::remove_dir_all(&auth_dir);
+            return None;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&otp_file, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    // On Windows, prefer invoking `aiterminal.exe` directly via `AITERMINAL_ASKPASS_DIR` so
+    // OpenSSH never spawns `cmd.exe` on an untrusted server prompt (eliminates CVE-2024-24576).
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe_path) = std::env::current_exe() {
+            let is_main_app = exe_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("aiterminal.exe"))
+                .unwrap_or(false);
+            if is_main_app {
+                return Some((exe_path, auth_dir));
+            }
+        }
+        let script_path = auth_dir.join("askpass.cmd");
+        if std::fs::write(&script_path, "@type \"%~dp0pwd.txt\"\r\n").is_err() {
+            let _ = std::fs::remove_dir_all(&auth_dir);
+            return None;
+        }
+        let _ = has_otp;
+        return Some((script_path, auth_dir));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (script_name, script_content) = if has_otp {
+            (
+                "askpass.sh",
+                concat!(
+                    "#!/bin/sh\n",
+                    "PROMPT=$(printf '%s' \"$*\" | tr '[:upper:]' '[:lower:]')\n",
+                    "case \"$PROMPT\" in\n",
+                    "  *verification*|*otp*|*mfa*|*authenticator*|*token*|*passcode*) cat \"$(dirname \"$0\")/otp.txt\" ;;\n",
+                    "  *) cat \"$(dirname \"$0\")/pwd.txt\" ;;\n",
+                    "esac\n"
+                ),
+            )
+        } else {
+            ("askpass.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/pwd.txt\"\n")
+        };
+
+        let script_path = auth_dir.join(script_name);
+        if std::fs::write(&script_path, script_content).is_err() {
+            let _ = std::fs::remove_dir_all(&auth_dir);
+            return None;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+        Some((script_path, auth_dir))
+    }
+}
+
+/// Creates an askpass script and temporary password file in an isolated directory.
+pub fn create_ssh_askpass_dir(pass: &str, tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    create_ssh_askpass_dir_with_otp(pass, None, tag)
+}

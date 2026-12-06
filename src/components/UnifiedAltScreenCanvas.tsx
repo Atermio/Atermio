@@ -8,12 +8,20 @@ import { Terminal as TerminalIcon, Minimize2, Layers } from 'lucide-react';
 import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 import { UnifiedAltDataChunk } from '../utils/unifiedPty';
+import {
+  CanvasBufferSync,
+  canSafelyFitTerminal,
+  shouldReanchorFullscreenHistory,
+} from '../utils/canvasBufferSync';
+import { UI_TIMINGS } from '../utils/timings';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
 import { TerminalContextMenu } from './TerminalContextMenu';
 
 interface UnifiedAltScreenCanvasProps {
   sessionId: string;
   mode?: 'alt_screen' | 'native';
+  /** True when a `native` canvas hosts a full-screen primary-buffer TUI (`top`, `watch`) */
+  isFullscreenTui?: boolean;
   initialData?: string;
   initialHistory?: string;
   isActive?: boolean;
@@ -38,6 +46,7 @@ interface UnifiedAltScreenCanvasProps {
 export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
   sessionId,
   mode = 'alt_screen',
+  isFullscreenTui = false,
   initialData,
   initialHistory,
   isActive = true,
@@ -52,6 +61,8 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const syncResizeRef = useRef<((force?: boolean) => void) | null>(null);
+  const scheduleAuthoritativeResyncRef = useRef<((delayMs: number) => void) | null>(null);
   const onMeasuredSizeRef = useRef(onMeasuredSize);
   onMeasuredSizeRef.current = onMeasuredSize;
   const onFinalSnapshotRef = useRef(onFinalSnapshot);
@@ -82,37 +93,59 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
   const pasteToTerminalRef = useRef(pasteToTerminal);
   pasteToTerminalRef.current = pasteToTerminal;
 
+  const initialCanvasOptsRef = useRef({
+    mode,
+    isFullscreenTui,
+    initialData,
+    initialHistory,
+    terminalTheme: theme.terminal,
+  });
+  initialCanvasOptsRef.current = {
+    mode,
+    isFullscreenTui,
+    initialData,
+    initialHistory,
+    terminalTheme: theme.terminal,
+  };
+
   useEffect(() => {
     const container = hostRef.current;
     if (!container) return;
+    const {
+      mode: initMode,
+      isFullscreenTui: initFullscreenTui,
+      initialData: initData,
+      initialHistory: initHistory,
+      terminalTheme: initTheme,
+    } = initialCanvasOptsRef.current;
 
     const term = new Terminal({
       cursorBlink: true,
-      scrollback: mode === 'native' ? 5000 : 0,
+      scrollback: initMode === 'native' ? 5000 : 0,
       fontSize: 12,
       lineHeight: 1.2,
       fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace",
       theme: {
-        background: theme.terminal.background,
-        foreground: theme.terminal.foreground,
-        cursor: theme.terminal.cursor,
-        selectionBackground: theme.terminal.selectionBackground,
-        black: theme.terminal.black,
-        red: theme.terminal.red,
-        green: theme.terminal.green,
-        yellow: theme.terminal.yellow,
-        blue: theme.terminal.blue,
-        magenta: theme.terminal.magenta,
-        cyan: theme.terminal.cyan,
-        white: theme.terminal.white,
-        brightBlack: theme.terminal.brightBlack,
-        brightRed: theme.terminal.brightRed,
-        brightGreen: theme.terminal.brightGreen,
-        brightYellow: theme.terminal.brightYellow,
-        brightBlue: theme.terminal.brightBlue,
-        brightMagenta: theme.terminal.brightMagenta,
-        brightCyan: theme.terminal.brightCyan,
-        brightWhite: theme.terminal.brightWhite,
+        background: initTheme.background,
+        foreground: initTheme.foreground,
+        cursor: initTheme.cursor,
+        selectionBackground: initTheme.selectionBackground,
+        black: initTheme.black,
+        red: initTheme.red,
+        green: initTheme.green,
+        yellow: initTheme.yellow,
+        blue: initTheme.blue,
+        magenta: initTheme.magenta,
+        cyan: initTheme.cyan,
+        white: initTheme.white,
+        brightBlack: initTheme.brightBlack,
+        brightRed: initTheme.brightRed,
+        brightGreen: initTheme.brightGreen,
+        brightYellow: initTheme.brightYellow,
+        brightBlue: initTheme.brightBlue,
+        brightMagenta: initTheme.brightMagenta,
+        brightCyan: initTheme.brightCyan,
+        brightWhite: initTheme.brightWhite,
       },
       allowProposedApi: true,
       linkHandler: createXtermLinkHandler(),
@@ -123,7 +156,10 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
     const linkProviderDisp = registerXtermUrlLinkProvider(term);
     term.open(container);
     try {
-      fit.fit();
+      const proposed = fit.proposeDimensions();
+      if (canSafelyFitTerminal(container.clientWidth, container.clientHeight, proposed)) {
+        fit.fit();
+      }
       term.focus();
     } catch {
       // Ignore transient layout measurements before mount settles
@@ -131,24 +167,84 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
     termRef.current = term;
     fitRef.current = fit;
 
-    let lastSyncedCols = term.cols;
-    let lastSyncedRows = term.rows;
+    let lastSyncedCols = 0;
+    let lastSyncedRows = 0;
+    let prevMeasuredRows = term.rows;
+    let needsResizeReanchor = false;
+    let authoritativeResyncTimer: ReturnType<typeof setTimeout> | null = null;
+    let authoritativeResyncInFlight = false;
+
+    const scheduleAuthoritativeResync = (delayMs: number) => {
+      if (disposed || initMode !== 'native' || !initFullscreenTui) return;
+      if (authoritativeResyncTimer) clearTimeout(authoritativeResyncTimer);
+      authoritativeResyncTimer = setTimeout(() => {
+        authoritativeResyncTimer = null;
+        if (disposed || authoritativeResyncInFlight || termRef.current !== term) return;
+        const buf = term.buffer.active;
+        const atBottom = buf.viewportY >= Math.max(0, buf.baseY - 2);
+        if (!atBottom) return;
+        authoritativeResyncInFlight = true;
+        invoke<UnifiedAltDataChunk>('unified_pty_get_alt_buffer', { sessionId })
+          .then((snap) => {
+            if (disposed || termRef.current !== term) return;
+            const liveBuf = term.buffer.active;
+            if (liveBuf.viewportY < Math.max(0, liveBuf.baseY - 2)) return;
+            const frame = bufferSync.resyncToSnapshot(snap);
+            if (!frame) return;
+            const hasSpill =
+              needsResizeReanchor || (historyBaseY !== null && liveBuf.baseY > historyBaseY);
+            needsResizeReanchor = false;
+            if (hasSpill) {
+              const anchorPayload = formattedHistory
+                ? `\x1b[3J\x1b[2J\x1b[H${formattedHistory}${'\r\n'.repeat(Math.max(1, term.rows))}\x1b[H`
+                : '\x1b[3J\x1b[2J\x1b[H';
+              term.write(anchorPayload, () => {
+                historyBaseY = term.buffer.active.baseY;
+              });
+            }
+            term.write(sanitizeForScrollback(frame));
+          })
+          .catch(() => {
+            // Ignore transient IPC error during session teardown
+          })
+          .finally(() => {
+            authoritativeResyncInFlight = false;
+          });
+      }, delayMs);
+    };
 
     const syncResize = (force: boolean = false) => {
       try {
+        // Never call `fit.fit()` when the tab is hidden (`display: none` -> 0x0), which would
+        // shrink xterm.js to ~12 columns and wrap full-screen TUIs (`top`) into vertical strips.
+        const cw = container.clientWidth;
+        const ch = container.clientHeight;
+        if (!canSafelyFitTerminal(cw, ch)) {
+          return;
+        }
+        const proposed = fit.proposeDimensions();
+        if (!canSafelyFitTerminal(cw, ch, proposed)) {
+          return;
+        }
         const buf = term.buffer.active;
         const wasAtBottom = buf.viewportY >= Math.max(0, buf.baseY - 2);
         fit.fit();
-        if (mode === 'native' && wasAtBottom) {
+        const sizeChanged = term.cols !== lastSyncedCols || term.rows !== lastSyncedRows;
+        if (initMode === 'native' && initFullscreenTui && term.rows < prevMeasuredRows) {
+          needsResizeReanchor = true;
+        }
+        prevMeasuredRows = term.rows;
+        if (initMode === 'native' && wasAtBottom) {
           term.scrollToBottom();
         }
         if (term.cols >= 20 && term.rows >= 5) {
           const rw = rootRef.current?.clientWidth || container.clientWidth || 0;
           const rh = rootRef.current?.clientHeight || 0;
           onMeasuredSizeRef.current?.(term.cols, term.rows, rw, rh);
-          if (!force && term.cols === lastSyncedCols && term.rows === lastSyncedRows) {
+          if (!force && !sizeChanged) {
             return;
           }
+          const hadPriorSync = lastSyncedCols > 0 && lastSyncedRows > 0;
           lastSyncedCols = term.cols;
           lastSyncedRows = term.rows;
           invoke('unified_pty_resize', {
@@ -156,11 +252,26 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
             cols: term.cols,
             rows: term.rows,
           }).catch(() => {});
+          // After a real geometry change on a full-screen primary-buffer TUI (`top`, `watch`),
+          // perform a single post-SIGWINCH authoritative grid resync so ConPTY diff updates never
+          // leave missing static headers (`Tasks:`, `PID USER ...`) or shifted duplicate rows.
+          if (initMode === 'native' && initFullscreenTui && sizeChanged) {
+            scheduleAuthoritativeResync(
+              hadPriorSync
+                ? UI_TIMINGS.FULLSCREEN_RESYNC_RESIZE_MS
+                : UI_TIMINGS.FULLSCREEN_RESYNC_MOUNT_MS
+            );
+          }
         }
       } catch {
         // Ignore transient layout measurements
       }
     };
+    syncResizeRef.current = syncResize;
+    scheduleAuthoritativeResyncRef.current = scheduleAuthoritativeResync;
+
+    // Immediately synchronize actual FitAddon cols/rows to the PTY on mount (millisecond 0)
+    syncResize(true);
 
     // Standard terminal clipboard shortcuts inside Alt-Screen / NativeCanvas (Ctrl+C copy when
     // text is selected, otherwise pass SIGINT; Ctrl+Shift+C copy; Ctrl+V / Shift+Insert paste).
@@ -199,52 +310,95 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
 
     let unlisten: UnlistenFn | null = null;
     let disposed = false;
-    let hydrated = false;
-    let lastAppliedSeq = 0;
-    const queuedChunks: UnifiedAltDataChunk[] = [];
+    const bufferSync = new CanvasBufferSync();
 
-    const preserveHistoryScrollback = mode === 'native' && Boolean(initialHistory);
+    const preserveHistoryScrollback = initMode === 'native' && Boolean(initHistory);
+    const formattedHistory =
+      preserveHistoryScrollback && initHistory
+        ? initHistory.replace(/\r?\n/g, '\r\n').replace(/(\r\n)+$/, '')
+        : '';
+    let historyBaseY: number | null =
+      initMode === 'native' && initFullscreenTui && !formattedHistory ? 0 : null;
     const sanitizeForScrollback = (raw: string): string =>
       preserveHistoryScrollback ? raw.replace(/\x1b\[3J/g, '') : raw;
 
+    const writeLiveChunk = (rawChunk: string) => {
+      const cleaned = sanitizeForScrollback(rawChunk);
+      if (!cleaned) return;
+      if (initMode === 'native' && initFullscreenTui) {
+        const buf = term.buffer.active;
+        const { shouldReanchor, redrawSlice } = shouldReanchorFullscreenHistory({
+          isFullscreenTui: true,
+          historyBaseY,
+          currentBaseY: buf.baseY,
+          currentViewportY: buf.viewportY,
+          forceReanchor: needsResizeReanchor,
+          chunk: cleaned,
+        });
+        if (shouldReanchor) {
+          needsResizeReanchor = false;
+          const anchorPayload = formattedHistory
+            ? `\x1b[3J\x1b[2J\x1b[H${formattedHistory}${'\r\n'.repeat(Math.max(1, term.rows))}\x1b[H`
+            : '\x1b[3J\x1b[2J\x1b[H';
+          term.write(anchorPayload, () => {
+            historyBaseY = term.buffer.active.baseY;
+          });
+          term.write(redrawSlice);
+          return;
+        }
+      }
+      term.write(cleaned, () => {
+        if (
+          initMode === 'native' &&
+          initFullscreenTui &&
+          historyBaseY !== null &&
+          term.buffer.active.baseY > historyBaseY
+        ) {
+          needsResizeReanchor = true;
+          scheduleAuthoritativeResync(UI_TIMINGS.FULLSCREEN_RESYNC_OVERFLOW_MS);
+        }
+      });
+    };
+
     const writeInitialPayload = (rawSeed: string) => {
       const seed = sanitizeForScrollback(rawSeed);
-      if (preserveHistoryScrollback && initialHistory) {
-        const formattedHistory = initialHistory
-          .replace(/\r?\n/g, '\r\n')
-          .replace(/(\r\n)+$/, '');
-        if (formattedHistory) {
-          const isFullScreenFrame =
-            seed.includes('\x1b[2J') ||
-            seed.includes('\x1b[H') ||
-            seed.includes('\x1b[1;1H');
-          if (isFullScreenFrame) {
-            // Scroll every history line cleanly above row 0 (zero blank gap) before painting the TUI frame
-            term.write(formattedHistory + '\r\n'.repeat(Math.max(1, term.rows)) + '\x1b[H');
-          } else {
-            term.write(formattedHistory + '\r\n');
-          }
+      if (formattedHistory) {
+        const isFullScreenFrame =
+          initFullscreenTui ||
+          seed.includes('\x1b[2J') ||
+          seed.includes('\x1b[H') ||
+          seed.includes('\x1b[1;1H');
+        if (isFullScreenFrame) {
+          // Scroll every history line cleanly above row 0 (zero blank gap) before painting the TUI frame
+          term.write(`${formattedHistory}${'\r\n'.repeat(Math.max(1, term.rows))}\x1b[H`, () => {
+            historyBaseY = term.buffer.active.baseY;
+          });
+        } else {
+          term.write(`${formattedHistory}\r\n`);
         }
       }
       if (seed) {
-        term.write(seed);
+        term.write(seed, () => {
+          if (
+            initMode === 'native' &&
+            initFullscreenTui &&
+            historyBaseY !== null &&
+            term.buffer.active.baseY > historyBaseY
+          ) {
+            needsResizeReanchor = true;
+            scheduleAuthoritativeResync(120);
+          }
+        });
       }
     };
 
     // Register live listener FIRST so zero frames are lost during mount, then hydrate from Rust's
-    // rolling alt_screen_buf using monotonic sequence numbers to guarantee zero duplicates or drops.
+    // rolling alt_screen_buf using CanvasBufferSync to guarantee zero drops or duplicate replays.
     listen<UnifiedAltDataChunk | string>(`unified-pty-alt-data-${sessionId}`, (ev) => {
       if (disposed || !ev.payload) return;
-      const chunk: UnifiedAltDataChunk =
-        typeof ev.payload === 'string'
-          ? { data: ev.payload, seq: lastAppliedSeq + 1 }
-          : ev.payload;
-      if (!chunk.data) return;
-      if (!hydrated) {
-        queuedChunks.push(chunk);
-      } else if (chunk.seq > lastAppliedSeq) {
-        lastAppliedSeq = chunk.seq;
-        term.write(sanitizeForScrollback(chunk.data));
+      const toWrite = bufferSync.pushLive(ev.payload);
+      if (toWrite) {
+        writeLiveChunk(toWrite);
       }
     })
       .then((fn) => {
@@ -256,41 +410,29 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
         return invoke<UnifiedAltDataChunk>('unified_pty_get_alt_buffer', { sessionId })
           .then((snap) => {
             if (disposed || termRef.current !== term) return;
-            try {
-              fit.fit();
-            } catch {
-              // Ignore transient layout measurements
-            }
-            const seed = snap?.data || initialData || '';
-            lastAppliedSeq = snap?.seq || 0;
+            syncResize(false);
+            const { seed, replayChunks } = bufferSync.hydrate(snap, initData);
             writeInitialPayload(seed);
-            hydrated = true;
-            // Only replay live chunks strictly newer than the hydrated buffer snapshot
-            for (const c of queuedChunks) {
-              if (c.seq > lastAppliedSeq) {
-                lastAppliedSeq = c.seq;
-                term.write(sanitizeForScrollback(c.data));
-              }
+            for (const data of replayChunks) {
+              writeLiveChunk(data);
             }
-            queuedChunks.length = 0;
           })
           .catch(() => {
             if (disposed || termRef.current !== term) return;
-            writeInitialPayload(initialData || '');
-            hydrated = true;
-            for (const c of queuedChunks) {
-              if (c.seq > lastAppliedSeq) {
-                lastAppliedSeq = c.seq;
-                term.write(sanitizeForScrollback(c.data));
-              }
+            const { seed, replayChunks } = bufferSync.hydrate(null, initData);
+            writeInitialPayload(seed);
+            for (const data of replayChunks) {
+              writeLiveChunk(data);
             }
-            queuedChunks.length = 0;
           });
       })
       .catch(() => {
-        if (!disposed && !hydrated) {
-          writeInitialPayload(initialData || '');
-          hydrated = true;
+        if (!disposed && !bufferSync.isHydrated()) {
+          const { seed, replayChunks } = bufferSync.hydrate(null, initData);
+          writeInitialPayload(seed);
+          for (const data of replayChunks) {
+            writeLiveChunk(data);
+          }
         }
       });
 
@@ -301,7 +443,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
         syncResize(true);
         term.focus();
       }
-    }, 30);
+    }, UI_TIMINGS.CANVAS_MOUNT_RESIZE_MS);
 
     let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
     const observer = new ResizeObserver(() => {
@@ -310,7 +452,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       resizeDebounceTimer = setTimeout(() => {
         resizeDebounceTimer = null;
         if (!disposed) syncResize(false);
-      }, 65);
+      }, UI_TIMINGS.CANVAS_RESIZE_DEBOUNCE_MS);
     });
     observer.observe(container);
 
@@ -320,7 +462,8 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       try {
         const buf = term.buffer.active;
         const lines: string[] = [];
-        const start = buf.viewportY;
+        // Capture from `baseY` (live bottom screen) so scrolling up into scrollback never corrupts exit summaries
+        const start = buf.baseY;
         for (let i = start; i < start + term.rows; i++) {
           const line = buf.getLine(i);
           lines.push(line ? line.translateToString(true) : '');
@@ -332,6 +475,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       }
       clearTimeout(resizeTimer);
       if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
+      if (authoritativeResyncTimer) clearTimeout(authoritativeResyncTimer);
       observer.disconnect();
       linkProviderDisp.dispose();
       dataDisp.dispose();
@@ -339,6 +483,8 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
+      syncResizeRef.current = null;
+      scheduleAuthoritativeResyncRef.current = null;
     };
   }, [sessionId]);
 
@@ -369,25 +515,27 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
     };
   }, [theme]);
 
-  // Re-focus & re-fit (and sync PTY size if the window resized while hidden) when switching back to this tab
+  // Re-focus, safely re-fit after layout paints, and resync full-screen TUIs (`top`) when returning to this tab
   useEffect(() => {
-    if (isActive && termRef.current && fitRef.current) {
+    if (!isActive || !termRef.current || !fitRef.current) return;
+    let cancelled = false;
+    const rafId = requestAnimationFrame(() => {
+      if (cancelled || !termRef.current) return;
+      syncResizeRef.current?.(false);
+      if (mode === 'native' && isFullscreenTui) {
+        scheduleAuthoritativeResyncRef.current?.(UI_TIMINGS.FULLSCREEN_RESYNC_TAB_RETURN_MS);
+      }
       try {
-        fitRef.current.fit();
-        const cols = termRef.current.cols;
-        const rows = termRef.current.rows;
-        if (cols >= 20 && rows >= 5) {
-          const rw = rootRef.current?.clientWidth || 0;
-          const rh = rootRef.current?.clientHeight || 0;
-          onMeasuredSizeRef.current?.(cols, rows, rw, rh);
-          invoke('unified_pty_resize', { sessionId, cols, rows }).catch(() => {});
-        }
         termRef.current.focus();
       } catch {
-        // Ignore
+        // Ignore focus failure during transient tab swap
       }
-    }
-  }, [isActive, sessionId]);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [isActive, sessionId, mode, isFullscreenTui]);
 
   const handleContextMenu = async (e: React.MouseEvent) => {
     e.preventDefault();

@@ -599,7 +599,12 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
             None => raw.to_vec(),
         };
         let utf8 = self.dec.decode(&decoded_in);
-        if self.cfg.emit_raw && !utf8.is_empty() {
+        if utf8.is_empty() {
+            // Pure Telnet IAC negotiation / keepalive frames carry zero visible bytes;
+            // do not mark the screen dirty or trigger spurious re-evaluation while awaiting input.
+            return Ok(());
+        }
+        if self.cfg.emit_raw {
             self.emit(Event::Raw(utf8.clone()))?;
         }
         self.eng.feed(&utf8);

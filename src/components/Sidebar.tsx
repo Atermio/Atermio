@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { Session, SessionGroup, SavedSession } from '../types';
 import {
@@ -44,7 +44,10 @@ const GROUP_COLOR_PRESETS = [
 ];
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
-import { FileManager } from './FileManager';
+
+const FileManager = lazy(() =>
+  import('./FileManager').then((m) => ({ default: m.FileManager }))
+);
 
 interface SidebarProps {
   // Active session tabs
@@ -125,6 +128,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
+  const [hasOpenedFileManager, setHasOpenedFileManager] = useState(isFileManagerOpen);
+  useEffect(() => {
+    if (isFileManagerOpen) {
+      setHasOpenedFileManager(true);
+    }
+  }, [isFileManagerOpen]);
   const [newGroupPromptOpen, setNewGroupPromptOpen] = useState(false);
   const [newGroupParentId, setNewGroupParentId] = useState<string | null>(null);
   const [newGroupName, setNewGroupName] = useState('');
@@ -858,19 +867,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }}
         className="h-full border-r flex flex-col justify-between relative overflow-hidden"
       >
-      {/* Sidebar Content: File Manager OR Session Tree (Preserved in DOM to prevent reloads) */}
+      {/* Sidebar Content: File Manager OR Session Tree (Mounted on first open & preserved in DOM to prevent reloads) */}
       <div className={`flex-1 min-h-0 flex flex-col overflow-hidden ${isFileManagerOpen && !showLocalFiles ? '' : 'hidden'}`}>
-        <FileManager
-          session={currentActiveSession}
-          terminalCwd={terminalCwd}
-          isOpen={isFileManagerOpen && !showLocalFiles}
-          onClose={onCloseFileManager || onToggleFileManager}
-          isFullscreen={isFileManagerFullscreen}
-          onToggleFullscreen={onToggleFileManagerFullscreen}
-          layoutMode="sidebar"
-          showLocalFiles={false}
-          onToggleShowLocalFiles={onToggleShowLocalFiles}
-        />
+        {(hasOpenedFileManager || isFileManagerOpen) && (
+          <Suspense fallback={null}>
+            <FileManager
+              session={currentActiveSession}
+              terminalCwd={terminalCwd}
+              isOpen={isFileManagerOpen && !showLocalFiles}
+              onClose={onCloseFileManager || onToggleFileManager}
+              isFullscreen={isFileManagerFullscreen}
+              onToggleFullscreen={onToggleFileManagerFullscreen}
+              layoutMode="sidebar"
+              showLocalFiles={false}
+              onToggleShowLocalFiles={onToggleShowLocalFiles}
+            />
+          </Suspense>
+        )}
       </div>
 
       <div className={`flex-1 min-h-0 flex flex-col justify-between overflow-hidden ${isFileManagerOpen && !showLocalFiles ? 'hidden' : ''}`}>

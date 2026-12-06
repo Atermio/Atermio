@@ -412,15 +412,20 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
   }, []);
 
   // Load initial statuses when modal opens
+  const onSummaryChangeRef = useRef(onSummaryChange);
+  onSummaryChangeRef.current = onSummaryChange;
+
   useEffect(() => {
     if (!isOpen) return;
+    let disposed = false;
     setErrorBanner(null);
     refreshLocalIps();
 
     let unlistenSummary: (() => void) | null = null;
     listen<ToolboxSummary>('toolbox-summary-changed', async (ev) => {
+      if (disposed) return;
       if (ev.payload) {
-        onSummaryChange?.(ev.payload);
+        onSummaryChangeRef.current?.(ev.payload);
       }
       try {
         const [tSt, hSt, fSt, sSt] = await Promise.all([
@@ -429,6 +434,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
           invoke<FtpServerStatus>('toolbox_ftp_status'),
           invoke<SyslogStatus>('toolbox_syslog_status'),
         ]);
+        if (disposed) return;
         setTftpStatus(tSt);
         setHttpStatus(hSt);
         setFtpStatus(fSt);
@@ -436,7 +442,11 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
       } catch {}
     })
       .then((fn) => {
-        unlistenSummary = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenSummary = fn;
+        }
       })
       .catch(() => {});
 
@@ -450,6 +460,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
           invoke<SyslogStatus>('toolbox_syslog_status'),
           invoke<SshTunnelInfo[]>('toolbox_tunnel_list'),
         ]);
+        if (disposed) return;
         setTftpStatus(tSt);
         setTftpBindIp(tSt.bind_ip || '0.0.0.0');
         setTftpPort(String(tSt.port || 69));
@@ -481,11 +492,14 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
         setTunnels(tunList || []);
         syncSummary();
       } catch (err: any) {
-        setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
+        if (!disposed) {
+          setErrorBanner(typeof err === 'string' ? err : err?.message || String(err));
+        }
       }
     })();
 
     return () => {
+      disposed = true;
       unlistenSummary?.();
     };
   }, [isOpen, refreshLocalIps, refreshDirFiles, syncSummary]);

@@ -299,11 +299,6 @@ impl SshPortTunnel {
             .port();
         drop(listener);
 
-        #[cfg(target_os = "windows")]
-        let null_host = "NUL";
-        #[cfg(not(target_os = "windows"))]
-        let null_host = "/dev/null";
-
         let ssh_bin = crate::resolve_ssh_binary();
         let mut cmd = Command::new(&ssh_bin);
         cmd.args([
@@ -315,10 +310,11 @@ impl SshPortTunnel {
             &format!("127.0.0.1:{}:{}:{}", local_port, forward_host, remote_port),
             "-o",
             "ExitOnForwardFailure=yes",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            &format!("UserKnownHostsFile={}", null_host),
+        ]);
+        for arg in crate::remote::get_ssh_host_key_args() {
+            cmd.arg(arg);
+        }
+        cmd.args([
             "-o",
             "ConnectTimeout=8",
             "-o",
@@ -360,6 +356,7 @@ impl SshPortTunnel {
             }
             if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "gtunnel") {
                 cmd.env("SSH_ASKPASS", script_path.to_string_lossy().to_string());
+                cmd.env("AITERMINAL_ASKPASS_DIR", auth_dir.to_string_lossy().to_string());
                 cmd.env("SSH_ASKPASS_REQUIRE", "force");
                 cmd.env("DISPLAY", "1");
                 cleanup_dir = Some(auth_dir);

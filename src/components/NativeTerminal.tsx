@@ -46,6 +46,8 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   const isStartedRef = useRef<boolean>(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
   const [isConnected, setIsConnected] = useState<boolean>(true);
+  const isConnectedRef = useRef<boolean>(isConnected);
+  isConnectedRef.current = isConnected;
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const onUpdateSessionStatusRef = useRef(onUpdateSessionStatus);
@@ -94,13 +96,14 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   }, []);
 
   // Refresh live code inside the floating 2FA prompt bar every second while visible
+  const selectedTotpId = totpPrompt?.selectedId || '';
   useEffect(() => {
-    if (!totpPrompt || !totpPrompt.selectedId) return;
+    if (!selectedTotpId) return;
     const timer = setInterval(async () => {
       try {
-        const live = await generateSingleTotpCode(totpPrompt.selectedId, 0);
+        const live = await generateSingleTotpCode(selectedTotpId, 0);
         setTotpPrompt((prev) =>
-          prev && prev.selectedId === totpPrompt.selectedId
+          prev && prev.selectedId === selectedTotpId
             ? { ...prev, code: live.code, remaining: live.remainingSeconds }
             : prev
         );
@@ -109,7 +112,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [totpPrompt?.selectedId]);
+  }, [selectedTotpId]);
 
   // Extract clean text snapshot from xterm active buffer and publish to AI Copilot & Inbound MCP Server
   const publishNativeSnapshot = useCallback(() => {
@@ -297,7 +300,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
           if (enteredUser) {
             isPromptingUserRef.current = false;
             loginBufferRef.current = '';
-            onUpdateSessionCredentialsRef.current?.(enteredUser, session.password);
+            onUpdateSessionCredentialsRef.current?.(enteredUser, sessionRef.current.password);
             startPtySession(enteredUser);
           } else {
             term.write('login as: ');
@@ -317,7 +320,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         return;
       }
 
-      if (!isConnected) {
+      if (!isConnectedRef.current) {
         if (data === '\r' || data === '\n') {
           doReconnect();
         }
@@ -466,7 +469,10 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
 
       sessionUnlisteners.push(u1, u2);
 
-      if (disposed) return;
+      if (disposed) {
+        sessionUnlisteners.splice(0).forEach((fn) => fn());
+        return;
+      }
       safeFit();
 
       // Build remote session config
@@ -492,6 +498,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         parity: sess.parity || null,
         flow_control: sess.flowControl || 'none',
         ssh_algorithms: sess.sshAlgorithms || 'legacy',
+        encoding: sess.encoding || null,
         x11_forwarding: Boolean(sess.x11Forwarding),
       } : null;
 
@@ -542,7 +549,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       // Close backend PTY
       invoke('close_pty', { id: ptyId }).catch(() => {});
     };
-  }, [session.id, session.connectNonce]);
+  }, [session.id, session.connectNonce, injectTotpCodeIntoPty, safeFit, scheduleNativeSnapshot]);
 
   // Support snippet/pinned-bar command execution & insertion when Native mode is selected
   const isViewSelectedRef = useRef(isViewSelected);

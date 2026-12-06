@@ -439,17 +439,23 @@ export function splitMultilineShellCommands(
     }
 
     const trimmed = rawLine.trim();
-    // Skip empty lines and standalone comments between top-level statements
+    // Skip empty lines between top-level statements, but preserve standalone `# ...` comment lines
+    // as ordered statements so batch-pasted scripts display every comment line just like single runs.
     if (
       currentLines.length === 0 &&
       !inSingle &&
       !inDouble &&
       compoundDepth === 0 &&
       braceDepth === 0 &&
-      parenDepth === 0 &&
-      (!trimmed || trimmed.startsWith('#'))
+      parenDepth === 0
     ) {
-      continue;
+      if (!trimmed) {
+        continue;
+      }
+      if (trimmed.startsWith('#')) {
+        statements.push(trimmed);
+        continue;
+      }
     }
 
     currentLines.push(rawLine);
@@ -488,8 +494,10 @@ export function splitMultilineShellCommands(
       let consumedAny = false;
       while (j < statements.length) {
         const next = statements[j];
+        const nextTrim = next.trim();
         const usesBgJob =
-          /\$!/.test(next) || /(?:^|[;\s]|&&|\|\|)(?:wait|kill|fg|bg|disown)\b/.test(next);
+          !nextTrim.startsWith('#') &&
+          (/\$!/.test(next) || /(?:^|[;\s]|&&|\|\|)(?:wait|kill|fg|bg|disown)\b/.test(next));
         if (usesBgJob) {
           consumedAny = true;
           j++;

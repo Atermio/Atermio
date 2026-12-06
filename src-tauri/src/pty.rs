@@ -17,7 +17,7 @@ fn safe_remove_path(p: std::path::PathBuf) {
 /// incomplete (truncated) UTF-8 sequence. Invalid bytes in the middle are left in the
 /// prefix (they are decoded lossily by the caller); only a trailing partial sequence
 /// of at most 3 bytes is held back so it can be completed by the next read.
-fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
+pub(crate) fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
     let len = bytes.len();
     // Inspect at most the last 3 bytes for the start of a truncated sequence
     let start = len.saturating_sub(3);
@@ -40,6 +40,165 @@ fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
         return if len - i < expected { i } else { len };
     }
     len
+}
+
+/// Decodes a complete PTY byte chunk with zero-copy UTF-8 fast path and automatic
+/// GB18030/GBK fallback for legacy Chinese enterprise hosts (AIX/ERP/GBK Linux/Windows CLI)
+/// so GBK output never turns into U+FFFD mojibake while valid UTF-8 stays untouched.
+pub(crate) fn decode_pty_bytes_smart(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let (gb_decoded, had_errors) = encoding_rs::GB18030.decode_without_bom_handling(bytes);
+    if !had_errors {
+        return gb_decoded.into_owned();
+    }
+    let utf8_lossy = String::from_utf8_lossy(bytes);
+    let gb_repl = gb_decoded.chars().filter(|&c| c == '\u{FFFD}').count();
+    let utf8_repl = utf8_lossy.chars().filter(|&c| c == '\u{FFFD}').count();
+    if gb_repl < utf8_repl {
+        gb_decoded.into_owned()
+    } else {
+        utf8_lossy.into_owned()
+    }
+}
+
+/// Decodes a complete PTY byte chunk according to the user's per-session character encoding.
+/// Supported values: `auto` (default UTF-8 + GB18030 smart fallback), `utf-8`, `gb18030`,
+/// `big5`, `shift_jis`, `euc-kr`.
+pub(crate) fn decode_bytes_with_encoding(bytes: &[u8], encoding: Option<&str>) -> String {
+    let norm = encoding
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "auto" => decode_pty_bytes_smart(bytes),
+        "utf-8" | "utf8" => String::from_utf8_lossy(bytes).into_owned(),
+        "gb18030" | "gbk" | "gb2312" | "cp936" => {
+            encoding_rs::GB18030.decode_without_bom_handling(bytes).0.into_owned()
+        }
+        "big5" | "cp950" => encoding_rs::BIG5.decode_without_bom_handling(bytes).0.into_owned(),
+        "shift_jis" | "shift-jis" | "sjis" | "cp932" => {
+            encoding_rs::SHIFT_JIS.decode_without_bom_handling(bytes).0.into_owned()
+        }
+        "euc-kr" | "euc_kr" | "cp949" | "ks_c_5601-1987" => {
+            encoding_rs::EUC_KR.decode_without_bom_handling(bytes).0.into_owned()
+        }
+        _ => decode_pty_bytes_smart(bytes),
+    }
+}
+
+/// Stateful streaming decoder for PTY/Serial byte streams so multi-byte sequences split across
+/// consecutive `read()` calls never corrupt into U+FFFD regardless of session encoding.
+pub(crate) enum PtyStreamDecoder {
+    Auto { carry: Vec<u8> },
+    Utf8 { carry: Vec<u8> },
+    Fixed { decoder: encoding_rs::Decoder },
+}
+
+impl PtyStreamDecoder {
+    pub(crate) fn new(encoding: Option<&str>) -> Self {
+        let norm = encoding.unwrap_or("auto").trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "utf-8" | "utf8" => Self::Utf8 { carry: Vec::new() },
+            "gb18030" | "gbk" | "gb2312" | "cp936" => Self::Fixed {
+                decoder: encoding_rs::GB18030.new_decoder_without_bom_handling(),
+            },
+            "big5" | "cp950" => Self::Fixed {
+                decoder: encoding_rs::BIG5.new_decoder_without_bom_handling(),
+            },
+            "shift_jis" | "shift-jis" | "sjis" | "cp932" => Self::Fixed {
+                decoder: encoding_rs::SHIFT_JIS.new_decoder_without_bom_handling(),
+            },
+            "euc-kr" | "euc_kr" | "cp949" | "ks_c_5601-1987" => Self::Fixed {
+                decoder: encoding_rs::EUC_KR.new_decoder_without_bom_handling(),
+            },
+            _ => Self::Auto { carry: Vec::new() },
+        }
+    }
+
+    pub(crate) fn decode_chunk(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        match self {
+            Self::Auto { carry } => {
+                carry.extend_from_slice(bytes);
+                let valid_up_to = utf8_complete_prefix_len(carry);
+                if valid_up_to == 0 {
+                    return String::new();
+                }
+                let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
+                decode_pty_bytes_smart(&chunk)
+            }
+            Self::Utf8 { carry } => {
+                carry.extend_from_slice(bytes);
+                let valid_up_to = utf8_complete_prefix_len(carry);
+                if valid_up_to == 0 {
+                    return String::new();
+                }
+                let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
+                String::from_utf8_lossy(&chunk).into_owned()
+            }
+            Self::Fixed { decoder } => Self::decode_fixed(decoder, bytes, false),
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        match self {
+            Self::Auto { carry } => {
+                if carry.is_empty() {
+                    String::new()
+                } else {
+                    let rem = std::mem::take(carry);
+                    decode_pty_bytes_smart(&rem)
+                }
+            }
+            Self::Utf8 { carry } => {
+                if carry.is_empty() {
+                    String::new()
+                } else {
+                    let rem = std::mem::take(carry);
+                    String::from_utf8_lossy(&rem).into_owned()
+                }
+            }
+            Self::Fixed { decoder } => Self::decode_fixed(decoder, &[], true),
+        }
+    }
+
+    pub(crate) fn clear_pending(&mut self) {
+        match self {
+            Self::Auto { carry } | Self::Utf8 { carry } => carry.clear(),
+            Self::Fixed { decoder } => {
+                let enc = decoder.encoding();
+                *decoder = enc.new_decoder_without_bom_handling();
+            }
+        }
+    }
+
+    fn decode_fixed(decoder: &mut encoding_rs::Decoder, input: &[u8], last: bool) -> String {
+        let cap = decoder
+            .max_utf8_buffer_length(input.len())
+            .unwrap_or_else(|| input.len().saturating_mul(4).saturating_add(16));
+        let mut out = String::with_capacity(cap);
+        let mut offset = 0usize;
+        loop {
+            let slice = &input[offset..];
+            let (res, read, _had_errors) = decoder.decode_to_string(slice, &mut out, last);
+            offset += read;
+            match res {
+                encoding_rs::CoderResult::InputEmpty => break,
+                encoding_rs::CoderResult::OutputFull => {
+                    let extra = decoder
+                        .max_utf8_buffer_length(input.len().saturating_sub(offset))
+                        .unwrap_or(64)
+                        .max(64);
+                    out.reserve(extra);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Sweeps stale temporary SSH askpass directories older than 10 minutes on startup
@@ -110,7 +269,7 @@ impl PtyManager {
     }
 
     pub fn spawn(&self, app: AppHandle, opts: SpawnPtyOptions) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         
         // Prevent duplicate spawn of the same session ID
         if sessions.contains_key(&opts.id) {
@@ -175,7 +334,7 @@ impl PtyManager {
                         let valid_up_to = utf8_complete_prefix_len(&carry);
                         if valid_up_to > 0 {
                             let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
-                            let data = String::from_utf8_lossy(&chunk).to_string();
+                            let data = decode_pty_bytes_smart(&chunk);
                             if let Some(rec) = app.try_state::<crate::recorder::SessionRecorderManager>() {
                                 rec.record_output(&rec_session_id, &data);
                             }
@@ -188,7 +347,7 @@ impl PtyManager {
             }
             // Flush any remaining (incomplete) bytes lossily at EOF
             if !carry.is_empty() {
-                let tail = String::from_utf8_lossy(&carry).to_string();
+                let tail = decode_pty_bytes_smart(&carry);
                 if let Some(rec) = app.try_state::<crate::recorder::SessionRecorderManager>() {
                     rec.record_output(&rec_session_id, &tail);
                 }
@@ -214,6 +373,7 @@ impl PtyManager {
     /// Spawns interactive programs inside a pseudo terminal (top, vim, less, etc.)
     /// - Streams output via pty-data-{id} events with UTF-8 boundary safety
     /// - Emits pty-exit-{id} on process exit
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_program(
         &self,
         app: AppHandle,
@@ -225,6 +385,7 @@ impl PtyManager {
         envs: Vec<(String, String)>,
         cwd: Option<String>,
         cleanup_file: Option<std::path::PathBuf>,
+        encoding: Option<String>,
     ) -> Result<(), String> {
         {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -284,25 +445,13 @@ impl PtyManager {
         std::thread::spawn(move || {
             use tauri::Manager;
             let mut buf = [0u8; 8192];
-            let mut carry: Vec<u8> = Vec::new();
+            let mut decoder = PtyStreamDecoder::new(encoding.as_deref());
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        carry.extend_from_slice(&buf[..n]);
-                        let valid_up_to = match std::str::from_utf8(&carry) {
-                            Ok(_) => carry.len(),
-                            Err(e) => {
-                                if e.error_len().is_some() {
-                                    carry.len()
-                                } else {
-                                    e.valid_up_to()
-                                }
-                            }
-                        };
-                        if valid_up_to > 0 {
-                            let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
-                            let text = String::from_utf8_lossy(&chunk).to_string();
+                        let text = decoder.decode_chunk(&buf[..n]);
+                        if !text.is_empty() {
                             if let Some(rec) =
                                 app_reader.try_state::<crate::recorder::SessionRecorderManager>()
                             {
@@ -315,8 +464,8 @@ impl PtyManager {
                     Err(_) => break,
                 }
             }
-            if !carry.is_empty() {
-                let tail = String::from_utf8_lossy(&carry).to_string();
+            let tail = decoder.finish();
+            if !tail.is_empty() {
                 if let Some(rec) = app_reader.try_state::<crate::recorder::SessionRecorderManager>()
                 {
                     rec.record_output(&id_reader, &tail);
@@ -389,6 +538,7 @@ impl PtyManager {
 
     /// Pre-warms an interactive PTY channel with the remote SSH host
     /// Enables instant startup for full-screen programs (vim, top, nano)
+    #[allow(clippy::too_many_arguments)]
     pub fn prewarm_ssh_pty(
         &self,
         app: AppHandle,
@@ -397,6 +547,7 @@ impl PtyManager {
         args: Vec<String>,
         envs: Vec<(String, String)>,
         cleanup_file: Option<std::path::PathBuf>,
+        encoding: Option<String>,
     ) {
         let standby_ptys = Arc::clone(&self.standby_ptys);
         std::thread::spawn(move || {
@@ -479,7 +630,7 @@ impl PtyManager {
             let app_clone = app.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
-                let mut carry: Vec<u8> = Vec::new();
+                let mut decoder = PtyStreamDecoder::new(encoding.as_deref());
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
@@ -487,38 +638,23 @@ impl PtyManager {
                             is_ready_clone.store(true, std::sync::atomic::Ordering::SeqCst);
                             let opt_id = active_id_clone.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             if let Some(target_id) = opt_id {
-                                carry.extend_from_slice(&buf[..n]);
-
-                                let valid_up_to = match std::str::from_utf8(&carry) {
-                                    Ok(_) => carry.len(),
-                                    Err(e) => {
-                                        if e.error_len().is_some() {
-                                            carry.len()
-                                        } else {
-                                            e.valid_up_to()
-                                        }
-                                    }
-                                };
-                                if valid_up_to > 0 {
-                                    let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
-                                    let text = String::from_utf8_lossy(&chunk).to_string();
-                                    if !text.is_empty() {
-                                        let _ = broadcast_tx_reader.send(text.clone());
-                                        let _ = app_clone.emit(&format!("pty-data-{}", target_id), text);
-                                    }
+                                let text = decoder.decode_chunk(&buf[..n]);
+                                if !text.is_empty() {
+                                    let _ = broadcast_tx_reader.send(text.clone());
+                                    let _ = app_clone.emit(&format!("pty-data-{}", target_id), text);
                                 }
                             } else {
                                 // Discard initial MOTD banner and prompt in warmup phase
-                                carry.clear();
+                                decoder.clear_pending();
                             }
                         }
                         Err(_) => break,
                     }
                 }
-                if !carry.is_empty() {
+                let tail = decoder.finish();
+                if !tail.is_empty() {
                     let opt_id = active_id_clone.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(target_id) = opt_id {
-                        let tail = String::from_utf8_lossy(&carry).to_string();
                         let _ = broadcast_tx_reader.send(tail.clone());
                         let _ = app_clone.emit(&format!("pty-data-{}", target_id), tail);
                     }
@@ -690,7 +826,7 @@ impl PtyManager {
     }
 
     pub fn write(&self, id: &str, data: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = sessions.get_mut(id) {
             session
                 .writer
@@ -707,7 +843,7 @@ impl PtyManager {
     }
 
     pub fn write_raw(&self, id: &str, data: &[u8]) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = sessions.get_mut(id) {
             session
                 .writer
@@ -724,7 +860,7 @@ impl PtyManager {
     }
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = sessions.get(id) {
             session
                 .master
@@ -742,7 +878,7 @@ impl PtyManager {
     }
 
     pub fn close(&self, id: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut session) = sessions.remove(id) {
             let _ = session.child.kill();
             if let Some(p) = session.cleanup_file.take() {
@@ -750,6 +886,22 @@ impl PtyManager {
             }
         }
         Ok(())
+    }
+
+    /// Terminates all active and standby PTYs and cleans up temporary askpass directories on app exit.
+    pub fn close_all(&self) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut session) in sessions.drain() {
+            let _ = session.child.kill();
+            if let Some(p) = session.cleanup_file.take() {
+                safe_remove_path(p);
+            }
+        }
+        drop(sessions);
+        let mut standbys = self.standby_ptys.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut standby) in standbys.drain() {
+            let _ = standby.child.kill();
+        }
     }
 
     /// Resolves any active foreground subshell (`pty-sub-{session_id}-*`) or interactive REPL/container
@@ -915,7 +1067,61 @@ fn normalize_conpty_soft_wraps(raw: &str) -> String {
 
 #[cfg(test)]
 mod pty_tests {
-    use super::{normalize_conpty_soft_wraps, utf8_complete_prefix_len};
+    use super::{
+        decode_bytes_with_encoding, decode_pty_bytes_smart, normalize_conpty_soft_wraps,
+        utf8_complete_prefix_len, PtyStreamDecoder,
+    };
+
+    #[test]
+    fn test_decode_bytes_with_encoding_supports_all_charsets_and_split_chunks() {
+        let sample_zh = "简体中文测试 · 系统正常";
+        let (gb_bytes, _, _) = encoding_rs::GB18030.encode(sample_zh);
+        assert_eq!(decode_bytes_with_encoding(&gb_bytes, Some("gb18030")), sample_zh);
+        assert_eq!(decode_bytes_with_encoding(&gb_bytes, Some("auto")), sample_zh);
+        assert_eq!(decode_bytes_with_encoding(sample_zh.as_bytes(), Some("utf-8")), sample_zh);
+
+        let sample_tw = "繁體中文資料庫連線";
+        let (big5_bytes, _, _) = encoding_rs::BIG5.encode(sample_tw);
+        assert_eq!(decode_bytes_with_encoding(&big5_bytes, Some("big5")), sample_tw);
+
+        let sample_ja = "サーバー接続確認";
+        let (sjis_bytes, _, _) = encoding_rs::SHIFT_JIS.encode(sample_ja);
+        assert_eq!(decode_bytes_with_encoding(&sjis_bytes, Some("shift_jis")), sample_ja);
+
+        let sample_ko = "서버 연결 정상";
+        let (euckr_bytes, _, _) = encoding_rs::EUC_KR.encode(sample_ko);
+        assert_eq!(decode_bytes_with_encoding(&euckr_bytes, Some("euc-kr")), sample_ko);
+
+        // Streaming decoder handles 1-byte split chunks across multibyte DBCS boundaries cleanly
+        let mut dec = PtyStreamDecoder::new(Some("big5"));
+        let mut rebuilt = String::new();
+        for b in big5_bytes.iter() {
+            rebuilt.push_str(&dec.decode_chunk(&[*b]));
+        }
+        rebuilt.push_str(&dec.finish());
+        assert_eq!(rebuilt, sample_tw);
+    }
+
+    #[test]
+    fn test_decode_pty_bytes_smart_handles_utf8_and_gb18030() {
+        // Pure UTF-8 passes through losslessly
+        let utf8 = "系统正常 · UTF-8 中文\r\n".as_bytes();
+        assert_eq!(decode_pty_bytes_smart(utf8), "系统正常 · UTF-8 中文\r\n");
+
+        // Pure GBK/GB18030 Chinese output from legacy ERP/AIX/Windows host decodes cleanly (zero U+FFFD)
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode("连接超时，请检查数据库\r\n");
+        let decoded = decode_pty_bytes_smart(&gbk_bytes);
+        assert_eq!(decoded, "连接超时，请检查数据库\r\n");
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        // UTF-8 with a stray invalid byte prefers UTF-8 so surrounding valid UTF-8 is never garbled
+        let mut mixed = "正常中文 ".as_bytes().to_vec();
+        mixed.push(0xFF);
+        mixed.extend_from_slice(" ok".as_bytes());
+        let decoded_mixed = decode_pty_bytes_smart(&mixed);
+        assert!(decoded_mixed.contains("正常中文"));
+        assert!(decoded_mixed.ends_with(" ok"));
+    }
 
     #[test]
     fn test_utf8_complete_prefix_len_holds_back_partial_sequences() {

@@ -206,6 +206,11 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [isFullscreen]);
 
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
+  const compressIdleRef = useRef(compressIdle);
+  compressIdleRef.current = compressIdle;
+
   // Mount rrweb Replayer when in 'ui' mode
   useEffect(() => {
     if (viewMode !== 'ui' || domEvents.length < 2 || !rrwebHostRef.current) return;
@@ -229,8 +234,8 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
 
     const replayer = new Replayer(domEvents, {
       root: host,
-      speed,
-      skipInactive: compressIdle,
+      speed: speedRef.current,
+      skipInactive: compressIdleRef.current,
       showWarning: false,
       showDebug: false,
       triggerFocus: false,
@@ -322,6 +327,11 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
     };
   }, [playing, viewMode, uiDurationSecs]);
 
+  const initialTerminalThemeRef = useRef(theme.terminal);
+  initialTerminalThemeRef.current = theme.terminal;
+  const emptyEventsNoticeRef = useRef(t('rec_empty_events_notice'));
+  emptyEventsNoticeRef.current = t('rec_empty_events_notice');
+
   // Mount xterm canvas ONLY when in 'terminal' mode and `cast` changes
   useEffect(() => {
     if (viewMode !== 'terminal' || !termContainerRef.current || !cast) return;
@@ -337,7 +347,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
       fontFamily: '"JetBrains Mono", Consolas, monospace',
       fontSize: 13,
       lineHeight: 1.35,
-      theme: theme.terminal,
+      theme: initialTerminalThemeRef.current,
       cols: Math.max(60, cast.width || 100),
       rows: Math.max(18, cast.height || 30),
       scrollback: 5000,
@@ -365,7 +375,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
 
     const outputEventsCount = cast.events.filter((e) => e.code === 'o').length;
     if (outputEventsCount === 0) {
-      term.writeln(`\x1b[33m[${t('rec_empty_events_notice')}]\x1b[0m`);
+      term.writeln(`\x1b[33m[${emptyEventsNoticeRef.current}]\x1b[0m`);
     }
 
     let resizeObserver: ResizeObserver | null = null;

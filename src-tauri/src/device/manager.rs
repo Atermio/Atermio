@@ -439,6 +439,7 @@ impl DeviceSessionManager {
             Arc::clone(&active_stream_id),
             Arc::clone(&emit_unsolicited),
             broadcast_tx.clone(),
+            sess_cfg.encoding.clone(),
         );
 
         let mut session = DeviceSession::new(transport, source, sink, cfg);
@@ -719,6 +720,7 @@ impl DeviceSessionManager {
             flow_control,
             dtr: true,
             rts: true,
+            encoding: sess_cfg.encoding.clone(),
         };
 
         let serial_transport = SerialPortTransport::open(&open_cfg).map_err(|e| {
@@ -781,6 +783,7 @@ impl DeviceSessionManager {
             Arc::clone(&active_stream_id),
             Arc::clone(&emit_unsolicited),
             broadcast_tx.clone(),
+            sess_cfg.encoding.clone(),
         );
 
         let mut session = DeviceSession::new(transport, source, sink, cfg);

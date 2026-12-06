@@ -58,7 +58,7 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
 
   // Dynamically calculate and fit xterm dimensions to display 100% of output without scrollbars
   const adjustTerminalHeight = useCallback((term: Terminal) => {
-    if (!term || !containerRef.current) return;
+    if (!term || !containerRef.current || containerRef.current.clientWidth < 80) return;
     const dims = fitRef.current?.proposeDimensions();
     const cols = dims ? Math.max(40, dims.cols) : term.cols;
 
@@ -82,15 +82,26 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
     containerRef.current.style.height = `${targetRows * cellHeight}px`;
   }, [prompt, command, content]);
 
+  const initialStatusRef = useRef(status);
+  initialStatusRef.current = status;
+  const initialThemeRef = useRef(theme.terminal);
+  initialThemeRef.current = theme.terminal;
+  const buildStreamTextRef = useRef(buildStreamText);
+  buildStreamTextRef.current = buildStreamText;
+  const adjustTerminalHeightRef = useRef(adjustTerminalHeight);
+  adjustTerminalHeightRef.current = adjustTerminalHeight;
+
   // Initialize xterm instance
   useEffect(() => {
     if (!containerRef.current) return;
+    const initStatus = initialStatusRef.current;
+    const initTermTheme = initialThemeRef.current;
 
     const term = new Terminal({
       cols: 100,
       rows: 1,
-      cursorBlink: status === 'running',
-      cursorStyle: status === 'running' ? 'block' : 'underline',
+      cursorBlink: initStatus === 'running',
+      cursorStyle: initStatus === 'running' ? 'block' : 'underline',
       disableStdin: true,
       convertEol: true,
       allowTransparency: true,
@@ -102,25 +113,25 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
       minimumContrastRatio: 4.5,
       theme: {
         background: 'transparent',
-        foreground: theme.terminal.foreground || '#e2e8f0',
-        cursor: status === 'running' ? (theme.terminal.cursor || '#38bdf8') : 'transparent',
+        foreground: initTermTheme.foreground || '#e2e8f0',
+        cursor: initStatus === 'running' ? (initTermTheme.cursor || '#38bdf8') : 'transparent',
         selectionBackground: 'rgba(99, 102, 241, 0.35)',
-        black: theme.terminal.black,
-        red: theme.terminal.red,
-        green: theme.terminal.green,
-        yellow: theme.terminal.yellow,
-        blue: theme.terminal.blue,
-        magenta: theme.terminal.magenta,
-        cyan: theme.terminal.cyan,
-        white: theme.terminal.white,
-        brightBlack: theme.terminal.brightBlack,
-        brightRed: theme.terminal.brightRed,
-        brightGreen: theme.terminal.brightGreen,
-        brightYellow: theme.terminal.brightYellow,
-        brightBlue: theme.terminal.brightBlue,
-        brightMagenta: theme.terminal.brightMagenta,
-        brightCyan: theme.terminal.brightCyan,
-        brightWhite: theme.terminal.brightWhite,
+        black: initTermTheme.black,
+        red: initTermTheme.red,
+        green: initTermTheme.green,
+        yellow: initTermTheme.yellow,
+        blue: initTermTheme.blue,
+        magenta: initTermTheme.magenta,
+        cyan: initTermTheme.cyan,
+        white: initTermTheme.white,
+        brightBlack: initTermTheme.brightBlack,
+        brightRed: initTermTheme.brightRed,
+        brightGreen: initTermTheme.brightGreen,
+        brightYellow: initTermTheme.brightYellow,
+        brightBlue: initTermTheme.brightBlue,
+        brightMagenta: initTermTheme.brightMagenta,
+        brightCyan: initTermTheme.brightCyan,
+        brightWhite: initTermTheme.brightWhite,
       },
     });
 
@@ -131,19 +142,19 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
     termRef.current = term;
     fitRef.current = fitAddon;
 
-    const fullStream = buildStreamText();
+    const fullStream = buildStreamTextRef.current();
     if (fullStream) {
       term.write(fullStream, () => {
-        adjustTerminalHeight(term);
+        adjustTerminalHeightRef.current(term);
       });
     } else {
-      adjustTerminalHeight(term);
+      adjustTerminalHeightRef.current(term);
     }
 
     const resizeObserver = new ResizeObserver(() => {
       try {
         if (termRef.current) {
-          adjustTerminalHeight(termRef.current);
+          adjustTerminalHeightRef.current(termRef.current);
         }
       } catch {}
     });

@@ -21,6 +21,8 @@ pub struct SerialOpenConfig {
     pub flow_control: String,
     pub dtr: bool,
     pub rts: bool,
+    #[serde(default)]
+    pub encoding: Option<String>,
 }
 
 impl Default for SerialOpenConfig {
@@ -34,6 +36,7 @@ impl Default for SerialOpenConfig {
             flow_control: "none".to_string(),
             dtr: true,
             rts: true,
+            encoding: None,
         }
     }
 }
@@ -449,6 +452,7 @@ impl RawSerialManager {
         let exit_event = format!("pty-exit-{}", id);
         let id_worker = id.clone();
         let port_name_watch = cfg.port_name.clone();
+        let encoding_worker = cfg.encoding.clone();
         let existed_in_enum = is_serial_port_present(&port_name_watch);
 
         // Emit serial connection banner so user immediately sees UART link parameters
@@ -470,7 +474,7 @@ impl RawSerialManager {
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            let mut carry: Vec<u8> = Vec::new();
+            let mut decoder = crate::pty::PtyStreamDecoder::new(encoding_worker.as_deref());
             let mut exit_code: i32 = 0;
             let mut last_health_check = Instant::now();
             let mut last_enum_check = Instant::now();
@@ -514,20 +518,8 @@ impl RawSerialManager {
                     Ok(n) if n > 0 => {
                         last_health_check = Instant::now();
                         last_enum_check = Instant::now();
-                        carry.extend_from_slice(&buf[..n]);
-                        let valid_up_to = match std::str::from_utf8(&carry) {
-                            Ok(_) => carry.len(),
-                            Err(e) => {
-                                if e.error_len().is_some() {
-                                    carry.len()
-                                } else {
-                                    e.valid_up_to()
-                                }
-                            }
-                        };
-                        if valid_up_to > 0 {
-                            let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
-                            let text = String::from_utf8_lossy(&chunk).to_string();
+                        let text = decoder.decode_chunk(&buf[..n]);
+                        if !text.is_empty() {
                             let _ = broadcast_worker.send(text.clone());
                             let _ = app.emit(&data_event, text);
                         }
@@ -559,8 +551,8 @@ impl RawSerialManager {
                 }
             }
 
-            if !carry.is_empty() {
-                let tail = String::from_utf8_lossy(&carry).to_string();
+            let tail = decoder.finish();
+            if !tail.is_empty() {
                 let _ = broadcast_worker.send(tail.clone());
                 let _ = app.emit(&data_event, tail);
             }

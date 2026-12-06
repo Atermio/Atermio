@@ -84,9 +84,19 @@ pub struct TauriDeviceEventSink {
     active_stream_id: Arc<Mutex<Option<String>>>,
     emit_unsolicited: Arc<AtomicBool>,
     broadcast_tx: broadcast::Sender<Event>,
+    encoding: Option<String>,
+    /// Tracks the last interactive prompt emitted via `Event::NeedInput` for the active stream
+    /// `(exec_id, normalized_prompt_compact)` so identical re-prompts and committed prompt echoes
+    /// are never duplicated on the frontend stream.
+    last_need_input_emitted: Option<(String, String)>,
+}
+
+fn compact_prompt_key(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 impl TauriDeviceEventSink {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_id: String,
         app: Option<AppHandle>,
@@ -96,6 +106,7 @@ impl TauriDeviceEventSink {
         active_stream_id: Arc<Mutex<Option<String>>>,
         emit_unsolicited: Arc<AtomicBool>,
         broadcast_tx: broadcast::Sender<Event>,
+        encoding: Option<String>,
     ) -> Self {
         Self {
             session_id,
@@ -106,6 +117,8 @@ impl TauriDeviceEventSink {
             active_stream_id,
             emit_unsolicited,
             broadcast_tx,
+            encoding,
+            last_need_input_emitted: None,
         }
     }
 }
@@ -124,8 +137,14 @@ impl EventSink for TauriDeviceEventSink {
                     *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = Some(prompt.clone());
                 }
             }
-            Event::Done { end_prompt: Some(p), .. } => {
-                *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+            Event::Done { end_prompt, .. } => {
+                if let Some(p) = end_prompt {
+                    *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+                }
+                self.last_need_input_emitted = None;
+            }
+            Event::Closed(_) => {
+                self.last_need_input_emitted = None;
             }
             _ => {}
         }
@@ -136,7 +155,7 @@ impl EventSink for TauriDeviceEventSink {
                 Event::Raw(bytes) => {
                     use tauri::Manager;
                     let event_name = format!("pty-data-{}", self.session_id);
-                    let text = String::from_utf8_lossy(bytes).to_string();
+                    let text = crate::pty::decode_bytes_with_encoding(bytes, self.encoding.as_deref());
                     if let Some(rec) = app.try_state::<crate::recorder::SessionRecorderManager>() {
                         rec.record_output(&self.session_id, &text);
                     }
@@ -155,6 +174,22 @@ impl EventSink for TauriDeviceEventSink {
                     let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(exec_id) = active_id {
                         for line in lines {
+                            // Suppress exact committed echo of a prompt line that was already
+                            // emitted via `Event::NeedInput` (e.g. H3C `(To leave...):` on Enter
+                            // or `Are you sure? [Y/N]:y` after user answered `y`).
+                            if let Some((ref prev_exec, ref prev_compact)) = self.last_need_input_emitted {
+                                if prev_exec == &exec_id && !prev_compact.is_empty() {
+                                    let line_compact = compact_prompt_key(line);
+                                    if line_compact == *prev_compact
+                                        || (line_compact.starts_with(prev_compact.as_str())
+                                            && line_compact.len() <= prev_compact.len() + 4)
+                                    {
+                                        self.last_need_input_emitted = None;
+                                        continue;
+                                    }
+                                    self.last_need_input_emitted = None;
+                                }
+                            }
                             let _ = app.emit(
                                 "command-output-chunk",
                                 serde_json::json!({
@@ -193,13 +228,24 @@ impl EventSink for TauriDeviceEventSink {
                     if let Some((line, kind)) = format_need_input_line(state) {
                         let active_id = self.active_stream_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         if let Some(exec_id) = active_id {
-                            let _ = app.emit(
-                                "command-output-chunk",
-                                serde_json::json!({
-                                    "execution_id": exec_id,
-                                    "line": line,
-                                }),
-                            );
+                            let compact = compact_prompt_key(&line);
+                            let is_dup_prompt = kind != "pager"
+                                && self
+                                    .last_need_input_emitted
+                                    .as_ref()
+                                    .is_some_and(|(pe, pc)| pe == &exec_id && pc == &compact);
+                            if !is_dup_prompt {
+                                if kind != "pager" {
+                                    self.last_need_input_emitted = Some((exec_id.clone(), compact));
+                                }
+                                let _ = app.emit(
+                                    "command-output-chunk",
+                                    serde_json::json!({
+                                        "execution_id": exec_id,
+                                        "line": line,
+                                    }),
+                                );
+                            }
                         } else if self.emit_unsolicited.load(Ordering::SeqCst) {
                             let _ = app.emit(
                                 "device-need-input",
@@ -220,5 +266,42 @@ impl EventSink for TauriDeviceEventSink {
         // 3. Broadcast event to listeners (e.g. command runners awaiting Done)
         let _ = self.broadcast_tx.send(event);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_need_input_line_handles_h3c_save_prompts_and_compact_dedup_key() {
+        let confirm = ScreenState::Confirm {
+            question: "The current configuration will be written to the device. Are you sure? [Y/N]:".into(),
+            default: None,
+        };
+        let (line, kind) = format_need_input_line(&confirm).expect("confirm line");
+        assert_eq!(kind, "confirm");
+        assert_eq!(
+            line,
+            "The current configuration will be written to the device. Are you sure? [Y/N]: "
+        );
+
+        let key_prompt = compact_prompt_key(&line);
+        let key_echo = compact_prompt_key(
+            "The current configuration will be written to the device. Are you sure? [Y/N]:y",
+        );
+        assert!(key_echo.starts_with(&key_prompt));
+        assert!(key_echo.len() <= key_prompt.len() + 4);
+
+        let filename_prompt = ScreenState::Input {
+            label: "(To leave the existing filename unchanged, press the enter key):".into(),
+            default: String::new(),
+        };
+        let (fn_line, fn_kind) = format_need_input_line(&filename_prompt).expect("input line");
+        assert_eq!(fn_kind, "input");
+        assert_eq!(
+            compact_prompt_key(&fn_line),
+            compact_prompt_key("(To leave the existing filename unchanged, press the enter key):")
+        );
     }
 }

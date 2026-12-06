@@ -37,16 +37,21 @@ import {
   createBackupFile,
   parseBackupFile,
 } from './backup';
+import {
+  PortablePreferences,
+  applyPortableAiConfig,
+  applyPortablePreferences,
+  collectPortableAiConfig,
+  collectPortablePreferences,
+  mergePortablePreferences,
+} from './preferencesSync';
 
 const STORAGE_KEY_CLOUD_SYNC = 'aiterminal_cloud_sync_config';
 const STORAGE_KEY_CLOUD_HISTORY = 'aiterminal_cloud_sync_history';
 const STORAGE_KEY_DEVICE_ID = 'aiterminal_sync_device_id';
 
 export interface CloudSnapshotData extends BackupData {
-  preferences?: {
-    themeId?: string;
-    language?: string;
-  };
+  preferences?: PortablePreferences;
 }
 
 export interface CloudSyncConflictPreview {
@@ -246,12 +251,10 @@ export function collectScopedSnapshotData(scope: CloudSyncScope): CloudSnapshotD
   const mcpServers: McpServerConfig[] | undefined = scope.mcpServers
     ? getSavedMcpServers()
     : undefined;
-  const preferences = scope.preferences
-    ? {
-        themeId: localStorage.getItem('aiterminal_theme') || undefined,
-        language: localStorage.getItem('aiterminal_language') || undefined,
-      }
-    : undefined;
+  const preferences = scope.preferences ? collectPortablePreferences() : undefined;
+  const { aiConfig, aiProviderProfiles } = scope.preferences
+    ? collectPortableAiConfig(false)
+    : { aiConfig: undefined, aiProviderProfiles: undefined };
 
   return {
     sessions,
@@ -263,12 +266,15 @@ export function collectScopedSnapshotData(scope: CloudSyncScope): CloudSnapshotD
     bastionProviders: scope.bastionProviders !== false ? getSavedJumpServers() : undefined,
     hubSources: scope.hubSources !== false ? getHubSources() : undefined,
     preferences,
+    aiConfig,
+    aiProviderProfiles,
   };
 }
 
 /**
- * Collects full cross-platform snapshot including Vault-decrypted 2FA entries & Managed SSH Keys
- * (strictly only when `allowEncryptedSecrets` is true so sensitive keys are never uploaded plaintext).
+ * Collects full cross-platform snapshot including Vault-decrypted 2FA entries, Managed SSH Keys,
+ * and AI provider API keys (strictly only when `allowEncryptedSecrets` is true so sensitive
+ * credentials are never uploaded plaintext).
  */
 export async function collectScopedSnapshotDataAsync(
   scope: CloudSyncScope,
@@ -282,10 +288,15 @@ export async function collectScopedSnapshotDataAsync(
     scope.totpEntries !== false ? exportTotpPortable() : Promise.resolve([]),
     scope.managedKeys !== false ? exportManagedSshKeysPortable() : Promise.resolve([]),
   ]);
+  const { aiConfig, aiProviderProfiles } = scope.preferences
+    ? collectPortableAiConfig(true)
+    : { aiConfig: undefined, aiProviderProfiles: undefined };
   return {
     ...base,
     totpEntries: totpEntries.length > 0 ? totpEntries : undefined,
     managedKeys: managedKeys.length > 0 ? managedKeys : undefined,
+    aiConfig,
+    aiProviderProfiles,
   };
 }
 
@@ -334,18 +345,12 @@ export function applyScopedSnapshotData(
     managedKeys: scope.managedKeys !== false ? snapshot.managedKeys : undefined,
     bastionProviders: scope.bastionProviders !== false ? snapshot.bastionProviders : undefined,
     hubSources: scope.hubSources !== false ? snapshot.hubSources : undefined,
+    preferences: scope.preferences ? snapshot.preferences : undefined,
+    aiConfig: scope.preferences ? snapshot.aiConfig : undefined,
+    aiProviderProfiles: scope.preferences ? snapshot.aiProviderProfiles : undefined,
   };
 
   applyBackupData(filtered, mode);
-
-  if (scope.preferences && snapshot.preferences) {
-    if (snapshot.preferences.themeId) {
-      localStorage.setItem('aiterminal_theme', snapshot.preferences.themeId);
-    }
-    if (snapshot.preferences.language) {
-      localStorage.setItem('aiterminal_language', snapshot.preferences.language);
-    }
-  }
 }
 
 export function mergeCloudSnapshots(
@@ -409,6 +414,38 @@ export function mergeCloudSnapshots(
         }
       : undefined;
 
+  const mergedPreferences =
+    local.preferences || remote.preferences
+      ? mergePortablePreferences(local.preferences, remote.preferences)
+      : undefined;
+
+  const mergedAiConfig =
+    local.aiConfig || remote.aiConfig
+      ? {
+          ...(remote.aiConfig || {}),
+          ...(local.aiConfig || {}),
+          apiKey: local.aiConfig?.apiKey?.trim()
+            ? local.aiConfig.apiKey
+            : remote.aiConfig?.apiKey || '',
+        }
+      : undefined;
+
+  const mergedAiProfiles =
+    local.aiProviderProfiles || remote.aiProviderProfiles
+      ? (() => {
+          const out = { ...(remote.aiProviderProfiles || {}) };
+          for (const [id, loc] of Object.entries(local.aiProviderProfiles || {})) {
+            const rem = out[id];
+            out[id] = {
+              ...(rem || {}),
+              ...loc,
+              apiKey: loc.apiKey?.trim() ? loc.apiKey : rem?.apiKey || '',
+            };
+          }
+          return out;
+        })()
+      : undefined;
+
   return {
     sessions: Array.from(sessionMap.values()),
     groups: Array.from(groupMap.values()),
@@ -420,10 +457,9 @@ export function mergeCloudSnapshots(
     managedKeys: keyMap.size > 0 ? Array.from(keyMap.values()) : undefined,
     bastionProviders: bastionMap.size > 0 ? Array.from(bastionMap.values()) : undefined,
     hubSources: hubMap.size > 0 ? Array.from(hubMap.values()) : undefined,
-    preferences: {
-      ...(remote.preferences || {}),
-      ...(local.preferences || {}),
-    },
+    preferences: mergedPreferences,
+    aiConfig: mergedAiConfig as CloudSnapshotData['aiConfig'],
+    aiProviderProfiles: mergedAiProfiles,
   };
 }
 
@@ -536,10 +572,14 @@ export async function pullSnapshotFromCloud(
   const remoteData = await decodeSnapshotEnvelope(downloaded.content, config);
   applyScopedSnapshotData(remoteData, config.scope, mode);
   if (config.scope.totpEntries !== false && remoteData.totpEntries?.length) {
-    await importTotpPortable(remoteData.totpEntries, mode === 'overwrite').catch(() => {});
+    await importTotpPortable(remoteData.totpEntries, mode === 'overwrite').catch((err) =>
+      console.warn('Failed importing cloud-synced TOTP entries:', err)
+    );
   }
   if (config.scope.managedKeys !== false && remoteData.managedKeys?.length) {
-    await importManagedSshKeysPortable(remoteData.managedKeys, mode === 'overwrite').catch(() => {});
+    await importManagedSshKeysPortable(remoteData.managedKeys, mode === 'overwrite').catch((err) =>
+      console.warn('Failed importing cloud-synced managed SSH keys:', err)
+    );
   }
 
   const newLocalData = await collectScopedSnapshotDataAsync(
@@ -735,10 +775,22 @@ export async function resolveCloudSyncConflict(
     saveHubSources(merged.hubSources);
   }
   if (config.scope.totpEntries !== false && merged.totpEntries?.length) {
-    await importTotpPortable(merged.totpEntries, true).catch(() => {});
+    await importTotpPortable(merged.totpEntries, true).catch((err) =>
+      console.warn('Failed importing merged TOTP entries:', err)
+    );
   }
   if (config.scope.managedKeys !== false && merged.managedKeys?.length) {
-    await importManagedSshKeysPortable(merged.managedKeys, true).catch(() => {});
+    await importManagedSshKeysPortable(merged.managedKeys, true).catch((err) =>
+      console.warn('Failed importing merged managed SSH keys:', err)
+    );
+  }
+  if (config.scope.preferences) {
+    if (merged.preferences) {
+      applyPortablePreferences(merged.preferences, 'overwrite');
+    }
+    if (merged.aiConfig || merged.aiProviderProfiles) {
+      applyPortableAiConfig(merged.aiConfig, merged.aiProviderProfiles, 'overwrite');
+    }
   }
   window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
 

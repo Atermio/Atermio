@@ -152,6 +152,9 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
       'aiterminal_saved_sessions',
       'aiterminal_cloud_sync_config',
       'aiterminal_bastion_jumpservers',
+      'aiterminal_ai_config',
+      'aiterminal_ai_provider_profiles',
+      'aiterminal_inbound_mcp_config',
     ];
     for (const k of keysToInspect) {
       const raw = localStorage.getItem(k);
@@ -198,12 +201,18 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
               upgradeMap.set(legacyVals[i], ciphers[i]);
               rememberVaultPair(ciphers[i], plains[i]);
             }
-            const upgraded = parsed.map((s: any) => ({
-              ...s,
-              password: upgradeMap.get(s.password) || s.password,
-              jumpHostPassword: upgradeMap.get(s.jumpHostPassword) || s.jumpHostPassword,
-            }));
-            localStorage.setItem('aiterminal_saved_sessions', JSON.stringify(upgraded));
+            // Re-read CURRENT storage after async IPC calls so any session added or edited
+            // concurrently during startup hydration is never clobbered.
+            const latestRaw = localStorage.getItem('aiterminal_saved_sessions');
+            const latestParsed = latestRaw ? JSON.parse(latestRaw) : parsed;
+            if (Array.isArray(latestParsed)) {
+              const upgraded = latestParsed.map((s: any) => ({
+                ...s,
+                password: upgradeMap.get(s.password) || s.password,
+                jumpHostPassword: upgradeMap.get(s.jumpHostPassword) || s.jumpHostPassword,
+              }));
+              localStorage.setItem('aiterminal_saved_sessions', JSON.stringify(upgraded));
+            }
           }
         }
       } catch {
@@ -211,7 +220,139 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
       }
     }
 
+    // Transparently upgrade any legacy enc:v1: or plaintext AI / MCP secrets to AES-256-GCM enc:v2:
+    try {
+      const candidates = new Set<string>();
+      const collectUpgradeable = (val: unknown) => {
+        if (typeof val === 'string' && val.trim().length > 0 && !val.startsWith(ENC_V2_PREFIX)) {
+          candidates.add(val);
+        }
+      };
+
+      const rawAiCfg = localStorage.getItem('aiterminal_ai_config');
+      if (rawAiCfg) {
+        try {
+          collectUpgradeable(JSON.parse(rawAiCfg)?.apiKey);
+        } catch {
+          // Ignore corrupt JSON
+        }
+      }
+
+      const rawProfiles = localStorage.getItem('aiterminal_ai_provider_profiles');
+      if (rawProfiles) {
+        try {
+          const parsedProfiles = JSON.parse(rawProfiles);
+          if (parsedProfiles && typeof parsedProfiles === 'object' && !Array.isArray(parsedProfiles)) {
+            for (const prof of Object.values(parsedProfiles as Record<string, any>)) {
+              collectUpgradeable(prof?.apiKey);
+            }
+          }
+        } catch {
+          // Ignore corrupt JSON
+        }
+      }
+
+      const rawMcpCfg = localStorage.getItem('aiterminal_inbound_mcp_config');
+      if (rawMcpCfg) {
+        try {
+          collectUpgradeable(JSON.parse(rawMcpCfg)?.bearer_token);
+        } catch {
+          // Ignore corrupt JSON
+        }
+      }
+
+      if (candidates.size > 0) {
+        const rawList = Array.from(candidates);
+        const legacyV1 = rawList.filter((v) => v.startsWith('enc:v1:'));
+        const legacyPlainMap = new Map<string, string>();
+        if (legacyV1.length > 0) {
+          const decodedV1 = await invoke<string[]>('vault_decrypt_batch', { values: legacyV1 });
+          for (let i = 0; i < legacyV1.length; i++) {
+            if (decodedV1[i]) {
+              legacyPlainMap.set(legacyV1[i], decodedV1[i]);
+            }
+          }
+        }
+
+        const encryptInputs: { raw: string; plain: string }[] = [];
+        for (const rawVal of rawList) {
+          const plain = rawVal.startsWith('enc:v1:') ? legacyPlainMap.get(rawVal) || '' : rawVal;
+          if (plain) {
+            encryptInputs.push({ raw: rawVal, plain });
+          }
+        }
+
+        if (encryptInputs.length > 0) {
+          const ciphers = await invoke<string[]>('vault_encrypt_batch', {
+            values: encryptInputs.map((x) => x.plain),
+          });
+          const upgradeMap = new Map<string, string>();
+          for (let i = 0; i < encryptInputs.length; i++) {
+            if (ciphers[i]) {
+              upgradeMap.set(encryptInputs[i].raw, ciphers[i]);
+              rememberVaultPair(ciphers[i], encryptInputs[i].plain);
+            }
+          }
+
+          // Re-read CURRENT storage after async IPC calls so concurrent user edits are never clobbered.
+          const latestAiCfg = localStorage.getItem('aiterminal_ai_config');
+          if (latestAiCfg) {
+            try {
+              const parsed = JSON.parse(latestAiCfg);
+              if (parsed && typeof parsed.apiKey === 'string' && upgradeMap.has(parsed.apiKey)) {
+                parsed.apiKey = upgradeMap.get(parsed.apiKey);
+                localStorage.setItem('aiterminal_ai_config', JSON.stringify(parsed));
+              }
+            } catch {
+              // Ignore
+            }
+          }
+
+          const latestProfiles = localStorage.getItem('aiterminal_ai_provider_profiles');
+          if (latestProfiles) {
+            try {
+              const parsed = JSON.parse(latestProfiles);
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                let changed = false;
+                for (const prof of Object.values(parsed as Record<string, any>)) {
+                  if (prof && typeof prof.apiKey === 'string' && upgradeMap.has(prof.apiKey)) {
+                    prof.apiKey = upgradeMap.get(prof.apiKey);
+                    changed = true;
+                  }
+                }
+                if (changed) {
+                  localStorage.setItem('aiterminal_ai_provider_profiles', JSON.stringify(parsed));
+                }
+              }
+            } catch {
+              // Ignore
+            }
+          }
+
+          const latestMcpCfg = localStorage.getItem('aiterminal_inbound_mcp_config');
+          if (latestMcpCfg) {
+            try {
+              const parsed = JSON.parse(latestMcpCfg);
+              if (
+                parsed &&
+                typeof parsed.bearer_token === 'string' &&
+                upgradeMap.has(parsed.bearer_token)
+              ) {
+                parsed.bearer_token = upgradeMap.get(parsed.bearer_token);
+                localStorage.setItem('aiterminal_inbound_mcp_config', JSON.stringify(parsed));
+              }
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal migration skip
+    }
+
     window.dispatchEvent(new CustomEvent('aiterminal_vault_hydrated'));
+    window.dispatchEvent(new CustomEvent('aiterminal_ai_provider_profiles_updated'));
   } catch (err) {
     console.warn('Vault hydration skipped:', err);
   }

@@ -1,12 +1,21 @@
-import React, { useEffect, useState, useRef, useCallback } from 'react';
+import React, { useEffect, useState, useRef, useCallback, lazy, Suspense } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
-import { NativeTerminal } from './NativeTerminal';
-import { RemoteDesktopView } from './RemoteDesktopView';
-import { X11ServerView } from './X11ServerView';
-import { FileManager } from './FileManager';
 import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow, Circle, Square, Bookmark } from 'lucide-react';
+
+const NativeTerminal = lazy(() =>
+  import('./NativeTerminal').then((m) => ({ default: m.NativeTerminal }))
+);
+const RemoteDesktopView = lazy(() =>
+  import('./RemoteDesktopView').then((m) => ({ default: m.RemoteDesktopView }))
+);
+const X11ServerView = lazy(() =>
+  import('./X11ServerView').then((m) => ({ default: m.X11ServerView }))
+);
+const FileManager = lazy(() =>
+  import('./FileManager').then((m) => ({ default: m.FileManager }))
+);
 import { getCustomLogDir } from '../utils/logging';
 import { startDomRecording, stopDomRecording, isDomRecordingSession, formatDurationHms } from '../utils/domRecorder';
 import { RecordingStatus } from '../types';
@@ -94,8 +103,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const [recElapsed, setRecElapsed] = useState<number>(0);
 
   useEffect(() => {
+    let disposed = false;
     invoke<RecordingStatus>('get_recording_status', { sessionId: session.id })
       .then((st) => {
+        if (disposed) return;
         setIsRecording(st.recording);
         setRecElapsed(Math.floor(st.elapsedSecs || 0));
         if (st.recording && !isDomRecordingSession(session.id)) {
@@ -104,6 +115,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       })
       .catch(() => {});
     return () => {
+      disposed = true;
       if (isDomRecordingSession(session.id)) {
         void stopDomRecording(session.id).finally(() => {
           invoke('stop_session_recording', { sessionId: session.id }).catch(() => {});
@@ -208,23 +220,25 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     } catch {}
   };
 
-  // Global hotkey: Ctrl+Shift+I to toggle between Shell and Agent mode
+  // Global hotkey: Ctrl+Shift+I toggles Shell <-> Agent strictly on the active tab,
+  // delegating through `handleModeChange` so switching from Native activates `streamActivated`
+  // and performs serial port handoff instead of rendering a blank viewport.
+  const handleModeChangeRef = useRef(handleModeChange);
+  handleModeChangeRef.current = handleModeChange;
+  const activeModeRef = useRef(activeMode);
+  activeModeRef.current = activeMode;
   useEffect(() => {
+    if (!isActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'I' || e.key === 'i')) {
         e.preventDefault();
-        setActiveMode((prev) => {
-          const next = prev === 'agent' ? 'shell' : 'agent';
-          try {
-            localStorage.setItem(`aiterminal_mode_${session.id}`, next);
-          } catch {}
-          return next;
-        });
+        const next: TerminalWorkbenchMode = activeModeRef.current === 'agent' ? 'shell' : 'agent';
+        void handleModeChangeRef.current(next);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [session.id]);
+  }, [isActive, session.id]);
 
   const isGraphicalSession =
     session.type === 'rdp' ||
@@ -371,41 +385,47 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       {/* Unified Terminal / Graphical Remote Desktop / X11 Display Viewport */}
       <div className="flex-1 min-h-0 relative overflow-hidden flex flex-col">
         {session.type === 'x11' ? (
-          <X11ServerView
-            session={session}
-            isActive={isActive}
-            isSplitMode={isSplitMode}
-            onUpdateSessionStatus={onUpdateSessionStatus}
-            onOpenCopilot={onOpenCopilot}
-          />
+          <Suspense fallback={null}>
+            <X11ServerView
+              session={session}
+              isActive={isActive}
+              isSplitMode={isSplitMode}
+              onUpdateSessionStatus={onUpdateSessionStatus}
+              onOpenCopilot={onOpenCopilot}
+            />
+          </Suspense>
         ) : isGraphicalSession ? (
-          <RemoteDesktopView
-            session={session}
-            aiConfig={aiConfig}
-            isActive={isActive}
-            isSplitMode={isSplitMode}
-            onUpdateSessionStatus={onUpdateSessionStatus}
-            onOpenCopilot={onOpenCopilot}
-          />
+          <Suspense fallback={null}>
+            <RemoteDesktopView
+              session={session}
+              aiConfig={aiConfig}
+              isActive={isActive}
+              isSplitMode={isSplitMode}
+              onUpdateSessionStatus={onUpdateSessionStatus}
+              onOpenCopilot={onOpenCopilot}
+            />
+          </Suspense>
         ) : (
         <div className={`w-full flex-1 min-h-0 relative flex flex-col ${isActive && isFileManagerOpen && showLocalFiles && isFileManagerFullscreen ? 'hidden' : ''}`}>
           {nativeActivated && (
             <div className={`w-full h-full flex-1 flex flex-col ${activeMode === 'native' ? '' : 'hidden'}`}>
-              <NativeTerminal
-                session={session.type === 'serial' ? { ...session, connectNonce: (session.connectNonce || 0) + serialHandoffNonce } : session}
-                isActive={isActive && activeMode === 'native'}
-                isViewSelected={activeMode === 'native'}
-                onUpdateSessionStatus={(status) => {
-                  if (activeMode === 'native') {
-                    onUpdateSessionStatus?.(status);
-                  }
-                }}
-                onUpdateSessionCredentials={onUpdateSessionCredentials}
-                onOpenSettings={onOpenSettings}
-                onSplitScreen={onSplitScreen}
-                isSplitMode={isSplitMode}
-                onCloseSplit={onCloseSplit}
-              />
+              <Suspense fallback={null}>
+                <NativeTerminal
+                  session={session.type === 'serial' ? { ...session, connectNonce: (session.connectNonce || 0) + serialHandoffNonce } : session}
+                  isActive={isActive && activeMode === 'native'}
+                  isViewSelected={activeMode === 'native'}
+                  onUpdateSessionStatus={(status) => {
+                    if (activeMode === 'native') {
+                      onUpdateSessionStatus?.(status);
+                    }
+                  }}
+                  onUpdateSessionCredentials={onUpdateSessionCredentials}
+                  onOpenSettings={onOpenSettings}
+                  onSplitScreen={onSplitScreen}
+                  isSplitMode={isSplitMode}
+                  onCloseSplit={onCloseSplit}
+                />
+              </Suspense>
             </div>
           )}
           {streamActivated && (
@@ -438,17 +458,19 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
         {/* FTP/SFTP File Manager Panel in Dock Mode (When showLocalFiles is TRUE) */}
         {isActive && isFileManagerOpen && showLocalFiles && (
-          <FileManager
-            session={session}
-            terminalCwd={terminalCwd}
-            isOpen={true}
-            onClose={onCloseFileManager}
-            isFullscreen={isFileManagerFullscreen}
-            onToggleFullscreen={onToggleFileManagerFullscreen}
-            layoutMode="dock"
-            showLocalFiles={true}
-            onToggleShowLocalFiles={onToggleShowLocalFiles}
-          />
+          <Suspense fallback={null}>
+            <FileManager
+              session={session}
+              terminalCwd={terminalCwd}
+              isOpen={true}
+              onClose={onCloseFileManager}
+              isFullscreen={isFileManagerFullscreen}
+              onToggleFullscreen={onToggleFileManagerFullscreen}
+              layoutMode="dock"
+              showLocalFiles={true}
+              onToggleShowLocalFiles={onToggleShowLocalFiles}
+            />
+          </Suspense>
         )}
       </div>
     </div>

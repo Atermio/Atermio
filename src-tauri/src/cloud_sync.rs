@@ -321,8 +321,10 @@ async fn webdav_ensure_namespace(
     let ns = validate_namespace(&cfg.namespace)?;
     let headers = build_auth_headers(cfg)?;
     let mut current = base;
-    let mkcol = Method::from_bytes(b"MKCOL").unwrap();
-    let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+    let mkcol = Method::from_bytes(b"MKCOL")
+        .map_err(|e| format!("Failed to construct MKCOL HTTP method: {}", e))?;
+    let propfind = Method::from_bytes(b"PROPFIND")
+        .map_err(|e| format!("Failed to construct PROPFIND HTTP method: {}", e))?;
 
     for seg in ns.split('/').filter(|s| !s.is_empty()) {
         current = join_url(&current, &encode_component(seg));

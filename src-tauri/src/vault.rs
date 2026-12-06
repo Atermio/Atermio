@@ -17,7 +17,6 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
-use hmac::Hmac;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -259,8 +258,7 @@ fn generate_random_bytes<const N: usize>() -> [u8; N] {
 
 fn derive_kek(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
     let mut out = [0u8; 32];
-    pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), salt, iterations.max(10_000), &mut out)
-        .expect("PBKDF2-HMAC-SHA256 derivation failed");
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations.max(10_000), &mut out);
     out
 }
 
@@ -605,7 +603,10 @@ impl VaultManager {
                 } else if let Some(rest) = v.strip_prefix(ENC_V1_PREFIX) {
                     decode_legacy_v1(rest).unwrap_or_default()
                 } else if v.starts_with(ENC_V2_PREFIX) {
-                    match decrypt_with_key(dek.as_ref().unwrap(), &v) {
+                    let Some(k) = dek.as_ref() else {
+                        return String::new();
+                    };
+                    match decrypt_with_key(k, &v) {
                         Ok(plain) => plain,
                         Err(err) => {
                             eprintln!("[Vault] Skipping unreadable enc:v2 secret in batch: {}", err);

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
@@ -29,6 +29,7 @@ import {
   Trash2,
   Copy,
   Pause,
+  Play,
   RotateCcw,
   X,
   Check,
@@ -57,8 +58,20 @@ import { RemoteFileInfo, RemoteDirectoryResult, FtpConfig, TransferTask } from '
 import {
   detectLanguageFromFilename,
   getLanguageBadgeLabel,
-  highlightEditorCode,
+  highlightEditorLines,
+  computeEditorHighlightWindow,
 } from '../utils/codeHighlighter';
+import {
+  formatPermissions,
+  formatFileTime,
+  formatBytes,
+  formatSpeed,
+  buildRemoteBreadcrumbs,
+  buildLocalBreadcrumbs,
+  resolveRemoteParentPath,
+} from '../utils/fileManagerHelpers';
+
+export { formatPermissions, formatFileTime };
 
 interface FileManagerProps {
   session?: Session | null;
@@ -71,46 +84,6 @@ interface FileManagerProps {
   layoutMode?: 'sidebar' | 'dock';
   showLocalFiles?: boolean;
   onToggleShowLocalFiles?: () => void;
-}
-
-// Convert numeric permissions (e.g. 0755, 644) or raw strings into readable symbolic permissions (e.g. drwxr-xr-x)
-export function formatPermissions(perm: string, isDir?: boolean): string {
-  if (!perm) return isDir ? 'drwxr-xr-x' : '-rw-r--r--';
-  const trimmed = perm.trim();
-  // Already symbolic
-  if (trimmed.includes('r') || trimmed.includes('w') || trimmed.includes('x')) {
-    return trimmed;
-  }
-  // Octal numbers e.g. 0755, 755, 644
-  const clean = trimmed.replace(/^0+/, '');
-  const digits = clean.length === 3 ? clean : clean.padStart(3, '0').slice(-3);
-  const octalToRwx = (d: string) => {
-    const n = parseInt(d, 10);
-    return (
-      (n & 4 ? 'r' : '-') +
-      (n & 2 ? 'w' : '-') +
-      (n & 1 ? 'x' : '-')
-    );
-  };
-  const prefix = isDir ? 'd' : '-';
-  if (digits.length === 3 && !isNaN(parseInt(digits, 10))) {
-    return prefix + octalToRwx(digits[0]) + octalToRwx(digits[1]) + octalToRwx(digits[2]);
-  }
-  return trimmed;
-}
-
-// Format timestamp to readable date/time (YYYY-MM-DD HH:MM)
-export function formatFileTime(timestamp: number, rawStr?: string | null): string {
-  if (rawStr && rawStr.trim()) return rawStr.trim();
-  if (!timestamp || timestamp <= 0) return '-';
-  const d = new Date(timestamp * 1000);
-  const pad = (n: number) => n.toString().padStart(2, '0');
-  const year = d.getFullYear();
-  const month = pad(d.getMonth() + 1);
-  const day = pad(d.getDate());
-  const hours = pad(d.getHours());
-  const mins = pad(d.getMinutes());
-  return `${year}-${month}-${day} ${hours}:${mins}`;
 }
 
 // Shared transfer state across all FileManager mounts (persists across sidebar/dock mode toggles)
@@ -156,7 +129,7 @@ let globalDragPayload: GlobalDragPayload | null = null;
 
 export type ColumnKey = 'name' | 'size' | 'actions' | 'modified' | 'permissions' | 'owner' | 'group';
 
-// Default column order requested: 文件名, 文件大小, 操作, 修改日期, 权限, 用户, 组
+// Default column order: Name, Size, Actions, Modified, Permissions, Owner, Group
 const DEFAULT_COLUMN_ORDER: ColumnKey[] = [
   'name',
   'size',
@@ -230,22 +203,26 @@ export const FileManager: React.FC<FileManagerProps> = ({
     keyPath: session?.keyPath || '',
   });
 
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+
   // Sync default FTP/SFTP fields when active session changes
   useEffect(() => {
+    const s = sessionRef.current;
     setSftpConfig(null);
     setFtpConfig({
-      host: session?.host || '',
+      host: s?.host || '',
       port: 21,
-      user: session?.user || '',
-      password: session?.password || '',
+      user: s?.user || '',
+      password: s?.password || '',
     });
     setFtpPortInput('21');
     setSftpDraft({
-      host: session?.host || '',
-      port: String(session?.type === 'ssh' ? (session?.port || 22) : 22),
-      user: session?.user || '',
-      password: session?.password || '',
-      keyPath: session?.keyPath || '',
+      host: s?.host || '',
+      port: String(s?.type === 'ssh' ? (s?.port || 22) : 22),
+      user: s?.user || '',
+      password: s?.password || '',
+      keyPath: s?.keyPath || '',
     });
   }, [session?.id]);
 
@@ -648,28 +625,127 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const editorLineNumbersRef = useRef<HTMLDivElement | null>(null);
   const editorHighlightRef = useRef<HTMLPreElement | null>(null);
   const [editorSyntaxEnabled, setEditorSyntaxEnabled] = useState(true);
+  const EDITOR_LINE_HEIGHT = 18;
+  const EDITOR_VIRTUAL_THRESHOLD = 400;
+  const EDITOR_OVERSCAN = 80;
+  const [editorViewport, setEditorViewport] = useState<{ startLine: number; endLine: number }>({
+    startLine: 0,
+    endLine: 200,
+  });
+  const editorViewportRef = useRef<{ startLine: number; endLine: number }>({
+    startLine: 0,
+    endLine: 200,
+  });
+  const lastOpenedEditorPathRef = useRef<string | null>(null);
 
   const fileLines = useMemo(() => {
     return (editingFile?.content ?? '').split('\n');
   }, [editingFile?.content]);
 
+  // Reset virtualized editor window only when opening a different file
+  useEffect(() => {
+    const curPath = editingFile?.path ?? null;
+    if (!curPath) {
+      lastOpenedEditorPathRef.current = null;
+      return;
+    }
+    if (curPath !== lastOpenedEditorPathRef.current) {
+      lastOpenedEditorPathRef.current = curPath;
+      const next = computeEditorHighlightWindow(
+        fileLines.length,
+        0,
+        720,
+        EDITOR_LINE_HEIGHT,
+        EDITOR_OVERSCAN
+      );
+      editorViewportRef.current = next;
+      setEditorViewport(next);
+    }
+  }, [editingFile?.path, fileLines.length]);
+
+  const updateEditorViewportForScroll = useCallback(
+    (scrollTop: number, clientHeight: number, force: boolean = false) => {
+      const total = fileLines.length;
+      if (total <= EDITOR_VIRTUAL_THRESHOLD) return;
+      const safeH = clientHeight > 0 ? clientHeight : 720;
+      const visStart = Math.max(0, Math.floor(scrollTop / EDITOR_LINE_HEIGHT));
+      const visEnd = Math.min(total, visStart + Math.max(20, Math.ceil(safeH / EDITOR_LINE_HEIGHT)));
+      const cur = editorViewportRef.current;
+      // Only shift the rendered slice when scrolling nears the overscan buffer edge
+      const nearTopEdge = cur.startLine > 0 && visStart < cur.startLine + 24;
+      const nearBottomEdge = cur.endLine < total && visEnd > cur.endLine - 24;
+      if (force || nearTopEdge || nearBottomEdge || cur.endLine > total) {
+        const next = computeEditorHighlightWindow(
+          total,
+          scrollTop,
+          safeH,
+          EDITOR_LINE_HEIGHT,
+          EDITOR_OVERSCAN
+        );
+        if (next.startLine !== cur.startLine || next.endLine !== cur.endLine) {
+          editorViewportRef.current = next;
+          setEditorViewport(next);
+        }
+      }
+    },
+    [fileLines.length]
+  );
+
+  const editorRenderRange = useMemo(() => {
+    const total = fileLines.length;
+    if (total <= EDITOR_VIRTUAL_THRESHOLD) {
+      return { startLine: 0, endLine: total };
+    }
+    const startLine = Math.min(Math.max(0, editorViewport.startLine), total);
+    const endLine = Math.min(Math.max(startLine, editorViewport.endLine), total);
+    return { startLine, endLine };
+  }, [fileLines.length, editorViewport]);
+
+  // Keep syntax backdrop and gutter pixel-locked to textarea scroll after virtual slice shifts
+  useLayoutEffect(() => {
+    const ta = editorTextareaRef.current;
+    if (!ta) return;
+    if (editorHighlightRef.current) {
+      editorHighlightRef.current.scrollTop = ta.scrollTop;
+      editorHighlightRef.current.scrollLeft = ta.scrollLeft;
+    }
+    if (editorLineNumbersRef.current) {
+      editorLineNumbersRef.current.scrollTop = ta.scrollTop;
+    }
+  }, [editorRenderRange.startLine, editorRenderRange.endLine, editorSyntaxEnabled]);
+
   const editorDetectedLang = useMemo(() => {
-    return detectLanguageFromFilename(editingFile?.name || editingFile?.path || '');
-  }, [editingFile?.name, editingFile?.path]);
+    return detectLanguageFromFilename(
+      editingFile?.name || editingFile?.path || '',
+      editingFile?.content
+    );
+  }, [editingFile?.name, editingFile?.path, editingFile?.content]);
 
   const editorHighlightedContent = useMemo(() => {
     if (!editingFile || !editorSyntaxEnabled) return null;
-    return highlightEditorCode(
-      editingFile.content,
+    const slice = fileLines.slice(editorRenderRange.startLine, editorRenderRange.endLine);
+    return highlightEditorLines(
+      slice,
       editorDetectedLang,
       isEditorSearchOpen ? editorSearchQuery : undefined,
-      editorMatchCase
+      editorMatchCase,
+      editorRenderRange.startLine
     );
-  }, [editingFile, editorSyntaxEnabled, editorDetectedLang, isEditorSearchOpen, editorSearchQuery, editorMatchCase]);
+  }, [
+    editingFile,
+    editorSyntaxEnabled,
+    fileLines,
+    editorRenderRange.startLine,
+    editorRenderRange.endLine,
+    editorDetectedLang,
+    isEditorSearchOpen,
+    editorSearchQuery,
+    editorMatchCase,
+  ]);
 
   const editorMatches = useMemo(() => {
-    if (!editingFile || !editorSearchQuery) return [];
-    const content = editingFile.content;
+    const content = editingFile?.content;
+    if (!content || !editorSearchQuery) return [];
     const query = editorMatchCase ? editorSearchQuery : editorSearchQuery.toLowerCase();
     const target = editorMatchCase ? content : content.toLowerCase();
     const result: { start: number; end: number; line: number }[] = [];
@@ -690,9 +766,9 @@ export const FileManager: React.FC<FileManagerProps> = ({
     if (match) {
       editorTextareaRef.current.focus();
       editorTextareaRef.current.setSelectionRange(match.start, match.end);
-      const lineHeight = 18;
-      const targetScroll = Math.max(0, (match.line - 5) * lineHeight);
+      const targetScroll = Math.max(0, (match.line - 5) * EDITOR_LINE_HEIGHT);
       editorTextareaRef.current.scrollTop = targetScroll;
+      updateEditorViewportForScroll(targetScroll, editorTextareaRef.current.clientHeight, true);
       if (editorLineNumbersRef.current) {
         editorLineNumbersRef.current.scrollTop = targetScroll;
       }
@@ -701,7 +777,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         editorHighlightRef.current.scrollLeft = editorTextareaRef.current.scrollLeft;
       }
     }
-  }, [editorMatches]);
+  }, [editorMatches, updateEditorViewportForScroll]);
 
   // Dialog states (New folder, New file, Rename, Delete confirmation)
   const [promptDialog, setPromptDialog] = useState<{
@@ -793,6 +869,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         protocol?: 'sftp' | 'ftp';
         ftpConfig?: FtpConfig;
         silentOnAccessError?: boolean;
+        _retried?: boolean;
         sftpConfig?: {
           host: string;
           port: number;
@@ -814,17 +891,17 @@ export const FileManager: React.FC<FileManagerProps> = ({
       }
       if (!session && activeProtocol !== 'ftp' && !sess) return;
 
-      // Defer automatic SFTP probing while the parent SSH session is still handshaking / prompting for credentials
-      // so we never race ahead with incomplete credentials or hit sshd MaxStartups rate limits.
-      // Keep `loading = true` so the panel shows a connecting spinner instead of falsely claiming `empty_directory`.
+      // Defer automatic SFTP probing until the parent SSH session reaches `connected` state
+      // so we never fire premature unauthenticated probes on the initial mount tick or hit
+      // sshd MaxStartups rate limits before interactive credentials have been supplied.
       if (
         !force &&
         activeProtocol === 'sftp' &&
         !activeSftp &&
         session?.type === 'ssh' &&
-        session.connectionStatus === 'connecting'
+        session.connectionStatus !== 'connected'
       ) {
-        setLoading(true);
+        setLoading(session.connectionStatus === 'connecting');
         setErrorMessage(null);
         return;
       }
@@ -899,6 +976,33 @@ export const FileManager: React.FC<FileManagerProps> = ({
           loadRemoteDirectory('~', true, override);
           return;
         }
+        const isTransientConnectError =
+          lowerMsg.includes('kex_exchange_identification') ||
+          lowerMsg.includes('connection reset') ||
+          lowerMsg.includes('connection closed') ||
+          lowerMsg.includes('timed out') ||
+          lowerMsg.includes('broken pipe') ||
+          lowerMsg.includes('transport') ||
+          lowerMsg.includes('eof');
+        if (
+          activeProtocol === 'sftp' &&
+          session?.type === 'ssh' &&
+          session.connectionStatus === 'connected' &&
+          isTransientConnectError &&
+          !override?._retried
+        ) {
+          // One-shot silent recovery for transient post-login sshd MaxStartups / TCP reset bursts
+          activeRemoteLoadingRef.current = null;
+          setTimeout(() => {
+            if (reqId === remoteLoadReqIdRef.current) {
+              loadRemoteDirectoryRef.current(dirPath, true, {
+                ...override,
+                _retried: true,
+              });
+            }
+          }, 700);
+          return;
+        }
         setErrorMessage(msg);
       } finally {
         if (reqId === remoteLoadReqIdRef.current) {
@@ -953,20 +1057,21 @@ export const FileManager: React.FC<FileManagerProps> = ({
 
   // Session switching tracking: switch file manager directory when user changes active session tab
   useEffect(() => {
-    if (!session?.id) return;
-    if (prevSessionIdRef.current !== session.id) {
+    const curSession = sessionRef.current;
+    if (!curSession?.id) return;
+    if (prevSessionIdRef.current !== curSession.id) {
       if (prevSessionIdRef.current) {
         sessionPathsRef.current[prevSessionIdRef.current] = currentPathRef.current;
       }
-      prevSessionIdRef.current = session.id;
+      prevSessionIdRef.current = curSession.id;
 
-      const targetPath = sessionPathsRef.current[session.id] || '~';
+      const targetPath = sessionPathsRef.current[curSession.id] || '~';
       setCurrentPath(targetPath);
       setPathInput(targetPath);
       setFiles([]);
       setSelectedRemoteFiles([]);
       setErrorMessage(null);
-      if (session.type === 'ssh' && session.connectionStatus === 'connecting') {
+      if (curSession.type === 'ssh' && curSession.connectionStatus === 'connecting') {
         setLoading(true);
       }
 
@@ -986,34 +1091,51 @@ export const FileManager: React.FC<FileManagerProps> = ({
   // Initial load
   useEffect(() => {
     if (isOpen) {
-      loadRemoteDirectory(currentPath);
+      loadRemoteDirectoryRef.current(currentPathRef.current);
       if (isDualPane) {
-        loadLocalDirectory(localCurrentPath || undefined);
+        loadLocalDirectoryRef.current(localCurrentPathRef.current || undefined);
       }
     }
   }, [isOpen, protocol, isDualPane]);
 
   // Auto-recover SFTP directory listing once SSH finishes connecting or interactive login credentials arrive
+  const sessionId = session?.id;
+  const sessionType = session?.type;
+  const sessionConnStatus = session?.connectionStatus;
+  const sessionUser = session?.user;
+  const sessionHasPassword = Boolean(session?.password);
+  const sessionKeyPath = session?.keyPath;
+  const sessionManagedKeyId = session?.managedKeyId;
+  const sessionProxyCommand = session?.proxyCommand;
+
   useEffect(() => {
-    if (!isOpen || protocol !== 'sftp' || !session || session.type !== 'ssh') return;
-    if (session.connectionStatus !== 'connected') return;
-    const sig = `${session.id}|${session.connectionStatus}|${session.user || ''}|${session.password ? '1' : '0'}|${session.keyPath || ''}|${session.managedKeyId || ''}|${session.proxyCommand || ''}`;
+    if (!isOpen || protocol !== 'sftp' || !sessionId || sessionType !== 'ssh') return;
+    if (sessionConnStatus !== 'connected') return;
+    const sig = `${sessionId}|${sessionConnStatus}|${sessionUser || ''}|${sessionHasPassword ? '1' : '0'}|${sessionKeyPath || ''}|${sessionManagedKeyId || ''}|${sessionProxyCommand || ''}`;
     if (prevConnSignatureRef.current !== sig) {
       prevConnSignatureRef.current = sig;
       activeRemoteLoadingRef.current = null;
       remoteDirCache.clear();
-      loadRemoteDirectory(currentPathRef.current || '~', true);
+      // Stagger initial post-connect SFTP listing slightly (220ms) so it does not collide
+      // head-on with the SSH PTY + RemoteStatusBar + completion prewarm handshake burst.
+      setLoading(true);
+      setErrorMessage(null);
+      const timer = window.setTimeout(() => {
+        loadRemoteDirectory(currentPathRef.current || '~', true);
+      }, 220);
+      return () => window.clearTimeout(timer);
     }
   }, [
     isOpen,
     protocol,
-    session?.id,
-    session?.connectionStatus,
-    session?.user,
-    session?.password,
-    session?.keyPath,
-    session?.managedKeyId,
-    session?.proxyCommand,
+    sessionId,
+    sessionType,
+    sessionConnStatus,
+    sessionUser,
+    sessionHasPassword,
+    sessionKeyPath,
+    sessionManagedKeyId,
+    sessionProxyCommand,
     loadRemoteDirectory,
   ]);
 
@@ -1028,9 +1150,17 @@ export const FileManager: React.FC<FileManagerProps> = ({
   }, [isOpen, followTerminalDir, terminalCwd, loadRemoteDirectory]);
 
   // Listen for transfer progress events
+  const scheduleNextTransfersRef = useRef(scheduleNextTransfers);
+  scheduleNextTransfersRef.current = scheduleNextTransfers;
+  const startUploadTaskRef = useRef<(localFile: RemoteFileInfo, customRemoteDest?: string) => Promise<void>>(
+    async () => {}
+  );
+
   useEffect(() => {
+    let disposed = false;
     let unlisten: UnlistenFn | null = null;
     listen<any>('file-transfer-progress', (event) => {
+      if (disposed) return;
       const payload = event.payload;
       if (!payload || !payload.task_id) return;
 
@@ -1050,6 +1180,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
           status: payload.status,
           error: payload.error,
           startedAt: idx >= 0 ? prev[idx].startedAt : Date.now(),
+          isDir: idx >= 0 ? prev[idx].isDir : undefined,
         };
 
         if (idx >= 0) {
@@ -1062,32 +1193,39 @@ export const FileManager: React.FC<FileManagerProps> = ({
       });
 
       if (['completed', 'error', 'cancelled'].includes(payload.status)) {
-        scheduleNextTransfers();
+        scheduleNextTransfersRef.current();
       }
 
-      // Auto-refresh immediately when transfer completes
-      if (payload.status === 'completed') {
+      // Auto-refresh immediately when transfer completes or cancels (so cleaned .ait_part disappears)
+      if (payload.status === 'completed' || payload.status === 'cancelled') {
         remoteDirCache.clear();
         localDirCache.clear();
         loadRemoteDirectoryRef.current(currentPathRef.current, true);
         loadLocalDirectoryRef.current(localCurrentPathRef.current, true);
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
 
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, []);
 
   // Listen for OS native file drag-and-drop into Tauri window via Tauri v2 onDragDropEvent
   useEffect(() => {
+    if (!isOpen) return;
+    let disposed = false;
     let unlisten: UnlistenFn | null = null;
     try {
       const webview = getCurrentWebview();
       webview.onDragDropEvent((event) => {
-        if (!isOpen) return;
+        if (disposed) return;
         const payload = event.payload;
         if (payload.type === 'over' || payload.type === 'enter') {
           setIsDragOverRemote(true);
@@ -1101,7 +1239,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
           if (paths.length > 0) {
             paths.forEach((p) => {
               const fileName = p.replace(/\\/g, '/').split('/').pop() || 'uploaded_file';
-              startUploadTask({
+              startUploadTaskRef.current({
                 name: fileName,
                 path: p,
                 is_dir: false,
@@ -1116,7 +1254,11 @@ export const FileManager: React.FC<FileManagerProps> = ({
           }
         }
       }).then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       }).catch((e) => {
         console.warn('onDragDropEvent registration failed:', e);
       });
@@ -1125,103 +1267,25 @@ export const FileManager: React.FC<FileManagerProps> = ({
     }
 
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [isOpen]);
 
-  // Formatters
-  const formatBytes = (bytes: number): string => {
-    if (bytes <= 0) return '0 B';
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-  };
-
-  const formatSpeed = (bps: number): string => {
-    return `${formatBytes(bps)}/s`;
-  };
-
   // Remote Breadcrumbs: supports POSIX '/' roots and network switch storage roots (e.g. 'flash:/', 'slot1#flash:/')
-  const breadcrumbSegments = useMemo(() => {
-    if (!currentPath || currentPath === '~') {
-      return [{ name: '~', path: '~' }];
-    }
-    const swMatch = currentPath.match(/^([a-zA-Z0-9#_-]+:)\/?(.*)$/);
-    if (swMatch) {
-      const rootPrefix = `${swMatch[1]}/`;
-      const rest = (swMatch[2] || '').replace(/^\/+|\/+$/g, '');
-      const result = [{ name: rootPrefix, path: rootPrefix }];
-      if (rest) {
-        const parts = rest.split('/').filter(Boolean);
-        let accum = swMatch[1];
-        for (const part of parts) {
-          accum += '/' + part;
-          result.push({ name: part, path: accum });
-        }
-      }
-      return result;
-    }
-    const clean = currentPath.startsWith('/') ? currentPath : '/' + currentPath;
-    const parts = clean.split('/').filter(Boolean);
-    const result = [{ name: '/', path: '/' }];
-    let accum = '';
-    for (const part of parts) {
-      accum += '/' + part;
-      result.push({ name: part, path: accum });
-    }
-    return result;
-  }, [currentPath]);
+  const breadcrumbSegments = useMemo(() => buildRemoteBreadcrumbs(currentPath), [currentPath]);
 
   // Local Breadcrumbs
-  const localBreadcrumbSegments = useMemo(() => {
-    if (!localCurrentPath) return [];
-    const normalized = localCurrentPath.replace(/\\/g, '/');
-    const isWindows = /^[A-Za-z]:\//.test(normalized);
-    const parts = normalized.split('/').filter(Boolean);
-
-    if (isWindows && parts.length > 0) {
-      const drive = parts[0] + '/';
-      const result = [{ name: parts[0], path: drive }];
-      let accum = parts[0];
-      for (let i = 1; i < parts.length; i++) {
-        accum += '/' + parts[i];
-        result.push({ name: parts[i], path: accum });
-      }
-      return result;
-    } else {
-      const result = [{ name: '/', path: '/' }];
-      let accum = '';
-      for (const part of parts) {
-        accum += '/' + part;
-        result.push({ name: part, path: accum });
-      }
-      return result;
-    }
-  }, [localCurrentPath]);
+  const localBreadcrumbSegments = useMemo(
+    () => buildLocalBreadcrumbs(localCurrentPath),
+    [localCurrentPath]
+  );
 
   // Navigate up one remote directory level (supports both POSIX '/' and switch storage roots like 'flash:/')
   const handleRemoteGoUp = () => {
-    const swMatch = currentPath.match(/^([a-zA-Z0-9#_-]+:)\/?(.*)$/);
-    if (swMatch) {
-      const rootPrefix = `${swMatch[1]}/`;
-      const rest = (swMatch[2] || '').replace(/^\/+|\/+$/g, '');
-      if (!rest) return;
-      const lastSlash = rest.lastIndexOf('/');
-      if (lastSlash < 0) {
-        loadRemoteDirectory(rootPrefix);
-      } else {
-        loadRemoteDirectory(`${swMatch[1]}/${rest.substring(0, lastSlash)}`);
-      }
-      return;
-    }
-    const clean = currentPath.replace(/\/+$/, '');
-    if (clean === '' || clean === '/') return;
-    const lastSlash = clean.lastIndexOf('/');
-    if (lastSlash <= 0) {
-      loadRemoteDirectory('/');
-    } else {
-      loadRemoteDirectory(clean.substring(0, lastSlash));
+    const parent = resolveRemoteParentPath(currentPath);
+    if (parent !== null) {
+      loadRemoteDirectory(parent);
     }
   };
 
@@ -1374,6 +1438,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       showToast(errMsg);
     }
   };
+  startUploadTaskRef.current = startUploadTask;
 
   // Requirement 7: Batch multi-file transfer (supports files and folders)
   const handleDownloadBatch = async () => {
@@ -1399,12 +1464,42 @@ export const FileManager: React.FC<FileManagerProps> = ({
     selectedLocalFiles.forEach((f) => startUploadTask(f));
   };
 
-  const handleCancelTask = (taskId: string) => {
-    pendingTransferMap.delete(taskId);
-    invoke('cancel_file_transfer', { taskId }).catch(() => {});
+  const cleanupPartialTaskData = (task: TransferTask) => {
+    const sess = getBackendSession();
+    invoke('cleanup_partial_transfer', {
+      session: sess,
+      remotePath: task.remotePath,
+      localPath: task.localPath,
+      direction: task.direction,
+      isDir: Boolean(task.isDir),
+    })
+      .then(() => {
+        remoteDirCache.clear();
+        localDirCache.clear();
+        loadRemoteDirectoryRef.current(currentPathRef.current, true);
+        if (isDualPane) {
+          loadLocalDirectoryRef.current(localCurrentPathRef.current, true);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleCancelTask = (task: TransferTask) => {
+    const wasRunning = task.status === 'transferring';
+    pendingTransferMap.delete(task.taskId);
+    invoke('cancel_file_transfer', { taskId: task.taskId }).catch(() => {});
     updateGlobalTransfers((prev) =>
-      prev.map((t) => (t.taskId === taskId ? { ...t, status: 'cancelled' } : t))
+      prev.map((item) =>
+        item.taskId === task.taskId
+          ? { ...item, status: 'cancelled', transferredBytes: 0, percentage: 0, speedBps: 0 }
+          : item
+      )
     );
+    // Running tasks clean up `.ait_part` inside the backend cancel handler once the stream closes;
+    // paused or queued tasks are no longer active in Rust so clean up their `.ait_part` directly.
+    if (!wasRunning) {
+      cleanupPartialTaskData(task);
+    }
     scheduleNextTransfers();
   };
 
@@ -1412,16 +1507,60 @@ export const FileManager: React.FC<FileManagerProps> = ({
     pendingTransferMap.delete(taskId);
     invoke('pause_file_transfer', { taskId }).catch(() => {});
     updateGlobalTransfers((prev) =>
-      prev.map((t) => (t.taskId === taskId ? { ...t, status: 'paused' } : t))
+      prev.map((t) => (t.taskId === taskId ? { ...t, status: 'paused', speedBps: 0 } : t))
     );
     scheduleNextTransfers();
   };
 
-  const handleRemoveTask = (taskId: string) => {
-    pendingTransferMap.delete(taskId);
-    invoke('cancel_file_transfer', { taskId }).catch(() => {});
-    updateGlobalTransfers((prev) => prev.filter((t) => t.taskId !== taskId));
+  const handleRemoveTask = (task: TransferTask) => {
+    pendingTransferMap.delete(task.taskId);
+    if (task.status === 'transferring' || task.status === 'pending') {
+      invoke('cancel_file_transfer', { taskId: task.taskId }).catch(() => {});
+    }
+    // Removing a paused or failed record also cleans up any unfinished `.ait_part` temp file,
+    // while removing a completed/cancelled record strictly removes the history entry only.
+    if (task.status === 'paused' || task.status === 'error') {
+      cleanupPartialTaskData(task);
+    }
+    updateGlobalTransfers((prev) => prev.filter((item) => item.taskId !== task.taskId));
     scheduleNextTransfers();
+  };
+
+  const handleResumeOrRetryTask = (task: TransferTask) => {
+    // Replace the paused/errored card in place instead of spawning duplicate entries
+    pendingTransferMap.delete(task.taskId);
+    updateGlobalTransfers((prev) => prev.filter((item) => item.taskId !== task.taskId));
+    if (task.direction === 'download') {
+      startDownloadTask(
+        {
+          name: task.remotePath.split('/').pop() || '',
+          path: task.remotePath,
+          is_dir: Boolean(task.isDir),
+          is_symlink: false,
+          size: task.totalBytes,
+          modified: 0,
+          permissions: task.isDir ? 'drwxr-xr-x' : '-rw-r--r--',
+          owner: '',
+          group: '',
+        },
+        task.localPath
+      );
+    } else {
+      startUploadTask(
+        {
+          name: task.localPath.split(/[/\\]/).pop() || '',
+          path: task.localPath,
+          is_dir: Boolean(task.isDir),
+          is_symlink: false,
+          size: task.totalBytes,
+          modified: 0,
+          permissions: task.isDir ? 'drwxr-xr-x' : '-rw-r--r--',
+          owner: '',
+          group: '',
+        },
+        task.remotePath
+      );
+    }
   };
   // Pointer-based Dual-Pane File Drag & Drop (100% reliable, zero OLE interference)
   const [activePointerDrag, setActivePointerDrag] = useState<{
@@ -4152,26 +4291,37 @@ export const FileManager: React.FC<FileManagerProps> = ({
       {/* Transfer Queue Drawer */}
       {isTransferDrawerOpen && (
         <div className="absolute inset-x-0 bottom-0 max-h-72 bg-slate-900/98 border-t border-slate-700/80 shadow-2xl backdrop-blur-md flex flex-col z-40 animate-slide-up">
-          <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
-            <div className="flex items-center gap-2 text-slate-200 font-semibold">
-              <ArrowUpDown className="w-4 h-4 text-indigo-400" />
-              <span>{t('transfer_queue')}</span>
-              <span className="text-[11px] text-slate-400 font-normal">({transfers.length})</span>
+          <div className="px-2.5 py-2 border-b border-slate-800 flex items-center justify-between gap-2 text-xs min-w-0">
+            <div className="flex items-center gap-1.5 text-slate-200 font-semibold min-w-0">
+              <ArrowUpDown className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <span className="truncate whitespace-nowrap">{t('transfer_queue')}</span>
+              <span className="text-[11px] text-slate-400 font-normal shrink-0 tabular-nums">({transfers.length})</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={() => updateGlobalTransfers((prev) => prev.filter((t) => t.status === 'transferring'))}
-                className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/60 transition-colors cursor-pointer"
+                onClick={() => {
+                  const erroredToClean = transfers.filter((item) => item.status === 'error');
+                  erroredToClean.forEach((item) => cleanupPartialTaskData(item));
+                  updateGlobalTransfers((prev) =>
+                    prev.filter(
+                      (item) =>
+                        item.status === 'transferring' ||
+                        item.status === 'pending' ||
+                        item.status === 'paused'
+                    )
+                  );
+                }}
+                className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 title={t('clear_finished_records')}
               >
-                <Trash2 className="w-3 h-3 text-slate-400" />
-                <span>{t('clear_finished_records')}</span>
+                <Trash2 className="w-3 h-3 text-slate-400 shrink-0" />
+                <span className="whitespace-nowrap">{t('clear_finished_records')}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setIsTransferDrawerOpen(false)}
-                className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
+                className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors shrink-0 cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -4182,15 +4332,18 @@ export const FileManager: React.FC<FileManagerProps> = ({
             {transfers.length === 0 ? (
               <div className="py-6 text-center text-slate-500">{t('none')}</div>
             ) : (
-              transfers.map((task) => (
+              transfers.map((task) => {
+                const fileName = task.remotePath.split('/').pop() || task.remotePath;
+                return (
                 <div
                   key={task.taskId}
-                  className="p-2.5 rounded-lg bg-[#070b14] border border-slate-800 flex flex-col gap-1.5"
+                  className="p-2.5 rounded-lg bg-[#070b14] border border-slate-800 flex flex-col gap-1.5 min-w-0"
                 >
-                  <div className="flex items-center justify-between text-[11px]">
-                    <div className="flex items-center gap-1.5 truncate max-w-sm">
+                  {/* Row 1: Direction badge + filename + non-wrapping status pill */}
+                  <div className="flex items-center justify-between gap-2 text-[11px] min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
                       <span
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase whitespace-nowrap shrink-0 ${
                           task.direction === 'download'
                             ? 'bg-sky-500/20 text-sky-300'
                             : 'bg-emerald-500/20 text-emerald-300'
@@ -4198,46 +4351,41 @@ export const FileManager: React.FC<FileManagerProps> = ({
                       >
                         {task.direction}
                       </span>
-                      <span className="text-slate-200 truncate font-medium">
-                        {task.remotePath.split('/').pop()}
+                      <span
+                        className="text-slate-200 truncate font-medium min-w-0 flex-1"
+                        title={task.remotePath}
+                      >
+                        {fileName}
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <span className="text-slate-400 text-[10px]">
-                        {formatBytes(task.transferredBytes)} / {formatBytes(task.totalBytes)}
-                      </span>
-                      {task.status === 'transferring' && task.speedBps > 0 && (
-                        <span className="text-sky-300 text-[10px]">{formatSpeed(task.speedBps)}</span>
-                      )}
-                      <span
-                        className={`px-1.5 py-0.5 rounded text-[10px] ${
-                          task.status === 'completed'
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : task.status === 'paused'
-                            ? 'bg-amber-500/20 text-amber-300'
-                            : task.status === 'error'
-                            ? 'bg-rose-500/20 text-rose-300 font-semibold'
-                            : task.status === 'cancelled'
-                            ? 'bg-slate-700 text-slate-400'
-                            : task.status === 'pending'
-                            ? 'bg-amber-500/10 text-amber-400/90 border border-amber-500/30'
-                            : 'bg-indigo-500/20 text-indigo-300'
-                        }`}
-                      >
-                        {task.status === 'completed'
-                          ? t('transfer_completed')
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] whitespace-nowrap shrink-0 ${
+                        task.status === 'completed'
+                          ? 'bg-emerald-500/20 text-emerald-300'
                           : task.status === 'paused'
-                          ? t('transfer_paused')
+                          ? 'bg-amber-500/20 text-amber-300'
                           : task.status === 'error'
-                          ? t('transfer_error')
+                          ? 'bg-rose-500/20 text-rose-300 font-semibold'
                           : task.status === 'cancelled'
-                          ? t('transfer_cancelled')
+                          ? 'bg-slate-700 text-slate-400'
                           : task.status === 'pending'
-                          ? t('transfer_pending')
-                          : t('transfer_transferring')}
-                      </span>
-                    </div>
+                          ? 'bg-amber-500/10 text-amber-400/90 border border-amber-500/30'
+                          : 'bg-indigo-500/20 text-indigo-300'
+                      }`}
+                    >
+                      {task.status === 'completed'
+                        ? t('transfer_completed')
+                        : task.status === 'paused'
+                        ? t('transfer_paused')
+                        : task.status === 'error'
+                        ? t('transfer_error')
+                        : task.status === 'cancelled'
+                        ? t('transfer_cancelled')
+                        : task.status === 'pending'
+                        ? t('transfer_pending')
+                        : t('transfer_transferring')}
+                    </span>
                   </div>
 
                   {/* Error details banner if transfer encountered error */}
@@ -4248,7 +4396,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
                     </div>
                   )}
 
-                  {/* Progress Bar */}
+                  {/* Row 2: Progress Bar */}
                   <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
@@ -4264,10 +4412,32 @@ export const FileManager: React.FC<FileManagerProps> = ({
                     />
                   </div>
 
-                  {/* Controls: Pause / Resume / Cancel / Retry / Remove */}
-                  <div className="flex items-center justify-between text-[10px] text-slate-500 pt-0.5">
-                    <span className="truncate max-w-xs">{task.localPath}</span>
-                    <div className="flex items-center gap-1.5">
+                  {/* Row 3: Byte metrics (left) & live speed / percent (right) — fixed single line, zero vertical jitter */}
+                  <div className="h-4 flex items-center justify-between gap-2 text-[10px] text-slate-400 min-w-0">
+                    <span className="whitespace-nowrap tabular-nums truncate">
+                      {formatBytes(task.transferredBytes)} / {formatBytes(task.totalBytes)}
+                    </span>
+                    <span className="whitespace-nowrap tabular-nums shrink-0 flex items-center gap-1">
+                      {task.status === 'transferring' && task.speedBps > 0 && (
+                        <span className="text-sky-300">{formatSpeed(task.speedBps)}</span>
+                      )}
+                      {task.status === 'transferring' && task.speedBps > 0 && (
+                        <span className="text-slate-600">·</span>
+                      )}
+                      <span className="text-slate-500">{Math.round(task.percentage)}%</span>
+                    </span>
+                  </div>
+
+                  {/* Row 4: Truncated local path (left) & fixed-height action controls (right) — never wraps */}
+                  <div className="h-6 flex items-center justify-between gap-2 min-w-0">
+                    <div
+                      className="text-[10px] text-slate-500 truncate min-w-0 flex-1"
+                      title={task.localPath || task.remotePath}
+                    >
+                      {task.localPath || task.remotePath}
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
                       {task.status === 'transferring' && (
                         <button
                           type="button"
@@ -4281,55 +4451,41 @@ export const FileManager: React.FC<FileManagerProps> = ({
                       {(task.status === 'paused' || task.status === 'error') && (
                         <button
                           type="button"
-                          onClick={() => {
-                            if (task.direction === 'download') {
-                              startDownloadTask({
-                                name: task.remotePath.split('/').pop() || '',
-                                path: task.remotePath,
-                                is_dir: false,
-                                is_symlink: false,
-                                size: task.totalBytes,
-                                modified: 0,
-                                permissions: '-rw-r--r--',
-                                owner: '',
-                                group: '',
-                              }, task.localPath);
-                            } else {
-                              startUploadTask({
-                                name: task.localPath.split(/[/\\]/).pop() || '',
-                                path: task.localPath,
-                                is_dir: false,
-                                is_symlink: false,
-                                size: task.totalBytes,
-                                modified: 0,
-                                permissions: '-rw-r--r--',
-                                owner: '',
-                                group: '',
-                              }, task.remotePath);
-                            }
-                          }}
-                          className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-300 transition-colors cursor-pointer"
-                          title={t('retry')}
+                          onClick={() => handleResumeOrRetryTask(task)}
+                          className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition-colors cursor-pointer whitespace-nowrap ${
+                            task.status === 'paused'
+                              ? 'bg-emerald-600/25 hover:bg-emerald-600/45 text-emerald-300'
+                              : 'bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-300'
+                          }`}
+                          title={task.status === 'paused' ? t('resume_transfer') : t('retry')}
                         >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>{t('retry')}</span>
+                          {task.status === 'paused' ? (
+                            <Play className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <RotateCcw className="w-3 h-3 shrink-0" />
+                          )}
+                          <span>{task.status === 'paused' ? t('resume_transfer_btn') : t('retry')}</span>
                         </button>
                       )}
-                      {task.status === 'transferring' || task.status === 'pending' ? (
+                      {task.status === 'transferring' || task.status === 'pending' || task.status === 'paused' ? (
                         <button
                           type="button"
-                          onClick={() => handleCancelTask(task.taskId)}
+                          onClick={() => handleCancelTask(task)}
                           className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-rose-400 transition-colors cursor-pointer"
-                          title={t('cancel_transfer')}
+                          title={t('cancel_transfer_and_cleanup_tip')}
                         >
                           <X className="w-3 h-3" />
                         </button>
                       ) : (
                         <button
                           type="button"
-                          onClick={() => handleRemoveTask(task.taskId)}
+                          onClick={() => handleRemoveTask(task)}
                           className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-rose-400 transition-colors cursor-pointer"
-                          title={t('remove')}
+                          title={
+                            task.status === 'error'
+                              ? t('remove_record_cleanup_tip')
+                              : t('remove_record_only_tip')
+                          }
                         >
                           <Trash2 className="w-3 h-3" />
                         </button>
@@ -4337,7 +4493,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
                     </div>
                   </div>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -4527,22 +4684,39 @@ export const FileManager: React.FC<FileManagerProps> = ({
                 </div>
               )}
 
-              {/* Editor body with Line Numbers + Textarea */}
+              {/* Editor body with Virtualized Line Numbers + Pixel-Locked Syntax Backdrop */}
               <div className="flex-1 flex min-h-0 bg-[#070b14] overflow-hidden">
-                {/* Line Numbers Gutter */}
+                {/* Line Numbers Gutter (virtualized for 10,000+ line files) */}
                 <div
                   ref={editorLineNumbersRef}
-                  className="w-12 py-3 bg-[#060910] border-r border-slate-800/80 text-right pr-2 font-mono text-xs text-slate-600 select-none overflow-hidden"
-                  style={{ lineHeight: '18px' }}
+                  className={`${
+                    fileLines.length >= 10000 ? 'w-14' : 'w-12'
+                  } py-3 bg-[#060910] border-r border-slate-800/80 text-right pr-2 font-mono text-xs text-slate-600 select-none overflow-hidden shrink-0`}
+                  style={{ lineHeight: `${EDITOR_LINE_HEIGHT}px` }}
                 >
-                  {fileLines.map((_, i) => (
-                    <div key={i} className="h-[18px]">
-                      {i + 1}
-                    </div>
-                  ))}
+                  {editorRenderRange.startLine > 0 && (
+                    <div style={{ height: `${editorRenderRange.startLine * EDITOR_LINE_HEIGHT}px` }} />
+                  )}
+                  {fileLines
+                    .slice(editorRenderRange.startLine, editorRenderRange.endLine)
+                    .map((_, idx) => {
+                      const lineNum = editorRenderRange.startLine + idx + 1;
+                      return (
+                        <div key={lineNum} className="h-[18px]">
+                          {lineNum}
+                        </div>
+                      );
+                    })}
+                  {editorRenderRange.endLine < fileLines.length && (
+                    <div
+                      style={{
+                        height: `${(fileLines.length - editorRenderRange.endLine) * EDITOR_LINE_HEIGHT}px`,
+                      }}
+                    />
+                  )}
                 </div>
 
-                {/* Syntax-highlighted code backdrop + pixel-aligned transparent textarea overlay */}
+                {/* Syntax-highlighted code backdrop (viewport-virtualized) + pixel-aligned transparent textarea */}
                 <div className="flex-1 relative h-full overflow-hidden">
                   {editorSyntaxEnabled && (
                     <pre
@@ -4550,12 +4724,35 @@ export const FileManager: React.FC<FileManagerProps> = ({
                       aria-hidden="true"
                       className="absolute inset-0 m-0 p-3 font-mono text-xs leading-[18px] whitespace-pre overflow-hidden pointer-events-none select-none text-slate-200"
                       style={{
-                        lineHeight: '18px',
+                        lineHeight: `${EDITOR_LINE_HEIGHT}px`,
                         tabSize: 4,
                         fontVariantLigatures: 'none',
                       }}
                     >
-                      {editorHighlightedContent}
+                      {editorRenderRange.startLine > 0 && (
+                        <div
+                          style={{ height: `${editorRenderRange.startLine * EDITOR_LINE_HEIGHT}px` }}
+                        />
+                      )}
+                      <div
+                        style={{
+                          height: `${
+                            Math.max(0, editorRenderRange.endLine - editorRenderRange.startLine) *
+                            EDITOR_LINE_HEIGHT
+                          }px`,
+                        }}
+                      >
+                        {editorHighlightedContent}
+                      </div>
+                      {editorRenderRange.endLine < fileLines.length && (
+                        <div
+                          style={{
+                            height: `${
+                              (fileLines.length - editorRenderRange.endLine) * EDITOR_LINE_HEIGHT
+                            }px`,
+                          }}
+                        />
+                      )}
                       {'\n '}
                     </pre>
                   )}
@@ -4587,6 +4784,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
                     onScroll={(e) => {
                       const top = e.currentTarget.scrollTop;
                       const left = e.currentTarget.scrollLeft;
+                      const height = e.currentTarget.clientHeight;
+                      updateEditorViewportForScroll(top, height);
                       if (editorLineNumbersRef.current) {
                         editorLineNumbersRef.current.scrollTop = top;
                       }

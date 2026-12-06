@@ -360,7 +360,16 @@ export const THEMES: ThemeConfig[] = [
   },
 ];
 
-let currentThemeId: ThemeId = (localStorage.getItem('aiterminal_theme') as ThemeId) || 'cyber';
+let currentThemeId: ThemeId = (() => {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return (localStorage.getItem('aiterminal_theme') as ThemeId) || 'cyber';
+    }
+  } catch {
+    // Ignore storage read errors in restricted or headless environments
+  }
+  return 'cyber';
+})();
 const listeners = new Set<(theme: ThemeConfig) => void>();
 
 export function getActiveTheme(): ThemeConfig {
@@ -387,7 +396,13 @@ export function applyThemeToDom(theme: ThemeConfig) {
 
 export function setTheme(themeId: ThemeId) {
   currentThemeId = themeId;
-  localStorage.setItem('aiterminal_theme', themeId);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('aiterminal_theme', themeId);
+    }
+  } catch {
+    // Ignore storage write errors
+  }
   const theme = getActiveTheme();
   applyThemeToDom(theme);
   listeners.forEach((fn) => fn(theme));

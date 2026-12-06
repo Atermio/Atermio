@@ -1,30 +1,72 @@
-import { useState, useCallback, useMemo, useRef, useEffect } from 'react';
+import { useState, useCallback, useMemo, useRef, useEffect, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, SshConfigUpdatedEvent, ExternalLaunchRequest, Snippet } from './types';
+import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, ExternalLaunchRequest } from './types';
 import { Sidebar } from './components/Sidebar';
-import { SessionManagerModal } from './components/SessionManagerModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { TerminalView } from './components/TerminalView';
 import { UnifiedCommandBar } from './components/UnifiedCommandBar';
-import { NewSessionModal } from './components/NewSessionModal';
-import { SettingsModal } from './components/SettingsModal';
-import { ShortcutsModal } from './components/ShortcutsModal';
-import { AboutModal } from './components/AboutModal';
-import { UpdateModal } from './components/UpdateModal';
-import { BackupModal } from './components/BackupModal';
-import { ImportModal } from './components/ImportModal';
-import { CloudSyncModal } from './components/CloudSyncModal';
-import { SessionLogsModal } from './components/SessionLogsModal';
-import { SnippetsModal } from './components/SnippetsModal';
 import { PinnedSnippetsBar } from './components/PinnedSnippetsBar';
-import { ToolboxModal } from './components/ToolboxModal';
-import { TotpVaultModal } from './components/TotpVaultModal';
-import { BastionModal } from './components/BastionModal';
-import { HubModal } from './components/HubModal';
-import { AiCopilotDrawer, PaneContextSnapshot } from './components/AiCopilotDrawer';
-import { FileDiffApprovalModal } from './components/FileDiffApprovalModal';
-import { hydrateVaultSecretsFromStorage } from './utils/vault';
+import type { PaneContextSnapshot } from './components/AiCopilotDrawer';
+
+// Lazy-load secondary modals & drawers on first open to cut cold-start bundle parsing time
+const SessionManagerModal = lazy(() =>
+  import('./components/SessionManagerModal').then((m) => ({ default: m.SessionManagerModal }))
+);
+const NewSessionModal = lazy(() =>
+  import('./components/NewSessionModal').then((m) => ({ default: m.NewSessionModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const ShortcutsModal = lazy(() =>
+  import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal }))
+);
+const AboutModal = lazy(() =>
+  import('./components/AboutModal').then((m) => ({ default: m.AboutModal }))
+);
+const UpdateModal = lazy(() =>
+  import('./components/UpdateModal').then((m) => ({ default: m.UpdateModal }))
+);
+const BackupModal = lazy(() =>
+  import('./components/BackupModal').then((m) => ({ default: m.BackupModal }))
+);
+const ImportModal = lazy(() =>
+  import('./components/ImportModal').then((m) => ({ default: m.ImportModal }))
+);
+const CloudSyncModal = lazy(() =>
+  import('./components/CloudSyncModal').then((m) => ({ default: m.CloudSyncModal }))
+);
+const SessionLogsModal = lazy(() =>
+  import('./components/SessionLogsModal').then((m) => ({ default: m.SessionLogsModal }))
+);
+const SnippetsModal = lazy(() =>
+  import('./components/SnippetsModal').then((m) => ({ default: m.SnippetsModal }))
+);
+const ToolboxModal = lazy(() =>
+  import('./components/ToolboxModal').then((m) => ({ default: m.ToolboxModal }))
+);
+const TotpVaultModal = lazy(() =>
+  import('./components/TotpVaultModal').then((m) => ({ default: m.TotpVaultModal }))
+);
+const BastionModal = lazy(() =>
+  import('./components/BastionModal').then((m) => ({ default: m.BastionModal }))
+);
+const HubModal = lazy(() =>
+  import('./components/HubModal').then((m) => ({ default: m.HubModal }))
+);
+const AiCopilotDrawer = lazy(() =>
+  import('./components/AiCopilotDrawer').then((m) => ({ default: m.AiCopilotDrawer }))
+);
+const FileDiffApprovalModal = lazy(() =>
+  import('./components/FileDiffApprovalModal').then((m) => ({ default: m.FileDiffApprovalModal }))
+);
+import {
+  ENC_V2_PREFIX,
+  hydrateVaultSecretsFromStorage,
+  isVaultHydrated,
+} from './utils/vault';
 import {
   Terminal as TermIcon,
   Server,
@@ -79,28 +121,24 @@ import {
   batchDeleteSavedSessions,
   batchMoveSessionsToGroup,
   saveAllSessions,
+  encryptSecret,
+  decryptSecret,
 } from './utils/sessionStorage';
 import { useI18n } from './utils/i18n';
 import { useTheme } from './utils/theme';
 import {
-  getPinnedSnippets,
-  isPinnedBarCollapsed,
   setPinnedBarCollapsed,
   unpinSnippet,
-  PINNED_SNIPPETS_UPDATED_EVENT,
-  OPEN_SNIPPETS_MODAL_EVENT,
 } from './utils/pinnedSnippets';
-import { GHOST_SOURCES_UPDATED_EVENT } from './utils/ghostTemplates';
+import { AI_CONFIG_UPDATED_EVENT } from './utils/preferencesSync';
+import { useStorageMirrors } from './hooks/useStorageMirrors';
+import { useBackgroundSyncs } from './hooks/useBackgroundSyncs';
+import { usePinnedSnippetShortcuts } from './hooks/usePinnedSnippetShortcuts';
 import { getInboundMcpConfig, getApprovalMode, getKbConfig } from './utils/aiEcosystem';
 import { isAutoLogEnabled, appendSessionLog } from './utils/logging';
 import { upsertProviderProfile, resolveProviderId } from './utils/aiProviders';
 import { isPrivacyMaskingEnabled } from './utils/privacyMasker';
-import {
-  applySshConfigHostsSync,
-  getSshConfigSyncSettings,
-  SSH_CONFIG_DEFAULT_GROUP_ID,
-} from './utils/sshConfigSync';
-import { getCloudSyncConfig, performSmartCloudSync } from './utils/cloudSync';
+import { getCloudSyncConfig } from './utils/cloudSync';
 import './App.css';
 
 export function App() {
@@ -135,8 +173,31 @@ export function App() {
 
   // Right-side AI Copilot Drawer & Side-by-Side Config File Diff Approval state
   const [isCopilotOpen, setIsCopilotOpen] = useState<boolean>(false);
+  const [hasOpenedCopilot, setHasOpenedCopilot] = useState<boolean>(false);
+  const isCopilotOpenRef = useRef<boolean>(false);
+  isCopilotOpenRef.current = isCopilotOpen;
+  useEffect(() => {
+    if (isCopilotOpen) {
+      setHasOpenedCopilot(true);
+    }
+  }, [isCopilotOpen]);
   const [paneTextMap, setPaneTextMap] = useState<Record<string, string>>({});
+  const paneTextMapRef = useRef<Record<string, string>>({});
+  const scheduleMcpSnapshotSyncRef = useRef<(() => void) | null>(null);
   const [mcpInboundApprovals, setMcpInboundApprovals] = useState<McpInboundApprovalRequest[]>([]);
+  const [mcpBackgroundToasts, setMcpBackgroundToasts] = useState<
+    Array<{
+      id: string;
+      sessionId: string;
+      sessionName: string;
+      clientHint: string;
+      command: string;
+      exitCode: number;
+      durationMs: number;
+      outputPreview: string;
+      savedTarget: SavedSession;
+    }>
+  >([]);
   const [diffModalState, setDiffModalState] = useState<{
     isOpen: boolean;
     path?: string;
@@ -180,11 +241,17 @@ export function App() {
   const [isSessionManagerFullscreen, setIsSessionManagerFullscreen] = useState(false);
   const [sessionLogsInitialView, setSessionLogsInitialView] = useState<'logs' | 'recordings'>('logs');
 
-  // Hydrate AES-256-GCM Vault cache & transparently migrate legacy enc:v1: secrets on startup
+  // Hydrate AES-256-GCM Vault cache & transparently migrate legacy enc:v1: / plaintext secrets on startup
   useEffect(() => {
     void hydrateVaultSecretsFromStorage();
     const reloadOnVault = () => {
       setSavedSessions(getSavedSessions());
+      setAiConfig(loadAiConfigFromStorage());
+      const mcpCfg = getInboundMcpConfig();
+      if (mcpCfg.enabled && (!mcpCfg.require_auth || mcpCfg.bearer_token.trim().length > 0)) {
+        invoke('configure_inbound_mcp_server', { config: mcpCfg }).catch(() => {});
+        scheduleMcpSnapshotSyncRef.current?.();
+      }
     };
     window.addEventListener('aiterminal_vault_hydrated', reloadOnVault);
     window.addEventListener('aiterminal_vault_changed', reloadOnVault);
@@ -232,9 +299,11 @@ export function App() {
 
   // Listen for cold-start and single-instance external bastion launch requests
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     invoke<ExternalLaunchRequest[]>('bastion_take_pending_launches')
       .then((list) => {
+        if (disposed) return;
         for (const req of list || []) {
           handleExternalBastionLaunch(req);
         }
@@ -242,45 +311,8 @@ export function App() {
       .catch(() => {});
 
     listen<ExternalLaunchRequest>('bastion-external-launch', (event) => {
-      if (event.payload) {
+      if (!disposed && event.payload) {
         handleExternalBastionLaunch(event.payload);
-      }
-    })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-
-    return () => {
-      unlisten?.();
-    };
-  }, [handleExternalBastionLaunch]);
-
-  // Keep native system tray menu language synchronized with frontend UI language
-  useEffect(() => {
-    invoke('set_tray_language', { language: lang }).catch(() => {});
-  }, [lang]);
-
-  // Sync Toolbox active server count on startup and live whenever AI or UI starts/stops a server
-  useEffect(() => {
-    try {
-      const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
-      if (savedCloseToTray !== null) {
-        invoke('set_close_to_tray', { enabled: savedCloseToTray !== 'false' }).catch(() => {});
-      }
-    } catch {}
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    invoke<{ total_active: number }>('toolbox_get_summary')
-      .then((s) => {
-        if (!disposed && s && typeof s.total_active === 'number') {
-          setToolboxActiveCount(s.total_active);
-        }
-      })
-      .catch(() => {});
-    listen<{ total_active: number }>('toolbox-summary-changed', (ev) => {
-      if (!disposed && ev.payload && typeof ev.payload.total_active === 'number') {
-        setToolboxActiveCount(ev.payload.total_active);
       }
     })
       .then((fn) => {
@@ -291,130 +323,59 @@ export function App() {
         }
       })
       .catch(() => {});
+
     return () => {
       disposed = true;
       unlisten?.();
     };
+  }, [handleExternalBastionLaunch]);
+
+  // Hydrate & continuously mirror sessions.json + preferences.json, and keep native tray language synced
+  useStorageMirrors({
+    themeId: theme.id,
+    lang,
+    onSessionsReloaded: () => {
+      setGroups(getSavedGroups());
+      setSavedSessions(getSavedSessions());
+    },
+  });
+
+  // Background close-to-tray/Toolbox summary sync, ~/.ssh/config watcher, and periodic Cloud Sync
+  const handleToolboxActiveCountChange = useCallback((count: number) => {
+    setToolboxActiveCount(count);
   }, []);
+  useBackgroundSyncs({
+    cloudAutoSyncMinutes,
+    onToolboxActiveCountChange: handleToolboxActiveCountChange,
+  });
 
-  // Pinned quick-command snippets bar state
-  const [pinnedSnippets, setPinnedSnippets] = useState<Snippet[]>(() => getPinnedSnippets());
-  const [pinnedBarCollapsed, setPinnedBarCollapsedState] = useState<boolean>(() => isPinnedBarCollapsed());
-
-  useEffect(() => {
-    const syncPinned = () => {
-      setPinnedSnippets(getPinnedSnippets());
-      setPinnedBarCollapsedState(isPinnedBarCollapsed());
-    };
-    const openSnippets = () => setIsSnippetsOpen(true);
-    window.addEventListener(PINNED_SNIPPETS_UPDATED_EVENT, syncPinned);
-    window.addEventListener(GHOST_SOURCES_UPDATED_EVENT, syncPinned);
-    window.addEventListener(OPEN_SNIPPETS_MODAL_EVENT, openSnippets);
-    window.addEventListener('storage', syncPinned);
-    return () => {
-      window.removeEventListener(PINNED_SNIPPETS_UPDATED_EVENT, syncPinned);
-      window.removeEventListener(GHOST_SOURCES_UPDATED_EVENT, syncPinned);
-      window.removeEventListener(OPEN_SNIPPETS_MODAL_EVENT, openSnippets);
-      window.removeEventListener('storage', syncPinned);
-    };
+  // Pinned quick-command snippets bar state & global Alt+1..9 / Alt+Shift+1..9 keyboard shortcuts
+  const anyOverlayModalOpen =
+    isSnippetsOpen ||
+    isSettingsOpen ||
+    isNewSessionOpen ||
+    isShortcutsOpen ||
+    isAboutOpen ||
+    isUpdateOpen ||
+    isBackupOpen ||
+    isImportOpen ||
+    isCloudSyncOpen ||
+    isToolboxOpen ||
+    isTotpVaultOpen ||
+    isBastionOpen ||
+    isHubOpen ||
+    isSessionManagerFullscreen ||
+    sessionLogsState.isOpen ||
+    diffModalState.isOpen;
+  const handleOpenSnippetsModal = useCallback(() => {
+    setIsSnippetsOpen(true);
   }, []);
-
-  // Global keyboard shortcuts for pinned quick commands:
-  // Alt + 1..9 -> run immediately on active terminal; Alt + Shift + 1..9 -> insert into input
-  useEffect(() => {
-    if (pinnedSnippets.length === 0) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.altKey || e.ctrlKey || e.metaKey) return;
-      if (!/^Digit[1-9]$/.test(e.code)) return;
-
-      const anyModalOpen =
-        isSnippetsOpen ||
-        isSettingsOpen ||
-        isNewSessionOpen ||
-        isShortcutsOpen ||
-        isAboutOpen ||
-        isUpdateOpen ||
-        isBackupOpen ||
-        isImportOpen ||
-        isCloudSyncOpen ||
-        isToolboxOpen ||
-        isTotpVaultOpen ||
-        isBastionOpen ||
-        isHubOpen ||
-        isSessionManagerFullscreen ||
-        sessionLogsState.isOpen ||
-        diffModalState.isOpen;
-      if (anyModalOpen) return;
-
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl) {
-        const tag = activeEl.tagName;
-        const isFormControl =
-          tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable;
-        const isTerminalControl =
-          activeEl.dataset.terminalInput === 'true' ||
-          activeEl.classList.contains('xterm-helper-textarea');
-        if (isFormControl && !isTerminalControl) return;
-      }
-
-      const slotIdx = parseInt(e.code.charAt(5), 10) - 1;
-      const snippet = pinnedSnippets[slotIdx];
-      if (!snippet || !activeSessionId) return;
-
-      const currentSession = activeSessions.find((s) => s.id === activeSessionId);
-      if (
-        !currentSession ||
-        currentSession.type === 'rdp' ||
-        currentSession.type === 'vnc' ||
-        currentSession.type === 'spice' ||
-        currentSession.type === 'x11'
-      ) {
-        return;
-      }
-
-      e.preventDefault();
-      e.stopPropagation();
-
-      if (e.shiftKey) {
-        window.dispatchEvent(
-          new CustomEvent('aiterminal-insert-command', {
-            detail: { command: snippet.command, targetSessionId: activeSessionId },
-          })
-        );
-      } else {
-        window.dispatchEvent(
-          new CustomEvent('aiterminal-broadcast-command', {
-            detail: {
-              commandsBySessionId: { [activeSessionId]: snippet.command },
-            },
-          })
-        );
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [
-    pinnedSnippets,
+  const { pinnedSnippets, pinnedBarCollapsed } = usePinnedSnippetShortcuts({
     activeSessionId,
     activeSessions,
-    isSnippetsOpen,
-    isSettingsOpen,
-    isNewSessionOpen,
-    isShortcutsOpen,
-    isAboutOpen,
-    isUpdateOpen,
-    isBackupOpen,
-    isImportOpen,
-    isCloudSyncOpen,
-    isToolboxOpen,
-    isTotpVaultOpen,
-    isBastionOpen,
-    isHubOpen,
-    isSessionManagerFullscreen,
-    sessionLogsState.isOpen,
-    diffModalState.isOpen,
-  ]);
+    anyModalOpen: anyOverlayModalOpen,
+    onOpenSnippetsModal: handleOpenSnippetsModal,
+  });
 
   // File Manager state (Requirement 1 & 2: left sidebar default, bottom dock when showLocalFiles is true)
   const [isFileManagerOpen, setIsFileManagerOpen] = useState(false);
@@ -544,76 +505,53 @@ export function App() {
     return () => clearTimeout(timer);
   }, []);
 
-  // Refresh groups and saved sessions immediately when backup data is imported
+  // Refresh groups, saved sessions, and AI config immediately when backup or cloud sync data is imported
   useEffect(() => {
     const handleBackupImported = () => {
       setGroups(getSavedGroups());
       setSavedSessions(getSavedSessions());
+      setAiConfig(loadAiConfigFromStorage());
+    };
+    const handleAiConfigUpdated = () => {
+      setAiConfig(loadAiConfigFromStorage());
     };
     window.addEventListener('aiterminal_backup_imported', handleBackupImported);
-    return () => window.removeEventListener('aiterminal_backup_imported', handleBackupImported);
-  }, []);
-
-  // Live ~/.ssh/config background watcher and automatic sync handler
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    const initSshWatcher = async () => {
-      const settings = getSshConfigSyncSettings();
-      if (settings.enabled) {
-        try {
-          await invoke('set_ssh_config_watch', {
-            enabled: true,
-            customPath: settings.customPath.trim() ? settings.customPath.trim() : null,
-          });
-        } catch (err) {
-          console.warn('Failed to initialize ~/.ssh/config watcher:', err);
-        }
-      }
-      unlisten = await listen<SshConfigUpdatedEvent>('ssh-config-updated', (event) => {
-        const cur = getSshConfigSyncSettings();
-        if (!cur.enabled) return;
-        applySshConfigHostsSync(event.payload.hosts, {
-          targetGroupId:
-            cur.targetGroupId === SSH_CONFIG_DEFAULT_GROUP_ID ? undefined : cur.targetGroupId,
-          importNew: cur.autoImportNew,
-          sourceConfigPath: event.payload.configPath,
-        });
-      });
-    };
-    initSshWatcher().catch(() => {});
+    window.addEventListener(AI_CONFIG_UPDATED_EVENT, handleAiConfigUpdated);
     return () => {
-      if (unlisten) unlisten();
+      window.removeEventListener('aiterminal_backup_imported', handleBackupImported);
+      window.removeEventListener(AI_CONFIG_UPDATED_EVENT, handleAiConfigUpdated);
     };
   }, []);
 
-  // Periodic background cloud sync scheduler
+  // Flush latest cached pane snapshots into React state whenever AI Copilot Drawer opens
   useEffect(() => {
-    if (!cloudAutoSyncMinutes || cloudAutoSyncMinutes <= 0) return;
-    const intervalMs = Math.max(1, cloudAutoSyncMinutes) * 60 * 1000;
-    const timer = window.setInterval(() => {
-      const cfg = getCloudSyncConfig();
-      if (!cfg.autoSyncIntervalMinutes || cfg.autoSyncIntervalMinutes <= 0) return;
-      if (cfg.encryptSnapshot && (!cfg.syncPassword || cfg.syncPassword.trim().length < 6)) return;
-      performSmartCloudSync(cfg).catch((err) => {
-        console.warn('Scheduled cloud sync skipped:', err);
-      });
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [cloudAutoSyncMinutes]);
+    if (isCopilotOpen) {
+      setPaneTextMap({ ...paneTextMapRef.current });
+    }
+  }, [isCopilotOpen]);
 
   // Track per-pane terminal snapshots & Ctrl+Shift+A shortcut for AI Copilot Drawer
+  // Snapshots always write to paneTextMapRef (zero React re-renders when Copilot Drawer is closed)
+  // and only trigger state updates while the Copilot Drawer is open or debounced MCP sync when MCP is enabled.
   useEffect(() => {
     const onSnapshot = (e: Event) => {
       const detail = (e as CustomEvent).detail as { sessionId?: string; recentText?: string };
-      if (detail?.sessionId) {
-        const nextText = detail.recentText || '';
+      if (!detail?.sessionId) return;
+      const sid = detail.sessionId;
+      const nextText = detail.recentText || '';
+      if (paneTextMapRef.current[sid] === nextText) return;
+      paneTextMapRef.current[sid] = nextText;
+      if (isCopilotOpenRef.current) {
         setPaneTextMap((prev) => {
-          if (prev[detail.sessionId!] === nextText) return prev;
+          if (prev[sid] === nextText) return prev;
           return {
             ...prev,
-            [detail.sessionId!]: nextText,
+            [sid]: nextText,
           };
         });
+      }
+      if (getInboundMcpConfig().enabled) {
+        scheduleMcpSnapshotSyncRef.current?.();
       }
     };
     const onCopilotAsk = () => {
@@ -644,7 +582,7 @@ export function App() {
 
   useEffect(() => {
     const cfg = getInboundMcpConfig();
-    if (cfg.enabled) {
+    if (cfg.enabled && (!cfg.require_auth || cfg.bearer_token.trim().length > 0)) {
       invoke('configure_inbound_mcp_server', { config: cfg }).catch(() => {});
     }
 
@@ -652,6 +590,7 @@ export function App() {
     let unlisten: (() => void) | null = null;
     let unlistenMirrorLog: (() => void) | null = null;
     const loggedClosedSteps = new Set<string>();
+    const toastTimers = new Set<ReturnType<typeof setTimeout>>();
     listen<McpInboundApprovalRequest>('mcp-inbound-approval-req', (ev) => {
       if (disposed || !ev.payload) return;
       setMcpInboundApprovals((prev) =>
@@ -669,8 +608,9 @@ export function App() {
       })
       .catch(() => {});
 
-    // Ensure MCP / Copilot executions targeting an unopened saved session still write to its session log.
-    // Open tabs log inside their mounted `AgentStreamView` listener (avoiding duplicates).
+    // Ensure MCP / Copilot executions targeting an unopened saved session still write to its session log
+    // and surface a non-intrusive on-screen activity toast for operator transparency.
+    // Open tabs mirror and log inside their mounted `AgentStreamView` listener (avoiding duplicates).
     listen<{
       step_id?: string;
       session_id: string;
@@ -680,7 +620,7 @@ export function App() {
       duration_ms: number;
       output: string;
     }>('copilot-mirror-terminal-block', (ev) => {
-      if (disposed || !ev.payload || !isAutoLogEnabled()) return;
+      if (disposed || !ev.payload) return;
       const p = ev.payload;
       if (!p.session_id) return;
       if (p.step_id) {
@@ -691,14 +631,49 @@ export function App() {
       if (active.some((s) => s.id === p.session_id)) return;
       const savedTarget = saved.find((s) => s.id === p.session_id);
       if (!savedTarget) return;
-      const originTag = p.explanation?.startsWith('[MCP:') ? '[MCP]' : '[Copilot]';
-      const logText = `[${new Date().toLocaleTimeString()}] ${originTag} $ ${p.command} (Exit: ${p.exit_code}, ${p.duration_ms}ms)\n${p.output || ''}\n`;
-      appendSessionLog(
-        savedTarget.id,
-        savedTarget.name || savedTarget.host || savedTarget.type,
-        savedTarget.host,
-        logText
-      ).catch(() => {});
+      const isMcpOrigin = Boolean(p.explanation?.startsWith('[MCP:'));
+      if (isAutoLogEnabled()) {
+        const originTag = isMcpOrigin ? '[MCP]' : '[Copilot]';
+        const logText = `[${new Date().toLocaleTimeString()}] ${originTag} $ ${p.command} (Exit: ${p.exit_code}, ${p.duration_ms}ms)\n${p.output || ''}\n`;
+        appendSessionLog(
+          savedTarget.id,
+          savedTarget.name || savedTarget.host || savedTarget.type,
+          savedTarget.host,
+          logText
+        ).catch(() => {});
+      }
+      if (isMcpOrigin) {
+        const clientMatch = p.explanation?.match(/^\[MCP:\s*([^\]]+)\]/);
+        const clientHint = clientMatch ? clientMatch[1].trim() : 'MCP';
+        const toastId = p.step_id || `mcp-bg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const firstLines = (p.output || '')
+          .split(/\r?\n/)
+          .map((l) => l.trimEnd())
+          .filter(Boolean)
+          .slice(0, 3)
+          .join('\n');
+        setMcpBackgroundToasts((prev) =>
+          [
+            ...prev.filter((item) => item.id !== toastId),
+            {
+              id: toastId,
+              sessionId: savedTarget.id,
+              sessionName: savedTarget.name || savedTarget.host || savedTarget.type,
+              clientHint,
+              command: p.command,
+              exitCode: p.exit_code,
+              durationMs: p.duration_ms,
+              outputPreview: firstLines.slice(0, 260),
+              savedTarget,
+            },
+          ].slice(-3)
+        );
+        const timer = setTimeout(() => {
+          toastTimers.delete(timer);
+          setMcpBackgroundToasts((prev) => prev.filter((item) => item.id !== toastId));
+        }, 10000);
+        toastTimers.add(timer);
+      }
     })
       .then((fn) => {
         if (disposed) {
@@ -711,16 +686,19 @@ export function App() {
 
     return () => {
       disposed = true;
+      toastTimers.forEach((timer) => clearTimeout(timer));
+      toastTimers.clear();
       unlisten?.();
       unlistenMirrorLog?.();
     };
   }, []);
 
   // Sync both open tabs AND unopened saved CLI sessions (SSH/Telnet/Serial) into Rust Inbound MCP Server
-  // so authorized external Agents (Antigravity / Claude / Codex) with the Bearer token can diagnose
-  // saved hosts on-demand without requiring the user to manually open each tab first.
+  // only when Inbound MCP is enabled, reading live pane snapshots from paneTextMapRef to avoid root re-renders.
   useEffect(() => {
+    let snapshotSyncTimer: ReturnType<typeof setTimeout> | null = null;
     const syncWorkspace = () => {
+      if (!getInboundMcpConfig().enabled) return;
       const kbCfg = getKbConfig();
       const mapToMcpSession = (s: Session | SavedSession) => ({
         id: s.id,
@@ -731,8 +709,11 @@ export function App() {
         user: s.user || null,
         password: s.password || null,
         key_path: s.keyPath || null,
+        managed_key_id: s.managedKeyId || null,
+        totp_entry_id: s.totpEntryId || null,
         passphrase: (s as any).passphrase || null,
         jump_host: s.jumpHost || null,
+        proxy_command: s.proxyCommand || null,
         serial_port: s.serialPort || null,
         baud_rate: s.baudRate || null,
         data_bits: s.dataBits || null,
@@ -740,6 +721,7 @@ export function App() {
         parity: s.parity || null,
         flow_control: s.flowControl || 'none',
         ssh_algorithms: s.sshAlgorithms || 'legacy',
+        encoding: s.encoding || null,
         x11_forwarding: Boolean(s.x11Forwarding),
         device_type: (s as any).deviceType || null,
       });
@@ -769,7 +751,7 @@ export function App() {
           sessions: mappedSessions,
           open_session_ids: openSessionIds,
           active_session_id: activeSessionId || null,
-          pane_snapshots: paneTextMap,
+          pane_snapshots: { ...paneTextMapRef.current },
           approval_mode: getApprovalMode(),
           privacy_masking: isPrivacyMaskingEnabled(),
           kb_sources: kbCfg.sources,
@@ -778,15 +760,27 @@ export function App() {
       }).catch(() => {});
     };
 
+    scheduleMcpSnapshotSyncRef.current = () => {
+      if (snapshotSyncTimer) return;
+      snapshotSyncTimer = setTimeout(() => {
+        snapshotSyncTimer = null;
+        syncWorkspace();
+      }, 600);
+    };
+
     const timer = setTimeout(syncWorkspace, 200);
     window.addEventListener('aiterminal_approval_mode_changed', syncWorkspace);
     window.addEventListener('aiterminal_kb_updated', syncWorkspace);
+    window.addEventListener('aiterminal_inbound_mcp_updated', syncWorkspace);
     return () => {
       clearTimeout(timer);
+      if (snapshotSyncTimer) clearTimeout(snapshotSyncTimer);
+      scheduleMcpSnapshotSyncRef.current = null;
       window.removeEventListener('aiterminal_approval_mode_changed', syncWorkspace);
       window.removeEventListener('aiterminal_kb_updated', syncWorkspace);
+      window.removeEventListener('aiterminal_inbound_mcp_updated', syncWorkspace);
     };
-  }, [activeSessions, savedSessions, activeSessionId, paneTextMap]);
+  }, [activeSessions, savedSessions, activeSessionId]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -1352,13 +1346,14 @@ export function App() {
 
 
 
-  const [aiConfig, setAiConfig] = useState<AiConfig>(() => {
+  function loadAiConfigFromStorage(): AiConfig {
     try {
       const saved = localStorage.getItem('aiterminal_ai_config');
       if (saved) {
         const parsed = JSON.parse(saved);
         return {
           ...parsed,
+          apiKey: typeof parsed.apiKey === 'string' ? decryptSecret(parsed.apiKey) : '',
           autoReviewResult: parsed.autoReviewResult ?? true,
           agentMode: parsed.agentMode ?? true,
           maxAgentSteps: parsed.maxAgentSteps || 8,
@@ -1376,14 +1371,29 @@ export function App() {
       agentMode: true,
       maxAgentSteps: 8,
     };
-  });
+  };
+
+  const [aiConfig, setAiConfig] = useState<AiConfig>(() => loadAiConfigFromStorage());
 
   const handleSaveAiConfig = (newConfig: AiConfig) => {
     const resolvedPid = resolveProviderId(newConfig);
     const enriched: AiConfig = { ...newConfig, providerId: resolvedPid };
     setAiConfig(enriched);
     try {
-      localStorage.setItem('aiterminal_ai_config', JSON.stringify(enriched));
+      let persistedApiKey = enriched.apiKey ? encryptSecret(enriched.apiKey) : '';
+      if (!enriched.apiKey && !isVaultHydrated()) {
+        const existingRaw = localStorage.getItem('aiterminal_ai_config');
+        if (existingRaw) {
+          const existingParsed = JSON.parse(existingRaw);
+          if (typeof existingParsed?.apiKey === 'string' && existingParsed.apiKey.startsWith(ENC_V2_PREFIX)) {
+            persistedApiKey = existingParsed.apiKey;
+          }
+        }
+      }
+      localStorage.setItem(
+        'aiterminal_ai_config',
+        JSON.stringify({ ...enriched, apiKey: persistedApiKey })
+      );
     } catch {
       // ignore
     }
@@ -1478,7 +1488,7 @@ export function App() {
 
   // Duplicate / clone session
   const handleDuplicateSession = (saved: SavedSession) => {
-    const { id, savedAt, ...rest } = saved;
+    const { id: _id, savedAt: _savedAt, ...rest } = saved;
     addSavedSession({
       ...rest,
       name: `${saved.name} ${t('session_copy_suffix')}`,
@@ -1488,6 +1498,15 @@ export function App() {
 
   // Close active tab
   const handleCloseActiveSession = (id: string) => {
+    // Prune closed pane snapshot cache to avoid unbounded memory growth
+    delete paneTextMapRef.current[id];
+    setPaneTextMap((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+
     // Terminate background monitor child process and any embedded native RDP HWND for this session
     invoke('stop_session_monitor', { sessionId: id }).catch((err) => {
       console.warn('Failed to stop monitor child process:', err);
@@ -1535,8 +1554,13 @@ export function App() {
     }
     activeSessions.forEach((s) => {
       if (s.id !== keepId) {
+        delete paneTextMapRef.current[s.id];
         invoke('stop_session_monitor', { sessionId: s.id }).catch(() => {});
       }
+    });
+    setPaneTextMap((prev) => {
+      if (Object.keys(prev).every((k) => k === keepId)) return prev;
+      return keepId in prev ? { [keepId]: prev[keepId] } : {};
     });
     const kept = activeSessions.filter((s) => s.id === keepId);
     if (kept.length > 0) {
@@ -3361,6 +3385,7 @@ export function App() {
                   )}
 
                   <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+                    <ErrorBoundary scope="pane" scopeLabel={sess.name}>
                     <TerminalView
                       session={sess}
                       aiConfig={aiConfig}
@@ -3393,6 +3418,7 @@ export function App() {
                       onCwdChange={setTerminalCwd}
                       onOpenCopilot={() => setIsCopilotOpen(true)}
                     />
+                    </ErrorBoundary>
                   </div>
                 </div>
               );
@@ -3666,46 +3692,52 @@ export function App() {
           )}
         </div>
 
-        {/* Right-side Collapsible AI Ops Copilot Drawer */}
-        <AiCopilotDrawer
-          isOpen={isCopilotOpen}
-          onClose={() => setIsCopilotOpen(false)}
-          activeSession={activeSessions.find((s) => s.id === activeSessionId) || activeSessions[0] || null}
-          visiblePaneSnapshots={visiblePaneSnapshots}
-          aiConfig={aiConfig}
-          onUpdateAiConfig={handleSaveAiConfig}
-          onExecuteInTerminal={(cmd) => {
-            window.dispatchEvent(
-              new CustomEvent('aiterminal-broadcast-command', {
-                detail: {
-                  commandsBySessionId: { [activeSessionId]: cmd },
-                },
-              })
-            );
-          }}
-          onInsertInTerminal={(cmd) => {
-            window.dispatchEvent(
-              new CustomEvent('aiterminal-insert-command', {
-                detail: { command: cmd, targetSessionId: activeSessionId },
-              })
-            );
-          }}
-          onOpenFileDiff={(edit) =>
-            setDiffModalState({
-              isOpen: true,
-              path: edit.path,
-              content: edit.content,
-              description: edit.description,
-            })
-          }
-          onOpenSettingsTab={(tab) => {
-            setSettingsInitialTab(tab);
-            setIsSettingsOpen(true);
-          }}
-        />
+        {/* Right-side Collapsible AI Ops Copilot Drawer (mounted on first open and kept alive for chat continuity) */}
+        {(isCopilotOpen || hasOpenedCopilot) && (
+          <Suspense fallback={null}>
+            <AiCopilotDrawer
+              isOpen={isCopilotOpen}
+              onClose={() => setIsCopilotOpen(false)}
+              activeSession={activeSessions.find((s) => s.id === activeSessionId) || activeSessions[0] || null}
+              visiblePaneSnapshots={visiblePaneSnapshots}
+              aiConfig={aiConfig}
+              onUpdateAiConfig={handleSaveAiConfig}
+              onExecuteInTerminal={(cmd) => {
+                window.dispatchEvent(
+                  new CustomEvent('aiterminal-broadcast-command', {
+                    detail: {
+                      commandsBySessionId: { [activeSessionId]: cmd },
+                    },
+                  })
+                );
+              }}
+              onInsertInTerminal={(cmd) => {
+                window.dispatchEvent(
+                  new CustomEvent('aiterminal-insert-command', {
+                    detail: { command: cmd, targetSessionId: activeSessionId },
+                  })
+                );
+              }}
+              onOpenFileDiff={(edit) =>
+                setDiffModalState({
+                  isOpen: true,
+                  path: edit.path,
+                  content: edit.content,
+                  description: edit.description,
+                })
+              }
+              onOpenSettingsTab={(tab) => {
+                setSettingsInitialTab(tab);
+                setIsSettingsOpen(true);
+              }}
+            />
+          </Suspense>
+        )}
       </div>
 
+      <Suspense fallback={null}>
       {/* Modal: Fullscreen Session Manager (layered below NewSession / Import / CloudSync / Logs) */}
+      {isSessionManagerFullscreen && (
       <SessionManagerModal
         isOpen={isSessionManagerFullscreen}
         onClose={() => setIsSessionManagerFullscreen(false)}
@@ -3749,8 +3781,10 @@ export function App() {
           });
         }}
       />
+      )}
 
       {/* Modal: New / Edit Session */}
+      {isNewSessionOpen && (
       <NewSessionModal
         isOpen={isNewSessionOpen}
         onClose={() => {
@@ -3763,8 +3797,10 @@ export function App() {
         defaultGroupId={modalDefaultGroupId}
         savedSessions={savedSessions}
       />
+      )}
 
       {/* Modal: LLM and Global Settings */}
+      {isSettingsOpen && (
       <SettingsModal
         isOpen={isSettingsOpen}
         initialTab={settingsInitialTab}
@@ -3789,8 +3825,10 @@ export function App() {
           setSessionLogsState({ isOpen: true, session: currentSess });
         }}
       />
+      )}
 
       {/* Modal: Side-by-Side Config File Diff Approval */}
+      {diffModalState.isOpen && (
       <FileDiffApprovalModal
         isOpen={diffModalState.isOpen}
         onClose={() => setDiffModalState((prev) => ({ ...prev, isOpen: false }))}
@@ -3799,14 +3837,18 @@ export function App() {
         initialProposedContent={diffModalState.content}
         description={diffModalState.description}
       />
+      )}
 
       {/* Modal: Shortcuts */}
+      {isShortcutsOpen && (
       <ShortcutsModal
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
       />
+      )}
 
       {/* Modal: About */}
+      {isAboutOpen && (
       <AboutModal
         isOpen={isAboutOpen}
         onClose={() => setIsAboutOpen(false)}
@@ -3815,20 +3857,26 @@ export function App() {
           setIsUpdateOpen(true);
         }}
       />
+      )}
 
       {/* Modal: Update */}
+      {isUpdateOpen && (
       <UpdateModal
         isOpen={isUpdateOpen}
         onClose={() => setIsUpdateOpen(false)}
       />
+      )}
 
       {/* Modal: Encrypted Backup */}
+      {isBackupOpen && (
       <BackupModal
         isOpen={isBackupOpen}
         onClose={() => setIsBackupOpen(false)}
       />
+      )}
 
       {/* Modal: Session & SSH Config Importer */}
+      {isImportOpen && (
       <ImportModal
         isOpen={isImportOpen}
         onClose={() => setIsImportOpen(false)}
@@ -3839,8 +3887,10 @@ export function App() {
           setSavedSessions(getSavedSessions());
         }}
       />
+      )}
 
       {/* Modal: Cloud Storage & Multi-Device Sync */}
+      {isCloudSyncOpen && (
       <CloudSyncModal
         isOpen={isCloudSyncOpen}
         onClose={() => setIsCloudSyncOpen(false)}
@@ -3852,8 +3902,10 @@ export function App() {
           setCloudAutoSyncMinutes(cfg.autoSyncIntervalMinutes || 0);
         }}
       />
+      )}
 
       {/* Modal: Session Logs & Vector Replay Studio */}
+      {sessionLogsState.isOpen && (
       <SessionLogsModal
         isOpen={sessionLogsState.isOpen}
         session={sessionLogsState.session}
@@ -3864,8 +3916,10 @@ export function App() {
           setSessionLogsInitialView('logs');
         }}
       />
+      )}
 
       {/* Modal: Ops Snippets Library */}
+      {isSnippetsOpen && (
       <SnippetsModal
         isOpen={isSnippetsOpen}
         onClose={() => setIsSnippetsOpen(false)}
@@ -3886,6 +3940,8 @@ export function App() {
           );
         }}
       />
+      )}
+      </Suspense>
 
       {/* Tab context menu */}
       {tabContextMenu && (
@@ -4077,9 +4133,74 @@ export function App() {
           </div>
         </div>
       )}
-      {/* Global Floating Inbound MCP Agent Approval Gate */}
-      {mcpInboundApprovals.length > 0 && (
+      {/* Global Floating Inbound MCP Approval Gate & Background Session Activity Toasts */}
+      {(mcpInboundApprovals.length > 0 || mcpBackgroundToasts.length > 0) && (
         <div className="fixed bottom-4 right-4 z-[95] flex flex-col gap-2.5 w-[420px] max-w-[92vw]">
+          {mcpBackgroundToasts.map((toast) => (
+            <div
+              key={toast.id}
+              className="rounded-xl bg-[#0c1220]/95 border border-indigo-500/45 shadow-2xl backdrop-blur-md p-3 space-y-2 animate-in fade-in slide-in-from-bottom-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <TermIcon className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                  <span className="text-xs font-semibold text-indigo-200 truncate">
+                    {t('mcp_bg_exec_title')}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded font-mono border ${
+                      toast.exitCode === 0
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                    }`}
+                  >
+                    {t('mcp_bg_exec_exit')} {toast.exitCode} · {toast.durationMs}ms
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMcpBackgroundToasts((prev) => prev.filter((item) => item.id !== toast.id))
+                    }
+                    className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                    aria-label={t('close')}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-400 gap-2">
+                <span className="truncate">
+                  {t('mcp_inbound_approval_target')}:{' '}
+                  <span className="text-cyan-300 font-mono">{toast.sessionName}</span>
+                </span>
+                <span className="truncate max-w-[160px]" title={toast.clientHint}>
+                  {t('mcp_inbound_approval_source')}: {toast.clientHint}
+                </span>
+              </div>
+              <pre className="text-[11px] font-mono text-emerald-300 bg-[#070b14] border border-slate-800 rounded-lg px-2.5 py-1.5 overflow-x-auto whitespace-pre-wrap max-h-20">
+                $ {toast.command}
+              </pre>
+              {toast.outputPreview && (
+                <pre className="text-[10.5px] font-mono text-slate-300/90 bg-slate-950/70 border border-slate-800/80 rounded-lg px-2.5 py-1.5 overflow-hidden whitespace-pre-wrap max-h-16 leading-relaxed">
+                  {toast.outputPreview}
+                </pre>
+              )}
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleOpenSavedSession(toast.savedTarget);
+                    setMcpBackgroundToasts((prev) => prev.filter((item) => item.id !== toast.id));
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 text-[11px] text-white font-medium cursor-pointer transition-colors"
+                >
+                  {t('mcp_bg_exec_open_tab')}
+                </button>
+              </div>
+            </div>
+          ))}
           {mcpInboundApprovals.map((req) => (
             <div
               key={req.request_id}
@@ -4165,28 +4286,37 @@ export function App() {
           ))}
         </div>
       )}
+      <Suspense fallback={null}>
       {/* Built-in NetOps & DevOps Toolbox Modal */}
+      {isToolboxOpen && (
       <ToolboxModal
         isOpen={isToolboxOpen}
         onClose={() => setIsToolboxOpen(false)}
         savedSessions={savedSessions}
         onSummaryChange={(summary) => setToolboxActiveCount(summary.total_active)}
       />
+      )}
 
       {/* 2FA Authenticator, Managed SSH Keys & Vault Security Modal */}
+      {isTotpVaultOpen && (
       <TotpVaultModal
         isOpen={isTotpVaultOpen}
         onClose={() => setIsTotpVaultOpen(false)}
         onSendCodeToActiveTerminal={(code) => {
           const ptyId = `native-pty-${activeSessionId}`;
           invoke('suppress_recording_secret', { sessionId: activeSessionId, durationMs: 900 }).catch(() => {});
-          invoke('write_pty', { id: ptyId, data: `${code}\r` }).catch(() => {
-            invoke('write_pty', { id: activeSessionId, data: `${code}\r` }).catch(() => {});
+          // Prefer Unified Real PTY (Smart/Modern mode) before falling back to Native/legacy PTY
+          invoke('unified_pty_write_stdin', { sessionId: activeSessionId, data: `${code}\r` }).catch(() => {
+            invoke('write_pty', { id: ptyId, data: `${code}\r` }).catch(() => {
+              invoke('write_pty', { id: activeSessionId, data: `${code}\r` }).catch(() => {});
+            });
           });
         }}
       />
+      )}
 
       {/* Bastion Launcher & Adapter Modal (DAS-Security/安恒, JumpServer, URI Protocols, Cloud Presets) */}
+      {isBastionOpen && (
       <BastionModal
         isOpen={isBastionOpen}
         onClose={() => setIsBastionOpen(false)}
@@ -4198,8 +4328,10 @@ export function App() {
           setIsNewSessionOpen(true);
         }}
       />
+      )}
 
       {/* AITerminal Unified Ecosystem Hub (Skills, MCP Tools, One-Click Deploy Recipes, KB Packs) */}
+      {isHubOpen && (
       <HubModal
         isOpen={isHubOpen}
         onClose={() => setIsHubOpen(false)}
@@ -4214,6 +4346,8 @@ export function App() {
           );
         }}
       />
+      )}
+      </Suspense>
     </div>
   );
 }

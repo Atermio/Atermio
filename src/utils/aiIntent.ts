@@ -76,7 +76,7 @@ const KNOWN_CLI_COMMANDS = new Set([
   'dotnet', 'php', 'composer', 'ruby', 'gem', 'bundle', 'gcc', 'g++', 'clang', 'make', 'cmake',
   'ansible', 'ansible-playbook', 'terraform', 'packer', 'ollama', 'vllm', 'ffmpeg', 'jq', 'yq',
   // Shells, Editors & Builtins
-  'bash', 'sh', 'zsh', 'fish', 'ksh', 'csh', 'pwsh', 'powershell', 'cmd',
+  'bash', 'sh', 'zsh', 'fish', 'nu', 'ksh', 'csh', 'pwsh', 'powershell', 'cmd',
   'vim', 'vi', 'nvim', 'nano', 'emacs', 'tmux', 'screen',
   'export', 'unset', 'set', 'env', 'printenv', 'alias', 'unalias', 'source', 'history', 'clear',
   'cls', 'true', 'false', 'test', 'sleep', 'date', 'cal', 'bc', 'watch', 'exit', 'logout',

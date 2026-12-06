@@ -277,7 +277,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       exited = true;
       // Extract clean readable normal-buffer lines if this was a line-oriented REPL / container shell
       // (mysql, psql, redis-cli, python, docker exec -it) rather than an alternate-screen TUI (vim/top/less).
-      let cleanTranscript = '';
+      let cleanTranscript: string;
       if (!usedAltScreenRef.current && termRef.current) {
         const normalBuf = termRef.current.buffer.normal;
         const total = normalBuf.length;
@@ -548,7 +548,10 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         })
       );
 
-      if (disposed) return;
+      if (disposed) {
+        unlisteners.splice(0).forEach((fn) => fn());
+        return;
+      }
       safeFit();
 
       try {
@@ -608,6 +611,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   useEffect(() => {
     if (!isActive) return;
     const t = setTimeout(() => {
+      const host = hostRef.current;
+      if (!host || host.clientWidth < 80 || host.clientHeight < 60) return;
       try {
         fitRef.current?.fit();
       } catch {

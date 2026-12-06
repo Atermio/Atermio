@@ -545,6 +545,11 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }
   }, [session.id, session.type, session.host, session.port, session.password, session.jumpHost, session.jumpHostAuthType, session.jumpHostPassword, session.keyPath, vncViewOnly, scheduleVncBlit, handleTunnelAuthError]);
 
+  const scheduleVncBlitRef = useRef(scheduleVncBlit);
+  scheduleVncBlitRef.current = scheduleVncBlit;
+  const connectVncRef = useRef(connectVnc);
+  connectVncRef.current = connectVnc;
+
   // Setup VNC event listeners & lifecycle (zero-Base64 raw binary pull IPC + hardware RichCursor)
   useEffect(() => {
     if (session.type !== 'vnc') return;
@@ -652,7 +657,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
               }
             }
           }
-          scheduleVncBlit(fbResized || resized);
+          scheduleVncBlitRef.current(fbResized || resized);
         } while (needsAnotherPull && !disposed);
       } catch {
         // Ignore pull error on disconnect
@@ -704,7 +709,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       }
 
       unlisteners.push(uDirty, uCursor, uClip, uClosed);
-      await connectVnc();
+      await connectVncRef.current();
       if (!disposed) {
         pullLatestFrame();
       }
@@ -785,9 +790,12 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }
   }, [session.type, session.host, session.port, session.jumpHost, session.jumpHostPassword, session.keyPath, spiceHost, spicePort, spiceTlsPort, spiceProxy, activeExternalClient, handleTunnelAuthError]);
 
+  const runEndpointProbeRef = useRef(runEndpointProbe);
+  runEndpointProbeRef.current = runEndpointProbe;
+
   useEffect(() => {
     if (session.type === 'spice') {
-      runEndpointProbe();
+      runEndpointProbeRef.current();
     }
   }, [session.id, session.type, session.connectNonce]);
 
@@ -921,6 +929,10 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     return () => observer.disconnect();
   }, [session.type, rdpRuntimeMode]);
 
+  const connectEmbeddedRdpRef = useRef(connectEmbeddedRdp);
+  connectEmbeddedRdpRef.current = connectEmbeddedRdp;
+  const handleLaunchRdpRef = useRef<() => Promise<void> | void>(() => {});
+
   // Auto-connect RDP immediately when opened (guarded against React StrictMode double-mount)
   useEffect(() => {
     if (session.type !== 'rdp') return;
@@ -928,7 +940,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     if (rdpRuntimeMode === 'embedded') {
       const rafId = requestAnimationFrame(() => {
         if (!cancelled) {
-          connectEmbeddedRdp();
+          connectEmbeddedRdpRef.current();
         }
       });
       return () => {
@@ -940,7 +952,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     if (rdpRuntimeMode === 'external') {
       const rafId = requestAnimationFrame(() => {
         if (!cancelled) {
-          handleLaunchRdp();
+          handleLaunchRdpRef.current();
         }
       });
       return () => {
@@ -1170,17 +1182,20 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   }, [session.id, session.type]);
 
   // VNC Canvas coordinate helper (maps CSS pointer coords onto exact native remote framebuffer dimensions)
-  const mapPointerCoords = (e: { clientX: number; clientY: number }): { x: number; y: number } | null => {
-    const cvs = canvasRef.current;
-    const fbW = fbCanvasRef.current?.width || vncInfo?.width || 0;
-    const fbH = fbCanvasRef.current?.height || vncInfo?.height || 0;
-    if (!cvs || !fbW || !fbH) return null;
-    const rect = cvs.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
-    const x = Math.max(0, Math.min(fbW - 1, Math.floor(((e.clientX - rect.left) / rect.width) * fbW)));
-    const y = Math.max(0, Math.min(fbH - 1, Math.floor(((e.clientY - rect.top) / rect.height) * fbH)));
-    return { x, y };
-  };
+  const mapPointerCoords = useCallback(
+    (e: { clientX: number; clientY: number }): { x: number; y: number } | null => {
+      const cvs = canvasRef.current;
+      const fbW = fbCanvasRef.current?.width || vncInfo?.width || 0;
+      const fbH = fbCanvasRef.current?.height || vncInfo?.height || 0;
+      if (!cvs || !fbW || !fbH) return null;
+      const rect = cvs.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      const x = Math.max(0, Math.min(fbW - 1, Math.floor(((e.clientX - rect.left) / rect.width) * fbW)));
+      const y = Math.max(0, Math.min(fbH - 1, Math.floor(((e.clientY - rect.top) / rect.height) * fbH)));
+      return { x, y };
+    },
+    [vncInfo?.width, vncInfo?.height]
+  );
 
   const flushPendingPointerMove = useCallback(() => {
     if (moveRafRef.current !== null) {
@@ -1221,7 +1236,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     };
     window.addEventListener('mouseup', onWinMouseUp);
     return () => window.removeEventListener('mouseup', onWinMouseUp);
-  }, [session.id, session.type, vncConnected, vncViewOnly, vncInfo?.width, vncInfo?.height]);
+  }, [session.id, session.type, vncConnected, vncViewOnly, mapPointerCoords]);
 
   const handleVncMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
@@ -1477,6 +1492,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       setIsLaunching(false);
     }
   };
+  handleLaunchRdpRef.current = handleLaunchRdp;
 
   const handleExportRdpFile = async () => {
     try {

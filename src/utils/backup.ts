@@ -2,6 +2,7 @@ import {
   SavedSession,
   SessionGroup,
   Snippet,
+  AiConfig,
   AiSkill,
   KbConfig,
   McpServerConfig,
@@ -10,6 +11,14 @@ import {
   JumpServerConfig,
   HubRegistrySource,
 } from '../types';
+import type { AiProviderProfile } from './aiProviders';
+import {
+  PortablePreferences,
+  applyPortableAiConfig,
+  applyPortablePreferences,
+  collectPortableAiConfig,
+  collectPortablePreferences,
+} from './preferencesSync';
 import { getSavedSessions, saveAllSessions, getSavedGroups, saveGroups } from './sessionStorage';
 import { getSavedAiSkills, saveAiSkills } from './aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, saveMcpServers } from './aiEcosystem';
@@ -33,6 +42,9 @@ export interface BackupData {
   managedKeys?: ManagedSshKeyPortable[];
   bastionProviders?: JumpServerConfig[];
   hubSources?: HubRegistrySource[];
+  preferences?: PortablePreferences;
+  aiConfig?: AiConfig;
+  aiProviderProfiles?: Record<string, AiProviderProfile>;
 }
 
 export interface EncryptedBackupEnvelope {
@@ -110,9 +122,10 @@ async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey>
 }
 
 /**
- * Collect all sessions, groups, and snippets from the system
+ * Collect all sessions, groups, snippets, skills, preferences, and AI settings from the system.
+ * When `includeSecrets` is false, all AI API keys are stripped before export.
  */
-export function collectCurrentBackupData(): BackupData {
+export function collectCurrentBackupData(includeSecrets = false): BackupData {
   const sessions = getSavedSessions();
   const groups = getSavedGroups();
   const skills = getSavedAiSkills();
@@ -125,6 +138,7 @@ export function collectCurrentBackupData(): BackupData {
   } catch {
     snippets = [];
   }
+  const { aiConfig, aiProviderProfiles } = collectPortableAiConfig(includeSecrets);
   return {
     sessions,
     groups,
@@ -134,15 +148,21 @@ export function collectCurrentBackupData(): BackupData {
     mcpServers,
     bastionProviders: getSavedJumpServers(),
     hubSources: getHubSources(),
+    preferences: collectPortablePreferences(),
+    aiConfig,
+    aiProviderProfiles,
   };
 }
 
 /**
- * Async full backup collector including Vault-protected TOTP entries & Managed SSH Keys
- * (for cross-platform encrypted backup/cloud sync).
+ * Async full backup collector including Vault-protected TOTP entries, Managed SSH Keys,
+ * and decrypted AI provider credentials when `includeSecrets` is true (encrypted export/sync).
  */
-export async function collectFullBackupDataAsync(): Promise<BackupData> {
-  const base = collectCurrentBackupData();
+export async function collectFullBackupDataAsync(includeSecrets = true): Promise<BackupData> {
+  const base = collectCurrentBackupData(includeSecrets);
+  if (!includeSecrets) {
+    return base;
+  }
   const [totpEntries, managedKeys] = await Promise.all([
     exportTotpPortable(),
     exportManagedSshKeysPortable(),
@@ -151,6 +171,24 @@ export async function collectFullBackupDataAsync(): Promise<BackupData> {
     ...base,
     totpEntries: totpEntries.length > 0 ? totpEntries : undefined,
     managedKeys: managedKeys.length > 0 ? managedKeys : undefined,
+  };
+}
+
+function sanitizeBackupForPlaintext(data: BackupData): BackupData {
+  const sanitizedProfiles = data.aiProviderProfiles
+    ? Object.fromEntries(
+        Object.entries(data.aiProviderProfiles).map(([id, p]) => [
+          id,
+          { ...p, apiKey: '' },
+        ])
+      )
+    : undefined;
+  return {
+    ...data,
+    totpEntries: undefined,
+    managedKeys: undefined,
+    aiConfig: data.aiConfig ? { ...data.aiConfig, apiKey: '' } : undefined,
+    aiProviderProfiles: sanitizedProfiles,
   };
 }
 
@@ -203,7 +241,7 @@ export async function createBackupFile(
       version: 1,
       encrypted: false,
       exportedAt: Date.now(),
-      data,
+      data: sanitizeBackupForPlaintext(data),
     };
     return JSON.stringify(envelope, null, 2);
   }
@@ -353,9 +391,9 @@ export function applyBackupData(
   backup: BackupData,
   mode: 'merge' | 'overwrite' = 'merge'
 ): { sessionsAdded: number; groupsAdded: number; snippetsAdded: number } {
-  let finalSessions: SavedSession[] = [];
-  let finalGroups: SessionGroup[] = [];
-  let finalSnippets: Snippet[] = [];
+  let finalSessions: SavedSession[];
+  let finalGroups: SessionGroup[];
+  let finalSnippets: Snippet[];
 
   if (mode === 'overwrite') {
     finalSessions = backup.sessions || [];
@@ -454,8 +492,19 @@ export function applyBackupData(
     );
   }
 
+  // Apply full cross-platform portable behavior preferences (backward compatible with legacy backups)
+  if (backup.preferences && typeof backup.preferences === 'object') {
+    applyPortablePreferences(backup.preferences, mode);
+  }
+  // Restore AI configuration & provider profiles, re-encrypting API keys into this device's Vault
+  if (backup.aiConfig || backup.aiProviderProfiles) {
+    applyPortableAiConfig(backup.aiConfig, backup.aiProviderProfiles, mode);
+  }
+
   // Dispatch custom event to notify components to refresh
-  window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
+  }
 
   return {
     sessionsAdded: backup.sessions?.length || 0,

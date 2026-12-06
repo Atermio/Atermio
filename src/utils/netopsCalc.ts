@@ -338,8 +338,8 @@ function parseCronField(field: string, min: number, max: number): Set<number> | 
     const step = stepPart ? parseInt(stepPart, 10) : 1;
     if (Number.isNaN(step) || step <= 0) return null;
 
-    let start = min;
-    let end = max;
+    let start: number;
+    let end: number;
     if (rangePart === '*') {
       start = min;
       end = max;
