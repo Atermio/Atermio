@@ -8,6 +8,7 @@
  *   GATE-04a: replaykit deterministic fixture tests (`cargo test --manifest-path replaykit/Cargo.toml`)
  *   GATE-03: Rust backend strict compile check (`cargo check --manifest-path src-tauri/Cargo.toml`)
  *   GATE-04b: Rust backend unit + shell-syntax + proptest suites (`cargo test --manifest-path src-tauri/Cargo.toml --lib`)
+ *   GATE-07: Multi-shell live integration matrix (`node tests/shell-matrix/verify-shells.mjs`)
  *   Optional `--release`: Rust Release profile check (`cargo check --manifest-path src-tauri/Cargo.toml --release`)
  */
 
@@ -31,6 +32,7 @@ const steps = [
   { name: 'GATE-04a: replaykit Crate Tests', cmd: 'cargo', argv: ['test', '--manifest-path', 'replaykit/Cargo.toml'] },
   { name: 'GATE-03: Rust Backend Check (dev)', cmd: 'cargo', argv: ['check', '--manifest-path', 'src-tauri/Cargo.toml'] },
   { name: 'GATE-04b: Rust Backend Lib Tests', cmd: 'cargo', argv: ['test', '--manifest-path', 'src-tauri/Cargo.toml', '--lib'] },
+  { name: 'GATE-07: Multi-Shell Live Integration Matrix', cmd: process.execPath, argv: ['tests/shell-matrix/verify-shells.mjs'] },
 ];
 
 if (includeRelease) {

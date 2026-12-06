@@ -9,6 +9,7 @@
     "lint": "eslint src",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:shells": "node tests/shell-matrix/verify-shells.mjs",
     "verify": "node scripts/verify.mjs",
     "verify:release": "node scripts/verify.mjs --release",
     "preview": "vite preview",
