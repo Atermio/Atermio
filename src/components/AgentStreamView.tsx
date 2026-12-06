@@ -1,7 +1,5 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
-import { Session, AiConfig, AiSuggestion, AgentToolStepSummary, AiAttachment, AiSkill, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult, RemoteSessionPayload } from '../types';
-import { AiApprovalBlock } from './AiApprovalBlock';
-import { AiReviewBlock } from './AiReviewBlock';
+import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult, RemoteSessionPayload } from '../types';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
 import {
@@ -11,13 +9,9 @@ import {
 import { recordSharedGhostHistory } from '../utils/ghostTemplates';
 import { colorizeOutputToAnsi, colorizePromptToAnsi, colorizeBannerToAnsi, cleanPagerLine, stripTerminalEscapes, isPagerMarker } from '../utils/terminalColorizer';
 import { SubshellVtEmulator } from '../utils/subshellVt';
-import { highlightShellCommand, highlightReplStatement } from '../utils/codeHighlighter';
 import { isSubshellCommand, isFullscreenTuiCommand, isInteractiveCommand, rememberInteractiveCommand, splitMultilineShellCommands } from '../utils/interactiveCommands';
-import { TerminalFlowBlock } from './TerminalFlowBlock';
-import { BLOCK_WINDOW_STEP } from '../utils/blockWindow';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Bot, History, ChevronDown, ChevronRight } from 'lucide-react';
 import {
   UnifiedSessionInfo,
   UnifiedCommandResult,
@@ -45,7 +39,7 @@ import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
 import { extractPartialJsonString, extractPartialJsonStringArray } from '../utils/partialJsonStream';
-import { getSavedAiSkills, isAiToolsEnabled, setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills';
+import { setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
 import { useI18n, type I18nKey } from '../utils/i18n';
@@ -53,7 +47,6 @@ import {
   utf8ToBase64,
   cleanSubshellVtLines,
   cleanSubshellStreamText,
-  stripTrailingDuplicatePromptLine,
   buildTargetEnvironmentDescription,
 } from '../utils/streamHelpers';
 import {
@@ -68,18 +61,14 @@ import {
   isCommandNotFoundOutput as checkCommandNotFoundOutput,
   isNonErrorNonZeroExit,
 } from '../utils/streamExecutionHelpers';
-import { RunningCommandBadge } from './RunningCommandBadge';
 import { AiThinkingPreview } from './AiThinkingPreview';
 import { StreamCompletionPopovers } from './StreamCompletionPopovers';
 import { StreamStatusFooter } from './StreamStatusFooter';
 import { StreamPreInputBanners } from './StreamPromptHelperBanners';
 import { StreamCommandInputBar } from './StreamCommandInputBar';
 import { StreamCanvasOverlay } from './StreamCanvasOverlay';
-import {
-  StreamCommandPrefixBadges,
-  StreamSessionBannerCard,
-  StreamCommandPostFixCards,
-} from './StreamCommandMetaCards';
+import { StreamVisibleBlockList } from './StreamVisibleBlockList';
+import { useStreamSkillsAndAttachments } from '../hooks/useStreamSkillsAndAttachments';
 import { useStreamAutoScroll } from '../hooks/useStreamAutoScroll';
 import { useTerminalMetrics } from '../hooks/useTerminalMetrics';
 import { useStreamAutocomplete } from '../hooks/useStreamAutocomplete';
@@ -146,9 +135,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     analysis: string[];
     recommendation: string;
   } | null>(null);
-  const [liveAgentToolSteps, setLiveAgentToolSteps] = useState<
-    Array<AgentToolStepSummary & { step_id: string }>
-  >([]);
+  const {
+    liveAgentToolSteps,
+    pendingAttachments,
+    setPendingAttachments,
+    agentToolsEnabled,
+    setAgentToolsEnabledState,
+    kbEnabled,
+    setKbEnabledState,
+    savedSkills,
+    skillsPopoverOpen,
+    setSkillsPopoverOpen,
+    skillsPopoverRef,
+    skillsBtnRef,
+    attachFileInputRef,
+    addFileAsAttachment,
+  } = useStreamSkillsAndAttachments(session.id, isAiThinking);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
   const isExecutingRef = useRef<boolean>(isExecuting);
   isExecutingRef.current = isExecuting;
@@ -163,12 +165,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const aiBusyRef = useRef<boolean>(false);
   const hasPendingApprovalRef = useRef<boolean>(false);
 
-  // Multimodal Attachments, Diagnostic Tools, Knowledge Base & Custom Skills state
-  const [pendingAttachments, setPendingAttachments] = useState<AiAttachment[]>([]);
-  const [agentToolsEnabled, setAgentToolsEnabledState] = useState<boolean>(() => isAiToolsEnabled());
-  const [kbEnabled, setKbEnabledState] = useState<boolean>(() => getKbConfig().enabled);
-  const [savedSkills, setSavedSkills] = useState<AiSkill[]>(() => getSavedAiSkills());
-  const [skillsPopoverOpen, setSkillsPopoverOpen] = useState<boolean>(false);
+
   const [isHistoryBrowsing, setIsHistoryBrowsing] = useState<boolean>(false);
   const [isImeComposing, setIsImeComposing] = useState<boolean>(false);
 
@@ -259,135 +256,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const activeHostKeyRef = useRef<string>('');
   const hostHistoriesRef = useRef<Map<string, string[]>>(new Map());
   const fetchedHostHistoryKeysRef = useRef<Set<string>>(new Set());
-  const skillsPopoverRef = useRef<HTMLDivElement>(null);
-  const skillsBtnRef = useRef<HTMLButtonElement>(null);
-  const attachFileInputRef = useRef<HTMLInputElement>(null);
-
-  // Auto-hide Skills quick picker popover on outside click, focus loss, or Escape
-  useEffect(() => {
-    if (!skillsPopoverOpen) return;
-    const handleOutside = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (
-        target &&
-        (skillsPopoverRef.current?.contains(target) || skillsBtnRef.current?.contains(target))
-      ) {
-        return;
-      }
-      setSkillsPopoverOpen(false);
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setSkillsPopoverOpen(false);
-      }
-    };
-    const handleWindowBlur = () => setSkillsPopoverOpen(false);
-    document.addEventListener('mousedown', handleOutside, true);
-    document.addEventListener('keydown', handleKey, true);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      document.removeEventListener('mousedown', handleOutside, true);
-      document.removeEventListener('keydown', handleKey, true);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-  }, [skillsPopoverOpen]);
-
-  useEffect(() => {
-    const syncSkills = () => {
-      setSavedSkills(getSavedAiSkills());
-      setAgentToolsEnabledState(isAiToolsEnabled());
-      setKbEnabledState(getKbConfig().enabled);
-    };
-    window.addEventListener('aiterminal_skills_updated', syncSkills);
-    window.addEventListener('aiterminal_kb_updated', syncSkills);
-    window.addEventListener('aiterminal_backup_imported', syncSkills);
-    return () => {
-      window.removeEventListener('aiterminal_skills_updated', syncSkills);
-      window.removeEventListener('aiterminal_kb_updated', syncSkills);
-      window.removeEventListener('aiterminal_backup_imported', syncSkills);
-    };
-  }, []);
-
-  // Reset live tool trace whenever AI thinking ends, and listen to real-time agent-tool-step events
-  useEffect(() => {
-    if (!isAiThinking) {
-      setLiveAgentToolSteps([]);
-      return;
-    }
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    listen<{
-      session_id: string;
-      step_id: string;
-      tool_name: string;
-      action?: string;
-      status: 'running' | 'ok' | 'error';
-      summary: string;
-      duration_ms: number;
-    }>('agent-tool-step', (ev) => {
-      if (disposed || !ev.payload) return;
-      const p = ev.payload;
-      if (p.session_id && p.session_id !== session.id) return;
-      setLiveAgentToolSteps((prev) => {
-        const idx = prev.findIndex((item) => item.step_id === p.step_id);
-        const entry = {
-          step_id: p.step_id,
-          tool_name: p.tool_name,
-          action: p.action,
-          status: p.status,
-          summary: p.summary,
-          duration_ms: p.duration_ms,
-        };
-        if (idx >= 0) {
-          const copy = [...prev];
-          copy[idx] = entry;
-          return copy;
-        }
-        return [...prev, entry];
-      });
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(ignoreNonFatal('AgentStreamView'));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [isAiThinking, session.id]);
-
-  const addFileAsAttachment = useCallback((file: File) => {
-    if (file.size > 4 * 1024 * 1024) {
-      return;
-    }
-    const isImg = file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const content = String(reader.result || '');
-      if (!content) return;
-      setPendingAttachments((prev) => [
-        ...prev,
-        {
-          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          name: file.name || (isImg ? 'clipboard_image.png' : 'attachment.txt'),
-          kind: isImg ? 'image' : 'text',
-          content,
-          sizeBytes: file.size,
-          mimeType: file.type || undefined,
-        },
-      ]);
-    };
-    if (isImg) {
-      reader.readAsDataURL(file);
-    } else {
-      reader.readAsText(file);
-    }
-  }, []);
-
   // Interactive full-screen terminal session state (top, htop, watch, vim, less, etc.)
   const [activeInteractiveSession, setActiveInteractiveSession] = useState<{
     id: string;
@@ -7532,387 +7400,57 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           activeInteractiveSession || unifiedAltScreen.active ? 'hidden' : ''
         }`}
       >
-        {visibleBlockWindow.hiddenCount > 0 && (
-          <div
-            className={`mb-2 px-3 py-1.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-[11px] font-sans select-none ${
-              theme.isLight
-                ? 'bg-slate-100/90 border-slate-200/90 text-slate-600'
-                : 'bg-slate-900/75 border-slate-800/80 text-slate-400'
-            }`}
-          >
-            <div className="flex items-center gap-1.5 min-w-0">
-              <History className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-              <span className="truncate">
-                {t('blocks_hidden_summary').replace('{count}', String(visibleBlockWindow.hiddenCount))}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  expandVisibleBlocks(BLOCK_WINDOW_STEP);
-                }}
-                className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer ${
-                  theme.isLight
-                    ? 'bg-white hover:bg-indigo-50 border-slate-300 hover:border-indigo-400 text-indigo-700'
-                    : 'bg-slate-800/80 hover:bg-indigo-500/20 border-slate-700/80 hover:border-indigo-500/50 text-indigo-300'
-                }`}
-              >
-                {t('blocks_show_earlier').replace(
-                  '{count}',
-                  String(Math.min(BLOCK_WINDOW_STEP, visibleBlockWindow.hiddenCount))
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  expandVisibleBlocks('all');
-                }}
-                className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer ${
-                  theme.isLight
-                    ? 'bg-white hover:bg-slate-200/70 border-slate-300 text-slate-600'
-                    : 'bg-slate-800/60 hover:bg-slate-700/80 border-slate-700/70 text-slate-300'
-                }`}
-              >
-                {t('blocks_show_all')}
-              </button>
-            </div>
-          </div>
-        )}
-        {(() => {
-          const { lastReviewIndex, lastApprovalIndex, lastPromptIndex } = lastBlockIndices;
-          const visibleSlice =
-            visibleBlockWindow.startIdx > 0
-              ? blocks.slice(visibleBlockWindow.startIdx)
-              : blocks;
-
-          return visibleSlice.map((block, localIdx) => {
-            const idx = visibleBlockWindow.startIdx + localIdx;
-            if (!block || !block.data) return null;
-            if (
-              !showAiProcess &&
-              (block.type === 'ai_approval' ||
-                block.type === 'ai_review')
-            ) {
-              return null;
-            }
-            if (block.type === 'user_prompt') {
-              if (block.data.isWelcome) {
-                return null;
-              }
-
-              const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
-              const displayPrefix = prefixText ? `${prefixText} ` : '';
-              const nextBlock = blocks[idx + 1];
-              const pairedOutputBlock =
-                nextBlock &&
-                nextBlock.type === 'command_output' &&
-                nextBlock.data &&
-                !nextBlock.data.bannerInfo &&
-                nextBlock.data.status !== 'running' &&
-                typeof nextBlock.data.output === 'string' &&
-                nextBlock.data.output.trim().length > 0
-                  ? nextBlock
-                  : null;
-              const isPairedCollapsed = pairedOutputBlock
-                ? Boolean(collapsedOutputBlocks[pairedOutputBlock.id])
-                : false;
-
-              return (
-                <div
-                  key={block.id}
-                  className={`group/promptline relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all ${
-                    block.data.replStatement ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
-                  }`}
-                >
-                  {pairedOutputBlock && (
-                    <button
-                      type="button"
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        toggleBlockCollapse(pairedOutputBlock.id);
-                      }}
-                      title={
-                        isPairedCollapsed
-                          ? t('terminal_expand_output')
-                          : t('terminal_collapse_output')
-                      }
-                      className={`absolute -left-3.5 top-0.5 p-0.5 rounded transition-colors cursor-pointer select-none ${
-                        isPairedCollapsed
-                          ? 'text-indigo-400 hover:bg-indigo-500/15'
-                          : 'text-slate-500/60 opacity-0 group-hover/promptline:opacity-100 hover:text-indigo-400 hover:bg-slate-800/60'
-                      }`}
-                    >
-                      {isPairedCollapsed ? (
-                        <ChevronRight className="w-3 h-3" />
-                      ) : (
-                        <ChevronDown className="w-3 h-3" />
-                      )}
-                    </button>
-                  )}
-                  <span className="text-emerald-400 font-semibold">{displayPrefix}</span>
-                  <span className="text-slate-100 font-medium">
-                    {block.data.isAiIntent
-                      ? block.data.promptText
-                      : block.data.replStatement
-                      ? highlightReplStatement(block.data.promptText || '', block.data.replDialect, `repl-${block.id}`)
-                      : highlightShellCommand(block.data.promptText || '')}
-                  </span>
-                  {block.data.replOrigin && block.data.replOrigin !== 'user' && (
-                    <span className="ml-2 inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 text-[10px] font-sans align-middle select-none">
-                      <Bot className="w-2.5 h-2.5" />
-                      {block.data.replOrigin === 'mcp' ? t('repl_origin_mcp') : t('repl_origin_copilot')}
-                    </span>
-                  )}
-                </div>
-              );
-            }
-
-            if (block.type === 'ai_approval') {
-              if (!block.data.suggestion) return null;
-              // Safety guard: auto-execute only on the latest approval card without newer user inputs
-              const isLatestActiveApproval = idx === lastApprovalIndex && lastApprovalIndex > lastPromptIndex;
-              const approvalStatus: 'pending' | 'approved' | 'rejected' =
-                block.data.status === 'approved' || block.data.status === 'rejected'
-                  ? block.data.status
-                  : 'pending';
-              const blockGoal = block.data.goal || '';
-              return (
-                <div key={block.id} className="w-full my-1">
-                  <AiApprovalBlock
-                    id={block.id}
-                    suggestion={block.data.suggestion}
-                    goal={blockGoal}
-                    status={approvalStatus}
-                    autoApprove={approvalMode === 'full' && isLatestActiveApproval && !unifiedAltScreen.active}
-                    approvalMode={isLatestActiveApproval ? approvalMode : 'manual'}
-                    targetHostBadge={block.data.targetHostBadge}
-                    onApprove={(cmd) => handleApproveBlock(block.id, cmd, blockGoal)}
-                    onFillIn={(cmd) => {
-                      setInput(cmd);
-                      inputRef.current?.focus({ preventScroll: true });
-                      setIsInputFocused(true);
-                    }}
-                    onCancel={() => handleCancelBlock(block.id)}
-                    onReExecute={(cmd) => runAiCommand(cmd, blockGoal)}
-                  />
-                </div>
-              );
-            }
-
-            // Standard command output stream rendering
-            if (block.type === 'command_output') {
-              const isLastBlock = idx === blocks.length - 1;
-              const shouldDedupTrailingPrompt =
-                Boolean(activeInlinePromptForDedup) &&
-                (block.data.status === 'running' ||
-                  (isLastBlock &&
-                    (loginPromptStage === 'need_setup_input' ||
-                      loginPromptStage === 'need_user' ||
-                      loginPromptStage === 'need_password' ||
-                      Boolean(subshellConfirmPrompt) ||
-                      isSubshellPasswordPrompt)));
-              const displayOutput = shouldDedupTrailingPrompt
-                ? stripTrailingDuplicatePromptLine(block.data.output || '', activeInlinePromptForDedup)
-                : (block.data.output || '');
-              const isReplHeader = Boolean(block.data.replHeader);
-              const showRunningBadge =
-                block.data.status === 'running' &&
-                !isReplHeader &&
-                showPendingBar &&
-                !isSwitch &&
-                !isRemoteSwitch &&
-                session.type !== 'telnet' &&
-                session.type !== 'serial' &&
-                !isPagerActive &&
-                !hasPagerTriggered &&
-                !isPagerPaused &&
-                !isInteractivePromptWaiting &&
-                !isSubshellPasswordPrompt &&
-                !subshellConfirmPrompt &&
-                !isUnifiedSecretInput &&
-                !unifiedPasswordHint &&
-                !unifiedWaitingForInput;
-              const showWaitingInputHint =
-                block.data.status === 'running' &&
-                !isReplHeader &&
-                unifiedWaitingForInput &&
-                !isSwitch &&
-                !isRemoteSwitch &&
-                session.type !== 'telnet' &&
-                session.type !== 'serial' &&
-                !isUnifiedSecretInput &&
-                !unifiedPasswordHint;
-              if (
-                !block.data.bannerInfo &&
-                !isReplHeader &&
-                !block.data.tuiSummary &&
-                !displayOutput &&
-                !showRunningBadge &&
-                !showWaitingInputHint &&
-                (block.data.status !== 'running' || shouldDedupTrailingPrompt)
-              ) {
-                return null;
-              }
-              const replMeta = block.data.replMeta;
-              return (
-                <div
-                  key={block.id}
-                  className={`py-0.5 select-text ${
-                    block.data.replStatement || block.data.replArchive ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
-                  }`}
-                >
-                  <StreamCommandPrefixBadges
-                    replHeader={block.data.replHeader}
-                    status={block.data.status}
-                    isArchive={Boolean(block.data.replArchive || block.data.rawShellArchive)}
-                    isAsyncOutput={Boolean(block.data.isAsyncOutput)}
-                    tuiSummary={block.data.tuiSummary}
-                    isAgentActive={isAgentActive}
-                    onAskAiAboutTuiSummary={(prompt) => handleSubmit(prompt, true)}
-                  />
-                  {block.data.bannerInfo ? (
-                    <StreamSessionBannerCard bannerInfo={block.data.bannerInfo} />
-                  ) : block.data.status === 'running' ? (
-                    <>
-                      {/* Real-time streaming output rendering via Flow Canvas TerminalFlowBlock */}
-                      {displayOutput ? (
-                        <TerminalFlowBlock
-                          command={block.data.command}
-                          output={displayOutput}
-                          status="running"
-                          isSwitch={isSwitch}
-                          promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
-                        />
-                      ) : null}
-                      {showRunningBadge ? (
-                        <RunningCommandBadge
-                          blockId={block.id}
-                          command={block.data.command}
-                          hasOutput={!!block.data.output}
-                          latestOutput={block.data.output ?? undefined}
-                          onCancelById={handleCancelExecutionStable}
-                        />
-                      ) : showWaitingInputHint ? (
-                        <div className="mt-1.5 inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-cyan-500/30 bg-cyan-950/25 text-[11px] text-cyan-300/90">
-                          <span className="inline-block w-1.5 h-1.5 rounded-full bg-cyan-400" />
-                          <span>{t('waiting_for_input_inline')}</span>
-                        </div>
-                      ) : null}
-                    </>
-                  ) : (
-                    <>
-                      <TerminalFlowBlock
-                        blockId={block.id}
-                        command={block.data.command}
-                        output={displayOutput}
-                        status={
-                          block.data.status === 'success' ||
-                          block.data.status === 'error' ||
-                          block.data.status === 'info' ||
-                          block.data.status === 'cancelled'
-                            ? block.data.status
-                            : 'success'
-                        }
-                        isSwitch={isSwitch}
-                        executionTimeMs={block.data.durationMs}
-                        promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
-                        isCollapsed={Boolean(collapsedOutputBlocks[block.id])}
-                        onToggleCollapseById={toggleBlockCollapse}
-                        onAnalyzeBlockById={isAgentActive ? handleAnalyzeBlockById : undefined}
-                        onRunCommand={handleRunCardCommand}
-                        onFillCommand={handleFillCardCommand}
-                      />
-                      <StreamCommandPostFixCards
-                        command={block.data.command || ''}
-                        output={block.data.output || ''}
-                        status={block.data.status}
-                        exitCode={block.data.exitCode}
-                        replMeta={replMeta}
-                        quickFix={block.data.quickFix || undefined}
-                        quickFixApplied={block.data.quickFixApplied}
-                        isAgentActive={isAgentActive}
-                        isReplIdle={isReplIdle}
-                        isExecuting={isExecuting}
-                        aiEnabled={aiConfig.enabled}
-                        isCommandNotFound={isCommandNotFoundOutput(block.data.output || '')}
-                        formatFixReason={formatFixReason}
-                        onRunQuickFix={(fix) => {
-                          setBlocks((prev) =>
-                            prev.map((b) =>
-                              b.id === block.id ? { ...b, data: { ...b.data, quickFixApplied: true } } : b
-                            )
-                          );
-                          if (isSwitch && fix.correctedCommand.endsWith('?')) {
-                            handleSubmit(fix.correctedCommand, false);
-                          } else {
-                            setBlocks((prev) => [
-                              ...prev,
-                              {
-                                id: `fix-run-prompt-${Date.now()}`,
-                                type: 'user_prompt',
-                                timestamp: Date.now(),
-                                data: {
-                                  promptText: fix.correctedCommand,
-                                  promptPrefix: getFormattedPrompt(),
-                                  isAiIntent: false,
-                                },
-                              },
-                            ]);
-                            executeCommand(fix.correctedCommand, '', false);
-                          }
-                        }}
-                        onFillQuickFix={(correctedCommand) => {
-                          setInput(correctedCommand);
-                          setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 10);
-                        }}
-                        onAskAiPrompt={(prompt) => handleSubmit(prompt, true)}
-                      />
-                    </>
-                  )}
-                </div>
-              );
-            }
-
-            if (block.type === 'ai_review') {
-              if (!block.data.review) return null;
-              // Guard: only auto-advance if review block is the latest
-              // Never auto-execute stale leftover review commands
-              const isLatestActiveReview = idx === lastReviewIndex && lastReviewIndex > lastPromptIndex;
-              const reviewGoal = block.data.goal || '';
-              return (
-                <div key={block.id} className="w-full my-1">
-                  <AiReviewBlock
-                    id={block.id}
-                    review={block.data.review}
-                    goal={reviewGoal}
-                    isAgentMode={isAgentActive}
-                    agentStep={block.data.agentStep}
-                    maxAgentSteps={aiConfig.maxAgentSteps || 8}
-                    autoApprove={approvalMode === 'full' && !unifiedAltScreen.active}
-                    approvalMode={approvalMode}
-                    isLatest={isLatestActiveReview}
-                    onReExecute={(cmd) => runAiCommand(cmd, reviewGoal)}
-                    onApproveNext={(cmd) => {
-                      setAgentStep((prev) => prev + 1);
-                      runAiCommand(cmd, reviewGoal);
-                    }}
-                    onFillInNext={(cmd) => {
-                      setInput(cmd);
-                      inputRef.current?.focus({ preventScroll: true });
-                      setIsInputFocused(true);
-                    }}
-                  />
-                </div>
-              );
-            }
-
-            return null;
-          });
-        })()}
-
+        <StreamVisibleBlockList
+          blocks={blocks}
+          visibleBlockWindow={visibleBlockWindow}
+          lastBlockIndices={lastBlockIndices}
+          session={session}
+          aiConfig={aiConfig}
+          isLightTheme={Boolean(theme.isLight)}
+          showAiProcess={showAiProcess}
+          approvalMode={approvalMode}
+          unifiedAltScreenActive={unifiedAltScreen.active}
+          isAgentActive={isAgentActive}
+          isReplIdle={isReplIdle}
+          isExecuting={isExecuting}
+          isSwitch={isSwitch}
+          isRemoteSwitch={isRemoteSwitch}
+          showPendingBar={showPendingBar}
+          isPagerActive={isPagerActive}
+          hasPagerTriggered={hasPagerTriggered}
+          isPagerPaused={isPagerPaused}
+          isInteractivePromptWaiting={isInteractivePromptWaiting}
+          isSubshellPasswordPrompt={isSubshellPasswordPrompt}
+          subshellConfirmPrompt={subshellConfirmPrompt}
+          isUnifiedSecretInput={isUnifiedSecretInput}
+          unifiedPasswordHint={unifiedPasswordHint}
+          unifiedWaitingForInput={unifiedWaitingForInput}
+          activeInlinePromptForDedup={activeInlinePromptForDedup}
+          loginPromptStage={loginPromptStage}
+          collapsedOutputBlocks={collapsedOutputBlocks}
+          getFormattedPrompt={getFormattedPrompt}
+          formatFixReason={formatFixReason}
+          expandVisibleBlocks={expandVisibleBlocks}
+          toggleBlockCollapse={toggleBlockCollapse}
+          handleApproveBlock={handleApproveBlock}
+          handleCancelBlock={handleCancelBlock}
+          runAiCommand={runAiCommand}
+          handleCancelExecutionStable={handleCancelExecutionStable}
+          handleAnalyzeBlockById={handleAnalyzeBlockById}
+          handleRunCardCommand={handleRunCardCommand}
+          handleFillCardCommand={handleFillCardCommand}
+          handleSubmit={handleSubmit}
+          executeCommand={executeCommand}
+          setBlocks={setBlocks}
+          setInput={setInput}
+          setAgentStep={setAgentStep}
+          onFocusInputWithCursor={() => {
+            setTimeout(() => {
+              inputRef.current?.focus({ preventScroll: true });
+              setIsInputFocused(true);
+            }, 10);
+          }}
+        />
         {/* Display thinking badge, real-time AI tool trace, streaming plan & review previews */}
         <AiThinkingPreview
           isAiThinking={isAiThinking}
