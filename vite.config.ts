@@ -84,11 +84,15 @@ export default defineConfig(() => ({
           ) {
             return "vendor-platform";
           }
-          if (normalized.endsWith("/src/utils/i18n.ts")) {
+          if (
+            normalized.endsWith("/src/utils/i18n.ts") ||
+            normalized.includes("/src/utils/i18n/")
+          ) {
             return "app-i18n";
           }
           if (
             normalized.endsWith("/src/utils/structuredOutput.ts") ||
+            normalized.includes("/src/utils/structured/") ||
             normalized.endsWith("/src/components/StructuredOutputCard.tsx") ||
             normalized.endsWith("/src/utils/codeHighlighter.ts") ||
             normalized.endsWith("/src/utils/terminalColorizer.ts")
