@@ -5825,7 +5825,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     <StreamCommandInputBar
       session={session}
       isLightTheme={theme.isLight}
-      isSplitMode={isSplitMode}
       localGitStatus={localGitStatus}
       input={input}
       inputRef={inputRef}

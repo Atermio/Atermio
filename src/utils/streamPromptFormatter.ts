@@ -43,6 +43,24 @@ export function formatGitPromptSummary(git: LocalGitStatus, compact: boolean = f
     : `${git.branch}${dirtyMark}${abSuffix}`;
 }
 
+/**
+ * Splits a terminal prompt into its base body and trailing prompt sigil (`❯`, `$`, `#`, `>`)
+ * so inline git status (`(master* ↑1)`) can sit cleanly before the sigil.
+ */
+export function splitPromptSigil(prompt: string): { body: string; sigil: string } {
+  const trimmed = prompt.trimEnd();
+  const match = trimmed.match(/^(.*?)(\s*[❯>$#])$/);
+  if (!match) {
+    return { body: trimmed, sigil: '' };
+  }
+  const body = match[1].trimEnd();
+  const sigil = match[2].trim();
+  if (!body) {
+    return { body: trimmed, sigil: '' };
+  }
+  return { body, sigil };
+}
+
 export interface FormatTerminalPromptParams {
   session: Session;
   replMode?: 'blocks' | 'canvas' | null;

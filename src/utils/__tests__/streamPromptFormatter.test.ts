@@ -3,6 +3,7 @@ import {
   formatGitPromptSummary,
   formatGitProviderLabel,
   formatTerminalPrompt,
+  splitPromptSigil,
 } from '../streamPromptFormatter';
 import type { Session } from '../../types';
 
@@ -109,5 +110,22 @@ describe('formatTerminalPrompt', () => {
         false
       )
     ).toBe('aiterminal · main');
+
+    expect(splitPromptSigil('[baiyong@BAIYONG src-tauri]❯')).toEqual({
+      body: '[baiyong@BAIYONG src-tauri]',
+      sigil: '❯',
+    });
+    expect(splitPromptSigil('baiyong AITerminal ❯ ')).toEqual({
+      body: 'baiyong AITerminal',
+      sigil: '❯',
+    });
+    expect(splitPromptSigil('PS E:\\AITerminal>')).toEqual({
+      body: 'PS E:\\AITerminal',
+      sigil: '>',
+    });
+    expect(splitPromptSigil('[baiyong@host ~]')).toEqual({
+      body: '[baiyong@host ~]',
+      sigil: '',
+    });
   });
 });

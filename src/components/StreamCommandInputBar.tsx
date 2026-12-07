@@ -1,9 +1,13 @@
 import React from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Database, GitBranch, RefreshCw, Terminal, XCircle } from 'lucide-react';
+import { Database, RefreshCw, Terminal, XCircle } from 'lucide-react';
 import type { Session } from '../types';
 import type { GhostCandidate, InlineTypoHint } from '../utils/commandCorrector';
-import { formatGitProviderLabel, type LocalGitStatus } from '../utils/streamPromptFormatter';
+import {
+  formatGitProviderLabel,
+  splitPromptSigil,
+  type LocalGitStatus,
+} from '../utils/streamPromptFormatter';
 import { replDialectLabel } from '../utils/unifiedPty';
 import { useI18n } from '../utils/i18n';
 import { StreamPromptHelperBanners } from './StreamPromptHelperBanners';
@@ -26,7 +30,6 @@ interface InteractivePromptInfo {
 interface StreamCommandInputBarProps {
   session: Session;
   isLightTheme?: boolean;
-  isSplitMode?: boolean;
   localGitStatus?: LocalGitStatus | null;
   input: string;
   inputRef: React.RefObject<HTMLInputElement | HTMLTextAreaElement | null>;
@@ -83,7 +86,6 @@ interface StreamCommandInputBarProps {
 export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
   session,
   isLightTheme,
-  isSplitMode,
   localGitStatus,
   input,
   inputRef,
@@ -225,6 +227,11 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
     return parts.join(' | ');
   }, [localGitStatus, t]);
 
+  const splitPrompt = React.useMemo(
+    () => (showInlineGitPrompt ? splitPromptSigil(promptLabel) : { body: promptLabel, sigil: '' }),
+    [showInlineGitPrompt, promptLabel]
+  );
+
   return (
     <div
       className={`flex flex-col pt-0.5 pb-6 min-w-0 ${
@@ -321,55 +328,55 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                 : interactivePromptInfo.type === 'username'
                 ? t('interactive_user_prompt')
                 : '> '
+              : showInlineGitPrompt
+              ? splitPrompt.body
               : promptLabel}
           </span>
           {showInlineGitPrompt && localGitStatus && (
-            <span
-              title={gitTooltip}
-              className="inline-flex items-center gap-1 font-mono text-[11px] leading-none"
-            >
-              <GitBranch
-                className={`w-3 h-3 shrink-0 ${
-                  isLightTheme ? 'text-blue-600' : 'text-sky-400'
-                }`}
-              />
-              {!isSplitMode && (localGitStatus.repo_slug || localGitStatus.repo_name) && (
-                <span className={isLightTheme ? 'text-slate-500' : 'text-slate-400'}>
-                  {localGitStatus.repo_slug || localGitStatus.repo_name}
-                </span>
-              )}
-              {!isSplitMode && (localGitStatus.repo_slug || localGitStatus.repo_name) && (
-                <span className={isLightTheme ? 'text-slate-400' : 'text-slate-600'}>·</span>
-              )}
+            <>
               <span
-                className={`font-semibold ${
-                  isLightTheme ? 'text-blue-600' : 'text-sky-400'
-                }`}
+                title={gitTooltip}
+                className="inline-flex items-baseline font-mono text-xs leading-none"
               >
-                {localGitStatus.branch}
-              </span>
-              {localGitStatus.dirty && (
+                <span className={isLightTheme ? 'text-slate-400' : 'text-slate-500'}>(</span>
                 <span
-                  className={`font-bold ${
-                    isLightTheme ? 'text-amber-600' : 'text-amber-400'
+                  className={`font-semibold ${
+                    isLightTheme ? 'text-blue-600' : 'text-sky-400'
                   }`}
                 >
-                  *
+                  {localGitStatus.branch}
                 </span>
+                {localGitStatus.dirty && (
+                  <span
+                    className={`font-bold ${
+                      isLightTheme ? 'text-amber-600' : 'text-amber-400'
+                    }`}
+                  >
+                    *
+                  </span>
+                )}
+                {localGitStatus.ahead > 0 && (
+                  <span
+                    className={`ml-1 ${
+                      isLightTheme ? 'text-emerald-700' : 'text-emerald-400'
+                    }`}
+                  >
+                    ↑{localGitStatus.ahead}
+                  </span>
+                )}
+                {localGitStatus.behind > 0 && (
+                  <span
+                    className={`ml-1 ${isLightTheme ? 'text-rose-600' : 'text-rose-400'}`}
+                  >
+                    ↓{localGitStatus.behind}
+                  </span>
+                )}
+                <span className={isLightTheme ? 'text-slate-400' : 'text-slate-500'}>)</span>
+              </span>
+              {splitPrompt.sigil && (
+                <span className="text-emerald-400 font-semibold">{splitPrompt.sigil}</span>
               )}
-              {localGitStatus.ahead > 0 && (
-                <span
-                  className={isLightTheme ? 'text-emerald-700' : 'text-emerald-400'}
-                >
-                  ↑{localGitStatus.ahead}
-                </span>
-              )}
-              {localGitStatus.behind > 0 && (
-                <span className={isLightTheme ? 'text-rose-600' : 'text-rose-400'}>
-                  ↓{localGitStatus.behind}
-                </span>
-              )}
-            </span>
+            </>
           )}
           {isPasswordMode && (
             <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5 flex-shrink-0" />
