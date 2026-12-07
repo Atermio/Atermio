@@ -21,7 +21,7 @@ import { getCustomLogDir } from '../utils/logging';
 import { startDomRecording, stopDomRecording, isDomRecordingSession, formatDurationHms } from '../utils/domRecorder';
 import { RecordingStatus } from '../types';
 import { useI18n } from '../utils/i18n';
-import { useTheme } from '../utils/theme';
+import { isIndustrialTheme, useTheme } from '../utils/theme';
 
 interface TerminalViewProps {
   session: Session;
@@ -329,20 +329,36 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           </div>
 
           {/* Tri-mode workbench switcher */}
-          <div className="bg-[#070b14] p-0.5 rounded-lg border border-slate-800 flex items-center gap-0.5 shadow-inner">
+          <div
+            className={`p-0.5 rounded-lg border flex items-center gap-0.5 ${
+              isIndustrialTheme(theme)
+                ? theme.isLight
+                  ? 'bg-[#eaeef2] border-[#d0d7de]'
+                  : 'bg-[#141417] border-[#2c2c32]'
+                : 'bg-[#070b14] border-slate-800 shadow-inner'
+            }`}
+          >
             {/* 1. Native Terminal Mode */}
             <button
               type="button"
               onClick={() => handleModeChange('native')}
               className={`flex items-center gap-1.5 ${isSplitMode ? 'px-2' : 'px-2.5'} py-1 rounded text-xs transition-all cursor-pointer ${
                 activeMode === 'native'
-                  ? 'bg-emerald-600/90 text-white font-medium shadow-sm shadow-emerald-900/40 ring-1 ring-emerald-400/30'
+                  ? isIndustrialTheme(theme)
+                    ? theme.isLight
+                      ? 'bg-[#0969da] text-white font-medium'
+                      : 'bg-[#2563eb] text-white font-medium'
+                    : 'bg-emerald-600/90 text-white font-medium shadow-sm shadow-emerald-900/40 ring-1 ring-emerald-400/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
               title={`${t('native_terminal')} · ${t('native_mode_tip')}`}
               aria-label={t('native_terminal')}
             >
-              <TerminalIcon className="w-3.5 h-3.5 text-emerald-300" />
+              <TerminalIcon
+                className={`w-3.5 h-3.5 ${
+                  isIndustrialTheme(theme) ? 'text-current' : 'text-emerald-300'
+                }`}
+              />
               {!isSplitMode && <span>{t('native_terminal')}</span>}
             </button>
 
@@ -352,13 +368,21 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               onClick={() => handleModeChange('shell')}
               className={`flex items-center gap-1.5 ${isSplitMode ? 'px-2' : 'px-2.5'} py-1 rounded text-xs transition-all cursor-pointer ${
                 activeMode === 'shell'
-                  ? 'bg-indigo-600 text-white font-medium shadow-sm shadow-indigo-900/40 ring-1 ring-indigo-400/30'
+                  ? isIndustrialTheme(theme)
+                    ? theme.isLight
+                      ? 'bg-[#0969da] text-white font-medium'
+                      : 'bg-[#2563eb] text-white font-medium'
+                    : 'bg-indigo-600 text-white font-medium shadow-sm shadow-indigo-900/40 ring-1 ring-indigo-400/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
               title={`${t('terminal')} · ${t('terminal_mode_tip')}`}
               aria-label={t('terminal')}
             >
-              <Blocks className="w-3.5 h-3.5 text-indigo-300" />
+              <Blocks
+                className={`w-3.5 h-3.5 ${
+                  isIndustrialTheme(theme) ? 'text-current' : 'text-indigo-300'
+                }`}
+              />
               {!isSplitMode && <span>{t('terminal')}</span>}
             </button>
 
@@ -368,13 +392,21 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               onClick={() => handleModeChange('agent')}
               className={`flex items-center gap-1.5 ${isSplitMode ? 'px-2' : 'px-2.5'} py-1 rounded text-xs transition-all cursor-pointer ${
                 activeMode === 'agent'
-                  ? 'bg-blue-600 text-white font-medium shadow-md shadow-blue-600/30 ring-1 ring-blue-400/30'
+                  ? isIndustrialTheme(theme)
+                    ? theme.isLight
+                      ? 'bg-[#0969da] text-white font-medium'
+                      : 'bg-[#2563eb] text-white font-medium'
+                    : 'bg-blue-600 text-white font-medium shadow-md shadow-blue-600/30 ring-1 ring-blue-400/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
               title={`${t('agent_mode')} · ${t('agent_mode_tip')}`}
               aria-label={t('agent_mode')}
             >
-              <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
+              <Sparkles
+                className={`w-3.5 h-3.5 ${
+                  isIndustrialTheme(theme) ? 'text-current' : 'text-cyan-300'
+                }`}
+              />
               {!isSplitMode && <span>{t('agent_mode')}</span>}
             </button>
           </div>

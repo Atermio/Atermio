@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AiConfig, AiSkill, ApprovalMode } from '../types';
-import type { ThemeConfig } from '../utils/theme';
+import { isIndustrialTheme, type ThemeConfig } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 import { getLocalizedSkillText } from '../utils/aiSkills';
 
@@ -80,6 +80,7 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
   onOpenSettings,
 }) => {
   const { t, lang } = useI18n();
+  const industrial = isIndustrialTheme(theme);
 
   const base = (aiConfig.baseUrl || '').trim();
   const isLocalKeyless =
@@ -189,15 +190,35 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
           {isAgentActive && (
             <div
               className={`flex items-center rounded border p-0.5 text-[11px] whitespace-nowrap flex-shrink-0 leading-none ${
-                theme.isLight ? 'bg-slate-100 border-indigo-200' : 'bg-slate-900/90 border-indigo-500/30'
+                industrial
+                  ? theme.isLight
+                    ? 'bg-[#eaeef2] border-[#d0d7de]'
+                    : 'bg-[#1a1a1e] border-[#2c2c32]'
+                  : theme.isLight
+                  ? 'bg-slate-100 border-indigo-200'
+                  : 'bg-slate-900/90 border-indigo-500/30'
               }`}
             >
               <span
                 className={`inline-flex items-center gap-1 pl-1.5 pr-0.5 text-[10px] font-semibold whitespace-nowrap flex-shrink-0 ${
-                  theme.isLight ? 'text-indigo-700' : 'text-indigo-300'
+                  industrial
+                    ? theme.isLight
+                      ? 'text-slate-600'
+                      : 'text-zinc-400'
+                    : theme.isLight
+                    ? 'text-indigo-700'
+                    : 'text-indigo-300'
                 }`}
               >
-                <ShieldCheck className={`w-2.5 h-2.5 ${theme.isLight ? 'text-indigo-600' : 'text-indigo-400'}`} />
+                <ShieldCheck
+                  className={`w-2.5 h-2.5 ${
+                    industrial
+                      ? 'text-current opacity-80'
+                      : theme.isLight
+                      ? 'text-indigo-600'
+                      : 'text-indigo-400'
+                  }`}
+                />
                 <span>{t('approval_label')}:</span>
               </span>
               <button
@@ -205,7 +226,11 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
                 onClick={() => onSetApprovalMode('manual')}
                 className={`px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
                   approvalMode === 'manual'
-                    ? theme.isLight
+                    ? industrial
+                      ? theme.isLight
+                        ? 'bg-white text-slate-900 font-semibold border border-[#c8d1da]'
+                        : 'bg-[#2e2e36] text-zinc-100 font-medium'
+                      : theme.isLight
                       ? 'bg-white text-slate-800 font-semibold shadow-xs border border-slate-300'
                       : 'bg-slate-700 text-slate-100 font-medium shadow-xs'
                     : theme.isLight
@@ -221,14 +246,18 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
                 onClick={() => onSetApprovalMode('safe')}
                 className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
                   approvalMode === 'safe'
-                    ? 'bg-blue-600 text-white font-medium shadow-xs'
+                    ? 'bg-blue-600 text-white font-medium'
                     : theme.isLight
-                    ? 'text-slate-600 hover:text-blue-600'
-                    : 'text-slate-400 hover:text-blue-300'
+                    ? 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-400 hover:text-slate-200'
                 }`}
                 title={t('mode_safe_title')}
               >
-                <ShieldCheck className="w-2.5 h-2.5 text-blue-300" />
+                <ShieldCheck
+                  className={`w-2.5 h-2.5 ${
+                    industrial ? 'text-current opacity-85' : 'text-blue-300'
+                  }`}
+                />
                 <span>{t('approval_safe_short')}</span>
               </button>
               <button
@@ -236,14 +265,20 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
                 onClick={() => onSetApprovalMode('full')}
                 className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-all cursor-pointer whitespace-nowrap flex-shrink-0 text-[10px] ${
                   approvalMode === 'full'
-                    ? 'bg-emerald-600 text-white font-medium shadow-xs'
+                    ? industrial
+                      ? 'bg-emerald-700 text-white font-medium'
+                      : 'bg-emerald-600 text-white font-medium shadow-xs'
                     : theme.isLight
-                    ? 'text-slate-600 hover:text-emerald-600'
-                    : 'text-slate-400 hover:text-emerald-300'
+                    ? 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-400 hover:text-slate-200'
                 }`}
                 title={t('mode_full_title')}
               >
-                <ShieldAlert className="w-2.5 h-2.5 text-emerald-300" />
+                <ShieldAlert
+                  className={`w-2.5 h-2.5 ${
+                    industrial ? 'text-current opacity-85' : 'text-emerald-300'
+                  }`}
+                />
                 <span>{t('approval_full_short')}</span>
               </button>
             </div>
@@ -268,12 +303,18 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
                 onClick={() => attachFileInputRef.current?.click()}
                 className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
                   pendingAttachmentCount > 0
-                    ? 'bg-indigo-600 text-white border-indigo-500 font-semibold'
+                    ? industrial
+                      ? 'bg-blue-600 text-white border-blue-600 font-medium'
+                      : 'bg-indigo-600 text-white border-indigo-500 font-semibold'
+                    : industrial
+                    ? theme.isLight
+                      ? 'bg-white border-[#d0d7de] text-slate-700 hover:bg-[#f3f4f6] hover:text-slate-900'
+                      : 'bg-[#1e1e22] border-[#2e2e34] text-zinc-300 hover:bg-[#27272c] hover:text-zinc-100'
                     : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-indigo-500/50'
                 }`}
                 title={t('ai_attach_tip')}
               >
-                <Paperclip className="w-2.5 h-2.5 text-indigo-400" />
+                <Paperclip className={`w-2.5 h-2.5 ${industrial ? 'text-current opacity-80' : 'text-indigo-400'}`} />
                 {!isSplitMode ? (
                   <span>
                     {t('ai_attach_btn')}
@@ -288,7 +329,15 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
                 type="button"
                 onClick={onToggleKb}
                 className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                  kbEnabled
+                  industrial
+                    ? kbEnabled
+                      ? theme.isLight
+                        ? 'bg-white border-[#c8d1da] text-slate-800 font-medium hover:bg-[#f3f4f6]'
+                        : 'bg-[#222227] border-[#383842] text-zinc-200 font-medium hover:bg-[#2a2a30]'
+                      : theme.isLight
+                      ? 'bg-transparent border-[#d0d7de] text-slate-500 hover:bg-[#f3f4f6]'
+                      : 'bg-transparent border-[#2a2a30] text-zinc-500 hover:text-zinc-300'
+                    : kbEnabled
                     ? theme.isLight
                       ? 'bg-emerald-100 border-emerald-300 text-emerald-900 font-semibold'
                       : 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
@@ -298,7 +347,8 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
                 }`}
                 title={`KB · ${t('kb_enable_desc')}`}
               >
-                <BookOpen className="w-2.5 h-2.5" />
+                {industrial && kbEnabled && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />}
+                <BookOpen className="w-2.5 h-2.5 opacity-80" />
                 {!isSplitMode && <span>KB</span>}
               </button>
 
@@ -306,13 +356,22 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
                 type="button"
                 onClick={onToggleAgentTools}
                 className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                  agentToolsEnabled
+                  industrial
+                    ? agentToolsEnabled
+                      ? theme.isLight
+                        ? 'bg-white border-[#c8d1da] text-slate-800 font-medium hover:bg-[#f3f4f6]'
+                        : 'bg-[#222227] border-[#383842] text-zinc-200 font-medium hover:bg-[#2a2a30]'
+                      : theme.isLight
+                      ? 'bg-transparent border-[#d0d7de] text-slate-500 hover:bg-[#f3f4f6]'
+                      : 'bg-transparent border-[#2a2a30] text-zinc-500 hover:text-zinc-300'
+                    : agentToolsEnabled
                     ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
                     : 'bg-slate-900 border-slate-800 text-slate-500'
                 }`}
                 title={`${t('ai_tools_label')}: ${agentToolsEnabled ? t('status_on') : t('status_off')} · ${t('ai_tools_tip')}`}
               >
-                <Wrench className="w-2.5 h-2.5" />
+                {industrial && agentToolsEnabled && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />}
+                <Wrench className="w-2.5 h-2.5 opacity-80" />
                 {!isSplitMode && (
                   <span>
                     {t('ai_tools_label')}: {agentToolsEnabled ? t('status_on') : t('status_off')}
@@ -327,12 +386,18 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
                   onClick={onToggleSkillsPopover}
                   className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
                     skillsPopoverOpen
-                      ? 'bg-indigo-600 text-white border-indigo-500'
+                      ? industrial
+                        ? 'bg-blue-600 text-white border-blue-600 font-medium'
+                        : 'bg-indigo-600 text-white border-indigo-500'
+                      : industrial
+                      ? theme.isLight
+                        ? 'bg-white border-[#d0d7de] text-slate-700 hover:bg-[#f3f4f6] hover:text-slate-900'
+                        : 'bg-[#1e1e22] border-[#2e2e34] text-zinc-300 hover:bg-[#27272c] hover:text-zinc-100'
                       : 'bg-slate-900 border-slate-800 text-indigo-300 hover:border-indigo-500/50'
                   }`}
                   title={`${t('ai_skills_btn')} · ${t('ai_skills_tip')}`}
                 >
-                  <Zap className="w-2.5 h-2.5 text-amber-400" />
+                  <Zap className={`w-2.5 h-2.5 ${industrial ? 'text-current opacity-80' : 'text-amber-400'}`} />
                   {!isSplitMode && <span>{t('ai_skills_btn')}</span>}
                 </button>
               </div>
@@ -344,7 +409,15 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
               type="button"
               onClick={onToggleAutoReview}
               className={`flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-0.5 rounded border text-[10px] leading-tight transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
-                autoReview
+                industrial
+                  ? autoReview
+                    ? theme.isLight
+                      ? 'bg-white border-[#c8d1da] text-slate-800 font-medium hover:bg-[#f3f4f6]'
+                      : 'bg-[#222227] border-[#383842] text-zinc-200 font-medium hover:bg-[#2a2a30]'
+                    : theme.isLight
+                    ? 'bg-transparent border-[#d0d7de] text-slate-500 hover:bg-[#f3f4f6]'
+                    : 'bg-transparent border-[#2a2a30] text-zinc-500 hover:text-zinc-300'
+                  : autoReview
                   ? theme.isLight
                     ? 'bg-cyan-100 border-cyan-300 text-cyan-900 font-semibold'
                     : 'bg-cyan-950/60 border-cyan-700/60 text-cyan-300'
@@ -354,6 +427,7 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
               }`}
               title={`${t('review_label')}: ${autoReview ? t('status_on') : t('status_off')} · ${t('auto_review_toggle_tip')}`}
             >
+              {industrial && autoReview && <span className="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />}
               {isSplitMode && <Sparkles className="w-2.5 h-2.5" />}
               {!isSplitMode && (
                 <span>

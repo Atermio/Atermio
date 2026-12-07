@@ -1043,7 +1043,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {/* Modal Body: Left category navigation + Right settings panel */}
         <div className="flex flex-1 overflow-hidden">
           {/* Left vertical tabs */}
-          <div className="w-48 bg-[#070b14] border-r border-slate-800 p-2.5 space-y-1 flex flex-col overflow-y-auto flex-shrink-0 select-none">
+          <div
+            data-settings-nav="true"
+            className="w-48 bg-[#070b14] border-r border-slate-800 p-2.5 space-y-1 flex flex-col overflow-y-auto flex-shrink-0 select-none"
+          >
             <button
               type="button"
               onClick={() => setActiveTab('provider')}

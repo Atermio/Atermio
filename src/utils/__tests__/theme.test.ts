@@ -4,6 +4,7 @@ import {
   THEMES,
   applyThemeToDom,
   getActiveTheme,
+  isIndustrialTheme,
   normalizeThemeId,
   setTheme,
   type ThemeConfig,
@@ -37,14 +38,17 @@ describe('Round 54: Three-theme consolidation & terminal WCAG color adaptation',
     const defaultTheme = THEMES.find((t) => t.id === 'default')!;
     expect(defaultTheme.terminal.background).toBe('#090d16');
     expect(defaultTheme.isLight).toBeFalsy();
+    expect(isIndustrialTheme(defaultTheme)).toBe(false);
 
     const darkTheme = THEMES.find((t) => t.id === 'dark')!;
     expect(darkTheme.terminal.background).toBe('#18181b');
     expect(darkTheme.isLight).toBeFalsy();
+    expect(isIndustrialTheme(darkTheme)).toBe(true);
 
     const lightTheme = THEMES.find((t) => t.id === 'light')!;
     expect(lightTheme.terminal.background).toBe('#ffffff');
     expect(lightTheme.isLight).toBe(true);
+    expect(isIndustrialTheme(lightTheme)).toBe(true);
   });
 
   it('migrates all 8 legacy theme IDs and unknown values safely without losing light/dark polarity', () => {

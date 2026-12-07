@@ -45,7 +45,7 @@ const GROUP_COLOR_PRESETS = [
   '#c084fc', // Purple
 ];
 import { useI18n } from '../utils/i18n';
-import { useTheme } from '../utils/theme';
+import { isIndustrialTheme, useTheme } from '../utils/theme';
 
 const FileManager = lazy(() =>
   import('./FileManager').then((m) => ({ default: m.FileManager }))
@@ -130,6 +130,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
+  const industrial = isIndustrialTheme(theme);
   const [hasOpenedFileManager, setHasOpenedFileManager] = useState(isFileManagerOpen);
   useEffect(() => {
     if (isFileManagerOpen) {
@@ -412,23 +413,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, []);
 
   const getIcon = (type: Session['type'], className: string = 'w-3.5 h-3.5') => {
+    const iconTone = industrial
+      ? theme.isLight
+        ? 'text-slate-500'
+        : 'text-zinc-400'
+      : null;
     switch (type) {
       case 'local':
-        return <Terminal className={`${className} text-emerald-400`} />;
+        return <Terminal className={`${className} ${iconTone ?? 'text-emerald-400'}`} />;
       case 'ssh':
-        return <Server className={`${className} text-indigo-400`} />;
+        return <Server className={`${className} ${iconTone ?? 'text-indigo-400'}`} />;
       case 'telnet':
-        return <Network className={`${className} text-amber-400`} />;
+        return <Network className={`${className} ${iconTone ?? 'text-amber-400'}`} />;
       case 'serial':
-        return <Cpu className={`${className} text-rose-400`} />;
+        return <Cpu className={`${className} ${iconTone ?? 'text-rose-400'}`} />;
       case 'rdp':
-        return <Monitor className={`${className} text-cyan-400`} />;
+        return <Monitor className={`${className} ${iconTone ?? 'text-cyan-400'}`} />;
       case 'vnc':
-        return <Monitor className={`${className} text-sky-400`} />;
+        return <Monitor className={`${className} ${iconTone ?? 'text-sky-400'}`} />;
       case 'spice':
-        return <Layers className={`${className} text-purple-400`} />;
+        return <Layers className={`${className} ${iconTone ?? 'text-purple-400'}`} />;
       case 'x11':
-        return <AppWindow className={`${className} text-fuchsia-400`} />;
+        return <AppWindow className={`${className} ${iconTone ?? 'text-fuchsia-400'}`} />;
     }
   };
 
@@ -582,12 +588,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
               {isCollapsed ? (
                 <Folder
-                  className={`w-3.5 h-3.5 flex-shrink-0 ${group.color ? '' : 'text-indigo-400/80'}`}
+                  className={`w-3.5 h-3.5 flex-shrink-0 ${
+                    group.color
+                      ? ''
+                      : industrial
+                      ? theme.isLight
+                        ? 'text-slate-500'
+                        : 'text-zinc-400'
+                      : 'text-indigo-400/80'
+                  }`}
                   style={group.color ? { color: group.color } : undefined}
                 />
               ) : (
                 <FolderOpen
-                  className={`w-3.5 h-3.5 flex-shrink-0 ${group.color ? '' : 'text-indigo-400'}`}
+                  className={`w-3.5 h-3.5 flex-shrink-0 ${
+                    group.color
+                      ? ''
+                      : industrial
+                      ? theme.isLight
+                        ? 'text-slate-600'
+                        : 'text-zinc-300'
+                      : 'text-indigo-400'
+                  }`}
                   style={group.color ? { color: group.color } : undefined}
                 />
               )}
@@ -701,8 +723,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   style={{ paddingLeft: `${10 + Math.min(depth, 3) * 6}px` }}
                   className={`group relative flex items-center justify-between pr-2.5 py-1.5 rounded-md text-xs transition-all cursor-pointer ${
                     isCurrentActive
-                      ? theme.isLight
-                        ? 'bg-indigo-50 text-indigo-950 font-semibold border border-indigo-300 shadow-xs shadow-indigo-100 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-1 before:bg-indigo-600 before:rounded-r'
+                      ? industrial
+                        ? theme.isLight
+                          ? 'bg-[#eaf2fb] text-[#1f2328] font-medium border border-[#b6d4f5] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#0969da] before:rounded-r'
+                          : 'bg-[#26262c] text-[#fafafa] font-medium border border-[#3a3a44] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#3b82f6] before:rounded-r'
                         : 'bg-indigo-950/70 text-slate-100 font-medium border border-indigo-500/70 shadow-xs shadow-indigo-950/60 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-1 before:bg-indigo-400 before:rounded-r'
                       : isOpen
                       ? theme.isLight
@@ -747,7 +771,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           </span>
                         )}
                       </div>
-                      <span className={`truncate text-[10px] font-mono ${isCurrentActive ? 'text-indigo-300/80' : 'text-slate-500'}`}>
+                      <span
+                        className={`truncate text-[10px] font-mono ${
+                          isCurrentActive
+                            ? industrial
+                              ? theme.isLight
+                                ? 'text-slate-600'
+                                : 'text-zinc-400'
+                              : 'text-indigo-300/80'
+                            : 'text-slate-500'
+                        }`}
+                      >
                         {session.type === 'serial'
                           ? `${session.serialPort || 'COM1'}:${session.baudRate || 9600}`
                           : session.type === 'local'
@@ -784,10 +818,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           </>
                         ) : (
                           <>
-                            <span className="px-1.5 py-0.2 text-[9px] rounded font-medium bg-indigo-500/25 text-indigo-300 border border-indigo-500/40">
+                            <span
+                              className={`px-1.5 py-0.2 text-[9px] rounded font-medium border ${
+                                industrial
+                                  ? theme.isLight
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-emerald-500/12 text-emerald-400 border-emerald-500/25'
+                                  : 'bg-indigo-500/25 text-indigo-300 border-indigo-500/40'
+                              }`}
+                            >
                               {t('session_connected')}
                             </span>
-                            <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-xs shadow-emerald-400/60 animate-pulse" title={t('connected_active')} />
+                            <div
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                industrial
+                                  ? 'bg-emerald-500'
+                                  : 'bg-emerald-400 shadow-xs shadow-emerald-400/60 animate-pulse'
+                              }`}
+                              title={t('connected_active')}
+                            />
                           </>
                         )}
                       </div>
@@ -893,7 +942,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="flex-shrink-0">
         <div className="h-11 px-3 border-b border-slate-800/80 flex items-center justify-between">
           <div className="flex items-center gap-2 text-slate-300">
-            <FolderOpen className="w-4 h-4 text-indigo-400" />
+            <FolderOpen
+              className={`w-4 h-4 ${
+                industrial ? (theme.isLight ? 'text-slate-600' : 'text-zinc-400') : 'text-indigo-400'
+              }`}
+            />
             <span className="font-semibold text-xs tracking-wide">{t('sessions')}</span>
           </div>
           <div className="flex items-center gap-1">
@@ -1102,8 +1155,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       onClick={() => onSelectActiveSession(session.id)}
                       className={`group relative w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-xs transition-all cursor-pointer ${
                         isActive
-                          ? theme.isLight
-                            ? 'bg-indigo-50 text-indigo-900 font-semibold border border-indigo-200 shadow-xs'
+                          ? industrial
+                            ? theme.isLight
+                              ? 'bg-white text-[#1f2328] font-medium border border-[#c8d1da] shadow-2xs'
+                              : 'bg-[#26262c] text-[#fafafa] font-medium border border-[#3a3a44]'
                             : 'bg-slate-800 text-slate-100 font-medium border border-slate-700/60 shadow-xs'
                           : theme.isLight
                           ? 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
@@ -1163,7 +1218,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   onClick={handleOpenNewRootGroup}
-                  className="flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 font-normal normal-case px-1.5 py-0.5 rounded hover:bg-slate-800 transition-colors cursor-pointer"
+                  className={`flex items-center gap-1 text-[11px] font-normal normal-case px-1.5 py-0.5 rounded hover:bg-slate-800 transition-colors cursor-pointer ${
+                    industrial
+                      ? theme.isLight
+                        ? 'text-slate-600 hover:text-slate-900'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                      : 'text-indigo-400 hover:text-indigo-300'
+                  }`}
                   title={t('new_group')}
                 >
                   <FolderPlus className="w-3 h-3" />
@@ -1219,6 +1280,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }}
             />
             <div
+              data-industrial-menu="true"
               className={`fixed ${Z_LAYER.POPOVER} min-w-[190px] bg-[#0c1220]/95 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl py-1.5 px-1 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100`}
               style={{
                 left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 210)),

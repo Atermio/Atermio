@@ -120,8 +120,8 @@ export const THEMES: ThemeConfig[] = [
       appBg: '#18181b',
       sidebarBg: '#141417',
       topbarBg: '#111114',
-      cardBg: '#202024',
-      borderColor: '#2e2e34',
+      cardBg: '#1e1e22',
+      borderColor: '#2c2c32',
       accentColor: '#3b82f6',
       textColor: '#e4e4e7',
     },
@@ -211,6 +211,10 @@ let currentThemeId: ThemeId = (() => {
   return 'default';
 })();
 const listeners = new Set<(theme: ThemeConfig) => void>();
+
+export function isIndustrialTheme(theme: ThemeConfig): boolean {
+  return theme.id === 'dark' || theme.id === 'light';
+}
 
 export function getActiveTheme(): ThemeConfig {
   return THEMES.find((t) => t.id === currentThemeId) || THEMES[0];

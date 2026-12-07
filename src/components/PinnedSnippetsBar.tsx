@@ -211,7 +211,7 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
       <div
         className="h-6 border-t px-2.5 flex items-center gap-1.5 select-none flex-shrink-0"
         style={{
-          backgroundColor: theme.isLight ? theme.ui.sidebarBg : 'rgba(9, 14, 26, 0.92)',
+          backgroundColor: theme.id === 'default' ? 'rgba(9, 14, 26, 0.92)' : theme.ui.sidebarBg,
           borderColor: theme.ui.borderColor,
           color: theme.ui.textColor,
         }}
@@ -418,12 +418,13 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           }}
         >
           <div
+            data-industrial-menu="true"
             onClick={(e) => e.stopPropagation()}
             className="fixed z-50 w-48 rounded-xl border shadow-2xl py-1 text-xs backdrop-blur-md select-none"
             style={{
               left: `${chipMenu.x}px`,
               top: `${chipMenu.y}px`,
-              backgroundColor: theme.isLight ? 'rgba(255,255,255,0.97)' : 'rgba(12,18,32,0.97)',
+              backgroundColor: theme.id === 'default' ? 'rgba(12,18,32,0.97)' : theme.ui.cardBg,
               borderColor: theme.ui.borderColor,
               color: theme.ui.textColor,
             }}
