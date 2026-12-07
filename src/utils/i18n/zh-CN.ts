@@ -2212,7 +2212,7 @@ export const zhCN = {
   settings_lang_desc: '采用纯中文或纯英文本地化文案，杜绝中英夹杂与生硬翻译',
   settings_lang_zh_desc: '纯中文界面与原生操作指引',
   settings_lang_en_desc: '纯英文界面与英文操作指引',
-  settings_theme_desc: '内置 7 款精选专业终端主题，主窗体与全屏 TUI 终端色彩无缝同步',
+  settings_theme_desc: '提供默认午夜深蓝、行业标准暗色与行业标准亮色 3 款主题，主窗体与终端色彩实时同步',
   settings_updater_desc: '预先实现程序在线升级更新的能力。支持配置自定义升级服务器端点，在发布新版本时即刻获得新特性与安全补丁。',
   settings_updater_check_now: '立即检查新版本',
   settings_live_effect_note: '设置实时生效',

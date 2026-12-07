@@ -373,8 +373,14 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                 }}
                 onKeyDown={onKeyDown}
                 className={`relative z-10 w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 ${
-                  input === '' ? 'caret-transparent' : 'caret-cyan-400'
-                } selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all ${
+                  input === ''
+                    ? 'caret-transparent'
+                    : isLightTheme
+                    ? 'caret-sky-600'
+                    : 'caret-cyan-400'
+                } ${
+                  isLightTheme ? 'selection:bg-sky-200/80' : 'selection:bg-cyan-900/60'
+                } resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all ${
                   isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
                 }`}
                 placeholder={placeholderText}
@@ -390,7 +396,11 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                   loginPromptStage === 'need_setup_input' ||
                   loginPromptStage === 'need_user') && (
                   <span
-                    className="absolute left-0 top-[2px] w-[2px] h-[15px] bg-cyan-400 terminal-cursor-blink pointer-events-none select-none z-10 shadow-[0_0_4px_rgba(6,182,212,0.8)]"
+                    className={`absolute left-0 top-[2px] w-[2px] h-[15px] terminal-cursor-blink pointer-events-none select-none z-10 ${
+                      isLightTheme
+                        ? 'bg-sky-600 shadow-[0_0_3px_rgba(9,105,218,0.45)]'
+                        : 'bg-cyan-400 shadow-[0_0_4px_rgba(6,182,212,0.8)]'
+                    }`}
                     aria-hidden="true"
                   />
                 )}

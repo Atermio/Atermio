@@ -41,8 +41,8 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
   const buildStreamText = useCallback(() => {
     let stream = '';
     if (prompt || command) {
-      const pColor = '\x1b[38;2;52;211;153m'; // Emerald-400
-      const cColor = '\x1b[38;2;241;245;249m'; // Slate-100
+      const pColor = '\x1b[1;32m';
+      const cColor = '\x1b[1m';
       const reset = '\x1b[0m';
       const promptStr = prompt || '';
       const hasTrailingSpace = promptStr.endsWith(' ');
@@ -108,7 +108,7 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
       cursorStyle: initStatus === 'running' ? 'block' : 'underline',
       disableStdin: true,
       convertEol: true,
-      allowTransparency: true,
+      allowTransparency: false,
       scrollback: 5000,
       fontFamily: 'Cascadia Code, Consolas, Fira Code, monospace',
       fontSize: 12,
@@ -116,10 +116,12 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
       drawBoldTextInBrightColors: true,
       minimumContrastRatio: 4.5,
       theme: {
-        background: 'transparent',
+        background: initTermTheme.background || '#090d16',
         foreground: initTermTheme.foreground || '#e2e8f0',
         cursor: initStatus === 'running' ? (initTermTheme.cursor || '#38bdf8') : 'transparent',
-        selectionBackground: 'rgba(99, 102, 241, 0.35)',
+        cursorAccent: initTermTheme.cursorAccent,
+        selectionBackground: initTermTheme.selectionBackground,
+        selectionForeground: initTermTheme.selectionForeground,
         black: initTermTheme.black,
         red: initTermTheme.red,
         green: initTermTheme.green,
@@ -194,7 +196,12 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
     if (!termRef.current) return;
     termRef.current.options.theme = {
       ...termRef.current.options.theme,
+      background: theme.terminal.background || '#090d16',
       foreground: theme.terminal.foreground || '#e2e8f0',
+      cursor: status === 'running' ? theme.terminal.cursor : 'transparent',
+      cursorAccent: theme.terminal.cursorAccent,
+      selectionBackground: theme.terminal.selectionBackground,
+      selectionForeground: theme.terminal.selectionForeground,
       black: theme.terminal.black,
       red: theme.terminal.red,
       green: theme.terminal.green,
@@ -212,7 +219,7 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
       brightCyan: theme.terminal.brightCyan,
       brightWhite: theme.terminal.brightWhite,
     };
-  }, [theme]);
+  }, [theme, status]);
 
   // Copy raw output
   const handleCopy = useCallback(async (e: React.MouseEvent) => {

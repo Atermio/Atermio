@@ -58,13 +58,13 @@ export const SettingsAppearanceTab: React.FC = () => {
       <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
         <div className="space-y-0.5">
           <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-            <Palette className="w-4 h-4 text-purple-400" />
+            <Palette className="w-4 h-4 text-indigo-400" />
             <span>{t('theme_switch')}</span>
           </div>
           <p className="text-[11px] text-slate-400">{t('settings_theme_desc')}</p>
         </div>
 
-        <div className="grid grid-cols-2 gap-2 max-h-[220px] overflow-y-auto pr-1">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           {allThemes.map((thm) => {
             const isCurrent = theme.id === thm.id;
             return (
@@ -72,44 +72,64 @@ export const SettingsAppearanceTab: React.FC = () => {
                 type="button"
                 key={thm.id}
                 onClick={() => setTheme(thm.id)}
-                className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer flex flex-col justify-between ${
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
                   isCurrent
-                    ? 'bg-purple-600/20 border-purple-500 text-purple-200 shadow-xs'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                    ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-indigo-500/40 hover:text-slate-200'
                 }`}
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-200 truncate">
-                    {lang === 'zh-CN' ? thm.name : thm.enName}
-                  </span>
-                  {isCurrent && <Check className="w-3.5 h-3.5 text-purple-400" />}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-xs font-bold text-slate-200 truncate">
+                      {lang === 'zh-CN' ? thm.name : thm.enName}
+                    </span>
+                    {isCurrent && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+                  </div>
+                  <p className="text-[10px] leading-relaxed text-slate-400 line-clamp-2">
+                    {lang === 'zh-CN' ? thm.desc : thm.enDesc}
+                  </p>
                 </div>
-                <div className="flex items-center gap-1.5 mt-2">
-                  <span
-                    className="w-3 h-3 rounded-full border border-white/20"
-                    style={{ backgroundColor: thm.terminal.background }}
-                    title="Terminal Background"
-                  />
-                  <span
-                    className="w-3 h-3 rounded-full border border-white/20"
-                    style={{ backgroundColor: thm.terminal.foreground }}
-                    title="Foreground"
-                  />
-                  <span
-                    className="w-3 h-3 rounded-full border border-white/20"
-                    style={{ backgroundColor: thm.terminal.green }}
-                    title="Accent Green"
-                  />
-                  <span
-                    className="w-3 h-3 rounded-full border border-white/20"
-                    style={{ backgroundColor: thm.terminal.blue }}
-                    title="Accent Blue"
-                  />
-                  <span
-                    className="w-3 h-3 rounded-full border border-white/20"
-                    style={{ backgroundColor: thm.terminal.cyan }}
-                    title="Accent Cyan"
-                  />
+
+                {/* Live Terminal Palette Preview */}
+                <div
+                  aria-hidden="true"
+                  className="rounded-lg border border-slate-400/40 px-2 py-1.5 font-mono text-[10px] leading-tight space-y-1"
+                  style={{
+                    backgroundColor: thm.terminal.background,
+                    color: thm.terminal.foreground,
+                  }}
+                >
+                  <div className="flex items-center gap-1 truncate">
+                    <span style={{ color: thm.terminal.green }}>ops@srv</span>
+                    <span style={{ color: thm.terminal.blue }}>~/app</span>
+                    <span style={{ color: thm.terminal.foreground }}>$ ls</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.red }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.green }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.yellow }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.blue }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.magenta }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.cyan }}
+                    />
+                  </div>
                 </div>
               </button>
             );

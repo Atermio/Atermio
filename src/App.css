@@ -35,6 +35,10 @@ html, body, #root {
   --border-color: #1e293b;
   --accent-color: #38bdf8;
   --text-color: #e2e8f0;
+  --terminal-bg: #090d16;
+  --terminal-fg: #e2e8f0;
+  --cursor-color: #38bdf8;
+  --selection-bg: #1e293b;
 }
 
 .theme-app-bg {
@@ -65,31 +69,140 @@ html, body, #root {
   color: var(--accent-color) !important;
 }
 
-/* 亮色模式自动适配 */
+/* Standard Dark (neutral charcoal) cohesive chrome & surface adaptation */
+.theme-standard-dark {
+  color-scheme: dark;
+}
+.theme-standard-dark .bg-\[\#090d16\],
+.theme-standard-dark .bg-\[\#080d1a\],
+.theme-standard-dark .bg-\[\#090d18\] {
+  background-color: var(--app-bg, #18181b) !important;
+}
+.theme-standard-dark .bg-\[\#070b14\],
+.theme-standard-dark .bg-\[\#060a14\] {
+  background-color: var(--topbar-bg, #111114) !important;
+}
+.theme-standard-dark .bg-\[\#0b0f19\],
+.theme-standard-dark .bg-\[\#0b101c\],
+.theme-standard-dark .bg-\[\#09101d\],
+.theme-standard-dark .bg-\[\#09101d\]\/95 {
+  background-color: var(--sidebar-bg, #141417) !important;
+}
+.theme-standard-dark .bg-\[\#0c1220\],
+.theme-standard-dark .bg-\[\#0c1220\]\/95,
+.theme-standard-dark .bg-\[\#0c1322\],
+.theme-standard-dark .bg-\[\#0c1422\],
+.theme-standard-dark .bg-\[\#0d1424\],
+.theme-standard-dark .bg-\[\#0f1523\],
+.theme-standard-dark .bg-\[\#101726\],
+.theme-standard-dark .bg-\[\#10192e\],
+.theme-standard-dark .bg-\[\#121927\],
+.theme-standard-dark .bg-\[\#142034\],
+.theme-standard-dark .bg-\[\#162032\],
+.theme-standard-dark .bg-\[\#162742\] {
+  background-color: var(--card-bg, #202024) !important;
+}
+.theme-standard-dark .bg-slate-950,
+.theme-standard-dark .bg-slate-950\/90,
+.theme-standard-dark .bg-slate-950\/60,
+.theme-standard-dark .bg-slate-950\/40 {
+  background-color: #141417 !important;
+}
+.theme-standard-dark .bg-slate-900,
+.theme-standard-dark .bg-slate-900\/90,
+.theme-standard-dark .bg-slate-900\/80,
+.theme-standard-dark .bg-slate-900\/70,
+.theme-standard-dark .bg-slate-900\/60,
+.theme-standard-dark .bg-slate-900\/40 {
+  background-color: #1f1f23 !important;
+}
+.theme-standard-dark .bg-slate-800,
+.theme-standard-dark .bg-slate-800\/80,
+.theme-standard-dark .bg-slate-800\/70,
+.theme-standard-dark .bg-slate-800\/60,
+.theme-standard-dark .bg-slate-800\/40 {
+  background-color: #27272a !important;
+}
+.theme-standard-dark .border-slate-800,
+.theme-standard-dark .border-slate-800\/90,
+.theme-standard-dark .border-slate-800\/80,
+.theme-standard-dark .border-slate-800\/70,
+.theme-standard-dark .border-slate-800\/60,
+.theme-standard-dark .border-slate-800\/40,
+.theme-standard-dark .border-slate-700,
+.theme-standard-dark .border-slate-700\/80,
+.theme-standard-dark .border-slate-700\/60 {
+  border-color: var(--border-color, #2e2e34) !important;
+}
+.theme-standard-dark .text-slate-200 {
+  color: var(--terminal-fg, #e4e4e7) !important;
+}
+.theme-standard-dark .hover\:bg-slate-800:hover,
+.theme-standard-dark .hover\:bg-slate-800\/80:hover,
+.theme-standard-dark .hover\:bg-slate-800\/70:hover {
+  background-color: #27272a !important;
+}
+.theme-standard-dark *::-webkit-scrollbar-thumb,
+.theme-standard-dark ::-webkit-scrollbar-thumb {
+  background: #3f3f46;
+}
+.theme-standard-dark *::-webkit-scrollbar-thumb:hover,
+.theme-standard-dark ::-webkit-scrollbar-thumb:hover {
+  background: #52525b;
+}
+
+/* Light theme automatic surface, text, and syntax contrast adaptation */
 .theme-light-mode {
   color-scheme: light;
 }
 .theme-light-mode html,
 .theme-light-mode body,
 .theme-light-mode #root {
-  color: #1e293b !important;
+  color: #1f2328 !important;
   background-color: var(--app-bg, #ffffff) !important;
 }
 .theme-light-mode .text-slate-100,
 .theme-light-mode .text-slate-200,
 .theme-light-mode .text-white {
+  color: #1f2328 !important;
+}
+/* Preserve crisp white labels on solid filled accent/action buttons in light mode */
+.theme-light-mode [class*="bg-indigo-600"].text-white,
+.theme-light-mode [class*="bg-indigo-500"].text-white,
+.theme-light-mode [class*="bg-blue-600"].text-white,
+.theme-light-mode [class*="bg-sky-600"].text-white,
+.theme-light-mode [class*="bg-emerald-600"].text-white,
+.theme-light-mode [class*="bg-rose-600"].text-white,
+.theme-light-mode [class*="bg-red-600"].text-white,
+.theme-light-mode [class*="bg-amber-600"].text-white,
+.theme-light-mode [class*="bg-purple-600"].text-white {
+  color: #ffffff !important;
+}
+.theme-light-mode .hover\:text-white:hover {
   color: #0f172a !important;
+}
+.theme-light-mode [class*="bg-indigo-600"].hover\:text-white:hover,
+.theme-light-mode [class*="bg-blue-600"].hover\:text-white:hover,
+.theme-light-mode [class*="bg-emerald-600"].hover\:text-white:hover,
+.theme-light-mode [class*="bg-rose-600"].hover\:text-white:hover,
+.theme-light-mode [class*="bg-red-600"].hover\:text-white:hover {
+  color: #ffffff !important;
+}
+.theme-light-mode .hover\:bg-slate-800:hover,
+.theme-light-mode .hover\:bg-slate-800\/80:hover,
+.theme-light-mode .hover\:bg-slate-800\/70:hover,
+.theme-light-mode .hover\:bg-slate-800\/60:hover,
+.theme-light-mode .hover\:bg-slate-900:hover {
+  background-color: #e2e8f0 !important;
 }
 .theme-light-mode .text-slate-300 {
   color: #334155 !important;
 }
-.theme-light-mode .text-slate-400 {
-  color: #64748b !important;
-}
+.theme-light-mode .text-slate-400,
 .theme-light-mode .text-slate-500 {
-  color: #64748b !important;
+  color: #57606a !important;
 }
-/* High-contrast terminal & syntax highlighting color adaptation in light themes */
+/* High-contrast terminal & syntax highlighting color adaptation in light themes (WCAG AA >= 4.5:1) */
 .theme-light-mode .text-cyan-300,
 .theme-light-mode .text-cyan-400 {
   color: #0e7490 !important;
@@ -99,31 +212,51 @@ html, body, #root {
 .theme-light-mode .text-sky-400 {
   color: #0369a1 !important;
 }
+.theme-light-mode .text-emerald-200,
 .theme-light-mode .text-emerald-300,
 .theme-light-mode .text-emerald-400 {
-  color: #047857 !important;
+  color: #116329 !important;
 }
 .theme-light-mode .text-teal-300 {
   color: #0f766e !important;
 }
+.theme-light-mode .text-amber-100,
 .theme-light-mode .text-amber-200,
 .theme-light-mode .text-amber-300,
 .theme-light-mode .text-amber-400 {
-  color: #b45309 !important;
+  color: #9a6700 !important;
+}
+.theme-light-mode .text-orange-300,
+.theme-light-mode .text-orange-400 {
+  color: #c2410c !important;
 }
 .theme-light-mode .text-rose-300,
 .theme-light-mode .text-rose-400 {
-  color: #be123c !important;
+  color: #cf222e !important;
+}
+.theme-light-mode .text-fuchsia-300,
+.theme-light-mode .text-fuchsia-400 {
+  color: #a21caf !important;
 }
 .theme-light-mode .text-purple-300,
 .theme-light-mode .text-purple-400 {
   color: #7e22ce !important;
 }
 .theme-light-mode .text-indigo-200,
-.theme-light-mode .text-indigo-300 {
+.theme-light-mode .text-indigo-300,
+.theme-light-mode .text-indigo-400 {
   color: #4338ca !important;
 }
+.theme-light-mode *::-webkit-scrollbar-thumb,
+.theme-light-mode ::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+}
+.theme-light-mode *::-webkit-scrollbar-thumb:hover,
+.theme-light-mode ::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
 .theme-light-mode .border-slate-800,
+.theme-light-mode .border-slate-800\/90,
 .theme-light-mode .border-slate-800\/80,
 .theme-light-mode .border-slate-800\/70,
 .theme-light-mode .border-slate-800\/60,
@@ -140,11 +273,12 @@ html, body, #root {
   border-color: var(--border-color, #d0d7de) !important;
 }
 
-/* 亮色模式下的暗调背景覆盖为纯净浅白/浅灰 */
+/* Light theme overrides for dark surface backgrounds */
 .theme-light-mode .bg-\[\#090d16\],
 .theme-light-mode .bg-\[\#070b14\],
 .theme-light-mode .bg-\[\#080d1a\],
 .theme-light-mode .bg-\[\#0b0f19\],
+.theme-light-mode .bg-\[\#0d1424\],
 .theme-light-mode .bg-\[\#0f1523\],
 .theme-light-mode .bg-\[\#101726\],
 .theme-light-mode .bg-\[\#0b101c\],
@@ -343,7 +477,7 @@ pre, code, .font-mono {
 /* Terminal blinking caret animation */
 @keyframes terminal-caret-blink {
   0%, 100% {
-    caret-color: #22d3ee;
+    caret-color: var(--cursor-color, #38bdf8);
   }
   50% {
     caret-color: transparent;
@@ -351,7 +485,7 @@ pre, code, .font-mono {
 }
 
 .terminal-active-input {
-  caret-color: #22d3ee !important;
+  caret-color: var(--cursor-color, #38bdf8) !important;
   animation: terminal-caret-blink 1s step-end infinite;
 }
 
@@ -384,7 +518,7 @@ input[type="password"]::-ms-clear {
 .replayer-wrapper iframe {
   border: none !important;
   display: block;
-  background-color: #090d16;
+  background-color: var(--app-bg, #090d16);
 }
 
 .replayer-mouse {

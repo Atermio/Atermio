@@ -2342,18 +2342,18 @@ export function App() {
                       }}
                       className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
                         isCurrent
-                          ? 'bg-purple-600/20 text-purple-200 font-medium'
+                          ? 'bg-indigo-600/20 text-indigo-200 font-medium'
                           : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
                       }`}
                     >
                       <div className="flex items-center gap-2 truncate">
                         <span
-                          className="w-2.5 h-2.5 rounded-full border border-white/20 flex-shrink-0"
+                          className="w-2.5 h-2.5 rounded-full border border-slate-400/60 flex-shrink-0"
                           style={{ backgroundColor: thm.terminal.background }}
                         />
                         <span className="truncate">{lang === 'zh-CN' ? thm.name : thm.enName}</span>
                       </div>
-                      {isCurrent && <Check className="w-3 h-3 text-purple-400 flex-shrink-0" />}
+                      {isCurrent && <Check className="w-3 h-3 text-indigo-400 flex-shrink-0" />}
                     </button>
                   );
                 })}

@@ -230,33 +230,81 @@ function parseColorRgb(color: string): [number, number, number] | null {
   return null;
 }
 
+function srgbChannelToLinear(c: number): number {
+  const s = c / 255;
+  return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+}
+
+function relativeLuminance(rgb: [number, number, number]): number {
+  return (
+    0.2126 * srgbChannelToLinear(rgb[0]) +
+    0.7152 * srgbChannelToLinear(rgb[1]) +
+    0.0722 * srgbChannelToLinear(rgb[2])
+  );
+}
+
 /**
- * Ensures explicit ANSI foreground colors stay legible against dark or light themes
- * (e.g. lifts dark ANSI blue #000080 on dark terminal backgrounds while preserving hue).
+ * Computes WCAG 2.1 contrast ratio (`1.0` to `21.0`) between two CSS hex/rgb colors.
  */
-function ensureLegibleForeground(color: string, isLight: boolean): string {
+export function wcagContrastRatio(fgColor: string, bgColor: string): number {
+  const fg = parseColorRgb(fgColor);
+  const bg = parseColorRgb(bgColor);
+  if (!fg || !bg) return 21;
+  const l1 = relativeLuminance(fg);
+  const l2 = relativeLuminance(bg);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Ensures explicit ANSI foreground colors achieve WCAG AA (`>= 4.5:1`) contrast against
+ * the active terminal or cell background while preserving the original hue as closely as possible.
+ */
+export function ensureLegibleForeground(
+  color: string,
+  isLight: boolean,
+  backgroundHex?: string
+): string {
   const rgb = parseColorRgb(color);
   if (!rgb) return color;
-  let [r, g, b] = rgb;
-  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const bgRgb = parseColorRgb(backgroundHex || (isLight ? '#ffffff' : '#090d16'));
+  if (!bgRgb) return color;
 
-  if (!isLight && luminance < 78) {
-    // Lift dark foreground colors on dark themes while keeping hue ratio
-    const lift = 95 - luminance;
-    r = Math.min(255, Math.round(r + lift * 0.85));
-    g = Math.min(255, Math.round(g + lift * 0.95));
-    b = Math.min(255, Math.round(b + lift * 1.15));
-    return `rgb(${r}, ${g}, ${b})`;
+  const bgLum = relativeLuminance(bgRgb);
+  const targetRatio = 4.5;
+  const calcRatio = (cand: [number, number, number]) => {
+    const lum = relativeLuminance(cand);
+    const lighter = Math.max(lum, bgLum);
+    const darker = Math.min(lum, bgLum);
+    return (lighter + 0.05) / (darker + 0.05);
+  };
+
+  if (calcRatio(rgb) >= targetRatio) {
+    return color;
   }
-  if (isLight && luminance > 205) {
-    // Darken overly pale foreground colors on light themes
-    const factor = 0.58;
-    r = Math.round(r * factor);
-    g = Math.round(g * factor);
-    b = Math.round(b * factor);
-    return `rgb(${r}, ${g}, ${b})`;
+
+  // Blend gently toward white (on dark surfaces) or near-black ink (on light surfaces) via binary search
+  const surfaceIsLight = bgLum > 0.4;
+  const anchor: [number, number, number] = surfaceIsLight ? [15, 23, 42] : [248, 250, 252];
+  let lo = 0;
+  let hi = 1;
+  let best: [number, number, number] = anchor;
+  for (let step = 0; step < 10; step++) {
+    const mid = (lo + hi) / 2;
+    const cand: [number, number, number] = [
+      Math.round(rgb[0] + (anchor[0] - rgb[0]) * mid),
+      Math.round(rgb[1] + (anchor[1] - rgb[1]) * mid),
+      Math.round(rgb[2] + (anchor[2] - rgb[2]) * mid),
+    ];
+    if (calcRatio(cand) >= targetRatio) {
+      best = cand;
+      hi = mid;
+    } else {
+      lo = mid;
+    }
   }
-  return color;
+  return `rgb(${best[0]}, ${best[1]}, ${best[2]})`;
 }
 
 function getThemeAnsi16Color(index: number, theme: ThemeConfig): string {
@@ -433,10 +481,10 @@ function buildAnsiSpanProps(
   if (state.inverse) {
     const resolvedFg = fg || theme.terminal.foreground;
     const resolvedBg = bg || theme.terminal.background;
-    fg = resolvedBg;
+    fg = ensureLegibleForeground(resolvedBg, isLight, resolvedFg);
     bg = resolvedFg;
-  } else if (fg && !bg) {
-    fg = ensureLegibleForeground(fg, isLight);
+  } else if (fg) {
+    fg = ensureLegibleForeground(fg, isLight, bg || theme.terminal.background);
   }
 
   const classes: string[] = [];
@@ -2301,17 +2349,18 @@ export function renderTerminalColorizedOutput(
 }
 
 /**
- * Formats prompt and command into ANSI color string
+ * Formats prompt and command into ANSI color string using standard ANSI 16 semantic indices
+ * so xterm.js automatically adapts cleanly across Default, Standard Dark, and Standard Light themes.
  */
 export function colorizePromptToAnsi(promptPrefix: string, commandText: string): string {
   const cleanPrefix = (promptPrefix || '').trim();
-  const coloredPrompt = `\x1b[1;38;2;52;211;153m${cleanPrefix}\x1b[0m`;
-  const coloredCmd = commandText ? ` \x1b[1;37m${commandText}\x1b[0m` : '';
+  const coloredPrompt = `\x1b[1;32m${cleanPrefix}\x1b[0m`;
+  const coloredCmd = commandText ? ` \x1b[1m${commandText}\x1b[0m` : '';
   return `${coloredPrompt}${coloredCmd}`;
 }
 
 /**
- * Formats connection banner into ANSI color string
+ * Formats connection banner into ANSI color string using theme-native ANSI 16 indices.
  */
 export function colorizeBannerToAnsi(bannerInfo: {
   protocol?: string;
@@ -2321,10 +2370,10 @@ export function colorizeBannerToAnsi(bannerInfo: {
   osInfo?: string;
 }): string {
   const statusTag = bannerInfo.isReconnect ? 'RESTORED' : 'ESTABLISHED';
-  const header = `\x1b[1;38;2;52;211;153m[● ${bannerInfo.protocol || 'SSH'} SESSION ${statusTag}]\x1b[0m`;
-  const target = bannerInfo.target ? ` \x1b[38;2;103;232;249mTarget: ${bannerInfo.target}\x1b[0m` : '';
-  const host = bannerInfo.hostname ? ` \x1b[90m│\x1b[0m \x1b[38;2;226;232;240mHost: ${bannerInfo.hostname}\x1b[0m` : '';
-  const system = bannerInfo.osInfo ? ` \x1b[90m│\x1b[0m \x1b[38;2;203;213;225mSystem: ${bannerInfo.osInfo}\x1b[0m` : '';
+  const header = `\x1b[1;32m[● ${bannerInfo.protocol || 'SSH'} SESSION ${statusTag}]\x1b[0m`;
+  const target = bannerInfo.target ? ` \x1b[36mTarget: ${bannerInfo.target}\x1b[0m` : '';
+  const host = bannerInfo.hostname ? ` \x1b[90m│\x1b[0m \x1b[1mHost: ${bannerInfo.hostname}\x1b[0m` : '';
+  const system = bannerInfo.osInfo ? ` \x1b[90m│\x1b[0m System: ${bannerInfo.osInfo}` : '';
   return `${header}${target}${host}${system}`;
 }
 
@@ -2347,8 +2396,8 @@ export function colorizeLineToAnsi(line: string): string {
   );
   if (promptMatch) {
     const [, prompt, space, cmd] = promptMatch;
-    const coloredPrompt = `\x1b[1;38;2;52;211;153m${prompt}\x1b[0m`;
-    const coloredCmd = cmd ? ` \x1b[1;37m${cmd}\x1b[0m` : '';
+    const coloredPrompt = `\x1b[1;32m${prompt}\x1b[0m`;
+    const coloredCmd = cmd ? ` \x1b[1m${cmd}\x1b[0m` : '';
     return `${prefix}${coloredPrompt}${space}${coloredCmd}`;
   }
 

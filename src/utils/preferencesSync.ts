@@ -2,7 +2,7 @@ import { AiConfig } from '../types';
 import { AiProviderProfile, getSavedProviderProfiles, saveAllProviderProfiles } from './aiProviders';
 import { decryptSecret, encryptSecret } from './sessionStorage';
 import { setLanguage, type Language } from './i18n';
-import { setTheme, THEMES, type ThemeId } from './theme';
+import { normalizeThemeId, setTheme, type ThemeId } from './theme';
 import { STRUCTURED_CARD_PREFS_EVENT, STRUCTURED_CARD_PREFS_KEY } from './structuredOutput';
 import { TERMINAL_PREFS_UPDATED_EVENT } from './terminalProgressBar';
 import { UI_TIMINGS } from './timings';
@@ -173,9 +173,10 @@ export function collectPortablePreferences(): PortablePreferences {
   const pinnedSnippetIds = readJsonPref<string[]>('aiterminal_pinned_snippet_ids');
   const snippetTitleOverrides = readJsonPref<Record<string, string>>('aiterminal_snippet_title_overrides');
 
+  const rawTheme = readRawString('aiterminal_theme');
   const prefs: PortablePreferences = {
     version: 1,
-    themeId: readRawString('aiterminal_theme'),
+    themeId: rawTheme ? normalizeThemeId(rawTheme) : undefined,
     language: readRawString('aiterminal_language'),
     sshHostKeyPolicy: getSshHostKeyPolicy(),
     rightClickAction,
@@ -235,6 +236,9 @@ export function mergePortablePreferences(
     ...(remote || {}),
     ...(local || {}),
   };
+  if (typeof merged.themeId === 'string' && merged.themeId.trim()) {
+    merged.themeId = normalizeThemeId(merged.themeId);
+  }
 
   if (isPlainObject(remote?.structuredCardPrefs) || isPlainObject(local?.structuredCardPrefs)) {
     merged.structuredCardPrefs = {
@@ -304,8 +308,8 @@ export function applyPortablePreferences(
     }
   };
 
-  if (typeof prefs.themeId === 'string' && THEMES.some((th) => th.id === prefs.themeId)) {
-    setTheme(prefs.themeId as ThemeId);
+  if (typeof prefs.themeId === 'string' && prefs.themeId.trim()) {
+    setTheme(normalizeThemeId(prefs.themeId) as ThemeId);
   }
   if (prefs.language === 'zh-CN' || prefs.language === 'en-US') {
     setLanguage(prefs.language as Language);

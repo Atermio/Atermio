@@ -1800,7 +1800,8 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
 
       const prefs = collectPortablePreferences();
       expect(prefs.version).toBe(1);
-      expect(prefs.themeId).toBe('dracula');
+      // Legacy dark theme IDs ('dracula', 'nord', etc.) normalize to canonical 'dark'
+      expect(prefs.themeId).toBe('dark');
       expect(prefs.language).toBe('en-US');
       expect(prefs.sshHostKeyPolicy).toBe('yes');
       expect(prefs.rightClickAction).toBe('paste');
@@ -1867,10 +1868,16 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
         { themeId: 'cyber', structuredCardPrefs: { df: 'card' }, pinnedSnippetIds: ['a'] },
         { themeId: 'nord', language: 'en-US', structuredCardPrefs: { ps: 'raw' }, pinnedSnippetIds: ['b'] }
       );
-      expect(merged.themeId).toBe('cyber');
+      expect(merged.themeId).toBe('default');
       expect(merged.language).toBe('en-US');
       expect(merged.structuredCardPrefs).toEqual({ ps: 'raw', df: 'card' });
       expect(merged.pinnedSnippetIds).toEqual(['a', 'b']);
+
+      const mergedFromRemoteLegacy = mergePortablePreferences(
+        {},
+        { themeId: 'nord' }
+      );
+      expect(mergedFromRemoteLegacy.themeId).toBe('dark');
     });
 
     it('strips AI API keys on plaintext backup export while preserving existing keys on merge import and legacy backups', async () => {

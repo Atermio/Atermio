@@ -2210,7 +2210,7 @@ export const enUS: Record<I18nKey, string> = {
   settings_lang_desc: 'Pure localized UI without mixed or raw translations',
   settings_lang_zh_desc: 'Simplified Chinese Interface',
   settings_lang_en_desc: 'Pure English UI and hints',
-  settings_theme_desc: '7 curated themes with synchronized window and terminal colors',
+  settings_theme_desc: '3 curated themes (Midnight Navy default, Standard Dark, and Standard Light) synchronized across window and terminal rendering',
   settings_updater_desc: 'Built-in software update system. Supports custom update server endpoints to retrieve latest features and patches.',
   settings_updater_check_now: 'Check for Updates Now',
   settings_live_effect_note: 'Settings take effect immediately',
