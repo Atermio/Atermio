@@ -63,8 +63,9 @@ use conpty::{classify_conpty_resize_chunk, ConptyCursor};
 #[cfg(test)]
 use repl_split::{split_repl_statements, split_repl_statements_for};
 use output_clean::{
-    build_clean_output, build_welcome_banner, is_aitm_protocol_or_bootstrap_line,
-    strip_ansi_simple, truncate_tail_ansi_safe, truncate_tail_utf8,
+    build_clean_output, build_welcome_banner, collapse_excessive_blank_lines,
+    extract_post_fullscreen_status_tail, is_aitm_protocol_or_bootstrap_line, strip_ansi_simple,
+    truncate_tail_ansi_safe, truncate_tail_utf8,
 };
 #[cfg(test)]
 use output_clean::build_resized_viewport_seed;
@@ -518,10 +519,12 @@ impl UnifiedPtyManager {
             } else {
                 raw_act
             };
+            let compact_recent =
+                collapse_excessive_blank_lines(&strip_ansi_simple(&recent_clean), 2);
             (
                 String::new(),
                 clean_act,
-                truncate_tail_utf8(&strip_ansi_simple(&recent_clean), 8_000),
+                truncate_tail_utf8(&compact_recent, 8_000),
             )
         };
 
@@ -2265,41 +2268,52 @@ impl UnifiedPtyManager {
                                                     // Syntax error / cancelled before `C` fired: extract after sent row
                                                     rt.active_cmd.sent_abs_row + 1
                                                 };
-                                                let extract_from = if rt.active_cmd.promoted_fullscreen_tui
-                                                    && was_native_before_d
-                                                {
-                                                    // Full-screen primary-buffer TUIs (e.g. `top`, `watch`) paint the
-                                                    // entire viewport until exit and carry their last frame inside the
-                                                    // collapsed TUI summary card; suppress every frame row up to `D`.
-                                                    l.start_abs_row
-                                                } else if rt.active_cmd.promoted_primary_tui {
-                                                    // Inline/hybrid primary-buffer TUIs (e.g. `claude`, `codex`) may
-                                                    // print post-exit summary lines below the suppressed frame; clamp
-                                                    // to `l.start_abs_row` so equality never falls back and leaks rows.
-                                                    base_extract_from
-                                                        .max(rt.active_cmd.tui_suppress_until_abs_row)
-                                                        .min(l.start_abs_row)
-                                                } else {
-                                                    base_extract_from
-                                                };
-                                                let all_cmd_lines = rt.vt.extract_logical_lines_since(extract_from);
-                                                // Smart REPL launcher: the statements already live in their own blocks, so
-                                                // the launcher block keeps only the banner plus the exit tail (`Bye`).
-                                                let repl_ranges = rt
-                                                    .repl
-                                                    .as_ref()
-                                                    .map(|r| (r.banner_end_abs_row, r.last_stmt_end_abs_row));
-                                                let cmd_slice: Vec<LogicalLine> = all_cmd_lines
-                                                    .into_iter()
-                                                    .filter(|row| row.end_abs_row < l.start_abs_row)
-                                                    .filter(|row| match repl_ranges {
-                                                        Some((banner_end, last_end)) => {
-                                                            row.end_abs_row < banner_end
-                                                                || (last_end != usize::MAX && row.start_abs_row > last_end)
-                                                        }
-                                                        None => true,
-                                                    })
-                                                    .collect();
+                                                let cmd_slice: Vec<LogicalLine> =
+                                                    if rt.active_cmd.promoted_fullscreen_tui
+                                                        && was_native_before_d
+                                                    {
+                                                        // Full-screen primary-buffer TUIs (`top`, `watch`, `screen ti@:te@`,
+                                                        // `tmux smcup@`) suppress their full viewport grid while preserving
+                                                        // concise trailing multiplexer detach/exit notices (`[detached ...]`).
+                                                        extract_post_fullscreen_status_tail(
+                                                            &rt.vt,
+                                                            l.start_abs_row,
+                                                            &nonces_snapshot,
+                                                        )
+                                                    } else {
+                                                        let extract_from =
+                                                            if rt.active_cmd.promoted_primary_tui {
+                                                                // Inline/hybrid primary-buffer TUIs (e.g. `claude`, `codex`) may
+                                                                // print post-exit summary lines below the suppressed frame; clamp
+                                                                // to `l.start_abs_row` so equality never falls back and leaks rows.
+                                                                base_extract_from
+                                                                    .max(rt.active_cmd.tui_suppress_until_abs_row)
+                                                                    .min(l.start_abs_row)
+                                                            } else {
+                                                                base_extract_from
+                                                            };
+                                                        let all_cmd_lines = rt
+                                                            .vt
+                                                            .extract_logical_lines_since(extract_from);
+                                                        // Smart REPL launcher: the statements already live in their own blocks, so
+                                                        // the launcher block keeps only the banner plus the exit tail (`Bye`).
+                                                        let repl_ranges = rt
+                                                            .repl
+                                                            .as_ref()
+                                                            .map(|r| (r.banner_end_abs_row, r.last_stmt_end_abs_row));
+                                                        all_cmd_lines
+                                                            .into_iter()
+                                                            .filter(|row| row.end_abs_row < l.start_abs_row)
+                                                            .filter(|row| match repl_ranges {
+                                                                Some((banner_end, last_end)) => {
+                                                                    row.end_abs_row < banner_end
+                                                                        || (last_end != usize::MAX
+                                                                            && row.start_abs_row > last_end)
+                                                                }
+                                                                None => true,
+                                                            })
+                                                            .collect()
+                                                    };
                                                 let (clean_stdout, _) =
                                                     build_clean_output(&cmd_slice, &nonces_snapshot, true);
                                                 if let Some(repl) = rt.repl.take() {

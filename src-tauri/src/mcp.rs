@@ -856,6 +856,10 @@ fn inbound_tools_catalog() -> serde_json::Value {
                     "explanation": {
                         "type": "string",
                         "description": "Concise operational purpose shown to the human operator in the approval & audit card."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Maximum milliseconds to wait before returning live terminal state if the command blocks on an interactive prompt (default 30000, range 2000-180000)."
                     }
                 },
                 "required": ["command"]
@@ -1678,15 +1682,40 @@ async fn execute_inbound_mcp_tool(
                 "auto_approved_safe".to_string()
             };
 
-            let (out, ran_in_fg_repl) = crate::ai::AiEngine::execute_copilot_terminal_command_with_origin(
+            let timeout_ms = clamp_mcp_exec_timeout_ms(
+                args.get("timeout_ms").and_then(|v| v.as_u64()),
+            );
+            let exec_fut = crate::ai::AiEngine::execute_copilot_terminal_command_with_origin(
                 Some(app),
                 sess_cfg.as_ref(),
                 &command,
                 "auto",
                 None,
                 "mcp",
+            );
+            let (out, ran_in_fg_repl) = match tokio::time::timeout(
+                Duration::from_millis(timeout_ms),
+                exec_fut,
             )
-            .await?;
+            .await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    let live_snap = app
+                        .try_state::<crate::pty_shell::UnifiedPtyManager>()
+                        .and_then(|m| m.get_live_snapshot(&resolved_sid))
+                        .map(|s| sanitize_live_snapshot_json(s, ws_snapshot.privacy_masking));
+                    let summary = serde_json::json!({
+                        "status": "timed_out_still_running",
+                        "session_id": resolved_sid,
+                        "session_name": session_label,
+                        "timeout_ms": timeout_ms,
+                        "note": "Command did not complete within timeout_ms (it may be waiting on an interactive prompt or running a long foreground task). Use `get_terminal_state`, `write_session_stdin`, or `interrupt_session`.",
+                        "state": live_snap,
+                    });
+                    return serde_json::to_string_pretty(&summary).map_err(|e| e.to_string());
+                }
+            };
 
             let mut combined = out.stdout.trim_end().to_string();
             if !out.stderr.trim().is_empty() {
@@ -2140,6 +2169,10 @@ pub fn resolve_mcp_inbound_approval(
     Ok(inbound_state.resolve_approval(&request_id, approved))
 }
 
+fn clamp_mcp_exec_timeout_ms(raw: Option<u64>) -> u64 {
+    raw.unwrap_or(30_000).clamp(2_000, 180_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2242,5 +2275,13 @@ mod tests {
         assert_eq!(assess_stdin_payload_risk(":q!\r", Some(&vim_snap)).0, RiskLevel::Safe);
         assert_eq!(assess_stdin_payload_risk("ls -la\n", Some(&bash_snap)).0, RiskLevel::Safe);
         assert_eq!(assess_stdin_payload_risk("rm -rf /\n", Some(&bash_snap)).0, RiskLevel::Critical);
+    }
+
+    #[test]
+    fn test_clamp_mcp_exec_timeout_ms_bounds() {
+        assert_eq!(clamp_mcp_exec_timeout_ms(None), 30_000);
+        assert_eq!(clamp_mcp_exec_timeout_ms(Some(500)), 2_000);
+        assert_eq!(clamp_mcp_exec_timeout_ms(Some(15_000)), 15_000);
+        assert_eq!(clamp_mcp_exec_timeout_ms(Some(999_999)), 180_000);
     }
 }

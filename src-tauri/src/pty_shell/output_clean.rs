@@ -304,10 +304,112 @@ pub(super) fn build_resized_viewport_seed(
     seed
 }
 
+/// Recognizes concise multiplexer detach / exit status lines printed right before a shell returns
+/// to prompt after exiting `tmux` or GNU `screen` (including `ti@:te@` / `smcup@` primary-buffer mode).
+pub(super) fn is_multiplexer_detach_or_exit_line(plain: &str) -> bool {
+    let t = plain.trim();
+    if t.is_empty() || t.len() > 160 || t.contains('│') || t.contains('─') {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("[detached")
+        || lower.starts_with("[remote detached")
+        || lower == "[exited]"
+        || lower == "[screen is terminating]"
+        || lower == "[lost server]"
+        || lower == "[server exited]"
+        || lower.starts_with("no sockets found")
+        || lower.starts_with("there is no screen to be")
+        || lower.starts_with("no server running")
+        || lower.starts_with("can't find session:")
+}
+
+/// Extracts only trailing multiplexer detach/exit notices immediately preceding `d_start_abs_row`
+/// when a promoted primary-buffer fullscreen TUI (`screen ti@:te@`, `tmux smcup@`, `top`, `watch`)
+/// finishes, keeping zero TUI frame rows or blank viewport padding.
+pub(super) fn extract_post_fullscreen_status_tail(
+    vt: &VtGrid,
+    d_start_abs_row: usize,
+    nonces: &[String],
+) -> Vec<LogicalLine> {
+    let marker_prefixes: Vec<String> = nonces.iter().map(|n| format!("__AITM_{}_", n)).collect();
+    let window_start = d_start_abs_row.saturating_sub(8);
+    let mut tail_matches: Vec<LogicalLine> = Vec::new();
+    for row in vt
+        .extract_logical_lines_since(window_start)
+        .into_iter()
+        .filter(|r| r.end_abs_row < d_start_abs_row)
+        .rev()
+    {
+        if marker_prefixes.iter().any(|p| row.plain.contains(p))
+            || is_aitm_protocol_or_bootstrap_line(&row.plain)
+        {
+            continue;
+        }
+        if row.plain.trim().is_empty() {
+            if !tail_matches.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if is_multiplexer_detach_or_exit_line(&row.plain) && tail_matches.len() < 2 {
+            tail_matches.push(row);
+        } else {
+            break;
+        }
+    }
+    tail_matches.reverse();
+    tail_matches
+}
+
+/// Collapses runs of more than `max_consecutive` blank lines to keep idle screen snapshots compact
+/// after primary-buffer full-screen programs (such as `screen` with `ti@:te@`) exit.
+pub(super) fn collapse_excessive_blank_lines(text: &str, max_consecutive: usize) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut blanks = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            blanks += 1;
+            if blanks <= max_consecutive {
+                out.push("");
+            }
+        } else {
+            blanks = 0;
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
 #[cfg(test)]
 mod output_clean_proptests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn multiplexer_detach_tail_preserves_notice_and_drops_tui_grid() {
+        assert!(is_multiplexer_detach_or_exit_line("[detached from 55.ait_noalt]"));
+        assert!(is_multiplexer_detach_or_exit_line("[detached (from session ait_tnoalt)]"));
+        assert!(is_multiplexer_detach_or_exit_line("[screen is terminating]"));
+        assert!(is_multiplexer_detach_or_exit_line("[exited]"));
+        assert!(!is_multiplexer_detach_or_exit_line("top - 09:05:35 up 5 days"));
+        assert!(!is_multiplexer_detach_or_exit_line("foo │ bar"));
+
+        let mut vt = VtGrid::new(80, 10);
+        vt.feed("pane1 │ pane2\r\n\r\n\r\n\r\n[detached from 55.ait_noalt]\r\n__AITM_abcd_D_0|1__\r\n");
+        let lines = vt.extract_logical_lines_since(0);
+        let d_row = lines
+            .iter()
+            .find(|l| l.plain.contains("__AITM_abcd_D_0|1__"))
+            .map(|l| l.start_abs_row)
+            .unwrap_or(0);
+        let tail = extract_post_fullscreen_status_tail(&vt, d_row, &["abcd".to_string()]);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].plain.trim(), "[detached from 55.ait_noalt]");
+
+        let collapsed = collapse_excessive_blank_lines("a\n\n\n\n\n\nb", 2);
+        assert_eq!(collapsed, "a\n\n\nb");
+    }
 
     proptest! {
         #[test]

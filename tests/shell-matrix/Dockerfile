@@ -6,8 +6,12 @@ FROM debian:bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
 ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
+ARG APT_MIRROR=""
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ -n "$APT_MIRROR" ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    fi && \
+    apt-get update && apt-get install -y --no-install-recommends \
     bash \
     zsh \
     dash \
@@ -17,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fish \
     tcsh \
     tmux \
+    screen \
     nodejs \
     python3 \
     iproute2 \

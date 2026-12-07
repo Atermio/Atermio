@@ -8,7 +8,9 @@
 use std::time::Instant;
 
 use super::conpty::ConptyCursor;
-use super::output_clean::{build_clean_output, build_welcome_banner};
+use super::output_clean::{
+    build_clean_output, build_welcome_banner, extract_post_fullscreen_status_tail,
+};
 use super::protocol::{detect_explicit_osc133_shell_banner, is_osc133_shell_launcher};
 use super::types::{
     next_canvas_epoch, ReplViewMode, ShellKind, UnifiedCommandResult, UnifiedReplEvent,
@@ -797,6 +799,36 @@ impl SessionRuntime {
         } else {
             self.active_cmd.sent_abs_row + 1
         };
+        let cmd_slice: Vec<LogicalLine> = if self.active_cmd.promoted_fullscreen_tui
+            && was_native_before_d
+        {
+            extract_post_fullscreen_status_tail(&self.vt, d_logical_start_abs_row, &nonces_snapshot)
+        } else {
+            let extract_from = if self.active_cmd.promoted_primary_tui {
+                base_extract_from
+                    .max(self.active_cmd.tui_suppress_until_abs_row)
+                    .min(d_logical_start_abs_row)
+            } else {
+                base_extract_from
+            };
+
+            let all_cmd_lines = self.vt.extract_logical_lines_since(extract_from);
+            let repl_ranges = self
+                .repl
+                .as_ref()
+                .map(|r| (r.banner_end_abs_row, r.last_stmt_end_abs_row));
+            all_cmd_lines
+                .into_iter()
+                .filter(|row| row.end_abs_row < d_logical_start_abs_row)
+                .filter(|row| match repl_ranges {
+                    Some((banner_end, last_end)) => {
+                        row.end_abs_row < banner_end
+                            || (last_end != usize::MAX && row.start_abs_row > last_end)
+                    }
+                    None => true,
+                })
+                .collect()
+        };
         let extract_from = if self.active_cmd.promoted_fullscreen_tui && was_native_before_d {
             d_logical_start_abs_row
         } else if self.active_cmd.promoted_primary_tui {
@@ -806,23 +838,6 @@ impl SessionRuntime {
         } else {
             base_extract_from
         };
-
-        let all_cmd_lines = self.vt.extract_logical_lines_since(extract_from);
-        let repl_ranges = self
-            .repl
-            .as_ref()
-            .map(|r| (r.banner_end_abs_row, r.last_stmt_end_abs_row));
-        let cmd_slice: Vec<LogicalLine> = all_cmd_lines
-            .into_iter()
-            .filter(|row| row.end_abs_row < d_logical_start_abs_row)
-            .filter(|row| match repl_ranges {
-                Some((banner_end, last_end)) => {
-                    row.end_abs_row < banner_end
-                        || (last_end != usize::MAX && row.start_abs_row > last_end)
-                }
-                None => true,
-            })
-            .collect();
         let (mut clean_stdout, _) = build_clean_output(&cmd_slice, &nonces_snapshot, true);
 
         // Append partial final line when the command wrote output without a trailing newline

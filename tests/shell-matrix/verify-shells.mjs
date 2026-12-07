@@ -677,6 +677,268 @@ function runNonPosixAndMuxChecks() {
         fs.rmSync(outPath, { force: true });
       }
     });
+
+    const py3 = findOnPath(['python3']);
+    const bashBin = findOnPath(['bash']);
+    if (py3 && bashBin && !skipPty) {
+      runCheck('tmux: real PTY attach, inner command, and Ctrl+B d detach returns clean D frame', () => {
+        const scratchBase = getWritableScratchBase();
+        const workDir = fs.mkdtempSync(path.join(scratchBase, 'ait-tmux-pty-'));
+        const sockPath = path.join(workDir, 'tmux.sock');
+        const pyDetach = `
+import os, pty, select, subprocess, sys, time, json
+
+cfg = json.loads(sys.stdin.read())
+master, slave = pty.openpty()
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["LANG"] = "C.UTF-8"
+env["LC_ALL"] = "C.UTF-8"
+env["HOME"] = cfg["home"]
+proc = subprocess.Popen(cfg["argv"], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+
+buf = bytearray()
+def drain(timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if not r:
+            continue
+        try:
+            chunk = os.read(master, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        except OSError:
+            break
+
+drain(0.35)
+for step in cfg["steps"]:
+    os.write(master, step["data"].encode("utf-8"))
+    drain(step["wait"])
+try:
+    os.write(master, b"exit\\r")
+except OSError:
+    pass
+drain(0.35)
+try:
+    proc.terminate()
+    proc.wait(timeout=2)
+except Exception:
+    proc.kill()
+os.close(master)
+sys.stdout.write(buf.decode("utf-8", errors="replace"))
+`;
+        try {
+          const bootSteps = buildPosixBootstrapChunks(NONCE, 120, 36).map((l) => ({ data: l + '\r', wait: 0.12 }));
+          const steps = [
+            ...bootSteps,
+            { data: `${tmux} -S "${sockPath}" new-session -s ait_pty_mux\r`, wait: 0.8 },
+            { data: 'echo TMUX_PTY_DETACH_OK\r', wait: 0.4 },
+            { data: '\x02', wait: 0.15 },
+            { data: 'd', wait: 0.8 },
+            { data: `${tmux} -S "${sockPath}" ls\r`, wait: 0.4 },
+          ];
+          const res = spawnSync(py3, ['-c', pyDetach], {
+            input: JSON.stringify({ argv: [bashBin, '--norc', '--noprofile', '-i'], steps, home: workDir }),
+            encoding: 'utf8',
+            timeout: 20000,
+          });
+          assert.equal(res.status, 0, `tmux PTY harness failed: ${res.stderr}`);
+          const out = res.stdout;
+          const frames = extractFrames(out, NONCE);
+          assert.ok(frames.ready.length >= 1, `Missing READY frame before tmux PTY test:\n${out}`);
+          assert.ok(out.includes('TMUX_PTY_DETACH_OK'), `Missing inner tmux output:\n${out}`);
+          assert.ok(out.includes('[detached'), `Expected [detached notice after Ctrl+B d:\n${out}`);
+          assert.ok(out.includes('ait_pty_mux'), `Expected tmux ls output after detach:\n${out}`);
+          assert.ok(
+            frames.dones.filter((d) => d.exitCode === 0).length >= 2,
+            `Expected outer shell D(0) frames after tmux detach & ls, got ${JSON.stringify(frames.dones)}`
+          );
+        } finally {
+          spawnSync(tmux, ['-S', sockPath, 'kill-server'], { stdio: 'ignore', timeout: 3000 });
+          fs.rmSync(workDir, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+
+  const screen = findOnPath(['screen']);
+  if (screen) {
+    console.log(`\n[Multiplexer: GNU screen] (${screen})`);
+    runCheck('screen: -dmS detached background job exits immediately and completes work', () => {
+      const scratchBase = getWritableScratchBase();
+      const workDir = fs.mkdtempSync(path.join(scratchBase, 'ait-scr-dm-'));
+      const screenDir = path.join(workDir, 'screendir');
+      fs.mkdirSync(screenDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(screenDir, 0o700);
+      const outPath = path.join(workDir, 'dm.txt');
+      try {
+        const res = spawnSync(
+          screen,
+          ['-dmS', 'ait_scr_dm', 'sh', '-c', `printf 'SCREEN_DM_OK\\n' > "${outPath}"`],
+          {
+            encoding: 'utf8',
+            timeout: 8000,
+            env: { ...process.env, SCREENDIR: screenDir, HOME: workDir, TERM: 'xterm-256color' },
+          }
+        );
+        assert.equal(res.status, 0, `screen -dmS failed: ${res.stderr}`);
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline && !fs.existsSync(outPath)) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+        }
+        assert.ok(fs.existsSync(outPath), 'screen -dmS background command did not produce output file');
+        assert.equal(fs.readFileSync(outPath, 'utf8').trim(), 'SCREEN_DM_OK');
+      } finally {
+        spawnSync(screen, ['-S', 'ait_scr_dm', '-X', 'quit'], {
+          stdio: 'ignore',
+          timeout: 3000,
+          env: { ...process.env, SCREENDIR: screenDir, HOME: workDir },
+        });
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
+    });
+
+    const py3 = findOnPath(['python3']);
+    const bashBin = findOnPath(['bash']);
+    if (py3 && bashBin && !skipPty) {
+      runCheck('screen: real PTY attach (standard + ti@:te@ no-altscreen) & Ctrl+A d detach emits clean D frame', () => {
+        const scratchBase = getWritableScratchBase();
+        const workDir = fs.mkdtempSync(path.join(scratchBase, 'ait-scr-pty-'));
+        const screenDir = path.join(workDir, 'screendir');
+        fs.mkdirSync(screenDir, { recursive: true, mode: 0o700 });
+        fs.chmodSync(screenDir, 0o700);
+        const rcPath = path.join(workDir, 'noalt.rc');
+        fs.writeFileSync(rcPath, 'startup_message off\ntermcapinfo xterm* ti@:te@\n', 'utf8');
+        const pyDetach = `
+import os, pty, select, subprocess, sys, time, json
+
+cfg = json.loads(sys.stdin.read())
+master, slave = pty.openpty()
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["LANG"] = "C.UTF-8"
+env["LC_ALL"] = "C.UTF-8"
+env["HOME"] = cfg["home"]
+env["SCREENDIR"] = cfg["screendir"]
+proc = subprocess.Popen(cfg["argv"], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+
+buf = bytearray()
+def drain(timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if not r:
+            continue
+        try:
+            chunk = os.read(master, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        except OSError:
+            break
+
+drain(0.35)
+for step in cfg["steps"]:
+    os.write(master, step["data"].encode("utf-8"))
+    drain(step["wait"])
+try:
+    os.write(master, b"exit\\r")
+except OSError:
+    pass
+drain(0.35)
+try:
+    proc.terminate()
+    proc.wait(timeout=2)
+except Exception:
+    proc.kill()
+os.close(master)
+sys.stdout.write(buf.decode("utf-8", errors="replace"))
+`;
+        try {
+          const bootSteps = buildPosixBootstrapChunks(NONCE, 120, 36).map((l) => ({ data: l + '\r', wait: 0.12 }));
+          const steps = [
+            ...bootSteps,
+            { data: `${screen} -c "${rcPath}" -S ait_scr_pty\r`, wait: 0.8 },
+            { data: 'echo SCREEN_PTY_NOALT_OK\r', wait: 0.45 },
+            { data: '\x01', wait: 0.15 },
+            { data: 'd', wait: 0.8 },
+            { data: `${screen} -ls\r`, wait: 0.4 },
+          ];
+          const res = spawnSync(py3, ['-c', pyDetach], {
+            input: JSON.stringify({
+              argv: [bashBin, '--norc', '--noprofile', '-i'],
+              steps,
+              home: workDir,
+              screendir: screenDir,
+            }),
+            encoding: 'utf8',
+            timeout: 20000,
+          });
+          assert.equal(res.status, 0, `screen PTY harness failed: ${res.stderr}`);
+          const out = res.stdout;
+          const frames = extractFrames(out, NONCE);
+          assert.ok(frames.ready.length >= 1, `Missing READY frame before screen PTY test:\n${out}`);
+          assert.ok(out.includes('SCREEN_PTY_NOALT_OK'), `Missing inner screen output:\n${out}`);
+          assert.ok(out.includes('[detached'), `Expected [detached notice after Ctrl+A d:\n${out}`);
+          assert.ok(out.includes('ait_scr_pty'), `Expected screen -ls session after detach:\n${out}`);
+          assert.ok(
+            frames.dones.filter((d) => d.exitCode === 0).length >= 2,
+            `Expected outer shell D(0) frames after screen detach & -ls, got ${JSON.stringify(frames.dones)}`
+          );
+        } finally {
+          spawnSync(screen, ['-S', 'ait_scr_pty', '-X', 'quit'], {
+            stdio: 'ignore',
+            timeout: 3000,
+            env: { ...process.env, SCREENDIR: screenDir, HOME: workDir },
+          });
+          fs.rmSync(workDir, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+
+  const nohup = findOnPath(['nohup']);
+  const bashForNohup = findOnPath(['bash']);
+  if (nohup && bashForNohup) {
+    console.log(`\n[Background Daemon: nohup] (${nohup})`);
+    runCheck('nohup: redirected and unredirected background jobs emit immediate D(0) frame without hanging', () => {
+      const scratchBase = getWritableScratchBase();
+      const workDir = fs.mkdtempSync(path.join(scratchBase, 'ait-nohup-'));
+      const logPath = path.join(workDir, 'bg.log');
+      const script = [
+        ...buildPosixBootstrapChunks(NONCE, 120, 36),
+        '[ "$_ab" = 0 ] && __ait_emit_d',
+        `__ait_c; cd "${workDir}"; nohup sh -c 'sleep 0.2; echo NOHUP_REDIR_OK' > "${logPath}" 2>&1 < /dev/null & __ait_emit_d`,
+        `__ait_c; nohup sh -c 'sleep 0.1; echo NOHUP_DEFAULT_OK' & __ait_emit_d`,
+        `__ait_c; sleep 0.6; cat "${logPath}"; echo NOHUP_POST_OK; __ait_emit_d`,
+        'exit 0',
+      ].join('\n') + '\n';
+      try {
+        const res = spawnSync(bashForNohup, ['--norc', '--noprofile'], {
+          input: script,
+          encoding: 'utf8',
+          timeout: 10000,
+          env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' },
+        });
+        if (res.error) throw res.error;
+        assert.equal(res.status, 0, `nohup test exited ${res.status}: ${res.stderr}`);
+        const frames = extractFrames(res.stdout, NONCE);
+        assert.equal(frames.ready.length, 1, 'Missing READY frame in nohup test');
+        assert.deepEqual(
+          frames.dones.map((d) => d.exitCode),
+          [0, 0, 0],
+          `Unexpected nohup D exit codes: ${JSON.stringify(frames.dones)}`
+        );
+        assert.ok(res.stdout.includes('NOHUP_REDIR_OK'), `Missing NOHUP_REDIR_OK output:\n${res.stdout}`);
+        assert.ok(res.stdout.includes('NOHUP_POST_OK'), `Missing NOHUP_POST_OK output:\n${res.stdout}`);
+      } finally {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
+    });
   }
 }
 
