@@ -1259,6 +1259,41 @@ pub fn check_ssh_session_alive(session_id: &str) -> bool {
     }
 }
 
+/// Deterministically terminates every persistent SSH child process and removes any temporary
+/// `SSH_ASKPASS` credential directories on application exit.
+pub fn close_all_ssh_sessions() {
+    let drained: Vec<Arc<Mutex<PersistentSshShell>>> = {
+        let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_mut()
+            .map(|map| map.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default()
+    };
+    for shell_arc in drained {
+        let mut shell = shell_arc.lock().unwrap_or_else(|e| e.into_inner());
+        shell.alive = false;
+        kill_pid_tree(shell.child_pid);
+        let _ = shell.child.kill();
+        if let Some(p) = shell.askpass_file.take() {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    if let Ok(mut guard) = SSH_SWITCH_SESSION_IDS.lock() {
+        if let Some(set) = guard.as_mut() {
+            set.clear();
+        }
+    }
+    if let Ok(mut guard) = RECONNECTING_SSH_SESSIONS.lock() {
+        if let Some(set) = guard.as_mut() {
+            set.clear();
+        }
+    }
+}
+
 /// Pre-warms persistent SSH command channel in background
 pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
     let session_id = sess.id.clone();

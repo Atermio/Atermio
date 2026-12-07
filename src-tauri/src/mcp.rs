@@ -72,6 +72,12 @@ fn stdio_pool() -> &'static Mutex<HashMap<String, Arc<Mutex<PersistentStdioClien
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Terminates and reaps all pooled external `stdio` MCP server child processes on application exit.
+pub fn close_all_stdio_clients() {
+    let mut pool = stdio_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.clear();
+}
+
 fn build_server_pool_key(server: &McpServerConfig) -> String {
     let mut env_pairs: Vec<String> = server
         .env
@@ -716,6 +722,21 @@ impl InboundMcpServerManager {
             true
         } else {
             false
+        }
+    }
+
+    /// Signals the local Inbound MCP HTTP server to shut down and unblocks any pending approval waiters.
+    pub fn stop(&self) {
+        {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = rt.shutdown_tx.take() {
+                let _ = tx.send(true);
+            }
+            rt.running = false;
+        }
+        let mut waiters = self.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, tx) in waiters.drain() {
+            let _ = tx.send(false);
         }
     }
 

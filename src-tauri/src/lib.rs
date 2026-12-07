@@ -1013,8 +1013,29 @@ fn cleanup_all_runtime_processes(app: &tauri::AppHandle) {
     if let Some(pty_mgr) = app.try_state::<PtyManager>() {
         pty_mgr.close_all();
     }
+    if let Some(dev_mgr) = app.try_state::<DeviceSessionManager>() {
+        dev_mgr.close_all();
+    }
+    if let Some(ser_mgr) = app.try_state::<RawSerialManager>() {
+        ser_mgr.close_all();
+    }
+    if let Some(gfx_mgr) = app.try_state::<GraphicalSessionManager>() {
+        gfx_mgr.close_all();
+    }
+    if let Some(x11_mgr) = app.try_state::<X11ServerManager>() {
+        x11_mgr.stop();
+    }
+    if let Some(rec_mgr) = app.try_state::<recorder::SessionRecorderManager>() {
+        rec_mgr.stop_all();
+    }
+    if let Some(mcp_mgr) = app.try_state::<mcp::InboundMcpServerManager>() {
+        mcp_mgr.stop();
+    }
+    mcp::close_all_stdio_clients();
+    remote::close_all_ssh_sessions();
     sftp_client::close_all_channels();
     remote::stop_all_session_monitors();
+    pty::cleanup_stale_auth_dirs();
 }
 
 #[tauri::command]

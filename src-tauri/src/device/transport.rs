@@ -757,4 +757,13 @@ impl RawSerialManager {
             }
         }
     }
+
+    /// Closes all active raw serial COM/TTY handles cleanly on application exit.
+    pub fn close_all(&self) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, handle) in guard.drain() {
+            handle.alive.store(false, Ordering::SeqCst);
+            let _ = handle.tx.send(SerialIoCmd::Close);
+        }
+    }
 }

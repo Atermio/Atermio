@@ -1978,7 +1978,95 @@ mod vt100_differential_tests {
                 vt100_viewport_rows(&ref_parser, 40)
             );
         }
+
+        #[test]
+        fn vt_grid_and_vt100_agree_on_csi_cursor_motion_erase_and_overwrite(
+            ops in prop::collection::vec(
+                prop_oneof![
+                    "[a-zA-Z0-9_]{1,12}",
+                    Just("\r\n".to_string()),
+                    Just("\r".to_string()),
+                    Just("\x1b[K".to_string()),
+                    Just("\x1b[2D".to_string()),
+                    Just("\x1b[2C".to_string()),
+                    Just("\x1b[1A".to_string()),
+                    Just("\x1b[1B".to_string()),
+                    Just("\x1b[1;1H".to_string()),
+                    Just("\x1b[3;5H".to_string()),
+                    Just("\x1b[1;33mWARN\x1b[0m".to_string()),
+                    Just("\u{6d4b}\u{8bd5}".to_string()),
+                ],
+                1..32
+            )
+        ) {
+            let mut grid = VtGrid::new(40, 12);
+            let rows_nz = NonZeroU16::new(12).expect("non-zero");
+            let cols_nz = NonZeroU16::new(40).expect("non-zero");
+            let mut ref_parser = vt100::Parser::new(rows_nz, cols_nz, 0);
+            for op in &ops {
+                grid.feed(op);
+                ref_parser.process(op.as_bytes());
+            }
+            prop_assert_eq!(
+                trim_trailing_empty(grid.viewport_plain_rows()),
+                vt100_viewport_rows(&ref_parser, 40)
+            );
+            let (ref_r, ref_c) = ref_parser.screen().cursor_position();
+            prop_assert_eq!((grid.cursor_row, grid.cursor_col), (ref_r as usize, ref_c as usize));
+        }
     }
+}
+
+#[test]
+fn non_posix_raw_shell_detection_and_switch_timeout_policy_avoid_false_switch_routing() {
+    use super::protocol::{
+        detect_non_posix_raw_shell, should_fallback_to_switch_on_handshake_timeout,
+    };
+    // Pre-injection: Windows OpenSSH cmd.exe & PowerShell degrade cleanly to raw transparent terminal
+    assert_eq!(
+        detect_non_posix_raw_shell("Microsoft Windows [Version 10.0.22631]\r\nC:\\Users\\admin>", false),
+        Some("Windows Command Prompt")
+    );
+    assert_eq!(
+        detect_non_posix_raw_shell("Windows PowerShell\r\nPS C:\\Users\\admin> ", false),
+        Some("Windows PowerShell")
+    );
+
+    // Post-injection: tcsh/csh, missing base64, and rbash fast-degrade instead of stalling 12s
+    assert_eq!(
+        detect_non_posix_raw_shell("Bad : modifier in $ (/).\nfreebsd% ", true),
+        Some("C Shell (csh/tcsh)")
+    );
+    assert_eq!(
+        detect_non_posix_raw_shell("sh: base64: command not found\n/ # ", true),
+        Some("POSIX Shell (No base64)")
+    );
+    assert_eq!(
+        detect_non_posix_raw_shell("-rbash: /tmp/.ait_r: restricted: cannot specify `/' in command names", true),
+        Some("Restricted Shell")
+    );
+
+    // Real network switches MUST NEVER match raw shell detection, and DO match switch fallback
+    assert_eq!(
+        detect_non_posix_raw_shell("New H3C Technologies\n<BL3F-JG10-10.0.0.27>", false),
+        None
+    );
+    assert!(should_fallback_to_switch_on_handshake_timeout("New H3C Technologies\n<BL3F-JG10-10.0.0.27>"));
+    assert!(should_fallback_to_switch_on_handshake_timeout("Cisco IOS\nCoreRouter#"));
+    assert!(should_fallback_to_switch_on_handshake_timeout("Switch>"));
+
+    // Non-POSIX Unix/Windows hosts MUST NOT fall back to switch engine on handshake timeout
+    assert!(!should_fallback_to_switch_on_handshake_timeout("Welcome to FreeBSD!\nadmin@bsd-box:~ % "));
+    assert!(!should_fallback_to_switch_on_handshake_timeout("C:\\Users\\admin>"));
+    assert!(!should_fallback_to_switch_on_handshake_timeout("sh: base64: not found\n/ # "));
+
+    // Idempotent shutdown cleanup guards never panic on empty pools
+    crate::remote::close_all_ssh_sessions();
+    crate::mcp::close_all_stdio_clients();
+    crate::graphical::GraphicalSessionManager::new().close_all();
+    crate::device::transport::RawSerialManager::new().close_all();
+    crate::recorder::SessionRecorderManager::new().stop_all();
+    crate::mcp::InboundMcpServerManager::new().stop();
 }
 
 #[test]

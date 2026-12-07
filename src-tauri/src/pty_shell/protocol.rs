@@ -1083,6 +1083,135 @@ pub fn looks_like_non_posix_bootstrap_error(text: &str) -> Option<ShellKind> {
     None
 }
 
+/// Detects non-POSIX remote shells (`csh`/`tcsh`, Windows OpenSSH `cmd.exe`, remote Windows
+/// PowerShell, minimal POSIX shells lacking `base64`, restricted shells `rbash`/`rksh`, or
+/// `fish`/`nushell` without OSC 133) that cannot run our POSIX Smart Block hook and should
+/// degrade cleanly into a live same-PTY transparent terminal (`NativeCanvas`) instead of waiting
+/// for the handshake timeout or being misclassified as a network switch.
+pub fn detect_non_posix_raw_shell(text: &str, injected: bool) -> Option<&'static str> {
+    if text.trim().is_empty() || looks_like_network_switch_banner(text) {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let last_non_empty = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+
+    // 1. Windows OpenSSH default `cmd.exe` shell (detectable pre- and post-injection)
+    let is_windows_cmd_prompt = {
+        let bytes = last_non_empty.as_bytes();
+        bytes.len() >= 4
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+            && last_non_empty.ends_with('>')
+            && !last_non_empty.starts_with("PS ")
+    };
+    if lower.contains("microsoft windows [version ")
+        || is_windows_cmd_prompt
+        || (injected
+            && (lower.contains("'stty' is not recognized")
+                || lower.contains("is not recognized as an internal or external command")
+                || text.contains("不是内部或外部命令")))
+    {
+        return Some("Windows Command Prompt");
+    }
+
+    // 2. Remote Windows PowerShell over OpenSSH (detectable pre- and post-injection)
+    let is_remote_ps_prompt = last_non_empty.starts_with("PS ")
+        && last_non_empty.ends_with('>')
+        && last_non_empty.contains('\\')
+        && last_non_empty.len() <= 160;
+    if lower.contains("windows powershell")
+        || lower.contains("powershell 7.")
+        || is_remote_ps_prompt
+    {
+        return Some("Windows PowerShell");
+    }
+
+    if !injected {
+        return None;
+    }
+
+    // 3. `csh` / `tcsh` syntax errors triggered by POSIX `eval "$(...)"` bootstrap
+    if lower.contains("bad : modifier")
+        || lower.contains("illegal variable name")
+        || lower.contains("variable name must contain alphanumeric")
+        || lower.contains("unmatched \".")
+        || lower.contains("missing }.")
+        || lower.contains("tcsh:")
+        || lower.contains("csh:")
+    {
+        return Some("C Shell (csh/tcsh)");
+    }
+
+    // 4. Restricted shells (`rbash`, `rksh`, `rsh`)
+    if lower.contains("restricted: cannot")
+        || lower.contains("-rbash:")
+        || lower.contains("rbash:")
+        || lower.contains("restricted shell")
+    {
+        return Some("Restricted Shell");
+    }
+
+    // 5. Minimal POSIX container/appliance without `base64` (bootstrap `eval ""` finishes as no-op)
+    if lower.contains("base64: command not found")
+        || lower.contains("base64: not found")
+        || lower.contains("base64: inaccessible or not found")
+        || text.contains("base64: 找不到命令")
+        || text.contains("base64: 未找到命令")
+    {
+        return Some("POSIX Shell (No base64)");
+    }
+
+    // 6. `fish` / `nushell` that do not emit native OSC 133
+    if let Some(kind) = looks_like_non_posix_bootstrap_error(text)
+        .or_else(|| detect_explicit_osc133_shell_banner(text))
+    {
+        return Some(match kind {
+            ShellKind::Fish => "Fish Shell",
+            ShellKind::Nushell => "Nushell",
+            _ => "Non-POSIX Shell",
+        });
+    }
+
+    None
+}
+
+/// Decides on SSH handshake timeout whether an alive remote PTY should be handed off to the
+/// dedicated Network Switch engine (`true`) or preserved as a live transparent `NativeCanvas`
+/// terminal (`false`). Prevents non-POSIX Linux/BSD/Windows shells from being misclassified as
+/// network switches when POSIX hook injection fails or times out.
+pub fn should_fallback_to_switch_on_handshake_timeout(pre_ready_plain: &str) -> bool {
+    if looks_like_network_switch_banner(pre_ready_plain) {
+        return true;
+    }
+    if let Some(last) = pre_ready_plain.lines().rev().find(|l| !l.trim().is_empty()) {
+        let t = last.trim();
+        if !t.is_empty()
+            && t.len() <= 48
+            && !t.contains('@')
+            && !t.contains('/')
+            && !t.contains('\\')
+            && !t.contains(' ')
+            && (t.ends_with('>') || t.ends_with('#'))
+        {
+            let stem = &t[..t.len() - 1];
+            if stem.len() >= 2
+                && stem.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '(' | ')')
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `Some(ShellKind)` when a user command launches an interactive shell known to emit
 /// native `OSC 133` sequences (`fish`, `nu`/`nushell`, `elvish`, `xonsh`, optionally wrapped in
 /// `sudo` or container `exec -it`), or bare fallback `ssh`, so a nested `OSC 133` Smart Block
@@ -1549,7 +1678,7 @@ pub fn classify_and_rewrite_command(
                 return LauncherPlan::HookedNested {
                     rewritten,
                     inner_nonce: inner_nonce.to_string(),
-                    allow_raw_fallback: false,
+                    allow_raw_fallback: true,
                 };
             }
             return LauncherPlan::Normal;
@@ -1579,7 +1708,7 @@ pub fn classify_and_rewrite_command(
                 return LauncherPlan::HookedNested {
                     rewritten,
                     inner_nonce: inner_nonce.to_string(),
-                    allow_raw_fallback: false,
+                    allow_raw_fallback: true,
                 };
             }
         }

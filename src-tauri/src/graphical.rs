@@ -1251,6 +1251,29 @@ impl GraphicalSessionManager {
         self.stop_ws_bridge(session_id);
     }
 
+    /// Closes every active VNC client, external RDP/SPICE launcher (including its SSH jump tunnel,
+    /// temporary `.rdp`/`.vv` files, and Windows `cmdkey` entry), and WebSocket TCP bridge on exit.
+    pub fn close_all(&self) {
+        {
+            let mut vnc = self.vnc_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, handle) in vnc.drain() {
+                handle.alive.store(false, Ordering::SeqCst);
+                let _ = handle.cmd_tx.send(VncClientCmd::Disconnect);
+            }
+        }
+        {
+            let mut ext = self.external_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            ext.clear();
+        }
+        {
+            let mut ws = self.ws_bridges.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, bridge) in ws.drain() {
+                bridge.alive.store(false, Ordering::SeqCst);
+                bridge.task.abort();
+            }
+        }
+    }
+
     pub fn stop_ws_bridge(&self, session_id: &str) {
         let mut guard = self.ws_bridges.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = guard.remove(session_id) {

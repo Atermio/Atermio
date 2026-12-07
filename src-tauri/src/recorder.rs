@@ -471,6 +471,17 @@ impl SessionRecorderManager {
         }
     }
 
+    /// Flushes and cleanly closes every active asciicast / rrweb recording on application exit.
+    pub fn stop_all(&self) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut rec) in guard.drain() {
+            let _ = rec.writer.flush();
+            if let Some(ref mut rw) = rec.rrweb_writer {
+                let _ = rw.flush();
+            }
+        }
+    }
+
     pub fn status(&self, session_id: &str) -> RecordingStatus {
         let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = guard.get(session_id) {

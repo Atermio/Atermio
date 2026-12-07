@@ -322,6 +322,17 @@ impl DeviceSessionManager {
         }
     }
 
+    /// Closes all active Telnet/Serial managed device sessions cleanly on application exit.
+    pub fn close_all(&self) {
+        let all_ids: Vec<String> = {
+            let guard = GLOBAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.keys().cloned().collect()
+        };
+        for id in all_ids {
+            self.close_session(&id);
+        }
+    }
+
     /// Establishes or retrieves a Telnet session using the DeviceSession actor.
     pub async fn connect_telnet(
         &self,

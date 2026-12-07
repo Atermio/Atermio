@@ -10,9 +10,10 @@ use super::bootstrap::{build_posix_bootstrap_line, build_powershell_bootstrap};
 use super::command_builder::build_unified_ssh_args_and_envs;
 use super::output_clean::build_clean_output;
 use super::protocol::{
-    detect_explicit_osc133_shell_banner, looks_like_interactive_login_menu,
-    looks_like_network_switch_banner, looks_like_non_posix_bootstrap_error,
-    looks_like_ssh_auth_error, looks_like_strict_posix_prompt,
+    detect_explicit_osc133_shell_banner, detect_non_posix_raw_shell,
+    looks_like_interactive_login_menu, looks_like_network_switch_banner,
+    looks_like_non_posix_bootstrap_error, looks_like_ssh_auth_error,
+    looks_like_strict_posix_prompt, should_fallback_to_switch_on_handshake_timeout,
 };
 use super::types::{next_canvas_epoch, ShellKind, UnifiedAltScreenEvent, UnifiedSessionInfo};
 use super::{emit_unified_state_frame, UnifiedPtyManager};
@@ -278,6 +279,32 @@ impl UnifiedPtyManager {
                     }
                 }
 
+                // Fast transparent fallback for non-POSIX shells that do NOT emit OSC 133
+                // (`csh`/`tcsh`, `rbash`, minimal shells lacking `base64`, Windows `cmd.exe`/PS):
+                // keep the live SSH PTY open in `NativeCanvas` right away instead of stalling 12s
+                // or misclassifying the remote shell as a network switch!
+                if injected && !rt.saw_native_osc133_prompt {
+                    if let Some(os_label) = detect_non_posix_raw_shell(&rt.pre_ready_plain, true) {
+                        let settled_err = quiet_since
+                            .map(|t| t.elapsed() >= Duration::from_millis(180))
+                            .unwrap_or(false);
+                        if settled_err {
+                            let host_str = sess_cfg.host.clone().unwrap_or_default();
+                            let user_str = sess_cfg.user.clone().unwrap_or_default();
+                            return Ok(Self::promote_locked_ssh_to_native_canvas(
+                                &app,
+                                rt,
+                                &session_id,
+                                host_str,
+                                user_str,
+                                os_label,
+                                false,
+                                false,
+                            ));
+                        }
+                    }
+                }
+
                 if !injected && cur_len > 0 {
                     if looks_like_network_switch_banner(&rt.pre_ready_plain) {
                         rt.detected_switch = true;
@@ -286,6 +313,28 @@ impl UnifiedPtyManager {
                     if let Some(auth_err) = looks_like_ssh_auth_error(&rt.pre_ready_plain) {
                         rt.boot_error = Some(auth_err);
                         break;
+                    }
+                    // Pre-injection detection of Windows OpenSSH (`cmd.exe` / PowerShell): skip
+                    // POSIX bootstrap completely (zero syntax error noise) and open transparent
+                    // live `NativeCanvas` directly on the same SSH PTY.
+                    if let Some(raw_os_label) = detect_non_posix_raw_shell(&rt.pre_ready_plain, false) {
+                        let settled_raw = quiet_since
+                            .map(|t| t.elapsed() >= Duration::from_millis(160))
+                            .unwrap_or(false);
+                        if settled_raw {
+                            let host_str = sess_cfg.host.clone().unwrap_or_default();
+                            let user_str = sess_cfg.user.clone().unwrap_or_default();
+                            return Ok(Self::promote_locked_ssh_to_native_canvas(
+                                &app,
+                                rt,
+                                &session_id,
+                                host_str,
+                                user_str,
+                                raw_os_label,
+                                false,
+                                false,
+                            ));
+                        }
                     }
                     // Explicit `fish` / `nushell` greeting WITH active native OSC 133 signals:
                     // skip POSIX bootstrap entirely and enter Smart Block Stream cleanly!
@@ -345,70 +394,18 @@ impl UnifiedPtyManager {
                             // same-PTY `NativeCanvas` (NEVER type the POSIX bootstrap into a menu
                             // with `*)Exit`!). The user can interact with the menu natively and
                             // optionally click "Enable Smart Blocks" once at a POSIX shell prompt.
-                            let nonces = rt.all_nonces();
-                            let lines = rt.vt.extract_logical_lines_since(0);
-                            let (clean, _) = build_clean_output(&lines, &nonces, false);
-                            let mut seed = clean.replace('\n', "\r\n");
-                            let cur_plain = rt.vt.current_cursor_line_plain();
-                            let trailing_spaces = cur_plain
-                                .len()
-                                .saturating_sub(cur_plain.trim_end_matches(' ').len());
-                            if trailing_spaces > 0 && !cur_plain.trim().is_empty() {
-                                for _ in 0..trailing_spaces {
-                                    seed.push(' ');
-                                }
-                            }
                             let host_str = sess_cfg.host.clone().unwrap_or_default();
                             let user_str = sess_cfg.user.clone().unwrap_or_default();
-                            rt.hostname = host_str.clone();
-                            rt.user = user_str.clone();
-                            rt.os_name = "Interactive Login SSH".to_string();
-                            if let Some(root) = rt.shell_stack.first_mut() {
-                                root.hostname = host_str.clone();
-                                root.user = user_str.clone();
-                                root.os_name = "Interactive Login SSH".to_string();
-                            }
-                            rt.in_native_canvas = true;
-                            rt.canvas_epoch = next_canvas_epoch();
-                            rt.root_hook_pending = true;
-                            rt.auto_hook_after_menu = prefer_block_stream_after_menu;
-                            rt.login_menu_submitted = false;
-                            rt.active_cmd.used_interactive_canvas = true;
-                            rt.active_cmd.promoted_repl = true;
-                            rt.alt_screen_buf = seed.clone();
-                            rt.alt_screen_seq = if seed.is_empty() { 0 } else { 1 };
-                            let info = UnifiedSessionInfo {
-                                session_id: session_id.clone(),
-                                cwd: "~".into(),
-                                hostname: host_str,
-                                user: user_str,
-                                os_name: "Interactive Login SSH".into(),
-                                os_kernel: String::new(),
-                                welcome_banner: String::new(),
-                                shell_kind: "bash".into(),
-                                is_switch: false,
-                                prompt: String::new(),
-                            };
-                            rt.ready_info = Some(info.clone());
-                            let epoch = rt.canvas_epoch;
-                            let state_ev = rt.state_snapshot(&session_id);
-                            drop(rt);
-                            emit_unified_state_frame(
+                            return Ok(Self::promote_locked_ssh_to_native_canvas(
                                 &app,
+                                rt,
                                 &session_id,
-                                Some(state_ev),
-                                vec![UnifiedAltScreenEvent {
-                                    session_id: session_id.clone(),
-                                    active: true,
-                                    mode: "native".to_string(),
-                                    allow_hook_inject: true,
-                                    is_fullscreen_tui: false,
-                                    canvas_epoch: epoch,
-                                    initial_data: if seed.is_empty() { None } else { Some(seed) },
-                                }],
-                                None,
-                            );
-                            return Ok(info);
+                                host_str,
+                                user_str,
+                                "Interactive Login SSH",
+                                true,
+                                prefer_block_stream_after_menu,
+                            ));
                         }
                         injected = true;
                         injected_at = Some(Instant::now());
@@ -487,22 +484,121 @@ impl UnifiedPtyManager {
                 self.close_session(&session_id);
                 return Err(err);
             }
+
+            // Deadline reached while remote PTY is still alive: only hand off to the independent
+            // Network Switch engine when the banner/prompt genuinely looks like a network appliance.
+            // Otherwise keep the authenticated SSH PTY alive in transparent `NativeCanvas` mode so
+            // exotic non-POSIX shells never lose their session or get misclassified as switches.
+            if !should_fallback_to_switch_on_handshake_timeout(&rt.pre_ready_plain) {
+                let os_label = detect_non_posix_raw_shell(&rt.pre_ready_plain, injected)
+                    .unwrap_or("Non-POSIX Shell (Native)");
+                let host_str = sess_cfg.host.clone().unwrap_or_default();
+                let user_str = sess_cfg.user.clone().unwrap_or_default();
+                return Ok(Self::promote_locked_ssh_to_native_canvas(
+                    &app,
+                    rt,
+                    &session_id,
+                    host_str,
+                    user_str,
+                    os_label,
+                    true,
+                    false,
+                ));
+            }
         }
 
-        // If the remote host connected cleanly without auth failure, yet didn't respond to POSIX hook
-        // (e.g. non-POSIX appliance / custom menu CLI), fall back cleanly to the independent device/legacy engine.
+        // Genuine network switch / appliance prompt that did not respond to POSIX hook:
+        // hand off cleanly to the independent Switch/Device engine.
         self.close_session(&session_id);
         Ok(UnifiedSessionInfo {
             session_id,
             cwd: "~".into(),
             hostname: sess_cfg.host.unwrap_or_default(),
             user: sess_cfg.user.unwrap_or_default(),
-            os_name: "Non-POSIX Remote CLI".into(),
+            os_name: "Network Switch CLI".into(),
             os_kernel: String::new(),
             welcome_banner: String::new(),
             shell_kind: "switch".into(),
             is_switch: true,
             prompt: String::new(),
         })
+    }
+
+    /// Promotes an already-authenticated, locked SSH `UnifiedRuntime` directly into a live
+    /// same-PTY `NativeCanvas` (`xterm.js`) session, preserving the already-rendered banner/prompt
+    /// without killing the SSH connection or misclassifying non-POSIX shells as network switches.
+    #[allow(clippy::too_many_arguments)]
+    fn promote_locked_ssh_to_native_canvas(
+        app: &AppHandle,
+        mut rt: std::sync::MutexGuard<'_, super::core_state::SessionRuntime>,
+        session_id: &str,
+        host_str: String,
+        user_str: String,
+        os_label: &str,
+        allow_hook_inject: bool,
+        auto_hook_after_menu: bool,
+    ) -> UnifiedSessionInfo {
+        let nonces = rt.all_nonces();
+        let lines = rt.vt.extract_logical_lines_since(0);
+        let (clean, _) = build_clean_output(&lines, &nonces, false);
+        let mut seed = clean.replace('\n', "\r\n");
+        let cur_plain = rt.vt.current_cursor_line_plain();
+        let trailing_spaces = cur_plain
+            .len()
+            .saturating_sub(cur_plain.trim_end_matches(' ').len());
+        if trailing_spaces > 0 && !cur_plain.trim().is_empty() {
+            for _ in 0..trailing_spaces {
+                seed.push(' ');
+            }
+        }
+        rt.hostname = host_str.clone();
+        rt.user = user_str.clone();
+        rt.os_name = os_label.to_string();
+        if let Some(root) = rt.shell_stack.first_mut() {
+            root.hostname = host_str.clone();
+            root.user = user_str.clone();
+            root.os_name = os_label.to_string();
+        }
+        rt.in_native_canvas = true;
+        rt.canvas_epoch = next_canvas_epoch();
+        rt.root_hook_pending = allow_hook_inject;
+        rt.auto_hook_after_menu = auto_hook_after_menu;
+        rt.login_menu_submitted = false;
+        rt.active_cmd.used_interactive_canvas = true;
+        rt.active_cmd.promoted_repl = true;
+        rt.alt_screen_buf = seed.clone();
+        rt.alt_screen_seq = if seed.is_empty() { 0 } else { 1 };
+        let info = UnifiedSessionInfo {
+            session_id: session_id.to_string(),
+            cwd: "~".into(),
+            hostname: host_str,
+            user: user_str,
+            os_name: os_label.to_string(),
+            os_kernel: String::new(),
+            welcome_banner: String::new(),
+            shell_kind: "bash".into(),
+            is_switch: false,
+            prompt: String::new(),
+        };
+        rt.ready_info = Some(info.clone());
+        let epoch = rt.canvas_epoch;
+        let state_ev = rt.state_snapshot(session_id);
+        drop(rt);
+        emit_unified_state_frame(
+            app,
+            session_id,
+            Some(state_ev),
+            vec![UnifiedAltScreenEvent {
+                session_id: session_id.to_string(),
+                active: true,
+                mode: "native".to_string(),
+                allow_hook_inject,
+                is_fullscreen_tui: false,
+                canvas_epoch: epoch,
+                initial_data: if seed.is_empty() { None } else { Some(seed) },
+            }],
+            None,
+        );
+        info
     }
 }
