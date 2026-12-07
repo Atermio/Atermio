@@ -24,6 +24,7 @@ import {
   Session,
 } from '../types';
 import { useI18n } from '../utils/i18n';
+import { Z_LAYER } from '../utils/zIndex';
 import { getApprovalMode, isAutoApprovedUnderRule } from '../utils/aiEcosystem';
 
 interface DeployRunnerDrawerProps {
@@ -293,7 +294,7 @@ export const DeployRunnerDrawer: React.FC<DeployRunnerDrawerProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-end bg-black/70 backdrop-blur-sm">
+    <div className={`fixed inset-0 ${Z_LAYER.POPOVER} flex items-center justify-end bg-black/70 backdrop-blur-sm`}>
       <div className="w-full max-w-2xl h-full bg-[#0c1220] border-l border-slate-800 shadow-2xl flex flex-col overflow-hidden text-slate-100">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60">

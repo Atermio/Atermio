@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { FileText, X, Download, ZoomIn, Check } from 'lucide-react';
 import { AiAttachment } from '../types';
 import { useI18n } from '../utils/i18n';
+import { Z_LAYER } from '../utils/zIndex';
 import { reportNonFatalError } from '../utils/errorHandling';
 
 interface AttachmentChipProps {
@@ -59,7 +60,7 @@ export const ImageLightboxModal: React.FC<{
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[130] flex flex-col items-center justify-center bg-black/80 backdrop-blur-md p-6 animate-in fade-in"
+      className={`fixed inset-0 ${Z_LAYER.TOAST} flex flex-col items-center justify-center bg-black/80 backdrop-blur-md p-6 animate-in fade-in`}
       onClick={onClose}
     >
       <div
@@ -203,7 +204,7 @@ export const AttachmentChip: React.FC<AttachmentChipProps> = ({
         !lightboxOpen &&
         createPortal(
           <div
-            className="fixed z-[120] pointer-events-none w-[340px] rounded-xl bg-[#0c1220]/98 border border-slate-700/90 shadow-2xl p-2 space-y-1.5 backdrop-blur-md"
+            className={`fixed ${Z_LAYER.POPOVER} pointer-events-none w-[340px] rounded-xl bg-[#0c1220]/98 border border-slate-700/90 shadow-2xl p-2 space-y-1.5 backdrop-blur-md`}
             style={{
               left: `${hoverPos.left}px`,
               top: `${hoverPos.top}px`,

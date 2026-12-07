@@ -7402,6 +7402,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       >
         <StreamVisibleBlockList
           blocks={blocks}
+          scrollContainerRef={scrollContainerRef}
           visibleBlockWindow={visibleBlockWindow}
           lastBlockIndices={lastBlockIndices}
           session={session}

@@ -3,6 +3,7 @@ import { Bot, ChevronDown, ChevronRight, History } from 'lucide-react';
 import type { AiConfig, ApprovalMode, Session, StreamBlock } from '../types';
 import type { CommandFixSuggestion } from '../utils/commandCorrector';
 import { BLOCK_WINDOW_STEP } from '../utils/blockWindow';
+import { useVirtualBlockWindow } from '../hooks/useVirtualBlockWindow';
 import { highlightReplStatement, highlightShellCommand } from '../utils/codeHighlighter';
 import { stripTrailingDuplicatePromptLine } from '../utils/streamHelpers';
 import { isCommandNotFoundOutput } from '../utils/streamExecutionHelpers';
@@ -19,6 +20,7 @@ import { TerminalFlowBlock } from './TerminalFlowBlock';
 
 export interface StreamVisibleBlockListProps {
   blocks: StreamBlock[];
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   visibleBlockWindow: { startIdx: number; hiddenCount: number };
   lastBlockIndices: {
     lastReviewIndex: number;
@@ -74,6 +76,7 @@ export interface StreamVisibleBlockListProps {
  */
 export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
   blocks,
+  scrollContainerRef,
   visibleBlockWindow,
   lastBlockIndices,
   session,
@@ -122,6 +125,15 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
   const { lastReviewIndex, lastApprovalIndex, lastPromptIndex } = lastBlockIndices;
   const visibleSlice =
     visibleBlockWindow.startIdx > 0 ? blocks.slice(visibleBlockWindow.startIdx) : blocks;
+  const { range: virtualRange, measureBlockRef } = useVirtualBlockWindow(
+    visibleSlice,
+    scrollContainerRef,
+    collapsedOutputBlocks
+  );
+  const renderedSlice = virtualRange.virtualized
+    ? visibleSlice.slice(virtualRange.renderStart, virtualRange.renderEnd)
+    : visibleSlice;
+  const sliceBaseIdx = visibleBlockWindow.startIdx + virtualRange.renderStart;
 
   return (
     <>
@@ -175,8 +187,19 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
         </div>
       )}
 
-      {visibleSlice.map((block, localIdx) => {
-        const idx = visibleBlockWindow.startIdx + localIdx;
+      {virtualRange.virtualized && virtualRange.topSpacerPx > 0 && (
+        <div
+          data-virtual-spacer="top"
+          aria-hidden="true"
+          style={{ height: `${virtualRange.topSpacerPx}px` }}
+        />
+      )}
+
+      {renderedSlice.map((block, localIdx) => {
+        const idx = sliceBaseIdx + localIdx;
+        const bindHeightRef = virtualRange.virtualized
+          ? (node: HTMLDivElement | null) => measureBlockRef(block.id, node)
+          : undefined;
         if (!block || !block.data) return null;
         if (!showAiProcess && (block.type === 'ai_approval' || block.type === 'ai_review')) {
           return null;
@@ -206,6 +229,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
           return (
             <div
               key={block.id}
+              ref={bindHeightRef}
               className={`group/promptline relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all ${
                 block.data.replStatement ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
               }`}
@@ -265,7 +289,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
               : 'pending';
           const blockGoal = block.data.goal || '';
           return (
-            <div key={block.id} className="w-full my-1">
+            <div key={block.id} ref={bindHeightRef} className="w-full my-1">
               <AiApprovalBlock
                 id={block.id}
                 suggestion={block.data.suggestion}
@@ -346,6 +370,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
           return (
             <div
               key={block.id}
+              ref={bindHeightRef}
               className={`py-0.5 select-text ${
                 block.data.replStatement || block.data.replArchive
                   ? 'ml-3 pl-3 border-l-2 border-indigo-500/35'
@@ -471,7 +496,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
           const isLatestActiveReview = idx === lastReviewIndex && lastReviewIndex > lastPromptIndex;
           const reviewGoal = block.data.goal || '';
           return (
-            <div key={block.id} className="w-full my-1">
+            <div key={block.id} ref={bindHeightRef} className="w-full my-1">
               <AiReviewBlock
                 id={block.id}
                 review={block.data.review}
@@ -498,6 +523,14 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
 
         return null;
       })}
+
+      {virtualRange.virtualized && virtualRange.bottomSpacerPx > 0 && (
+        <div
+          data-virtual-spacer="bottom"
+          aria-hidden="true"
+          style={{ height: `${virtualRange.bottomSpacerPx}px` }}
+        />
+      )}
     </>
   );
 };

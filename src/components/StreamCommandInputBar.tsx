@@ -372,7 +372,7 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                   onTextChange(e.target.value);
                 }}
                 onKeyDown={onKeyDown}
-                className={`relative z-[1] w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 ${
+                className={`relative z-10 w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 ${
                   input === '' ? 'caret-transparent' : 'caret-cyan-400'
                 } selection:bg-cyan-900/60 resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all ${
                   isInputDisabled ? 'cursor-not-allowed opacity-50' : ''

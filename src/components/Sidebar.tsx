@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { Session, SessionGroup, SavedSession } from '../types';
+import { Z_LAYER } from '../utils/zIndex';
 import {
   Terminal,
   Server,
@@ -1205,12 +1206,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </div>
 
-      {/* Dedicated Context Menu (Portaled to document.body at z-[99999] so never occluded by split dividers) */}
+      {/* Dedicated Context Menu (Portaled to document.body at POPOVER layer so never occluded by split dividers) */}
       {contextMenu &&
         createPortal(
           <>
             <div
-              className="fixed inset-0 z-[99998] bg-black/10"
+              className={`fixed inset-0 ${Z_LAYER.MODAL} bg-black/10`}
               onClick={() => setContextMenu(null)}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -1218,7 +1219,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }}
             />
             <div
-              className="fixed z-[99999] min-w-[190px] bg-[#0c1220]/95 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl py-1.5 px-1 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100"
+              className={`fixed ${Z_LAYER.POPOVER} min-w-[190px] bg-[#0c1220]/95 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl py-1.5 px-1 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100`}
               style={{
                 left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 210)),
                 top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 290)),
@@ -1481,11 +1482,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           return createPortal(
             <>
               <div
-                className="fixed inset-0 z-[99998]"
+                className={`fixed inset-0 ${Z_LAYER.MODAL}`}
                 onClick={() => setColorPickerPopover(null)}
               />
               <div
-                className="fixed z-[99999] w-[206px] bg-[#0c1220]/95 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl p-2.5 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100"
+                className={`fixed ${Z_LAYER.POPOVER} w-[206px] bg-[#0c1220]/95 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl p-2.5 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100`}
                 style={{
                   left: Math.max(8, Math.min(colorPickerPopover.x, window.innerWidth - 220)),
                   top: Math.max(8, Math.min(colorPickerPopover.y, window.innerHeight - 130)),
@@ -1557,7 +1558,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {draggedSavedSession && (
         <div
           style={{ left: dragCursorPos.x + 12, top: dragCursorPos.y + 12 }}
-          className="fixed z-[99999] pointer-events-none px-2.5 py-1.5 rounded-lg bg-indigo-600/95 text-white text-xs shadow-2xl flex items-center gap-1.5 border border-indigo-400 select-none animate-in fade-in backdrop-blur-sm"
+          className={`fixed ${Z_LAYER.POPOVER} pointer-events-none px-2.5 py-1.5 rounded-lg bg-indigo-600/95 text-white text-xs shadow-2xl flex items-center gap-1.5 border border-indigo-400 select-none animate-in fade-in backdrop-blur-sm`}
         >
           <Folder className="w-3.5 h-3.5 text-indigo-200" />
           <span className="font-medium">{getSessionDisplayName(draggedSavedSession.name, draggedSavedSession.type)}</span>

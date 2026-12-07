@@ -10,6 +10,7 @@ import { UnifiedCommandBar } from './components/UnifiedCommandBar';
 import { PinnedSnippetsBar } from './components/PinnedSnippetsBar';
 import type { PaneContextSnapshot } from './components/AiCopilotDrawer';
 import { ignoreNonFatal, reportNonFatalError } from './utils/errorHandling';
+import { Z_LAYER } from './utils/zIndex';
 
 // Lazy-load secondary modals & drawers on first open to cut cold-start bundle parsing time
 const SessionManagerModal = lazy(() =>
@@ -175,15 +176,13 @@ export function App() {
   // Right-side AI Copilot Drawer & Side-by-Side Config File Diff Approval state
   const [isCopilotOpen, setIsCopilotOpen] = useState<boolean>(false);
   const [hasOpenedCopilot, setHasOpenedCopilot] = useState<boolean>(false);
-  const isCopilotOpenRef = useRef<boolean>(false);
-  isCopilotOpenRef.current = isCopilotOpen;
   useEffect(() => {
     if (isCopilotOpen) {
       setHasOpenedCopilot(true);
     }
   }, [isCopilotOpen]);
-  const [paneTextMap, setPaneTextMap] = useState<Record<string, string>>({});
   const paneTextMapRef = useRef<Record<string, string>>({});
+  const getPaneRecentText = useCallback((sessionId: string) => paneTextMapRef.current[sessionId] || '', []);
   const scheduleMcpSnapshotSyncRef = useRef<(() => void) | null>(null);
   const [mcpInboundApprovals, setMcpInboundApprovals] = useState<McpInboundApprovalRequest[]>([]);
   const [mcpBackgroundToasts, setMcpBackgroundToasts] = useState<
@@ -518,16 +517,9 @@ export function App() {
     };
   }, []);
 
-  // Flush latest cached pane snapshots into React state whenever AI Copilot Drawer opens
-  useEffect(() => {
-    if (isCopilotOpen) {
-      setPaneTextMap({ ...paneTextMapRef.current });
-    }
-  }, [isCopilotOpen]);
-
-  // Track per-pane terminal snapshots & Ctrl+Shift+A shortcut for AI Copilot Drawer
-  // Snapshots always write to paneTextMapRef (zero React re-renders when Copilot Drawer is closed)
-  // and only trigger state updates while the Copilot Drawer is open or debounced MCP sync when MCP is enabled.
+  // Track per-pane terminal snapshots & Ctrl+Shift+A shortcut for AI Copilot Drawer.
+  // Snapshots write exclusively to paneTextMapRef (ZERO root <App /> React re-renders even while
+  // AI Copilot Drawer is open) and trigger debounced MCP sync only when Inbound MCP is enabled.
   useEffect(() => {
     const onSnapshot = (e: Event) => {
       const detail = (e as CustomEvent).detail as { sessionId?: string; recentText?: string };
@@ -536,15 +528,6 @@ export function App() {
       const nextText = detail.recentText || '';
       if (paneTextMapRef.current[sid] === nextText) return;
       paneTextMapRef.current[sid] = nextText;
-      if (isCopilotOpenRef.current) {
-        setPaneTextMap((prev) => {
-          if (prev[sid] === nextText) return prev;
-          return {
-            ...prev,
-            [sid]: nextText,
-          };
-        });
-      }
       if (getInboundMcpConfig().enabled) {
         scheduleMcpSnapshotSyncRef.current?.();
       }
@@ -896,12 +879,12 @@ export function App() {
           sessionName: s.name,
           sessionType: s.type,
           host: s.host,
-          recentText: paneTextMap[s.id] || '',
+          recentText: '',
         });
       }
     }
     return snapshots;
-  }, [visibleSessionIds, activeSessions, paneTextMap]);
+  }, [visibleSessionIds, activeSessions]);
 
   // Split screen triggered from terminal context menu (supports 2-pane, independent 3-pane, and 4-pane splits)
   const handleDirectionalSplit = (fromSessionId: string, direction: 'right' | 'down' | 'left' | 'up') => {
@@ -1466,12 +1449,6 @@ export function App() {
   const handleCloseActiveSession = (id: string) => {
     // Prune closed pane snapshot cache to avoid unbounded memory growth
     delete paneTextMapRef.current[id];
-    setPaneTextMap((prev) => {
-      if (!(id in prev)) return prev;
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
 
     // Terminate background monitor child process and any embedded native RDP HWND for this session
     invoke('stop_session_monitor', { sessionId: id }).catch((err) => {
@@ -1523,10 +1500,6 @@ export function App() {
         delete paneTextMapRef.current[s.id];
         invoke('stop_session_monitor', { sessionId: s.id }).catch(ignoreNonFatal('App'));
       }
-    });
-    setPaneTextMap((prev) => {
-      if (Object.keys(prev).every((k) => k === keepId)) return prev;
-      return keepId in prev ? { [keepId]: prev[keepId] } : {};
     });
     const kept = activeSessions.filter((s) => s.id === keepId);
     if (kept.length > 0) {
@@ -3069,19 +3042,19 @@ export function App() {
             </div>
           </div>
 
-          {/* Open Sessions Overview Popover (Portaled to document.body at z-[99999]) */}
+          {/* Open Sessions Overview Popover (Portaled to document.body at POPOVER layer) */}
           {tabListPopover &&
             createPortal(
               <>
                 <div
-                  className="fixed inset-0 z-[99998]"
+                  className={`fixed inset-0 ${Z_LAYER.MODAL}`}
                   onClick={() => {
                     setTabListPopover(null);
                     setTabListFilter('');
                   }}
                 />
                 <div
-                  className="fixed z-[99999] w-[320px] max-w-[90vw] bg-[#0c1220]/96 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100"
+                  className={`fixed ${Z_LAYER.POPOVER} w-[320px] max-w-[90vw] bg-[#0c1220]/96 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100`}
                   style={{
                     left: Math.max(8, Math.min(tabListPopover.x, window.innerWidth - 332)),
                     top: Math.max(8, Math.min(tabListPopover.y, window.innerHeight - 360)),
@@ -3667,6 +3640,7 @@ export function App() {
               onClose={() => setIsCopilotOpen(false)}
               activeSession={activeSessions.find((s) => s.id === activeSessionId) || activeSessions[0] || null}
               visiblePaneSnapshots={visiblePaneSnapshots}
+              getPaneRecentText={getPaneRecentText}
               aiConfig={aiConfig}
               onUpdateAiConfig={handleSaveAiConfig}
               onExecuteInTerminal={(cmd) => {
@@ -4127,7 +4101,7 @@ export function App() {
       )}
       {/* Global Floating Inbound MCP Approval Gate & Background Session Activity Toasts */}
       {(mcpInboundApprovals.length > 0 || mcpBackgroundToasts.length > 0) && (
-        <div className="fixed bottom-4 right-4 z-[95] flex flex-col gap-2.5 w-[420px] max-w-[92vw]">
+        <div className={`fixed bottom-4 right-4 ${Z_LAYER.TOAST} flex flex-col gap-2.5 w-[420px] max-w-[92vw]`}>
           {mcpBackgroundToasts.map((toast) => (
             <div
               key={toast.id}

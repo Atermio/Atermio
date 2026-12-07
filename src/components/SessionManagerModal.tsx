@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Z_LAYER } from '../utils/zIndex';
 import {
   AppWindow,
   Check,
@@ -803,7 +804,7 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[45] bg-black/70 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-150"
+      className={`fixed inset-0 ${Z_LAYER.OVERLAY} bg-black/70 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-150`}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -1709,7 +1710,7 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
             style={{ top, left }}
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
-            className="fixed z-[48] w-52 p-2.5 bg-slate-900 border border-slate-700/80 rounded-xl shadow-2xl space-y-2 text-xs text-slate-200"
+            className={`fixed ${Z_LAYER.POPOVER} w-52 p-2.5 bg-slate-900 border border-slate-700/80 rounded-xl shadow-2xl space-y-2 text-xs text-slate-200`}
           >
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-medium text-slate-300 flex items-center gap-1.5">

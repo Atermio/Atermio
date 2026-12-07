@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { AlertTriangle, RefreshCw, Copy, Check, RotateCcw } from 'lucide-react';
 import { t } from '../utils/i18n';
 import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+import { Z_LAYER } from '../utils/zIndex';
 
 interface Props {
   children: ReactNode;
@@ -73,7 +74,7 @@ export class ErrorBoundary extends Component<Props, State> {
         <div
           className={
             isModalScope
-              ? 'fixed inset-0 z-50 bg-black/70 backdrop-blur-md p-4 text-slate-100 flex items-center justify-center font-mono select-text overflow-auto'
+              ? `fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-md p-4 text-slate-100 flex items-center justify-center font-mono select-text overflow-auto`
               : `w-full h-full ${
                   isIsolated ? 'p-4' : 'min-h-screen p-6'
                 } bg-[#0c1220] text-slate-100 flex items-center justify-center font-mono select-text overflow-auto`

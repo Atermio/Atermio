@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { Z_LAYER } from '../utils/zIndex';
 import {
   X,
   Store,
@@ -1162,7 +1163,7 @@ export const HubModal: React.FC<HubModalProps> = ({
       {/* Centered MCP Configuration & Permissions Overlay Modal */}
       {configuringMcp && (
         <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          className={`fixed inset-0 ${Z_LAYER.POPOVER} flex items-center justify-center bg-black/75 backdrop-blur-sm p-4`}
           onClick={(e) => {
             if (e.target === e.currentTarget) setConfiguringMcp(null);
           }}

@@ -7,6 +7,7 @@ import type { eventWithTime } from 'rrweb';
 import 'rrweb/dist/style.css';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { Z_LAYER } from '../utils/zIndex';
 import {
   Play,
   Pause,
@@ -807,7 +808,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
     <div
       className={
         isFullscreen
-          ? 'fixed inset-2 z-[70] rounded-2xl border border-slate-700/90 shadow-2xl flex flex-col overflow-hidden bg-[#060a14] rr-block'
+          ? `fixed inset-2 ${Z_LAYER.POPOVER} rounded-2xl border border-slate-700/90 shadow-2xl flex flex-col overflow-hidden bg-[#060a14] rr-block`
           : 'flex-1 flex flex-col min-h-0 overflow-hidden bg-[#060a14] rr-block'
       }
     >

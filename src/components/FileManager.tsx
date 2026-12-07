@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { Z_LAYER } from '../utils/zIndex';
 import {
   Folder,
   FolderOpen,
@@ -2662,14 +2663,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
         color: theme.terminal.foreground || '#e2e8f0',
       }}
     >
-      {/* Toast popup - Portal to body at bottom-8 right-6 with z-[99999] so never occludes header */}
+      {/* Toast popup - Portal to body at bottom-8 right-6 on TOAST layer so never occludes header */}
       {toast &&
         createPortal(
           (() => {
             const isToastError = /fail|失败|error/i.test(toast);
             return (
               <div
-                className={`fixed bottom-8 right-6 z-[99999] px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md border animate-fade-in flex items-center gap-2.5 text-xs font-medium ${
+                className={`fixed bottom-8 right-6 ${Z_LAYER.TOAST} px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md border animate-fade-in flex items-center gap-2.5 text-xs font-medium ${
                   isToastError
                     ? 'bg-[#0c1220]/95 border-rose-500/60 text-rose-200 shadow-rose-950/40'
                     : 'bg-[#0c1220]/95 border-emerald-500/60 text-emerald-200 shadow-emerald-950/40'
@@ -2725,7 +2726,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             {isProtocolMenuOpen &&
               createPortal(
                 <div
-                  className={`fixed py-1 w-48 rounded-xl border shadow-2xl z-[99999] text-xs font-sans animate-fade-in ${
+                  className={`fixed py-1 w-48 rounded-xl border shadow-2xl ${Z_LAYER.POPOVER} text-xs font-sans animate-fade-in ${
                     theme.isLight
                       ? 'bg-white border-slate-200 text-slate-800'
                       : 'bg-[#0f172a] border-slate-700/90 text-slate-200'
@@ -3919,11 +3920,11 @@ export const FileManager: React.FC<FileManagerProps> = ({
         </div>
       </div>
 
-      {/* Context Menu (Portaled to document.body at z-[99999] so never clipped by sidebar overflow or split dividers) */}
+      {/* Context Menu (Portaled to document.body at POPOVER layer so never clipped by sidebar overflow or split dividers) */}
       {contextMenu &&
         createPortal(
           <div
-            className="fixed z-[99999] py-1.5 rounded-xl bg-slate-900/98 border border-slate-700/80 shadow-2xl backdrop-blur-md text-xs text-slate-200 min-w-[180px] max-h-[80vh] overflow-y-auto animate-fade-in"
+            className={`fixed ${Z_LAYER.POPOVER} py-1.5 rounded-xl bg-slate-900/98 border border-slate-700/80 shadow-2xl backdrop-blur-md text-xs text-slate-200 min-w-[180px] max-h-[80vh] overflow-y-auto animate-fade-in`}
             style={{
               top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 360)),
               left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 205)),
@@ -4328,7 +4329,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       {editingFile &&
         createPortal(
           <div
-            className="fixed inset-0 z-[99999] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+            className={`fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-sm flex items-center justify-center p-4`}
             onKeyDown={(e) => {
               if (e.ctrlKey && (e.key === 'f' || e.key === 'F')) {
                 e.preventDefault();
@@ -4641,7 +4642,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       {promptDialog &&
         createPortal(
           <div
-            className="fixed inset-0 z-[99999] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+            className={`fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-sm flex items-center justify-center p-4`}
             tabIndex={-1}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
@@ -4835,7 +4836,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       {activePointerDrag &&
         createPortal(
           <div
-            className="fixed pointer-events-none z-[99999] flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0c1220]/95 border border-indigo-500/60 shadow-2xl backdrop-blur-md text-xs text-white select-none animate-in fade-in duration-75"
+            className={`fixed pointer-events-none ${Z_LAYER.POPOVER} flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0c1220]/95 border border-indigo-500/60 shadow-2xl backdrop-blur-md text-xs text-white select-none animate-in fade-in duration-75`}
             style={{
               left: activePointerDrag.cursorX + 16,
               top: activePointerDrag.cursorY + 16,

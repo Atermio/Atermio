@@ -2,6 +2,7 @@ import React from 'react';
 import { createPortal } from 'react-dom';
 import { Server, X } from 'lucide-react';
 import { useI18n } from '../../utils/i18n';
+import { Z_LAYER } from '../../utils/zIndex';
 import type { FtpConfig } from '../../types/fileManager';
 
 export interface SftpOverrideConfig {
@@ -40,7 +41,7 @@ export const FtpSettingsModal: React.FC<FtpSettingsModalProps> = ({
   const { t } = useI18n();
 
   return createPortal(
-    <div className="fixed inset-0 z-[99999] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div className={`fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-sm flex items-center justify-center p-4`}>
       <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-5 flex flex-col gap-4 animate-scale-up">
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2 font-semibold text-slate-100 text-sm">
@@ -164,7 +165,7 @@ export const SftpSettingsModal: React.FC<SftpSettingsModalProps> = ({
   const { t } = useI18n();
 
   return createPortal(
-    <div className="fixed inset-0 z-[99999] bg-black/70 backdrop-blur-md flex items-center justify-center p-4">
+    <div className={`fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-md flex items-center justify-center p-4`}>
       <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800/90 shadow-2xl p-5 flex flex-col gap-4 animate-scale-up">
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2 font-semibold text-slate-100 text-sm">

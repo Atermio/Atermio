@@ -13,3 +13,16 @@ export const Z_INDEX = {
   toast: 80,
   criticalModal: 90,
 } as const;
+
+/**
+ * Semantic 5-layer Tailwind z-index classes aligned with `Z_INDEX`.
+ * All overlays, modals, popovers, and toasts must reference these static class tokens
+ * instead of arbitrary magic values like `z-[99999]` or `z-[130]`.
+ */
+export const Z_LAYER = {
+  STICKY: 'z-20',
+  OVERLAY: 'z-40',
+  MODAL: 'z-50',
+  POPOVER: 'z-[70]',
+  TOAST: 'z-[90]',
+} as const;

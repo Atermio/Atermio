@@ -94,6 +94,8 @@ export interface AiCopilotDrawerProps {
   onClose: () => void;
   activeSession?: Session | null;
   visiblePaneSnapshots: PaneContextSnapshot[];
+  /** Reads latest cached terminal text lazily from ref without triggering root App re-renders. */
+  getPaneRecentText?: (sessionId: string) => string;
   aiConfig: AiConfig;
   onExecuteInTerminal: (command: string) => void;
   onInsertInTerminal: (command: string) => void;
@@ -465,6 +467,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   onClose,
   activeSession,
   visiblePaneSnapshots,
+  getPaneRecentText,
   aiConfig,
   onExecuteInTerminal,
   onInsertInTerminal,
@@ -1137,13 +1140,15 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   }, []);
 
   const buildTerminalContextText = useCallback((): string => {
+    const readText = (snap: PaneContextSnapshot) =>
+      getPaneRecentText ? getPaneRecentText(snap.sessionId) || snap.recentText : snap.recentText;
     if (contextScope === 'all_panes' && visiblePaneSnapshots.length > 1) {
       return visiblePaneSnapshots
         .map(
           (p, idx) =>
             `=== [Pane #${idx + 1}: ${p.sessionName} (${p.sessionType.toUpperCase()}${
               p.host ? ` @ ${p.host}` : ''
-            })] ===\n${p.recentText || '(No recent terminal output)'}`
+            })] ===\n${readText(p) || '(No recent terminal output)'}`
         )
         .join('\n\n');
     }
@@ -1157,8 +1162,8 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     }
     return `Session: ${activeSnap.sessionName} (${activeSnap.sessionType.toUpperCase()}${
       activeSnap.host ? ` @ ${activeSnap.host}` : ''
-    })\n${activeSnap.recentText || '(No recent terminal output)'}`;
-  }, [contextScope, visiblePaneSnapshots, activeSession]);
+    })\n${readText(activeSnap) || '(No recent terminal output)'}`;
+  }, [contextScope, visiblePaneSnapshots, activeSession, getPaneRecentText]);
 
   const sendCopilotTurn = useCallback(
     async (overridePrompt?: string, extraAttachments?: AiAttachment[]) => {
