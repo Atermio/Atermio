@@ -376,8 +376,10 @@ pub(super) struct SessionRuntime {
     /// Set when a Windows ConPTY child enabled Win32/VT input mode or was interrupted in raw mode,
     /// so console input mode (`ENABLE_PROCESSED_INPUT`, clearing `ENABLE_VIRTUAL_TERMINAL_INPUT`)
     /// is restored cleanly before the next command runs.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) needs_win_console_reset: bool,
     /// Paired with `needs_win_console_reset`: also flush stray unread `^C` / `^[[67;..._` records.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) needs_win_input_flush: bool,
     /// Active Smart REPL session layered on the running launcher command
     pub(super) repl: Option<ReplSession>,

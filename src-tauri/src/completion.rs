@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 static REMOTE_TAB_CACHE: Mutex<Option<HashMap<String, (Vec<String>, Instant)>>> = Mutex::new(None);
 static REMOTE_HOST_COMMANDS: Mutex<Option<HashMap<String, (Vec<String>, Instant)>>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
 static LOCAL_WINDOWS_COMMANDS: Mutex<Option<(Vec<String>, Instant)>> = Mutex::new(None);
 
 /// Warms system command cache for remote SSH session in background
@@ -62,6 +63,7 @@ pub fn prewarm_remote_host_commands(sess: &crate::remote::RemoteSessionConfig) {
 }
 
 /// Scans available Windows commands and PowerShell cmdlets/aliases in memory
+#[cfg(target_os = "windows")]
 fn get_local_windows_commands() -> Vec<String> {
     if let Ok(guard) = LOCAL_WINDOWS_COMMANDS.lock() {
         if let Some((ref cmds, instant)) = *guard {

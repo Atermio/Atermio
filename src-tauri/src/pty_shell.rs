@@ -154,6 +154,7 @@ pub struct UnifiedPtySession {
     pub is_ssh: bool,
     pub(super) nonce: String,
     /// OS process ID of the root shell spawned in this PTY (used on Windows ConPTY for native Ctrl+C / child-tree recovery)
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) root_pid: Option<u32>,
     /// Wrapped in Option so dropping it on process exit calls Windows `ClosePseudoConsole` and unblocks reader EOF immediately
     pub(super) master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -565,6 +566,7 @@ impl UnifiedPtyManager {
             }
             let do_resize = !same && !defer_repl_resize && rt.alive;
             if do_resize {
+                #[cfg(windows)]
                 let cols_changed = rt.vt.cols != c as usize;
                 rt.pending_pty_resize = None;
                 // Record resize timestamp BEFORE `ResizePseudoConsole` fires so the reader

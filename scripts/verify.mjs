@@ -25,21 +25,27 @@ const includeRelease = args.has('--release');
 const isWin = process.platform === 'win32';
 const npmCmd = isWin ? 'npm.cmd' : 'npm';
 
+const strictRustEnv = {
+  ...process.env,
+  RUSTFLAGS: [process.env.RUSTFLAGS, '-D warnings'].filter(Boolean).join(' '),
+};
+
 const steps = [
   { name: 'GATE-06: ESLint', cmd: npmCmd, argv: ['run', 'lint'] },
   { name: 'GATE-01: TypeScript + Vite Build', cmd: npmCmd, argv: ['run', 'build'] },
   { name: 'GATE-02: Vitest + RTL Suites', cmd: npmCmd, argv: ['test'] },
   { name: 'GATE-04a: replaykit Crate Tests', cmd: 'cargo', argv: ['test', '--manifest-path', 'replaykit/Cargo.toml'] },
-  { name: 'GATE-03: Rust Backend Check (dev)', cmd: 'cargo', argv: ['check', '--manifest-path', 'src-tauri/Cargo.toml'] },
+  { name: 'GATE-03: Rust Backend Check (dev, -D warnings)', cmd: 'cargo', argv: ['check', '--manifest-path', 'src-tauri/Cargo.toml'], env: strictRustEnv },
   { name: 'GATE-04b: Rust Backend Lib Tests', cmd: 'cargo', argv: ['test', '--manifest-path', 'src-tauri/Cargo.toml', '--lib'] },
   { name: 'GATE-07: Multi-Shell Live Integration Matrix', cmd: process.execPath, argv: ['tests/shell-matrix/verify-shells.mjs'] },
 ];
 
 if (includeRelease) {
   steps.push({
-    name: 'GATE-03R: Rust Release Profile Check',
+    name: 'GATE-03R: Rust Release Profile Check (-D warnings)',
     cmd: 'cargo',
     argv: ['check', '--manifest-path', 'src-tauri/Cargo.toml', '--release'],
+    env: strictRustEnv,
   });
 }
 
@@ -51,6 +57,7 @@ for (const step of steps) {
     cwd: repoRoot,
     stdio: 'inherit',
     shell: isWin && step.cmd.endsWith('.cmd'),
+    env: step.env ?? process.env,
   });
   if (res.error) {
     console.error(`[FAIL] ${step.name}: ${res.error.message}`);

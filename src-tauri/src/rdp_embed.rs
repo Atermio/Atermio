@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{State, WebviewWindow, Window};
 
-use crate::graphical::{RdpLaunchOptions, SshPortTunnel};
+use crate::graphical::RdpLaunchOptions;
+#[cfg(target_os = "windows")]
+use crate::graphical::SshPortTunnel;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
 pub struct RdpViewportBounds {

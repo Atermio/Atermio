@@ -1189,6 +1189,7 @@ struct ManagedExternalSession {
     child: Child,
     client_name: String,
     temp_files: Vec<PathBuf>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     cmdkey_target: Option<String>,
     _tunnel: Option<SshPortTunnel>,
 }
@@ -2583,6 +2584,7 @@ impl GraphicalSessionManager {
         };
 
         let mut temp_files = Vec::new();
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut cmdkey_target = None;
 
         #[cfg(target_os = "windows")]

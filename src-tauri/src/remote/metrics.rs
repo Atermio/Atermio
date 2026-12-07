@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use std::io::{BufRead, Read};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+use super::decode_local_output;
 use super::{
-    decode_local_output, kill_pid_tree, prewarm_persistent_ssh_shell, spawn_ssh_child,
-    RemoteSessionConfig, PERSISTENT_SSH_SHELLS,
+    kill_pid_tree, prewarm_persistent_ssh_shell, spawn_ssh_child, RemoteSessionConfig,
+    PERSISTENT_SSH_SHELLS,
 };
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
