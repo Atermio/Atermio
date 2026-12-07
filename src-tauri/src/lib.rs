@@ -1294,16 +1294,18 @@ async fn probe_switch_help(
     session_id: String,
     current_input: String,
     execution_id: Option<String>,
+    is_ai_triggered: Option<bool>,
 ) -> Result<String, String> {
+    let is_ai = is_ai_triggered.unwrap_or(false);
     if device_state.has_session(&session_id) {
         let state_inner = state.inner().clone();
         let exec_id_for_cancel = execution_id.clone().unwrap_or_default();
         let out = device_state
             .probe_help(
-                Some(&app),
+                if is_ai { None } else { Some(&app) },
                 &session_id,
                 &current_input,
-                execution_id.as_deref(),
+                if is_ai { None } else { execution_id.as_deref() },
                 move || {
                     !exec_id_for_cancel.is_empty() && state_inner.is_cancelled(&exec_id_for_cancel)
                 },
@@ -1314,11 +1316,36 @@ async fn probe_switch_help(
         }
         return out;
     }
-    tokio::task::spawn_blocking(move || {
-        remote::probe_switch_help(&session_id, &current_input)
+    let state_inner = state.inner().clone();
+    let app_for_ssh = app.clone();
+    let exec_id_for_cleanup = execution_id.clone();
+    let exec_id_emit = execution_id.clone().unwrap_or_default();
+    let exec_id_cancel = exec_id_emit.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        remote::probe_switch_help_streaming(
+            &session_id,
+            &current_input,
+            is_ai,
+            |line| {
+                if !exec_id_emit.is_empty() {
+                    let _ = app_for_ssh.emit(
+                        "command-output-chunk",
+                        CommandStreamChunk {
+                            execution_id: exec_id_emit.clone(),
+                            line: line.to_string(),
+                        },
+                    );
+                }
+            },
+            || !exec_id_cancel.is_empty() && state_inner.is_cancelled(&exec_id_cancel),
+        )
     })
     .await
-    .map_err(|e| format!("Switch help probe task failed: {}", e))?
+    .map_err(|e| format!("Switch help probe task failed: {}", e))?;
+    if let Some(ref eid) = exec_id_for_cleanup {
+        state.clear_cancelled(eid);
+    }
+    res
 }
 
 #[tauri::command]
@@ -1557,6 +1584,7 @@ async fn execute_session_command(
                 let app_for_ssh = app.clone();
                 let cwd_for_ssh = cwd.clone();
 
+                let is_ai = is_ai_triggered.unwrap_or(false);
                 let res = tokio::task::spawn_blocking(move || {
                     let id_emit = exec_id.clone();
                     let id_cancel = exec_id.clone();
@@ -1576,6 +1604,7 @@ async fn execute_session_command(
                             );
                         },
                         || state_inner.is_cancelled(&id_cancel),
+                        is_ai,
                     )
                 })
                 .await

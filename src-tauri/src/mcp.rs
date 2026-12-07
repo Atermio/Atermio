@@ -1805,7 +1805,25 @@ async fn execute_inbound_mcp_tool(
                     }
                 }
             }
-            let help_text = dm.probe_help(None, resolved_sid, prefix, None, || false).await?;
+            let help_text = if dm.has_session(resolved_sid) {
+                dm.probe_help(None, resolved_sid, prefix, None, || false).await?
+            } else if crate::remote::is_ssh_session_switch(resolved_sid) {
+                let sid_owned = resolved_sid.to_string();
+                let prefix_owned = prefix.to_string();
+                tokio::task::spawn_blocking(move || {
+                    crate::remote::probe_switch_help_streaming(
+                        &sid_owned,
+                        &prefix_owned,
+                        true,
+                        |_| {},
+                        || false,
+                    )
+                })
+                .await
+                .map_err(|e| format!("SSH switch help probe task failed: {}", e))??
+            } else {
+                dm.probe_help(None, resolved_sid, prefix, None, || false).await?
+            };
             Ok(if help_text.trim().is_empty() {
                 "(No '?' CLI help returned by device)".to_string()
             } else {

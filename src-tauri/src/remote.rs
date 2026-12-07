@@ -14,7 +14,9 @@ use command_classify::{
     needs_inline_tty_prompt, remember_dynamic_inline_pty, shell_read_needs_tty,
     should_auto_retry_inline_pty,
 };
-pub use switch_help::{probe_switch_help, probe_telnet_completion};
+pub use switch_help::{
+    probe_switch_help, probe_switch_help_streaming, probe_telnet_completion,
+};
 pub use local_shell::*;
 pub use metrics::*;
 pub use net_diag::*;
@@ -1376,6 +1378,7 @@ pub fn run_ssh_command_streaming<F, C>(
     term_cols: Option<u16>,
     mut on_chunk: F,
     is_cancelled: C,
+    auto_page_default: bool,
 ) -> Result<CommandOutputResult, String>
 where
     F: FnMut(&str),
@@ -1445,11 +1448,14 @@ where
             if is_help_query {
                 let sess_id = session_id.to_string();
                 drop(shell);
-                match probe_switch_help(&sess_id, trimmed_cmd) {
+                match probe_switch_help_streaming(
+                    &sess_id,
+                    trimmed_cmd,
+                    auto_page_default,
+                    |line| on_chunk(line),
+                    &is_cancelled,
+                ) {
                     Ok(help_text) => {
-                        for line in help_text.lines() {
-                            on_chunk(line);
-                        }
                         return Ok(CommandOutputResult {
                             stdout: help_text,
                             stderr: String::new(),
@@ -1521,7 +1527,7 @@ where
             let max_idle = Duration::from_secs(60);
             let mut has_seen_command_echo = false;
             let mut has_seen_any_output = false;
-            let mut auto_page = false;
+            let mut auto_page = auto_page_default;
             let mut after_pager_erase = false;
             let mut disconnected_eof = false;
             let mut pending_inline_prompt = false;
@@ -2466,7 +2472,7 @@ pub fn run_ssh_quick_probe(
             .unwrap_or_default()
             .as_nanos()
     );
-    let res = run_ssh_command_streaming(sess, &probe_id, probe_cmd, cwd, None, |_| {}, || false)?;
+    let res = run_ssh_command_streaming(sess, &probe_id, probe_cmd, cwd, None, |_| {}, || false, true)?;
     Ok(res.stdout)
 }
 

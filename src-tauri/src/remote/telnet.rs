@@ -3,7 +3,7 @@
 
 use super::{
     apply_backspaces, clean_switch_final_output, clean_telnet_pager_markers, format_network_error,
-    is_interactive_prompt_text, is_telnet_prompt, probe_switch_help, CommandOutputResult,
+    is_interactive_prompt_text, is_telnet_prompt, probe_switch_help_streaming, CommandOutputResult,
     RemoteSessionConfig, PERSISTENT_SSH_SHELLS,
 };
 use serde::{Deserialize, Serialize};
@@ -233,7 +233,7 @@ pub fn get_telnet_session_prompt(session_id: &str) -> Option<String> {
         })
 }
 
-static TELNET_INPUT_SENDERS: Mutex<Option<HashMap<String, std::sync::mpsc::Sender<String>>>> = Mutex::new(None);
+pub(super) static TELNET_INPUT_SENDERS: Mutex<Option<HashMap<String, std::sync::mpsc::Sender<String>>>> = Mutex::new(None);
 pub(super) static SSH_SWITCH_INPUT_SENDERS: Mutex<Option<HashMap<String, std::sync::mpsc::Sender<String>>>> = Mutex::new(None);
 
 pub fn send_telnet_input(session_id: &str, input: &str) -> Result<(), String> {
@@ -741,11 +741,15 @@ where
     let is_help_query = trimmed_cmd.ends_with('?') || trimmed_cmd.ends_with('？');
     if is_help_query {
         drop(sess_guard);
-        match probe_switch_help(session_id, trimmed_cmd) {
+        drop(_cleanup);
+        match probe_switch_help_streaming(
+            session_id,
+            trimmed_cmd,
+            auto_page_default,
+            |line| on_chunk(line),
+            &is_cancelled,
+        ) {
             Ok(help_text) => {
-                for line in help_text.lines() {
-                    on_chunk(line);
-                }
                 return Ok(CommandOutputResult {
                     stdout: help_text,
                     stderr: String::new(),

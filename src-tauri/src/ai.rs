@@ -1061,6 +1061,7 @@ Important guidelines:
                             None,
                             |_| {},
                             || cf_c.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false),
+                            true,
                         )
                     })
                     .await
