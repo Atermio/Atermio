@@ -8,6 +8,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { TerminalView } from './components/TerminalView';
 import { UnifiedCommandBar } from './components/UnifiedCommandBar';
 import { PinnedSnippetsBar } from './components/PinnedSnippetsBar';
+import { AppGlobalOverlays } from './components/AppGlobalOverlays';
 import type { PaneContextSnapshot } from './components/AiCopilotDrawer';
 import { ignoreNonFatal, reportNonFatalError } from './utils/errorHandling';
 import { Z_LAYER } from './utils/zIndex';
@@ -95,8 +96,6 @@ import {
   Settings,
   Sparkles,
   FileCode,
-  Edit2,
-  Copy,
   AppWindow,
   Download,
   Cloud,
@@ -3909,349 +3908,37 @@ export function App() {
       )}
       </Suspense>
 
-      {/* Tab context menu */}
-      {tabContextMenu && (
-        <div
-          className="fixed inset-0 z-50"
-          onClick={() => setTabContextMenu(null)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setTabContextMenu(null);
-          }}
-        >
-          <div
-            className="absolute rounded-xl shadow-2xl py-1.5 z-50 text-xs border backdrop-blur-md w-56 animate-in fade-in-50 zoom-in-95"
-            style={{
-              left: Math.min(tabContextMenu.x, window.innerWidth - 240),
-              top: Math.min(tabContextMenu.y, window.innerHeight - 340),
-              backgroundColor: theme.isLight ? '#ffffff' : '#0f1523',
-              borderColor: theme.ui.borderColor,
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Tab name */}
-            <div className="px-3 py-1.5 border-b border-slate-700/50 mb-1 flex items-center justify-between">
-              <span className="font-semibold text-slate-300 truncate max-w-[170px]">
-                {getSessionDisplayName(tabContextMenu.session.name, tabContextMenu.session.type)}
-              </span>
-              <span className="text-[10px] text-slate-500 uppercase">{tabContextMenu.session.type}</span>
-            </div>
-
-            {/* Rename */}
-            <button
-              type="button"
-              onClick={() => {
-                setEditingTabId(tabContextMenu.session.id);
-                setEditingTabName(tabContextMenu.session.name);
-                setTabContextMenu(null);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
-            >
-              <Edit2 className="w-3.5 h-3.5 text-indigo-400" />
-              <span>{t('tab_menu_rename')}</span>
-            </button>
-
-            {/* Clone / Duplicate */}
-            <button
-              type="button"
-              onClick={() => {
-                handleDuplicateActiveTab(tabContextMenu.session);
-                setTabContextMenu(null);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5 text-emerald-400" />
-              <span>{t('tab_menu_duplicate')}</span>
-            </button>
-
-            {/* Open in Right Split */}
-            <button
-              type="button"
-              onClick={() => {
-                handleOpenTabInRightSplit(tabContextMenu.session.id);
-                setTabContextMenu(null);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
-            >
-              <Columns className="w-3.5 h-3.5 text-cyan-400" />
-              <span>{t('tab_menu_split_right')}</span>
-            </button>
-
-            {/* Open in Down Split */}
-            <button
-              type="button"
-              onClick={() => {
-                handleOpenTabInDownSplit(tabContextMenu.session.id);
-                setTabContextMenu(null);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
-            >
-              <Rows className="w-3.5 h-3.5 text-cyan-400" />
-              <span>{t('tab_menu_split_down')}</span>
-            </button>
-
-            {/* View Session Logs */}
-            <button
-              type="button"
-              onClick={() => {
-                setSessionLogsState({ isOpen: true, session: tabContextMenu.session });
-                setTabContextMenu(null);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
-            >
-              <FileText className="w-3.5 h-3.5 text-amber-400" />
-              <span>{t('tab_menu_logs')}</span>
-            </button>
-
-            {/* Copy Connection Info */}
-            <button
-              type="button"
-              onClick={() => {
-                const info = tabContextMenu.session.type === 'local'
-                  ? 'Local Terminal'
-                  : `${tabContextMenu.session.user || 'root'}@${tabContextMenu.session.host || '127.0.0.1'}:${tabContextMenu.session.port || 22}`;
-                navigator.clipboard.writeText(info).catch(ignoreNonFatal('App'));
-                setTabContextMenu(null);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
-            >
-              <Server className="w-3.5 h-3.5 text-sky-400" />
-              <span>{t('tab_menu_copy_info')}</span>
-            </button>
-
-            {/* Divider */}
-            <div className="h-px bg-slate-700/60 my-1" />
-
-            {/* Tab width adjustment */}
-            <div className="px-3 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-              {t('tab_menu_width_adjust')}
-            </div>
-            <div className="grid grid-cols-2 gap-1 px-2.5 py-1">
-              {[
-                { mode: 'auto' as const, label: t('tab_width_auto') },
-                { mode: 'compact' as const, label: t('tab_width_compact') },
-                { mode: 'standard' as const, label: t('tab_width_standard') },
-                { mode: 'wide' as const, label: t('tab_width_wide') },
-              ].map((w) => (
-                <button
-                  key={w.mode}
-                  type="button"
-                  onClick={() => {
-                    handleChangeTabWidthMode(w.mode);
-                    setTabContextMenu(null);
-                  }}
-                  className={`px-2 py-1 rounded text-[10px] text-center border transition-colors cursor-pointer ${
-                    tabWidthMode === w.mode
-                      ? 'bg-indigo-600/30 border-indigo-500 text-indigo-300 font-semibold'
-                      : 'border-slate-800 hover:bg-slate-800 text-slate-400'
-                  }`}
-                >
-                  {w.label.split(' ')[0]}
-                </button>
-              ))}
-            </div>
-
-            {/* Divider */}
-            <div className="h-px bg-slate-700/60 my-1" />
-
-            {/* Close Tab */}
-            <button
-              type="button"
-              onClick={() => {
-                handleCloseActiveSession(tabContextMenu.session.id);
-                setTabContextMenu(null);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-rose-300 hover:bg-rose-950/40 hover:text-rose-200 transition-colors cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5 text-rose-400" />
-              <span>{t('tab_menu_close')}</span>
-            </button>
-
-            {/* Close Other Tabs */}
-            {activeSessions.length > 1 && (
-              <button
-                type="button"
-                onClick={() => {
-                  handleCloseOtherSessions(tabContextMenu.session.id);
-                  setTabContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5 text-slate-400" />
-                <span>{t('tab_menu_close_others')}</span>
-              </button>
-            )}
-
-            {/* Close Tabs to the Right */}
-            {activeSessions.findIndex((s) => s.id === tabContextMenu.session.id) < activeSessions.length - 1 && (
-              <button
-                type="button"
-                onClick={() => {
-                  handleCloseTabsToRight(tabContextMenu.session.id);
-                  setTabContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5 text-slate-400" />
-                <span>{t('tab_menu_close_right')}</span>
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-      {/* Global Floating Inbound MCP Approval Gate & Background Session Activity Toasts */}
-      {(mcpInboundApprovals.length > 0 || mcpBackgroundToasts.length > 0) && (
-        <div className={`fixed bottom-4 right-4 ${Z_LAYER.TOAST} flex flex-col gap-2.5 w-[420px] max-w-[92vw]`}>
-          {mcpBackgroundToasts.map((toast) => (
-            <div
-              key={toast.id}
-              className="rounded-xl bg-[#0c1220]/95 border border-indigo-500/45 shadow-2xl backdrop-blur-md p-3 space-y-2 animate-in fade-in slide-in-from-bottom-2"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <TermIcon className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                  <span className="text-xs font-semibold text-indigo-200 truncate">
-                    {t('mcp_bg_exec_title')}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <span
-                    className={`text-[10px] px-1.5 py-0.5 rounded font-mono border ${
-                      toast.exitCode === 0
-                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                        : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                    }`}
-                  >
-                    {t('mcp_bg_exec_exit')} {toast.exitCode} · {toast.durationMs}ms
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setMcpBackgroundToasts((prev) => prev.filter((item) => item.id !== toast.id))
-                    }
-                    className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                    aria-label={t('close')}
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-400 gap-2">
-                <span className="truncate">
-                  {t('mcp_inbound_approval_target')}:{' '}
-                  <span className="text-cyan-300 font-mono">{toast.sessionName}</span>
-                </span>
-                <span className="truncate max-w-[160px]" title={toast.clientHint}>
-                  {t('mcp_inbound_approval_source')}: {toast.clientHint}
-                </span>
-              </div>
-              <pre className="text-[11px] font-mono text-emerald-300 bg-[#070b14] border border-slate-800 rounded-lg px-2.5 py-1.5 overflow-x-auto whitespace-pre-wrap max-h-20">
-                $ {toast.command}
-              </pre>
-              {toast.outputPreview && (
-                <pre className="text-[10.5px] font-mono text-slate-300/90 bg-slate-950/70 border border-slate-800/80 rounded-lg px-2.5 py-1.5 overflow-hidden whitespace-pre-wrap max-h-16 leading-relaxed">
-                  {toast.outputPreview}
-                </pre>
-              )}
-              <div className="flex items-center justify-end">
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleOpenSavedSession(toast.savedTarget);
-                    setMcpBackgroundToasts((prev) => prev.filter((item) => item.id !== toast.id));
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 text-[11px] text-white font-medium cursor-pointer transition-colors"
-                >
-                  {t('mcp_bg_exec_open_tab')}
-                </button>
-              </div>
-            </div>
-          ))}
-          {mcpInboundApprovals.map((req) => (
-            <div
-              key={req.request_id}
-              className="rounded-xl bg-[#0c1220]/95 border border-amber-500/60 shadow-2xl backdrop-blur-md p-3.5 space-y-2.5 animate-in fade-in slide-in-from-bottom-2"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span className="text-xs font-semibold text-amber-200 truncate">
-                    {t('mcp_inbound_approval_title')}
-                  </span>
-                </div>
-                <span
-                  className={`text-[10px] px-1.5 py-0.5 rounded font-mono uppercase shrink-0 border ${
-                    req.risk_level === 'critical'
-                      ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
-                      : req.risk_level === 'warning'
-                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
-                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                  }`}
-                >
-                  {req.risk_level}
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-[11px] text-slate-400">
-                <span>
-                  {t('mcp_inbound_approval_target')}:{' '}
-                  <span className="text-cyan-300 font-mono">{req.session_name}</span>
-                </span>
-                <span className="truncate max-w-[160px]" title={req.client_hint}>
-                  {t('mcp_inbound_approval_source')}: {req.client_hint}
-                </span>
-              </div>
-
-              {req.explanation && (
-                <p className="text-[11px] text-slate-300 leading-relaxed">{req.explanation}</p>
-              )}
-
-              {req.risk_reason && (
-                <p className="text-[11px] text-rose-300 bg-rose-950/40 border border-rose-500/30 rounded px-2 py-1">
-                  {req.risk_reason}
-                </p>
-              )}
-
-              <pre className="text-[11px] font-mono text-emerald-300 bg-[#070b14] border border-slate-800 rounded-lg px-2.5 py-2 overflow-x-auto whitespace-pre-wrap max-h-36">
-                {req.command}
-              </pre>
-
-              <div className="flex items-center justify-end gap-2 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    invoke('resolve_mcp_inbound_approval', {
-                      requestId: req.request_id,
-                      approved: false,
-                    }).catch(ignoreNonFatal('App'));
-                    setMcpInboundApprovals((prev) =>
-                      prev.filter((item) => item.request_id !== req.request_id)
-                    );
-                  }}
-                  className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-rose-950/60 border border-slate-700 hover:border-rose-500/50 text-xs text-slate-300 hover:text-rose-200 cursor-pointer transition-colors"
-                >
-                  {t('mcp_inbound_reject_btn')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    invoke('resolve_mcp_inbound_approval', {
-                      requestId: req.request_id,
-                      approved: true,
-                    }).catch(ignoreNonFatal('App'));
-                    setMcpInboundApprovals((prev) =>
-                      prev.filter((item) => item.request_id !== req.request_id)
-                    );
-                  }}
-                  className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs text-white font-medium cursor-pointer transition-colors shadow-sm"
-                >
-                  {t('mcp_inbound_approve_btn')}
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
+      {/* Tab context menu & Global Floating Inbound MCP Approval Gate / Background Toasts */}
+      <AppGlobalOverlays
+        tabContextMenu={tabContextMenu}
+        activeSessions={activeSessions}
+        tabWidthMode={tabWidthMode}
+        isLightTheme={Boolean(theme.isLight)}
+        borderColor={theme.ui.borderColor}
+        mcpInboundApprovals={mcpInboundApprovals}
+        mcpBackgroundToasts={mcpBackgroundToasts}
+        getSessionDisplayName={getSessionDisplayName}
+        onCloseTabMenu={() => setTabContextMenu(null)}
+        onStartRenameTab={(sess) => {
+          setEditingTabId(sess.id);
+          setEditingTabName(sess.name);
+        }}
+        onDuplicateTab={handleDuplicateActiveTab}
+        onOpenTabInRightSplit={handleOpenTabInRightSplit}
+        onOpenTabInDownSplit={handleOpenTabInDownSplit}
+        onViewSessionLogs={(sess) => setSessionLogsState({ isOpen: true, session: sess })}
+        onChangeTabWidthMode={handleChangeTabWidthMode}
+        onCloseActiveSession={handleCloseActiveSession}
+        onCloseOtherSessions={handleCloseOtherSessions}
+        onCloseTabsToRight={handleCloseTabsToRight}
+        onOpenSavedSession={handleOpenSavedSession}
+        onDismissBackgroundToast={(toastId) =>
+          setMcpBackgroundToasts((prev) => prev.filter((item) => item.id !== toastId))
+        }
+        onRemoveInboundApproval={(requestId) =>
+          setMcpInboundApprovals((prev) => prev.filter((item) => item.request_id !== requestId))
+        }
+      />
       <Suspense fallback={null}>
       {/* Built-in NetOps & DevOps Toolbox Modal */}
       {isToolboxOpen && (

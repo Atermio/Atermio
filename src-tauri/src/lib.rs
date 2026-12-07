@@ -199,33 +199,22 @@ pub fn build_ssh_pty_args_and_envs(
         "-p".into(),
         port.to_string(),
     ];
-    args.extend(remote::get_ssh_host_key_args());
-    args.extend([
-        "-o".into(),
-        "LogLevel=ERROR".into(),
-        "-o".into(),
-        "ConnectTimeout=10".into(),
-        "-o".into(),
-        "ServerAliveInterval=15".into(),
-        "-o".into(),
-        "GSSAPIAuthentication=no".into(),
-        "-o".into(),
-        "NumberOfPasswordPrompts=3".into(),
-        "-o".into(),
-        "TCPKeepAlive=yes".into(),
-        "-o".into(),
-        "IPQoS=lowdelay".into(),
-        "-o".into(),
-        "Compression=no".into(),
-        "-o".into(),
-        "CanonicalizeHostname=no".into(),
-        "-o".into(),
-        "CheckHostIP=no".into(),
-    ]);
-    let algo_args = remote::get_ssh_algorithm_args(sess.ssh_algorithms.as_deref());
-    for arg in algo_args {
-        args.push(arg);
-    }
+    args.extend(remote::build_common_ssh_transport_args(
+        &remote::SshTransportOptions {
+            connect_timeout_secs: 10,
+            server_alive_interval_secs: 15,
+            server_alive_count_max: None,
+            num_password_prompts: 3,
+            log_level_error: true,
+            batch_mode_no: false,
+            low_delay_qos: true,
+            disable_compression: true,
+            canonicalize_hostname_no: true,
+            check_host_ip_no: true,
+            tcp_keepalive: true,
+            algorithms: sess.ssh_algorithms.as_deref(),
+        },
+    ));
     if sess.key_path.is_some() {
         args.push("-o".into());
         args.push("PreferredAuthentications=publickey,keyboard-interactive,password".into());

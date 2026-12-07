@@ -1657,33 +1657,23 @@ impl LiveSftpChannel {
 
         let mut cmd = Command::new(crate::resolve_ssh_binary());
         cmd.args(["-p", &port.to_string()]);
-        for arg in crate::remote::get_ssh_host_key_args() {
+        for arg in remote::build_common_ssh_transport_args(&remote::SshTransportOptions {
+            connect_timeout_secs: 10,
+            server_alive_interval_secs: 30,
+            server_alive_count_max: Some(3),
+            num_password_prompts: 1,
+            log_level_error: true,
+            batch_mode_no: true,
+            low_delay_qos: false,
+            disable_compression: false,
+            canonicalize_hostname_no: true,
+            check_host_ip_no: false,
+            tcp_keepalive: false,
+            algorithms: sess.ssh_algorithms.as_deref(),
+        }) {
             cmd.arg(arg);
         }
-        cmd.args([
-            "-o",
-            "LogLevel=ERROR",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "CanonicalizeHostname=no",
-            "-o",
-            "GSSAPIAuthentication=no",
-            "-o",
-            "NumberOfPasswordPrompts=1",
-            "-o",
-            "BatchMode=no",
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-T",
-            "-s",
-        ]);
-
-        for a in remote::get_ssh_algorithm_args(sess.ssh_algorithms.as_deref()) {
-            cmd.arg(a);
-        }
+        cmd.args(["-T", "-s"]);
         if let Some(jump) = sess.jump_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.args(["-J", jump]);
         }

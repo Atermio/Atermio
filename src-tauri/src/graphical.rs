@@ -311,26 +311,20 @@ impl SshPortTunnel {
             "-o",
             "ExitOnForwardFailure=yes",
         ]);
-        for arg in crate::remote::get_ssh_host_key_args() {
-            cmd.arg(arg);
-        }
-        cmd.args([
-            "-o",
-            "ConnectTimeout=8",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "GSSAPIAuthentication=no",
-            "-o",
-            "IPQoS=lowdelay",
-            "-o",
-            "NumberOfPasswordPrompts=1",
-        ]);
-
-        // Enable legacy SSH host/key/KEX compatibility so older Linux/OpenSSH servers work seamlessly
-        for arg in remote::get_ssh_algorithm_args(Some("legacy")) {
+        for arg in remote::build_common_ssh_transport_args(&remote::SshTransportOptions {
+            connect_timeout_secs: 8,
+            server_alive_interval_secs: 15,
+            server_alive_count_max: Some(3),
+            num_password_prompts: 1,
+            log_level_error: false,
+            batch_mode_no: false,
+            low_delay_qos: true,
+            disable_compression: false,
+            canonicalize_hostname_no: false,
+            check_host_ip_no: false,
+            tcp_keepalive: false,
+            algorithms: Some("legacy"),
+        }) {
             cmd.arg(arg);
         }
 

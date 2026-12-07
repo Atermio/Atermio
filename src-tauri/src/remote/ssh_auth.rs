@@ -127,6 +127,103 @@ pub fn get_ssh_algorithm_args(mode: Option<&str>) -> Vec<String> {
     }
 }
 
+/// Shared OpenSSH transport tuning parameters used as the single source of truth
+/// across Unified PTY (`pty_shell`), Native PTY (`lib.rs`), SFTP (`sftp_client.rs`),
+/// and graphical VNC/RDP/SPICE SSH tunnels (`graphical.rs`).
+pub struct SshTransportOptions<'a> {
+    pub connect_timeout_secs: u16,
+    pub server_alive_interval_secs: u16,
+    pub server_alive_count_max: Option<u8>,
+    pub num_password_prompts: u8,
+    pub log_level_error: bool,
+    pub batch_mode_no: bool,
+    pub low_delay_qos: bool,
+    pub disable_compression: bool,
+    pub canonicalize_hostname_no: bool,
+    pub check_host_ip_no: bool,
+    pub tcp_keepalive: bool,
+    pub algorithms: Option<&'a str>,
+}
+
+/// Assembles canonical OpenSSH transport CLI arguments (host-key policy, keepalive,
+/// timeouts, GSSAPI disable, algorithm compatibility) with guaranteed dual-stack
+/// IPv4/IPv6 support (never injects `AddressFamily=inet`).
+pub fn build_common_ssh_transport_args(opts: &SshTransportOptions<'_>) -> Vec<String> {
+    let mut args = get_ssh_host_key_args();
+    if opts.log_level_error {
+        args.push("-o".into());
+        args.push("LogLevel=ERROR".into());
+    }
+    args.push("-o".into());
+    args.push(format!("ConnectTimeout={}", opts.connect_timeout_secs));
+    args.push("-o".into());
+    args.push(format!("ServerAliveInterval={}", opts.server_alive_interval_secs));
+    if let Some(count) = opts.server_alive_count_max {
+        args.push("-o".into());
+        args.push(format!("ServerAliveCountMax={}", count));
+    }
+    args.push("-o".into());
+    args.push("GSSAPIAuthentication=no".into());
+    args.push("-o".into());
+    args.push(format!("NumberOfPasswordPrompts={}", opts.num_password_prompts));
+    if opts.batch_mode_no {
+        args.push("-o".into());
+        args.push("BatchMode=no".into());
+    }
+    if opts.tcp_keepalive {
+        args.push("-o".into());
+        args.push("TCPKeepAlive=yes".into());
+    }
+    if opts.low_delay_qos {
+        args.push("-o".into());
+        args.push("IPQoS=lowdelay".into());
+    }
+    if opts.disable_compression {
+        args.push("-o".into());
+        args.push("Compression=no".into());
+    }
+    if opts.canonicalize_hostname_no {
+        args.push("-o".into());
+        args.push("CanonicalizeHostname=no".into());
+    }
+    if opts.check_host_ip_no {
+        args.push("-o".into());
+        args.push("CheckHostIP=no".into());
+    }
+    args.extend(get_ssh_algorithm_args(opts.algorithms));
+    args
+}
+
+#[cfg(test)]
+mod ssh_transport_tests {
+    use super::*;
+
+    #[test]
+    fn common_ssh_transport_args_are_dual_stack_ipv6_ready_and_respect_policy() {
+        let args = build_common_ssh_transport_args(&SshTransportOptions {
+            connect_timeout_secs: 10,
+            server_alive_interval_secs: 15,
+            server_alive_count_max: Some(3),
+            num_password_prompts: 1,
+            log_level_error: true,
+            batch_mode_no: false,
+            low_delay_qos: true,
+            disable_compression: true,
+            canonicalize_hostname_no: true,
+            check_host_ip_no: true,
+            tcp_keepalive: true,
+            algorithms: Some("legacy"),
+        });
+        assert!(args.iter().all(|a| !a.contains("AddressFamily=inet")));
+        assert!(args.iter().any(|a| a.starts_with("StrictHostKeyChecking=")));
+        assert!(args.iter().any(|a| a == "ConnectTimeout=10"));
+        assert!(args.iter().any(|a| a == "ServerAliveInterval=15"));
+        assert!(args.iter().any(|a| a == "ServerAliveCountMax=3"));
+        assert!(args.iter().any(|a| a == "GSSAPIAuthentication=no"));
+        assert!(args.iter().any(|a| a == "HostKeyAlgorithms=+ssh-rsa"));
+    }
+}
+
 /// Native, shell-free SSH_ASKPASS handler invoked directly by OpenSSH via `AITERMINAL_ASKPASS_DIR`.
 /// Evaluates prompt arguments purely in Rust (immune to CVE-2024-24576 `cmd.exe` injection) and
 /// writes the matching secret (`otp.txt` for 2FA/OTP prompts, else `pwd.txt`) directly to stdout.

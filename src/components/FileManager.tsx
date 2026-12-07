@@ -12,7 +12,6 @@ import {
   FileCode,
   Archive,
   Image as ImageIcon,
-  Terminal,
   RefreshCw,
   FolderPlus,
   FilePlus,
@@ -26,9 +25,6 @@ import {
   CornerLeftUp,
   Search,
   MoreVertical,
-  Edit3,
-  Trash2,
-  Copy,
   X,
   Check,
   AlertCircle,
@@ -41,7 +37,6 @@ import {
   ArrowRight,
   ArrowLeft,
   ExternalLink,
-  MonitorDown,
   Files,
   FolderUp,
   SlidersHorizontal,
@@ -69,6 +64,12 @@ import {
 } from '../utils/fileManagerHelpers';
 import { FileManagerTransferDrawer } from './fileManager/FileManagerTransferDrawer';
 import { FtpSettingsModal, SftpSettingsModal } from './fileManager/FileManagerProtocolModals';
+import {
+  FileManagerContextMenu,
+  type FileManagerContextMenuState,
+  type FileManagerPromptState,
+} from './fileManager/FileManagerContextMenu';
+import { FileManagerPromptModal } from './fileManager/FileManagerPromptModal';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 export { formatPermissions, formatFileTime };
@@ -780,23 +781,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
   }, [editorMatches, updateEditorViewportForScroll]);
 
   // Dialog states (New folder, New file, Rename, Delete confirmation)
-  const [promptDialog, setPromptDialog] = useState<{
-    type: 'new_folder' | 'new_file' | 'rename' | 'delete';
-    title: string;
-    value: string;
-    targetPath?: string;
-    targetPaths?: string[];
-    isDir?: boolean;
-    isLocal?: boolean;
-  } | null>(null);
+  const [promptDialog, setPromptDialog] = useState<FileManagerPromptState | null>(null);
 
   // Context Menu state
-  const [contextMenu, setContextMenu] = useState<{
-    x: number;
-    y: number;
-    file?: RemoteFileInfo | null;
-    isLocal: boolean;
-  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<FileManagerContextMenuState | null>(null);
 
   // Toast message
   const [toast, setToast] = useState<string | null>(null);
@@ -3920,385 +3908,28 @@ export const FileManager: React.FC<FileManagerProps> = ({
         </div>
       </div>
 
-      {/* Context Menu (Portaled to document.body at POPOVER layer so never clipped by sidebar overflow or split dividers) */}
-      {contextMenu &&
-        createPortal(
-          <div
-            className={`fixed ${Z_LAYER.POPOVER} py-1.5 rounded-xl bg-slate-900/98 border border-slate-700/80 shadow-2xl backdrop-blur-md text-xs text-slate-200 min-w-[180px] max-h-[80vh] overflow-y-auto animate-fade-in`}
-            style={{
-              top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 360)),
-              left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 205)),
-            }}
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
-          >
-          {!contextMenu.file ? (
-            <>
-              {/* Background Context Menu: Refresh */}
-              <button
-                type="button"
-                onClick={() => {
-                  if (contextMenu.isLocal) loadLocalDirectory(localCurrentPath);
-                  else loadRemoteDirectory(currentPath);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-800 text-left transition-colors"
-              >
-                <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
-                <span>{t('refresh')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPromptDialog({
-                    type: 'new_folder',
-                    title: t('new_folder'),
-                    value: '',
-                    isLocal: contextMenu.isLocal,
-                  });
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-800 text-left transition-colors"
-              >
-                <FolderPlus className="w-3.5 h-3.5 text-amber-400" />
-                <span>{t('new_folder')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPromptDialog({
-                    type: 'new_file',
-                    title: t('new_file'),
-                    value: '',
-                    isLocal: contextMenu.isLocal,
-                  });
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-800 text-left transition-colors"
-              >
-                <FilePlus className="w-3.5 h-3.5 text-indigo-400" />
-                <span>{t('new_file')}</span>
-              </button>
-              {!contextMenu.isLocal && (
-                <>
-                  <div className="h-[1px] bg-slate-800 my-1" />
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setContextMenu(null);
-                      const localFile = await invoke<string | null>('pick_local_file_to_upload');
-                      if (localFile) {
-                        const fileName = localFile.split(/[/\\]/).pop() || 'uploaded_file';
-                        const target = currentPath.endsWith('/') ? `${currentPath}${fileName}` : `${currentPath}/${fileName}`;
-                        startUploadTask({
-                          name: fileName,
-                          path: localFile,
-                          is_dir: false,
-                          is_symlink: false,
-                          size: 0,
-                          modified: 0,
-                          permissions: '-rw-r--r--',
-                          owner: 'local',
-                          group: 'local',
-                        }, target);
-                      }
-                    }}
-                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors text-indigo-300"
-                  >
-                    <UploadCloud className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>{t('upload_file')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setContextMenu(null);
-                      const localFolder = await invoke<string | null>('pick_local_folder_to_upload');
-                      if (localFolder) {
-                        const folderName = localFolder.split(/[/\\]/).filter(Boolean).pop() || 'uploaded_folder';
-                        const target = currentPath.endsWith('/') ? `${currentPath}${folderName}` : `${currentPath}/${folderName}`;
-                        startUploadTask({
-                          name: folderName,
-                          path: localFolder,
-                          is_dir: true,
-                          is_symlink: false,
-                          size: 0,
-                          modified: 0,
-                          permissions: 'drwxr-xr-x',
-                          owner: 'local',
-                          group: 'local',
-                        }, target);
-                      }
-                    }}
-                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors text-indigo-300"
-                  >
-                    <FolderUp className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>{t('upload_folder')}</span>
-                  </button>
-                </>
-              )}
-            </>
-          ) : (
-            <>
-              {/* Open / View */}
-              <button
-                type="button"
-                onClick={() => {
-                  if (contextMenu.file!.is_dir) {
-                    if (contextMenu.isLocal) {
-                      loadLocalDirectory(contextMenu.file!.path);
-                    } else {
-                      loadRemoteDirectory(contextMenu.file!.path);
-                    }
-                  } else {
-                    handleOpenFileEditor(contextMenu.file!);
-                  }
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors"
-              >
-                {contextMenu.file.is_dir ? (
-                  <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
-                ) : (
-                  <Edit3 className="w-3.5 h-3.5 text-indigo-400" />
-                )}
-                <span>{contextMenu.file.is_dir ? t('open_folder') : t('edit_file')}</span>
-              </button>
-
-              {/* Requirement 4: Open with Local Application */}
-              {!contextMenu.file.is_dir && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleOpenWithLocalApp(contextMenu.file!, contextMenu.isLocal);
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors text-indigo-300"
-                >
-                  <ExternalLink className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>{t('open_with_local_app')}</span>
-                </button>
-              )}
-
-              {/* Requirement 2: Download to Desktop */}
-              {!contextMenu.isLocal && !contextMenu.file.is_dir && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleDownloadToDesktop(contextMenu.file!);
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors text-emerald-300"
-                >
-                  <MonitorDown className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{t('download_to_desktop')}</span>
-                </button>
-              )}
-
-              {/* Download (Remote -> Local) - Batch or Single */}
-              {!contextMenu.isLocal && selectedRemoteFiles.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleDownloadBatch();
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors font-medium text-sky-300"
-                >
-                  <DownloadCloud className="w-3.5 h-3.5 text-sky-400" />
-                  <span>
-                    {t('download_file')} ({selectedRemoteFiles.length})
-                  </span>
-                </button>
-              )}
-              {!contextMenu.isLocal && selectedRemoteFiles.length <= 1 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    startDownloadTask(contextMenu.file!);
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors"
-                >
-                  <DownloadCloud className="w-3.5 h-3.5 text-sky-400" />
-                  <span>{contextMenu.file.is_dir ? t('download_folder') : t('download_file')}</span>
-                </button>
-              )}
-
-              {/* Upload (Local -> Remote) - Batch or Single */}
-              {contextMenu.isLocal && selectedLocalFiles.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleUploadBatch();
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors font-medium text-indigo-300"
-                >
-                  <UploadCloud className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>
-                    {t('upload_to_remote')} ({selectedLocalFiles.length})
-                  </span>
-                </button>
-              )}
-              {contextMenu.isLocal && selectedLocalFiles.length <= 1 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    startUploadTask(contextMenu.file!);
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors"
-                >
-                  <UploadCloud className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>{contextMenu.file.is_dir ? t('upload_folder') : t('upload_to_remote')}</span>
-                </button>
-              )}
-
-              {/* Upload to remote directory (File & Folder) */}
-              {!contextMenu.isLocal && (
-                <>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const destDir = contextMenu.file!.is_dir ? contextMenu.file!.path : currentPath;
-                      setContextMenu(null);
-                      const localFile = await invoke<string | null>('pick_local_file_to_upload');
-                      if (localFile) {
-                        const fileName = localFile.split(/[/\\]/).pop() || 'uploaded_file';
-                        const target = destDir.endsWith('/') ? `${destDir}${fileName}` : `${destDir}/${fileName}`;
-                        startUploadTask({
-                          name: fileName,
-                          path: localFile,
-                          is_dir: false,
-                          is_symlink: false,
-                          size: 0,
-                          modified: 0,
-                          permissions: '-rw-r--r--',
-                          owner: 'local',
-                          group: 'local',
-                        }, target);
-                      }
-                    }}
-                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors text-indigo-300"
-                  >
-                    <UploadCloud className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>{t('upload_file')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const destDir = contextMenu.file!.is_dir ? contextMenu.file!.path : currentPath;
-                      setContextMenu(null);
-                      const localFolder = await invoke<string | null>('pick_local_folder_to_upload');
-                      if (localFolder) {
-                        const folderName = localFolder.split(/[/\\]/).filter(Boolean).pop() || 'uploaded_folder';
-                        const target = destDir.endsWith('/') ? `${destDir}${folderName}` : `${destDir}/${folderName}`;
-                        startUploadTask({
-                          name: folderName,
-                          path: localFolder,
-                          is_dir: true,
-                          is_symlink: false,
-                          size: 0,
-                          modified: 0,
-                          permissions: 'drwxr-xr-x',
-                          owner: 'local',
-                          group: 'local',
-                        }, target);
-                      }
-                    }}
-                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors text-indigo-300"
-                  >
-                    <FolderUp className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>{t('upload_folder')}</span>
-                  </button>
-                </>
-              )}
-
-              {/* Open in Terminal */}
-              {!contextMenu.isLocal && contextMenu.file.is_dir && onSendTerminalCommand && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSendTerminalCommand(`cd "${contextMenu.file!.path}"\n`);
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-600/30 text-left transition-colors"
-                >
-                  <Terminal className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{t('cd_in_terminal')}</span>
-                </button>
-              )}
-
-              <div className="h-[1px] bg-slate-800 my-1" />
-
-              {/* Copy Path */}
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(contextMenu.file!.path);
-                  showToast(t('path_copied'));
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-800 text-left transition-colors"
-              >
-                <Copy className="w-3.5 h-3.5 text-slate-400" />
-                <span>{t('copy_path')}</span>
-              </button>
-
-              {/* Rename */}
-              <button
-                type="button"
-                onClick={() => {
-                  setPromptDialog({
-                    type: 'rename',
-                    title: t('rename_item'),
-                    value: contextMenu.file!.name,
-                    targetPath: contextMenu.file!.path,
-                    isLocal: contextMenu.isLocal,
-                  });
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-800 text-left transition-colors"
-              >
-                <Edit3 className="w-3.5 h-3.5 text-slate-400" />
-                <span>{t('rename_item')}</span>
-              </button>
-
-              {/* Delete */}
-              <button
-                type="button"
-                onClick={() => {
-                  const selectedList = contextMenu.isLocal ? selectedLocalFiles : selectedRemoteFiles;
-                  const hasMultiple = selectedList.length > 1 && selectedList.some((f) => f.path === contextMenu.file!.path);
-                  if (hasMultiple) {
-                    setPromptDialog({
-                      type: 'delete',
-                      title: `${t('delete_selected_items')} (${selectedList.length} ${t('file_count')})`,
-                      value: selectedList.map((f) => f.name).join(', '),
-                      targetPaths: selectedList.map((f) => f.path),
-                      isLocal: contextMenu.isLocal,
-                    });
-                  } else {
-                    setPromptDialog({
-                      type: 'delete',
-                      title: t('delete_confirm'),
-                      value: contextMenu.file!.name,
-                      targetPath: contextMenu.file!.path,
-                      isDir: contextMenu.file!.is_dir,
-                      isLocal: contextMenu.isLocal,
-                    });
-                  }
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-rose-500/20 text-rose-400 text-left transition-colors"
-              >
-                <Trash2 className="w-3.5 h-3.5 text-rose-400" />
-                <span>{t('delete')}</span>
-              </button>
-            </>
-          )}
-        </div>,
-        document.body
+      {/* Context Menu (Portaled to document.body at POPOVER layer) */}
+      {contextMenu && (
+        <FileManagerContextMenu
+          contextMenu={contextMenu}
+          currentPath={currentPath}
+          localCurrentPath={localCurrentPath}
+          selectedRemoteFiles={selectedRemoteFiles}
+          selectedLocalFiles={selectedLocalFiles}
+          onClose={() => setContextMenu(null)}
+          onOpenPromptDialog={setPromptDialog}
+          onLoadLocalDirectory={loadLocalDirectory}
+          onLoadRemoteDirectory={loadRemoteDirectory}
+          onOpenFileEditor={handleOpenFileEditor}
+          onOpenWithLocalApp={handleOpenWithLocalApp}
+          onDownloadToDesktop={handleDownloadToDesktop}
+          onDownloadBatch={handleDownloadBatch}
+          onStartDownloadTask={startDownloadTask}
+          onUploadBatch={handleUploadBatch}
+          onStartUploadTask={startUploadTask}
+          onSendTerminalCommand={onSendTerminalCommand}
+          onShowToast={showToast}
+        />
       )}
 
       {/* Transfer Queue Drawer */}
@@ -4639,159 +4270,24 @@ export const FileManager: React.FC<FileManagerProps> = ({
         )}
 
       {/* Prompt / Confirmation Modal */}
-      {promptDialog &&
-        createPortal(
-          <div
-            className={`fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-sm flex items-center justify-center p-4`}
-            tabIndex={-1}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                const btn = document.getElementById('aiterminal-prompt-confirm-btn') as HTMLButtonElement | null;
-                btn?.click();
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                setPromptDialog(null);
-              }
-            }}
-          >
-            <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-5 flex flex-col gap-4 animate-scale-up">
-              <div className="font-semibold text-slate-100 text-sm">{promptDialog.title}</div>
-
-              {promptDialog.type === 'delete' ? (
-                <p className="text-xs text-slate-400">{t('delete_confirm_desc')}</p>
-              ) : (
-                <input
-                  type="text"
-                  value={promptDialog.value}
-                  onChange={(e) =>
-                    setPromptDialog((prev) => (prev ? { ...prev, value: e.target.value } : null))
-                  }
-                  autoFocus
-                  placeholder={
-                    promptDialog.type === 'new_folder'
-                      ? t('folder_name_placeholder')
-                      : promptDialog.type === 'new_file'
-                      ? t('file_name_placeholder')
-                      : t('new_name_placeholder')
-                  }
-                  className="w-full px-3 py-2 rounded-lg bg-[#070b14] border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 font-mono"
-                />
-              )}
-
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setPromptDialog(null)}
-                  className="px-3 py-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-xs transition-colors"
-                >
-                  {t('cancel')}
-                </button>
-                <button
-                  id="aiterminal-prompt-confirm-btn"
-                  type="button"
-                  autoFocus={promptDialog.type === 'delete'}
-                  onClick={async () => {
-                    const sess = getBackendSession();
-                    try {
-                      if (promptDialog.type === 'new_folder') {
-                        const newDirPath = currentPath.endsWith('/')
-                          ? `${currentPath}${promptDialog.value}`
-                          : `${currentPath}/${promptDialog.value}`;
-                        await invoke('create_remote_directory', {
-                          session: sess,
-                          ftpConfig: protocol === 'ftp' ? ftpConfig : null,
-                          path: newDirPath,
-                          protocol,
-                        });
-                      } else if (promptDialog.type === 'new_file') {
-                        const newFilePath = currentPath.endsWith('/')
-                          ? `${currentPath}${promptDialog.value}`
-                          : `${currentPath}/${promptDialog.value}`;
-                        await invoke('create_remote_file', {
-                          session: sess,
-                          path: newFilePath,
-                        });
-                      } else if (promptDialog.type === 'rename' && promptDialog.targetPath) {
-                        if (promptDialog.isLocal) {
-                          const normalized = promptDialog.targetPath.replace(/\\/g, '/');
-                          const lastSlash = normalized.lastIndexOf('/');
-                          const parent = lastSlash >= 0 ? normalized.substring(0, lastSlash) : '';
-                          const sep = promptDialog.targetPath.includes('/') ? '/' : '\\';
-                          const newTarget = parent ? `${parent}${sep}${promptDialog.value}` : promptDialog.value;
-                          await invoke('rename_local_item', {
-                            oldPath: promptDialog.targetPath,
-                            newPath: newTarget,
-                          });
-                          loadLocalDirectory(localCurrentPath, true);
-                        } else {
-                          const parent = promptDialog.targetPath.substring(
-                            0,
-                            promptDialog.targetPath.lastIndexOf('/')
-                          );
-                          const newTarget = `${parent}/${promptDialog.value}`;
-                          await invoke('rename_remote_item', {
-                            session: sess,
-                            ftpConfig: protocol === 'ftp' ? ftpConfig : null,
-                            oldPath: promptDialog.targetPath,
-                            newPath: newTarget,
-                            protocol,
-                          });
-                          loadRemoteDirectory(currentPath, true);
-                        }
-                      } else if (promptDialog.type === 'delete') {
-                        const pathsToDelete = promptDialog.targetPaths && promptDialog.targetPaths.length > 0
-                          ? promptDialog.targetPaths
-                          : promptDialog.targetPath
-                          ? [promptDialog.targetPath]
-                          : [];
-
-                        if (promptDialog.isLocal) {
-                          for (const p of pathsToDelete) {
-                            const fileObj = localFiles.find((f) => f.path === p);
-                            const isDir = fileObj ? fileObj.is_dir : !!promptDialog.isDir;
-                            await invoke('delete_local_item', {
-                              path: p,
-                              isDir,
-                            });
-                          }
-                          setSelectedLocalFiles([]);
-                          loadLocalDirectory(localCurrentPath, true);
-                        } else {
-                          for (const p of pathsToDelete) {
-                            const fileObj = files.find((f) => f.path === p);
-                            const isDir = fileObj ? fileObj.is_dir : !!promptDialog.isDir;
-                            await invoke('delete_remote_item', {
-                              session: sess,
-                              ftpConfig: protocol === 'ftp' ? ftpConfig : null,
-                              path: p,
-                              isDir,
-                              protocol,
-                            });
-                          }
-                          setSelectedRemoteFiles([]);
-                          loadRemoteDirectory(currentPath, true);
-                        }
-                      }
-                      showToast(t('success'));
-                    } catch (err) {
-                      showToast(`${t('failed')}: ${err}`);
-                    }
-                    setPromptDialog(null);
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-white text-xs font-medium transition-all ${
-                    promptDialog.type === 'delete'
-                      ? 'bg-rose-600 hover:bg-rose-500 shadow-md shadow-rose-600/30'
-                      : 'bg-indigo-600 hover:bg-indigo-500 shadow-md shadow-indigo-600/30'
-                  }`}
-                >
-                  {t('confirm')}
-                </button>
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
+      {promptDialog && (
+        <FileManagerPromptModal
+          promptDialog={promptDialog}
+          protocol={protocol}
+          ftpConfig={ftpConfig}
+          currentPath={currentPath}
+          localCurrentPath={localCurrentPath}
+          files={files}
+          localFiles={localFiles}
+          getBackendSession={getBackendSession}
+          onChangeDialog={setPromptDialog}
+          onLoadLocalDirectory={loadLocalDirectory}
+          onLoadRemoteDirectory={loadRemoteDirectory}
+          onClearLocalSelection={() => setSelectedLocalFiles([])}
+          onClearRemoteSelection={() => setSelectedRemoteFiles([])}
+          onShowToast={showToast}
+        />
+      )}
 
       {/* FTP Connection Settings Modal */}
       {isFtpModalOpen && (
