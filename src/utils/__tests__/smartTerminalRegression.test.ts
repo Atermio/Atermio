@@ -2101,6 +2101,34 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
           isSwitch: false,
         })
       ).toEqual({ type: 'confirm', prompt: '是否继续部署?' });
+
+      // Streaming apt/package-manager logs & network errors must NEVER false-trigger interactive input
+      for (const aptLine of [
+        'E: Failed to fetch http://cn.archive.ubuntu.com/ubuntu/pool/universe/libv/libvirt-login-shell_10.0.0_amd64.deb  Cannot initiate the connection to cn.archive.ubuntu.com:80 (2403:2c80:5::6). - connect (101: Network is unreachable)',
+        'E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?',
+        'Get:5 http://security.ubuntu.com/ubuntu noble-security InRelease [126 kB]',
+        'The following packages were automatically installed and are no longer required:',
+        '0% [Connecting to cn.archive.ubuntu.com (2403:2c80:5::6)]',
+      ]) {
+        expect(
+          detectInteractivePromptInfo({
+            rawOut: aptLine,
+            command: 'apt install -y qemu-system-x86 libvirt-daemon-system',
+            sessionType: 'ssh',
+            isSwitch: false,
+          }),
+          `streaming apt line should not trigger interactive prompt: ${aptLine}`
+        ).toBeNull();
+      }
+      // Genuine apt confirmation without `-y` still triggers cleanly
+      expect(
+        detectInteractivePromptInfo({
+          rawOut: 'After this operation, 128 MB of additional disk space will be used.\nDo you want to continue? [Y/n] ',
+          command: 'apt install qemu-system-x86',
+          sessionType: 'ssh',
+          isSwitch: false,
+        })
+      ).toEqual({ type: 'confirm', prompt: 'Do you want to continue? [Y/n]' });
     });
 
     it('filters benign non-zero exits while preserving real launch/connection errors and command-not-found checks', () => {

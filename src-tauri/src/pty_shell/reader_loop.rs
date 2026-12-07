@@ -1231,6 +1231,28 @@ impl UnifiedPtyManager {
                                     }
                                 }
 
+                                // Always clear `waiting_for_input` and refresh `last_output_at` whenever genuine
+                                // command output arrives on the primary buffer (even if a prior step briefly
+                                // touched alt-screen, e.g. apt/debconf), so active streams never stick in waiting state.
+                                if rt.active_cmd.phase == ActiveCmdPhase::Running
+                                    && !rt.active_cmd.silent_internal
+                                    && !rt.in_native_canvas
+                                    && !rt.vt.in_alt_screen
+                                {
+                                    let active_nonce = rt
+                                        .shell_stack
+                                        .last()
+                                        .map(|f| f.nonce.as_str())
+                                        .unwrap_or("");
+                                    let after_c = slice_after_c_marker(&text, active_nonce);
+                                    let cleaned_seg =
+                                        strip_native_canvas_protocol_noise(after_c, false);
+                                    if !cleaned_seg.is_empty() {
+                                        rt.active_cmd.last_output_at = Instant::now();
+                                        rt.active_cmd.waiting_for_input = false;
+                                    }
+                                }
+
                                 // Protocol-standard Primary-Buffer Interactive TUI promotion:
                                 // When a running command (not a nested shell handshake or internal query) emits
                                 // standard VT/DEC TUI signals (`?1h`, `?1000..1006h`, `?1004h`, `?2004h`, `?2026h`,

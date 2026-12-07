@@ -193,12 +193,40 @@ export function detectInteractivePromptInfo(params: {
   }
 
   const out = rawOut.trimEnd();
-  const lastLine = out.split('\n').pop()?.trim() || '';
+  // Strip CSI/OSC ANSI escapes before inspecting the trailing line for interactive prompts
+  const rawLastLine = out.split('\n').pop() || '';
+  const lastLine = rawLastLine
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .trim();
   const lower = lastLine.toLowerCase();
 
   if (readInfo.isRead && readInfo.isSecret && lastLine && !lastLine.startsWith('%')) {
     return { type: 'password', prompt: lastLine };
   }
+
+  // Reject streaming package-manager / URL / network-error log lines so continuous output
+  // (`apt update`, `apt install`, `curl`, `docker`) never false-triggers interactive input mode.
+  const looksLikeStreamingLogOrError =
+    lower.includes('http://') ||
+    lower.includes('https://') ||
+    lastLine.startsWith('E: ') ||
+    lastLine.startsWith('W: ') ||
+    lastLine.startsWith('N: ') ||
+    lastLine.startsWith('Err:') ||
+    lastLine.startsWith('Ign:') ||
+    lastLine.startsWith('Get:') ||
+    lastLine.startsWith('Hit:') ||
+    lower.startsWith('the following ') ||
+    lower.startsWith('suggested packages:') ||
+    lower.startsWith('recommended packages:') ||
+    lower.startsWith('processing triggers ') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('network is unreachable') ||
+    lower.includes('connection timed out') ||
+    lower.includes('connection refused') ||
+    /\[\s*(?:working|waiting for headers|connecting to |downloading |fetching )\b/i.test(lastLine) ||
+    /\[\d+(?:\.\d+)?\s*(?:b|kb|mb|gb)\]/i.test(lastLine);
 
   if (
     lower.includes('[y/n]') ||
@@ -216,6 +244,10 @@ export function detectInteractivePromptInfo(params: {
     /\b(?:y\/n|y\/d\/n|yes\/no)\b/i.test(lastLine)
   ) {
     return { type: 'confirm', prompt: lastLine };
+  }
+
+  if (looksLikeStreamingLogOrError) {
+    return null;
   }
 
   if (
@@ -256,11 +288,12 @@ export function detectInteractivePromptInfo(params: {
 
   // Explicit interactive query prompts ending with ':', '：', '?', or bracketed defaults
   if (
-    lastLine.endsWith(':') ||
-    lastLine.endsWith('：') ||
-    lastLine.endsWith('?') ||
-    /\[.*\]\??$/.test(lastLine) ||
-    /\(.*\)\??$/.test(lastLine)
+    lastLine.length <= 140 &&
+    (lastLine.endsWith(':') ||
+      lastLine.endsWith('：') ||
+      lastLine.endsWith('?') ||
+      /\[.*\]\??$/.test(lastLine) ||
+      /\(.*\)\??$/.test(lastLine))
   ) {
     if (
       !lastLine.startsWith('%') &&

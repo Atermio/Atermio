@@ -1057,21 +1057,42 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const isBusy = isExecuting || isAiThinking || isAiReviewing;
 
-  // Real-time detection of switch / command interactive confirmation or credential prompt
-  // Subshells manage their own dedicated prompt states (`isSubshellPasswordPrompt` / `subshellConfirmPrompt`),
-  // so skip `interactivePromptInfo` whenever a subshell is active to prevent duplicate prompts or misrouted input.
+  // Real-time detection of switch / command interactive confirmation or credential prompt.
+  // In Unified PTY mode (non-switch), rely on the Rust PTY engine's idle-cursor / password signals
+  // (plus explicit POSIX `read` builtins) so actively streaming commands (`apt`, `docker`, `curl`)
+  // never false-trigger interactive input mode mid-stream.
   const interactivePromptInfo = useMemo(() => {
     if (!isExecuting || activeSubshell) return null;
     const runningBlock = blocks.slice().reverse().find((b) => b.type === 'command_output' && b.data.status === 'running');
     if (!runningBlock || runningBlock.type !== 'command_output') return null;
+    const cmd = runningBlock.data.command || '';
+    if (
+      unifiedPtyActive &&
+      !isSwitch &&
+      !unifiedWaitingForInput &&
+      !unifiedPasswordHint &&
+      !runningBlock.data.awaitingInlinePrompt &&
+      !detectInlineShellRead(cmd).isRead
+    ) {
+      return null;
+    }
     return detectInteractivePromptInfo({
       rawOut: runningBlock.data.output || '',
-      command: runningBlock.data.command || '',
+      command: cmd,
       awaitingInlinePrompt: runningBlock.data.awaitingInlinePrompt,
       sessionType: session.type,
       isSwitch,
     });
-  }, [isExecuting, activeSubshell, blocks, session.type, isSwitch]);
+  }, [
+    isExecuting,
+    activeSubshell,
+    blocks,
+    session.type,
+    isSwitch,
+    unifiedPtyActive,
+    unifiedWaitingForInput,
+    unifiedPasswordHint,
+  ]);
 
   const isInteractivePromptWaiting = Boolean(interactivePromptInfo);
 

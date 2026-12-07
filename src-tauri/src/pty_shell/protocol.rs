@@ -529,8 +529,44 @@ pub fn classify_idle_cursor_line(cursor_line: &str, recent_output: &str) -> Idle
         return IdleCursorKind::Streaming;
     }
 
-    // 2. Transient progress bars, transfer rates, spinners, and in-flight status messages
-    if trimmed.contains('%')
+    // 2. Transient progress bars, transfer rates, spinners, package-manager logs, and in-flight status lines
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_like_bracketed_status = trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && (lower.starts_with("[working")
+            || lower.starts_with("[waiting")
+            || lower.starts_with("[connecting")
+            || lower.starts_with("[downloading")
+            || lower.starts_with("[fetching")
+            || lower.starts_with("[querying")
+            || lower.starts_with("[resolving")
+            || lower.starts_with("[logging in")
+            || lower.starts_with("[loading")
+            || lower.starts_with("[scanning")
+            || lower.starts_with("[building"));
+    let looks_like_pkg_or_log_line = lower.contains("http://")
+        || lower.contains("https://")
+        || trimmed.starts_with("E: ")
+        || trimmed.starts_with("W: ")
+        || trimmed.starts_with("N: ")
+        || trimmed.starts_with("Err:")
+        || trimmed.starts_with("Ign:")
+        || trimmed.starts_with("Get:")
+        || trimmed.starts_with("Hit:")
+        || lower.starts_with("the following ")
+        || lower.starts_with("suggested packages:")
+        || lower.starts_with("recommended packages:")
+        || lower.starts_with("reading ")
+        || lower.starts_with("building ")
+        || lower.starts_with("unpacking ")
+        || lower.starts_with("preparing to ")
+        || lower.starts_with("setting up ")
+        || lower.starts_with("processing triggers ")
+        || lower.starts_with("errors were encountered")
+        || lower.starts_with("waiting for cache lock");
+    if looks_like_bracketed_status
+        || looks_like_pkg_or_log_line
+        || trimmed.contains('%')
         || trimmed.contains("/s")
         || trimmed.contains("ETA")
         || trimmed.contains("[===")
@@ -549,7 +585,7 @@ pub fn classify_idle_cursor_line(cursor_line: &str, recent_output: &str) -> Idle
 
     // 3. Single-turn password / confirmation prompts stay inline (no fullscreen jump)
     if line_looks_like_password_prompt(trimmed)
-        || trimmed.ends_with('?')
+        || (trimmed.ends_with('?') && trimmed.len() <= 100)
         || trimmed.contains("[y/N]")
         || trimmed.contains("[Y/n]")
         || trimmed.contains("[y/n]")
@@ -618,7 +654,15 @@ pub fn classify_idle_cursor_line(cursor_line: &str, recent_output: &str) -> Idle
 
     // 5. Generic inline input prompts ending with `:` or `：` (`Enter name: `, `Command (m for help): `, `请选择：`):
     // mark as waiting for inline input so the UI stops the misleading "Streaming output" spinner.
-    if trimmed.len() <= 80 && (trimmed.ends_with(':') || trimmed.ends_with('：')) {
+    // Exclude bare log/section headings (`Error:`, `Warning:`, `Note:`, `Summary:`, `Info:`).
+    let is_bare_log_heading = matches!(
+        lower.as_str(),
+        "error:" | "warning:" | "note:" | "info:" | "debug:" | "fatal:" | "hint:" | "summary:"
+    );
+    if !is_bare_log_heading
+        && trimmed.len() <= 64
+        && (trimmed.ends_with(':') || trimmed.ends_with('：'))
+    {
         return IdleCursorKind::InlineInputPrompt;
     }
 

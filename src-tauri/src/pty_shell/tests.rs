@@ -471,6 +471,16 @@ fn launcher_rewriter_and_native_canvas_classifier_work() {
         "</div>",
         "<html lang=\"en\">",
         "This is a long prose log line pointing ->",
+        "The following packages were automatically installed and are no longer required:",
+        "The following NEW packages will be installed:",
+        "Suggested packages:",
+        "Processing triggers for libc-bin (2.39-0ubuntu8.4):",
+        "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+        "E: Failed to fetch http://cn.archive.ubuntu.com/ubuntu/pool/main/x/xorriso.deb  Cannot initiate the connection to cn.archive.ubuntu.com:80 (2403:2c80:5::6). - connect (101: Network is unreachable)",
+        "[Working]",
+        "[Waiting for headers]",
+        "[Connecting to cn.archive.ubuntu.com]",
+        "Get:5 http://security.ubuntu.com/ubuntu noble-security InRelease [126 kB]",
     ] {
         assert_eq!(
             classify_idle_cursor_line(streaming, ""),
