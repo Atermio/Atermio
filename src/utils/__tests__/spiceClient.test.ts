@@ -4,6 +4,8 @@ import {
   EmbeddedSpiceSession,
   FastSpiceWireReader,
   SpiceMouseInputController,
+  convertSpiceBitmapToWeb,
+  convertSpiceLzToWeb,
   isSpiceAuthError,
   isSpiceTlsMismatchError,
 } from '../spiceClient';
@@ -281,7 +283,7 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     ctrl.dispose();
   });
 
-  it('negotiates LZ preferred compression, omits VP8 overlay cap, preserves visible cursor on FLAGS_NONE, and populates live diagnostics', () => {
+  it('negotiates AUTO_LZ by default, supports live LZ switching, syncs MULTI_MEDIA_TIME, omits VP8 overlay cap, and preserves visible cursor on FLAGS_NONE', () => {
     const screen = document.createElement('div');
     screen.id = 'spice-screen-diag';
     document.body.append(screen);
@@ -294,6 +296,7 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     });
 
     const conn = (session as unknown as { conn: Record<string, unknown> }).conn as {
+      mm_time?: number;
       handle_mouse_mode: (current: number, supported: number) => void;
       process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
       display?: {
@@ -307,8 +310,14 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
       };
     };
 
-    // Simulate Main mouse mode negotiation
+    // Simulate Main mouse mode negotiation & MULTI_MEDIA_TIME sync
     conn.handle_mouse_mode(Constants.SPICE_MOUSE_MODE_CLIENT, 3);
+    const mmBuf = new ArrayBuffer(4);
+    new DataView(mmBuf).setUint32(0, 987654, true);
+    expect(
+      conn.process_channel_message({ type: Constants.SPICE_MSG_MAIN_MULTI_MEDIA_TIME, data: mmBuf })
+    ).toBe(true);
+    expect(conn.mm_time).toBe(987654);
 
     // Dispatch CHANNELS_LIST with DISPLAY + INPUTS + CURSOR
     const chanBuf = new ArrayBuffer(4 + 3 * 2);
@@ -345,14 +354,27 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     new DataView(authOk).setUint32(0, 0, true); // SPICE_LINK_ERR_OK
     conn.display!.process_inbound(authOk);
 
-    // Expect Display sent: [0] LinkHdr, [1] SPICE_MSGC_DISPLAY_INIT (101), [2] SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION (103, LZ=6)
+    // Expect Display sent: [0] LinkHdr, [1] SPICE_MSGC_DISPLAY_INIT (101), [2] PREFERRED_COMPRESSION (103, AUTO_LZ=3)
     expect(dispWs.sent).toHaveLength(3);
     const initDv = new DataView(dispWs.sent[1]);
     expect(initDv.getUint16(0, true)).toBe(101);
     const prefDv = new DataView(dispWs.sent[2]);
     expect(prefDv.getUint16(0, true)).toBe(103);
     expect(prefDv.getUint32(2, true)).toBe(1);
-    expect(prefDv.getUint8(6)).toBe(6); // SPICE_IMAGE_COMPRESSION_LZ
+    expect(prefDv.getUint8(6)).toBe(3); // SPICE_IMAGE_COMPRESSION_AUTO_LZ
+
+    expect(session.getDiagnostics().preferredCompression).toBe('AUTO_LZ');
+
+    // Live mid-session toggle to lossless LZ (6) and back to AUTO_LZ (3)
+    expect(session.setPreferredCompression('lz')).toBe(true);
+    expect(dispWs.sent).toHaveLength(4);
+    expect(new DataView(dispWs.sent[3]).getUint8(6)).toBe(6);
+    expect(session.getDiagnostics().preferredCompression).toBe('LZ');
+
+    expect(session.setPreferredCompression('auto')).toBe(true);
+    expect(dispWs.sent).toHaveLength(5);
+    expect(new DataView(dispWs.sent[4]).getUint8(6)).toBe(3);
+    expect(session.getDiagnostics().preferredCompression).toBe('AUTO_LZ');
 
     // Cursor visibility protection: visible=1 + FLAGS_NONE must keep cursor 'default' (NOT 'none')
     const curVisibleNone = new ArrayBuffer(7);
@@ -371,10 +393,270 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
 
     const diag = session.getDiagnostics();
     expect(diag.mouseMode).toBe('client');
-    expect(diag.preferredCompression).toBe('LZ');
     expect(diag.displayState).toBe('ready');
 
     session.stop();
+  });
+
+  it('convertSpiceBitmapToWeb honors padded row strides for top-down 32BIT, bottom-up RGBA (true alpha), and 24BIT bitmaps', () => {
+    const fakeCtx = {
+      createImageData: (w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      }),
+    } as unknown as CanvasRenderingContext2D;
+
+    // 1. Top-down 3x2 SPICE_BITMAP_FMT_32BIT with stride=20 (8 padding bytes per row filled with 0xEE garbage)
+    const raw32 = new Uint8Array(2 * 20).fill(0xee);
+    // Row 0 pixels (BGRX): (10, 20, 30), (40, 50, 60), (70, 80, 90)
+    raw32.set([30, 20, 10, 0, 60, 50, 40, 0, 90, 80, 70, 0], 0);
+    // Row 1 pixels (BGRX) starting at byte offset 20: (0, 255, 0), (1, 2, 3), (4, 5, 6)
+    raw32.set([0, 255, 0, 0, 3, 2, 1, 0, 6, 5, 4, 0], 20);
+
+    const img32 = convertSpiceBitmapToWeb(fakeCtx, {
+      format: Constants.SPICE_BITMAP_FMT_32BIT,
+      flags: Constants.SPICE_BITMAP_FLAGS_TOP_DOWN,
+      x: 3,
+      y: 2,
+      stride: 20,
+      data: raw32.buffer,
+    });
+    expect(img32).toBeDefined();
+    expect(Array.from(img32!.data.slice(0, 12))).toEqual([10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255]);
+    // Row 1 must start cleanly with green (0, 255, 0, 255) — NOT sheared padding bytes!
+    expect(Array.from(img32!.data.slice(12, 24))).toEqual([0, 255, 0, 255, 1, 2, 3, 255, 4, 5, 6, 255]);
+
+    // 2. Bottom-up 2x2 SPICE_BITMAP_FMT_RGBA with stride=16 (verifies vertical flip AND alpha=src+3, not blue=src+0)
+    const rawRgba = new Uint8Array(2 * 16).fill(0xaa);
+    // Stored row 0 (becomes visual bottom row 1): BGR=[10, 20, 30], A=128 ; BGR=[40, 50, 60], A=200
+    rawRgba.set([10, 20, 30, 128, 40, 50, 60, 200], 0);
+    // Stored row 1 (becomes visual top row 0) at byte 16: BGR=[5, 15, 25], A=64 ; BGR=[7, 17, 27], A=99
+    rawRgba.set([5, 15, 25, 64, 7, 17, 27, 99], 16);
+
+    const imgRgba = convertSpiceBitmapToWeb(fakeCtx, {
+      format: Constants.SPICE_BITMAP_FMT_RGBA,
+      flags: 0,
+      x: 2,
+      y: 2,
+      stride: 16,
+      data: rawRgba.buffer,
+    });
+    expect(imgRgba).toBeDefined();
+    expect(Array.from(imgRgba!.data)).toEqual([
+      25, 15, 5, 64, 27, 17, 7, 99,
+      30, 20, 10, 128, 60, 50, 40, 200,
+    ]);
+
+    // 3. Top-down 2x1 SPICE_BITMAP_FMT_24BIT with stride=8 (2 padding bytes)
+    const raw24 = new Uint8Array([3, 2, 1, 6, 5, 4, 0xff, 0xff]);
+    const img24 = convertSpiceBitmapToWeb(fakeCtx, {
+      format: Constants.SPICE_BITMAP_FMT_24BIT,
+      flags: Constants.SPICE_BITMAP_FLAGS_TOP_DOWN,
+      x: 2,
+      y: 1,
+      stride: 8,
+      data: raw24.buffer,
+    });
+    expect(img24).toBeDefined();
+    expect(Array.from(img24!.data)).toEqual([1, 2, 3, 255, 4, 5, 6, 255]);
+  });
+
+  it('convertSpiceLzToWeb accelerates RGB32 RLE/backrefs via Uint32Array and aligns bottom-up RGBA alpha rows', () => {
+    const fakeCtx = {
+      createImageData: (w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      }),
+    } as unknown as CanvasRenderingContext2D;
+
+    // RGB32 5x1:
+    // - 2 literal pixels (ctrl=1): [B=30,G=20,R=10], [B=60,G=50,R=40]
+    // - RLE match of length 2 from ofs=1 (ctrl=(2<<5)|0 = 64, code=0 -> len=2, ofs=1 -> repeats pixel 1 twice)
+    // - Non-overlapping match of length 1 from ofs=4 (ctrl=(1<<5)|0 = 32, code=3 -> len=1, ofs=4 -> copies pixel 0)
+    const lzRgb32 = new Uint8Array([
+      1, 30, 20, 10, 60, 50, 40,
+      64, 0,
+      32, 3,
+    ]);
+    const outRgb32 = convertSpiceLzToWeb(fakeCtx, {
+      type: Constants.LZ_IMAGE_TYPE_RGB32,
+      width: 5,
+      height: 1,
+      stride: 20,
+      top_down: 1,
+      length: lzRgb32.length,
+      data: lzRgb32.buffer,
+    });
+    expect(outRgb32).toBeDefined();
+    expect(Array.from(outRgb32!.data)).toEqual([
+      10, 20, 30, 255,
+      40, 50, 60, 255,
+      40, 50, 60, 255,
+      40, 50, 60, 255,
+      10, 20, 30, 255,
+    ]);
+
+    // Bottom-up (top_down=0) 1x2 RGBA:
+    // RGB stream: 2 literals -> stored row 0: RGB=(10,20,30), stored row 1: RGB=(40,50,60)
+    // Alpha stream: 2 literals -> stored row 0: A=111, stored row 1: A=222
+    // After flipping both RGB+alpha together: visual row 0=(40,50,60,222), visual row 1=(10,20,30,111)
+    const lzRgba = new Uint8Array([
+      1, 30, 20, 10, 60, 50, 40,
+      1, 111, 222,
+    ]);
+    const outRgba = convertSpiceLzToWeb(fakeCtx, {
+      type: Constants.LZ_IMAGE_TYPE_RGBA,
+      width: 1,
+      height: 2,
+      stride: 4,
+      top_down: 0,
+      length: lzRgba.length,
+      data: lzRgba.buffer,
+    });
+    expect(outRgba).toBeDefined();
+    expect(Array.from(outRgba!.data)).toEqual([40, 50, 60, 222, 10, 20, 30, 111]);
+  });
+
+  it('preserves strict SPICE wire draw order when synchronous DRAW_FILL arrives behind a pending off-thread JPEG decode', async () => {
+    const screen = document.createElement('div');
+    screen.id = 'spice-screen-order';
+    document.body.append(screen);
+
+    let resolveBitmap!: (bmp: ImageBitmap) => void;
+    const closeSpy = vi.fn();
+    const fakeBitmap = { width: 100, height: 100, close: closeSpy } as unknown as ImageBitmap;
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    const origImageBitmap = globalThis.ImageBitmap;
+    (globalThis as unknown as { ImageBitmap: unknown }).ImageBitmap = function FakeImageBitmap() {};
+    Object.setPrototypeOf(fakeBitmap, (globalThis as unknown as { ImageBitmap: { prototype: object } }).ImageBitmap.prototype);
+    (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = vi.fn(
+      () =>
+        new Promise<ImageBitmap>((resolve) => {
+          resolveBitmap = resolve;
+        })
+    );
+
+    try {
+      const session = new EmbeddedSpiceSession({
+        wsUrl: 'ws://127.0.0.1:40012',
+        screenId: screen.id,
+        password: '',
+        isViewOnly: () => false,
+      });
+
+      const conn = (session as unknown as { conn: Record<string, unknown> }).conn as {
+        process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+        display?: {
+          surfaces?: Record<number, { canvas: HTMLCanvasElement & { context?: CanvasRenderingContext2D | null } }>;
+          process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+        };
+      };
+
+      const chanBuf = new ArrayBuffer(4 + 2);
+      const cdv = new DataView(chanBuf);
+      cdv.setUint32(0, 1, true);
+      cdv.setUint8(4, Constants.SPICE_CHANNEL_DISPLAY);
+      cdv.setUint8(5, 0);
+      conn.process_channel_message({ type: Constants.SPICE_MSG_MAIN_CHANNELS_LIST, data: chanBuf });
+
+      const surfBuf = new ArrayBuffer(20);
+      const sdv = new DataView(surfBuf);
+      sdv.setUint32(0, 0, true);
+      sdv.setUint32(4, 200, true);
+      sdv.setUint32(8, 200, true);
+      sdv.setUint32(12, Constants.SPICE_SURFACE_FMT_32_xRGB, true);
+      sdv.setUint32(16, Constants.SPICE_SURFACE_FLAGS_PRIMARY, true);
+      conn.display!.process_channel_message({
+        type: Constants.SPICE_MSG_DISPLAY_SURFACE_CREATE,
+        data: surfBuf,
+      });
+
+      const ops: string[] = [];
+      conn.display!.surfaces![0].canvas.context = {
+        drawImage: vi.fn(() => ops.push('jpeg')),
+        fillRect: vi.fn(() => ops.push('fill')),
+        fillStyle: '',
+        save: vi.fn(),
+        restore: vi.fn(),
+      } as unknown as CanvasRenderingContext2D;
+
+      // 1. Build SPICE_MSG_DISPLAY_DRAW_COPY with SPICE_IMAGE_TYPE_JPEG
+      // SpiceMsgDisplayBase(21B) + SpiceCopy(offset:4 + src_area:16 + rop:2 + scale:1 + mask:13 = 36B) = 57B
+      // SpiceImage at offset 57: Descriptor(18B) + data_size(4B) + payload(4B) = 26B => total 83B
+      const jpegMsg = new ArrayBuffer(83);
+      const jdv = new DataView(jpegMsg);
+      jdv.setUint32(0, 0, true); // surface_id
+      jdv.setUint32(4, 0, true); // box.top
+      jdv.setUint32(8, 0, true); // box.left
+      jdv.setUint32(12, 100, true); // box.bottom
+      jdv.setUint32(16, 100, true); // box.right
+      jdv.setUint8(20, Constants.SPICE_CLIP_TYPE_NONE);
+      jdv.setUint32(21, 57, true); // src_bitmap offset
+      jdv.setUint32(25, 0, true); // src_area.top
+      jdv.setUint32(29, 0, true); // src_area.left
+      jdv.setUint32(33, 100, true); // src_area.bottom
+      jdv.setUint32(37, 100, true); // src_area.right
+      jdv.setUint16(41, 8, true); // rop PUT
+      jdv.setUint8(43, 0); // scale_mode
+      jdv.setUint8(44, 0); // mask.flags
+      jdv.setUint32(45, 0, true); // mask.pos.x
+      jdv.setUint32(49, 0, true); // mask.pos.y
+      jdv.setUint32(53, 0, true); // mask.bitmap offset=0
+      // SpiceImageDescriptor at 57
+      jdv.setUint32(57, 1, true); // id lo
+      jdv.setUint32(61, 0, true); // id hi
+      jdv.setUint8(65, Constants.SPICE_IMAGE_TYPE_JPEG);
+      jdv.setUint8(66, 0); // flags
+      jdv.setUint32(67, 100, true); // width
+      jdv.setUint32(71, 100, true); // height
+      jdv.setUint32(75, 4, true); // jpeg.data_size
+      jdv.setUint32(79, 0xd8ffd9ff, true);
+
+      expect(
+        conn.display!.process_channel_message({
+          type: Constants.SPICE_MSG_DISPLAY_DRAW_COPY,
+          data: jpegMsg,
+        })
+      ).toBe(true);
+
+      // 2. Immediately send synchronous SPICE_MSG_DISPLAY_DRAW_FILL while JPEG decode is still in flight
+      // Base(21B) + SpiceBrush(type:1 + color:4 = 5B) + rop(2B) + mask(13B) = 41B
+      const fillMsg = new ArrayBuffer(41);
+      const fdv = new DataView(fillMsg);
+      fdv.setUint32(0, 0, true); // surface_id
+      fdv.setUint32(4, 10, true); // box.top
+      fdv.setUint32(8, 10, true); // box.left
+      fdv.setUint32(12, 50, true); // box.bottom
+      fdv.setUint32(16, 50, true); // box.right
+      fdv.setUint8(20, Constants.SPICE_CLIP_TYPE_NONE);
+      fdv.setUint8(21, Constants.SPICE_BRUSH_TYPE_SOLID);
+      fdv.setUint32(22, 0x00112233, true);
+      fdv.setUint16(26, 8, true); // rop PUT
+
+      expect(
+        conn.display!.process_channel_message({
+          type: Constants.SPICE_MSG_DISPLAY_DRAW_FILL,
+          data: fillMsg,
+        })
+      ).toBe(true);
+
+      // Fill MUST wait behind the earlier JPEG rather than being overwritten later!
+      expect(ops).toEqual([]);
+
+      resolveBitmap(fakeBitmap);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(ops).toEqual(['jpeg', 'fill']);
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+
+      session.stop();
+    } finally {
+      (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = origCreateImageBitmap;
+      (globalThis as unknown as { ImageBitmap: unknown }).ImageBitmap = origImageBitmap;
+    }
   });
 
   it('isolates multi-tab SPICE canvases, uses GPU drawImage for COPY_BITS without getImageData, preserves cursor vs playback, and sends Ctrl+Alt+Del cleanly', () => {

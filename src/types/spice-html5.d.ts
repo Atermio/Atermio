@@ -15,9 +15,14 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_CHANNEL_PLAYBACK: number;
     SPICE_CHANNEL_PORT: number;
     SPICE_MSG_MAIN_CHANNELS_LIST: number;
+    SPICE_MSG_MAIN_MULTI_MEDIA_TIME: number;
     SPICE_MSG_DISPLAY_COPY_BITS: number;
+    SPICE_MSG_DISPLAY_INVAL_LIST: number;
     SPICE_MSG_DISPLAY_INVAL_ALL_PIXMAPS: number;
+    SPICE_MSG_DISPLAY_DRAW_FILL: number;
     SPICE_MSG_DISPLAY_DRAW_COPY: number;
+    SPICE_MSG_DISPLAY_DRAW_BLACKNESS: number;
+    SPICE_MSG_DISPLAY_DRAW_WHITENESS: number;
     SPICE_MSG_DISPLAY_SURFACE_CREATE: number;
     SPICE_MSG_DISPLAY_SURFACE_DESTROY: number;
     SPICE_MSG_DISPLAY_STREAM_DATA: number;
@@ -28,6 +33,9 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_SURFACE_FLAGS_PRIMARY: number;
     SPICE_CLIP_TYPE_NONE: number;
     SPICE_CLIP_TYPE_RECTS: number;
+    SPICE_BRUSH_TYPE_NONE: number;
+    SPICE_BRUSH_TYPE_SOLID: number;
+    SPICE_BRUSH_TYPE_PATTERN: number;
     SPICE_IMAGE_TYPE_BITMAP: number;
     SPICE_IMAGE_TYPE_QUIC: number;
     SPICE_IMAGE_TYPE_LZ_RGB: number;
@@ -37,8 +45,15 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_IMAGE_TYPE_FROM_CACHE_LOSSLESS: number;
     SPICE_IMAGE_TYPE_JPEG_ALPHA: number;
     SPICE_IMAGE_FLAGS_CACHE_ME: number;
+    SPICE_BITMAP_FLAGS_TOP_DOWN: number;
+    SPICE_BITMAP_FMT_16BIT: number;
+    SPICE_BITMAP_FMT_24BIT: number;
     SPICE_BITMAP_FMT_32BIT: number;
+    SPICE_BITMAP_FMT_RGBA: number;
+    LZ_IMAGE_TYPE_RGB24: number;
+    LZ_IMAGE_TYPE_RGB32: number;
     LZ_IMAGE_TYPE_RGBA: number;
+    LZ_IMAGE_TYPE_XXXA: number;
     SPICE_VIDEO_CODEC_TYPE_MJPEG: number;
     SPICE_VIDEO_CODEC_TYPE_VP8: number;
     SPICE_MOUSE_MODE_SERVER: number;
@@ -218,6 +233,17 @@ declare module '@spice-project/spice-html5/src/spicemsg.js' {
     surface_id: number;
     box: SpiceRect;
     clip: SpiceClip;
+    from_dv(dv: DataView, at: number, mb: ArrayBuffer): number;
+  }
+
+  export class SpiceMsgDisplayDrawFill {
+    base: SpiceMsgDisplayBase;
+    data: {
+      brush: { type: number; color: number };
+      rop_descriptor: number;
+      mask: { flags: number; bitmap: SpiceImage | null };
+    };
+    constructor(data: ArrayBuffer);
   }
 
   export class SpiceMsgDisplayDrawCopy {
@@ -235,6 +261,12 @@ declare module '@spice-project/spice-html5/src/spicemsg.js' {
   export class SpiceMsgDisplayCopyBits {
     base: SpiceMsgDisplayBase;
     src_pos: SpicePoint;
+    constructor(data: ArrayBuffer);
+  }
+
+  export class SpiceMsgDisplayInvalList {
+    count: number;
+    resources: Array<{ type: number; id: number }>;
     constructor(data: ArrayBuffer);
   }
 
@@ -436,6 +468,8 @@ declare module '@spice-project/spice-html5/src/spiceconn.js' {
     mousex?: number;
     mousey?: number;
     agent_connected?: boolean;
+    mm_time?: number;
+    our_mm_time?: number;
     relative_now(): number;
     handle_mouse_mode(current: number, supported: number): void;
     stop(msg?: string): void;
@@ -480,7 +514,7 @@ declare module '@spice-project/spice-html5/src/spiceconn.js' {
       }
     >;
     streams?: Record<number, SpiceDisplayStream | undefined>;
-    cache?: Record<number, ImageData>;
+    cache?: Record<number, ImageData | HTMLCanvasElement>;
     primary_surface?: number;
     hook_events(): void;
     unhook_events(): void;

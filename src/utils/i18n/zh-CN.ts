@@ -2273,6 +2273,11 @@ export const zhCN = {
   git_prompt_untracked: '未跟踪',
   git_prompt_ahead: '领先',
   git_prompt_behind: '落后',
+  spice_codec_auto: '省流 JPEG',
+  spice_codec_lz: '无损 LZ',
+  spice_codec_toggle_tip: '实时切换 SPICE 图像压缩模式：省流 JPEG（AUTO_LZ，远程最流畅）或纯无损 LZ',
+  spice_codec_switched_auto: '已切换至自动省流模式 (AUTO_LZ / JPEG)',
+  spice_codec_switched_lz: '已切换至无损压缩模式 (LZ)',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;

@@ -22,13 +22,18 @@ import {
   ShieldCheck,
   Sparkles,
   X,
+  Zap,
 } from 'lucide-react';
 import { AiAttachment, AiConfig, AiSuggestion, Session } from '../types';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
-import { EmbeddedSpiceSession, SpiceDiagnosticsSnapshot } from '../utils/spiceClient';
+import {
+  EmbeddedSpiceSession,
+  SpiceCompressionMode,
+  SpiceDiagnosticsSnapshot,
+} from '../utils/spiceClient';
 
 interface SpiceEmbeddedViewProps {
   session: Session;
@@ -91,6 +96,9 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   const [viewOnly, setViewOnly] = useState<boolean>(false);
   const viewOnlyRef = useRef<boolean>(false);
   viewOnlyRef.current = viewOnly;
+  const [compressionMode, setCompressionMode] = useState<SpiceCompressionMode>('auto');
+  const compressionModeRef = useRef<SpiceCompressionMode>('auto');
+  compressionModeRef.current = compressionMode;
 
   const [spiceError, setSpiceError] = useState<string | null>(null);
   const [spiceErrorKind, setSpiceErrorKind] = useState<'auth' | 'tls' | 'network' | 'protocol' | null>(null);
@@ -135,6 +143,14 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
     setToast(msg);
     setTimeout(() => setToast(null), 2600);
   }, []);
+
+  const handleToggleCompression = useCallback(() => {
+    const next: SpiceCompressionMode = compressionModeRef.current === 'auto' ? 'lz' : 'auto';
+    setCompressionMode(next);
+    compressionModeRef.current = next;
+    spiceRef.current?.setPreferredCompression(next);
+    showToast(next === 'auto' ? t('spice_codec_switched_auto') : t('spice_codec_switched_lz'));
+  }, [showToast, t]);
 
   // Sync mode/options when switching between SPICE sessions
   useEffect(() => {
@@ -250,6 +266,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           wsUrl: bridge.ws_url,
           screenId,
           password: effectiveSpicePassword,
+          compressionMode: compressionModeRef.current,
           isViewOnly: () => viewOnlyRef.current,
           onConnected: () => {
             if (connectSeqRef.current !== seq) return;
@@ -805,6 +822,23 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
             <>
               <button
                 type="button"
+                onClick={handleToggleCompression}
+                disabled={!isConnectedNow}
+                className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer disabled:opacity-40 transition-colors whitespace-nowrap ${
+                  compressionMode === 'auto'
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                }`}
+                title={t('spice_codec_toggle_tip')}
+              >
+                <Zap className="w-3 h-3" />
+                {!isNarrow && (
+                  <span>{compressionMode === 'auto' ? t('spice_codec_auto') : t('spice_codec_lz')}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowDiagnostics((v) => !v)}
                 className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer transition-colors whitespace-nowrap ${
                   showDiagnostics
@@ -1056,7 +1090,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
 
               <span className="text-slate-400">{t('spice_diag_display_codec')}</span>
               <span className="text-right text-slate-200">
-                [{diagSnapshot.preferredCompression}] {diagSnapshot.fps}fps · LZ:{diagSnapshot.framesLz} QUIC:{diagSnapshot.framesQuic} JPG:{diagSnapshot.framesJpeg + diagSnapshot.framesMjpeg} CP:{diagSnapshot.framesCopyBits}
+                [{diagSnapshot.preferredCompression}] {diagSnapshot.fps}fps · JPG:{diagSnapshot.framesJpeg + diagSnapshot.framesMjpeg} LZ:{diagSnapshot.framesLz} BMP:{diagSnapshot.framesBitmap} QUIC:{diagSnapshot.framesQuic} CP:{diagSnapshot.framesCopyBits}
               </span>
 
               <span className="text-slate-400">{t('spice_diag_decode_time')}</span>

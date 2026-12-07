@@ -2271,4 +2271,9 @@ export const enUS: Record<I18nKey, string> = {
   git_prompt_untracked: 'Untracked',
   git_prompt_ahead: 'Ahead',
   git_prompt_behind: 'Behind',
+  spice_codec_auto: 'Auto JPEG',
+  spice_codec_lz: 'Lossless LZ',
+  spice_codec_toggle_tip: 'Switch SPICE image compression live: Auto JPEG (AUTO_LZ, fastest over WAN/SSH) or lossless LZ',
+  spice_codec_switched_auto: 'Switched to Auto WAN compression (AUTO_LZ / JPEG)',
+  spice_codec_switched_lz: 'Switched to lossless LZ compression',
 };

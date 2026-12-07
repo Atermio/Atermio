@@ -8,13 +8,13 @@ import { SpiceCursorConn } from '@spice-project/spice-html5/src/cursor.js';
 import { SpicePlaybackConn } from '@spice-project/spice-html5/src/playback.js';
 import { SpiceWireReader } from '@spice-project/spice-html5/src/wire.js';
 import * as Quic from '@spice-project/spice-html5/src/quic.js';
-import { convert_spice_lz_to_web } from '@spice-project/spice-html5/src/lz.js';
-import { convert_spice_bitmap_to_web } from '@spice-project/spice-html5/src/bitmap.js';
 import { SpiceRect } from '@spice-project/spice-html5/src/spicetype.js';
 import type {
+  SpiceBitmapData,
   SpiceClip,
   SpiceCursor,
   SpiceImageDescriptor,
+  SpiceLzData,
 } from '@spice-project/spice-html5/src/spicetype.js';
 import type {
   SpiceConn,
@@ -29,8 +29,12 @@ import type {
 
 // Official spice-protocol constants absent from spice-html5@0.2.1 enums.js
 const SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION = 103;
+const SPICE_IMAGE_COMPRESSION_AUTO_LZ = 3;
 const SPICE_IMAGE_COMPRESSION_LZ = 6;
 const WS_READY_STATE_OPEN = 1;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+export type SpiceCompressionMode = 'auto' | 'lz';
 
 export interface SpiceDiagnosticsSnapshot {
   mainState: string;
@@ -39,7 +43,7 @@ export interface SpiceDiagnosticsSnapshot {
   cursorState: string;
   mouseMode: 'client' | 'server' | 'unknown';
   supportedMouseModes: number;
-  preferredCompression: 'LZ' | 'default';
+  preferredCompression: 'AUTO_LZ' | 'LZ' | 'default';
   mouseMoveTx: number;
   mouseClickTx: number;
   mouseAckRx: number;
@@ -65,7 +69,7 @@ export interface SpiceDiagnosticsSnapshot {
 interface InternalSpiceDiagnostics {
   mouseMode: 'client' | 'server' | 'unknown';
   supportedMouseModes: number;
-  preferredCompression: 'LZ' | 'default';
+  preferredCompression: 'AUTO_LZ' | 'LZ' | 'default';
   mouseMoveTx: number;
   mouseClickTx: number;
   mouseAckRx: number;
@@ -83,6 +87,7 @@ interface InternalSpiceDiagnostics {
   totalDecodeMs: number;
   decodeSamples: number;
   lastDecodeMs: number;
+  totalQuicDecodeMs: number;
   recentFrameTimestamps: number[];
   lastWarning: string | null;
   inputsError: string | null;
@@ -110,6 +115,7 @@ function createInitialDiagnostics(): InternalSpiceDiagnostics {
     totalDecodeMs: 0,
     decodeSamples: 0,
     lastDecodeMs: 0,
+    totalQuicDecodeMs: 0,
     recentFrameTimestamps: [],
     lastWarning: null,
     inputsError: null,
@@ -122,16 +128,18 @@ function recordDisplayFrameMetric(
   decodeMs: number
 ): void {
   if (!diag) return;
+  const clampedMs = Math.max(0, decodeMs);
   diag.framesTotal++;
-  if (kind === 'quic') diag.framesQuic++;
-  else if (kind === 'lz') diag.framesLz++;
+  if (kind === 'quic') {
+    diag.framesQuic++;
+    diag.totalQuicDecodeMs += clampedMs;
+  } else if (kind === 'lz') diag.framesLz++;
   else if (kind === 'jpeg') diag.framesJpeg++;
   else if (kind === 'bitmap') diag.framesBitmap++;
   else if (kind === 'copybits') diag.framesCopyBits++;
   else if (kind === 'surface') diag.framesSurface++;
   else if (kind === 'mjpeg') diag.framesMjpeg++;
 
-  const clampedMs = Math.max(0, decodeMs);
   diag.lastDecodeMs = clampedMs;
   diag.totalDecodeMs += clampedMs;
   diag.decodeSamples++;
@@ -152,6 +160,7 @@ export interface EmbeddedSpiceOptions {
   wsUrl: string;
   screenId: string;
   password?: string;
+  compressionMode?: SpiceCompressionMode;
   isViewOnly: () => boolean;
   onConnected?: () => void;
   onAgentReady?: () => void;
@@ -175,12 +184,18 @@ type SurfaceCanvas = HTMLCanvasElement & {
   };
 };
 
+interface PatchedDisplayConnInternal extends SpiceDisplayConnType {
+  __aitSetCompression?: (mode: SpiceCompressionMode) => boolean;
+}
+
 interface EmbeddedMainConnInternal extends SpiceMainConnType {
   __aitOpts: EmbeddedSpiceOptions;
   __aitPrimaryCanvas: HTMLCanvasElement | null;
   __aitStopped: boolean;
   __aitMouseController?: SpiceMouseInputController | null;
   __aitDiag: InternalSpiceDiagnostics;
+  __aitCompressionMode: SpiceCompressionMode;
+  display?: PatchedDisplayConnInternal;
 }
 
 /**
@@ -812,10 +827,357 @@ function decodeBlobViaImageFallback(
   img.src = url;
 }
 
+function closeBitmapSource(source: ImageBitmap | HTMLImageElement | null | undefined): void {
+  if (source && typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
+    try {
+      source.close();
+    } catch {
+      // Ignore already-closed ImageBitmap
+    }
+  }
+}
+
+/**
+ * Stride-exact, Uint32Array-accelerated decoder for `SPICE_IMAGE_TYPE_BITMAP`.
+ *
+ * Replaces upstream `@spice-project/spice-html5/src/bitmap.js`, which ignores `stride`
+ * padding (shearing narrow QXL boot/console dirty rects horizontally by `stride/4 - x`
+ * pixels per scanline), breaks bottom-up bitmaps, overruns `ImageData`, and copies
+ * the blue channel instead of alpha for `SPICE_BITMAP_FMT_RGBA`.
+ */
+export function convertSpiceBitmapToWeb(
+  context: CanvasRenderingContext2D,
+  spiceBitmap: SpiceBitmapData
+): ImageData | undefined {
+  const width = spiceBitmap.x;
+  const height = spiceBitmap.y;
+  const stride = spiceBitmap.stride;
+  if (width <= 0 || height <= 0 || stride <= 0) return undefined;
+
+  const fmt = spiceBitmap.format;
+  if (
+    fmt !== Constants.SPICE_BITMAP_FMT_32BIT &&
+    fmt !== Constants.SPICE_BITMAP_FMT_RGBA &&
+    fmt !== Constants.SPICE_BITMAP_FMT_24BIT &&
+    fmt !== Constants.SPICE_BITMAP_FMT_16BIT
+  ) {
+    return undefined;
+  }
+
+  const u8 = new Uint8Array(spiceBitmap.data);
+  const ret = context.createImageData(width, height);
+  const out = ret.data;
+  const out32 = IS_LITTLE_ENDIAN
+    ? new Uint32Array(out.buffer, out.byteOffset, width * height)
+    : null;
+  const topDown = (spiceBitmap.flags & Constants.SPICE_BITMAP_FLAGS_TOP_DOWN) !== 0;
+
+  if (fmt === Constants.SPICE_BITMAP_FMT_32BIT || fmt === Constants.SPICE_BITMAP_FMT_RGBA) {
+    const isRgba = fmt === Constants.SPICE_BITMAP_FMT_RGBA;
+    for (let row = 0; row < height; row++) {
+      const srcRow = topDown ? row * stride : (height - 1 - row) * stride;
+      if (srcRow < 0 || srcRow >= u8.byteLength) continue;
+      const maxCols = Math.min(width, (u8.byteLength - srcRow) >>> 2);
+      if (out32) {
+        let src = srcRow;
+        let dst = row * width;
+        if (isRgba) {
+          for (let x = 0; x < maxCols; x++, src += 4, dst++) {
+            out32[dst] = (u8[src + 3] << 24) | (u8[src] << 16) | (u8[src + 1] << 8) | u8[src + 2];
+          }
+        } else {
+          for (let x = 0; x < maxCols; x++, src += 4, dst++) {
+            out32[dst] = 0xff000000 | (u8[src] << 16) | (u8[src + 1] << 8) | u8[src + 2];
+          }
+        }
+      } else {
+        let src = srcRow;
+        let dst = row * width * 4;
+        for (let x = 0; x < maxCols; x++, src += 4, dst += 4) {
+          out[dst] = u8[src + 2];
+          out[dst + 1] = u8[src + 1];
+          out[dst + 2] = u8[src];
+          out[dst + 3] = isRgba ? u8[src + 3] : 255;
+        }
+      }
+    }
+    return ret;
+  }
+
+  if (fmt === Constants.SPICE_BITMAP_FMT_24BIT) {
+    for (let row = 0; row < height; row++) {
+      const srcRow = topDown ? row * stride : (height - 1 - row) * stride;
+      if (srcRow < 0 || srcRow >= u8.byteLength) continue;
+      const maxCols = Math.min(width, Math.floor((u8.byteLength - srcRow) / 3));
+      if (out32) {
+        let src = srcRow;
+        let dst = row * width;
+        for (let x = 0; x < maxCols; x++, src += 3, dst++) {
+          out32[dst] = 0xff000000 | (u8[src] << 16) | (u8[src + 1] << 8) | u8[src + 2];
+        }
+      } else {
+        let src = srcRow;
+        let dst = row * width * 4;
+        for (let x = 0; x < maxCols; x++, src += 3, dst += 4) {
+          out[dst] = u8[src + 2];
+          out[dst + 1] = u8[src + 1];
+          out[dst + 2] = u8[src];
+          out[dst + 3] = 255;
+        }
+      }
+    }
+    return ret;
+  }
+
+  // SPICE_BITMAP_FMT_16BIT (little-endian RGB555)
+  for (let row = 0; row < height; row++) {
+    const srcRow = topDown ? row * stride : (height - 1 - row) * stride;
+    if (srcRow < 0 || srcRow >= u8.byteLength) continue;
+    const maxCols = Math.min(width, (u8.byteLength - srcRow) >>> 1);
+    let src = srcRow;
+    let dst = row * width * 4;
+    for (let x = 0; x < maxCols; x++, src += 2, dst += 4) {
+      const px = u8[src] | (u8[src + 1] << 8);
+      const r5 = (px >> 10) & 31;
+      const g5 = (px >> 5) & 31;
+      const b5 = px & 31;
+      out[dst] = (r5 << 3) | (r5 >> 2);
+      out[dst + 1] = (g5 << 3) | (g5 >> 2);
+      out[dst + 2] = (b5 << 3) | (b5 >> 2);
+      out[dst + 3] = 255;
+    }
+  }
+  return ret;
+}
+
+function flipImageDataRowsInPlace(img: ImageData): void {
+  const w = img.width;
+  const h = img.height;
+  if (w <= 0 || h <= 1) return;
+  const u32 = new Uint32Array(img.data.buffer, img.data.byteOffset, w * h);
+  const tmp = new Uint32Array(w);
+  const half = h >>> 1;
+  for (let y = 0; y < half; y++) {
+    const topOff = y * w;
+    const botOff = (h - 1 - y) * w;
+    tmp.set(u32.subarray(topOff, topOff + w));
+    u32.copyWithin(topOff, botOff, botOff + w);
+    u32.set(tmp, botOff);
+  }
+}
+
+function lzDecompressRgb(
+  inBuf: Uint8Array,
+  startAt: number,
+  outData: Uint8ClampedArray,
+  defaultAlpha: boolean
+): number {
+  const totalPixels = outData.byteLength >>> 2;
+  const inLen = inBuf.length;
+  const out32 = IS_LITTLE_ENDIAN
+    ? new Uint32Array(outData.buffer, outData.byteOffset, totalPixels)
+    : null;
+  const alphaMask = defaultAlpha ? 0xff000000 : 0;
+
+  let encoder = startAt;
+  let op = 0;
+
+  while (op < totalPixels && encoder < inLen) {
+    const ctrl = inBuf[encoder++];
+    if (ctrl >= 32) {
+      let len = (ctrl >> 5) - 1;
+      let ofs = (ctrl & 31) << 8;
+
+      if (len === 6) {
+        let code = 255;
+        while (code === 255 && encoder < inLen) {
+          code = inBuf[encoder++];
+          len += code;
+        }
+      }
+      if (encoder >= inLen) break;
+      const code = inBuf[encoder++];
+      ofs += code;
+
+      if (code === 255 && ofs - code === 31 << 8) {
+        if (encoder + 1 >= inLen) break;
+        ofs = (inBuf[encoder++] << 8) + inBuf[encoder++] + 8191;
+      }
+
+      len += 1;
+      ofs += 1;
+
+      const copyLen = Math.min(len, totalPixels - op);
+      let ref = op - ofs;
+      if (ref < 0 || copyLen <= 0) {
+        op += Math.max(0, copyLen);
+        continue;
+      }
+
+      if (out32) {
+        if (ref === op - 1) {
+          out32.fill(out32[ref], op, op + copyLen);
+          op += copyLen;
+        } else if (ref + copyLen <= op) {
+          out32.copyWithin(op, ref, ref + copyLen);
+          op += copyLen;
+        } else {
+          for (let k = 0; k < copyLen; k++) {
+            out32[op++] = out32[ref++];
+          }
+        }
+      } else {
+        for (let k = 0; k < copyLen; k++) {
+          const dstB = op * 4;
+          const refB = ref * 4;
+          outData[dstB] = outData[refB];
+          outData[dstB + 1] = outData[refB + 1];
+          outData[dstB + 2] = outData[refB + 2];
+          outData[dstB + 3] = outData[refB + 3];
+          op++;
+          ref++;
+        }
+      }
+    } else {
+      let litCount = Math.min(ctrl + 1, totalPixels - op);
+      if (out32) {
+        while (litCount-- > 0 && encoder + 2 < inLen) {
+          out32[op++] =
+            alphaMask | (inBuf[encoder] << 16) | (inBuf[encoder + 1] << 8) | inBuf[encoder + 2];
+          encoder += 3;
+        }
+      } else {
+        while (litCount-- > 0 && encoder + 2 < inLen) {
+          const dstB = op * 4;
+          outData[dstB] = inBuf[encoder + 2];
+          outData[dstB + 1] = inBuf[encoder + 1];
+          outData[dstB + 2] = inBuf[encoder];
+          if (defaultAlpha) {
+            outData[dstB + 3] = 255;
+          }
+          encoder += 3;
+          op++;
+        }
+      }
+    }
+  }
+
+  return encoder;
+}
+
+function lzDecompressAlpha(
+  inBuf: Uint8Array,
+  startAt: number,
+  outData: Uint8ClampedArray
+): number {
+  const totalPixels = outData.byteLength >>> 2;
+  const inLen = inBuf.length;
+  let encoder = startAt;
+  let op = 0;
+
+  while (op < totalPixels && encoder < inLen) {
+    const ctrl = inBuf[encoder++];
+    if (ctrl >= 32) {
+      let len = (ctrl >> 5) - 1;
+      let ofs = (ctrl & 31) << 8;
+
+      if (len === 6) {
+        let code = 255;
+        while (code === 255 && encoder < inLen) {
+          code = inBuf[encoder++];
+          len += code;
+        }
+      }
+      if (encoder >= inLen) break;
+      const code = inBuf[encoder++];
+      ofs += code;
+
+      if (code === 255 && ofs - code === 31 << 8) {
+        if (encoder + 1 >= inLen) break;
+        ofs = (inBuf[encoder++] << 8) + inBuf[encoder++] + 8191;
+      }
+
+      len += 3;
+      ofs += 1;
+
+      const copyLen = Math.min(len, totalPixels - op);
+      let ref = op - ofs;
+      if (ref < 0 || copyLen <= 0) {
+        op += Math.max(0, copyLen);
+        continue;
+      }
+
+      if (ref === op - 1) {
+        const val = outData[ref * 4 + 3];
+        for (let k = 0; k < copyLen; k++) {
+          outData[op * 4 + 3] = val;
+          op++;
+        }
+      } else {
+        for (let k = 0; k < copyLen; k++) {
+          outData[op * 4 + 3] = outData[ref * 4 + 3];
+          op++;
+          ref++;
+        }
+      }
+    } else {
+      let litCount = Math.min(ctrl + 1, totalPixels - op);
+      while (litCount-- > 0 && encoder < inLen) {
+        outData[op * 4 + 3] = inBuf[encoder++];
+        op++;
+      }
+    }
+  }
+
+  return encoder;
+}
+
+/**
+ * Uint32Array-accelerated SPICE LZ decoder using V8 native `fill` (RLE) and `copyWithin`
+ * (non-overlapping back-references). Supports RGB32, RGB24, RGBA, and XXXA, and fixes
+ * upstream `lz.js`'s bottom-up RGBA flip ordering so the alpha channel stays aligned.
+ */
+export function convertSpiceLzToWeb(
+  context: CanvasRenderingContext2D,
+  lzImage: SpiceLzData
+): ImageData | undefined {
+  if (lzImage.width <= 0 || lzImage.height <= 0) return undefined;
+  const u8 = new Uint8Array(lzImage.data);
+
+  if (
+    lzImage.type === Constants.LZ_IMAGE_TYPE_RGB32 ||
+    lzImage.type === Constants.LZ_IMAGE_TYPE_RGB24 ||
+    lzImage.type === Constants.LZ_IMAGE_TYPE_RGBA
+  ) {
+    const ret = context.createImageData(lzImage.width, lzImage.height);
+    const isRgba = lzImage.type === Constants.LZ_IMAGE_TYPE_RGBA;
+    const nextAt = lzDecompressRgb(u8, 0, ret.data, !isRgba);
+    if (isRgba) {
+      lzDecompressAlpha(u8, nextAt, ret.data);
+    }
+    if (!lzImage.top_down) {
+      flipImageDataRowsInPlace(ret);
+    }
+    return ret;
+  }
+
+  if (lzImage.type === Constants.LZ_IMAGE_TYPE_XXXA) {
+    const ret = context.createImageData(lzImage.width, lzImage.height);
+    lzDecompressAlpha(u8, 0, ret.data);
+    if (!lzImage.top_down) {
+      flipImageDataRowsInPlace(ret);
+    }
+    return ret;
+  }
+
+  return undefined;
+}
+
 /**
  * Decodes raw JPEG / MJPEG binary bytes directly via `Blob` + off-thread `createImageBitmap`
  * (Chromium libjpeg-turbo SIMD) with automatic `URL.createObjectURL` fallback if
  * `createImageBitmap` is unavailable or rejects non-standard JPEG headers.
+ * Ownership of any returned `ImageBitmap` is transferred to `onDecoded` (caller closes it).
  */
 function decodeJpegFast(
   data: ArrayBuffer | Uint8Array,
@@ -826,11 +1188,7 @@ function decodeJpegFast(
   if (typeof createImageBitmap === 'function') {
     createImageBitmap(blob).then(
       (bitmap) => {
-        try {
-          onDecoded(bitmap);
-        } finally {
-          bitmap.close();
-        }
+        onDecoded(bitmap);
       },
       () => {
         decodeBlobViaImageFallback(blob, onDecoded, onFailed);
@@ -847,20 +1205,24 @@ function withOptionalClip(
   clip: SpiceClip | undefined,
   draw: () => void
 ): void {
-  const rects = clip?.type === Constants.SPICE_CLIP_TYPE_RECTS ? clip.rects?.rects : undefined;
-  if (!rects || rects.length === 0) {
+  if (clip?.type === Constants.SPICE_CLIP_TYPE_RECTS) {
+    const rects = clip.rects?.rects;
+    // Empty SPICE_CLIP_TYPE_RECTS means an empty clip region (draw nothing)
+    if (!rects || rects.length === 0) {
+      return;
+    }
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      ctx.rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    }
+    ctx.clip();
     draw();
+    ctx.restore();
     return;
   }
-  ctx.save();
-  ctx.beginPath();
-  for (let i = 0; i < rects.length; i++) {
-    const r = rects[i];
-    ctx.rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
-  }
-  ctx.clip();
   draw();
-  ctx.restore();
 }
 
 function sendDisplayStreamReport(
@@ -969,24 +1331,73 @@ function createPatchedInputsConn(connOpts: SpiceConnOptions): SpiceInputsConnTyp
 
 /**
  * Creates a GPU-accelerated, session-isolated SpiceDisplayConn that:
- * - Advertises `SPICE_DISPLAY_CAP_PREF_COMPRESSION` and negotiates `LZ` (6) over slow
- *   strict-mode JS `QUIC` decoding when supported by the server
+ * - Advertises `SPICE_DISPLAY_CAP_PREF_COMPRESSION` and negotiates `AUTO_LZ` (3) by default
+ *   to unlock server-side WAN JPEG compression (5-15x smaller frames + off-thread SIMD decode),
+ *   with automatic QUIC fallback to `LZ` (6) if a server lacks JPEG WAN compression and sends slow QUIC,
+ *   plus live mid-session switching via `setPreferredCompression('auto' | 'lz')`
  * - Omits `SPICE_DISPLAY_CAP_CODEC_VP8` so upstream `display.js` never overlays a
  *   pointer-blocking `<video>` element on top of our interactive primary `<canvas>`
- * - Avoids global `spice_surface_0` ID collisions and uses `{ alpha: false }` on opaque xRGB surfaces
- * - Performs zero-readback GPU `drawImage` blits for `COPY_BITS` and `SURFACE` draws
- * - Decodes `JPEG`, `JPEG_ALPHA`, and `MJPEG` streams off-thread via `Blob` + `createImageBitmap`
- * - Reuses a single scratch canvas for alpha compositing instead of creating DOM nodes per draw
+ * - Uses stride-exact `convertSpiceBitmapToWeb` and `Uint32Array`-accelerated `convertSpiceLzToWeb`
+ * - Preserves strict SPICE wire compositing order across parallel off-thread `createImageBitmap` JPEG decodes
+ * - Avoids GPU-to-CPU `getImageData` readbacks for `COPY_BITS`, `SURFACE`, and JPEG `CACHE_ME` tiles
+ * - Handles `DRAW_FILL`, `DRAW_BLACKNESS`, `DRAW_WHITENESS`, and `SPICE_CLIP_TYPE_RECTS` accurately
  * - Wires our credit-aware, click-flushing `SpiceMouseInputController`
  */
-export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDisplayConnType {
-  const display = Object.create(SpiceDisplayConn.prototype) as SpiceDisplayConnType;
+export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDisplayConnInternal {
+  const display = Object.create(SpiceDisplayConn.prototype) as PatchedDisplayConnInternal;
   const origProcess = SpiceDisplayConn.prototype.process_channel_message;
   const origSendMsg = SpiceDisplayConn.prototype.send_msg;
   const origProcessInbound = SpiceDisplayConn.prototype.process_inbound;
 
   let scratchCanvas: HTMLCanvasElement | null = null;
   let scratchCtx: CanvasRenderingContext2D | null = null;
+  let serverSupportsPrefCompression = false;
+  let autoQuicGuardLocked = false;
+
+  interface PendingDrawSlot {
+    ready: boolean;
+    cancelled: boolean;
+    run: () => void;
+    cleanup?: () => void;
+  }
+  const pendingDraws: PendingDrawSlot[] = [];
+
+  const flushPendingDraws = (): void => {
+    while (pendingDraws.length > 0 && pendingDraws[0].ready) {
+      const slot = pendingDraws.shift()!;
+      if (!slot.cancelled) {
+        slot.run();
+      } else {
+        slot.cleanup?.();
+      }
+    }
+  };
+
+  const resetPendingDraws = (): void => {
+    while (pendingDraws.length > 0) {
+      const slot = pendingDraws.shift()!;
+      slot.cancelled = true;
+      slot.cleanup?.();
+    }
+  };
+
+  const runOrderedDraw = (fn: () => void): void => {
+    if (pendingDraws.length === 0) {
+      fn();
+      return;
+    }
+    pendingDraws.push({ ready: true, cancelled: false, run: fn });
+  };
+
+  const allocateAsyncDrawSlot = (): PendingDrawSlot => {
+    const slot: PendingDrawSlot = {
+      ready: false,
+      cancelled: false,
+      run: () => {},
+    };
+    pendingDraws.push(slot);
+    return slot;
+  };
 
   const getScratch = (
     w: number,
@@ -1007,6 +1418,37 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
     scratchCtx.globalCompositeOperation = 'source-over';
     return { canvas: scratchCanvas, ctx: scratchCtx };
   };
+
+  const sendPreferredCompression = (
+    conn: PatchedDisplayConnInternal,
+    mode: SpiceCompressionMode,
+    isAutoFallback = false
+  ): boolean => {
+    if (!serverSupportsPrefCompression || conn.state !== 'ready') return false;
+    const wireVal =
+      mode === 'lz' ? SPICE_IMAGE_COMPRESSION_LZ : SPICE_IMAGE_COMPRESSION_AUTO_LZ;
+    const prefPayload = new Uint8Array([wireVal]);
+    const prefMsg = new Messages.SpiceMiniData();
+    prefMsg.type = SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION;
+    prefMsg.size = 1;
+    prefMsg.data = prefPayload.buffer;
+    conn.send_msg(prefMsg);
+
+    const parent = conn.parent as EmbeddedMainConnInternal | undefined;
+    if (parent) {
+      if (!isAutoFallback) {
+        parent.__aitCompressionMode = mode;
+        autoQuicGuardLocked = mode === 'lz';
+      }
+      if (parent.__aitDiag) {
+        parent.__aitDiag.preferredCompression = mode === 'lz' ? 'LZ' : 'AUTO_LZ';
+      }
+    }
+    return true;
+  };
+
+  display.__aitSetCompression = (mode: SpiceCompressionMode): boolean =>
+    sendPreferredCompression(display, mode, false);
 
   display.send_hdr = function (this: SpiceDisplayConnType): void {
     const hdr = new Messages.SpiceLinkHeader();
@@ -1036,7 +1478,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
   };
 
   display.process_inbound = function (
-    this: SpiceDisplayConnType,
+    this: PatchedDisplayConnInternal,
     mb: ArrayBuffer,
     savedHeader?: unknown
   ): void {
@@ -1047,17 +1489,11 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
       // SpiceLinkReply.from_buffer uses `.unshift()`, placing word 0 at index length - 1
       const capWord0 = caps && caps.length > 0 ? caps[caps.length - 1] : 0;
       const prefBit = 1 << Constants.SPICE_DISPLAY_CAP_PREF_COMPRESSION;
-      if ((capWord0 & prefBit) !== 0) {
-        const prefPayload = new Uint8Array([SPICE_IMAGE_COMPRESSION_LZ]);
-        const prefMsg = new Messages.SpiceMiniData();
-        prefMsg.type = SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION;
-        prefMsg.size = 1;
-        prefMsg.data = prefPayload.buffer;
-        this.send_msg(prefMsg);
+      serverSupportsPrefCompression = (capWord0 & prefBit) !== 0;
+      if (serverSupportsPrefCompression) {
         const parent = this.parent as EmbeddedMainConnInternal | undefined;
-        if (parent?.__aitDiag) {
-          parent.__aitDiag.preferredCompression = 'LZ';
-        }
+        const requestedMode = parent?.__aitCompressionMode ?? 'auto';
+        sendPreferredCompression(this, requestedMode, false);
       }
     }
   };
@@ -1080,26 +1516,43 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
     const srcH = o.src_area ? o.src_area.bottom - srcTop : o.image_data.height;
     const dstX = o.base.box.left;
     const dstY = o.base.box.top;
+    const dstW = o.base.box.right - dstX;
+    const dstH = o.base.box.bottom - dstY;
 
-    // For opaque 32_xRGB surfaces created with `{ alpha: false }`, `putImageData` already
-    // ignores alpha in hardware — no CPU `stripAlpha` loop or scratch canvas is needed.
-    if (o.has_alpha && surface.format === Constants.SPICE_SURFACE_FMT_32_ARGB) {
+    const clip = o.base.clip;
+    const hasRectClip = clip?.type === Constants.SPICE_CLIP_TYPE_RECTS;
+    const clipRects = hasRectClip ? clip?.rects?.rects : undefined;
+
+    if (hasRectClip && (!clipRects || clipRects.length === 0)) {
+      // Empty clip region: skip canvas paint, still honor CACHE_ME below
+    } else if (
+      (o.has_alpha && surface.format === Constants.SPICE_SURFACE_FMT_32_ARGB) ||
+      (hasRectClip && clipRects && clipRects.length > 1) ||
+      (dstW > 0 && dstH > 0 && (dstW !== srcW || dstH !== srcH))
+    ) {
       const scratch = getScratch(o.image_data.width, o.image_data.height);
-      if (scratch) {
+      if (scratch && dstW > 0 && dstH > 0) {
         scratch.ctx.putImageData(o.image_data, 0, 0);
-        withOptionalClip(ctx, o.base.clip, () => {
-          ctx.drawImage(
-            scratch.canvas,
-            srcLeft,
-            srcTop,
-            srcW,
-            srcH,
-            dstX,
-            dstY,
-            o.base.box.right - dstX,
-            o.base.box.bottom - dstY
-          );
+        withOptionalClip(ctx, clip, () => {
+          ctx.drawImage(scratch.canvas, srcLeft, srcTop, srcW, srcH, dstX, dstY, dstW, dstH);
         });
+      }
+    } else if (hasRectClip && clipRects && clipRects.length === 1) {
+      const r = clipRects[0];
+      const ix1 = Math.max(dstX, r.left);
+      const iy1 = Math.max(dstY, r.top);
+      const ix2 = Math.min(dstX + srcW, r.right);
+      const iy2 = Math.min(dstY + srcH, r.bottom);
+      if (ix2 > ix1 && iy2 > iy1) {
+        ctx.putImageData(
+          o.image_data,
+          dstX - srcLeft,
+          dstY - srcTop,
+          srcLeft + (ix1 - dstX),
+          srcTop + (iy1 - dstY),
+          ix2 - ix1,
+          iy2 - iy1
+        );
       }
     } else if (srcLeft > 0 || srcTop > 0 || srcW !== o.image_data.width || srcH !== o.image_data.height) {
       ctx.putImageData(o.image_data, dstX - srcLeft, dstY - srcTop, srcLeft, srcTop, srcW, srcH);
@@ -1197,6 +1650,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
   };
 
   display.delete_surface = function (this: SpiceDisplayConnType, surfaceId: number) {
+    resetPendingDraws();
     const surface = this.surfaces?.[surfaceId];
     const canvas = surface?.canvas;
     if (this.primary_surface === surfaceId) {
@@ -1216,6 +1670,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
   };
 
   display.destroy_surfaces = function (this: SpiceDisplayConnType) {
+    resetPendingDraws();
     if (this.surfaces) {
       for (const idStr of Object.keys(this.surfaces)) {
         this.delete_surface(Number(idStr));
@@ -1227,10 +1682,33 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
     this.cache = undefined;
   };
 
+  const cacheSourceCanvas = (
+    conn: SpiceDisplayConnType,
+    id: number,
+    source: CanvasImageSource,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dw: number,
+    dh: number
+  ): void => {
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    const tile = document.createElement('canvas');
+    tile.width = dw;
+    tile.height = dh;
+    const tileCtx = tile.getContext('2d');
+    if (!tileCtx) return;
+    tileCtx.drawImage(source, sx, sy, sw, sh, 0, 0, dw, dh);
+    if (!conn.cache) conn.cache = {};
+    conn.cache[id] = tile;
+  };
+
   const drawDecodedJpeg = (
     conn: SpiceDisplayConnType,
     surfaceId: number,
     box: SpiceRect,
+    srcArea: SpiceRect | undefined,
     clip: SpiceClip | undefined,
     descriptor: SpiceImageDescriptor | null,
     alphaImg: ImageData | undefined,
@@ -1252,6 +1730,16 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
     const ctx = surface?.canvas?.context;
     const dw = box.right - box.left;
     const dh = box.bottom - box.top;
+    const srcTotalW = source.width || dw;
+    const srcTotalH = source.height || dh;
+    const sx = srcArea ? Math.max(0, Math.min(srcArea.left, srcTotalW)) : 0;
+    const sy = srcArea ? Math.max(0, Math.min(srcArea.top, srcTotalH)) : 0;
+    const sw = srcArea
+      ? Math.max(0, Math.min(srcArea.right - sx, srcTotalW - sx))
+      : srcTotalW;
+    const sh = srcArea
+      ? Math.max(0, Math.min(srcArea.bottom - sy, srcTotalH - sy))
+      : srcTotalH;
     const wantsCache = Boolean(descriptor && (descriptor.flags & Constants.SPICE_IMAGE_FLAGS_CACHE_ME));
 
     if (alphaImg) {
@@ -1261,30 +1749,34 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
         scratch.ctx.globalCompositeOperation = 'source-in';
         scratch.ctx.drawImage(source, 0, 0);
         scratch.ctx.globalCompositeOperation = 'source-over';
-        if (ctx) {
+        if (ctx && dw > 0 && dh > 0 && sw > 0 && sh > 0) {
           withOptionalClip(ctx, clip, () => {
-            ctx.drawImage(scratch.canvas, box.left, box.top);
+            ctx.drawImage(scratch.canvas, sx, sy, sw, sh, box.left, box.top, dw, dh);
           });
         }
         if (wantsCache && descriptor) {
-          if (!conn.cache) conn.cache = {};
-          conn.cache[descriptor.id] = scratch.ctx.getImageData(0, 0, alphaImg.width, alphaImg.height);
+          cacheSourceCanvas(
+            conn,
+            descriptor.id,
+            scratch.canvas,
+            0,
+            0,
+            alphaImg.width,
+            alphaImg.height,
+            alphaImg.width,
+            alphaImg.height
+          );
         }
       }
-    } else if (ctx && dw > 0 && dh > 0) {
-      withOptionalClip(ctx, clip, () => {
-        ctx.drawImage(source, box.left, box.top, dw, dh);
-      });
-      if (wantsCache && descriptor) {
-        if (!conn.cache) conn.cache = {};
-        conn.cache[descriptor.id] = ctx.getImageData(box.left, box.top, dw, dh);
+    } else if (dw > 0 && dh > 0 && sw > 0 && sh > 0) {
+      if (ctx) {
+        withOptionalClip(ctx, clip, () => {
+          ctx.drawImage(source, sx, sy, sw, sh, box.left, box.top, dw, dh);
+        });
       }
-    } else if (wantsCache && descriptor && dw > 0 && dh > 0) {
-      const scratch = getScratch(dw, dh);
-      if (scratch) {
-        scratch.ctx.drawImage(source, 0, 0, dw, dh);
-        if (!conn.cache) conn.cache = {};
-        conn.cache[descriptor.id] = scratch.ctx.getImageData(0, 0, dw, dh);
+      if (wantsCache && descriptor) {
+        // Pure GPU-to-GPU tile cache (avoids 20-60ms `ctx.getImageData` GPU pipeline stall)
+        cacheSourceCanvas(conn, descriptor.id, source, 0, 0, srcTotalW, srcTotalH, srcTotalW, srcTotalH);
       }
     }
 
@@ -1304,7 +1796,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
   };
 
   display.process_channel_message = function (
-    this: SpiceDisplayConnType,
+    this: PatchedDisplayConnInternal,
     msg: { type: number; data: ArrayBuffer }
   ): boolean {
     const parent = this.parent as EmbeddedMainConnInternal | undefined;
@@ -1313,25 +1805,79 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
     if (msg.type === Constants.SPICE_MSG_DISPLAY_COPY_BITS) {
       const t0 = performance.now();
       const copyBits = new Messages.SpiceMsgDisplayCopyBits(msg.data);
-      const surface = this.surfaces?.[copyBits.base.surface_id];
-      const canvas = surface?.canvas;
-      const ctx = canvas?.context;
-      if (!surface || !canvas || !ctx) return true;
+      runOrderedDraw(() => {
+        const surface = this.surfaces?.[copyBits.base.surface_id];
+        const canvas = surface?.canvas;
+        const ctx = canvas?.context;
+        if (!surface || !canvas || !ctx) return;
 
-      const sx = copyBits.src_pos.x;
-      const sy = copyBits.src_pos.y;
-      const dx = copyBits.base.box.left;
-      const dy = copyBits.base.box.top;
-      const w = Math.min(canvas.width - sx, copyBits.base.box.right - dx);
-      const h = Math.min(canvas.height - sy, copyBits.base.box.bottom - dy);
-      if (w > 0 && h > 0) {
-        // Direct GPU-to-GPU self-blit: avoids 20-60ms synchronous `getImageData` stalls
-        withOptionalClip(ctx, copyBits.base.clip, () => {
-          ctx.drawImage(canvas, sx, sy, w, h, dx, dy, w, h);
+        const sx = copyBits.src_pos.x;
+        const sy = copyBits.src_pos.y;
+        const dx = copyBits.base.box.left;
+        const dy = copyBits.base.box.top;
+        const w = Math.min(canvas.width - sx, copyBits.base.box.right - dx);
+        const h = Math.min(canvas.height - sy, copyBits.base.box.bottom - dy);
+        if (w > 0 && h > 0) {
+          // Direct GPU-to-GPU self-blit: avoids 20-60ms synchronous `getImageData` stalls
+          withOptionalClip(ctx, copyBits.base.clip, () => {
+            ctx.drawImage(canvas, sx, sy, w, h, dx, dy, w, h);
+          });
+        }
+        surface.draw_count = (surface.draw_count ?? 0) + 1;
+        recordDisplayFrameMetric(diag, 'copybits', performance.now() - t0);
+      });
+      return true;
+    }
+
+    if (msg.type === Constants.SPICE_MSG_DISPLAY_DRAW_FILL) {
+      const drawFill = new Messages.SpiceMsgDisplayDrawFill(msg.data);
+      if (
+        drawFill.data.brush.type === Constants.SPICE_BRUSH_TYPE_SOLID &&
+        !drawFill.data.mask?.bitmap
+      ) {
+        const color = drawFill.data.brush.color & 0xffffff;
+        const colorStr = `rgb(${color >> 16}, ${(color >> 8) & 0xff}, ${color & 0xff})`;
+        runOrderedDraw(() => {
+          const surface = this.surfaces?.[drawFill.base.surface_id];
+          const ctx = surface?.canvas?.context;
+          if (!surface || !ctx) return;
+          const dw = drawFill.base.box.right - drawFill.base.box.left;
+          const dh = drawFill.base.box.bottom - drawFill.base.box.top;
+          if (dw > 0 && dh > 0) {
+            withOptionalClip(ctx, drawFill.base.clip, () => {
+              ctx.fillStyle = colorStr;
+              ctx.fillRect(drawFill.base.box.left, drawFill.base.box.top, dw, dh);
+            });
+          }
+          surface.draw_count = (surface.draw_count ?? 0) + 1;
         });
+        return true;
       }
-      surface.draw_count = (surface.draw_count ?? 0) + 1;
-      recordDisplayFrameMetric(diag, 'copybits', performance.now() - t0);
+      return origProcess.call(this, msg);
+    }
+
+    if (
+      msg.type === Constants.SPICE_MSG_DISPLAY_DRAW_BLACKNESS ||
+      msg.type === Constants.SPICE_MSG_DISPLAY_DRAW_WHITENESS
+    ) {
+      const base = new Messages.SpiceMsgDisplayBase();
+      base.from_dv(new DataView(msg.data), 0, msg.data);
+      const fillColor =
+        msg.type === Constants.SPICE_MSG_DISPLAY_DRAW_BLACKNESS ? '#000000' : '#ffffff';
+      runOrderedDraw(() => {
+        const surface = this.surfaces?.[base.surface_id];
+        const ctx = surface?.canvas?.context;
+        if (!surface || !ctx) return;
+        const dw = base.box.right - base.box.left;
+        const dh = base.box.bottom - base.box.top;
+        if (dw > 0 && dh > 0) {
+          withOptionalClip(ctx, base.clip, () => {
+            ctx.fillStyle = fillColor;
+            ctx.fillRect(base.box.left, base.box.top, dw, dh);
+          });
+        }
+        surface.draw_count = (surface.draw_count ?? 0) + 1;
+      });
       return true;
     }
 
@@ -1351,11 +1897,6 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
       const imgType = srcBitmap.descriptor.type;
 
       if (imgType === Constants.SPICE_IMAGE_TYPE_SURFACE) {
-        const srcSurface =
-          srcBitmap.surface_id !== undefined ? this.surfaces?.[srcBitmap.surface_id] : undefined;
-        const srcCanvas = srcSurface?.canvas;
-        if (!srcSurface || !srcCanvas) return true;
-
         const srcArea = drawCopy.data.src_area;
         const sw = srcArea.right - srcArea.left;
         const sh = srcArea.bottom - srcArea.top;
@@ -1365,11 +1906,18 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
         const wantsCache = Boolean(
           srcBitmap.descriptor.flags & Constants.SPICE_IMAGE_FLAGS_CACHE_ME
         );
+        const srcSurfaceId = srcBitmap.surface_id;
 
-        if (sw > 0 && sh > 0 && dw > 0 && dh > 0) {
-          if (!wantsCache) {
-            withOptionalClip(targetCtx, drawCopy.base.clip, () => {
-              targetCtx.drawImage(
+        if (sw > 0 && sh > 0 && dw > 0 && dh > 0 && srcSurfaceId !== undefined) {
+          runOrderedDraw(() => {
+            const dstSurf = this.surfaces?.[drawCopy.base.surface_id];
+            const dstCtx = dstSurf?.canvas?.context;
+            const srcSurf = this.surfaces?.[srcSurfaceId];
+            const srcCanvas = srcSurf?.canvas;
+            if (!dstSurf || !dstCtx || !srcSurf || !srcCanvas) return;
+
+            withOptionalClip(dstCtx, drawCopy.base.clip, () => {
+              dstCtx.drawImage(
                 srcCanvas,
                 srcArea.left,
                 srcArea.top,
@@ -1381,29 +1929,12 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
                 dh
               );
             });
-            targetSurface.draw_count = (targetSurface.draw_count ?? 0) + 1;
+            if (wantsCache) {
+              cacheSourceCanvas(this, srcBitmap.descriptor.id, srcCanvas, srcArea.left, srcArea.top, sw, sh, sw, sh);
+            }
+            dstSurf.draw_count = (dstSurf.draw_count ?? 0) + 1;
             recordDisplayFrameMetric(diag, 'surface', performance.now() - t0);
-            return true;
-          }
-
-          if (srcCanvas.context) {
-            const imgData = srcCanvas.context.getImageData(srcArea.left, srcArea.top, sw, sh);
-            const computedSrcArea = new SpiceRect();
-            computedSrcArea.top = 0;
-            computedSrcArea.left = 0;
-            computedSrcArea.right = imgData.width;
-            computedSrcArea.bottom = imgData.height;
-            const ok = this.draw_copy_helper({
-              base: drawCopy.base,
-              src_area: computedSrcArea,
-              image_data: imgData,
-              tag: `copysurf.${srcBitmap.surface_id}`,
-              has_alpha: srcSurface.format !== Constants.SPICE_SURFACE_FMT_32_xRGB,
-              descriptor: srcBitmap.descriptor,
-            });
-            recordDisplayFrameMetric(diag, 'surface', performance.now() - t0);
-            return ok;
-          }
+          });
         }
         return true;
       }
@@ -1418,22 +1949,42 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
           srcBitmap.jpeg.data_size > 0 && srcBitmap.jpeg.data_size < rawJpeg.byteLength
             ? rawJpeg.slice(0, srcBitmap.jpeg.data_size)
             : rawJpeg;
+        const slot = allocateAsyncDrawSlot();
         decodeJpegFast(
           jpegSlice,
-          (source) =>
-            drawDecodedJpeg(
-              this,
-              drawCopy.base.surface_id,
-              drawCopy.base.box,
-              drawCopy.base.clip,
-              srcBitmap.descriptor,
-              undefined,
-              source,
-              t0,
-              false
-            ),
+          (source) => {
+            if (slot.cancelled || parent?.__aitStopped || this.state === 'closing') {
+              closeBitmapSource(source);
+              slot.ready = true;
+              flushPendingDraws();
+              return;
+            }
+            slot.cleanup = () => closeBitmapSource(source);
+            slot.run = () => {
+              try {
+                drawDecodedJpeg(
+                  this,
+                  drawCopy.base.surface_id,
+                  drawCopy.base.box,
+                  drawCopy.data.src_area,
+                  drawCopy.base.clip,
+                  srcBitmap.descriptor,
+                  undefined,
+                  source,
+                  t0,
+                  false
+                );
+              } finally {
+                closeBitmapSource(source);
+              }
+            };
+            slot.ready = true;
+            flushPendingDraws();
+          },
           () => {
             if (diag) diag.lastWarning = 'JPEG frame decode failed';
+            slot.ready = true;
+            flushPendingDraws();
           }
         );
         return true;
@@ -1446,24 +1997,44 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
         }
         let alphaImg: ImageData | undefined;
         if (targetSurface.format === Constants.SPICE_SURFACE_FMT_32_ARGB) {
-          alphaImg = convert_spice_lz_to_web(targetCtx, srcBitmap.jpeg_alpha.alpha);
+          alphaImg = convertSpiceLzToWeb(targetCtx, srcBitmap.jpeg_alpha.alpha);
         }
+        const slot = allocateAsyncDrawSlot();
         decodeJpegFast(
           srcBitmap.jpeg_alpha.data,
-          (source) =>
-            drawDecodedJpeg(
-              this,
-              drawCopy.base.surface_id,
-              drawCopy.base.box,
-              drawCopy.base.clip,
-              srcBitmap.descriptor,
-              alphaImg,
-              source,
-              t0,
-              false
-            ),
+          (source) => {
+            if (slot.cancelled || parent?.__aitStopped || this.state === 'closing') {
+              closeBitmapSource(source);
+              slot.ready = true;
+              flushPendingDraws();
+              return;
+            }
+            slot.cleanup = () => closeBitmapSource(source);
+            slot.run = () => {
+              try {
+                drawDecodedJpeg(
+                  this,
+                  drawCopy.base.surface_id,
+                  drawCopy.base.box,
+                  drawCopy.data.src_area,
+                  drawCopy.base.clip,
+                  srcBitmap.descriptor,
+                  alphaImg,
+                  source,
+                  t0,
+                  false
+                );
+              } finally {
+                closeBitmapSource(source);
+              }
+            };
+            slot.ready = true;
+            flushPendingDraws();
+          },
           () => {
             if (diag) diag.lastWarning = 'JPEG_ALPHA frame decode failed';
+            slot.ready = true;
+            flushPendingDraws();
           }
         );
         return true;
@@ -1474,21 +2045,24 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
           if (diag) diag.lastWarning = 'DrawCopy missing LZ_RGB payload';
           return false;
         }
-        const sourceImg = convert_spice_lz_to_web(targetCtx, srcBitmap.lz_rgb);
+        const sourceImg = convertSpiceLzToWeb(targetCtx, srcBitmap.lz_rgb);
         if (!sourceImg) {
           if (diag) diag.lastWarning = `Unsupported LZ type ${srcBitmap.lz_rgb.type}`;
           return false;
         }
-        const ok = this.draw_copy_helper({
-          base: drawCopy.base,
-          src_area: drawCopy.data.src_area,
-          image_data: sourceImg,
-          tag: `lz_rgb.${srcBitmap.lz_rgb.type}`,
-          has_alpha: srcBitmap.lz_rgb.type === Constants.LZ_IMAGE_TYPE_RGBA,
-          descriptor: srcBitmap.descriptor,
+        const lzType = srcBitmap.lz_rgb.type;
+        runOrderedDraw(() => {
+          this.draw_copy_helper({
+            base: drawCopy.base,
+            src_area: drawCopy.data.src_area,
+            image_data: sourceImg,
+            tag: `lz_rgb.${lzType}`,
+            has_alpha: lzType === Constants.LZ_IMAGE_TYPE_RGBA,
+            descriptor: srcBitmap.descriptor,
+          });
+          recordDisplayFrameMetric(diag, 'lz', performance.now() - t0);
         });
-        recordDisplayFrameMetric(diag, 'lz', performance.now() - t0);
-        return ok;
+        return true;
       }
 
       if (imgType === Constants.SPICE_IMAGE_TYPE_QUIC) {
@@ -1497,16 +2071,33 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
           return false;
         }
         const sourceImg = Quic.convert_spice_quic_to_web(targetCtx, srcBitmap.quic);
-        const ok = this.draw_copy_helper({
-          base: drawCopy.base,
-          src_area: drawCopy.data.src_area,
-          image_data: sourceImg,
-          tag: `copyquic.${srcBitmap.quic.type}`,
-          has_alpha: srcBitmap.quic.type === Quic.Constants.QUIC_IMAGE_TYPE_RGBA,
-          descriptor: srcBitmap.descriptor,
+        const quicType = srcBitmap.quic.type;
+        const quicDecodeMs = performance.now() - t0;
+        runOrderedDraw(() => {
+          this.draw_copy_helper({
+            base: drawCopy.base,
+            src_area: drawCopy.data.src_area,
+            image_data: sourceImg,
+            tag: `copyquic.${quicType}`,
+            has_alpha: quicType === Quic.Constants.QUIC_IMAGE_TYPE_RGBA,
+            descriptor: srcBitmap.descriptor,
+          });
+          recordDisplayFrameMetric(diag, 'quic', quicDecodeMs);
         });
-        recordDisplayFrameMetric(diag, 'quic', performance.now() - t0);
-        return ok;
+        // Smart QUIC Auto-Guard: if a server lacks JPEG WAN compression and sends slow strict-mode
+        // JS QUIC frames while we are in `auto` mode, dynamically downgrade to fast lossless LZ (6).
+        if (
+          !autoQuicGuardLocked &&
+          parent?.__aitCompressionMode === 'auto' &&
+          diag &&
+          diag.framesQuic >= 4 &&
+          diag.framesJpeg === 0 &&
+          diag.totalQuicDecodeMs / diag.framesQuic > 18
+        ) {
+          autoQuicGuardLocked = true;
+          sendPreferredCompression(this, 'lz', true);
+        }
+        return true;
       }
 
       if (imgType === Constants.SPICE_IMAGE_TYPE_BITMAP) {
@@ -1514,42 +2105,70 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
           if (diag) diag.lastWarning = 'DrawCopy missing BITMAP payload';
           return false;
         }
-        const sourceImg = convert_spice_bitmap_to_web(targetCtx, srcBitmap.bitmap);
+        const sourceImg = convertSpiceBitmapToWeb(targetCtx, srcBitmap.bitmap);
         if (!sourceImg) {
           if (diag) diag.lastWarning = `Unsupported BITMAP format ${srcBitmap.bitmap.format}`;
           return false;
         }
-        const ok = this.draw_copy_helper({
-          base: drawCopy.base,
-          src_area: drawCopy.data.src_area,
-          image_data: sourceImg,
-          tag: `bitmap.${srcBitmap.bitmap.format}`,
-          has_alpha: srcBitmap.bitmap.format !== Constants.SPICE_BITMAP_FMT_32BIT,
-          descriptor: srcBitmap.descriptor,
+        const bmpFmt = srcBitmap.bitmap.format;
+        runOrderedDraw(() => {
+          this.draw_copy_helper({
+            base: drawCopy.base,
+            src_area: drawCopy.data.src_area,
+            image_data: sourceImg,
+            tag: `bitmap.${bmpFmt}`,
+            has_alpha: bmpFmt === Constants.SPICE_BITMAP_FMT_RGBA,
+            descriptor: srcBitmap.descriptor,
+          });
+          recordDisplayFrameMetric(diag, 'bitmap', performance.now() - t0);
         });
-        recordDisplayFrameMetric(diag, 'bitmap', performance.now() - t0);
-        return ok;
+        return true;
       }
 
       if (
         imgType === Constants.SPICE_IMAGE_TYPE_FROM_CACHE ||
         imgType === Constants.SPICE_IMAGE_TYPE_FROM_CACHE_LOSSLESS
       ) {
-        const cached = this.cache?.[srcBitmap.descriptor.id];
-        if (!cached) {
-          if (diag) diag.lastWarning = `Image cache miss id=${srcBitmap.descriptor.id}`;
-          return false;
-        }
-        const ok = this.draw_copy_helper({
-          base: drawCopy.base,
-          src_area: drawCopy.data.src_area,
-          image_data: cached,
-          tag: `copycache.${srcBitmap.descriptor.id}`,
-          has_alpha: targetSurface.format === Constants.SPICE_SURFACE_FMT_32_ARGB,
-          descriptor: srcBitmap.descriptor,
+        runOrderedDraw(() => {
+          const cached = this.cache?.[srcBitmap.descriptor.id];
+          if (!cached) {
+            if (diag) diag.lastWarning = `Image cache miss id=${srcBitmap.descriptor.id}`;
+            return;
+          }
+          const dstSurf = this.surfaces?.[drawCopy.base.surface_id];
+          const dstCtx = dstSurf?.canvas?.context;
+          if (!dstSurf || !dstCtx) return;
+
+          if (typeof HTMLCanvasElement !== 'undefined' && cached instanceof HTMLCanvasElement) {
+            const srcArea = drawCopy.data.src_area;
+            const sx = srcArea?.left ?? 0;
+            const sy = srcArea?.top ?? 0;
+            const sw = srcArea ? srcArea.right - sx : cached.width;
+            const sh = srcArea ? srcArea.bottom - sy : cached.height;
+            const box = drawCopy.base.box;
+            const dw = box.right - box.left;
+            const dh = box.bottom - box.top;
+            if (sw > 0 && sh > 0 && dw > 0 && dh > 0) {
+              withOptionalClip(dstCtx, drawCopy.base.clip, () => {
+                dstCtx.drawImage(cached, sx, sy, sw, sh, box.left, box.top, dw, dh);
+              });
+            }
+            dstSurf.draw_count = (dstSurf.draw_count ?? 0) + 1;
+            recordDisplayFrameMetric(diag, 'surface', performance.now() - t0);
+            return;
+          }
+
+          this.draw_copy_helper({
+            base: drawCopy.base,
+            src_area: drawCopy.data.src_area,
+            image_data: cached as ImageData,
+            tag: `copycache.${srcBitmap.descriptor.id}`,
+            has_alpha: dstSurf.format === Constants.SPICE_SURFACE_FMT_32_ARGB,
+            descriptor: srcBitmap.descriptor,
+          });
+          recordDisplayFrameMetric(diag, 'surface', performance.now() - t0);
         });
-        recordDisplayFrameMetric(diag, 'surface', performance.now() - t0);
-        return ok;
+        return true;
       }
 
       if (diag) diag.lastWarning = `Unhandled DrawCopy image type=${imgType}`;
@@ -1579,24 +2198,48 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
         }
         stream.frames_loading = (stream.frames_loading ?? 0) + 1;
         const dest = m.dest || stream.dest;
+        const slot = allocateAsyncDrawSlot();
         decodeJpegFast(
           m.data,
-          (source) =>
-            drawDecodedJpeg(
-              this,
-              stream.surface_id,
-              dest,
-              stream.clip,
-              null,
-              undefined,
-              source,
-              t0,
-              true,
-              m.base.id,
-              m.base.multi_media_time
-            ),
+          (source) => {
+            if (slot.cancelled || parent?.__aitStopped || this.state === 'closing') {
+              stream.frames_loading = Math.max(0, (stream.frames_loading ?? 0) - 1);
+              closeBitmapSource(source);
+              slot.ready = true;
+              flushPendingDraws();
+              return;
+            }
+            slot.cleanup = () => {
+              stream.frames_loading = Math.max(0, (stream.frames_loading ?? 0) - 1);
+              closeBitmapSource(source);
+            };
+            slot.run = () => {
+              try {
+                drawDecodedJpeg(
+                  this,
+                  stream.surface_id,
+                  dest,
+                  undefined,
+                  stream.clip,
+                  null,
+                  undefined,
+                  source,
+                  t0,
+                  true,
+                  m.base.id,
+                  m.base.multi_media_time
+                );
+              } finally {
+                closeBitmapSource(source);
+              }
+            };
+            slot.ready = true;
+            flushPendingDraws();
+          },
           () => {
             stream.frames_loading = Math.max(0, (stream.frames_loading ?? 0) - 1);
+            slot.ready = true;
+            flushPendingDraws();
           }
         );
         return true;
@@ -1605,11 +2248,28 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): SpiceDispl
     }
 
     if (msg.type === Constants.SPICE_MSG_DISPLAY_INVAL_ALL_PIXMAPS) {
-      this.cache = {};
+      runOrderedDraw(() => {
+        this.cache = {};
+      });
+      return true;
+    }
+
+    if (msg.type === Constants.SPICE_MSG_DISPLAY_INVAL_LIST) {
+      const m = new Messages.SpiceMsgDisplayInvalList(msg.data);
+      runOrderedDraw(() => {
+        if (!this.cache) return;
+        for (let i = 0; i < m.count; i++) {
+          const id = m.resources[i]?.id;
+          if (id !== undefined && this.cache[id] !== undefined) {
+            delete this.cache[id];
+          }
+        }
+      });
       return true;
     }
 
     if (msg.type === Constants.SPICE_MSG_DISPLAY_SURFACE_CREATE) {
+      resetPendingDraws();
       if (!this.surfaces) {
         this.surfaces = {};
       }
@@ -1814,6 +2474,7 @@ export class EmbeddedSpiceSession {
     mainConn.__aitStopped = false;
     mainConn.__aitMouseController = null;
     mainConn.__aitDiag = createInitialDiagnostics();
+    mainConn.__aitCompressionMode = opts.compressionMode ?? 'auto';
 
     const origProcess = SpiceMainConn.prototype.process_channel_message;
     const origHandleMouseMode = SpiceMainConn.prototype.handle_mouse_mode;
@@ -1843,6 +2504,14 @@ export class EmbeddedSpiceSession {
       this: EmbeddedMainConnInternal,
       msg: { type: number; data: ArrayBuffer }
     ): boolean {
+      if (msg.type === Constants.SPICE_MSG_MAIN_MULTI_MEDIA_TIME) {
+        if (msg.data && msg.data.byteLength >= 4) {
+          this.mm_time = new DataView(msg.data).getUint32(0, true);
+          this.our_mm_time = Date.now();
+        }
+        return true;
+      }
+
       if (msg.type === Constants.SPICE_MSG_MAIN_CHANNELS_LIST) {
         const chans = new Messages.SpiceMsgChannels(msg.data);
         const wsUrl = this.ws?.url || opts.wsUrl;
@@ -2028,6 +2697,12 @@ export class EmbeddedSpiceSession {
 
   public isAgentConnected(): boolean {
     return Boolean(this.conn?.agent_connected);
+  }
+
+  public setPreferredCompression(mode: SpiceCompressionMode): boolean {
+    if (!this.conn) return false;
+    this.conn.__aitCompressionMode = mode;
+    return this.conn.display?.__aitSetCompression?.(mode) ?? false;
   }
 
   public focusCanvas(): void {
