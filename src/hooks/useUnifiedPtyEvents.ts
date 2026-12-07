@@ -165,22 +165,29 @@ export function useUnifiedPtyEvents(opts: UseUnifiedPtyEventsOptions): void {
       if (finalizedUnifiedExecIdsRef.current.has(upd.execution_id)) return;
       setUnifiedPasswordHint(Boolean(upd.is_password_hint));
       setUnifiedWaitingForInput(Boolean(upd.waiting_for_input));
-      setBlocks((prev) =>
-        prev.map((b) =>
-          b.id === upd.execution_id &&
-          b.type === 'command_output' &&
-          b.data.status === 'running' &&
-          !b.data.replHeader
-            ? {
-                ...b,
-                data: {
-                  ...b.data,
-                  output: upd.output,
-                },
-              }
-            : b
-        )
-      );
+      setBlocks((prev) => {
+        let changed = false;
+        const next = prev.map((b) => {
+          if (
+            b.id === upd.execution_id &&
+            b.type === 'command_output' &&
+            b.data.status === 'running' &&
+            !b.data.replHeader &&
+            b.data.output !== upd.output
+          ) {
+            changed = true;
+            return {
+              ...b,
+              data: {
+                ...b.data,
+                output: upd.output,
+              },
+            };
+          }
+          return b;
+        });
+        return changed ? next : prev;
+      });
     };
 
     void bag.add<UnifiedStreamUpdate>('unified-pty-stream', (payload) => {

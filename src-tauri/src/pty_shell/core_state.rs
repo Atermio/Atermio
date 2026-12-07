@@ -131,6 +131,9 @@ pub(super) struct ActiveCommandState {
     pub(super) last_output_at: Instant,
     /// True when the running process has paused silently on an incomplete cursor line waiting for stdin
     pub(super) waiting_for_input: bool,
+    /// Last live stream output & waiting flag emitted across reader/flush threads (prevents duplicate IPC churn)
+    pub(super) last_emitted_stream_out: String,
+    pub(super) last_emitted_waiting: bool,
     /// Set true when the user manually folds `NativeCanvas` back to Block Stream so auto-REPL promotion
     /// never fights the user for the remainder of this command
     pub(super) user_left_native_canvas: bool,
@@ -178,6 +181,8 @@ impl Default for ActiveCommandState {
             silent_internal: false,
             last_output_at: Instant::now(),
             waiting_for_input: false,
+            last_emitted_stream_out: String::new(),
+            last_emitted_waiting: false,
             user_left_native_canvas: false,
             deferred_hook: DeferredHook::None,
             runtime_hook_attempted: false,

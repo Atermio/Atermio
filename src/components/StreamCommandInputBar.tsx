@@ -234,7 +234,7 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
 
   return (
     <div
-      className={`flex flex-col pt-0.5 pb-6 min-w-0 ${
+      className={`flex flex-col pt-0.5 pb-0.5 min-w-0 ${
         isInputDisabled ? 'cursor-not-allowed opacity-60' : ''
       }`}
       onClick={(e) => {
@@ -418,7 +418,7 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
               {ghostSuggestion && (
                 <div
                   aria-hidden="true"
-                  className="absolute inset-0 pointer-events-none select-none font-mono text-xs leading-relaxed whitespace-pre-wrap break-all overflow-hidden"
+                  className="absolute inset-0 pointer-events-none select-none font-mono text-xs leading-5 whitespace-pre-wrap break-all overflow-hidden"
                 >
                   <span className="invisible">{input}</span>
                   <span className={isLightTheme ? 'text-slate-400' : 'text-slate-500/75'}>
@@ -486,7 +486,7 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                     : 'caret-cyan-400'
                 } ${
                   isLightTheme ? 'selection:bg-sky-200/80' : 'selection:bg-cyan-900/60'
-                } resize-none max-h-48 overflow-y-auto leading-relaxed whitespace-pre-wrap break-all ${
+                } resize-none max-h-48 overflow-y-auto leading-5 whitespace-pre-wrap break-all ${
                   isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
                 }`}
                 placeholder={placeholderText}

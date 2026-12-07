@@ -1424,16 +1424,24 @@ impl UnifiedPtyManager {
                                         .extract_logical_lines_since(rt.active_cmd.output_start_abs_row);
                                     let (live_out, active_line) =
                                         build_clean_output(&live_lines, &nonces, false);
-                                    let bounded = truncate_tail_utf8(&live_out, STREAM_SNAPSHOT_MAX_BYTES);
-                                    let is_pwd = line_looks_like_password_prompt(&active_line);
-                                    stream_update = Some(UnifiedStreamUpdate {
-                                        session_id: sid_reader.clone(),
-                                        execution_id: rt.active_cmd.exec_id.clone(),
-                                        output: bounded,
-                                        active_line,
-                                        is_password_hint: is_pwd,
-                                        waiting_for_input: rt.active_cmd.waiting_for_input,
-                                    });
+                                    let waiting_now = rt.active_cmd.waiting_for_input;
+                                    if live_out != rt.active_cmd.last_emitted_stream_out
+                                        || waiting_now != rt.active_cmd.last_emitted_waiting
+                                    {
+                                        rt.active_cmd.last_emitted_stream_out = live_out.clone();
+                                        rt.active_cmd.last_emitted_waiting = waiting_now;
+                                        let bounded =
+                                            truncate_tail_utf8(&live_out, STREAM_SNAPSHOT_MAX_BYTES);
+                                        let is_pwd = line_looks_like_password_prompt(&active_line);
+                                        stream_update = Some(UnifiedStreamUpdate {
+                                            session_id: sid_reader.clone(),
+                                            execution_id: rt.active_cmd.exec_id.clone(),
+                                            output: bounded,
+                                            active_line,
+                                            is_password_hint: is_pwd,
+                                            waiting_for_input: waiting_now,
+                                        });
+                                    }
                                     last_stream_emit = Instant::now();
                                 }
 

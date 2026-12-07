@@ -139,6 +139,7 @@ export function useVirtualBlockWindow(
   collapsedOutputBlocks: Record<string, boolean>
 ) {
   const heightCacheRef = useRef<Map<string, number>>(new Map());
+  const refCallbacksRef = useRef<Map<string, (node: HTMLDivElement | null) => void>>(new Map());
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 });
   const [measureVersion, setMeasureVersion] = useState(0);
 
@@ -182,10 +183,11 @@ export function useVirtualBlockWindow(
     };
   }, [shouldVirtualize, scrollContainerRef]);
 
-  // Prune stale height entries when blocks are cleared
+  // Prune stale height entries and cached ref callbacks when blocks are cleared
   useEffect(() => {
-    if (blocks.length === 0 && heightCacheRef.current.size > 0) {
-      heightCacheRef.current.clear();
+    if (blocks.length === 0) {
+      if (heightCacheRef.current.size > 0) heightCacheRef.current.clear();
+      if (refCallbacksRef.current.size > 0) refCallbacksRef.current.clear();
     }
   }, [blocks.length]);
 
@@ -200,6 +202,18 @@ export function useVirtualBlockWindow(
       setMeasureVersion((v) => v + 1);
     }
   }, []);
+
+  const getBlockRef = useCallback(
+    (blockId: string) => {
+      let cb = refCallbacksRef.current.get(blockId);
+      if (!cb) {
+        cb = (node: HTMLDivElement | null) => measureBlockRef(blockId, node);
+        refCallbacksRef.current.set(blockId, cb);
+      }
+      return cb;
+    },
+    [measureBlockRef]
+  );
 
   const range = useMemo<VirtualRangeResult>(() => {
     void measureVersion;
@@ -220,5 +234,6 @@ export function useVirtualBlockWindow(
   return {
     range,
     measureBlockRef,
+    getBlockRef,
   };
 }

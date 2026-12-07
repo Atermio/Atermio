@@ -125,7 +125,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
   const { lastReviewIndex, lastApprovalIndex, lastPromptIndex } = lastBlockIndices;
   const visibleSlice =
     visibleBlockWindow.startIdx > 0 ? blocks.slice(visibleBlockWindow.startIdx) : blocks;
-  const { range: virtualRange, measureBlockRef } = useVirtualBlockWindow(
+  const { range: virtualRange, getBlockRef } = useVirtualBlockWindow(
     visibleSlice,
     scrollContainerRef,
     collapsedOutputBlocks
@@ -197,9 +197,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
 
       {renderedSlice.map((block, localIdx) => {
         const idx = sliceBaseIdx + localIdx;
-        const bindHeightRef = virtualRange.virtualized
-          ? (node: HTMLDivElement | null) => measureBlockRef(block.id, node)
-          : undefined;
+        const bindHeightRef = virtualRange.virtualized ? getBlockRef(block.id) : undefined;
         if (!block || !block.data) return null;
         if (!showAiProcess && (block.type === 'ai_approval' || block.type === 'ai_review')) {
           return null;
@@ -230,7 +228,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
             <div
               key={block.id}
               ref={bindHeightRef}
-              className={`group/promptline relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all ${
+              className={`group/promptline relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all ${
                 block.data.replStatement ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
               }`}
             >

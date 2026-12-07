@@ -81,6 +81,7 @@ import {
   stripTrailingDuplicatePromptLine,
 } from '../streamHelpers';
 import { evaluateScrollTransition } from '../../hooks/useStreamAutoScroll';
+import { renderTerminalColorizedOutput } from '../terminalColorizer';
 import {
   SSH_HOST_KEY_POLICY_KEY,
   applyPortableAiConfig,
@@ -2267,6 +2268,31 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
         now: 1450,
       });
       expect(returnedToBottom.userScrolledUp).toBe(false);
+    });
+  });
+
+  describe('Round 60: integer-pixel stream line heights to eliminate subpixel vertical jitter', () => {
+    it('renders ping lines, empty lines, and modern progress bars with exact 16px leading-4 / h-4 heights', () => {
+      const pingOut = [
+        'PING 10.0.1.3 (10.0.1.3) 56(84) bytes of data.',
+        '64 bytes from 10.0.1.3: icmp_seq=1 ttl=63 time=25.4 ms',
+        '',
+        '64 bytes from 10.0.1.3: icmp_seq=2 ttl=63 time=26.2 ms',
+      ].join('\n');
+      const renderedPing = JSON.stringify(
+        renderTerminalColorizedOutput(pingOut, false, 'root@ks:~#', 'ping 10.0.1.3')
+      );
+      expect(renderedPing).toContain('leading-4');
+      expect(renderedPing).toContain('h-4');
+      expect(renderedPing).not.toContain('leading-snug');
+      expect(renderedPing).not.toContain('h-[1.375em]');
+
+      const progressOut = 'Downloading [##########..........] 50%';
+      const renderedBar = JSON.stringify(
+        renderTerminalColorizedOutput(progressOut, false, 'root@ks:~#', 'curl -# https://example.com', undefined, true)
+      );
+      expect(renderedBar).toContain('leading-4');
+      expect(renderedBar).not.toContain('leading-snug');
     });
   });
 });

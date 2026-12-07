@@ -105,7 +105,7 @@ export function useStreamAutoScroll(
       const el = scrollContainerRef.current;
       if (!el || (!force && userScrolledUpRef.current)) return;
       const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      if (force || maxTop - el.scrollTop > 0.5) {
+      if (force || maxTop - el.scrollTop > 0.01) {
         el.scrollTop = el.scrollHeight;
       }
       const appliedTop = el.scrollTop;

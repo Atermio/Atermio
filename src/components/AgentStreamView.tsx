@@ -5987,7 +5987,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         onScroll={handleScroll}
         onWheel={handleWheel}
         onClick={handleContainerClick}
-        className={`flex-1 overflow-y-auto [overflow-anchor:none] px-4 py-3 custom-scrollbar cursor-text ${
+        className={`flex-1 overflow-y-auto [overflow-anchor:none] px-4 pt-3 pb-2 custom-scrollbar cursor-text ${
           activeInteractiveSession || unifiedAltScreen.active ? 'hidden' : ''
         }`}
       >

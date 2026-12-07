@@ -37,7 +37,7 @@ export const RunningCommandBadge: React.FC<RunningCommandBadgeProps> = React.mem
   }, []);
 
   return (
-    <div className="flex items-center justify-between gap-2 py-1 px-2.5 my-1 rounded bg-[#101726]/90 border border-cyan-800/50 shadow-sm text-xs font-mono select-none">
+    <div className="flex items-center justify-between gap-2 py-1 px-2.5 my-1 rounded bg-[#101726]/90 border border-cyan-800/50 shadow-sm text-xs leading-4 font-mono select-none">
       <div className="flex items-center gap-2 text-cyan-400 min-w-0 flex-1">
         <Loader2 className="w-3 h-3 animate-spin flex-shrink-0" />
         <span className="text-slate-300 font-medium flex-shrink-0">

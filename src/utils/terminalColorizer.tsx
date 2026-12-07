@@ -909,7 +909,7 @@ function colorizeSwitchConfigLine(line: string, index: number, noWrap: boolean =
   // Switch section separator `#` or `!` or comment
   if (trimmed === '#' || trimmed === '!' || trimmed.startsWith('# ') || trimmed.startsWith('! ')) {
     return (
-      <div key={index} className={lineClass(noWrap, 'text-slate-500 italic leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(noWrap, 'text-slate-500 italic leading-4 font-mono select-text')}>
         {line}
       </div>
     );
@@ -921,7 +921,7 @@ function colorizeSwitchConfigLine(line: string, index: number, noWrap: boolean =
   );
   if (blockHead) {
     return (
-      <div key={index} className={lineClass(noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(noWrap, 'leading-4 font-mono select-text')}>
         <span>{blockHead[1]}</span>
         <span className="text-purple-300 font-semibold">{blockHead[2]}</span>
         <span className="text-cyan-300 font-medium">{colorizeTokensInline(blockHead[3], true)}</span>
@@ -933,7 +933,7 @@ function colorizeSwitchConfigLine(line: string, index: number, noWrap: boolean =
   const undoMatch = line.match(/^([ \t]*)(undo|no)\b(.*)$/i);
   if (undoMatch) {
     return (
-      <div key={index} className={lineClass(noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(noWrap, 'leading-4 font-mono select-text')}>
         <span>{undoMatch[1]}</span>
         <span className="text-amber-400 font-semibold">{undoMatch[2]}</span>
         <span className="text-slate-300">{colorizeTokensInline(undoMatch[3], true)}</span>
@@ -942,7 +942,7 @@ function colorizeSwitchConfigLine(line: string, index: number, noWrap: boolean =
   }
   if (/^\s*shutdown\s*$/i.test(line)) {
     return (
-      <div key={index} className={lineClass(noWrap, 'text-rose-400 font-semibold leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(noWrap, 'text-rose-400 font-semibold leading-4 font-mono select-text')}>
         {line}
       </div>
     );
@@ -952,7 +952,7 @@ function colorizeSwitchConfigLine(line: string, index: number, noWrap: boolean =
   const descMatch = line.match(/^([ \t]*)(description)(\s+.*)$/i);
   if (descMatch) {
     return (
-      <div key={index} className={lineClass(noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(noWrap, 'leading-4 font-mono select-text')}>
         <span>{descMatch[1]}</span>
         <span className="text-sky-400 font-medium">{descMatch[2]}</span>
         <span className="text-indigo-300 italic">{descMatch[3]}</span>
@@ -973,7 +973,7 @@ function colorizeSwitchConfigLine(line: string, index: number, noWrap: boolean =
         ? 'text-rose-400 font-semibold'
         : 'text-sky-400 font-medium';
     return (
-      <div key={index} className={lineClass(noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(noWrap, 'leading-4 font-mono select-text')}>
         <span>{cfgMatch[1]}</span>
         <span className={kwCls}>{cfgMatch[2]}</span>
         <span className="text-slate-200">{colorizeTokensInline(cfgMatch[3], true)}</span>
@@ -1320,7 +1320,7 @@ function renderModernProgressBar(
   return (
     <div
       key={index}
-      className="my-0.5 flex items-center gap-2.5 font-mono text-xs leading-snug max-w-[720px] select-text"
+      className="h-4 flex items-center gap-2.5 font-mono text-xs leading-4 max-w-[720px] select-text"
     >
       {parsed.label && (
         <span
@@ -1378,7 +1378,7 @@ function colorizeLine(line: string, index: number, ctx: ColorizeContext): React.
     const clean = stripTerminalEscapes(line, false);
     if (!clean.trim() && line.trim()) return null;
     node = (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-slate-200 leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-slate-200 leading-4 font-mono select-text')}>
         {clean}
       </div>
     );
@@ -1416,7 +1416,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   // 0. Network switch pagination pause indicator (check FIRST so ANSI styling sequences don't bypass pager detection)
   if (isPagerMarker(cleanLine)) {
     return (
-      <div key={index} className="leading-snug font-mono select-none my-1">
+      <div key={index} className="leading-4 font-mono select-none my-1">
         <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-bold bg-cyan-950/90 text-cyan-300 border border-cyan-500/50 shadow-[0_0_8px_rgba(6,182,212,0.35)] tracking-wider">
           <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
           <span>---- More ----</span>
@@ -1447,7 +1447,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   const ansiElements = parseAnsiLine(rawLine, ctx.ansiState, ctx.theme, ctx.isSwitch);
   if (ansiElements) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         {ansiElements}
       </div>
     );
@@ -1459,9 +1459,9 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     return null;
   }
 
-  // 0.2 Empty or pure whitespace lines must match `leading-snug` (1.375em) height so blank/text toggles never jitter
+  // 0.2 Empty or pure whitespace lines must match `leading-4` (16px) height so blank/text toggles never jitter
   if (!line || !line.trim()) {
-    return <div key={index} className="h-[1.375em] font-mono select-text" />;
+    return <div key={index} className="h-4 font-mono select-text" />;
   }
 
   // 0.3 AI Audit Log Prefixes ([AI PROMPT], [AI PLAN], [AI REVIEW])
@@ -1477,7 +1477,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
         ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
         : 'bg-slate-700/60 text-slate-300 border-slate-600/60';
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         {tsPart && <span className="text-slate-500">{tsPart}</span>}
         <span className={`px-1 py-0.2 rounded border text-[11px] font-semibold mr-1 ${tagCls}`}>{tag}</span>
         <span className="text-slate-200">{colorizeTokensInline(rest, ctx.isSwitch)}</span>
@@ -1489,42 +1489,42 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   if (ctx.isDiffOutput || line.startsWith('diff --git ') || /^@@\s+-\d+/.test(line)) {
     if (line.startsWith('diff --git ') || line.startsWith('index ')) {
       return (
-        <div key={index} className={lineClass(ctx.noWrap, 'text-cyan-300 font-semibold leading-snug font-mono select-text')}>
+        <div key={index} className={lineClass(ctx.noWrap, 'text-cyan-300 font-semibold leading-4 font-mono select-text')}>
           {line}
         </div>
       );
     }
     if (line.startsWith('+++')) {
       return (
-        <div key={index} className={lineClass(ctx.noWrap, 'text-emerald-300 font-bold leading-snug font-mono select-text')}>
+        <div key={index} className={lineClass(ctx.noWrap, 'text-emerald-300 font-bold leading-4 font-mono select-text')}>
           {line}
         </div>
       );
     }
     if (line.startsWith('---')) {
       return (
-        <div key={index} className={lineClass(ctx.noWrap, 'text-rose-300 font-bold leading-snug font-mono select-text')}>
+        <div key={index} className={lineClass(ctx.noWrap, 'text-rose-300 font-bold leading-4 font-mono select-text')}>
           {line}
         </div>
       );
     }
     if (/^@@\s+-\d+/.test(line)) {
       return (
-        <div key={index} className={lineClass(ctx.noWrap, 'text-purple-300 font-semibold bg-purple-500/10 rounded-[2px] leading-snug font-mono select-text')}>
+        <div key={index} className={lineClass(ctx.noWrap, 'text-purple-300 font-semibold bg-purple-500/10 rounded-[2px] leading-4 font-mono select-text')}>
           {line}
         </div>
       );
     }
     if (ctx.isDiffOutput && line.startsWith('+')) {
       return (
-        <div key={index} className={lineClass(ctx.noWrap, 'text-emerald-300 bg-emerald-500/10 rounded-[2px] leading-snug font-mono select-text')}>
+        <div key={index} className={lineClass(ctx.noWrap, 'text-emerald-300 bg-emerald-500/10 rounded-[2px] leading-4 font-mono select-text')}>
           {line}
         </div>
       );
     }
     if (ctx.isDiffOutput && line.startsWith('-')) {
       return (
-        <div key={index} className={lineClass(ctx.noWrap, 'text-rose-300 bg-rose-500/10 rounded-[2px] leading-snug font-mono select-text')}>
+        <div key={index} className={lineClass(ctx.noWrap, 'text-rose-300 bg-rose-500/10 rounded-[2px] leading-4 font-mono select-text')}>
           {line}
         </div>
       );
@@ -1535,7 +1535,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   const totalMatch = line.match(/^(\s*(?:total|总用量)\s+)(\d+[KMGTPB]?\s*)$/i);
   if (totalMatch) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span className="text-slate-400">{totalMatch[1]}</span>
         <span className="text-amber-300 font-semibold">{totalMatch[2]}</span>
       </div>
@@ -1553,7 +1553,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     const isExec = !isDir && !isLink && permPart.includes('x');
 
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         {renderUnixPermissions(permPart)}
         <span className="text-slate-400">{ownerPart}</span>
         <span className="text-amber-300 font-medium">{sizePart}</span>
@@ -1579,7 +1579,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   const dirHeaderMatch = line.match(/^(\s*)(Directory|目录):\s*(.+)$/i);
   if (dirHeaderMatch) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span className="text-slate-500 font-semibold">{dirHeaderMatch[1] + dirHeaderMatch[2]}: </span>
         <span className="text-cyan-400 font-bold">{dirHeaderMatch[3]}</span>
       </div>
@@ -1589,28 +1589,28 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   // 3.5. Linux top / login summary headers
   if (/^top\s*-\s*\d{2}:\d{2}:\d{2}/i.test(line)) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-cyan-300 font-semibold leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-cyan-300 font-semibold leading-4 font-mono select-text')}>
         {colorizeTokensInline(line, ctx.isSwitch)}
       </div>
     );
   }
   if (/^Last login:\s+/i.test(line)) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-slate-400 font-mono leading-snug select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-slate-400 font-mono leading-4 select-text')}>
         {colorizeTokensInline(line, ctx.isSwitch)}
       </div>
     );
   }
   if (/^Last failed login:\s+/i.test(line)) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-rose-400 font-mono leading-snug select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-rose-400 font-mono leading-4 select-text')}>
         {line}
       </div>
     );
   }
   if (/^(?:Tasks|任务|%Cpu\(s\)|[KMGTPEi]?[iB]?\s*Mem\s*[:：]|[KMGTPEi]?[iB]?\s*Swap\s*[:：])/i.test(line)) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-slate-300 leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-slate-300 leading-4 font-mono select-text')}>
         {colorizeTokensInline(line, ctx.isSwitch)}
       </div>
     );
@@ -1622,7 +1622,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     const [, lead, bullet, unit, rest] = systemdHeader;
     const bulletColor = bullet === '●' ? 'text-emerald-400' : bullet === '×' ? 'text-rose-400' : 'text-slate-400';
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span>{lead}</span>
         <span className={`${bulletColor} font-bold`}>{bullet}</span>
         <span className="text-cyan-300 font-bold">{unit}</span>
@@ -1649,7 +1649,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     return (
       <div
         key={index}
-        className={lineClass(ctx.noWrap, 'text-cyan-300 font-semibold border-b border-slate-800/80 pb-0.5 leading-snug font-mono select-text')}
+        className={lineClass(ctx.noWrap, 'text-cyan-300 font-semibold border-b border-slate-800/80 pb-0.5 leading-4 font-mono select-text')}
       >
         {line}
       </div>
@@ -1664,7 +1664,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
         key={index}
         className={lineClass(
           ctx.noWrap,
-          `${isLight ? 'text-cyan-700' : 'text-cyan-300'} font-semibold leading-snug font-mono select-text`
+          `${isLight ? 'text-cyan-700' : 'text-cyan-300'} font-semibold leading-4 font-mono select-text`
         )}
       >
         {colorizeSqlHeaderRow(line, isLight)}
@@ -1685,7 +1685,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
         key={index}
         className={lineClass(
           ctx.noWrap,
-          `${ctx.theme.isLight ? 'text-slate-400' : 'text-slate-600'} select-none leading-tight py-0.5 font-mono`
+          `${ctx.theme.isLight ? 'text-slate-400' : 'text-slate-600'} select-none leading-4 font-mono`
         )}
       >
         {line}
@@ -1701,7 +1701,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
         key={index}
         className={lineClass(
           ctx.noWrap,
-          `${isLight ? 'text-slate-500' : 'text-slate-400'} leading-snug font-mono select-text`
+          `${isLight ? 'text-slate-500' : 'text-slate-400'} leading-4 font-mono select-text`
         )}
       >
         {colorizeSqlFooterLine(line, isLight)}
@@ -1716,7 +1716,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   if (pwshDirMatch) {
     const [, modePart, datePart, name] = pwshDirMatch;
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span className="text-cyan-400 font-semibold">{modePart}</span>
         <span className="text-slate-400">{datePart}</span>
         <span className="text-cyan-300 font-bold">{name}</span>
@@ -1732,7 +1732,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     const [, prefixPart, length, spacePart, fileName] = pwshFileMatch;
     const nameColor = getFileNameColor(fileName);
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span className="text-slate-400">{prefixPart}</span>
         <span className="text-amber-300 font-medium">{length}</span>
         <span>{spacePart}</span>
@@ -1754,7 +1754,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
       /(time=[0-9.<]+\s*ms|时间[=<][0-9.]+\s*ms|icmp_seq=\d+|ttl=\d+|TTL=\d+|\b\d{1,3}(?:\.\d{1,3}){3}\b|\b\d+(?:\.\d+)?%\s*packet loss)/gi
     );
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         {pingParts.map((p, pIdx) => {
           if (!p) return null;
           if (/^(time=[0-9.<]+\s*ms|时间[=<][0-9.]+\s*ms)$/i.test(p)) {
@@ -1789,7 +1789,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     const [, label, rest] = freeMatch;
     const valParts = rest.split(/(\b\d+(?:\.\d+)?[BKMGTPEi]+\b)/g);
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span className="text-cyan-400 font-bold">{label}</span>
         {valParts.map((vp, i) =>
           /^\d+(?:\.\d+)?[BKMGTPEi]+$/.test(vp) ? (
@@ -1806,7 +1806,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   if (line.startsWith('On branch ') || line.startsWith('位于分支 ')) {
     const m = line.match(/^(On branch |位于分支\s*)(.+)$/);
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span className="text-slate-400">{m ? m[1] : 'On branch '}</span>
         <span className="text-cyan-400 font-bold">{m ? m[2] : line}</span>
       </div>
@@ -1814,21 +1814,21 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   }
   if (/^\*\s+\S+/.test(line) && !line.includes(':')) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-emerald-400 font-bold leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-emerald-400 font-bold leading-4 font-mono select-text')}>
         {line}
       </div>
     );
   }
   if (line.includes('modified:') || line.includes('修改：') || line.includes('deleted:') || line.includes('删除：')) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-rose-400 font-mono leading-snug select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-rose-400 font-mono leading-4 select-text')}>
         {line}
       </div>
     );
   }
   if (line.includes('renamed:') || line.includes('重命名：')) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-amber-300 font-mono leading-snug select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-amber-300 font-mono leading-4 select-text')}>
         {line}
       </div>
     );
@@ -1840,7 +1840,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     line.includes('要提交的变更：')
   ) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-emerald-400 font-mono leading-snug select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-emerald-400 font-mono leading-4 select-text')}>
         {line}
       </div>
     );
@@ -1852,7 +1852,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     line.includes('未跟踪的文件：')
   ) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-amber-300 font-medium font-mono leading-snug select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-amber-300 font-medium font-mono leading-4 select-text')}>
         {line}
       </div>
     );
@@ -1860,7 +1860,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   const gitCommitMatch = line.match(/^(commit\s+[0-9a-f]{7,40})(.*)$/i);
   if (gitCommitMatch) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span className="text-amber-400 font-bold">{gitCommitMatch[1]}</span>
         {gitCommitMatch[2] && <span className="text-cyan-300 font-semibold">{gitCommitMatch[2]}</span>}
       </div>
@@ -1869,7 +1869,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   const gitMetaMatch = line.match(/^(Author:|Date:|Merge:)(\s+.*)$/);
   if (gitMetaMatch) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span className="text-sky-400 font-semibold">{gitMetaMatch[1]}</span>
         <span className="text-slate-300">{gitMetaMatch[2]}</span>
       </div>
@@ -1882,7 +1882,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     const codePart = dbErrMatch[1];
     const startIdx = line.indexOf(codePart);
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-rose-300 leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-rose-300 leading-4 font-mono select-text')}>
         {startIdx > 0 && line.slice(0, startIdx)}
         <span className="text-rose-400 font-bold">{codePart}</span>
         {line.slice(startIdx + codePart.length)}
@@ -1907,14 +1907,14 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     /^\s*(?:error(?:\[E\d+\])?:|FATAL:|PANIC:|Traceback\s*\()/i.test(line)
   ) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-rose-400 leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-rose-400 leading-4 font-mono select-text')}>
         {line}
       </div>
     );
   }
   if (/^\s*(?:warning(?:\[[^\]]+\])?:|WARN(?:ING)?:)/i.test(line)) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-amber-300 leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-amber-300 leading-4 font-mono select-text')}>
         {line}
       </div>
     );
@@ -1928,7 +1928,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   ) {
     if (/^\s*(?:"[^"\n]{1,80}"\s*:|[{}[\]],?\s*$)/.test(line)) {
       return (
-        <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+        <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
           {colorizeJsonLine(line)}
         </div>
       );
@@ -1946,7 +1946,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   if (kvEqMatch && !line.includes('://') && !/^\s*(?:if|for|while|return)\b/.test(line)) {
     const [, lead, k, eq, v] = kvEqMatch;
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span>{lead}</span>
         <span className="text-cyan-300 font-medium">{k}</span>
         <span className="text-slate-500">{eq}</span>
@@ -1960,7 +1960,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   if (dottedKvMatch && !/^(?:https?|ftp|ssh|ws):/i.test(dottedKvMatch[2])) {
     const [, lead, label, sep, val] = dottedKvMatch;
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         <span>{lead}</span>
         <span className="text-sky-300 font-medium">{label}</span>
         <span className="text-slate-500">{sep}</span>
@@ -1972,7 +1972,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   // 16. Comment lines (# ...) in scripts / configs
   if (/^\s*#\s+/.test(line) || /^\s*#{2,}/.test(line)) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'text-slate-500 italic leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'text-slate-500 italic leading-4 font-mono select-text')}>
         {line}
       </div>
     );
@@ -1981,7 +1981,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
   // 17. Plain `ls` multi-column file listings (when command is `ls` without `-l`)
   if (ctx.isPlainLsCommand) {
     return (
-      <div key={index} className={lineClass(ctx.noWrap, 'leading-snug font-mono select-text')}>
+      <div key={index} className={lineClass(ctx.noWrap, 'leading-4 font-mono select-text')}>
         {colorizeMultiColumnLsLine(line)}
       </div>
     );
@@ -1995,7 +1995,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
         key={index}
         className={lineClass(
           ctx.noWrap,
-          `${isLight ? 'text-slate-800' : 'text-slate-200'} leading-snug font-mono select-text`
+          `${isLight ? 'text-slate-800' : 'text-slate-200'} leading-4 font-mono select-text`
         )}
       >
         {colorizeSqlTableRow(line, isLight)}
@@ -2005,7 +2005,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
 
   // 18. General inline token coloring (timestamps, URLs, IPs, MACs, interfaces, statuses, sizes, paths, %)
   return (
-    <div key={index} className={lineClass(ctx.noWrap, 'text-slate-200 leading-snug font-mono select-text')}>
+    <div key={index} className={lineClass(ctx.noWrap, 'text-slate-200 leading-4 font-mono select-text')}>
       {colorizeTokensInline(line, ctx.isSwitch)}
     </div>
   );
@@ -2332,8 +2332,8 @@ export function renderTerminalColorizedOutput(
       <div
         className={
           noWrap
-            ? 'font-mono text-xs select-text leading-snug whitespace-pre overflow-x-auto'
-            : 'font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all'
+            ? 'font-mono text-xs select-text leading-4 whitespace-pre overflow-x-auto'
+            : 'font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all'
         }
       >
         {linesToRender.map((line, idx) => colorizeLine(line, idx, ctx))}
@@ -2341,7 +2341,7 @@ export function renderTerminalColorizedOutput(
     );
   } catch (_err) {
     return (
-      <div className="font-mono text-xs select-text leading-snug whitespace-pre-wrap break-all">
+      <div className="font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all">
         {output}
       </div>
     );

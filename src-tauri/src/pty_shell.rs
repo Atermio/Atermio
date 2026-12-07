@@ -989,6 +989,8 @@ impl UnifiedPtyManager {
                 silent_internal,
                 last_output_at: Instant::now(),
                 waiting_for_input: false,
+                last_emitted_stream_out: String::new(),
+                last_emitted_waiting: false,
                 user_left_native_canvas: false,
                 deferred_hook: if silent_internal || pending_nest_nonce_is_some {
                     DeferredHook::None
@@ -1064,8 +1066,6 @@ impl UnifiedPtyManager {
         }
 
         let mut last_flush = Instant::now();
-        let mut last_emitted_out = String::new();
-        let mut last_emitted_waiting = false;
         let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(res) = rt.active_cmd.completed.take() {
@@ -1140,7 +1140,7 @@ impl UnifiedPtyManager {
                 // redundant full-grid extraction here unless waiting-state or hook-timeout checks apply.
                 if idle_ms < 200
                     && rt.active_cmd.hook_injected_at.is_none()
-                    && rt.active_cmd.waiting_for_input == last_emitted_waiting
+                    && rt.active_cmd.waiting_for_input == rt.active_cmd.last_emitted_waiting
                 {
                     last_flush = Instant::now();
                 } else {
@@ -1272,9 +1272,11 @@ impl UnifiedPtyManager {
                 }
 
                 let waiting_now = rt.active_cmd.waiting_for_input;
-                if live_out != last_emitted_out || waiting_now != last_emitted_waiting {
-                    last_emitted_out = live_out.clone();
-                    last_emitted_waiting = waiting_now;
+                if live_out != rt.active_cmd.last_emitted_stream_out
+                    || waiting_now != rt.active_cmd.last_emitted_waiting
+                {
+                    rt.active_cmd.last_emitted_stream_out = live_out.clone();
+                    rt.active_cmd.last_emitted_waiting = waiting_now;
                     let bounded = truncate_tail_utf8(&live_out, STREAM_SNAPSHOT_MAX_BYTES);
                     let is_pwd = line_looks_like_password_prompt(&active_line);
                     let upd = UnifiedStreamUpdate {
