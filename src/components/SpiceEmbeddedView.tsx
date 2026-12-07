@@ -958,6 +958,8 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
                       transform: `scale(${canvasScale})`,
                       transformOrigin: 'top left',
                       cursor: viewOnly ? 'default' : undefined,
+                      imageRendering: scaleMode === 'actual' ? 'pixelated' : undefined,
+                      touchAction: 'none',
                     }
                   : undefined
               }

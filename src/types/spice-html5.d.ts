@@ -7,13 +7,50 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_CHANNEL_PLAYBACK: number;
     SPICE_CHANNEL_PORT: number;
     SPICE_MSG_MAIN_CHANNELS_LIST: number;
+    SPICE_MSG_DISPLAY_COPY_BITS: number;
+    SPICE_MSG_DISPLAY_INVAL_ALL_PIXMAPS: number;
+    SPICE_MSG_DISPLAY_DRAW_COPY: number;
     SPICE_MSG_DISPLAY_SURFACE_CREATE: number;
     SPICE_MSG_DISPLAY_SURFACE_DESTROY: number;
+    SPICE_MSG_DISPLAY_STREAM_DATA: number;
+    SPICE_MSG_DISPLAY_STREAM_DATA_SIZED: number;
+    SPICE_MSGC_DISPLAY_STREAM_REPORT: number;
     SPICE_SURFACE_FMT_32_xRGB: number;
     SPICE_SURFACE_FMT_32_ARGB: number;
     SPICE_SURFACE_FLAGS_PRIMARY: number;
+    SPICE_CLIP_TYPE_NONE: number;
+    SPICE_CLIP_TYPE_RECTS: number;
+    SPICE_IMAGE_TYPE_BITMAP: number;
+    SPICE_IMAGE_TYPE_QUIC: number;
+    SPICE_IMAGE_TYPE_LZ_RGB: number;
+    SPICE_IMAGE_TYPE_FROM_CACHE: number;
+    SPICE_IMAGE_TYPE_SURFACE: number;
+    SPICE_IMAGE_TYPE_JPEG: number;
+    SPICE_IMAGE_TYPE_FROM_CACHE_LOSSLESS: number;
+    SPICE_IMAGE_TYPE_JPEG_ALPHA: number;
+    SPICE_IMAGE_FLAGS_CACHE_ME: number;
+    SPICE_BITMAP_FMT_32BIT: number;
+    LZ_IMAGE_TYPE_RGBA: number;
+    SPICE_VIDEO_CODEC_TYPE_MJPEG: number;
+    SPICE_VIDEO_CODEC_TYPE_VP8: number;
+    SPICE_MOUSE_MODE_SERVER: number;
+    SPICE_MOUSE_MODE_CLIENT: number;
+    SPICE_MOUSE_BUTTON_LEFT: number;
+    SPICE_MOUSE_BUTTON_MIDDLE: number;
+    SPICE_MOUSE_BUTTON_RIGHT: number;
+    SPICE_MOUSE_BUTTON_UP: number;
+    SPICE_MOUSE_BUTTON_DOWN: number;
+    SPICE_INPUT_MOTION_ACK_BUNCH: number;
+    SPICE_MSG_INPUTS_MOUSE_MOTION_ACK: number;
     SPICE_MSGC_INPUTS_KEY_DOWN: number;
     SPICE_MSGC_INPUTS_KEY_UP: number;
+    SPICE_MSGC_INPUTS_MOUSE_MOTION: number;
+    SPICE_MSGC_INPUTS_MOUSE_POSITION: number;
+    SPICE_MSGC_INPUTS_MOUSE_PRESS: number;
+    SPICE_MSGC_INPUTS_MOUSE_RELEASE: number;
+    SPICE_MSG_CURSOR_SET: number;
+    SPICE_CURSOR_FLAGS_NONE: number;
+    SPICE_CURSOR_TYPE_ALPHA: number;
     [key: string]: number;
   };
 }
@@ -27,7 +64,105 @@ declare module '@spice-project/spice-html5/src/atKeynames.js' {
   };
 }
 
+declare module '@spice-project/spice-html5/src/spicetype.js' {
+  export class SpiceRect {
+    top: number;
+    left: number;
+    bottom: number;
+    right: number;
+    is_same_size(r: SpiceRect): boolean;
+  }
+
+  export class SpicePoint {
+    x: number;
+    y: number;
+  }
+
+  export class SpiceClipRects {
+    num_rects: number;
+    rects?: SpiceRect[];
+  }
+
+  export class SpiceClip {
+    type: number;
+    rects?: SpiceClipRects;
+  }
+
+  export class SpiceImageDescriptor {
+    id: number;
+    type: number;
+    flags: number;
+    width: number;
+    height: number;
+  }
+
+  export interface SpiceBitmapData {
+    format: number;
+    flags: number;
+    x: number;
+    y: number;
+    stride: number;
+    data: ArrayBuffer;
+  }
+
+  export interface SpiceQuicData {
+    type: number;
+    width: number;
+    height: number;
+  }
+
+  export interface SpiceLzData {
+    type: number;
+    width: number;
+    height: number;
+    stride: number;
+    top_down: number;
+    length: number;
+    data: ArrayBuffer;
+  }
+
+  export interface SpiceJpegData {
+    data_size: number;
+    data: ArrayBuffer;
+  }
+
+  export interface SpiceJpegAlphaData {
+    flags: number;
+    jpeg_size: number;
+    data_size: number;
+    data: ArrayBuffer;
+    alpha: SpiceLzData;
+  }
+
+  export class SpiceImage {
+    descriptor: SpiceImageDescriptor;
+    surface_id?: number;
+    bitmap?: SpiceBitmapData;
+    quic?: SpiceQuicData;
+    lz_rgb?: SpiceLzData;
+    jpeg?: SpiceJpegData;
+    jpeg_alpha?: SpiceJpegAlphaData;
+  }
+
+  export interface SpiceCursorHeader {
+    unique: number;
+    type: number;
+    width: number;
+    height: number;
+    hot_spot_x: number;
+    hot_spot_y: number;
+  }
+
+  export interface SpiceCursor {
+    flags: number;
+    header: SpiceCursorHeader | null;
+    data?: ArrayBuffer;
+  }
+}
+
 declare module '@spice-project/spice-html5/src/spicemsg.js' {
+  import type { SpiceClip, SpiceImage, SpicePoint, SpiceRect } from '@spice-project/spice-html5/src/spicetype.js';
+
   export class SpiceMiniData {
     type: number;
     size: number;
@@ -39,6 +174,60 @@ declare module '@spice-project/spice-html5/src/spicemsg.js' {
   export class SpiceMsgChannels {
     channels: Array<{ type: number; id: number }>;
     constructor(data: ArrayBuffer);
+  }
+
+  export class SpiceMsgDisplayBase {
+    surface_id: number;
+    box: SpiceRect;
+    clip: SpiceClip;
+  }
+
+  export class SpiceMsgDisplayDrawCopy {
+    base: SpiceMsgDisplayBase;
+    data: {
+      src_bitmap: SpiceImage | null;
+      src_area: SpiceRect;
+      rop_descriptor: number;
+      scale_mode: number;
+      mask: { flags: number; bitmap: SpiceImage | null };
+    };
+    constructor(data: ArrayBuffer);
+  }
+
+  export class SpiceMsgDisplayCopyBits {
+    base: SpiceMsgDisplayBase;
+    src_pos: SpicePoint;
+    constructor(data: ArrayBuffer);
+  }
+
+  export class SpiceMsgDisplayStreamData {
+    base: { id: number; multi_media_time: number };
+    data_size: number;
+    data: Uint8Array;
+    dest?: SpiceRect;
+    constructor(data: ArrayBuffer);
+  }
+
+  export class SpiceMsgDisplayStreamDataSized {
+    base: { id: number; multi_media_time: number };
+    width: number;
+    height: number;
+    dest: SpiceRect;
+    data_size: number;
+    data: Uint8Array;
+    constructor(data: ArrayBuffer);
+  }
+
+  export class SpiceMsgcDisplayStreamReport {
+    stream_id: number;
+    unique_id: number;
+    start_frame_mm_time: number;
+    end_frame_mm_time: number;
+    num_frames: number;
+    num_drops: number;
+    last_frame_delay: number;
+    audio_delay: number;
+    constructor(stream_id: number, unique_id: number);
   }
 
   export class SpiceMsgSurfaceCreate {
@@ -54,6 +243,40 @@ declare module '@spice-project/spice-html5/src/spicemsg.js' {
     constructor(data: ArrayBuffer);
   }
 
+  export class SpiceMsgcMousePosition {
+    display_id: number;
+    buttons_state: number;
+    x: number;
+    y: number;
+    constructor(sc: { buttons_state?: number; mousex?: number; mousey?: number }, e?: MouseEvent);
+  }
+
+  export class SpiceMsgcMouseMotion {
+    display_id: number;
+    buttons_state: number;
+    x: number;
+    y: number;
+    constructor(sc: { buttons_state?: number; mousex?: number; mousey?: number }, e?: MouseEvent);
+  }
+
+  export class SpiceMsgcMousePress {
+    button: number;
+    buttons_state: number;
+    constructor(sc?: { buttons_state?: number }, e?: MouseEvent);
+  }
+
+  export class SpiceMsgcMouseRelease {
+    button: number;
+    buttons_state: number;
+    constructor(sc?: { buttons_state?: number }, e?: MouseEvent);
+  }
+
+  export class SpiceMsgCursorSet {
+    visible: number;
+    cursor: import('@spice-project/spice-html5/src/spicetype.js').SpiceCursor;
+    constructor(data: ArrayBuffer);
+  }
+
   export class SpiceMsgcKeyDown {
     code: number;
     constructor(e?: KeyboardEvent);
@@ -65,7 +288,63 @@ declare module '@spice-project/spice-html5/src/spicemsg.js' {
   }
 }
 
+declare module '@spice-project/spice-html5/src/wire.js' {
+  import type { SpiceConn } from '@spice-project/spice-html5/src/spiceconn.js';
+
+  export class SpiceWireReader {
+    sc: SpiceConn;
+    callback: (mb: ArrayBuffer, savedHeader?: unknown) => void;
+    needed: number;
+    buffers: ArrayBuffer[];
+    saved_msg_header?: unknown;
+    constructor(sc: SpiceConn, callback: (mb: ArrayBuffer, savedHeader?: unknown) => void);
+    inbound(mb: ArrayBuffer): void;
+    request(n: number): void;
+    save_header(h: unknown): void;
+    clear_header(): void;
+  }
+}
+
+declare module '@spice-project/spice-html5/src/quic.js' {
+  import type { SpiceQuicData } from '@spice-project/spice-html5/src/spicetype.js';
+
+  export const Constants: {
+    QUIC_IMAGE_TYPE_RGBA: number;
+    [key: string]: number;
+  };
+  export function convert_spice_quic_to_web(
+    context: CanvasRenderingContext2D,
+    quic: SpiceQuicData
+  ): ImageData;
+}
+
+declare module '@spice-project/spice-html5/src/lz.js' {
+  import type { SpiceLzData } from '@spice-project/spice-html5/src/spicetype.js';
+
+  export function convert_spice_lz_to_web(
+    context: CanvasRenderingContext2D,
+    lz: SpiceLzData
+  ): ImageData | undefined;
+}
+
+declare module '@spice-project/spice-html5/src/bitmap.js' {
+  import type { SpiceBitmapData } from '@spice-project/spice-html5/src/spicetype.js';
+
+  export function convert_spice_bitmap_to_web(
+    context: CanvasRenderingContext2D,
+    bitmap: SpiceBitmapData
+  ): ImageData | undefined;
+}
+
+declare module '@spice-project/spice-html5/src/png.js' {
+  export function create_rgba_png(height: number, width: number, data: ArrayBuffer): string;
+}
+
 declare module '@spice-project/spice-html5/src/spiceconn.js' {
+  import type { SpiceClip, SpiceImageDescriptor, SpiceRect } from '@spice-project/spice-html5/src/spicetype.js';
+  import type { SpiceMsgcDisplayStreamReport } from '@spice-project/spice-html5/src/spicemsg.js';
+  import type { SpiceWireReader } from '@spice-project/spice-html5/src/wire.js';
+
   export interface SpiceConnOptions {
     uri: string;
     password?: string;
@@ -83,6 +362,7 @@ declare module '@spice-project/spice-html5/src/spiceconn.js' {
 
   export class SpiceConn {
     ws?: WebSocket;
+    wire_reader?: SpiceWireReader;
     state: string;
     connection_id: number;
     type: number;
@@ -111,10 +391,37 @@ declare module '@spice-project/spice-html5/src/spiceconn.js' {
     ports?: SpicePortConn[];
     extra_channels?: SpiceConn[];
     mouse_mode?: number;
+    buttons_state?: number;
+    mousex?: number;
+    mousey?: number;
     agent_connected?: boolean;
+    relative_now(): number;
     stop(msg?: string): void;
     resize_window(flags: number, width: number, height: number, depth: number, x: number, y: number): void;
     process_channel_message(msg: { type: number; data: ArrayBuffer }): boolean;
+  }
+
+  export interface SpiceDisplayStream {
+    id: number;
+    surface_id: number;
+    codec_type: number;
+    stream_width: number;
+    stream_height: number;
+    dest: SpiceRect;
+    clip: SpiceClip;
+    frames_loading: number;
+    report?: SpiceMsgcDisplayStreamReport;
+    max_window_size?: number;
+    timeout_ms?: number;
+  }
+
+  export interface SpiceDrawCopyHelperArgs {
+    base: { surface_id: number; box: SpiceRect; clip: SpiceClip };
+    src_area: SpiceRect;
+    image_data: ImageData;
+    tag: string;
+    has_alpha: boolean;
+    descriptor?: SpiceImageDescriptor;
   }
 
   export interface SpiceDisplayConn extends SpiceConn {
@@ -130,16 +437,24 @@ declare module '@spice-project/spice-html5/src/spiceconn.js' {
         draw_count?: number;
       }
     >;
+    streams?: Record<number, SpiceDisplayStream | undefined>;
+    cache?: Record<number, ImageData>;
     primary_surface?: number;
     hook_events(): void;
     unhook_events(): void;
     delete_surface(surfaceId: number): void;
     destroy_surfaces(): void;
+    draw_copy_helper(o: SpiceDrawCopyHelperArgs): boolean;
     process_channel_message(msg: { type: number; data: ArrayBuffer }): boolean;
   }
 
   export interface SpiceInputsConn extends SpiceConn {
     mouse_mode?: number;
+    mousex?: number;
+    mousey?: number;
+    button_state?: number;
+    waiting_for_ack: number;
+    process_channel_message(msg: { type: number; data: ArrayBuffer }): boolean;
   }
 
   export interface SpiceCursorConn extends SpiceConn {

@@ -319,10 +319,10 @@ impl SshPortTunnel {
             log_level_error: false,
             batch_mode_no: false,
             low_delay_qos: true,
-            disable_compression: false,
+            disable_compression: true,
             canonicalize_hostname_no: false,
             check_host_ip_no: false,
-            tcp_keepalive: false,
+            tcp_keepalive: true,
             algorithms: Some("legacy"),
         }) {
             cmd.arg(arg);
@@ -3950,6 +3950,7 @@ async fn relay_ws_to_tcp_client(
 
     let mut ws_to_tcp = tokio::spawn(async move {
         let mut hdr = [0u8; 2];
+        let mut data = Vec::with_capacity(4096);
         while ws_rd.read_exact(&mut hdr).await.is_ok() {
             let opcode = hdr[0] & 0x0F;
             let masked = (hdr[1] & 0x80) != 0;
@@ -3974,7 +3975,7 @@ async fn relay_ws_to_tcp_client(
             if opcode == 8 {
                 break; // Close frame
             }
-            let mut data = vec![0u8; payload_len];
+            data.resize(payload_len, 0);
             if payload_len > 0 && ws_rd.read_exact(&mut data).await.is_err() {
                 break;
             }
@@ -3988,22 +3989,32 @@ async fn relay_ws_to_tcp_client(
                     break;
                 }
             }
+            if data.capacity() > 262_144 && payload_len <= 4096 {
+                data.clear();
+                data.shrink_to(4096);
+            }
         }
     });
 
     let mut tcp_to_ws = tokio::spawn(async move {
-        let mut buf = [0u8; 16384];
+        // 256 KB read chunk with full RFC 6455 7/16/64-bit binary frame encoding cuts
+        // WebSocket framing overhead and JS wakeups up to 16x on large SPICE display frames.
+        let mut buf = vec![0u8; 262_144];
+        let mut frame = Vec::with_capacity(262_154);
         while let Ok(n) = tcp_rd.read(&mut buf).await {
             if n == 0 {
                 break;
             }
-            let mut frame = Vec::with_capacity(10 + n);
+            frame.clear();
             frame.push(0x82); // FIN=1, opcode=2 (Binary)
             if n < 126 {
                 frame.push(n as u8);
-            } else {
+            } else if n <= 65_535 {
                 frame.push(126);
                 frame.extend_from_slice(&(n as u16).to_be_bytes());
+            } else {
+                frame.push(127);
+                frame.extend_from_slice(&(n as u64).to_be_bytes());
             }
             frame.extend_from_slice(&buf[..n]);
             if ws_wr.write_all(&frame).await.is_err() {
@@ -4250,6 +4261,78 @@ mod tests {
         assert_eq!(&srv_payload, b"REDQ\x02\x00\x00\x00");
 
         // 6. Trigger watch shutdown and confirm relay exits promptly
+        shutdown_tx.send(true).unwrap();
+        let relay_res = tokio::time::timeout(Duration::from_secs(2), relay_handle)
+            .await
+            .expect("relay must exit promptly on shutdown signal")
+            .unwrap();
+        assert!(relay_res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_ws_tcp_bridge_relays_large_64bit_binary_frames() {
+        // Verify >65535-byte SPICE display bursts are framed cleanly (including RFC 6455 64-bit length 127)
+        const TOTAL_BYTES: usize = 100_000;
+        let expected: Vec<u8> = (0..TOTAL_BYTES).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let expected_srv = expected.clone();
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream_listener.accept().await {
+                let _ = sock.write_all(&expected_srv).await;
+                let mut sink = [0u8; 16];
+                let _ = sock.read(&mut sink).await;
+            }
+        });
+
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let relay_handle = tokio::spawn(async move {
+            let (sock, _) = ws_listener.accept().await.unwrap();
+            relay_ws_to_tcp_client(sock, "127.0.0.1".to_string(), upstream_port, None, shutdown_rx)
+                .await
+        });
+
+        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", ws_port))
+            .await
+            .unwrap();
+        let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: binary\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut b).await.unwrap();
+            resp.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&resp).contains("101 Switching Protocols"));
+
+        // Read RFC 6455 binary frames (supporting 7-bit, 16-bit 126, and 64-bit 127 lengths)
+        let mut received = Vec::with_capacity(TOTAL_BYTES);
+        while received.len() < TOTAL_BYTES {
+            let mut hdr = [0u8; 2];
+            client.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x82);
+            let len_code = hdr[1] & 0x7F;
+            let frame_len = if len_code < 126 {
+                len_code as usize
+            } else if len_code == 126 {
+                let mut ext = [0u8; 2];
+                client.read_exact(&mut ext).await.unwrap();
+                u16::from_be_bytes(ext) as usize
+            } else {
+                let mut ext = [0u8; 8];
+                client.read_exact(&mut ext).await.unwrap();
+                u64::from_be_bytes(ext) as usize
+            };
+            let start = received.len();
+            received.resize(start + frame_len, 0);
+            client.read_exact(&mut received[start..]).await.unwrap();
+        }
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+
         shutdown_tx.send(true).unwrap();
         let relay_res = tokio::time::timeout(Duration::from_secs(2), relay_handle)
             .await
