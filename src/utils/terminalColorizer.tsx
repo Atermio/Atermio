@@ -1459,9 +1459,9 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     return null;
   }
 
-  // 0.2 Empty or pure whitespace lines should preserve standard terminal line height without inflating
+  // 0.2 Empty or pure whitespace lines must match `leading-snug` (1.375em) height so blank/text toggles never jitter
   if (!line || !line.trim()) {
-    return <div key={index} className="h-3.5 font-mono select-text" />;
+    return <div key={index} className="h-[1.375em] font-mono select-text" />;
   }
 
   // 0.3 AI Audit Log Prefixes ([AI PROMPT], [AI PLAN], [AI REVIEW])

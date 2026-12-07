@@ -774,7 +774,14 @@ impl VtGrid {
                 self.push_scrollback(top);
                 self.screen.push(VtRow::blank(self.cols, false));
             } else if self.scroll_top < self.scroll_bottom && self.scroll_bottom < self.rows {
-                self.screen.remove(self.scroll_top);
+                let top = self.screen.remove(self.scroll_top);
+                // Top-anchored partial scroll regions (e.g. apt/dpkg `DPkg::Progress-Fancy`
+                // `\x1b[1;<rows-1>r` with a pinned bottom progress row) match xterm/VTE by
+                // preserving scrolled-off top rows in scrollback instead of dropping history
+                // and causing ±height oscillation as wrapped lines leave row 0.
+                if self.scroll_top == 0 && !self.in_alt_screen {
+                    self.push_scrollback(top);
+                }
                 self.screen
                     .insert(self.scroll_bottom, VtRow::blank(self.cols, false));
             }
@@ -1800,6 +1807,31 @@ impl VtGrid {
                 plain: cur_plain,
                 colored: cur_colored,
             });
+        }
+
+        // When a top-anchored scroll region pins a live status bar below `scroll_bottom`
+        // (e.g. `apt`'s `Progress: [ 9%] [...]` on the bottom viewport row), collapse the empty
+        // viewport-padding rows between the latest scrolling output and the pinned status row so
+        // Block Stream renders the progress bar steadily without blank-gap jumps.
+        if self.scroll_top == 0 && self.scroll_bottom + 1 < self.rows {
+            let pinned_start_abs = self.dropped_scrollback + sb_len + self.scroll_bottom + 1;
+            if let Some(first_pinned_idx) = lines
+                .iter()
+                .position(|l| l.start_abs_row >= pinned_start_abs)
+            {
+                let has_pinned_content = lines[first_pinned_idx..]
+                    .iter()
+                    .any(|l| !l.plain.trim().is_empty());
+                if has_pinned_content && first_pinned_idx > 0 {
+                    let mut keep_end = first_pinned_idx;
+                    while keep_end > 0 && lines[keep_end - 1].plain.trim().is_empty() {
+                        keep_end -= 1;
+                    }
+                    if keep_end < first_pinned_idx {
+                        lines.drain(keep_end..first_pinned_idx);
+                    }
+                }
+            }
         }
 
         lines

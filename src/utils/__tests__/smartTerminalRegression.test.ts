@@ -2220,4 +2220,53 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
       }
     });
   });
+
+  describe('Round 59: streaming auto-scroll shrink clamping & upward scroll detection', () => {
+    it('never locks userScrolledUp when content height shrinks and browser clamps scrollTop at bottom', () => {
+      const atBottom = {
+        userScrolledUp: false,
+        lastScrollTop: 800,
+        programmaticScrollUntil: 1000,
+        expectedProgrammaticScrollTop: null,
+        lastUserScrollUpAt: 0,
+      };
+      // 90ms after programmatic window: scrollHeight shrinks by 36px (1400 -> 1364),
+      // browser clamps scrollTop from 800 -> 764 while distanceFromBottom remains 0.
+      const afterShrink = evaluateScrollTransition(atBottom, {
+        scrollTop: 764,
+        scrollHeight: 1364,
+        clientHeight: 600,
+        now: 1120,
+      });
+      expect(afterShrink.userScrolledUp).toBe(false);
+      expect(afterShrink.lastScrollTop).toBe(764);
+    });
+
+    it('still locks userScrolledUp immediately when user scrolls away from bottom and unlocks upon return', () => {
+      const atBottom = {
+        userScrolledUp: false,
+        lastScrollTop: 800,
+        programmaticScrollUntil: 1000,
+        expectedProgrammaticScrollTop: null,
+        lastUserScrollUpAt: 0,
+      };
+      // User drags scrollbar up by 40px (distanceFromBottom = 40 > 8)
+      const scrolledUp = evaluateScrollTransition(atBottom, {
+        scrollTop: 760,
+        scrollHeight: 1400,
+        clientHeight: 600,
+        now: 1120,
+      });
+      expect(scrolledUp.userScrolledUp).toBe(true);
+
+      // User scrolls back down to bottom after 300ms
+      const returnedToBottom = evaluateScrollTransition(scrolledUp, {
+        scrollTop: 798,
+        scrollHeight: 1400,
+        clientHeight: 600,
+        now: 1450,
+      });
+      expect(returnedToBottom.userScrolledUp).toBe(false);
+    });
+  });
 });

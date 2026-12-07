@@ -2113,3 +2113,79 @@ fn atomic_state_frame_sequence_is_strictly_monotonic_and_serializes_cleanly() {
     assert_eq!(json["canvas_transitions"].as_array().map(|a| a.len()), Some(1));
     assert_eq!(json["state"]["canvas_epoch"], serde_json::json!(epoch));
 }
+
+#[test]
+fn top_anchored_decstbm_preserves_apt_scrollback_and_collapses_pinned_bar_blank_gap() {
+    let mut vt = VtGrid::new(90, 8);
+    let start_abs = vt.abs_cursor_row();
+
+    // Simulate apt `DPkg::Progress-Fancy`: top-anchored scroll region rows 1..7, pinned Progress on row 8
+    vt.feed("Reading package lists... Done\r\n");
+    vt.feed("\x1b7\x1b[1;7r\x1b[8;1H\x1b[42m\x1b[30mProgress: [  5%]\x1b[0m [####....]\x1b8");
+
+    // Half-full screen: rows 2..6 are blank above row 7 (Progress), must collapse blank gap!
+    let mid_lines: Vec<String> = vt
+        .extract_logical_lines_since(start_abs)
+        .into_iter()
+        .map(|l| l.plain)
+        .collect();
+    assert_eq!(
+        mid_lines,
+        vec![
+            "Reading package lists... Done".to_string(),
+            "Progress: [  5%] [####....]".to_string(),
+        ],
+        "blank padding rows between output and pinned apt progress bar must collapse"
+    );
+
+    // Emit 10 dpkg lines so the 7-row scroll region scrolls multiple times into scrollback
+    for i in 1..=10 {
+        vt.feed(&format!("Unpacking pkg-{:02} (1.0) ...\r\n", i));
+        vt.feed(&format!(
+            "\x1b7\x1b[8;1H\x1b[42m\x1b[30mProgress: [{:3}%]\x1b[0m [########]\x1b8",
+            i * 10
+        ));
+    }
+
+    let streamed: Vec<String> = vt
+        .extract_logical_lines_since(start_abs)
+        .into_iter()
+        .map(|l| l.plain)
+        .collect();
+    assert!(
+        streamed.iter().any(|l| l == "Reading package lists... Done"),
+        "initial apt line must be preserved in scrollback: {:?}",
+        streamed
+    );
+    for i in 1..=10 {
+        let expected = format!("Unpacking pkg-{:02} (1.0) ...", i);
+        assert!(
+            streamed.iter().any(|l| l == &expected),
+            "scrolled dpkg line {:?} must never be dropped: {:?}",
+            expected,
+            streamed
+        );
+    }
+    assert_eq!(
+        streamed.last().map(String::as_str),
+        Some("Progress: [100%] [########]")
+    );
+    // No blank gap line immediately above the pinned Progress bar
+    assert_eq!(
+        streamed.get(streamed.len().saturating_sub(2)).map(String::as_str),
+        Some("Unpacking pkg-10 (1.0) ..."),
+        "trailing blank cursor row above Progress must collapse: {:?}",
+        streamed
+    );
+
+    // apt cleanup: clear row 8 and restore full-screen DECSTBM
+    vt.feed("\x1b7\x1b[1;8r\x1b[8;1H\x1b[K\x1b8");
+    let finished: Vec<String> = vt
+        .extract_logical_lines_since(start_abs)
+        .into_iter()
+        .map(|l| l.plain)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(finished.len(), 11, "all 11 non-empty apt lines must survive cleanup: {:?}", finished);
+    assert!(!finished.iter().any(|l| l.starts_with("Progress:")));
+}

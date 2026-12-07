@@ -1,4 +1,4 @@
-import React, { useRef, useCallback } from 'react';
+import React, { useRef, useCallback, useEffect } from 'react';
 
 export interface ScrollTransitionState {
   userScrolledUp: boolean;
@@ -19,7 +19,8 @@ export interface ScrollEventMetrics {
  * Pure scroll-lock state transition evaluated on every scroll event.
  * Detects upward scrollbar thumb drag / PageUp immediately even during high-frequency
  * streaming (`now < programmaticScrollUntil`) whenever `scrollTop` drops strictly below
- * our programmatic target, preventing viewport yanking/jitter while progress bars draw.
+ * our programmatic target, while ignoring browser downward `scrollTop` clamping caused
+ * by streaming content shrinkage (where `distanceFromBottom` remains at the bottom).
  */
 export function evaluateScrollTransition(
   prev: ScrollTransitionState,
@@ -51,7 +52,10 @@ export function evaluateScrollTransition(
 
   let nextScrolledUp = prev.userScrolledUp;
   let nextLastUserScrollUpAt = prev.lastUserScrollUpAt;
-  if (curTop < prev.lastScrollTop - 1) {
+  // Browser clamping `scrollTop` down when `scrollHeight` shrinks (e.g. apt progress bar redraw,
+  // wrapped-line removal, or tail truncation) still leaves `distanceFromBottom <= 8`. Only lock
+  // `userScrolledUp` when the viewport actually leaves the bottom.
+  if (curTop < prev.lastScrollTop - 1 && distanceFromBottom > 8) {
     nextScrolledUp = true;
     nextLastUserScrollUpAt = now;
   } else if (distanceFromBottom <= 8 && now - prev.lastUserScrollUpAt > 250) {
@@ -70,16 +74,47 @@ export function evaluateScrollTransition(
 /**
  * Encapsulates auto-scroll & user scroll-lock behavior for the Block Stream container.
  * Keeps wheel scrolling, scrollbar thumb dragging, PageUp, and text selection smooth even
- * under continuous high-frequency `\r` progress bar or log streaming.
+ * under continuous high-frequency `\r` progress bar or log streaming, and tracks both
+ * viewport and content resizes synchronously before paint so the inline input bar stays visible.
  */
 export function useStreamAutoScroll(
-  scrollContainerRef: React.RefObject<HTMLDivElement | null>
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>,
+  scrollContentRef?: React.RefObject<HTMLDivElement | null>
 ) {
   const userScrolledUpRef = useRef<boolean>(false);
   const lastScrollTopRef = useRef<number>(0);
   const programmaticScrollUntilRef = useRef<number>(0);
   const expectedProgrammaticScrollTopRef = useRef<number | null>(null);
   const lastUserScrollUpAtRef = useRef<number>(0);
+  const pendingRafRef = useRef<number | null>(null);
+  const pendingForceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelPendingScrollTimers = useCallback(() => {
+    if (pendingRafRef.current !== null) {
+      cancelAnimationFrame(pendingRafRef.current);
+      pendingRafRef.current = null;
+    }
+    if (pendingForceTimerRef.current !== null) {
+      clearTimeout(pendingForceTimerRef.current);
+      pendingForceTimerRef.current = null;
+    }
+  }, []);
+
+  const snapToBottomNow = useCallback(
+    (force: boolean = false) => {
+      const el = scrollContainerRef.current;
+      if (!el || (!force && userScrolledUpRef.current)) return;
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (force || maxTop - el.scrollTop > 0.5) {
+        el.scrollTop = el.scrollHeight;
+      }
+      const appliedTop = el.scrollTop;
+      expectedProgrammaticScrollTopRef.current = appliedTop;
+      programmaticScrollUntilRef.current = performance.now() + 80;
+      lastScrollTopRef.current = appliedTop;
+    },
+    [scrollContainerRef]
+  );
 
   const scrollToBottom = useCallback(
     (force: boolean = false) => {
@@ -95,32 +130,49 @@ export function useStreamAutoScroll(
         userScrolledUpRef.current = false;
       }
 
-      const snapToBottom = () => {
-        const el = scrollContainerRef.current;
-        if (!el || (!force && userScrolledUpRef.current)) return;
-        el.scrollTop = el.scrollHeight;
-        const appliedTop = el.scrollTop;
-        expectedProgrammaticScrollTopRef.current = appliedTop;
-        programmaticScrollUntilRef.current = performance.now() + 80;
-        lastScrollTopRef.current = appliedTop;
-      };
+      snapToBottomNow(force);
 
-      snapToBottom();
-      requestAnimationFrame(() => {
-        snapToBottom();
-      });
       if (force) {
-        setTimeout(() => {
-          snapToBottom();
+        cancelPendingScrollTimers();
+        pendingRafRef.current = requestAnimationFrame(() => {
+          pendingRafRef.current = null;
+          snapToBottomNow(true);
+        });
+        pendingForceTimerRef.current = setTimeout(() => {
+          pendingForceTimerRef.current = null;
+          snapToBottomNow(true);
         }, 35);
       }
     },
-    [scrollContainerRef]
+    [snapToBottomNow, cancelPendingScrollTimers]
   );
+
+  // Keep viewport pinned to bottom before paint whenever container height or content height changes
+  // (e.g. RunningCommandBadge mounting, RemoteStatusBar appearing, window/split resize, line wrap).
+  useEffect(() => {
+    const containerEl = scrollContainerRef.current;
+    const contentEl = scrollContentRef?.current;
+    if ((!containerEl && !contentEl) || typeof ResizeObserver === 'undefined') {
+      return cancelPendingScrollTimers;
+    }
+    const ro = new ResizeObserver(() => {
+      if (userScrolledUpRef.current) return;
+      const sel = window.getSelection();
+      if (sel && sel.toString().length > 0) return;
+      snapToBottomNow(false);
+    });
+    if (containerEl) ro.observe(containerEl);
+    if (contentEl) ro.observe(contentEl);
+    return () => {
+      ro.disconnect();
+      cancelPendingScrollTimers();
+    };
+  }, [scrollContainerRef, scrollContentRef, snapToBottomNow, cancelPendingScrollTimers]);
 
   const handleWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
       if (e.deltaY < 0) {
+        cancelPendingScrollTimers();
         userScrolledUpRef.current = true;
         lastUserScrollUpAtRef.current = performance.now();
       } else if (e.deltaY > 0) {
@@ -133,7 +185,7 @@ export function useStreamAutoScroll(
         }
       }
     },
-    [scrollContainerRef]
+    [scrollContainerRef, cancelPendingScrollTimers]
   );
 
   const handleScroll = useCallback(() => {
@@ -154,12 +206,15 @@ export function useStreamAutoScroll(
         now: performance.now(),
       }
     );
+    if (next.userScrolledUp && !userScrolledUpRef.current) {
+      cancelPendingScrollTimers();
+    }
     userScrolledUpRef.current = next.userScrolledUp;
     lastScrollTopRef.current = next.lastScrollTop;
     programmaticScrollUntilRef.current = next.programmaticScrollUntil;
     expectedProgrammaticScrollTopRef.current = next.expectedProgrammaticScrollTop;
     lastUserScrollUpAtRef.current = next.lastUserScrollUpAt;
-  }, [scrollContainerRef]);
+  }, [scrollContainerRef, cancelPendingScrollTimers]);
 
   const resetScrollLock = useCallback(() => {
     userScrolledUpRef.current = false;

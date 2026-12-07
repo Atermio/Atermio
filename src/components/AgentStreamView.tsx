@@ -366,6 +366,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const lastConnectNonceRef = useRef<number | undefined>(session.connectNonce);
   const runningExecutionIdRef = useRef<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const scrollContentRef = useRef<HTMLDivElement>(null);
   const {
     userScrolledUpRef,
     scrollToBottom,
@@ -373,7 +374,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     handleScroll,
     resetScrollLock,
     syncLastScrollTop,
-  } = useStreamAutoScroll(scrollContainerRef);
+  } = useStreamAutoScroll(scrollContainerRef, scrollContentRef);
   const {
     handleCanvasSizeMeasured,
     calculateTermCols,
@@ -1363,12 +1364,25 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   }, [aiConfig]);
 
-  // Auto-scroll when blocks change or content refreshes
-  useEffect(() => {
+  // Pre-paint auto-scroll when blocks or bottom badges/banners change so streaming output
+  // never flashes 1 frame past the viewport edge or clips the inline command input bar.
+  useLayoutEffect(() => {
     if (!userScrolledUpRef.current) {
       scrollToBottom();
     }
-  }, [blocks, scrollToBottom, userScrolledUpRef]);
+  }, [
+    blocks,
+    showPendingBar,
+    unifiedWaitingForInput,
+    isAiThinking,
+    isAiReviewing,
+    livePlanPreview,
+    liveReviewPreview,
+    disconnectReason,
+    pendingAttachments.length,
+    scrollToBottom,
+    userScrolledUpRef,
+  ]);
 
   // Auto-scroll terminal to bottom when Tab completion popover opens to prevent occlusion
   useEffect(() => {
@@ -5973,10 +5987,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         onScroll={handleScroll}
         onWheel={handleWheel}
         onClick={handleContainerClick}
-        className={`flex-1 overflow-y-auto px-4 py-3 space-y-1.5 custom-scrollbar cursor-text ${
+        className={`flex-1 overflow-y-auto [overflow-anchor:none] px-4 py-3 custom-scrollbar cursor-text ${
           activeInteractiveSession || unifiedAltScreen.active ? 'hidden' : ''
         }`}
       >
+        <div ref={scrollContentRef} className="space-y-1.5 min-w-0">
         <StreamVisibleBlockList
           blocks={blocks}
           scrollContainerRef={scrollContainerRef}
@@ -6091,6 +6106,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
         {/* Unified Native command line input */}
         {renderCommandLineInput()}
+        </div>
       </div>
 
       <StreamCanvasOverlay
