@@ -130,6 +130,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   const [toast, setToast] = useState<string | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
   const [diagSnapshot, setDiagSnapshot] = useState<SpiceDiagnosticsSnapshot | null>(null);
+  const [uiMaxGapMs, setUiMaxGapMs] = useState<number>(0);
   const [aiDiagnosing, setAiDiagnosing] = useState<boolean>(false);
   const [aiAdvice, setAiAdvice] = useState<AiSuggestion | null>(null);
 
@@ -453,22 +454,69 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
     };
   }, [session.id, session.connectNonce, runtimeMode, activeWebUrl]);
 
-  // Poll live SPICE diagnostics only when user toggles the diagnostics HUD open
+  // Poll live SPICE diagnostics and main-thread rAF jank only when diagnostics HUD is open
   useEffect(() => {
     if (!showDiagnostics || runtimeMode !== 'embedded') {
       setDiagSnapshot(null);
+      setUiMaxGapMs(0);
       return;
     }
+
+    let disposed = false;
+    let rafId: number | null = null;
+    let prevFrameTs: number | null = null;
+    let inSyncTick = false;
+    const recentGaps: Array<{ ts: number; gap: number }> = [];
+
+    const onFrame = (ts: number) => {
+      if (disposed) return;
+      if (prevFrameTs !== null && ts > prevFrameTs) {
+        recentGaps.push({ ts, gap: ts - prevFrameTs });
+        const cutoff = ts - 2000;
+        let drop = 0;
+        while (drop < recentGaps.length && recentGaps[drop].ts < cutoff) {
+          drop++;
+        }
+        if (drop > 0) {
+          recentGaps.splice(0, drop);
+        }
+      }
+      prevFrameTs = ts;
+      if (!inSyncTick) {
+        inSyncTick = true;
+        rafId = window.requestAnimationFrame(onFrame);
+        inSyncTick = false;
+      }
+    };
+    inSyncTick = true;
+    rafId = window.requestAnimationFrame(onFrame);
+    inSyncTick = false;
+
     const sample = () => {
       if (spiceRef.current) {
         setDiagSnapshot(spiceRef.current.getDiagnostics());
       } else {
         setDiagSnapshot(null);
       }
+      const nowTs = performance.now();
+      const cutoff = nowTs - 2000;
+      let maxGap = 0;
+      for (let i = 0; i < recentGaps.length; i++) {
+        if (recentGaps[i].ts >= cutoff && recentGaps[i].gap > maxGap) {
+          maxGap = recentGaps[i].gap;
+        }
+      }
+      setUiMaxGapMs(maxGap);
     };
     sample();
     const timer = window.setInterval(sample, 400);
-    return () => window.clearInterval(timer);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
   }, [showDiagnostics, runtimeMode, spiceState]);
 
   // Poll external client process liveness when popped out
@@ -1038,7 +1086,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
 
         {/* Toggleable Live SPICE Protocol Diagnostics HUD */}
         {runtimeMode === 'embedded' && showDiagnostics && diagSnapshot && (
-          <div className="absolute top-3 right-3 z-40 w-[23rem] max-w-[calc(100%-1.5rem)] rounded-xl bg-[#0a0f1c]/92 backdrop-blur-md border border-slate-700/80 shadow-2xl p-3 text-[11px] text-slate-200 space-y-2 select-text">
+          <div className="absolute top-3 right-3 z-40 w-[24rem] max-w-[calc(100%-1.5rem)] rounded-xl bg-[#0a0f1c]/92 backdrop-blur-md border border-slate-700/80 shadow-2xl p-3 text-[11px] text-slate-200 space-y-2 select-text">
             <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800/90">
               <div className="flex items-center gap-1.5 font-semibold text-sky-300">
                 <Activity className="w-3.5 h-3.5 shrink-0" />
@@ -1090,12 +1138,23 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
 
               <span className="text-slate-400">{t('spice_diag_display_codec')}</span>
               <span className="text-right text-slate-200">
-                [{diagSnapshot.preferredCompression}] {diagSnapshot.fps}fps · JPG:{diagSnapshot.framesJpeg + diagSnapshot.framesMjpeg} LZ:{diagSnapshot.framesLz} BMP:{diagSnapshot.framesBitmap} QUIC:{diagSnapshot.framesQuic} CP:{diagSnapshot.framesCopyBits}
+                [{diagSnapshot.preferredCompression}] {diagSnapshot.fps}fps · JPG:{diagSnapshot.framesJpeg} LZ:{diagSnapshot.framesLz} HIT:{diagSnapshot.framesSurface} BMP:{diagSnapshot.framesBitmap} QUIC:{diagSnapshot.framesQuic} CP:{diagSnapshot.framesCopyBits}
               </span>
 
               <span className="text-slate-400">{t('spice_diag_decode_time')}</span>
               <span className="text-right text-slate-200">
                 last {diagSnapshot.lastDecodeMs.toFixed(1)}ms · avg {diagSnapshot.avgDecodeMs.toFixed(1)}ms
+              </span>
+
+              <span className="text-slate-400">{t('spice_diag_link_wire')}</span>
+              <span className="text-right text-slate-200">
+                RTT {diagSnapshot.ackRttLastMs !== null ? `${Math.round(diagSnapshot.ackRttLastMs)}ms` : '—'}
+                {diagSnapshot.ackRttMaxMs !== null ? ` (max ${Math.round(diagSnapshot.ackRttMaxMs)})` : ''} · {diagSnapshot.dispKbps} KB/s · Q:{diagSnapshot.pendingDraws}/{diagSnapshot.maxPendingDraws}
+              </span>
+
+              <span className="text-slate-400">{t('spice_diag_payload_ui')}</span>
+              <span className="text-right text-slate-200">
+                LZ {diagSnapshot.avgLzKb.toFixed(1)}KB · JPG {diagSnapshot.avgJpgKb.toFixed(1)}KB · VID:{diagSnapshot.framesMjpeg} · UI {Math.round(uiMaxGapMs)}ms
               </span>
             </div>
 
@@ -1105,9 +1164,9 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
               </div>
             )}
 
-            {(diagSnapshot.inputsError || diagSnapshot.lastWarning) && (
+            {(diagSnapshot.inputsError || diagSnapshot.cursorError || diagSnapshot.lastWarning) && (
               <div className="p-2 rounded-lg bg-rose-950/40 border border-rose-500/35 text-[10.5px] font-mono text-rose-200 break-all">
-                {t('spice_diag_warning')}: {diagSnapshot.inputsError || diagSnapshot.lastWarning}
+                {t('spice_diag_warning')}: {[diagSnapshot.inputsError, diagSnapshot.cursorError, diagSnapshot.lastWarning].filter(Boolean).join(' | ')}
               </div>
             )}
           </div>

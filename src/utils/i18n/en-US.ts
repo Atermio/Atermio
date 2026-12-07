@@ -1130,6 +1130,8 @@ export const enUS: Record<I18nKey, string> = {
   spice_diag_input_tx: 'Input TX/ACK',
   spice_diag_display_codec: 'Compression & Frames',
   spice_diag_decode_time: 'Decode Time',
+  spice_diag_link_wire: 'Link & Wire',
+  spice_diag_payload_ui: 'Payload & UI',
   spice_diag_last_pos: 'Mapped Coords',
   spice_diag_warning: 'Last Warning',
 

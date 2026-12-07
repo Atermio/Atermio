@@ -358,6 +358,21 @@ declare module '@spice-project/spice-html5/src/spicemsg.js' {
   }
 }
 
+declare module '@spice-project/spice-html5/src/spicedataview.js' {
+  export class SpiceDataView {
+    u8: Uint8Array;
+    constructor(buffer: ArrayBuffer, byteOffset?: number, byteLength?: number);
+    getUint8(byteOffset: number): number;
+    getUint16(byteOffset: number, littleEndian?: boolean): number;
+    getUint32(byteOffset: number, littleEndian?: boolean): number;
+    getUint64(byteOffset: number, littleEndian?: boolean): number;
+    setUint8(byteOffset: number, b: number): void;
+    setUint16(byteOffset: number, i: number, littleEndian?: boolean): void;
+    setUint32(byteOffset: number, w: number, littleEndian?: boolean): void;
+    setUint64(byteOffset: number, w: number, littleEndian?: boolean): void;
+  }
+}
+
 declare module '@spice-project/spice-html5/src/wire.js' {
   import type { SpiceConn } from '@spice-project/spice-html5/src/spiceconn.js';
 

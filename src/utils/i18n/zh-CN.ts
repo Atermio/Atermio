@@ -1132,6 +1132,8 @@ export const zhCN = {
   spice_diag_input_tx: '输入收发',
   spice_diag_display_codec: '压缩与帧统计',
   spice_diag_decode_time: '单帧解码',
+  spice_diag_link_wire: '链路与带宽',
+  spice_diag_payload_ui: '帧体积与主线程',
   spice_diag_last_pos: '映射坐标',
   spice_diag_warning: '最近告警',
 

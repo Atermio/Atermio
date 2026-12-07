@@ -7,6 +7,7 @@ import * as Inputs from '@spice-project/spice-html5/src/inputs.js';
 import { SpiceCursorConn } from '@spice-project/spice-html5/src/cursor.js';
 import { SpicePlaybackConn } from '@spice-project/spice-html5/src/playback.js';
 import { SpiceWireReader } from '@spice-project/spice-html5/src/wire.js';
+import { SpiceDataView } from '@spice-project/spice-html5/src/spicedataview.js';
 import * as Quic from '@spice-project/spice-html5/src/quic.js';
 import { SpiceRect } from '@spice-project/spice-html5/src/spicetype.js';
 import type {
@@ -62,8 +63,16 @@ export interface SpiceDiagnosticsSnapshot {
   lastDecodeMs: number;
   avgDecodeMs: number;
   fps: number;
+  ackRttLastMs: number | null;
+  ackRttMaxMs: number | null;
+  dispKbps: number;
+  avgLzKb: number;
+  avgJpgKb: number;
+  pendingDraws: number;
+  maxPendingDraws: number;
   lastWarning: string | null;
   inputsError: string | null;
+  cursorError: string | null;
 }
 
 interface InternalSpiceDiagnostics {
@@ -88,9 +97,18 @@ interface InternalSpiceDiagnostics {
   decodeSamples: number;
   lastDecodeMs: number;
   totalQuicDecodeMs: number;
+  totalLzBytes: number;
+  totalJpgBytes: number;
   recentFrameTimestamps: number[];
+  recentDispWireChunks: Array<{ ts: number; bytes: number }>;
+  ackBunchSentAt: number[];
+  ackRttLastMs: number | null;
+  ackRttMaxMs: number | null;
+  pendingDraws: number;
+  maxPendingDraws: number;
   lastWarning: string | null;
   inputsError: string | null;
+  cursorError: string | null;
 }
 
 function createInitialDiagnostics(): InternalSpiceDiagnostics {
@@ -116,29 +134,47 @@ function createInitialDiagnostics(): InternalSpiceDiagnostics {
     decodeSamples: 0,
     lastDecodeMs: 0,
     totalQuicDecodeMs: 0,
+    totalLzBytes: 0,
+    totalJpgBytes: 0,
     recentFrameTimestamps: [],
+    recentDispWireChunks: [],
+    ackBunchSentAt: [],
+    ackRttLastMs: null,
+    ackRttMaxMs: null,
+    pendingDraws: 0,
+    maxPendingDraws: 0,
     lastWarning: null,
     inputsError: null,
+    cursorError: null,
   };
 }
 
 function recordDisplayFrameMetric(
   diag: InternalSpiceDiagnostics | undefined,
   kind: 'quic' | 'lz' | 'jpeg' | 'bitmap' | 'copybits' | 'surface' | 'mjpeg',
-  decodeMs: number
+  decodeMs: number,
+  wireBytes?: number
 ): void {
   if (!diag) return;
   const clampedMs = Math.max(0, decodeMs);
+  const clampedBytes = wireBytes !== undefined && wireBytes > 0 ? wireBytes : 0;
   diag.framesTotal++;
   if (kind === 'quic') {
     diag.framesQuic++;
     diag.totalQuicDecodeMs += clampedMs;
-  } else if (kind === 'lz') diag.framesLz++;
-  else if (kind === 'jpeg') diag.framesJpeg++;
-  else if (kind === 'bitmap') diag.framesBitmap++;
+  } else if (kind === 'lz') {
+    diag.framesLz++;
+    diag.totalLzBytes += clampedBytes;
+  } else if (kind === 'jpeg') {
+    diag.framesJpeg++;
+    diag.totalJpgBytes += clampedBytes;
+  } else if (kind === 'bitmap') diag.framesBitmap++;
   else if (kind === 'copybits') diag.framesCopyBits++;
   else if (kind === 'surface') diag.framesSurface++;
-  else if (kind === 'mjpeg') diag.framesMjpeg++;
+  else if (kind === 'mjpeg') {
+    diag.framesMjpeg++;
+    diag.totalJpgBytes += clampedBytes;
+  }
 
   diag.lastDecodeMs = clampedMs;
   diag.totalDecodeMs += clampedMs;
@@ -193,6 +229,7 @@ interface EmbeddedMainConnInternal extends SpiceMainConnType {
   __aitPrimaryCanvas: HTMLCanvasElement | null;
   __aitStopped: boolean;
   __aitMouseController?: SpiceMouseInputController | null;
+  __aitCursorRetryTimer?: ReturnType<typeof setTimeout> | null;
   __aitDiag: InternalSpiceDiagnostics;
   __aitCompressionMode: SpiceCompressionMode;
   display?: PatchedDisplayConnInternal;
@@ -292,13 +329,58 @@ type PatchedWireReaderInstance = SpiceWireReader & {
 let fastWireReaderInstalled = false;
 
 /**
- * Upgrades `SpiceWireReader.prototype.inbound` in place (idempotently) so every SPICE
- * WebSocket channel (Main, Display, Inputs, Cursor, Playback) uses linear O(N) chunk-queue
- * reassembly instead of O(N^2) `combine_array_buffers` loops.
+ * Installs idempotent runtime patches on upstream `spice-html5` primitives:
+ * 1. Fixes `SpiceDataView.prototype.{getUint32,getUint64,setUint64}` JS 32-bit shift bugs
+ *    (upstream `setUint64` did `(w & 0xffffffffffffffff) >> 32 === w`, corrupting
+ *    `SPICE_MSGC_DISPLAY_INIT.pixmap_cache_size` from 10M to 45 PB; `getUint64` did
+ *    `(hi << 32) | lo === hi | lo`, corrupting 64-bit image cache IDs and cursor IDs).
+ * 2. Upgrades `SpiceWireReader.prototype.inbound` to linear O(N) chunk-queue reassembly
+ *    and tracks rolling 1-second Display channel wire throughput.
  */
 function ensureFastSpiceWireReaderInstalled(): void {
   if (fastWireReaderInstalled) return;
   fastWireReaderInstalled = true;
+
+  SpiceDataView.prototype.getUint32 = function (
+    this: SpiceDataView,
+    byteOffset: number,
+    littleEndian?: boolean
+  ): number {
+    const low = littleEndian ? 0 : 2;
+    const high = littleEndian ? 2 : 0;
+    return (
+      ((this.getUint16(byteOffset + high, littleEndian) << 16) |
+        this.getUint16(byteOffset + low, littleEndian)) >>>
+      0
+    );
+  };
+
+  SpiceDataView.prototype.getUint64 = function (
+    this: SpiceDataView,
+    byteOffset: number,
+    littleEndian?: boolean
+  ): number {
+    const low = littleEndian ? 0 : 4;
+    const high = littleEndian ? 4 : 0;
+    const hi = this.getUint32(byteOffset + high, littleEndian) >>> 0;
+    const lo = this.getUint32(byteOffset + low, littleEndian) >>> 0;
+    return hi * 0x100000000 + lo;
+  };
+
+  SpiceDataView.prototype.setUint64 = function (
+    this: SpiceDataView,
+    byteOffset: number,
+    w: number,
+    littleEndian?: boolean
+  ): void {
+    const low = littleEndian ? 0 : 4;
+    const high = littleEndian ? 4 : 0;
+    const num = Number(w) || 0;
+    const hi = Math.floor(num / 0x100000000) >>> 0;
+    const lo = num >>> 0;
+    this.setUint32(byteOffset + high, hi, littleEndian);
+    this.setUint32(byteOffset + low, lo, littleEndian);
+  };
 
   SpiceWireReader.prototype.inbound = function (this: PatchedWireReaderInstance, mb: ArrayBuffer): void {
     const state = this.sc?.state;
@@ -307,6 +389,22 @@ function ensureFastSpiceWireReaderInstalled(): void {
       return;
     }
     if (!(mb instanceof ArrayBuffer) || mb.byteLength === 0) return;
+
+    if (this.sc?.type === Constants.SPICE_CHANNEL_DISPLAY) {
+      const diag = (this.sc.parent as EmbeddedMainConnInternal | undefined)?.__aitDiag;
+      if (diag) {
+        const now = performance.now();
+        diag.recentDispWireChunks.push({ ts: now, bytes: mb.byteLength });
+        const cutoff = now - 1000;
+        let drop = 0;
+        while (drop < diag.recentDispWireChunks.length && diag.recentDispWireChunks[drop].ts < cutoff) {
+          drop++;
+        }
+        if (drop > 0) {
+          diag.recentDispWireChunks.splice(0, drop);
+        }
+      }
+    }
 
     let queue = this.__aitQueue;
     if (!queue) {
@@ -452,6 +550,7 @@ export class SpiceMouseInputController {
   private paceTimer: ReturnType<typeof setTimeout> | null = null;
   private ackRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRoutineFlushMs = 0;
+  private bunchSendCount = 0;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -512,6 +611,10 @@ export class SpiceMouseInputController {
           0,
           curWaiting - Constants.SPICE_INPUT_MOTION_ACK_BUNCH
         );
+        const diag = this.getMainConn()?.__aitDiag;
+        if (diag && diag.ackBunchSentAt.length > 0) {
+          diag.ackBunchSentAt.shift();
+        }
         if (this.allowInput()) {
           this.flushMotion(false);
         }
@@ -556,6 +659,11 @@ export class SpiceMouseInputController {
     this.pendingDeltaX = 0;
     this.pendingDeltaY = 0;
     this.lastRoutineFlushMs = 0;
+    this.bunchSendCount = 0;
+    const diag = this.getMainConn()?.__aitDiag;
+    if (diag) {
+      diag.ackBunchSentAt.length = 0;
+    }
   }
 
   public handleMouseOut(): void {
@@ -597,6 +705,14 @@ export class SpiceMouseInputController {
         main.__aitDiag.mouseMoveTx++;
         main.__aitDiag.lastMouseX = x;
         main.__aitDiag.lastMouseY = y;
+        this.bunchSendCount++;
+        if (this.bunchSendCount >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
+          this.bunchSendCount = 0;
+          main.__aitDiag.ackBunchSentAt.push(this.lastRoutineFlushMs);
+          if (main.__aitDiag.ackBunchSentAt.length > 16) {
+            main.__aitDiag.ackBunchSentAt.shift();
+          }
+        }
       }
       if (inputs.waiting_for_ack >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
         this.armAckRecoveryTimer();
@@ -616,6 +732,14 @@ export class SpiceMouseInputController {
     this.lastRoutineFlushMs = performance.now();
     if (main.__aitDiag) {
       main.__aitDiag.mouseMoveTx++;
+      this.bunchSendCount++;
+      if (this.bunchSendCount >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
+        this.bunchSendCount = 0;
+        main.__aitDiag.ackBunchSentAt.push(this.lastRoutineFlushMs);
+        if (main.__aitDiag.ackBunchSentAt.length > 16) {
+          main.__aitDiag.ackBunchSentAt.shift();
+        }
+      }
     }
     if (inputs.waiting_for_ack >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
       this.armAckRecoveryTimer();
@@ -1394,6 +1518,12 @@ function createPatchedInputsConn(connOpts: SpiceConnOptions): SpiceInputsConnTyp
       const parent = this.parent as EmbeddedMainConnInternal | undefined;
       if (parent?.__aitDiag) {
         parent.__aitDiag.mouseAckRx++;
+        const sentAt = parent.__aitDiag.ackBunchSentAt.shift();
+        if (sentAt !== undefined) {
+          const rttMs = Math.max(0, performance.now() - sentAt);
+          parent.__aitDiag.ackRttLastMs = rttMs;
+          parent.__aitDiag.ackRttMaxMs = Math.max(parent.__aitDiag.ackRttMaxMs ?? 0, rttMs);
+        }
       }
       parent?.__aitMouseController?.onMotionAck();
       return true;
@@ -1439,6 +1569,15 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
   }
   const pendingDraws: PendingDrawSlot[] = [];
 
+  const syncPendingDrawDiag = (): void => {
+    const diag = (display.parent as EmbeddedMainConnInternal | undefined)?.__aitDiag;
+    if (!diag) return;
+    diag.pendingDraws = pendingDraws.length;
+    if (pendingDraws.length > diag.maxPendingDraws) {
+      diag.maxPendingDraws = pendingDraws.length;
+    }
+  };
+
   const clearSlotTimer = (slot: PendingDrawSlot): void => {
     if (slot.timer !== undefined) {
       clearTimeout(slot.timer);
@@ -1456,6 +1595,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
         slot.cleanup?.();
       }
     }
+    syncPendingDrawDiag();
   };
 
   const resetPendingDraws = (): void => {
@@ -1465,6 +1605,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
       slot.cancelled = true;
       slot.cleanup?.();
     }
+    syncPendingDrawDiag();
   };
 
   const runOrderedDraw = (fn: () => void): void => {
@@ -1473,6 +1614,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
       return;
     }
     pendingDraws.push({ ready: true, cancelled: false, run: fn });
+    syncPendingDrawDiag();
   };
 
   const allocateAsyncDrawSlot = (onTimeout?: () => void): PendingDrawSlot => {
@@ -1490,6 +1632,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
       flushPendingDraws();
     }, 1500);
     pendingDraws.push(slot);
+    syncPendingDrawDiag();
     return slot;
   };
 
@@ -1776,8 +1919,9 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
 
   const clearDisplayCache = (conn: SpiceDisplayConnType): void => {
     if (!conn.cache) return;
-    for (const key of Object.keys(conn.cache)) {
-      releaseCachedEntry(conn.cache[Number(key)]);
+    const cacheMap = conn.cache as Record<string, ImageData | HTMLCanvasElement | undefined>;
+    for (const key of Object.keys(cacheMap)) {
+      releaseCachedEntry(cacheMap[key]);
     }
     conn.cache = {};
   };
@@ -1836,6 +1980,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     source: ImageBitmap | HTMLImageElement,
     decodeStartMs: number,
     isMjpeg: boolean,
+    wireBytes: number,
     streamId?: number,
     msgMmTime?: number
   ) => {
@@ -1908,7 +2053,8 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     recordDisplayFrameMetric(
       parent?.__aitDiag,
       isMjpeg ? 'mjpeg' : 'jpeg',
-      performance.now() - decodeStartMs
+      performance.now() - decodeStartMs,
+      wireBytes
     );
 
     if (stream && stream.report && msgMmTime !== undefined && parent) {
@@ -2094,7 +2240,8 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
                   undefined,
                   source,
                   t0,
-                  false
+                  false,
+                  jpegSlice.byteLength
                 );
               } finally {
                 closeBitmapSource(source);
@@ -2122,6 +2269,8 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
         if (targetSurface.format === Constants.SPICE_SURFACE_FMT_32_ARGB) {
           alphaImg = convertSpiceLzToWeb(targetCtx, srcBitmap.jpeg_alpha.alpha);
         }
+        const jpegAlphaWireBytes =
+          srcBitmap.jpeg_alpha.data.byteLength + (srcBitmap.jpeg_alpha.alpha?.data?.byteLength ?? 0);
         const slot = allocateAsyncDrawSlot();
         decodeJpegFast(
           srcBitmap.jpeg_alpha.data,
@@ -2146,7 +2295,8 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
                   alphaImg,
                   source,
                   t0,
-                  false
+                  false,
+                  jpegAlphaWireBytes
                 );
               } finally {
                 closeBitmapSource(source);
@@ -2176,6 +2326,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
           return false;
         }
         const lzType = srcBitmap.lz_rgb.type;
+        const lzWireBytes = srcBitmap.lz_rgb.data?.byteLength ?? srcBitmap.lz_rgb.length ?? 0;
         runOrderedDraw(() => {
           this.draw_copy_helper({
             base: drawCopy.base,
@@ -2185,7 +2336,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
             has_alpha: lzType === Constants.LZ_IMAGE_TYPE_RGBA,
             descriptor: srcBitmap.descriptor,
           });
-          recordDisplayFrameMetric(diag, 'lz', performance.now() - t0);
+          recordDisplayFrameMetric(diag, 'lz', performance.now() - t0, lzWireBytes);
         });
         return true;
       }
@@ -2356,6 +2507,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
                   source,
                   t0,
                   true,
+                  m.data.byteLength,
                   m.base.id,
                   m.base.multi_media_time
                 );
@@ -2472,15 +2624,42 @@ function createPatchedCursorConn(connOpts: SpiceConnOptions): SpiceCursorConnTyp
   const cursor = Object.create(SpiceCursorConn.prototype) as SpiceCursorConnType;
   const origProcess = SpiceCursorConn.prototype.process_channel_message;
   const origSetCursor = SpiceCursorConn.prototype.set_cursor;
+  const origSendMsg = SpiceCursorConn.prototype.send_msg;
+  const origProcessInbound = SpiceCursorConn.prototype.process_inbound;
 
   let lastAppliedUnique: number | null = null;
   const cachedCursorCss = new Map<number, string>();
+
+  cursor.send_msg = function (this: SpiceCursorConnType, msg: unknown): void {
+    if (this.state === 'closing' || !this.ws || this.ws.readyState !== WS_READY_STATE_OPEN) {
+      return;
+    }
+    origSendMsg.call(this, msg);
+  };
+
+  cursor.process_inbound = function (
+    this: SpiceCursorConnType,
+    mb: ArrayBuffer,
+    savedHeader?: unknown
+  ): void {
+    const prevState = this.state;
+    origProcessInbound.call(this, mb, savedHeader);
+    if (prevState !== 'ready' && this.state === 'ready') {
+      const parent = this.parent as EmbeddedMainConnInternal | undefined;
+      if (parent?.__aitDiag) {
+        parent.__aitDiag.cursorError = null;
+      }
+    }
+  };
 
   cursor.process_channel_message = function (
     this: SpiceCursorConnType,
     msg: { type: number; data: ArrayBuffer }
   ): boolean {
     const parent = this.parent as EmbeddedMainConnInternal | undefined;
+    if (parent?.__aitDiag && parent.__aitDiag.cursorError) {
+      parent.__aitDiag.cursorError = null;
+    }
     const screen = parent?.screen_id ? document.getElementById(parent.screen_id) : null;
     if (!parent || !screen) {
       return true;
@@ -2607,6 +2786,7 @@ export class EmbeddedSpiceSession {
     mainConn.__aitPrimaryCanvas = null;
     mainConn.__aitStopped = false;
     mainConn.__aitMouseController = null;
+    mainConn.__aitCursorRetryTimer = null;
     mainConn.__aitDiag = createInitialDiagnostics();
     mainConn.__aitCompressionMode = opts.compressionMode ?? 'auto';
 
@@ -2652,6 +2832,38 @@ export class EmbeddedSpiceSession {
       if (msg.type === Constants.SPICE_MSG_MAIN_CHANNELS_LIST) {
         const chans = new Messages.SpiceMsgChannels(msg.data);
         const wsUrl = this.ws?.url || opts.wsUrl;
+        const openCursorChannel = (chanId: number, allowRetry: boolean): void => {
+          const cursorOpts: SpiceConnOptions = {
+            uri: wsUrl,
+            parent: this,
+            connection_id: this.connection_id,
+            type: Constants.SPICE_CHANNEL_CURSOR,
+            chan_id: chanId,
+            password: opts.password ?? '',
+            onerror: (err) => {
+              if (this.__aitStopped) return;
+              this.__aitDiag.cursorError = extractErrorText(err);
+              if (allowRetry && !this.__aitCursorRetryTimer) {
+                this.__aitCursorRetryTimer = setTimeout(() => {
+                  this.__aitCursorRetryTimer = null;
+                  if (this.__aitStopped || this.state === 'closing') return;
+                  if (this.cursor && this.cursor.state !== 'ready') {
+                    const prev = this.cursor;
+                    prev.state = 'closing';
+                    try {
+                      prev.cleanup();
+                    } catch {
+                      // Ignore cleanup error before single cursor retry
+                    }
+                    openCursorChannel(chanId, false);
+                  }
+                }, 400);
+              }
+            },
+          };
+          this.cursor = createPatchedCursorConn(cursorOpts);
+        };
+
         for (let i = 0; i < chans.channels.length; i++) {
           const ch = chans.channels[i];
           const childOpts: SpiceConnOptions = {
@@ -2669,7 +2881,7 @@ export class EmbeddedSpiceSession {
                     this.__aitDiag.inputsError = extractErrorText(err);
                   }
                 : () => {
-                    // Auxiliary cursor/playback channels fail softly
+                    // Auxiliary playback channel fails softly
                   },
           };
 
@@ -2681,7 +2893,7 @@ export class EmbeddedSpiceSession {
             this.inputs = createPatchedInputsConn(childOpts);
             this.inputs.mouse_mode = this.mouse_mode;
           } else if (ch.type === Constants.SPICE_CHANNEL_CURSOR) {
-            this.cursor = createPatchedCursorConn(childOpts);
+            openCursorChannel(ch.id, true);
           } else if (ch.type === Constants.SPICE_CHANNEL_PLAYBACK) {
             this.playback = new SpicePlaybackConn(childOpts);
           }
@@ -2697,6 +2909,11 @@ export class EmbeddedSpiceSession {
     mainConn.stop = function (this: EmbeddedMainConnInternal) {
       this.__aitStopped = true;
       this.state = 'closing';
+
+      if (this.__aitCursorRetryTimer) {
+        clearTimeout(this.__aitCursorRetryTimer);
+        this.__aitCursorRetryTimer = null;
+      }
 
       if (this.__aitMouseController) {
         this.__aitMouseController.dispose();
@@ -2789,6 +3006,7 @@ export class EmbeddedSpiceSession {
     const d = conn?.__aitDiag;
     const now = performance.now();
     let fps = 0;
+    let dispKbps = 0;
     if (d) {
       const cutoff = now - 1000;
       let drop = 0;
@@ -2799,7 +3017,22 @@ export class EmbeddedSpiceSession {
         d.recentFrameTimestamps.splice(0, drop);
       }
       fps = d.recentFrameTimestamps.length;
+
+      let wireDrop = 0;
+      while (wireDrop < d.recentDispWireChunks.length && d.recentDispWireChunks[wireDrop].ts < cutoff) {
+        wireDrop++;
+      }
+      if (wireDrop > 0) {
+        d.recentDispWireChunks.splice(0, wireDrop);
+      }
+      let wireBytes = 0;
+      for (let i = 0; i < d.recentDispWireChunks.length; i++) {
+        wireBytes += d.recentDispWireChunks[i].bytes;
+      }
+      dispKbps = Math.round(wireBytes / 1024);
     }
+
+    const totalJpgFrames = (d?.framesJpeg ?? 0) + (d?.framesMjpeg ?? 0);
 
     return {
       mainState: conn?.state ?? 'closed',
@@ -2827,8 +3060,16 @@ export class EmbeddedSpiceSession {
       lastDecodeMs: d?.lastDecodeMs ?? 0,
       avgDecodeMs: d && d.decodeSamples > 0 ? d.totalDecodeMs / d.decodeSamples : 0,
       fps,
+      ackRttLastMs: d?.ackRttLastMs ?? null,
+      ackRttMaxMs: d?.ackRttMaxMs ?? null,
+      dispKbps,
+      avgLzKb: d && d.framesLz > 0 ? d.totalLzBytes / d.framesLz / 1024 : 0,
+      avgJpgKb: d && totalJpgFrames > 0 ? d.totalJpgBytes / totalJpgFrames / 1024 : 0,
+      pendingDraws: d?.pendingDraws ?? 0,
+      maxPendingDraws: d?.maxPendingDraws ?? 0,
       lastWarning: d?.lastWarning ?? null,
       inputsError: d?.inputsError ?? null,
+      cursorError: d?.cursorError ?? null,
     };
   }
 

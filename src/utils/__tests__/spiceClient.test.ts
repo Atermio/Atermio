@@ -11,6 +11,7 @@ import {
 } from '../spiceClient';
 import type { SpiceInputMainLike } from '../spiceClient';
 import { Constants } from '@spice-project/spice-html5/src/enums.js';
+import { SpiceDataView } from '@spice-project/spice-html5/src/spicedataview.js';
 import type { SpiceMiniData } from '@spice-project/spice-html5/src/spicemsg.js';
 
 class MockWebSocket {
@@ -372,6 +373,10 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     expect(dispWs.sent).toHaveLength(3);
     const initDv = new DataView(dispWs.sent[1]);
     expect(initDv.getUint16(0, true)).toBe(101);
+    // Verify patched SpiceDataView.setUint64 wrote exact 10 MiB pixmap_cache_size (lo=10MiB, hi=0 — not upstream's 45 PB bug!)
+    expect(initDv.getUint8(6)).toBe(1); // pixmap_cache_id
+    expect(initDv.getUint32(7, true)).toBe(10 * 1024 * 1024);
+    expect(initDv.getUint32(11, true)).toBe(0);
     const prefDv = new DataView(dispWs.sent[2]);
     expect(prefDv.getUint16(0, true)).toBe(103);
     expect(prefDv.getUint32(2, true)).toBe(1);
@@ -818,5 +823,163 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
 
     s2.stop();
     expect(screen2.querySelector('canvas')).toBeNull();
+  });
+
+  it('patches SpiceDataView 64-bit/unsigned-32-bit wire codecs, tracks RTT/wire-KBps/pendingDraws telemetry, and auto-retries Cursor once on handshake error', () => {
+    vi.useFakeTimers();
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    const screen = document.createElement('div');
+    screen.id = 'spice-screen-r69';
+    document.body.append(screen);
+
+    const session = new EmbeddedSpiceSession({
+      wsUrl: 'ws://127.0.0.1:40069',
+      screenId: screen.id,
+      password: '',
+      isViewOnly: () => false,
+    });
+
+    try {
+      // 1. Verify patched SpiceDataView getUint32 / getUint64 / setUint64
+      const buf = new ArrayBuffer(16);
+      const sdv = new SpiceDataView(buf);
+      const nativeDv = new DataView(buf);
+      nativeDv.setUint32(0, 0x80000001, true);
+      expect(sdv.getUint32(0, true)).toBe(0x80000001);
+
+      sdv.setUint64(0, 10 * 1024 * 1024, true);
+      expect(nativeDv.getUint32(0, true)).toBe(10 * 1024 * 1024);
+      expect(nativeDv.getUint32(4, true)).toBe(0);
+      expect(sdv.getUint64(0, true)).toBe(10 * 1024 * 1024);
+
+      // Two 64-bit image IDs sharing low 32 bits must NOT collide
+      nativeDv.setUint32(0, 42, true);
+      nativeDv.setUint32(4, 1, true);
+      nativeDv.setUint32(8, 42, true);
+      nativeDv.setUint32(12, 2, true);
+      expect(sdv.getUint64(0, true)).toBe(0x100000000 + 42);
+      expect(sdv.getUint64(8, true)).toBe(0x200000000 + 42);
+      expect(sdv.getUint64(0, true)).not.toBe(sdv.getUint64(8, true));
+
+      const conn = (session as unknown as { conn: Record<string, unknown> }).conn as {
+        handle_mouse_mode: (current: number, supported: number) => void;
+        process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+        display?: {
+          state: string;
+          wire_reader?: { inbound: (mb: ArrayBuffer) => void; request: (n: number) => void };
+          surfaces?: Record<number, { canvas: HTMLCanvasElement & { context?: CanvasRenderingContext2D | null } }>;
+          process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+        };
+        inputs?: {
+          state: string;
+          waiting_for_ack: number;
+          process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+        };
+        cursor?: {
+          state: string;
+          ws: MockWebSocket;
+          onerror?: (err: unknown) => void;
+          process_inbound: (mb: ArrayBuffer) => void;
+        };
+      };
+
+      conn.handle_mouse_mode(Constants.SPICE_MOUSE_MODE_CLIENT, 3);
+
+      const chanBuf = new ArrayBuffer(4 + 3 * 2);
+      const cdv = new DataView(chanBuf);
+      cdv.setUint32(0, 3, true);
+      cdv.setUint8(4, Constants.SPICE_CHANNEL_DISPLAY);
+      cdv.setUint8(5, 0);
+      cdv.setUint8(6, Constants.SPICE_CHANNEL_INPUTS);
+      cdv.setUint8(7, 0);
+      cdv.setUint8(8, Constants.SPICE_CHANNEL_CURSOR);
+      cdv.setUint8(9, 0);
+      conn.process_channel_message({ type: Constants.SPICE_MSG_MAIN_CHANNELS_LIST, data: chanBuf });
+
+      // 2. Display wire throughput metric (dispKbps) via patched SpiceWireReader.inbound
+      conn.display!.state = 'ready';
+      conn.display!.wire_reader!.request(999999);
+      conn.display!.wire_reader!.inbound(new ArrayBuffer(8192));
+      expect(session.getDiagnostics().dispKbps).toBeGreaterThanOrEqual(8);
+
+      // 3. Create primary surface & verify Inputs ACK RTT telemetry over 4-packet mouse bunch
+      const surfBuf = new ArrayBuffer(20);
+      const sfdv = new DataView(surfBuf);
+      sfdv.setUint32(0, 0, true);
+      sfdv.setUint32(4, 1000, true);
+      sfdv.setUint32(8, 500, true);
+      sfdv.setUint32(12, Constants.SPICE_SURFACE_FMT_32_xRGB, true);
+      sfdv.setUint32(16, Constants.SPICE_SURFACE_FLAGS_PRIMARY, true);
+      conn.display!.process_channel_message({
+        type: Constants.SPICE_MSG_DISPLAY_SURFACE_CREATE,
+        data: surfBuf,
+      });
+
+      const canvas = conn.display!.surfaces![0].canvas;
+      vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 500,
+        width: 1000,
+        height: 500,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      conn.inputs!.state = 'ready';
+
+      for (let i = 1; i <= Constants.SPICE_INPUT_MOTION_ACK_BUNCH; i++) {
+        canvas.dispatchEvent(new MouseEvent('mousemove', { clientX: i * 10, clientY: i * 5 }));
+        while (rafQueue.length > 0) rafQueue.shift()!(i * 16);
+      }
+
+      vi.advanceTimersByTime(75);
+      conn.inputs!.process_channel_message({
+        type: Constants.SPICE_MSG_INPUTS_MOUSE_MOTION_ACK,
+        data: new ArrayBuffer(0),
+      });
+
+      const rttDiag = session.getDiagnostics();
+      expect(rttDiag.ackRttLastMs).not.toBeNull();
+      expect(rttDiag.ackRttLastMs!).toBeGreaterThanOrEqual(70);
+      expect(rttDiag.ackRttMaxMs!).toBeGreaterThanOrEqual(70);
+
+      // 4. Cursor error capture + single 400ms self-healing retry + clear on ready
+      const firstCursor = conn.cursor!;
+      firstCursor.state = 'error';
+      firstCursor.onerror?.(new Error('Error: reply link error 10'));
+      expect(session.getDiagnostics().cursorError).toBe('Error: reply link error 10');
+
+      const wsCountBeforeRetry = MockWebSocket.instances.length;
+      vi.advanceTimersByTime(410);
+      expect(MockWebSocket.instances.length).toBe(wsCountBeforeRetry + 1);
+      expect(conn.cursor).not.toBe(firstCursor);
+
+      // Simulate retry cursor completing ticket auth -> ready clears cursorError
+      conn.cursor!.state = 'ticket';
+      const authOk = new ArrayBuffer(4);
+      new DataView(authOk).setUint32(0, 0, true);
+      conn.cursor!.process_inbound(authOk);
+      expect(conn.cursor!.state).toBe('ready');
+      expect(session.getDiagnostics().cursorError).toBeNull();
+
+      // A second error does NOT trigger an infinite retry loop
+      const wsCountAfterFirstRetry = MockWebSocket.instances.length;
+      conn.cursor!.state = 'error';
+      conn.cursor!.onerror?.(new Error('Cursor closed'));
+      vi.advanceTimersByTime(1000);
+      expect(MockWebSocket.instances.length).toBe(wsCountAfterFirstRetry);
+      expect(session.getDiagnostics().cursorError).toBe('Cursor closed');
+    } finally {
+      session.stop();
+      vi.useRealTimers();
+    }
   });
 });
