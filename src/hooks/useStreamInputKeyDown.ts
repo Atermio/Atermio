@@ -449,8 +449,6 @@ export function useStreamInputKeyDown(
           if (inputRef.current) {
             inputRef.current.selectionStart = start + 1;
             inputRef.current.selectionEnd = start + 1;
-            inputRef.current.style.height = 'auto';
-            inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 192)}px`;
           }
         }, 0);
         return;
@@ -493,10 +491,6 @@ export function useStreamInputKeyDown(
         setTimeout(() => {
           if (inputRef.current) {
             inputRef.current.setSelectionRange(nextStmt.length, nextStmt.length);
-            if (inputRef.current.tagName === 'TEXTAREA') {
-              inputRef.current.style.height = 'auto';
-              inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 192)}px`;
-            }
           }
         }, 0);
         return;
@@ -521,10 +515,6 @@ export function useStreamInputKeyDown(
       setTimeout(() => {
         if (inputRef.current) {
           inputRef.current.setSelectionRange(nextCmd.length, nextCmd.length);
-          if (inputRef.current.tagName === 'TEXTAREA') {
-            inputRef.current.style.height = 'auto';
-            inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 192)}px`;
-          }
         }
       }, 0);
     } else if (e.key === 'ArrowDown') {
@@ -553,10 +543,6 @@ export function useStreamInputKeyDown(
         setTimeout(() => {
           if (inputRef.current) {
             inputRef.current.setSelectionRange(nextStmt.length, nextStmt.length);
-            if (inputRef.current.tagName === 'TEXTAREA') {
-              inputRef.current.style.height = 'auto';
-              inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 192)}px`;
-            }
           }
         }, 0);
         return;

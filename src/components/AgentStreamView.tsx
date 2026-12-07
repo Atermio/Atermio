@@ -1523,10 +1523,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setTimeout(() => {
         el.focus({ preventScroll: true });
         el.setSelectionRange(newPos, newPos);
-        if (el.tagName === 'TEXTAREA') {
-          el.style.height = 'auto';
-          el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
-        }
         scrollToBottom(true);
       }, 10);
     } else {
@@ -5813,19 +5809,38 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     : '';
 
   // Single unified pre-paint textarea height sync across typing, history recall, AI fill-in,
-  // snippet paste, narrow split-pane wrapping, and Smart REPL transitions (zero post-paint jitter).
+  // snippet paste, narrow split-pane wrapping, and Smart REPL transitions. Preserves viewport
+  // scroll anchor synchronously so shrinking/re-measuring never clamps `scrollTop` mid-frame.
   useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el || el.tagName !== 'TEXTAREA') return;
+    const scroller = scrollContainerRef.current;
+    const wasAtBottom = scroller
+      ? scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight) <= 8
+      : false;
+    const prevScrollTop = scroller?.scrollTop ?? 0;
+
     if (!input) {
       if (el.style.height) {
         el.style.height = '';
       }
-      return;
+    } else {
+      el.style.height = '';
+      const measured = Math.min(el.scrollHeight, 192);
+      if (measured > 20) {
+        el.style.height = `${measured}px`;
+      }
     }
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
-  }, [input, replSession?.mode, isInputDisabled]);
+
+    if (scroller) {
+      if (wasAtBottom && !userScrolledUpRef.current) {
+        scrollToBottom();
+      } else if (scroller.scrollTop !== prevScrollTop) {
+        scroller.scrollTop = prevScrollTop;
+        syncLastScrollTop(scroller.scrollTop);
+      }
+    }
+  }, [input, replSession?.mode, isInputDisabled, scrollToBottom, userScrolledUpRef, syncLastScrollTop]);
 
   // Refresh local Git repository metadata (branch, remote slug, dirty, ahead/behind)
   // whenever CWD changes, a command finishes, or the local tab regains focus.

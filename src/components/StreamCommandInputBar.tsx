@@ -301,8 +301,8 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
         </div>
       )}
 
-      <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
-        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 max-w-full font-mono text-xs select-none">
+      <div className="flex flex-wrap items-start gap-x-1.5 gap-y-0.5 min-w-0">
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 max-w-full min-h-5 leading-5 font-mono text-xs select-none">
           <span
             className={`${
               isRemoteNotConnected && !isLoginPrompt
@@ -389,7 +389,7 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
           )}
         </div>
 
-        <div className="flex-1 min-w-[140px] relative flex items-start">
+        <div className="flex-1 min-w-[140px] min-h-5 relative flex items-start">
           {isPasswordMode ? (
             <input
               ref={inputRef as React.RefObject<HTMLInputElement>}
@@ -486,7 +486,7 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                     : 'caret-cyan-400'
                 } ${
                   isLightTheme ? 'selection:bg-sky-200/80' : 'selection:bg-cyan-900/60'
-                } resize-none max-h-48 overflow-y-auto leading-5 whitespace-pre-wrap break-all ${
+                } resize-none h-5 min-h-5 max-h-48 overflow-y-auto leading-5 whitespace-pre-wrap break-all ${
                   isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
                 }`}
                 placeholder={placeholderText}

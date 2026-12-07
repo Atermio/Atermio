@@ -2295,4 +2295,27 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
       expect(renderedBar).not.toContain('leading-snug');
     });
   });
+
+  describe('Round 61: POSIX search/probe exit-code-1 non-error classification', () => {
+    it('treats grep/rg/pgrep/pipeline zero-match exit code 1 as normal while keeping real CLI errors', () => {
+      expect(isNonErrorNonZeroExit("grep -Ec '(vmx|svm)' /proc/cpuinfo", 1, '0')).toBe(true);
+      expect(isNonErrorNonZeroExit("cat /proc/cpuinfo | grep -Ec '(vmx|svm)'", 1, '0')).toBe(true);
+      expect(isNonErrorNonZeroExit('sudo grep -c foo /var/log/syslog', 1, '0')).toBe(true);
+      expect(isNonErrorNonZeroExit('rg -c pattern src/', 1, '')).toBe(true);
+      expect(isNonErrorNonZeroExit('pgrep nonexistent_daemon', 1, '')).toBe(true);
+      expect(isNonErrorNonZeroExit('test -f /tmp/missing', 1, '')).toBe(true);
+
+      // Exit code 2 or explicit error output must still be flagged as a genuine error
+      expect(
+        isNonErrorNonZeroExit(
+          "grep -Ec '(vmx|svm)' /no/such/file",
+          2,
+          'grep: /no/such/file: No such file or directory'
+        )
+      ).toBe(false);
+      expect(
+        isNonErrorNonZeroExit('grep --bad-flag foo', 1, 'grep: unrecognized option --bad-flag')
+      ).toBe(false);
+    });
+  });
 });

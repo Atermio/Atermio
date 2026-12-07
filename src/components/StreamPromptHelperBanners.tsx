@@ -71,7 +71,7 @@ export const StreamPromptHelperBanners: React.FC<StreamPromptHelperBannersProps>
             onApplyTypoFix(inlineTypoHint.correctedInput);
           }}
           title={`${t('typo_hint_tip')} ${inlineTypoHint.suggestedToken}`}
-          className="flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-950/50 text-amber-300 hover:bg-amber-900/60 text-[10px] font-mono transition-all cursor-pointer select-none"
+          className="flex-shrink-0 inline-flex items-center gap-1 h-5 leading-none px-1.5 py-0 rounded border border-amber-500/40 bg-amber-950/50 text-amber-300 hover:bg-amber-900/60 text-[10px] font-mono transition-colors cursor-pointer select-none"
         >
           <Zap className="w-2.5 h-2.5 text-amber-400" />
           <span>
@@ -90,7 +90,7 @@ export const StreamPromptHelperBanners: React.FC<StreamPromptHelperBannersProps>
             onAcceptShellOffer();
           }}
           title={t('shell_offer_tip')}
-          className={`flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-sans transition-colors cursor-pointer select-none ${
+          className={`flex-shrink-0 inline-flex items-center gap-1 h-5 leading-none px-1.5 py-0 rounded border text-[10px] font-sans transition-colors cursor-pointer select-none ${
             isLightTheme
               ? 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
               : 'bg-indigo-950/60 border-indigo-500/40 text-indigo-300 hover:bg-indigo-900/60'
@@ -112,7 +112,7 @@ export const StreamPromptHelperBanners: React.FC<StreamPromptHelperBannersProps>
               onTogglePasswordMask();
             }}
             title={t('stdin_password_toggle_tip')}
-            className={`inline-flex items-center justify-center p-1 rounded border text-[10px] transition-colors cursor-pointer ${
+            className={`inline-flex items-center justify-center h-5 w-5 rounded border text-[10px] transition-colors cursor-pointer ${
               isUnifiedSecretInput
                 ? isLightTheme
                   ? 'bg-amber-50 border-amber-300 text-amber-700'
@@ -132,7 +132,7 @@ export const StreamPromptHelperBanners: React.FC<StreamPromptHelperBannersProps>
               onSendStdinEof();
             }}
             title={t('stdin_send_eof_tip')}
-            className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-mono transition-colors cursor-pointer ${
+            className={`inline-flex items-center h-5 leading-none px-1.5 py-0 rounded border text-[10px] font-mono transition-colors cursor-pointer ${
               isLightTheme
                 ? 'bg-slate-100 border-slate-300 text-slate-600 hover:bg-slate-200'
                 : 'bg-slate-900/80 border-slate-700/70 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
@@ -148,7 +148,7 @@ export const StreamPromptHelperBanners: React.FC<StreamPromptHelperBannersProps>
               onEnterNativeCanvas();
             }}
             title={t('running_switch_native_tip')}
-            className={`inline-flex items-center justify-center p-1 rounded border text-[10px] transition-colors cursor-pointer ${
+            className={`inline-flex items-center justify-center h-5 w-5 rounded border text-[10px] transition-colors cursor-pointer ${
               isLightTheme
                 ? 'bg-slate-100 border-slate-300 text-slate-500 hover:text-indigo-700 hover:border-indigo-300'
                 : 'bg-slate-900/80 border-slate-700/70 text-slate-400 hover:text-cyan-300 hover:border-cyan-500/45'
@@ -169,7 +169,7 @@ export const StreamPromptHelperBanners: React.FC<StreamPromptHelperBannersProps>
             onCycleIntentRoute();
           }}
           title={t('intent_pill_override_tip')}
-          className={`flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-sans font-medium transition-all cursor-pointer select-none ${
+          className={`flex-shrink-0 inline-flex items-center gap-1 h-5 leading-none px-1.5 py-0 rounded border text-[10px] font-sans font-medium transition-colors cursor-pointer select-none ${
             liveWillUseAi
               ? 'bg-indigo-500/20 border-indigo-400/50 text-cyan-300 hover:bg-indigo-500/30'
               : 'bg-slate-800/80 border-slate-700/80 text-emerald-300 hover:bg-slate-700/80'

@@ -57,9 +57,78 @@ export function isCommandNotFoundOutput(out?: string, switchMode: boolean = fals
 }
 
 /**
- * Filters out well-known non-error non-zero exit codes (e.g. `systemctl status` returning 3 for an
- * inactive service, `diff` returning 1 when files differ, or cleanly closed interactive sessions
- * like `telnet`/`vim`/`less`/`exit`) so the AI error troubleshooting banner never misfires.
+ * Extracts the trailing command's executable basename and tokens after top-level pipelines/lists
+ * and common wrapper prefixes (`sudo`, `env`, `command`, `time`, `nice`, `nohup`, env vars),
+ * since POSIX `$?` reflects the exit status of the final stage in a pipeline.
+ */
+function extractEffectiveExitTokens(cmd: string): string[] {
+  const raw = cmd.trim();
+  if (!raw) return [];
+  let inSq = false;
+  let inDq = false;
+  let escaped = false;
+  let lastSplit = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (!inSq && ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (!inDq && ch === "'") {
+      inSq = !inSq;
+      continue;
+    }
+    if (!inSq && ch === '"') {
+      inDq = !inDq;
+      continue;
+    }
+    if (!inSq && !inDq) {
+      if (ch === ';' || ch === '\n') {
+        lastSplit = i + 1;
+      } else if (ch === '|' || ch === '&') {
+        if (raw[i + 1] === ch) {
+          i++;
+        }
+        lastSplit = i + 1;
+      }
+    }
+  }
+  const tail = raw.slice(lastSplit).trim();
+  if (!tail) return [];
+  const tokens = tail.split(/\s+/);
+  let idx = 0;
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    if (/^[A-Za-z_]\w*=/.test(t)) {
+      idx++;
+      continue;
+    }
+    const base = t.replace(/^.*[\\/]/, '').toLowerCase();
+    if (base === 'sudo' || base === 'env' || base === 'nice' || base === 'nohup' || base === 'time' || base === 'command' || base === 'builtin') {
+      idx++;
+      while (idx < tokens.length && tokens[idx].startsWith('-')) {
+        const flag = tokens[idx];
+        idx++;
+        if ((base === 'sudo' && (flag === '-u' || flag === '-g' || flag === '-C')) || (base === 'nice' && flag === '-n')) {
+          idx++;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(idx);
+}
+
+/**
+ * Filters out well-known non-error non-zero exit codes (e.g. `grep`/`rg`/`pgrep` returning 1
+ * on zero matches, `diff`/`cmp` returning 1 when files differ, `systemctl status` returning 3
+ * for an inactive service, or cleanly closed interactive sessions) so the AI troubleshooting
+ * banner never misfires on normal query results.
  */
 export function isNonErrorNonZeroExit(
   cmd: string,
@@ -71,8 +140,10 @@ export function isNonErrorNonZeroExit(
   const trimmed = cmd.trim();
   if (!trimmed) return false;
   const tokens = trimmed.split(/\s+/);
-  const first = tokens[0].toLowerCase();
+  const first = tokens[0].replace(/^.*[\\/]/, '').toLowerCase();
   const second = (tokens[1] || '').toLowerCase();
+  const effectiveTokens = extractEffectiveExitTokens(trimmed);
+  const effectiveCmd = (effectiveTokens[0] || first).replace(/^.*[\\/]/, '').toLowerCase();
   const lowerOut = output.toLowerCase();
 
   // Normal shell exit / logout
@@ -80,9 +151,34 @@ export function isNonErrorNonZeroExit(
     return true;
   }
 
-  // `diff` / `cmp`: exit code 1 means differences were found (normal), >= 2 is a real error
-  if ((first === 'diff' || first === 'cmp') && exitCode === 1) {
-    return true;
+  // POSIX search / match / diff / boolean-probe commands where exit code 1 is a normal
+  // "no match / differences found / false" result and exit code >= 2 indicates an actual error.
+  const isExit1QueryCmd =
+    effectiveCmd === 'grep' ||
+    effectiveCmd === 'egrep' ||
+    effectiveCmd === 'fgrep' ||
+    effectiveCmd === 'zgrep' ||
+    effectiveCmd === 'bzgrep' ||
+    effectiveCmd === 'xzgrep' ||
+    effectiveCmd === 'rg' ||
+    effectiveCmd === 'ag' ||
+    effectiveCmd === 'ack' ||
+    effectiveCmd === 'pgrep' ||
+    effectiveCmd === 'pidof' ||
+    effectiveCmd === 'diff' ||
+    effectiveCmd === 'cmp' ||
+    effectiveCmd === 'test' ||
+    effectiveCmd === '[' ||
+    effectiveCmd === '[[';
+  if (isExit1QueryCmd && exitCode === 1) {
+    const hasExplicitCliError =
+      isCommandNotFoundOutput(output, false) ||
+      /(?:no such file or directory|permission denied|invalid option|unrecognized option|unknown option|cannot open|is a directory|invalid regular expression|missing operand|usage:|没有那个文件或目录|权限不够|无效选项|无法打开)/i.test(
+        lowerOut
+      );
+    if (!hasExplicitCliError) {
+      return true;
+    }
   }
 
   // `systemctl status` / `service <name> status`: LSB exit code 3 means unit is inactive/stopped
