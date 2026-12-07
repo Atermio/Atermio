@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bot, ChevronDown, ChevronRight, History } from 'lucide-react';
+import { Bot, History } from 'lucide-react';
 import type { AiConfig, ApprovalMode, Session, StreamBlock } from '../types';
 import type { CommandFixSuggestion } from '../utils/commandCorrector';
 import { BLOCK_WINDOW_STEP } from '../utils/blockWindow';
@@ -209,52 +209,15 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
 
           const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
           const displayPrefix = prefixText ? `${prefixText} ` : '';
-          const nextBlock = blocks[idx + 1];
-          const pairedOutputBlock =
-            nextBlock &&
-            nextBlock.type === 'command_output' &&
-            nextBlock.data &&
-            !nextBlock.data.bannerInfo &&
-            nextBlock.data.status !== 'running' &&
-            typeof nextBlock.data.output === 'string' &&
-            nextBlock.data.output.trim().length > 0
-              ? nextBlock
-              : null;
-          const isPairedCollapsed = pairedOutputBlock
-            ? Boolean(collapsedOutputBlocks[pairedOutputBlock.id])
-            : false;
 
           return (
             <div
               key={block.id}
               ref={bindHeightRef}
-              className={`group/promptline relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all ${
+              className={`relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all ${
                 block.data.replStatement ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
               }`}
             >
-              {pairedOutputBlock && (
-                <button
-                  type="button"
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    toggleBlockCollapse(pairedOutputBlock.id);
-                  }}
-                  title={
-                    isPairedCollapsed ? t('terminal_expand_output') : t('terminal_collapse_output')
-                  }
-                  className={`absolute -left-3.5 top-0.5 p-0.5 rounded transition-colors cursor-pointer select-none ${
-                    isPairedCollapsed
-                      ? 'text-indigo-400 hover:bg-indigo-500/15'
-                      : 'text-slate-500/60 opacity-0 group-hover/promptline:opacity-100 hover:text-indigo-400 hover:bg-slate-800/60'
-                  }`}
-                >
-                  {isPairedCollapsed ? (
-                    <ChevronRight className="w-3 h-3" />
-                  ) : (
-                    <ChevronDown className="w-3 h-3" />
-                  )}
-                </button>
-              )}
               <span className="text-emerald-400 font-semibold">{displayPrefix}</span>
               <span className="text-slate-100 font-medium">
                 {block.data.isAiIntent

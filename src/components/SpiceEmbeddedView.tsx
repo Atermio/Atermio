@@ -1004,7 +1004,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
 
         {/* Toggleable Live SPICE Protocol Diagnostics HUD */}
         {runtimeMode === 'embedded' && showDiagnostics && diagSnapshot && (
-          <div className="absolute top-3 right-3 z-40 w-80 max-w-[calc(100%-1.5rem)] rounded-xl bg-[#0a0f1c]/92 backdrop-blur-md border border-slate-700/80 shadow-2xl p-3 text-[11px] text-slate-200 space-y-2 select-text">
+          <div className="absolute top-3 right-3 z-40 w-[23rem] max-w-[calc(100%-1.5rem)] rounded-xl bg-[#0a0f1c]/92 backdrop-blur-md border border-slate-700/80 shadow-2xl p-3 text-[11px] text-slate-200 space-y-2 select-text">
             <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800/90">
               <div className="flex items-center gap-1.5 font-semibold text-sky-300">
                 <Activity className="w-3.5 h-3.5 shrink-0" />
