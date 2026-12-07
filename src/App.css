@@ -168,7 +168,7 @@ html, body, #root {
   background-image: none !important;
   background-color: #16161a !important;
 }
-/* Flatten AI-style gradient buttons into crisp solid engineering blue */
+/* Flatten AI-style solid gradient buttons into crisp solid engineering blue */
 .theme-standard-dark button[class*="bg-gradient-to-"] {
   background-image: none !important;
   background-color: #2563eb !important;
@@ -177,6 +177,97 @@ html, body, #root {
 }
 .theme-standard-dark button[class*="bg-gradient-to-"]:hover {
   background-color: #1d4ed8 !important;
+}
+/* Translucent gradient nav items (e.g. Snippets ghost library tab) use neutral dark charcoal selection */
+.theme-standard-dark button[class*="bg-gradient-to-"][class*="from-indigo-600/"],
+.theme-standard-dark button[class*="bg-gradient-to-"][class*="from-indigo-500/"] {
+  background-color: #26262c !important;
+  border-color: #3a3a44 !important;
+  color: #f4f4f5 !important;
+}
+.theme-standard-dark button[class*="bg-gradient-to-"][class*="from-indigo-600/"]:hover,
+.theme-standard-dark button[class*="bg-gradient-to-"][class*="from-indigo-500/"]:hover {
+  background-color: #2e2e36 !important;
+}
+/* Unify all translucent active/selected/focused list surfaces in Standard Dark to match
+   the main sidebar session list neutral elevated charcoal (#26262c + #3a3a44 border) */
+.theme-standard-dark [class^="bg-indigo-600/"],
+.theme-standard-dark [class*=" bg-indigo-600/"],
+.theme-standard-dark [class^="bg-indigo-500/"],
+.theme-standard-dark [class*=" bg-indigo-500/"],
+.theme-standard-dark [class^="bg-indigo-950"],
+.theme-standard-dark [class*=" bg-indigo-950"],
+.theme-standard-dark [class^="bg-indigo-900"],
+.theme-standard-dark [class*=" bg-indigo-900"],
+.theme-standard-dark [class^="bg-purple-600/"],
+.theme-standard-dark [class*=" bg-purple-600/"],
+.theme-standard-dark [class^="bg-purple-500/"],
+.theme-standard-dark [class*=" bg-purple-500/"],
+.theme-standard-dark [class^="bg-blue-500/15"],
+.theme-standard-dark [class*=" bg-blue-500/15"],
+.theme-standard-dark [class^="bg-sky-600/"],
+.theme-standard-dark [class*=" bg-sky-600/"] {
+  background-color: #26262c !important;
+}
+/* Slightly brighter neutral pill for nested count badges inside active dark rows */
+.theme-standard-dark span[class^="bg-indigo-500/"],
+.theme-standard-dark span[class*=" bg-indigo-500/"],
+.theme-standard-dark span[class^="bg-indigo-600/"],
+.theme-standard-dark span[class*=" bg-indigo-600/"] {
+  background-color: #33333c !important;
+  color: #e4e4e7 !important;
+  border-color: #444450 !important;
+}
+/* Keep neutral crisp borders on translucent active/focused items & header icon boxes */
+.theme-standard-dark [class^="border-indigo-500/"],
+.theme-standard-dark [class*=" border-indigo-500/"],
+.theme-standard-dark [class^="border-indigo-400/"],
+.theme-standard-dark [class*=" border-indigo-400/"],
+.theme-standard-dark [class^="border-indigo-600/"],
+.theme-standard-dark [class*=" border-indigo-600/"],
+.theme-standard-dark [class^="border-indigo-700/"],
+.theme-standard-dark [class*=" border-indigo-700/"],
+.theme-standard-dark [class^="border-purple-500/"],
+.theme-standard-dark [class*=" border-purple-500/"],
+.theme-standard-dark [class^="border-blue-500/"],
+.theme-standard-dark [class*=" border-blue-500/"],
+.theme-standard-dark [class^="border-sky-500/"],
+.theme-standard-dark [class*=" border-sky-500/"] {
+  border-color: #3a3a44 !important;
+}
+/* Crisp neutral foreground on neutral charcoal active rows & icon boxes */
+.theme-standard-dark [class^="bg-indigo-600/"][class*="text-indigo-"],
+.theme-standard-dark [class*=" bg-indigo-600/"][class*="text-indigo-"],
+.theme-standard-dark [class^="bg-indigo-500/"][class*="text-indigo-"],
+.theme-standard-dark [class*=" bg-indigo-500/"][class*="text-indigo-"],
+.theme-standard-dark [class^="bg-blue-500/15"][class*="text-blue-"],
+.theme-standard-dark [class*=" bg-blue-500/15"][class*="text-blue-"],
+.theme-standard-dark [class^="bg-sky-600/"][class*="text-sky-"],
+.theme-standard-dark [class*=" bg-sky-600/"][class*="text-sky-"] {
+  color: #f4f4f5 !important;
+}
+.theme-standard-dark [class^="bg-indigo-600/"] svg,
+.theme-standard-dark [class*=" bg-indigo-600/"] svg,
+.theme-standard-dark [class^="bg-indigo-500/"] svg,
+.theme-standard-dark [class*=" bg-indigo-500/"] svg {
+  color: #d4d4d8;
+}
+.theme-standard-dark [class*="hover:bg-indigo-600/"]:hover,
+.theme-standard-dark [class*="hover:bg-indigo-500/"]:hover {
+  background-color: #2c2c34 !important;
+  color: #f4f4f5 !important;
+}
+/* Preserve solid dark blue focus on primary buttons when opaque (e.g. bg-indigo-600/90) */
+.theme-standard-dark .bg-indigo-600\/90 {
+  background-color: #2563eb !important;
+  border-color: #3b82f6 !important;
+  color: #ffffff !important;
+}
+.theme-standard-dark .bg-indigo-600\/90:hover {
+  background-color: #1d4ed8 !important;
+}
+.theme-standard-dark .bg-indigo-600\/90 svg {
+  color: #ffffff !important;
 }
 /* Calm monochrome icons in dropdowns, context menus, and Settings left navigation */
 .theme-standard-dark [data-industrial-menu="true"] button svg:not([data-keep-color="true"]) {
@@ -350,6 +441,33 @@ html, body, #root {
 }
 .theme-light-mode button[class*="bg-gradient-to-"]:hover {
   background-color: #0550ae !important;
+}
+.theme-light-mode button[class*="bg-gradient-to-"][class*="from-indigo-600/"],
+.theme-light-mode button[class*="bg-gradient-to-"][class*="from-indigo-500/"] {
+  background-color: #eaf2fb !important;
+  border-color: #b6d4f5 !important;
+  color: #0969da !important;
+}
+.theme-light-mode button[class*="bg-gradient-to-"][class*="from-indigo-600/"]:hover,
+.theme-light-mode button[class*="bg-gradient-to-"][class*="from-indigo-500/"]:hover {
+  background-color: #dceafb !important;
+}
+/* Crisp visible toggle switch tracks (OFF + ON) in Standard Light */
+.theme-light-mode div.peer.rounded-full.bg-slate-700,
+.theme-light-mode button.rounded-full.bg-slate-700 {
+  background-color: #cbd5e1 !important;
+  box-shadow: inset 0 0 0 1px #94a3b8;
+}
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-indigo-600,
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-blue-600,
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-cyan-600,
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-sky-600 {
+  background-color: #0969da !important;
+  box-shadow: inset 0 0 0 1px #0969da;
+}
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-emerald-600 {
+  background-color: #1a7f37 !important;
+  box-shadow: inset 0 0 0 1px #1a7f37;
 }
 .theme-light-mode [class^="bg-black/"],
 .theme-light-mode [class*=" bg-black/"] {

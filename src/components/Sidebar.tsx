@@ -413,28 +413,63 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, []);
 
   const getIcon = (type: Session['type'], className: string = 'w-3.5 h-3.5') => {
-    const iconTone = industrial
-      ? theme.isLight
-        ? 'text-slate-500'
-        : 'text-zinc-400'
-      : null;
+    if (theme.isLight) {
+      switch (type) {
+        case 'local':
+          return <Terminal className={`${className} text-emerald-600`} />;
+        case 'ssh':
+          return <Server className={`${className} text-blue-600`} />;
+        case 'telnet':
+          return <Network className={`${className} text-amber-600`} />;
+        case 'serial':
+          return <Cpu className={`${className} text-rose-600`} />;
+        case 'rdp':
+          return <Monitor className={`${className} text-cyan-700`} />;
+        case 'vnc':
+          return <Monitor className={`${className} text-sky-600`} />;
+        case 'spice':
+          return <Layers className={`${className} text-teal-600`} />;
+        case 'x11':
+          return <AppWindow className={`${className} text-orange-600`} />;
+      }
+    }
+    if (theme.id === 'dark') {
+      switch (type) {
+        case 'local':
+          return <Terminal className={`${className} text-emerald-400`} />;
+        case 'ssh':
+          return <Server className={`${className} text-blue-400`} />;
+        case 'telnet':
+          return <Network className={`${className} text-amber-400`} />;
+        case 'serial':
+          return <Cpu className={`${className} text-rose-400`} />;
+        case 'rdp':
+          return <Monitor className={`${className} text-cyan-400`} />;
+        case 'vnc':
+          return <Monitor className={`${className} text-sky-400`} />;
+        case 'spice':
+          return <Layers className={`${className} text-teal-400`} />;
+        case 'x11':
+          return <AppWindow className={`${className} text-orange-400`} />;
+      }
+    }
     switch (type) {
       case 'local':
-        return <Terminal className={`${className} ${iconTone ?? 'text-emerald-400'}`} />;
+        return <Terminal className={`${className} text-emerald-400`} />;
       case 'ssh':
-        return <Server className={`${className} ${iconTone ?? 'text-indigo-400'}`} />;
+        return <Server className={`${className} text-indigo-400`} />;
       case 'telnet':
-        return <Network className={`${className} ${iconTone ?? 'text-amber-400'}`} />;
+        return <Network className={`${className} text-amber-400`} />;
       case 'serial':
-        return <Cpu className={`${className} ${iconTone ?? 'text-rose-400'}`} />;
+        return <Cpu className={`${className} text-rose-400`} />;
       case 'rdp':
-        return <Monitor className={`${className} ${iconTone ?? 'text-cyan-400'}`} />;
+        return <Monitor className={`${className} text-cyan-400`} />;
       case 'vnc':
-        return <Monitor className={`${className} ${iconTone ?? 'text-sky-400'}`} />;
+        return <Monitor className={`${className} text-sky-400`} />;
       case 'spice':
-        return <Layers className={`${className} ${iconTone ?? 'text-purple-400'}`} />;
+        return <Layers className={`${className} text-purple-400`} />;
       case 'x11':
-        return <AppWindow className={`${className} ${iconTone ?? 'text-fuchsia-400'}`} />;
+        return <AppWindow className={`${className} text-fuchsia-400`} />;
     }
   };
 
@@ -1105,8 +1140,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       onDoubleClick={() => onOpenSavedSession(session)}
                       className={`group relative w-full flex flex-col px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer ${
                         isSelected
-                          ? theme.isLight
-                            ? 'bg-indigo-100 text-indigo-950 font-medium ring-1 ring-indigo-300'
+                          ? industrial
+                            ? theme.isLight
+                              ? 'bg-[#eaf2fb] text-[#1f2328] font-medium border border-[#b6d4f5] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#0969da] before:rounded-r'
+                              : 'bg-[#26262c] text-[#fafafa] font-medium border border-[#3a3a44] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#3b82f6] before:rounded-r'
                             : 'bg-indigo-600/25 text-white font-medium border-l-2 border-indigo-400 ring-1 ring-indigo-500/30'
                           : theme.isLight
                           ? 'text-slate-700 hover:bg-slate-200/70 hover:text-slate-900'
