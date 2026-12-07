@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
-import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, TabCompletionResult, RemoteSessionPayload } from '../types';
+import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, RemoteSessionPayload } from '../types';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
 import {
@@ -16,14 +16,6 @@ import {
   UnifiedSessionInfo,
   UnifiedCommandResult,
   UnifiedShellFrameInfo,
-  UnifiedSessionStateEvent,
-  UnifiedStreamUpdate,
-  UnifiedAltScreenEvent,
-  UnifiedSessionExitEvent,
-  UnifiedReplEvent,
-  UnifiedReplStmtEvent,
-  UnifiedShellOfferEvent,
-  UnifiedAsyncOutputEvent,
   ReplStatementResult,
   getReplCanvasPrograms,
   setReplCanvasPreference,
@@ -33,7 +25,7 @@ import {
   replDialectToSubCli,
   replDialectLabel,
 } from '../utils/unifiedPty';
-import { loadReplHistory, recordReplHistory, replCompletionCandidates } from '../utils/replSession';
+import { recordReplHistory, replCompletionCandidates } from '../utils/replSession';
 import { RemoteStatusBar } from './RemoteStatusBar';
 import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
@@ -51,16 +43,15 @@ import {
 } from '../utils/streamHelpers';
 import {
   confirmPromptRequiresExplicitChoice,
-  mergeStreamOutputChunks,
 } from '../utils/streamChunkMerger';
 import {
   appendCtrlCMarker as appendCtrlC,
   detectInlineShellRead,
   detectInteractivePromptInfo,
-  formatTerminalColumns,
   isCommandNotFoundOutput as checkCommandNotFoundOutput,
   isNonErrorNonZeroExit,
 } from '../utils/streamExecutionHelpers';
+import { formatTerminalPrompt } from '../utils/streamPromptFormatter';
 import { AiThinkingPreview } from './AiThinkingPreview';
 import { StreamCompletionPopovers } from './StreamCompletionPopovers';
 import { StreamStatusFooter } from './StreamStatusFooter';
@@ -77,6 +68,9 @@ import { useBlockDisplayState } from '../hooks/useBlockDisplayState';
 import { useCopilotMirrorListener } from '../hooks/useCopilotMirrorListener';
 import { useSessionLivelinessMonitor } from '../hooks/useSessionLivelinessMonitor';
 import { useDeviceEventListeners } from '../hooks/useDeviceEventListeners';
+import { useUnifiedPtyEvents } from '../hooks/useUnifiedPtyEvents';
+import { useLegacyChunkStreamListener } from '../hooks/useLegacyChunkStreamListener';
+import { useStreamCompletion } from '../hooks/useStreamCompletion';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface AgentStreamViewProps {
@@ -220,6 +214,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     goal: string;
     reviewedOnReplEntry: boolean;
   } | null>(null);
+  const activeCopilotExecReqRef = useRef<string | null>(null);
   const triggerAiReviewRef = useRef<
     (cleanOutput: string, cmd: string, goal?: string, dialect?: string) => Promise<void>
   >(async () => {});
@@ -816,493 +811,47 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   unifiedEventsRef.current.scrollToBottom = scrollToBottom;
 
   // Subscribe to Unified Real PTY streaming output, state machine updates, Alt-Screen/NativeCanvas, and unexpected exit
-  useEffect(() => {
-    let mounted = true;
-    let rafId: number | null = null;
-    let pendingUpdate: UnifiedStreamUpdate | null = null;
-    const unlisteners: Array<() => void> = [];
-
-    const flushUnifiedStream = () => {
-      rafId = null;
-      const upd = pendingUpdate;
-      pendingUpdate = null;
-      if (!mounted || !upd) return;
-      if (finalizedUnifiedExecIdsRef.current.has(upd.execution_id)) return;
-      setUnifiedPasswordHint(Boolean(upd.is_password_hint));
-      setUnifiedWaitingForInput(Boolean(upd.waiting_for_input));
-      setBlocks((prev) =>
-        prev.map((b) =>
-          b.id === upd.execution_id &&
-          b.type === 'command_output' &&
-          b.data.status === 'running' &&
-          !b.data.replHeader
-            ? {
-                ...b,
-                data: {
-                  ...b.data,
-                  output: upd.output,
-                },
-              }
-            : b
-        )
-      );
-    };
-
-    listen<UnifiedStreamUpdate>('unified-pty-stream', (ev) => {
-      if (!mounted || ev.payload?.session_id !== session.id) return;
-      if (finalizedUnifiedExecIdsRef.current.has(ev.payload.execution_id)) return;
-      pendingUpdate = ev.payload;
-      if (rafId === null) {
-        rafId = requestAnimationFrame(flushUnifiedStream);
-      }
-    }).then((fn) => {
-      if (mounted) unlisteners.push(fn);
-      else fn();
-    });
-
-    listen<UnifiedSessionStateEvent>('unified-pty-state', (ev) => {
-      if (!mounted || ev.payload?.session_id !== session.id) return;
-      const st = ev.payload;
-      setUnifiedShellStack(st.stack || []);
-      setUnifiedNestingDepth(st.active_depth || 0);
-      setUnifiedSessionChain(st.session_chain || '');
-      const top = st.stack && st.stack.length > 0 ? st.stack[st.stack.length - 1] : null;
-      if (top) {
-        if (top.os_name) setUnifiedOsName(top.os_name);
-        if (top.cwd) {
-          currentCwdRef.current = top.cwd;
-          setCurrentCwd(top.cwd);
-          syncRootCwdToSftp(top.cwd, st.active_depth || 0);
-        }
-        if (top.hostname) setRemoteHostname(top.hostname);
-        if (top.user) setRuntimeUser(top.user);
-        if (typeof top.prompt === 'string') {
-          const nextP = top.prompt.trim();
-          unifiedPromptRef.current = nextP;
-          setUnifiedPrompt(nextP);
-        }
-        if (st.phase === 'idle' && top.host_key) {
-          switchActiveHostHistory(top.host_key, st.active_depth || 0);
-        }
-      }
-      // Self-heal interactive canvas visibility only when `canvas_epoch` advances past the latest
-      // processed transition, preventing dual-event races between `unified-pty-state` and `unified-pty-alt-screen`.
-      const stEpoch = typeof st.canvas_epoch === 'number' ? st.canvas_epoch : 0;
-      const isNewerStateEpoch = stEpoch === 0 || stEpoch > lastCanvasEpochRef.current;
-      if (isNewerStateEpoch && (st.phase === 'native_canvas' || st.phase === 'alt_screen')) {
-        if (stEpoch > lastCanvasEpochRef.current) {
-          lastCanvasEpochRef.current = stEpoch;
-        }
-        const expectedMode: 'native' | 'alt_screen' =
-          st.phase === 'native_canvas' ? 'native' : 'alt_screen';
-        const expectedFullscreen = Boolean(st.is_fullscreen_tui);
-        setUnifiedAltScreen((prev) => {
-          if (prev.active) {
-            return prev.mode === expectedMode && Boolean(prev.isFullscreenTui) === expectedFullscreen
-              ? prev
-              : { ...prev, mode: expectedMode, isFullscreenTui: expectedFullscreen };
-          }
-          return {
-            active: true,
-            mode: expectedMode,
-            allowHookInject: false,
-            isFullscreenTui: expectedFullscreen,
-            openId: (prev.openId || 0) + 1,
-          };
-        });
-      } else if (isNewerStateEpoch && st.phase === 'idle' && unifiedAltScreenRef.current) {
-        if (stEpoch > lastCanvasEpochRef.current) {
-          lastCanvasEpochRef.current = stEpoch;
-        }
-        setUnifiedAltScreen((prev) => (prev.active ? { active: false, openId: prev.openId || 0 } : prev));
-        setTimeout(() => {
-          if (!isEffectivelyActiveRef.current) return;
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }, 30);
-      }
-    }).then((fn) => {
-      if (mounted) unlisteners.push(fn);
-      else fn();
-    });
-
-    listen<UnifiedAltScreenEvent>('unified-pty-alt-screen', (ev) => {
-      if (!mounted || ev.payload?.session_id !== session.id) return;
-      const evEpoch = typeof ev.payload.canvas_epoch === 'number' ? ev.payload.canvas_epoch : 0;
-      if (evEpoch > 0 && evEpoch < lastCanvasEpochRef.current) {
-        return;
-      }
-      if (evEpoch > lastCanvasEpochRef.current) {
-        lastCanvasEpochRef.current = evEpoch;
-      }
-      if (ev.payload.active) {
-        setUnifiedWaitingForInput(false);
-        const nextMode = ev.payload.mode || 'alt_screen';
-        const nextAllowHook = Boolean(ev.payload.allow_hook_inject);
-        const nextFullscreenTui = Boolean(ev.payload.is_fullscreen_tui);
-        const nextInitialData = ev.payload.initial_data || undefined;
-        setUnifiedAltScreen((prev) => {
-          // Avoid destroying and remounting xterm.js when `unified-pty-state` just opened the
-          // exact same canvas milliseconds earlier for the same transition.
-          const isRedundantOpen =
-            prev.active &&
-            prev.mode === nextMode &&
-            prev.allowHookInject === nextAllowHook &&
-            Boolean(prev.isFullscreenTui) === nextFullscreenTui &&
-            !nextInitialData;
-          if (isRedundantOpen) {
-            return prev;
-          }
-          return {
-            active: true,
-            mode: nextMode,
-            allowHookInject: nextAllowHook,
-            isFullscreenTui: nextFullscreenTui,
-            initialData: nextInitialData,
-            openId: (prev.openId || 0) + 1,
-          };
-        });
-      } else {
-        setIsEnablingBlocks(false);
-        setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
-        setTimeout(() => {
-          if (!isEffectivelyActiveRef.current) return;
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }, 30);
-      }
-    }).then((fn) => {
-      if (mounted) unlisteners.push(fn);
-      else fn();
-    });
-
-    // Smart REPL session lifecycle (entered / exited / view mode switched / canvas transcript archived)
-    listen<UnifiedReplEvent>('unified-pty-repl', (ev) => {
-      if (!mounted || ev.payload?.session_id !== session.id) return;
-      const p = ev.payload;
-      if (!p.active) {
-        setReplSession(null);
-        return;
-      }
-      const isEntry = !replSessionRef.current;
-      if (isEntry) {
-        replHistoryRef.current = loadReplHistory(p.dialect);
-        replHistoryIndexRef.current = replHistoryRef.current.length;
-      }
-      setShellOfferPrompt(null);
-      setUnifiedWaitingForInput(false);
-      const nextReplState = {
-        dialect: p.dialect,
-        prompt: p.prompt || replSessionRef.current?.prompt || '',
-        activePrompt: p.prompt || replSessionRef.current?.activePrompt || '',
-        launchCommand: p.launch_command,
-        programKey: p.program_key,
-        mode: p.mode,
-        bannerVersion: p.banner_version,
-        outerExecId: p.outer_exec_id,
-        isShellFallback: p.is_shell_fallback,
-        inContinuation: replSessionRef.current?.inContinuation ?? false,
-        runningExecId: replSessionRef.current?.runningExecId ?? null,
-      };
-      replSessionRef.current = nextReplState;
-      setReplSession(nextReplState);
-      if (isEntry && p.outer_exec_id) {
-        markUnifiedExecFinalized(p.outer_exec_id);
-        // The launcher block keeps only the connection banner and becomes the REPL session header.
-        // If the REPL was launched externally (e.g. MCP `start_interactive_command`) without a
-        // frontend block yet, synthesize the launcher header block so banner & canvas history stay 1:1.
-        setBlocks((prev) => {
-          const hasOuter = prev.some(
-            (b) => b.id === p.outer_exec_id && b.type === 'command_output'
-          );
-          if (hasOuter) {
-            return prev.map((b) =>
-              b.id === p.outer_exec_id && b.type === 'command_output'
-                ? {
-                    ...b,
-                    data: {
-                      ...b.data,
-                      output: p.banner || '',
-                      replHeader: {
-                        dialect: p.dialect,
-                        version: p.banner_version || null,
-                        program: p.program_key,
-                      },
-                    },
-                  }
-                : b
-            );
-          }
-          const added: typeof prev = [];
-          if (p.launch_command) {
-            added.push({
-              id: `${p.outer_exec_id}-prompt`,
-              type: 'user_prompt',
-              timestamp: Date.now(),
-              data: {
-                promptText: p.launch_command,
-                promptPrefix: unifiedEventsRef.current.getFormattedPrompt(),
-                isAiIntent: false,
-              },
-            });
-          }
-          added.push({
-            id: p.outer_exec_id,
-            type: 'command_output',
-            timestamp: Date.now(),
-            data: {
-              command: p.launch_command || p.program_key,
-              output: p.banner || '',
-              status: 'running',
-              replHeader: {
-                dialect: p.dialect,
-                version: p.banner_version || null,
-                program: p.program_key,
-              },
-            },
-          });
-          return [...prev, ...added];
-        });
-
-        // If an AI-triggered command's launcher just entered a live Smart REPL (e.g. `docker exec -it ... mysql`),
-        // evaluate goal achievement immediately instead of waiting until the user manually exits the REPL!
-        const pendingAi = pendingAiOuterExecRef.current;
-        if (pendingAi && pendingAi.execId === p.outer_exec_id && !pendingAi.reviewedOnReplEntry) {
-          pendingAi.reviewedOnReplEntry = true;
-          const bannerClean = stripTerminalEscapes(p.banner || '', false).trim();
-          const replEntryOut = [
-            bannerClean,
-            p.prompt ? `[Active Interactive REPL: ${p.dialect} | Prompt: ${p.prompt}]` : '',
-          ]
-            .filter(Boolean)
-            .join('\n');
-
-          if (activeCopilotExecReqRef.current) {
-            const reqId = activeCopilotExecReqRef.current;
-            activeCopilotExecReqRef.current = null;
-            window.dispatchEvent(
-              new CustomEvent('aiterminal-copilot-exec-state', {
-                detail: {
-                  executionReqId: reqId,
-                  phase: 'completed',
-                  exitCode: 0,
-                  durationMs: 0,
-                  outputPreview: replEntryOut.slice(0, 800),
-                },
-              })
-            );
-          }
-
-          triggerAiReviewRef.current(
-            replEntryOut || `Entered ${p.dialect} interactive REPL (${p.prompt || '>'})`,
-            pendingAi.command,
-            pendingAi.goal,
-            p.dialect
-          );
-        }
-      }
-      if (p.archived_transcript) {
-        setBlocks((prev) => [
-          ...prev,
-          {
-            id: `repl-canvas-archive-${Date.now()}`,
-            type: 'command_output',
-            timestamp: Date.now(),
-            data: {
-              output: p.archived_transcript,
-              status: 'info',
-              replArchive: true,
-              replDialect: p.dialect,
-            },
-          },
-        ]);
-      }
-      if (p.mode === 'blocks') {
-        setTimeout(() => {
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }, 30);
-      }
-      unifiedEventsRef.current.scrollToBottom(true);
-    }).then((fn) => {
-      if (mounted) unlisteners.push(fn);
-      else fn();
-    });
-
-    // Smart REPL statement lifecycle: mirrors Copilot / MCP statements as blocks and finalizes every block
-    listen<UnifiedReplStmtEvent>('unified-pty-repl-stmt', (ev) => {
-      if (!mounted || ev.payload?.session_id !== session.id) return;
-      const p = ev.payload;
-      if (p.phase === 'started') {
-        setReplSession((prev) => (prev ? { ...prev, runningExecId: p.exec_id } : prev));
-        if (p.origin !== 'user' && p.origin !== 'ai') {
-          setBlocks((prev) => {
-            if (prev.some((b) => b.id === p.exec_id)) return prev;
-            return [
-              ...prev,
-              {
-                id: `${p.exec_id}-prompt`,
-                type: 'user_prompt',
-                timestamp: Date.now(),
-                data: {
-                  promptText: p.statement,
-                  promptPrefix: p.prompt,
-                  isAiIntent: false,
-                  isAiExecutedCmd: true,
-                  replStatement: true,
-                  replDialect: replSessionRef.current?.dialect,
-                  replOrigin: p.origin,
-                },
-              },
-              {
-                id: p.exec_id,
-                type: 'command_output',
-                timestamp: Date.now(),
-                data: {
-                  output: '',
-                  status: 'running',
-                  command: p.statement,
-                  replStatement: true,
-                },
-              },
-            ];
-          });
-          unifiedEventsRef.current.scrollToBottom(true);
-        }
-        return;
-      }
-      const r = p.result;
-      markUnifiedExecFinalized(p.exec_id);
-      setReplSession((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          runningExecId: prev.runningExecId === p.exec_id ? null : prev.runningExecId,
-          inContinuation: Boolean(r?.continuation),
-          activePrompt: r?.prompt_after || prev.activePrompt,
-          prompt: r && !r.continuation && r.prompt_after ? r.prompt_after : prev.prompt,
-        };
-      });
-      if (r) {
-        if (p.origin !== 'user' && p.origin !== 'ai' && isAutoLogEnabled()) {
-          const originTag = p.origin === 'mcp' ? '[MCP]' : '[Copilot]';
-          const statusNote = r.cancelled ? ' (Cancelled)' : r.error_line ? ' (Error)' : '';
-          const promptPrefix = (p.prompt || '').trim();
-          const logText = `[${new Date().toLocaleTimeString()}] ${originTag} ${promptPrefix ? `${promptPrefix} ` : ''}${p.statement}${statusNote} (${r.duration_ms}ms)\n${r.stdout_plain || ''}\n`;
-          const { sessionName, sessionHost, sessionType } = unifiedEventsRef.current;
-          appendSessionLog(
-            session.id,
-            sessionName || sessionHost || sessionType,
-            sessionHost,
-            logText
-          ).catch(ignoreNonFatal('AgentStreamView'));
-        }
-        setBlocks((prev) =>
-          prev.map((b) =>
-            b.id === p.exec_id && b.type === 'command_output'
-              ? {
-                  ...b,
-                  data: {
-                    ...b.data,
-                    output: r.stdout,
-                    status: r.cancelled ? 'cancelled' : r.error_line ? 'error' : 'success',
-                    executionTimeMs: r.duration_ms,
-                    replMeta: {
-                      rows: r.rows ?? null,
-                      elapsed: r.elapsed ?? null,
-                      errorLine: r.error_line ?? null,
-                      pagerPartial: r.pager_partial,
-                      continuation: r.continuation,
-                      dialect: r.dialect,
-                    },
-                  },
-                }
-              : b
-          )
-        );
-      }
-    }).then((fn) => {
-      if (mounted) unlisteners.push(fn);
-      else fn();
-    });
-
-    // Unverified POSIX shell prompt (e.g. after `telnet` login): offer one-click smart blocks
-    listen<UnifiedShellOfferEvent>('unified-pty-shell-offer', (ev) => {
-      if (!mounted || ev.payload?.session_id !== session.id) return;
-      setShellOfferPrompt(ev.payload.prompt || '');
-    }).then((fn) => {
-      if (mounted) unlisteners.push(fn);
-      else fn();
-    });
-
-    // Unsolicited background/detached PTY output while idle (e.g. GUI timeout errors, `&` jobs)
-    // or archived raw-shell transcript upon returning from raw terminal mode.
-    listen<UnifiedAsyncOutputEvent>('unified-pty-async-output', (ev) => {
-      if (!mounted || ev.payload?.session_id !== session.id) return;
-      const { block_id, output, is_archive } = ev.payload;
-      if (!block_id || !output || !output.trim()) return;
-      setBlocks((prev) => {
-        const idx = prev.findIndex((b) => b && b.id === block_id);
-        if (idx >= 0) {
-          const updated = [...prev];
-          updated[idx] = {
-            ...updated[idx],
-            data: {
-              ...updated[idx].data,
-              output,
-            },
-          };
-          return updated;
-        }
-        return [
-          ...prev,
-          {
-            id: block_id,
-            type: 'command_output',
-            timestamp: Date.now(),
-            data: {
-              output,
-              status: 'info',
-              isAsyncOutput: !is_archive,
-              rawShellArchive: Boolean(is_archive),
-            },
-          },
-        ];
-      });
-    }).then((fn) => {
-      if (mounted) unlisteners.push(fn);
-      else fn();
-    });
-
-    listen<UnifiedSessionExitEvent>('unified-pty-exit', (ev) => {
-      if (!mounted || ev.payload?.session_id !== session.id) return;
-      setUnifiedActive(false);
-      setUnifiedAltScreen({ active: false });
-      setReplSession(null);
-      setShellOfferPrompt(null);
-      setUnifiedPasswordHint(false);
-      setUnifiedWaitingForInput(false);
-      setManualPasswordMask(false);
-      setUnifiedNestingDepth(0);
-      setUnifiedShellStack([]);
-      setUnifiedSessionChain('');
-      // If an idle remote SSH unified PTY drops unexpectedly, update connection status immediately
-      if (unifiedEventsRef.current.sessionType === 'ssh' && !runningExecutionIdRef.current) {
-        unifiedEventsRef.current.onUpdateSessionStatus?.('disconnected');
-        setDisconnectReason(unifiedEventsRef.current.t('ssh_session_timed_out_reconnect'));
-      }
-    }).then((fn) => {
-      if (mounted) unlisteners.push(fn);
-      else fn();
-    });
-
-    return () => {
-      mounted = false;
-      rootCwdRef.current = '~';
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      for (const u of unlisteners) u();
-    };
-  }, [session.id, setUnifiedActive, switchActiveHostHistory, syncRootCwdToSftp, markUnifiedExecFinalized]);
+  useUnifiedPtyEvents({
+    sessionId: session.id,
+    unifiedEventsRef,
+    finalizedUnifiedExecIdsRef,
+    currentCwdRef,
+    rootCwdRef,
+    unifiedPromptRef,
+    lastCanvasEpochRef,
+    unifiedAltScreenRef,
+    isEffectivelyActiveRef,
+    inputRef,
+    replSessionRef,
+    replHistoryRef,
+    replHistoryIndexRef,
+    pendingAiOuterExecRef,
+    activeCopilotExecReqRef,
+    runningExecutionIdRef,
+    triggerAiReviewRef,
+    setBlocks,
+    setUnifiedActive,
+    setUnifiedPasswordHint,
+    setUnifiedWaitingForInput,
+    setManualPasswordMask,
+    setUnifiedShellStack,
+    setUnifiedNestingDepth,
+    setUnifiedSessionChain,
+    setUnifiedOsName,
+    setCurrentCwd,
+    setRemoteHostname,
+    setRuntimeUser,
+    setUnifiedPrompt,
+    setUnifiedAltScreen,
+    setIsInputFocused,
+    setIsEnablingBlocks,
+    setReplSession,
+    setShellOfferPrompt,
+    setDisconnectReason,
+    syncRootCwdToSftp,
+    switchActiveHostHistory,
+    markUnifiedExecFinalized,
+  });
 
   // Keep Unified Real PTY columns synchronized with viewport width when in block stream mode
   useEffect(() => {
@@ -1394,222 +943,34 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
   }, []);
 
-  // Listen for streaming command output (command-output-chunk), using requestAnimationFrame frame buffer debouncing to prevent flickering
-  useEffect(() => {
-    let unlistenFn: (() => void) | null = null;
-    let isMounted = true;
-    const pendingChunks: Record<string, string[]> = {};
-    const inPlaceLineState: Record<string, boolean> = {};
-    let rafId: number | null = null;
-
-    const flushChunks = () => {
-      rafId = null;
-      const entries = Object.entries(pendingChunks);
-      if (entries.length === 0) return;
-
-      const batchMap = new Map<string, string[]>();
-      for (const [id, lines] of entries) {
-        if (lines.length > 0) {
-          batchMap.set(id, [...lines]);
-        }
-      }
-      for (const key of Object.keys(pendingChunks)) {
-        delete pendingChunks[key];
-      }
-      if (batchMap.size === 0) return;
-
-      let detectedRemoteSwitch = false;
-      setBlocks((prev) =>
-        prev.map((b) => {
-          if (b.type !== 'command_output' || b.data.status !== 'running') return b;
-          const rawBatch = batchMap.get(b.id);
-          if (!rawBatch || rawBatch.length === 0) return b;
-
-          const merged = mergeStreamOutputChunks(
-            {
-              output: b.data.output || '',
-              lastWasCr: Boolean(inPlaceLineState[b.id]),
-              awaitingInlinePrompt: Boolean(b.data.awaitingInlinePrompt),
-            },
-            rawBatch,
-            isSwitchRef.current
-          );
-          if (merged.detectedRemoteSwitch) {
-            detectedRemoteSwitch = true;
-          }
-          inPlaceLineState[b.id] = merged.lastWasCr;
-          return {
-            ...b,
-            data: {
-              ...b.data,
-              output: merged.output,
-              awaitingInlinePrompt: merged.awaitingInlinePrompt,
-            },
-          };
-        })
-      );
-      if (detectedRemoteSwitch) {
-        setIsRemoteSwitch(true);
-      }
-    };
-
-    const seenFirstFlush = new Set<string>();
-
-    listen<{ execution_id: string; line: string }>('command-output-chunk', (event) => {
-      if (!isMounted) return;
-      const { execution_id, line } = event.payload;
-      if (!execution_id) return;
-
-      const isFirstForExec = !seenFirstFlush.has(execution_id);
-      if (!pendingChunks[execution_id]) {
-        pendingChunks[execution_id] = [];
-      }
-      pendingChunks[execution_id].push(line);
-
-      if (isFirstForExec) {
-        // Flush the very first batch in a microtask (0ms) instead of waiting up to 16.7ms for rAF
-        seenFirstFlush.add(execution_id);
-        if (seenFirstFlush.size > 64) {
-          const oldest = seenFirstFlush.values().next().value;
-          if (oldest) seenFirstFlush.delete(oldest);
-        }
-        queueMicrotask(flushChunks);
-      } else if (rafId === null) {
-        rafId = requestAnimationFrame(flushChunks);
-      }
-    }).then((unlisten) => {
-      if (isMounted) {
-        unlistenFn = unlisten;
-      } else {
-        unlisten();
-      }
-    });
-
-    return () => {
-      isMounted = false;
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-      }
-      if (unlistenFn) unlistenFn();
-    };
-  }, []);
+  // Listen for streaming command output (command-output-chunk), using microtask + rAF frame buffer debouncing
+  useLegacyChunkStreamListener({
+    isSwitchRef,
+    setBlocks,
+    setIsRemoteSwitch,
+  });
 
   // Format standard terminal prompt (e.g. [root@v8-nginx ~]# or login prompt)
   const getFormattedPrompt = (cwdOverride?: string, hostOverride?: string): string => {
-    // Smart REPL in Blocks view: the live prompt is the REPL's own prompt (`mysql>`, `postgres=#`, `->`)
     const replNow = replSessionRef.current;
-    if (replNow && replNow.mode === 'blocks') {
-      const p = (replNow.activePrompt || replNow.prompt || '>').trim();
-      return `${p} `;
-    }
-    if (activeSubshellRef.current?.prompt) {
-      const p = activeSubshellRef.current.prompt.trim();
-      return p.endsWith(' ') ? p : `${p} `;
-    }
-    if (isInteractivePasswordPrompt) {
-      return (remoteHostname && remoteHostname.includes('密码')) ? '密码: ' : 'Password: ';
-    }
-    if (loginPromptStage === 'need_setup_input') {
-      return setupPromptLabel ? `${setupPromptLabel.trim()} ` : '> ';
-    }
-    if (loginPromptStage === 'need_user') {
-      if (session.type === 'telnet' || session.type === 'serial') {
-        return setupPromptLabel ? `${setupPromptLabel.trim()} ` : 'Username: ';
-      }
-      return 'login as: ';
-    }
-    if (loginPromptStage === 'need_password') {
-      if (session.type === 'telnet' || session.type === 'serial') {
-        return setupPromptLabel ? `${setupPromptLabel.trim()} ` : 'Password: ';
-      }
-      const u = runtimeUser || session.user || 'root';
-      const h = hostOverride || remoteHostname || session.host || '127.0.0.1';
-      return `${u}@${h}'s password: `;
-    }
-    if (loginPromptStage === 'authenticating') {
-      const u = runtimeUser || session.user || 'root';
-      const h = hostOverride || remoteHostname || session.host || '127.0.0.1';
-      return session.type === 'telnet' || session.type === 'serial'
-        ? setupPromptLabel
-          ? `${setupPromptLabel.trim()} `
-          : '> '
-        : `${u}@${h}'s password: `;
-    }
-
-    if (session.type !== 'local' && session.connectionStatus !== 'connected') {
-      if (session.connectionStatus === 'connecting') {
-        return '[Connecting] ';
-      }
-      return '[Disconnected] ';
-    }
-
-    // Network Switch CLI appliances (H3C Comware, Huawei VRP, Cisco IOS, etc.)
-    if (isSwitch) {
-      let rawPrompt = (remoteHostname || session.host || 'switch').trim();
-      if (rawPrompt.includes('More') || rawPrompt.includes('----') || rawPrompt === '<cr>' || rawPrompt.startsWith('%')) {
-        rawPrompt = session.host || 'switch';
-      }
-      const promptName = rawPrompt.replace(/^\s+/, '');
-      if (promptName !== '<cr>' && ((promptName.startsWith('<') && promptName.endsWith('>')) || (promptName.startsWith('[') && promptName.endsWith(']')))) {
-        return `${promptName} `;
-      }
-      if (promptName.endsWith('>') || promptName.endsWith('#') || promptName.endsWith('$')) {
-        return `${promptName} `;
-      }
-      return `<${promptName.trim()}> `;
-    }
-
-    const dirRaw = cwdOverride ?? currentCwd ?? '~';
-    const user = runtimeUserRef.current || runtimeUser || session.user || (session.type === 'ssh' ? 'root' : 'user');
-
-    // Prefer the live native shell prompt captured from PS1/PROMPT (e.g. `<toptst:/u1/toptst>`,
-    // `[root@ks ~]`, `ubuntu@web:~$`, `(venv) ...`) so Smart Mode matches Native Terminal 1:1.
-    const nativePrompt = unifiedPromptRef.current || unifiedPrompt;
-    if (!cwdOverride && !hostOverride && nativePrompt) {
-      return `${nativePrompt.trim()} `;
-    }
-
-    if (session.type === 'ssh' || unifiedNestingDepthRef.current > 0 || unifiedNestingDepth > 0) {
-      const rawHn = (hostOverride || remoteHostnameRef.current || remoteHostname || '').trim();
-      // Exclude preliminary bash / sh version prompt leaks (e.g. bash-5.1#, sh-4.4$)
-      const hn = /^bash-[0-9.]+[#$]?$/i.test(rawHn) || /^sh-[0-9.]+[#$]?$/i.test(rawHn) ? '' : rawHn;
-      if (
-        hn && (
-          /^\[.+\][#$]$/.test(hn) ||
-          /^<.+>$/.test(hn) ||
-          /^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:[^#$]*[#$]$/.test(hn) ||
-          /^[a-zA-Z0-9_.-]+[#$>]$/.test(hn)
-        )
-      ) {
-        return hn.endsWith(' ') ? hn : `${hn} `;
-      }
-      const host = hn || session.host || 'localhost';
-      let shortDir: string;
-      if (dirRaw === '~' || dirRaw === `/root` || dirRaw === `/home/${user}`) {
-        shortDir = '~';
-      } else if (dirRaw === '/') {
-        shortDir = '/';
-      } else {
-        const parts = dirRaw.replace(/\/+$/, '').split('/').filter(Boolean);
-        shortDir = parts.length > 0 ? parts[parts.length - 1] : '~';
-      }
-      const promptChar = user === 'root' ? '#' : '$';
-      return `[${user}@${host} ${shortDir}]${promptChar} `;
-    }
-
-    if (session.type === 'serial') {
-      return `[${session.serialPort || 'COM1'}]> `;
-    }
-
-    // Local terminal: display user, host, and current directory
-    let shortLocalDir = '~';
-    if (dirRaw && dirRaw !== '~') {
-      const norm = dirRaw.replace(/\\/g, '/').replace(/\/+$/, '');
-      const parts = norm.split('/').filter(Boolean);
-      shortLocalDir = parts.length > 0 ? parts[parts.length - 1] : norm;
-    }
-    const localHost = hostOverride || remoteHostname;
-    return localHost ? `[${user}@${localHost} ${shortLocalDir}]❯ ` : `${user} ${shortLocalDir} ❯ `;
+    return formatTerminalPrompt({
+      session,
+      replMode: replNow?.mode ?? null,
+      replActivePrompt: replNow?.activePrompt ?? null,
+      replPrompt: replNow?.prompt ?? null,
+      activeSubshellPrompt: activeSubshellRef.current?.prompt ?? null,
+      isInteractivePasswordPrompt,
+      loginPromptStage,
+      setupPromptLabel,
+      isSwitch,
+      runtimeUser: runtimeUserRef.current || runtimeUser,
+      remoteHostname: remoteHostnameRef.current || remoteHostname,
+      currentCwd,
+      unifiedPrompt: unifiedPromptRef.current || unifiedPrompt,
+      unifiedNestingDepth: Math.max(unifiedNestingDepthRef.current, unifiedNestingDepth),
+      cwdOverride,
+      hostOverride,
+    });
   };
   unifiedEventsRef.current.getFormattedPrompt = getFormattedPrompt;
 
@@ -1622,7 +983,6 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const isActiveViewRef = useRef<boolean>(isActive);
   isActiveViewRef.current = isActive;
   const copilotBlockMapRef = useRef<Map<string, { executionReqId: string; command: string; goal: string }>>(new Map());
-  const activeCopilotExecReqRef = useRef<string | null>(null);
 
   useEffect(() => {
     const onGlobalModeChange = (e: Event) => {
@@ -5919,392 +5279,44 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setGlobalApprovalMode(mode);
   };
 
-  // Trigger Tab completion (single Tab opens popover/fills prefix, double Tab prints multi-column list)
-  const handleTabPress = async (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-    e.preventDefault();
-    if (loginPromptStage !== 'idle') return;
-    if (isTabFetchingRef.current) {
-      pendingDoubleTabRef.current = true;
-      return;
-    }
-    const now = Date.now();
-    const isDoubleTab = (now - lastTabTimeRef.current) < 850;
-    const cursorPos = inputRef.current?.selectionStart ?? input.length;
-    const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent);
-    const isPowerShell = isWindows && session.type === 'local';
-
-    // 1. If candidate list is currently shown:
-    if (activeTabCandidates.length > 1 || lastTabCandidatesRef.current.length > 1) {
-      const cands = activeTabCandidates.length > 0 ? activeTabCandidates : lastTabCandidatesRef.current;
-
-      // 1.1 Double-Tab within 850ms: print aligned multi-column candidate list into terminal
-      if (isDoubleTab && !pendingDoubleTabRef.current) {
-        pendingDoubleTabRef.current = true; // Marked list as printed; subsequent Tab will cycle candidates
-        lastTabTimeRef.current = now;
-        const listOutput = formatTerminalColumns(cands);
-        setBlocks((prev) => [
-          ...prev,
-          {
-            id: `comp-${Date.now()}`,
-            type: 'command_output',
-            timestamp: Date.now(),
-            data: {
-              command: '',
-              output: listOutput,
-              status: 'success',
-            },
-          },
-        ]);
-        scrollToBottom(true);
-        return;
-      }
-
-      // 1.2 Consecutive Tab: cycle candidates into input box
-      const nextIdx =
-        tabCycleIndexRef.current < 0
-          ? e.shiftKey
-            ? cands.length - 1
-            : 0
-          : (tabCycleIndexRef.current + (e.shiftKey ? -1 : 1) + cands.length) % cands.length;
-      tabCycleIndexRef.current = nextIdx;
-      setSelectedCandidateIndex(nextIdx);
-      const cand = cands[nextIdx];
-      const range = tabReplaceRangeRef.current;
-      const nextInput = input.slice(0, range.start) + cand + input.slice(range.end);
-      setInput(nextInput);
-      tabReplaceRangeRef.current = { start: range.start, end: range.start + cand.length };
-      lastTabTimeRef.current = now;
-      setTimeout(() => {
-        const pos = range.start + cand.length;
-        inputRef.current?.setSelectionRange(pos, pos);
-      }, 0);
-      return;
-    }
-
-    // 2. Initial Tab press: request native completion (commands, arguments, paths)
-    isTabFetchingRef.current = true;
-    pendingDoubleTabRef.current = false;
-    try {
-      const effectiveUser = runtimeUser || session.user;
-      const effectivePass = (session.password || '').trim() || (session.connectionStatus === 'connected' ? runtimePassword : '');
-      const isRemote = session.type === 'ssh' || session.type === 'telnet' || session.type === 'serial';
-      const remoteSession = isRemote ? {
-        id: session.id,
-        name: session.name,
-        session_type: session.type,
-        host: session.host || null,
-        port: session.port || null,
-        user: effectiveUser || null,
-        password: effectivePass || null,
-        key_path: session.keyPath || null,
-        jump_host: session.jumpHost || null,
-        serial_port: session.serialPort || null,
-        baud_rate: session.baudRate || null,
-        data_bits: session.dataBits || null,
-        stop_bits: session.stopBits || null,
-        parity: session.parity || null,
-        ssh_algorithms: session.sshAlgorithms || 'legacy',
-        encoding: session.encoding || null,
-      x11_forwarding: Boolean(session.x11Forwarding),
-      x11_display: session.x11Display || null,
-      } : null;
-
-      const res: TabCompletionResult = await invoke('get_tab_completions', {
-        input,
-        cursorPos,
-        cwd: currentCwd && currentCwd !== '~' ? currentCwd : null,
-        session: remoteSession,
-      });
-
-      const finishedAt = Date.now();
-
-      if (!res.candidates || res.candidates.length === 0) {
-        lastTabCandidatesRef.current = [];
-        lastTabTimeRef.current = 0;
-        setActiveTabCandidates([]);
-        setSelectedCandidateIndex(-1);
-        return;
-      }
-
-      tabReplaceRangeRef.current = { start: res.replace_start, end: res.replace_end };
-
-      // 2.1 Single unique match: complete immediately
-      if (res.candidates.length === 1) {
-        const cand = res.candidates[0];
-        const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
-        setInput(nextInput);
-        const pos = res.replace_start + cand.length;
-        setTimeout(() => {
-          inputRef.current?.setSelectionRange(pos, pos);
-        }, 0);
-        lastTabCandidatesRef.current = [];
-        lastTabTimeRef.current = 0;
-        setActiveTabCandidates([]);
-        setSelectedCandidateIndex(-1);
-        return;
-      }
-
-      // 2.2 Multiple matches: compute longest common prefix
-      let commonPrefix = res.candidates[0];
-      for (let i = 1; i < res.candidates.length; i++) {
-        while (!res.candidates[i].toLowerCase().startsWith(commonPrefix.toLowerCase())) {
-          commonPrefix = commonPrefix.slice(0, -1);
-          if (!commonPrefix) break;
-        }
-      }
-
-      // Align with Linux shell: when longer common prefix exists (e.g. 'netstat -' -> '--'),
-      // First Tab completes to common prefix; second Tab displays all candidates
-      if (commonPrefix && commonPrefix.length > res.token.length && !pendingDoubleTabRef.current) {
-        const nextInput = input.slice(0, res.replace_start) + commonPrefix + input.slice(res.replace_end);
-        setInput(nextInput);
-        const newPos = res.replace_start + commonPrefix.length;
-        tabReplaceRangeRef.current = { start: res.replace_start, end: newPos };
-        lastTabCandidatesRef.current = [];
-        lastTabTimeRef.current = 0;
-        tabCycleIndexRef.current = -1;
-        setActiveTabCandidates([]);
-        setSelectedCandidateIndex(-1);
-        setTimeout(() => {
-          inputRef.current?.setSelectionRange(newPos, newPos);
-        }, 0);
-        return;
-      }
-
-      lastTabCandidatesRef.current = res.candidates;
-      setActiveTabCandidates(res.candidates);
-      lastTabTimeRef.current = finishedAt;
-
-      // 2.3 Print candidates if user double-pressed Tab during async resolution
-      if (pendingDoubleTabRef.current) {
-        if (commonPrefix && commonPrefix.length > res.token.length) {
-          const nextInput = input.slice(0, res.replace_start) + commonPrefix + input.slice(res.replace_end);
-          setInput(nextInput);
-          const newPos = res.replace_start + commonPrefix.length;
-          tabReplaceRangeRef.current = { start: res.replace_start, end: newPos };
-          setTimeout(() => {
-            inputRef.current?.setSelectionRange(newPos, newPos);
-          }, 0);
-        }
-        const listOutput = formatTerminalColumns(res.candidates);
-        setBlocks((prev) => [
-          ...prev,
-          {
-            id: `comp-${Date.now()}`,
-            type: 'command_output',
-            timestamp: Date.now(),
-            data: {
-              command: '',
-              output: listOutput,
-              status: 'success',
-            },
-          },
-        ]);
-        scrollToBottom(true);
-      }
-
-      if (isPowerShell && !res.token.startsWith('-')) {
-        // Windows PowerShell: fill first candidate and highlight
-        const cand = res.candidates[0];
-        const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
-        setInput(nextInput);
-        tabReplaceRangeRef.current = { start: res.replace_start, end: res.replace_start + cand.length };
-        tabCycleIndexRef.current = 0;
-        setSelectedCandidateIndex(0);
-        setTimeout(() => {
-          const pos = res.replace_start + cand.length;
-          inputRef.current?.setSelectionRange(pos, pos);
-        }, 0);
-      } else {
-        // Linux/SSH: preserve input prefix, display candidate popover, support arrow keys/Tab
-        tabCycleIndexRef.current = -1;
-        setSelectedCandidateIndex(-1);
-      }
-      scrollToBottom(true);
-    } catch (err) {
-      console.error('Tab completion error:', err);
-    } finally {
-      isTabFetchingRef.current = false;
-    }
-  };
-
-  // Insert selected candidate into command input box
-  const applyCandidateSelection = (targetIdx: number) => {
-    if (activeTabCandidates.length === 0) return;
-    const clampedIdx = (targetIdx + activeTabCandidates.length) % activeTabCandidates.length;
-    setSelectedCandidateIndex(clampedIdx);
-    tabCycleIndexRef.current = clampedIdx;
-    const cand = activeTabCandidates[clampedIdx];
-    const range = tabReplaceRangeRef.current;
-    const nextInput = input.slice(0, range.start) + cand + input.slice(range.end);
-    setInput(nextInput);
-    tabReplaceRangeRef.current = { start: range.start, end: range.start + cand.length };
-    setTimeout(() => {
-      const pos = range.start + cand.length;
-      inputRef.current?.setSelectionRange(pos, pos);
-    }, 0);
-  };
-
-  // Calculate up/down navigation across visual rows using offsetTop/offsetLeft
-  const findVerticalCandidateIndex = (currentIdx: number, direction: 1 | -1): number => {
-    const container = candidatesListRef.current;
-    const total = activeTabCandidates.length;
-    if (total === 0) return -1;
-    if (currentIdx < 0) {
-      return direction === 1 ? 0 : total - 1;
-    }
-    if (!container) {
-      return (currentIdx + direction + total) % total;
-    }
-
-    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-cand-idx]'));
-    const currBtn = buttons[currentIdx];
-    if (!currBtn) {
-      return (currentIdx + direction + total) % total;
-    }
-
-    const currTop = currBtn.offsetTop;
-    const currCenterX = currBtn.offsetLeft + currBtn.offsetWidth / 2;
-    const rowTolerance = 6;
-
-    // Cluster candidate buttons by visual rows (offsetTop)
-    const rows: { top: number; items: { idx: number; centerX: number }[] }[] = [];
-    buttons.forEach((btn, idx) => {
-      const top = btn.offsetTop;
-      const centerX = btn.offsetLeft + btn.offsetWidth / 2;
-      let row = rows.find((r) => Math.abs(r.top - top) <= rowTolerance);
-      if (!row) {
-        row = { top, items: [] };
-        rows.push(row);
-      }
-      row.items.push({ idx, centerX });
-    });
-
-    rows.sort((a, b) => a.top - b.top);
-    const currRowIdx = rows.findIndex((r) => Math.abs(r.top - currTop) <= rowTolerance);
-    if (currRowIdx === -1 || rows.length <= 1) {
-      return (currentIdx + direction + total) % total;
-    }
-
-    // Move up/down to adjacent visual row (wrap around)
-    const targetRowIdx = (currRowIdx + direction + rows.length) % rows.length;
-    const targetRow = rows[targetRowIdx];
-
-    // Find candidate closest horizontally in target row
-    let bestIdx = targetRow.items[0].idx;
-    let minDiffX = Math.abs(targetRow.items[0].centerX - currCenterX);
-    for (let i = 1; i < targetRow.items.length; i++) {
-      const diff = Math.abs(targetRow.items[i].centerX - currCenterX);
-      if (diff < minDiffX) {
-        minDiffX = diff;
-        bestIdx = targetRow.items[i].idx;
-      }
-    }
-    return bestIdx;
-  };
-
-  // Probes network switch help text on '?' key press with real-time chunk streaming and full `--More--` pagination
-  const handleSwitchHelpPress = async () => {
-    if (isProbingHelpRef.current) return;
-    isProbingHelpRef.current = true;
-    // Immediately dismiss the Ghost Candidate List so it never obscures the switch's `?` help output
-    setGhostListDismissed(true);
-    setGhostListManualOpen(false);
-    setGhostListIdx(-1);
-    const currentInput = input;
-    const helpCmd = `${currentInput}?`;
-    const promptSnapshot = getFormattedPrompt();
-    const helpBlockId = `switch-help-out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-
-    runningExecutionIdRef.current = helpBlockId;
-    isCancellingRef.current = false;
-    setIsExecuting(true);
-
-    // Immediately insert prompt line `<switch> cmd?` and streaming output block
-    setBlocks((prev) => [
-      ...prev,
-      {
-        id: `switch-help-prompt-${Date.now()}`,
-        type: 'user_prompt',
-        timestamp: Date.now(),
-        data: {
-          promptText: helpCmd,
-          promptPrefix: promptSnapshot,
-          isAiIntent: false,
-        },
-      },
-      {
-        id: helpBlockId,
-        type: 'command_output',
-        timestamp: Date.now(),
-        data: {
-          command: helpCmd,
-          promptPrefix: promptSnapshot,
-          output: '',
-          status: 'running',
-        },
-      },
-    ]);
-    scrollToBottom(true);
-
-    try {
-      const helpOutput: string = await invoke('probe_switch_help', {
-        sessionId: session.id,
-        currentInput: helpCmd,
-        executionId: helpBlockId,
-      });
-
-      const cleanedFinal = (helpOutput || '')
-        .split('\n')
-        .map((l) => cleanPagerLine(l))
-        .filter((l) => {
-          const t = l.trim();
-          return t !== '^C' && !t.startsWith('^C') && !isPagerMarker(t);
-        })
-        .join('\n')
-        .trimEnd();
-
-      if (cleanedFinal.trim()) {
-        setBlocks((prev) =>
-          prev.map((b) =>
-            b.id === helpBlockId
-              ? {
-                  ...b,
-                  data: {
-                    ...b.data,
-                    output: cleanedFinal,
-                    status: 'info',
-                  },
-                }
-              : b
-          )
-        );
-      } else {
-        setBlocks((prev) => prev.filter((b) => b.id !== helpBlockId || Boolean(b.data.output?.trim())));
-      }
-      scrollToBottom(true);
-    } catch (err) {
-      console.error('Probe switch help error:', err);
-      setBlocks((prev) => prev.filter((b) => b.id !== helpBlockId));
-    } finally {
-      isProbingHelpRef.current = false;
-      runningExecutionIdRef.current = null;
-      isCancellingRef.current = false;
-      setHasPagerTriggered(false);
-      setIsExecuting(false);
-      // Keep Ghost Candidate List dismissed after `?` probe finishes so user can read switch help unobstructed
-      setGhostListDismissed(true);
-      setGhostListManualOpen(false);
-      setGhostListIdx(-1);
-      // Keep user's typed command in the input box so they can continue typing seamlessly
-      setTimeout(() => {
-        inputRef.current?.focus({ preventScroll: true });
-        setIsInputFocused(true);
-        const pos = currentInput.length;
-        inputRef.current?.setSelectionRange(pos, pos);
-      }, 20);
-    }
-  };
+  // Tab completion & network switch `?` help probing
+  const {
+    handleTabPress,
+    applyCandidateSelection,
+    findVerticalCandidateIndex,
+    handleSwitchHelpPress,
+  } = useStreamCompletion({
+    session,
+    input,
+    currentCwd,
+    runtimeUser,
+    runtimePassword,
+    loginPromptStage,
+    activeTabCandidates,
+    inputRef,
+    candidatesListRef,
+    isTabFetchingRef,
+    pendingDoubleTabRef,
+    lastTabTimeRef,
+    lastTabCandidatesRef,
+    tabCycleIndexRef,
+    tabReplaceRangeRef,
+    isProbingHelpRef,
+    runningExecutionIdRef,
+    isCancellingRef,
+    setInput,
+    setBlocks,
+    setActiveTabCandidates,
+    setSelectedCandidateIndex,
+    setGhostListDismissed,
+    setGhostListManualOpen,
+    setGhostListIdx,
+    setIsExecuting,
+    setHasPagerTriggered,
+    setIsInputFocused,
+    getFormattedPrompt,
+    scrollToBottom,
+  });
 
   // Keyboard shortcuts handling
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
