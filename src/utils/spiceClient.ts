@@ -415,29 +415,31 @@ function buildMouseMotionMiniMsg(dx: number, dy: number, buttonsState: number): 
 }
 
 /**
- * Credit-aware, rAF-coalesced, click-flushing SPICE mouse input controller.
+ * Credit-aware, rAF-coalesced, self-recovering, click-flushing SPICE mouse input controller.
  *
- * Fixes upstream `spice-html5/src/inputs.js` stalls that make remote clicks feel
- * unresponsive over WAN / SSH bastion tunnels:
- * 1. Coalesces high-frequency `mousemove` events to at most 1 packet per animation frame
- *    while reserving 2 slots of SPICE's 8-credit `waiting_for_ack` window for instant clicks
- *    and preserving latest absolute coordinates (or accumulating exact relative `(dx, dy)`
- *    deltas in Server mode with zero lost motion).
- * 2. Immediately flushes the latest resting coordinates as soon as `SPICE_MSG_INPUTS_MOUSE_MOTION_ACK`
- *    frees credits instead of leaving the guest cursor stranded until the next mouse move.
- * 3. Force-flushes the exact `(x, y)` framebuffer coordinates immediately BEFORE every
- *    `mousedown`, `mouseup`, and `wheel` packet so clicks ALWAYS land on the clicked pixel
- *    on the very first click.
+ * Fixes upstream `spice-html5/src/inputs.js` stalls and high-RTT credit deadlocks over
+ * WAN / SSH bastion tunnels:
+ * 1. Uses SPICE's full 8-credit window (`2 * SPICE_INPUT_MOTION_ACK_BUNCH`, matching `spice-gtk`)
+ *    so routine motion can always deliver a full 4-packet bunch and trigger `MOUSE_MOTION_ACK`
+ *    even if 1-4 credits are temporarily in flight (eliminating the `q=6` deadlock).
+ * 2. Smoothly paces the second half of the credit window (`q >= 4`) to ~30 Hz while keeping
+ *    `q < 4` at full 60 Hz (`rAF`), avoiding burst-then-stall jitter on 60-120 ms SSH tunnels.
+ * 3. Runs a 350 ms stale-ACK watchdog that automatically reclaims leaked credits if a server
+ *    drops pre-mode-switch packets without an ACK, keeping `q` from drifting permanently.
+ * 4. Immediately flushes resting coordinates on `MOUSE_MOTION_ACK` and force-flushes exact
+ *    `(x, y)` framebuffer coordinates with 0 ms delay BEFORE every `mousedown`, `mouseup`,
+ *    and `wheel` packet.
  */
 export class SpiceMouseInputController {
   private readonly canvas: HTMLCanvasElement;
   private readonly getMainConn: () => SpiceInputMainLike | undefined;
   private readonly allowInput: () => boolean;
-  // Reserve 2 slots of the 8-credit window (`2 * SPICE_INPUT_MOTION_ACK_BUNCH`) for click-flushes
-  private readonly maxRoutineMotionInFlight = Math.max(
-    1,
-    2 * Constants.SPICE_INPUT_MOTION_ACK_BUNCH - 2
+  private readonly maxMotionInFlight = Math.max(
+    Constants.SPICE_INPUT_MOTION_ACK_BUNCH,
+    2 * Constants.SPICE_INPUT_MOTION_ACK_BUNCH
   );
+  private readonly ackRecoveryDelayMs = 350;
+  private readonly highRttPaceIntervalMs = 32;
 
   private buttonMask = 0;
   private lastSentX: number | null = null;
@@ -447,6 +449,9 @@ export class SpiceMouseInputController {
   private pendingDeltaX = 0;
   private pendingDeltaY = 0;
   private rafId: number | null = null;
+  private paceTimer: ReturnType<typeof setTimeout> | null = null;
+  private ackRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastRoutineFlushMs = 0;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -478,10 +483,63 @@ export class SpiceMouseInputController {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.paceTimer !== null) {
+      clearTimeout(this.paceTimer);
+      this.paceTimer = null;
+    }
+  }
+
+  private clearAckRecoveryTimer(): void {
+    if (this.ackRecoveryTimer !== null) {
+      clearTimeout(this.ackRecoveryTimer);
+      this.ackRecoveryTimer = null;
+    }
+  }
+
+  private armAckRecoveryTimer(): void {
+    this.clearAckRecoveryTimer();
+    const inputs = this.getMainConn()?.inputs;
+    if (!inputs || (inputs.waiting_for_ack ?? 0) < Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
+      return;
+    }
+    this.ackRecoveryTimer = setTimeout(() => {
+      this.ackRecoveryTimer = null;
+      const curInputs = this.getMainConn()?.inputs;
+      if (!curInputs || curInputs.state !== 'ready') return;
+      const curWaiting = curInputs.waiting_for_ack ?? 0;
+      if (curWaiting >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
+        curInputs.waiting_for_ack = Math.max(
+          0,
+          curWaiting - Constants.SPICE_INPUT_MOTION_ACK_BUNCH
+        );
+        if (this.allowInput()) {
+          this.flushMotion(false);
+        }
+        if ((curInputs.waiting_for_ack ?? 0) >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
+          this.armAckRecoveryTimer();
+        }
+      }
+    }, this.ackRecoveryDelayMs);
   }
 
   private scheduleMoveFlush(): void {
-    if (this.rafId !== null) return;
+    if (this.rafId !== null || this.paceTimer !== null) return;
+    const waiting = this.getMainConn()?.inputs?.waiting_for_ack ?? 0;
+    if (waiting >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
+      const elapsed = performance.now() - this.lastRoutineFlushMs;
+      if (elapsed < this.highRttPaceIntervalMs) {
+        const delay = Math.max(1, Math.ceil(this.highRttPaceIntervalMs - elapsed));
+        this.paceTimer = setTimeout(() => {
+          this.paceTimer = null;
+          if (this.rafId !== null) return;
+          this.rafId = requestAnimationFrame(() => {
+            this.rafId = null;
+            this.flushMotion(false);
+          });
+        }, delay);
+        return;
+      }
+    }
     this.rafId = requestAnimationFrame(() => {
       this.rafId = null;
       this.flushMotion(false);
@@ -490,12 +548,14 @@ export class SpiceMouseInputController {
 
   public resetTracking(): void {
     this.cancelPendingRaf();
+    this.clearAckRecoveryTimer();
     this.lastSentX = null;
     this.lastSentY = null;
     this.pendingAbs = null;
     this.lastRelAnchor = null;
     this.pendingDeltaX = 0;
     this.pendingDeltaY = 0;
+    this.lastRoutineFlushMs = 0;
   }
 
   public handleMouseOut(): void {
@@ -507,7 +567,10 @@ export class SpiceMouseInputController {
     const main = this.getMainConn();
     const inputs = main?.inputs;
     if (!main || !inputs || inputs.state !== 'ready') return false;
-    if (!force && (inputs.waiting_for_ack ?? 0) >= this.maxRoutineMotionInFlight) return false;
+    if (!force && (inputs.waiting_for_ack ?? 0) >= this.maxMotionInFlight) {
+      this.armAckRecoveryTimer();
+      return false;
+    }
 
     if (this.isClientMode(main)) {
       if (!this.pendingAbs) return false;
@@ -524,15 +587,19 @@ export class SpiceMouseInputController {
       const msg = new Messages.SpiceMiniData();
       msg.build_msg(Constants.SPICE_MSGC_INPUTS_MOUSE_POSITION, move);
       inputs.send_msg(msg);
-      inputs.waiting_for_ack = (inputs.waiting_for_ack ?? 0) + 1;
+      inputs.waiting_for_ack = Math.min(this.maxMotionInFlight, (inputs.waiting_for_ack ?? 0) + 1);
       this.lastSentX = x;
       this.lastSentY = y;
+      this.lastRoutineFlushMs = performance.now();
       main.mousex = x;
       main.mousey = y;
       if (main.__aitDiag) {
         main.__aitDiag.mouseMoveTx++;
         main.__aitDiag.lastMouseX = x;
         main.__aitDiag.lastMouseY = y;
+      }
+      if (inputs.waiting_for_ack >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
+        this.armAckRecoveryTimer();
       }
       return true;
     }
@@ -545,9 +612,13 @@ export class SpiceMouseInputController {
 
     const msg = buildMouseMotionMiniMsg(dx, dy, this.buttonMask);
     inputs.send_msg(msg);
-    inputs.waiting_for_ack = (inputs.waiting_for_ack ?? 0) + 1;
+    inputs.waiting_for_ack = Math.min(this.maxMotionInFlight, (inputs.waiting_for_ack ?? 0) + 1);
+    this.lastRoutineFlushMs = performance.now();
     if (main.__aitDiag) {
       main.__aitDiag.mouseMoveTx++;
+    }
+    if (inputs.waiting_for_ack >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
+      this.armAckRecoveryTimer();
     }
     return true;
   }
@@ -732,9 +803,14 @@ export class SpiceMouseInputController {
   }
 
   public onMotionAck(): void {
+    this.clearAckRecoveryTimer();
     if (!this.allowInput()) return;
     this.cancelPendingRaf();
     this.flushMotion(false);
+    const waiting = this.getMainConn()?.inputs?.waiting_for_ack ?? 0;
+    if (waiting >= Constants.SPICE_INPUT_MOTION_ACK_BUNCH) {
+      this.armAckRecoveryTimer();
+    }
   }
 
   public dispose(): void {
@@ -1359,12 +1435,21 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     cancelled: boolean;
     run: () => void;
     cleanup?: () => void;
+    timer?: ReturnType<typeof setTimeout>;
   }
   const pendingDraws: PendingDrawSlot[] = [];
+
+  const clearSlotTimer = (slot: PendingDrawSlot): void => {
+    if (slot.timer !== undefined) {
+      clearTimeout(slot.timer);
+      slot.timer = undefined;
+    }
+  };
 
   const flushPendingDraws = (): void => {
     while (pendingDraws.length > 0 && pendingDraws[0].ready) {
       const slot = pendingDraws.shift()!;
+      clearSlotTimer(slot);
       if (!slot.cancelled) {
         slot.run();
       } else {
@@ -1376,6 +1461,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
   const resetPendingDraws = (): void => {
     while (pendingDraws.length > 0) {
       const slot = pendingDraws.shift()!;
+      clearSlotTimer(slot);
       slot.cancelled = true;
       slot.cleanup?.();
     }
@@ -1389,12 +1475,20 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     pendingDraws.push({ ready: true, cancelled: false, run: fn });
   };
 
-  const allocateAsyncDrawSlot = (): PendingDrawSlot => {
+  const allocateAsyncDrawSlot = (onTimeout?: () => void): PendingDrawSlot => {
     const slot: PendingDrawSlot = {
       ready: false,
       cancelled: false,
       run: () => {},
     };
+    slot.timer = setTimeout(() => {
+      slot.timer = undefined;
+      if (slot.ready || slot.cancelled) return;
+      slot.cancelled = true;
+      slot.ready = true;
+      onTimeout?.();
+      flushPendingDraws();
+    }, 1500);
     pendingDraws.push(slot);
     return slot;
   };
@@ -1562,6 +1656,9 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
 
     if (o.descriptor && (o.descriptor.flags & Constants.SPICE_IMAGE_FLAGS_CACHE_ME)) {
       if (!this.cache) this.cache = {};
+      if (this.cache[o.descriptor.id]) {
+        releaseCachedEntry(this.cache[o.descriptor.id]);
+      }
       this.cache[o.descriptor.id] = o.image_data;
     }
 
@@ -1669,6 +1766,22 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     }
   };
 
+  const releaseCachedEntry = (entry: ImageData | HTMLCanvasElement | undefined): void => {
+    if (typeof HTMLCanvasElement !== 'undefined' && entry instanceof HTMLCanvasElement) {
+      // Immediately release GPU backing texture memory without waiting for V8 GC sweeps
+      entry.width = 0;
+      entry.height = 0;
+    }
+  };
+
+  const clearDisplayCache = (conn: SpiceDisplayConnType): void => {
+    if (!conn.cache) return;
+    for (const key of Object.keys(conn.cache)) {
+      releaseCachedEntry(conn.cache[Number(key)]);
+    }
+    conn.cache = {};
+  };
+
   display.destroy_surfaces = function (this: SpiceDisplayConnType) {
     resetPendingDraws();
     if (this.surfaces) {
@@ -1677,8 +1790,13 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
       }
       this.surfaces = undefined;
     }
+    if (scratchCanvas) {
+      scratchCanvas.width = 0;
+      scratchCanvas.height = 0;
+    }
     scratchCanvas = null;
     scratchCtx = null;
+    clearDisplayCache(this);
     this.cache = undefined;
   };
 
@@ -1701,6 +1819,9 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     if (!tileCtx) return;
     tileCtx.drawImage(source, sx, sy, sw, sh, 0, 0, dw, dh);
     if (!conn.cache) conn.cache = {};
+    if (conn.cache[id]) {
+      releaseCachedEntry(conn.cache[id]);
+    }
     conn.cache[id] = tile;
   };
 
@@ -1953,6 +2074,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
         decodeJpegFast(
           jpegSlice,
           (source) => {
+            clearSlotTimer(slot);
             if (slot.cancelled || parent?.__aitStopped || this.state === 'closing') {
               closeBitmapSource(source);
               slot.ready = true;
@@ -1982,6 +2104,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
             flushPendingDraws();
           },
           () => {
+            clearSlotTimer(slot);
             if (diag) diag.lastWarning = 'JPEG frame decode failed';
             slot.ready = true;
             flushPendingDraws();
@@ -2003,6 +2126,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
         decodeJpegFast(
           srcBitmap.jpeg_alpha.data,
           (source) => {
+            clearSlotTimer(slot);
             if (slot.cancelled || parent?.__aitStopped || this.state === 'closing') {
               closeBitmapSource(source);
               slot.ready = true;
@@ -2032,6 +2156,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
             flushPendingDraws();
           },
           () => {
+            clearSlotTimer(slot);
             if (diag) diag.lastWarning = 'JPEG_ALPHA frame decode failed';
             slot.ready = true;
             flushPendingDraws();
@@ -2198,12 +2323,17 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
         }
         stream.frames_loading = (stream.frames_loading ?? 0) + 1;
         const dest = m.dest || stream.dest;
-        const slot = allocateAsyncDrawSlot();
+        const slot = allocateAsyncDrawSlot(() => {
+          stream.frames_loading = Math.max(0, (stream.frames_loading ?? 0) - 1);
+        });
         decodeJpegFast(
           m.data,
           (source) => {
+            clearSlotTimer(slot);
             if (slot.cancelled || parent?.__aitStopped || this.state === 'closing') {
-              stream.frames_loading = Math.max(0, (stream.frames_loading ?? 0) - 1);
+              if (!slot.cancelled) {
+                stream.frames_loading = Math.max(0, (stream.frames_loading ?? 0) - 1);
+              }
               closeBitmapSource(source);
               slot.ready = true;
               flushPendingDraws();
@@ -2237,7 +2367,10 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
             flushPendingDraws();
           },
           () => {
-            stream.frames_loading = Math.max(0, (stream.frames_loading ?? 0) - 1);
+            clearSlotTimer(slot);
+            if (!slot.cancelled) {
+              stream.frames_loading = Math.max(0, (stream.frames_loading ?? 0) - 1);
+            }
             slot.ready = true;
             flushPendingDraws();
           }
@@ -2249,7 +2382,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
 
     if (msg.type === Constants.SPICE_MSG_DISPLAY_INVAL_ALL_PIXMAPS) {
       runOrderedDraw(() => {
-        this.cache = {};
+        clearDisplayCache(this);
       });
       return true;
     }
@@ -2261,6 +2394,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
         for (let i = 0; i < m.count; i++) {
           const id = m.resources[i]?.id;
           if (id !== undefined && this.cache[id] !== undefined) {
+            releaseCachedEntry(this.cache[id]);
             delete this.cache[id];
           }
         }
@@ -2494,6 +2628,9 @@ export class EmbeddedSpiceSession {
           ? 'server'
           : 'unknown';
       if (prevMode !== current) {
+        if (this.inputs) {
+          this.inputs.waiting_for_ack = 0;
+        }
         this.__aitMouseController?.resetTracking();
       }
     };

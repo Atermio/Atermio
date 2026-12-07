@@ -127,7 +127,8 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     expect(reader.bufferedByteLength()).toBe(0);
   });
 
-  it('SpiceMouseInputController reserves click credits, flushes on MOTION_ACK, and force-flushes exact click coords before MousePress', () => {
+  it('SpiceMouseInputController uses full 8-credit window without q=6 deadlock, recovers stale ACKs after 350ms, and force-flushes exact click coords before MousePress', () => {
+    vi.useFakeTimers();
     const rafQueue: FrameRequestCallback[] = [];
     vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
       rafQueue.push(cb);
@@ -167,54 +168,67 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
 
     const ctrl = new SpiceMouseInputController(canvas, () => main, () => true);
 
-    // 1. Burst 5 rapid mousemoves in a single animation frame -> coalesced into 1 packet at final coords
-    for (let i = 1; i <= 5; i++) {
-      ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 100 + i * 20, clientY: 50 + i * 10 }));
+    try {
+      // 1. Burst 5 rapid mousemoves in a single animation frame -> coalesced into 1 packet at final coords
+      for (let i = 1; i <= 5; i++) {
+        ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 100 + i * 20, clientY: 50 + i * 10 }));
+      }
+      expect(sentMsgs).toHaveLength(0);
+      expect(rafQueue).toHaveLength(1);
+      rafQueue.shift()!(16);
+
+      expect(sentMsgs).toHaveLength(1);
+      expect(sentMsgs[0].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_POSITION);
+      expect(sentMsgs[0].data.getUint32(0, true)).toBe(200);
+      expect(sentMsgs[0].data.getUint32(4, true)).toBe(100);
+      expect(main.inputs!.waiting_for_ack).toBe(1);
+
+      // 2. At q=6 (previously deadlocked!), routine motion STILL delivers packets up to full 8-credit window
+      main.inputs!.waiting_for_ack = 6;
+      vi.advanceTimersByTime(40);
+      ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 250, clientY: 125 }));
+      while (rafQueue.length > 0) rafQueue.shift()!(56);
+      expect(sentMsgs).toHaveLength(2);
+      expect(main.inputs!.waiting_for_ack).toBe(7);
+
+      // 3. At full 8-credit cap, routine mousemove queues until ACK OR 350ms stale-ACK watchdog reclaims 4 credits
+      main.inputs!.waiting_for_ack = 8;
+      vi.advanceTimersByTime(40);
+      ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 300, clientY: 150 }));
+      while (rafQueue.length > 0) rafQueue.shift()!(96);
+      expect(sentMsgs).toHaveLength(2);
+
+      // Advance 360ms with no server ACK -> stale-ACK watchdog reclaims 4 credits and flushes queued coords
+      vi.advanceTimersByTime(360);
+      expect(sentMsgs).toHaveLength(3);
+      expect(sentMsgs[2].data.getUint32(0, true)).toBe(400);
+      expect(sentMsgs[2].data.getUint32(4, true)).toBe(200);
+      expect(main.inputs!.waiting_for_ack).toBe(5);
+
+      // 4. Click-flush sends exact (x, y) immediately BEFORE MousePress and clamps waiting_for_ack <= 8
+      main.inputs!.waiting_for_ack = 8;
+      ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 580, clientY: 320 }));
+      ctrl.handleMouseDown(new MouseEvent('mousedown', { clientX: 580, clientY: 320, button: 0 }));
+
+      expect(sentMsgs).toHaveLength(5);
+      expect(sentMsgs[3].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_POSITION);
+      expect(sentMsgs[3].data.getUint32(0, true)).toBe(960);
+      expect(sentMsgs[3].data.getUint32(4, true)).toBe(540);
+      expect(main.inputs!.waiting_for_ack).toBe(8);
+      expect(sentMsgs[4].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_PRESS);
+      expect(sentMsgs[4].data.getUint8(0)).toBe(Constants.SPICE_MOUSE_BUTTON_LEFT);
+      expect(sentMsgs[4].data.getUint16(1, true)).toBe(1);
+
+      // 5. Releasing button outside canvas cleanly releases held button on guest
+      ctrl.handleWindowMouseUp(new MouseEvent('mouseup', { button: 0 }));
+      expect(sentMsgs).toHaveLength(6);
+      expect(sentMsgs[5].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_RELEASE);
+      expect(sentMsgs[5].data.getUint8(0)).toBe(Constants.SPICE_MOUSE_BUTTON_LEFT);
+      expect(sentMsgs[5].data.getUint16(1, true)).toBe(0);
+    } finally {
+      ctrl.dispose();
+      vi.useRealTimers();
     }
-    expect(sentMsgs).toHaveLength(0);
-    expect(rafQueue).toHaveLength(1);
-    rafQueue.shift()!(16);
-
-    expect(sentMsgs).toHaveLength(1);
-    expect(sentMsgs[0].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_POSITION);
-    expect(sentMsgs[0].data.getUint32(0, true)).toBe(200);
-    expect(sentMsgs[0].data.getUint32(4, true)).toBe(100);
-    expect(main.inputs!.waiting_for_ack).toBe(1);
-
-    // 2. Routine mousemove stops at reserved soft limit (6 of 8 credits), then flushes on MOTION_ACK
-    main.inputs!.waiting_for_ack = 6;
-    ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 300, clientY: 150 }));
-    rafQueue.shift()!(32);
-    expect(sentMsgs).toHaveLength(1);
-
-    main.inputs!.waiting_for_ack -= Constants.SPICE_INPUT_MOTION_ACK_BUNCH;
-    ctrl.onMotionAck();
-    expect(sentMsgs).toHaveLength(2);
-    expect(sentMsgs[1].data.getUint32(0, true)).toBe(400);
-    expect(sentMsgs[1].data.getUint32(4, true)).toBe(200);
-
-    // 3. Click-flush uses reserved credits: mousedown sends exact (x, y) BEFORE MousePress while staying <= 8
-    main.inputs!.waiting_for_ack = 6;
-    ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 580, clientY: 320 }));
-    ctrl.handleMouseDown(new MouseEvent('mousedown', { clientX: 580, clientY: 320, button: 0 }));
-
-    expect(sentMsgs).toHaveLength(4);
-    expect(sentMsgs[2].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_POSITION);
-    expect(sentMsgs[2].data.getUint32(0, true)).toBe(960);
-    expect(sentMsgs[2].data.getUint32(4, true)).toBe(540);
-    expect(main.inputs!.waiting_for_ack).toBe(7);
-    expect(sentMsgs[3].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_PRESS);
-    expect(sentMsgs[3].data.getUint8(0)).toBe(Constants.SPICE_MOUSE_BUTTON_LEFT);
-    expect(sentMsgs[3].data.getUint16(1, true)).toBe(1);
-
-    // 4. Releasing button outside canvas cleanly releases held button on guest
-    ctrl.handleWindowMouseUp(new MouseEvent('mouseup', { button: 0 }));
-    expect(sentMsgs).toHaveLength(5);
-    expect(sentMsgs[4].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_RELEASE);
-    expect(sentMsgs[4].data.getUint8(0)).toBe(Constants.SPICE_MOUSE_BUTTON_LEFT);
-    expect(sentMsgs[4].data.getUint16(1, true)).toBe(0);
-
-    ctrl.dispose();
   });
 
   it('SpiceMouseInputController sends exact 10-byte SPICE_MSGC_INPUTS_MOUSE_MOTION and resets anchor on mouseout in Server mode', () => {
@@ -246,7 +260,7 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
       buttons_state: 0,
       inputs: {
         state: 'ready',
-        waiting_for_ack: 6, // Soft cap reached initially
+        waiting_for_ack: 8, // Full 8-credit window reached initially
         send_msg: (msg: unknown) => {
           const mini = msg as SpiceMiniData;
           sentMsgs.push({
@@ -266,7 +280,7 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     while (rafQueue.length > 0) rafQueue.shift()!(16);
     expect(sentMsgs).toHaveLength(0);
 
-    main.inputs!.waiting_for_ack = 2;
+    main.inputs!.waiting_for_ack = 4;
     ctrl.onMotionAck();
     expect(sentMsgs).toHaveLength(1);
     expect(sentMsgs[0].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_MOTION);
