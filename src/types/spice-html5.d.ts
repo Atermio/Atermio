@@ -1,5 +1,13 @@
 declare module '@spice-project/spice-html5/src/enums.js' {
   export const Constants: {
+    SPICE_COMMON_CAP_PROTOCOL_AUTH_SELECTION: number;
+    SPICE_COMMON_CAP_MINI_HEADER: number;
+    SPICE_DISPLAY_CAP_SIZED_STREAM: number;
+    SPICE_DISPLAY_CAP_STREAM_REPORT: number;
+    SPICE_DISPLAY_CAP_PREF_COMPRESSION: number;
+    SPICE_DISPLAY_CAP_MULTI_CODEC: number;
+    SPICE_DISPLAY_CAP_CODEC_MJPEG: number;
+    SPICE_DISPLAY_CAP_CODEC_VP8: number;
     SPICE_CHANNEL_MAIN: number;
     SPICE_CHANNEL_DISPLAY: number;
     SPICE_CHANNEL_INPUTS: number;
@@ -50,6 +58,8 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_MSGC_INPUTS_MOUSE_RELEASE: number;
     SPICE_MSG_CURSOR_SET: number;
     SPICE_CURSOR_FLAGS_NONE: number;
+    SPICE_CURSOR_FLAGS_CACHE_ME: number;
+    SPICE_CURSOR_FLAGS_FROM_CACHE: number;
     SPICE_CURSOR_TYPE_ALPHA: number;
     [key: string]: number;
   };
@@ -162,6 +172,34 @@ declare module '@spice-project/spice-html5/src/spicetype.js' {
 
 declare module '@spice-project/spice-html5/src/spicemsg.js' {
   import type { SpiceClip, SpiceImage, SpicePoint, SpiceRect } from '@spice-project/spice-html5/src/spicetype.js';
+
+  export class SpiceLinkHeader {
+    magic: string;
+    major_version: number;
+    minor_version: number;
+    size: number;
+    constructor(data?: ArrayBuffer, at?: number);
+    to_buffer(a: ArrayBuffer, at?: number): void;
+    buffer_size(): number;
+  }
+
+  export class SpiceLinkMess {
+    connection_id: number;
+    channel_type: number;
+    channel_id: number;
+    common_caps: number[];
+    channel_caps: number[];
+    constructor(data?: ArrayBuffer, at?: number);
+    to_buffer(a: ArrayBuffer, at?: number): void;
+    buffer_size(): number;
+  }
+
+  export class SpiceLinkReply {
+    error: number;
+    common_caps: number[];
+    channel_caps: number[];
+    constructor(data?: ArrayBuffer, at?: number);
+  }
 
   export class SpiceMiniData {
     type: number;
@@ -363,6 +401,7 @@ declare module '@spice-project/spice-html5/src/spiceconn.js' {
   export class SpiceConn {
     ws?: WebSocket;
     wire_reader?: SpiceWireReader;
+    reply_link?: { error: number; common_caps: number[]; channel_caps: number[] };
     state: string;
     connection_id: number;
     type: number;
@@ -376,7 +415,9 @@ declare module '@spice-project/spice-html5/src/spiceconn.js' {
     onsuccess?: (msg: string) => void;
     onagent?: (conn: SpiceMainConn) => void;
     constructor(opts: SpiceConnOptions);
+    send_hdr(): void;
     send_msg(msg: unknown): void;
+    process_inbound(mb: ArrayBuffer, savedHeader?: unknown): void;
     cleanup(): void;
     log_info(...args: unknown[]): void;
     log_warn(...args: unknown[]): void;
@@ -396,6 +437,7 @@ declare module '@spice-project/spice-html5/src/spiceconn.js' {
     mousey?: number;
     agent_connected?: boolean;
     relative_now(): number;
+    handle_mouse_mode(current: number, supported: number): void;
     stop(msg?: string): void;
     resize_window(flags: number, width: number, height: number, depth: number, x: number, y: number): void;
     process_channel_message(msg: { type: number; data: ArrayBuffer }): boolean;

@@ -101,9 +101,6 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     });
     reader.request(6);
 
-    // Build two SPICE mini-header frames back-to-back:
-    // Frame 1: type=304, len=10, bytes=[0..9]
-    // Frame 2: type=104, len=4,  bytes=[200..203]
     const full = new Uint8Array(6 + 10 + 6 + 4);
     const dv = new DataView(full.buffer);
     dv.setUint16(0, 304, true);
@@ -113,7 +110,6 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     dv.setUint32(18, 4, true);
     full.set([200, 201, 202, 203], 22);
 
-    // Feed in awkward 3-byte fragments across header and payload boundaries
     for (let off = 0; off < full.length; off += 3) {
       reader.inbound(full.slice(off, Math.min(off + 3, full.length)).buffer);
     }
@@ -123,14 +119,13 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     expect(received[1]).toEqual({ header: { type: 104, size: 4 }, bytes: [200, 201, 202, 203] });
     expect(reader.bufferedByteLength()).toBe(0);
 
-    // Closing connection must drop incoming frames cleanly
     sc.state = 'closing';
     reader.inbound(full.buffer);
     expect(received).toHaveLength(2);
     expect(reader.bufferedByteLength()).toBe(0);
   });
 
-  it('SpiceMouseInputController coalesces moves, flushes on MOTION_ACK, and force-flushes exact click coords before MousePress', () => {
+  it('SpiceMouseInputController reserves click credits, flushes on MOTION_ACK, and force-flushes exact click coords before MousePress', () => {
     const rafQueue: FrameRequestCallback[] = [];
     vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
       rafQueue.push(cb);
@@ -180,17 +175,15 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
 
     expect(sentMsgs).toHaveLength(1);
     expect(sentMsgs[0].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_POSITION);
-    // clientX = 200 -> (200-100)/640 * 1280 = 200; clientY = 100 -> (100-50)/360 * 720 = 100
     expect(sentMsgs[0].data.getUint32(0, true)).toBe(200);
     expect(sentMsgs[0].data.getUint32(4, true)).toBe(100);
     expect(main.inputs!.waiting_for_ack).toBe(1);
 
-    // 2. Exhaust credit window (waiting_for_ack = 8): mousemove queues without sending,
-    //    then SPICE_MSG_INPUTS_MOUSE_MOTION_ACK immediately flushes the resting position!
-    main.inputs!.waiting_for_ack = 2 * Constants.SPICE_INPUT_MOTION_ACK_BUNCH;
+    // 2. Routine mousemove stops at reserved soft limit (6 of 8 credits), then flushes on MOTION_ACK
+    main.inputs!.waiting_for_ack = 6;
     ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 300, clientY: 150 }));
     rafQueue.shift()!(32);
-    expect(sentMsgs).toHaveLength(1); // Still held while credit window is full
+    expect(sentMsgs).toHaveLength(1);
 
     main.inputs!.waiting_for_ack -= Constants.SPICE_INPUT_MOTION_ACK_BUNCH;
     ctrl.onMotionAck();
@@ -198,8 +191,8 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     expect(sentMsgs[1].data.getUint32(0, true)).toBe(400);
     expect(sentMsgs[1].data.getUint32(4, true)).toBe(200);
 
-    // 3. Click-flush even when credit window is FULL: mousedown MUST send exact (x, y) BEFORE MousePress!
-    main.inputs!.waiting_for_ack = 2 * Constants.SPICE_INPUT_MOTION_ACK_BUNCH;
+    // 3. Click-flush uses reserved credits: mousedown sends exact (x, y) BEFORE MousePress while staying <= 8
+    main.inputs!.waiting_for_ack = 6;
     ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 580, clientY: 320 }));
     ctrl.handleMouseDown(new MouseEvent('mousedown', { clientX: 580, clientY: 320, button: 0 }));
 
@@ -207,6 +200,7 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     expect(sentMsgs[2].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_POSITION);
     expect(sentMsgs[2].data.getUint32(0, true)).toBe(960);
     expect(sentMsgs[2].data.getUint32(4, true)).toBe(540);
+    expect(main.inputs!.waiting_for_ack).toBe(7);
     expect(sentMsgs[3].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_PRESS);
     expect(sentMsgs[3].data.getUint8(0)).toBe(Constants.SPICE_MOUSE_BUTTON_LEFT);
     expect(sentMsgs[3].data.getUint16(1, true)).toBe(1);
@@ -221,7 +215,7 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     ctrl.dispose();
   });
 
-  it('SpiceMouseInputController accumulates relative deltas without loss in SPICE_MOUSE_MODE_SERVER', () => {
+  it('SpiceMouseInputController sends exact 10-byte SPICE_MSGC_INPUTS_MOUSE_MOTION and resets anchor on mouseout in Server mode', () => {
     const rafQueue: FrameRequestCallback[] = [];
     vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
       rafQueue.push(cb);
@@ -244,16 +238,20 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
       toJSON: () => ({}),
     });
 
-    const sentMsgs: Array<{ type: number; data: DataView }> = [];
+    const sentMsgs: Array<{ type: number; byteLength: number; data: DataView }> = [];
     const main: SpiceInputMainLike = {
       mouse_mode: Constants.SPICE_MOUSE_MODE_SERVER,
       buttons_state: 0,
       inputs: {
         state: 'ready',
-        waiting_for_ack: 8, // Full window initially
+        waiting_for_ack: 6, // Soft cap reached initially
         send_msg: (msg: unknown) => {
           const mini = msg as SpiceMiniData;
-          sentMsgs.push({ type: mini.type, data: new DataView(mini.data) });
+          sentMsgs.push({
+            type: mini.type,
+            byteLength: mini.data.byteLength,
+            data: new DataView(mini.data),
+          });
         },
       },
     };
@@ -263,18 +261,120 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 130, clientY: 115 })); // +30, +15
     ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 110, clientY: 140 })); // -20, +25 => total +10, +40
 
-    // Drain rAF while window full (held, not lost), then ACK arrives
     while (rafQueue.length > 0) rafQueue.shift()!(16);
     expect(sentMsgs).toHaveLength(0);
 
-    main.inputs!.waiting_for_ack = 4;
+    main.inputs!.waiting_for_ack = 2;
     ctrl.onMotionAck();
     expect(sentMsgs).toHaveLength(1);
     expect(sentMsgs[0].type).toBe(Constants.SPICE_MSGC_INPUTS_MOUSE_MOTION);
+    expect(sentMsgs[0].byteLength).toBe(10); // Exact spice.proto size: int32 dx + int32 dy + uint16 buttons
     expect(sentMsgs[0].data.getInt32(0, true)).toBe(10);
     expect(sentMsgs[0].data.getInt32(4, true)).toBe(40);
 
+    // Leaving and re-entering at opposite edge must NOT teleport cursor with a giant jump
+    ctrl.handleMouseOut();
+    ctrl.handleMouseMove(new MouseEvent('mousemove', { clientX: 700, clientY: 500 }));
+    while (rafQueue.length > 0) rafQueue.shift()!(32);
+    expect(sentMsgs).toHaveLength(1);
+
     ctrl.dispose();
+  });
+
+  it('negotiates LZ preferred compression, omits VP8 overlay cap, preserves visible cursor on FLAGS_NONE, and populates live diagnostics', () => {
+    const screen = document.createElement('div');
+    screen.id = 'spice-screen-diag';
+    document.body.append(screen);
+
+    const session = new EmbeddedSpiceSession({
+      wsUrl: 'ws://127.0.0.1:40010',
+      screenId: screen.id,
+      password: '',
+      isViewOnly: () => false,
+    });
+
+    const conn = (session as unknown as { conn: Record<string, unknown> }).conn as {
+      handle_mouse_mode: (current: number, supported: number) => void;
+      process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+      display?: {
+        ws: MockWebSocket;
+        state: string;
+        reply_link?: { error: number; common_caps: number[]; channel_caps: number[] };
+        process_inbound: (mb: ArrayBuffer, savedHeader?: unknown) => void;
+      };
+      cursor?: {
+        process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+      };
+    };
+
+    // Simulate Main mouse mode negotiation
+    conn.handle_mouse_mode(Constants.SPICE_MOUSE_MODE_CLIENT, 3);
+
+    // Dispatch CHANNELS_LIST with DISPLAY + INPUTS + CURSOR
+    const chanBuf = new ArrayBuffer(4 + 3 * 2);
+    const cdv = new DataView(chanBuf);
+    cdv.setUint32(0, 3, true);
+    cdv.setUint8(4, Constants.SPICE_CHANNEL_DISPLAY);
+    cdv.setUint8(5, 0);
+    cdv.setUint8(6, Constants.SPICE_CHANNEL_INPUTS);
+    cdv.setUint8(7, 0);
+    cdv.setUint8(8, Constants.SPICE_CHANNEL_CURSOR);
+    cdv.setUint8(9, 0);
+    conn.process_channel_message({ type: Constants.SPICE_MSG_MAIN_CHANNELS_LIST, data: chanBuf });
+
+    // Trigger Display ws 'open' and inspect sent SpiceLinkMess channel_caps
+    const dispWs = conn.display!.ws;
+    dispWs.emit('open', {});
+    expect(dispWs.sent).toHaveLength(1);
+    const linkDv = new DataView(dispWs.sent[0]);
+    // 16B SpiceLinkHeader + 18B SpiceLinkMess fixed fields + 4B common_caps[0] = offset 38 for channel_caps[0]
+    const dispCaps = linkDv.getUint32(38, true);
+    expect(dispCaps & (1 << Constants.SPICE_DISPLAY_CAP_PREF_COMPRESSION)).not.toBe(0);
+    expect(dispCaps & (1 << Constants.SPICE_DISPLAY_CAP_CODEC_MJPEG)).not.toBe(0);
+    // VP8 deliberately omitted so upstream display.js never injects a click-blocking <video> element
+    expect(dispCaps & (1 << Constants.SPICE_DISPLAY_CAP_CODEC_VP8)).toBe(0);
+
+    // Complete ticket auth reply with server advertising SPICE_DISPLAY_CAP_PREF_COMPRESSION
+    conn.display!.state = 'ticket';
+    conn.display!.reply_link = {
+      error: 0,
+      common_caps: [0],
+      channel_caps: [1 << Constants.SPICE_DISPLAY_CAP_PREF_COMPRESSION],
+    };
+    const authOk = new ArrayBuffer(4);
+    new DataView(authOk).setUint32(0, 0, true); // SPICE_LINK_ERR_OK
+    conn.display!.process_inbound(authOk);
+
+    // Expect Display sent: [0] LinkHdr, [1] SPICE_MSGC_DISPLAY_INIT (101), [2] SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION (103, LZ=6)
+    expect(dispWs.sent).toHaveLength(3);
+    const initDv = new DataView(dispWs.sent[1]);
+    expect(initDv.getUint16(0, true)).toBe(101);
+    const prefDv = new DataView(dispWs.sent[2]);
+    expect(prefDv.getUint16(0, true)).toBe(103);
+    expect(prefDv.getUint32(2, true)).toBe(1);
+    expect(prefDv.getUint8(6)).toBe(6); // SPICE_IMAGE_COMPRESSION_LZ
+
+    // Cursor visibility protection: visible=1 + FLAGS_NONE must keep cursor 'default' (NOT 'none')
+    const curVisibleNone = new ArrayBuffer(7);
+    const cvdv = new DataView(curVisibleNone);
+    cvdv.setUint16(0, 0, true); // x
+    cvdv.setUint16(2, 0, true); // y
+    cvdv.setUint8(4, 1); // visible = 1
+    cvdv.setUint16(5, Constants.SPICE_CURSOR_FLAGS_NONE, true);
+    conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_SET, data: curVisibleNone });
+    expect(screen.style.cursor).toBe('default');
+
+    // visible=0 hides cursor cleanly
+    cvdv.setUint8(4, 0);
+    conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_SET, data: curVisibleNone });
+    expect(screen.style.cursor).toBe('none');
+
+    const diag = session.getDiagnostics();
+    expect(diag.mouseMode).toBe('client');
+    expect(diag.preferredCompression).toBe('LZ');
+    expect(diag.displayState).toBe('ready');
+
+    session.stop();
   });
 
   it('isolates multi-tab SPICE canvases, uses GPU drawImage for COPY_BITS without getImageData, preserves cursor vs playback, and sends Ctrl+Alt+Del cleanly', () => {
@@ -325,7 +425,7 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
         [Constants.SPICE_CHANNEL_INPUTS, 0],
         [Constants.SPICE_CHANNEL_CURSOR, 0],
         [Constants.SPICE_CHANNEL_PLAYBACK, 0],
-        [9, 0], // USBREDIR (unimplemented — must be skipped cleanly)
+        [9, 0],
       ];
       pairs.forEach(([type, id], idx) => {
         dv.setUint8(4 + idx * 2, type);
@@ -343,7 +443,6 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
       data: buildChannelsList(),
     });
 
-    // Upstream bug regression: PLAYBACK must NOT overwrite CURSOR
     expect(conn1.cursor).toBeDefined();
     expect(conn1.playback).toBeDefined();
     expect(conn1.cursor).not.toBe(conn1.playback);
@@ -351,7 +450,7 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     const buildSurfaceCreate = (w: number, h: number) => {
       const buf = new ArrayBuffer(20);
       const dv = new DataView(buf);
-      dv.setUint32(0, 0, true); // surface_id = 0
+      dv.setUint32(0, 0, true);
       dv.setUint32(4, w, true);
       dv.setUint32(8, h, true);
       dv.setUint32(12, Constants.SPICE_SURFACE_FMT_32_xRGB, true);
@@ -377,7 +476,6 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     expect(resize1).toHaveBeenCalledWith(1280, 720, c1);
     expect(resize2).toHaveBeenCalledWith(1024, 768, c2);
 
-    // Verify GPU COPY_BITS calls drawImage directly without synchronous getImageData readback
     const drawImageSpy = vi.fn();
     const getImageDataSpy = vi.fn();
     conn1.display!.surfaces![0].canvas.context = {
@@ -387,17 +485,16 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
       restore: vi.fn(),
     } as unknown as CanvasRenderingContext2D;
 
-    // Build SpiceMsgDisplayCopyBits: surface_id(4) + box(top,left,bottom,right:16) + clip(type=0:1) + src_pos(x,y:8)
     const copyBuf = new ArrayBuffer(29);
     const cdv = new DataView(copyBuf);
-    cdv.setUint32(0, 0, true); // surface_id
-    cdv.setUint32(4, 40, true); // top
-    cdv.setUint32(8, 20, true); // left
-    cdv.setUint32(12, 240, true); // bottom (h=200)
-    cdv.setUint32(16, 320, true); // right (w=300)
+    cdv.setUint32(0, 0, true);
+    cdv.setUint32(4, 40, true);
+    cdv.setUint32(8, 20, true);
+    cdv.setUint32(12, 240, true);
+    cdv.setUint32(16, 320, true);
     cdv.setUint8(20, Constants.SPICE_CLIP_TYPE_NONE);
-    cdv.setUint32(21, 10, true); // src_pos.x
-    cdv.setUint32(25, 15, true); // src_pos.y
+    cdv.setUint32(21, 10, true);
+    cdv.setUint32(25, 15, true);
 
     expect(
       conn1.display!.process_channel_message({
@@ -407,20 +504,18 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     ).toBe(true);
     expect(getImageDataSpy).not.toHaveBeenCalled();
     expect(drawImageSpy).toHaveBeenCalledWith(c1, 10, 15, 300, 200, 20, 40, 300, 200);
+    expect(s1.getDiagnostics().framesCopyBits).toBe(1);
 
-    // Send Ctrl+Alt+Del cleanly
     conn1.inputs!.state = 'ready';
     const beforeSent = conn1.inputs!.ws.sent.length;
     expect(s1.sendCtrlAltDel()).toBe(true);
     expect(conn1.inputs!.ws.sent.length).toBe(beforeSent + 6);
 
-    // View-only mode must block key forwarding
     viewOnly1 = true;
     const beforeKey = conn1.inputs!.ws.sent.length;
     c1!.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 65, bubbles: true }));
     expect(conn1.inputs!.ws.sent.length).toBe(beforeKey);
 
-    // Stopping session 1 must NOT delete session 2's surface canvas
     s1.stop();
     expect(screen1.querySelector('canvas')).toBeNull();
     expect(screen2.querySelector('canvas')).toBe(c2);

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  Activity,
   AlertTriangle,
   Bot,
   Camera,
@@ -20,13 +21,14 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  X,
 } from 'lucide-react';
 import { AiAttachment, AiConfig, AiSuggestion, Session } from '../types';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
-import { EmbeddedSpiceSession } from '../utils/spiceClient';
+import { EmbeddedSpiceSession, SpiceDiagnosticsSnapshot } from '../utils/spiceClient';
 
 interface SpiceEmbeddedViewProps {
   session: Session;
@@ -116,8 +118,10 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   const [webGatewayInput, setWebGatewayInput] = useState<string>(session.webGatewayUrl || '');
   const [activeWebUrl, setActiveWebUrl] = useState<string>(session.webGatewayUrl || '');
 
-  // Toast & AI troubleshooting state
+  // Toast, live diagnostics & AI troubleshooting state
   const [toast, setToast] = useState<string | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
+  const [diagSnapshot, setDiagSnapshot] = useState<SpiceDiagnosticsSnapshot | null>(null);
   const [aiDiagnosing, setAiDiagnosing] = useState<boolean>(false);
   const [aiAdvice, setAiAdvice] = useState<AiSuggestion | null>(null);
 
@@ -431,6 +435,24 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
       );
     };
   }, [session.id, session.connectNonce, runtimeMode, activeWebUrl]);
+
+  // Poll live SPICE diagnostics only when user toggles the diagnostics HUD open
+  useEffect(() => {
+    if (!showDiagnostics || runtimeMode !== 'embedded') {
+      setDiagSnapshot(null);
+      return;
+    }
+    const sample = () => {
+      if (spiceRef.current) {
+        setDiagSnapshot(spiceRef.current.getDiagnostics());
+      } else {
+        setDiagSnapshot(null);
+      }
+    };
+    sample();
+    const timer = window.setInterval(sample, 400);
+    return () => window.clearInterval(timer);
+  }, [showDiagnostics, runtimeMode, spiceState]);
 
   // Poll external client process liveness when popped out
   useEffect(() => {
@@ -783,6 +805,19 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
             <>
               <button
                 type="button"
+                onClick={() => setShowDiagnostics((v) => !v)}
+                className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer transition-colors whitespace-nowrap ${
+                  showDiagnostics
+                    ? 'bg-sky-500/20 border-sky-500/50 text-sky-300'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                }`}
+                title={t('spice_diag_toggle_tip')}
+              >
+                <Activity className="w-3 h-3" />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setViewOnly((v) => !v)}
                 className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer transition-colors whitespace-nowrap ${
                   viewOnly
@@ -964,6 +999,83 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
                   : undefined
               }
             />
+          </div>
+        )}
+
+        {/* Toggleable Live SPICE Protocol Diagnostics HUD */}
+        {runtimeMode === 'embedded' && showDiagnostics && diagSnapshot && (
+          <div className="absolute top-3 right-3 z-40 w-80 max-w-[calc(100%-1.5rem)] rounded-xl bg-[#0a0f1c]/92 backdrop-blur-md border border-slate-700/80 shadow-2xl p-3 text-[11px] text-slate-200 space-y-2 select-text">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800/90">
+              <div className="flex items-center gap-1.5 font-semibold text-sky-300">
+                <Activity className="w-3.5 h-3.5 shrink-0" />
+                <span>{t('spice_diag_title')}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDiagnostics(false)}
+                className="p-0.5 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
+                title={t('close')}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-mono text-[10.5px]">
+              <span className="text-slate-400">{t('spice_diag_channels')}</span>
+              <span className="text-right text-slate-200 truncate">
+                M:{diagSnapshot.mainState} · D:{diagSnapshot.displayState} · I:{diagSnapshot.inputsState} · C:{diagSnapshot.cursorState}
+              </span>
+
+              <span className="text-slate-400">{t('spice_diag_mouse_mode')}</span>
+              <span
+                className={`text-right font-semibold ${
+                  diagSnapshot.mouseMode === 'client'
+                    ? 'text-emerald-300'
+                    : diagSnapshot.mouseMode === 'server'
+                    ? 'text-amber-300'
+                    : 'text-slate-400'
+                }`}
+              >
+                {diagSnapshot.mouseMode === 'client'
+                  ? t('spice_diag_mouse_client')
+                  : diagSnapshot.mouseMode === 'server'
+                  ? t('spice_diag_mouse_server')
+                  : t('spice_diag_mouse_unknown')}
+              </span>
+
+              <span className="text-slate-400">{t('spice_diag_input_tx')}</span>
+              <span className="text-right text-slate-200">
+                mv:{diagSnapshot.mouseMoveTx} · ack:{diagSnapshot.mouseAckRx} · q:{diagSnapshot.mouseInFlight} · clk:{diagSnapshot.mouseClickTx} · key:{diagSnapshot.keyTx}
+              </span>
+
+              <span className="text-slate-400">{t('spice_diag_last_pos')}</span>
+              <span className="text-right text-slate-300">
+                {diagSnapshot.lastMouseX !== null && diagSnapshot.lastMouseY !== null
+                  ? `(${diagSnapshot.lastMouseX}, ${diagSnapshot.lastMouseY})`
+                  : '—'}
+              </span>
+
+              <span className="text-slate-400">{t('spice_diag_display_codec')}</span>
+              <span className="text-right text-slate-200">
+                [{diagSnapshot.preferredCompression}] {diagSnapshot.fps}fps · LZ:{diagSnapshot.framesLz} QUIC:{diagSnapshot.framesQuic} JPG:{diagSnapshot.framesJpeg + diagSnapshot.framesMjpeg} CP:{diagSnapshot.framesCopyBits}
+              </span>
+
+              <span className="text-slate-400">{t('spice_diag_decode_time')}</span>
+              <span className="text-right text-slate-200">
+                last {diagSnapshot.lastDecodeMs.toFixed(1)}ms · avg {diagSnapshot.avgDecodeMs.toFixed(1)}ms
+              </span>
+            </div>
+
+            {diagSnapshot.mouseMode === 'server' && (
+              <div className="p-2 rounded-lg bg-amber-950/40 border border-amber-500/35 text-[10.5px] text-amber-200 leading-relaxed">
+                {t('spice_diag_mouse_server_hint')}
+              </div>
+            )}
+
+            {(diagSnapshot.inputsError || diagSnapshot.lastWarning) && (
+              <div className="p-2 rounded-lg bg-rose-950/40 border border-rose-500/35 text-[10.5px] font-mono text-rose-200 break-all">
+                {t('spice_diag_warning')}: {diagSnapshot.inputsError || diagSnapshot.lastWarning}
+              </div>
+            )}
           </div>
         )}
 
