@@ -2189,3 +2189,98 @@ fn top_anchored_decstbm_preserves_apt_scrollback_and_collapses_pinned_bar_blank_
     assert_eq!(finished.len(), 11, "all 11 non-empty apt lines must survive cleanup: {:?}", finished);
     assert!(!finished.iter().any(|l| l.starts_with("Progress:")));
 }
+
+#[test]
+fn conpty_decstbm_cursor_home_blink_never_promotes_streaming_command_to_tui() {
+    // Reproduces the exact Windows ConPTY VT stream captured when a remote Linux command
+    // (apt `DPkg::Progress-Fancy` or a DECSTBM pinned-status-bar loop) sets/resets scroll
+    // margins via `CSI 1;<rows-1>r` / `CSI 1;<rows>r`: ConPTY swallows `CSI r` and flushes
+    // a no-draw cursor-home blink `\x1b[?25l\x1b[H\x1b[?25h`.
+    let mut vt = VtGrid::new(90, 12);
+    vt.feed("prior-1\r\nprior-2\r\nprior-3\r\nprior-4\r\n__AITM_deadbeef_C_1__\r\n");
+    vt.clear_pending_home_draw();
+    let output_start = vt.abs_cursor_row();
+    assert_eq!(output_start, 5);
+
+    let cmd = "bash -c 'rows=$(tput lines); printf \"\\033[1;$((rows-1))r\"'";
+
+    // Chunk 2 (split packet): ConPTY flushes pure cursor-home blink with ZERO drawn text
+    let r_home = vt.feed("\x1b[?25l\x1b[H\x1b[?25h");
+    assert!(r_home.tui_signals.min_repositioned_abs_row.is_none());
+    assert!(!r_home.tui_signals.hidden_cursor_home_draw);
+    assert!(
+        !should_promote_primary_tui(&r_home.tui_signals, cmd, output_start),
+        "no-draw ConPTY cursor-home blink must never falsely promote into NativeCanvas"
+    );
+
+    // Chunk 3 (first log line on row 11) + Chunk 4 (pinned status line on row 12)
+    let r_line1 = vt.feed(
+        "\x1b[?25l\x1b[?25l\x1b[11;1H\x1b[?25h\r\n\n\x1b[11;1HSetting up demo-service-001 (1.0.1) ...                                                   \r\n\x1b[11;1H\x1b[?25h",
+    );
+    assert!(!should_promote_primary_tui(&r_line1.tui_signals, cmd, output_start));
+
+    let r_status1 = vt.feed(
+        "\x1b[?25l\r\n\n\x1b[11;1H                                                                                          \x1b[30m\x1b[42m\r\n Status:   1 / 18 packages processed \x1b[m  elapsed=0s\x1b[K\x1b[11;1H\x1b[?25h",
+    );
+    assert!(!should_promote_primary_tui(&r_status1.tui_signals, cmd, output_start));
+
+    // Coalesced case: `\x1b[?25l\x1b[H\x1b[?25h` followed in the SAME read chunk by `\x1b[11;1H` draw
+    let r_coalesced = vt.feed(
+        "\x1b[?25l\x1b[H\x1b[?25h\x1b[?25l\r\n\n\x1b[11;1HSetting up demo-service-002 (1.0.2) ...                                                   \x1b[30m\x1b[42m\r\n Status:   2 / 18 packages processed \x1b[m  elapsed=0s\x1b[K\x1b[11;1H\x1b[?25h",
+    );
+    assert!(
+        !should_promote_primary_tui(&r_coalesced.tui_signals, cmd, output_start),
+        "coalesced no-draw cursor-home + row-11 draw must record row 11, not row 0"
+    );
+
+    // Short-run exit trap: `\x1b[1;12r` -> `\x1b[?25l\x1b[H\x1b[?25h` then `\x1b[12;1H\x1b[K`
+    let r_exit_home = vt.feed("\x1b[?25l\x1b[H\x1b[?25h");
+    assert!(r_exit_home.tui_signals.min_repositioned_abs_row.is_none());
+    assert!(!should_promote_primary_tui(&r_exit_home.tui_signals, cmd, output_start));
+    let r_exit_clear = vt.feed("\x1b[?25l\x1b[12;1H\x1b[K\x1b[?25h");
+    assert!(r_exit_clear.tui_signals.min_repositioned_abs_row.is_none());
+    assert!(!should_promote_primary_tui(&r_exit_clear.tui_signals, cmd, output_start));
+
+    // Real apt DPkg::Progress-Fancy on a half-empty ConPTY screen (output_start = 2)
+    let mut vt_apt = VtGrid::new(90, 12);
+    vt_apt.feed("welcome-1\r\n__AITM_deadbeef_C_1__\r\n");
+    vt_apt.clear_pending_home_draw();
+    let apt_start = vt_apt.abs_cursor_row();
+    assert_eq!(apt_start, 2);
+    for chunk in [
+        "\x1b[?25l\x1b[H\x1b[?25h",
+        "\x1b[?25l\x1b[3;1H\x1b[?25h",
+        "Preparing to unpack .../pkg-1.deb ...\r\n",
+        "\x1b[?25l\x1b[30m\x1b[42m\x1b[12;1HProgress: [  5%]\x1b[m [####....]\x1b[4;1H\x1b[?25h",
+        "\x1b[?25l\x1b[H\x1b[?25h",
+        "\x1b[?25l\x1b[12;1H\x1b[K\x1b[11;1H\x1b[?25h",
+    ] {
+        let res = vt_apt.feed(chunk);
+        assert!(
+            !should_promote_primary_tui(&res.tui_signals, "apt install -y demo", apt_start),
+            "apt DECSTBM chunk {:?} must stay in Block Stream",
+            chunk
+        );
+    }
+
+    // Split-chunk real primary-buffer TUI (`\x1b[?25l\x1b[1;1H` followed by `top - ...` while
+    // cursor stays hidden) MUST still promote cleanly, whereas visible-cursor exit positioning
+    // (`\x1b[?25h\x1b[10;1H\r\n` followed by `claude --resume`) MUST NOT leak into chunk 2.
+    let mut vt_split_top = VtGrid::new(90, 12);
+    vt_split_top.feed("r0\r\nr1\r\nr2\r\nr3\r\nr4\r\n");
+    let top_start = vt_split_top.abs_cursor_row();
+    let r_top_1 = vt_split_top.feed("\x1b[?25l\x1b[1;1H");
+    assert!(r_top_1.tui_signals.min_repositioned_abs_row.is_none());
+    let r_top_2 = vt_split_top.feed("top - 19:00:00 up 1 day");
+    assert!(r_top_2.tui_signals.hidden_cursor_home_draw);
+    assert_eq!(r_top_2.tui_signals.min_repositioned_abs_row, Some(0));
+    assert!(should_promote_primary_tui(&r_top_2.tui_signals, "top", top_start));
+
+    let mut vt_claude_exit = VtGrid::new(90, 12);
+    vt_claude_exit.feed("\x1b[?25h\x1b[10;1H\r\n");
+    let r_resume = vt_claude_exit.feed("claude --resume abc123\r\n");
+    assert!(
+        r_resume.tui_signals.min_repositioned_abs_row.is_none(),
+        "visible-cursor exit reposition must not bleed into next chunk's resume hint"
+    );
+}

@@ -831,6 +831,7 @@ impl UnifiedPtyManager {
                                                 rt.alt_screen_buf.clear();
                                                 rt.alt_screen_seq = 0;
                                                 rt.vt.clear_below_cursor();
+                                                rt.vt.clear_pending_home_draw();
                                                 if rt.pending_pty_resize.is_some() {
                                                     flush_pending_resize = true;
                                                 }
@@ -990,6 +991,7 @@ impl UnifiedPtyManager {
                                                 rt.last_marker_scan_row = l.end_abs_row + 1;
                                                 rt.cmd_raw_since_start.clear();
                                                 if !split_c_in_chunk {
+                                                    rt.vt.clear_pending_home_draw();
                                                     rt.active_cmd.cmd_start_vp_row = rt.vt.cursor_row;
                                                     rt.active_cmd.cmd_start_vp_col = rt.vt.cursor_col;
                                                 }
@@ -1027,6 +1029,7 @@ impl UnifiedPtyManager {
                                                 rt.alt_screen_buf.clear();
                                                 rt.alt_screen_seq = 0;
                                                 rt.vt.clear_below_cursor();
+                                                rt.vt.clear_pending_home_draw();
                                                 if rt.pending_pty_resize.is_some() {
                                                     flush_pending_resize = true;
                                                 }
@@ -1203,6 +1206,7 @@ impl UnifiedPtyManager {
                                                 // Clear any leftover primary-buffer cells at/below the idle prompt cursor
                                                 // so subsequent `\r` progress bars without `CSI K` never merge with stale text.
                                                 rt.vt.clear_below_cursor();
+                                                rt.vt.clear_pending_home_draw();
                                                 if !was_silent {
                                                     state_event = Some(rt.state_snapshot(&sid_reader));
                                                 }

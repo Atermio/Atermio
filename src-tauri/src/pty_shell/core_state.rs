@@ -732,6 +732,7 @@ impl SessionRuntime {
                         self.active_cmd.waiting_for_input = false;
                         self.cmd_raw_since_start.clear();
                         if !split_c_in_chunk {
+                            self.vt.clear_pending_home_draw();
                             self.active_cmd.cmd_start_vp_row = self.vt.cursor_row;
                             self.active_cmd.cmd_start_vp_col = self.vt.cursor_col;
                         }
@@ -930,6 +931,7 @@ impl SessionRuntime {
         });
         self.active_cmd.phase = ActiveCmdPhase::Idle;
         self.vt.saw_win32_input_mode = false;
+        self.vt.clear_pending_home_draw();
         let async_floor = (d_logical_start_abs_row + 1).max(self.vt.abs_cursor_row());
         self.idle_async_start_abs_row = async_floor;
         self.idle_async_committed_end_row = async_floor;

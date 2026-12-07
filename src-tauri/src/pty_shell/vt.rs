@@ -542,8 +542,10 @@ pub struct VtTuiSignals {
     /// non-space text drawn on viewport row 0 — catches Windows ConPTY `top`/`claude` even on a
     /// brand-new tab (`output_start_abs_row <= 2`) where ConPTY strips `?1h` and omits `CSI 2J`.
     pub hidden_cursor_home_draw: bool,
-    /// Lowest absolute VT row touched by explicit cursor positioning (`CSI H` / `CSI f`) or
-    /// hidden-cursor upward movement (`CSI A`).
+    /// Lowest absolute VT row that received non-space text after explicit cursor positioning
+    /// (`CSI H` / `CSI f`) or hidden-cursor upward movement (`CSI A`). Pure cursor moves that
+    /// never paint text (such as Windows ConPTY emitting `\x1b[?25l\x1b[H\x1b[?25h` when a
+    /// streaming command sets or resets a DECSTBM scroll region via `CSI r`) are NOT recorded.
     pub min_repositioned_abs_row: Option<usize>,
     /// Terminal Device Status Report cursor-position query (`CSI 6n`)
     pub dsr_cursor_pos_requested: bool,
@@ -603,8 +605,11 @@ pub struct VtGrid {
     pub in_alt_screen: bool,
     pub ignore_alt_mode: bool,
     pub cursor_hidden: bool,
-    /// Transient per-feed flag set when `CSI H`/`CSI f` moved to viewport row 0 while `cursor_hidden`
+    /// Transient flag set when `CSI H`/`CSI f` moved to viewport row 0 while `cursor_hidden`
     pending_home_draw_check: bool,
+    /// Transient flag set when `CSI H`/`CSI f` (or hidden-cursor `CSI A`) moved the cursor,
+    /// deferring `min_repositioned_abs_row` until non-space text is actually drawn.
+    pending_reposition_draw: bool,
 }
 
 impl VtGrid {
@@ -647,6 +652,7 @@ impl VtGrid {
             ignore_alt_mode: false,
             cursor_hidden: false,
             pending_home_draw_check: false,
+            pending_reposition_draw: false,
         }
     }
 
@@ -704,10 +710,11 @@ impl VtGrid {
         }
     }
 
-    /// Resets any pending row-0 home-draw probe across a `C` protocol marker boundary
-    /// so pre-command ConPTY echo positioning never bleeds into the running command's signals.
+    /// Resets any pending row-0 home-draw and cursor-reposition probes across a `C`/`D` protocol
+    /// marker boundary so pre-command ConPTY echo positioning never bleeds into the next command.
     pub fn clear_pending_home_draw(&mut self) {
         self.pending_home_draw_check = false;
+        self.pending_reposition_draw = false;
     }
 
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
@@ -757,6 +764,8 @@ impl VtGrid {
         self.cursor_row = self.cursor_row.min(nr - 1);
         self.cursor_col = self.cursor_col.min(nc - 1);
         self.pending_wrap = false;
+        self.pending_home_draw_check = false;
+        self.pending_reposition_draw = false;
     }
 
     fn push_scrollback(&mut self, row: VtRow) {
@@ -1048,13 +1057,7 @@ impl VtGrid {
                 self.cursor_row = target_row;
                 self.cursor_col = target_col;
                 self.pending_wrap = false;
-                let after_abs = self.abs_cursor_row();
-                result.tui_signals.min_repositioned_abs_row = Some(
-                    result
-                        .tui_signals
-                        .min_repositioned_abs_row
-                        .map_or(after_abs, |prev| prev.min(after_abs)),
-                );
+                self.pending_reposition_draw = true;
                 if self.cursor_hidden && target_row == 0 {
                     self.pending_home_draw_check = true;
                 } else {
@@ -1068,12 +1071,7 @@ impl VtGrid {
                 self.pending_wrap = false;
                 let after_abs = self.abs_cursor_row();
                 if self.cursor_hidden && after_abs < before_abs {
-                    result.tui_signals.min_repositioned_abs_row = Some(
-                        result
-                            .tui_signals
-                            .min_repositioned_abs_row
-                            .map_or(after_abs, |prev| prev.min(after_abs)),
-                    );
+                    self.pending_reposition_draw = true;
                 }
             }
             'B' | 'e' => {
@@ -1307,6 +1305,8 @@ impl VtGrid {
                 self.cursor_row = 0;
                 self.cursor_col = 0;
                 self.pending_wrap = false;
+                self.pending_home_draw_check = false;
+                self.pending_reposition_draw = false;
             }
             's' => {
                 self.saved_row = self.cursor_row;
@@ -1320,6 +1320,8 @@ impl VtGrid {
                 self.style = self.saved_style;
                 self.current_sgr = self.saved_sgr.clone();
                 self.pending_wrap = false;
+                self.pending_home_draw_check = false;
+                self.pending_reposition_draw = false;
             }
             _ => {}
         }
@@ -1479,7 +1481,10 @@ impl VtGrid {
 
     /// Feeds a UTF-8 PTY stream chunk through the VT100 grid & escape parser.
     pub fn feed(&mut self, chunk: &str) -> VtFeedResult {
-        self.pending_home_draw_check = false;
+        if !self.cursor_hidden {
+            self.pending_home_draw_check = false;
+            self.pending_reposition_draw = false;
+        }
         let mut result = VtFeedResult {
             alt_screen_transitions: Vec::new(),
             osc_signals: Vec::new(),
@@ -1615,6 +1620,8 @@ impl VtGrid {
                         self.style = self.saved_style;
                         self.current_sgr = self.saved_sgr.clone();
                         self.pending_wrap = false;
+                        self.pending_home_draw_check = false;
+                        self.pending_reposition_draw = false;
                     }
                     i += 2;
                     continue;
@@ -1638,6 +1645,8 @@ impl VtGrid {
                     self.cursor_col = 0;
                     self.pending_wrap = false;
                     self.cursor_hidden = false;
+                    self.pending_home_draw_check = false;
+                    self.pending_reposition_draw = false;
                     self.current_sgr.clear();
                     self.style = VtStyle::default();
                     self.saved_style = VtStyle::default();
@@ -1697,6 +1706,15 @@ impl VtGrid {
                             self.pending_home_draw_check = false;
                         }
                         let abs_r = self.abs_cursor_row();
+                        if self.pending_reposition_draw {
+                            result.tui_signals.min_repositioned_abs_row = Some(
+                                result
+                                    .tui_signals
+                                    .min_repositioned_abs_row
+                                    .map_or(abs_r, |prev| prev.min(abs_r)),
+                            );
+                            self.pending_reposition_draw = false;
+                        }
                         result.dirty_row_range = Some(match result.dirty_row_range {
                             Some((lo, hi)) => (lo.min(abs_r), hi.max(abs_r)),
                             None => (abs_r, abs_r),
