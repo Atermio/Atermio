@@ -83,6 +83,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "vt100",
  "zip",
  "zune-jpeg",
 ]

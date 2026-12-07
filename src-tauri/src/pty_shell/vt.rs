@@ -654,6 +654,14 @@ impl VtGrid {
         self.dropped_scrollback + self.scrollback.length_compat() + self.cursor_row
     }
 
+    #[cfg(test)]
+    pub(super) fn viewport_plain_rows(&self) -> Vec<String> {
+        self.screen
+            .iter()
+            .map(|r| row_to_string(r, false, true))
+            .collect()
+    }
+
     /// Returns the highest absolute row index currently containing any non-blank cell
     /// (or the current cursor row, whichever is greater).
     pub fn max_populated_abs_row(&self) -> usize {
