@@ -1219,6 +1219,7 @@ impl Drop for ManagedExternalSession {
 
 struct ActiveWsBridge {
     alive: Arc<AtomicBool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     _tunnel: Option<Arc<Mutex<SshPortTunnel>>>,
 }
@@ -1270,6 +1271,7 @@ impl GraphicalSessionManager {
             let mut ws = self.ws_bridges.lock().unwrap_or_else(|e| e.into_inner());
             for (_, bridge) in ws.drain() {
                 bridge.alive.store(false, Ordering::SeqCst);
+                let _ = bridge.shutdown_tx.send(true);
                 bridge.task.abort();
             }
         }
@@ -1279,6 +1281,7 @@ impl GraphicalSessionManager {
         let mut guard = self.ws_bridges.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = guard.remove(session_id) {
             b.alive.store(false, Ordering::SeqCst);
+            let _ = b.shutdown_tx.send(true);
             b.task.abort();
         }
     }
@@ -3826,6 +3829,7 @@ async fn relay_ws_to_tcp_client(
     target_host: String,
     target_port: u16,
     http_proxy: Option<String>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     // 1. Read HTTP Upgrade headers from browser WebSocket client
     let mut req_buf = Vec::with_capacity(1024);
@@ -3860,47 +3864,68 @@ async fn relay_ws_to_tcp_client(
     let key = ws_key.ok_or_else(|| "Missing Sec-WebSocket-Key header".to_string())?;
     let accept = compute_ws_accept_key(&key);
 
-    // 2. Connect upstream TCP (direct or via HTTP CONNECT proxy)
-    let upstream = if let Some(px) = http_proxy.filter(|s| !s.trim().is_empty()) {
-        let clean = px
-            .trim()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .trim_end_matches('/');
-        let addr = if clean.contains(':') {
-            clean.to_string()
-        } else {
-            format!("{}:3128", clean)
-        };
-        let mut s = tokio::net::TcpStream::connect(&addr)
+    // 2. Connect upstream TCP (direct or via HTTP CONNECT proxy) with bounded timeout
+    let upstream_res: Result<tokio::net::TcpStream, String> = async {
+        if let Some(px) = http_proxy.filter(|s| !s.trim().is_empty()) {
+            let clean = px
+                .trim()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .trim_end_matches('/');
+            let addr = if clean.contains(':') {
+                clean.to_string()
+            } else {
+                format!("{}:3128", clean)
+            };
+            let mut s = tokio::time::timeout(
+                Duration::from_secs(8),
+                tokio::net::TcpStream::connect(&addr),
+            )
             .await
+            .map_err(|_| format!("Proxy connect timed out: {}", addr))?
             .map_err(|e| format!("Proxy connect failed: {}", e))?;
-        let connect_cmd = format!(
-            "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
-            target_host, target_port, target_host, target_port
-        );
-        s.write_all(connect_cmd.as_bytes())
-            .await
-            .map_err(|e| format!("Proxy write failed: {}", e))?;
-        let mut pr = Vec::with_capacity(256);
-        while pr.len() < 4096 {
-            let n = s.read(&mut byte).await.unwrap_or(0);
-            if n == 0 {
-                break;
+            let connect_cmd = format!(
+                "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
+                target_host, target_port, target_host, target_port
+            );
+            s.write_all(connect_cmd.as_bytes())
+                .await
+                .map_err(|e| format!("Proxy write failed: {}", e))?;
+            let mut pr = Vec::with_capacity(256);
+            while pr.len() < 4096 {
+                let n = s.read(&mut byte).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                pr.push(byte[0]);
+                if pr.ends_with(b"\r\n\r\n") {
+                    break;
+                }
             }
-            pr.push(byte[0]);
-            if pr.ends_with(b"\r\n\r\n") {
-                break;
+            if !String::from_utf8_lossy(&pr).contains(" 200 ") {
+                return Err("Proxy rejected CONNECT".to_string());
             }
-        }
-        if !String::from_utf8_lossy(&pr).contains(" 200 ") {
-            return Err("Proxy rejected CONNECT".to_string());
-        }
-        s
-    } else {
-        tokio::net::TcpStream::connect(format!("{}:{}", target_host, target_port))
+            Ok(s)
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                tokio::net::TcpStream::connect(format!("{}:{}", target_host, target_port)),
+            )
             .await
-            .map_err(|e| format!("Upstream connect failed: {}", e))?
+            .map_err(|_| format!("Upstream connect timed out: {}:{}", target_host, target_port))?
+            .map_err(|e| format!("Upstream connect failed: {}", e))
+        }
+    }
+    .await;
+
+    let upstream = match upstream_res {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = ws_stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                .await;
+            return Err(err);
+        }
     };
 
     let _ = upstream.set_nodelay(true);
@@ -3923,7 +3948,7 @@ async fn relay_ws_to_tcp_client(
     let (mut ws_rd, mut ws_wr) = ws_stream.into_split();
     let (mut tcp_rd, mut tcp_wr) = upstream.into_split();
 
-    let ws_to_tcp = tokio::spawn(async move {
+    let mut ws_to_tcp = tokio::spawn(async move {
         let mut hdr = [0u8; 2];
         while ws_rd.read_exact(&mut hdr).await.is_ok() {
             let opcode = hdr[0] & 0x0F;
@@ -3966,7 +3991,7 @@ async fn relay_ws_to_tcp_client(
         }
     });
 
-    let tcp_to_ws = tokio::spawn(async move {
+    let mut tcp_to_ws = tokio::spawn(async move {
         let mut buf = [0u8; 16384];
         while let Ok(n) = tcp_rd.read(&mut buf).await {
             if n == 0 {
@@ -3988,8 +4013,12 @@ async fn relay_ws_to_tcp_client(
     });
 
     let _ = tokio::select! {
-        _ = ws_to_tcp => {},
-        _ = tcp_to_ws => {},
+        _ = &mut ws_to_tcp => { tcp_to_ws.abort(); },
+        _ = &mut tcp_to_ws => { ws_to_tcp.abort(); },
+        _ = shutdown_rx.changed() => {
+            ws_to_tcp.abort();
+            tcp_to_ws.abort();
+        },
     };
     Ok(())
 }
@@ -4038,14 +4067,16 @@ pub async fn start_ws_tcp_bridge(
     let ws_url = format!("ws://127.0.0.1:{}", local_port);
     let alive = Arc::new(AtomicBool::new(true));
     let alive_worker = Arc::clone(&alive);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let task = tokio::spawn(async move {
         while alive_worker.load(Ordering::SeqCst) {
             if let Ok((sock, _)) = listener.accept().await {
                 let th = upstream_host.clone();
                 let prx = effective_proxy.clone();
+                let rx = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    let _ = relay_ws_to_tcp_client(sock, th, upstream_port, prx).await;
+                    let _ = relay_ws_to_tcp_client(sock, th, upstream_port, prx, rx).await;
                 });
             } else {
                 break;
@@ -4061,6 +4092,7 @@ pub async fn start_ws_tcp_bridge(
             session_id,
             ActiveWsBridge {
                 alive,
+                shutdown_tx,
                 task,
                 _tunnel: tunnel_holder,
             },
@@ -4153,5 +4185,76 @@ mod tests {
         assert_eq!(extract_jump_hostname("10.0.2.200:2222"), "10.0.2.200");
         assert_eq!(extract_jump_hostname("10.0.2.200"), "10.0.2.200");
         assert_eq!(extract_jump_hostname("admin@[::1]:22"), "::1");
+    }
+
+    #[tokio::test]
+    async fn test_ws_tcp_bridge_relays_spice_binary_and_shuts_down_cleanly() {
+        // 1. Mock SPICE upstream TCP server that verifies incoming "REDQ" magic and replies "REDQ\x02\x00\x00\x00"
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream_listener.accept().await {
+                let mut hdr = [0u8; 4];
+                if sock.read_exact(&mut hdr).await.is_ok() && &hdr == b"REDQ" {
+                    let _ = sock.write_all(b"REDQ\x02\x00\x00\x00").await;
+                    // Hold connection open until bridge shuts it down
+                    let mut sink = [0u8; 16];
+                    let _ = sock.read(&mut sink).await;
+                }
+            }
+        });
+
+        // 2. Local WS listener running relay_ws_to_tcp_client with a watch shutdown channel
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let relay_handle = tokio::spawn(async move {
+            let (sock, _) = ws_listener.accept().await.unwrap();
+            relay_ws_to_tcp_client(sock, "127.0.0.1".to_string(), upstream_port, None, shutdown_rx)
+                .await
+        });
+
+        // 3. Perform RFC 6455 WebSocket upgrade with `binary` subprotocol
+        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", ws_port))
+            .await
+            .unwrap();
+        let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: binary\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut b).await.unwrap();
+            resp.push(b[0]);
+        }
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.contains("101 Switching Protocols"), "resp={}", resp_str);
+        assert!(resp_str.contains("Sec-WebSocket-Protocol: binary"), "resp={}", resp_str);
+
+        // 4. Send masked binary frame carrying SPICE magic "REDQ"
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let payload = b"REDQ";
+        let mut frame = vec![0x82u8, 0x80 | (payload.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (idx, byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask[idx & 3]);
+        }
+        client.write_all(&frame).await.unwrap();
+
+        // 5. Read server binary frame and verify exact SPICE reply bytes
+        let mut srv_hdr = [0u8; 2];
+        client.read_exact(&mut srv_hdr).await.unwrap();
+        assert_eq!(srv_hdr[0], 0x82);
+        let len = (srv_hdr[1] & 0x7F) as usize;
+        let mut srv_payload = vec![0u8; len];
+        client.read_exact(&mut srv_payload).await.unwrap();
+        assert_eq!(&srv_payload, b"REDQ\x02\x00\x00\x00");
+
+        // 6. Trigger watch shutdown and confirm relay exits promptly
+        shutdown_tx.send(true).unwrap();
+        let relay_res = tokio::time::timeout(Duration::from_secs(2), relay_handle)
+            .await
+            .expect("relay must exit promptly on shutdown signal")
+            .unwrap();
+        assert!(relay_res.is_ok());
     }
 }

@@ -130,6 +130,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [vncViewOnly, setVncViewOnly] = useState<boolean>(false);
   const [vncScaling, setVncScaling] = useState<'fit' | 'actual'>('fit');
 
+  const [spiceDisplayMode, setSpiceDisplayMode] = useState<'embedded' | 'external' | 'web'>('embedded');
+  const [spiceScaling, setSpiceScaling] = useState<'fit' | 'actual'>('fit');
+  const [spiceShowAdvanced, setSpiceShowAdvanced] = useState<boolean>(false);
   const [spiceTlsPort, setSpiceTlsPort] = useState<string>('');
   const [spiceProxy, setSpiceProxy] = useState<string>('');
   const [spiceHostSubject, setSpiceHostSubject] = useState<string>('');
@@ -245,6 +248,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setRdpDrives(initialData.rdpDrives ?? false);
       setVncViewOnly(initialData.vncViewOnly ?? false);
       setVncScaling(initialData.vncScaling || 'fit');
+      setSpiceDisplayMode(initialData.spiceDisplayMode || (initialData.webGatewayUrl && initialData.type === 'spice' ? 'web' : 'embedded'));
+      setSpiceScaling(initialData.spiceScaling || 'fit');
+      setSpiceShowAdvanced(Boolean(initialData.spiceTlsPort || initialData.spiceProxy || initialData.spiceUsbRedirect));
       setSpiceTlsPort(initialData.spiceTlsPort ? String(initialData.spiceTlsPort) : '');
       setSpiceProxy(initialData.spiceProxy || '');
       setSpiceHostSubject(initialData.spiceHostSubject || '');
@@ -288,6 +294,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setRdpDrives(false);
       setVncViewOnly(false);
       setVncScaling('fit');
+      setSpiceDisplayMode('embedded');
+      setSpiceScaling('fit');
+      setSpiceShowAdvanced(false);
       setSpiceTlsPort('');
       setSpiceProxy('');
       setSpiceHostSubject('');
@@ -510,6 +519,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         rdpDrives: type === 'rdp' ? rdpDrives : undefined,
         vncViewOnly: type === 'vnc' ? vncViewOnly : undefined,
         vncScaling: type === 'vnc' ? vncScaling : undefined,
+        spiceDisplayMode: type === 'spice' ? spiceDisplayMode : undefined,
+        spiceScaling: type === 'spice' ? spiceScaling : undefined,
         spiceTlsPort: type === 'spice' && spiceTlsPort ? Number(spiceTlsPort) : undefined,
         spiceProxy: type === 'spice' && spiceProxy ? spiceProxy.trim() : undefined,
         spiceHostSubject: type === 'spice' && spiceHostSubject ? spiceHostSubject.trim() : undefined,
@@ -1207,45 +1218,86 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 </div>
               )}
 
-              {/* SPICE Specific Options */}
+              {/* SPICE Specific Options (Consolidated into Session Editor — double-click connects immediately) */}
               {type === 'spice' && (
                 <div className="space-y-2.5 pt-1">
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
-                      <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_tls_port_label')}</label>
-                      <input
-                        type="number"
-                        value={spiceTlsPort}
-                        onChange={(e) => setSpiceTlsPort(e.target.value)}
-                        placeholder="5901"
-                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
-                      />
+                      <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_display_mode_label')}</label>
+                      <select
+                        value={spiceDisplayMode}
+                        onChange={(e) => setSpiceDisplayMode(e.target.value as 'embedded' | 'external' | 'web')}
+                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                      >
+                        <option value="embedded">{t('spice_mode_embedded')}</option>
+                        <option value="external">{t('spice_mode_external')}</option>
+                        <option value="web">{t('spice_mode_web')}</option>
+                      </select>
                     </div>
-                    <div>
-                      <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_proxy_label')}</label>
-                      <input
-                        type="text"
-                        value={spiceProxy}
-                        onChange={(e) => setSpiceProxy(e.target.value)}
-                        placeholder={t('spice_proxy_placeholder')}
-                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
-                      />
-                    </div>
+                    {spiceDisplayMode === 'embedded' && (
+                      <div>
+                        <label className="text-[11px] text-slate-400 mb-1 block">{t('vnc_scale_fit')}</label>
+                        <select
+                          value={spiceScaling}
+                          onChange={(e) => setSpiceScaling(e.target.value as 'fit' | 'actual')}
+                          className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                        >
+                          <option value="fit">{t('vnc_scale_fit')}</option>
+                          <option value="actual">{t('vnc_scale_actual')}</option>
+                        </select>
+                      </div>
+                    )}
                   </div>
-                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={spiceUsbRedirect}
-                      onChange={(e) => setSpiceUsbRedirect(e.target.checked)}
-                      className="rounded text-indigo-600"
-                    />
-                    <span>{t('spice_usb_redirect')}</span>
-                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => setSpiceShowAdvanced((v) => !v)}
+                    className="text-[11px] text-indigo-300/90 hover:text-indigo-200 transition-colors cursor-pointer"
+                  >
+                    {spiceShowAdvanced ? '▾ ' : '▸ '}
+                    {t('spice_advanced_options')}
+                  </button>
+
+                  {spiceShowAdvanced && (
+                    <div className="space-y-2.5 p-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_tls_port_label')}</label>
+                          <input
+                            type="number"
+                            value={spiceTlsPort}
+                            onChange={(e) => setSpiceTlsPort(e.target.value)}
+                            placeholder="5901"
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_proxy_label')}</label>
+                          <input
+                            type="text"
+                            value={spiceProxy}
+                            onChange={(e) => setSpiceProxy(e.target.value)}
+                            placeholder={t('spice_proxy_placeholder')}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
+                          />
+                        </div>
+                      </div>
+                      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={spiceUsbRedirect}
+                          onChange={(e) => setSpiceUsbRedirect(e.target.checked)}
+                          className="rounded text-indigo-600"
+                        />
+                        <span>{t('spice_usb_redirect')}</span>
+                      </label>
+                    </div>
+                  )}
                 </div>
               )}
 
-              {/* Optional Hybrid In-Tab Web Console URL for RDP (Web mode) / SPICE */}
-              {((type === 'rdp' && rdpDisplayMode === 'web') || type === 'spice') && (
+              {/* Optional Hybrid In-Tab Web Console URL for RDP / SPICE (Web mode only) */}
+              {((type === 'rdp' && rdpDisplayMode === 'web') || (type === 'spice' && spiceDisplayMode === 'web')) && (
                 <div>
                   <label className="text-[11px] font-medium text-slate-400 mb-1 block">
                     {t('web_gateway_url_label')}

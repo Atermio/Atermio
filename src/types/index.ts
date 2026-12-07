@@ -67,6 +67,8 @@ export interface Session {
   vncViewOnly?: boolean;
   vncScaling?: 'fit' | 'actual';
   // Cross-Platform SPICE (QEMU / KVM / Proxmox VE / oVirt) parameters
+  spiceDisplayMode?: 'embedded' | 'external' | 'web';
+  spiceScaling?: 'fit' | 'actual';
   spiceTlsPort?: number;
   spiceProxy?: string;
   spiceCaCert?: string;

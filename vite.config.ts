@@ -63,6 +63,9 @@ export default defineConfig(() => ({
           if (normalized.includes("node_modules/@xterm")) {
             return "vendor-xterm";
           }
+          if (normalized.includes("node_modules/@spice-project")) {
+            return "vendor-spice";
+          }
           if (
             normalized.includes("node_modules/rrweb") ||
             normalized.includes("node_modules/@rrweb") ||

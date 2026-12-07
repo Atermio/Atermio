@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, Suspense, lazy } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import {
@@ -33,6 +33,10 @@ import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+
+const SpiceEmbeddedView = lazy(() =>
+  import('./SpiceEmbeddedView').then((m) => ({ default: m.SpiceEmbeddedView }))
+);
 
 interface RemoteDesktopViewProps {
   session: Session;
@@ -163,7 +167,30 @@ function domKeyToX11Keysym(e: React.KeyboardEvent): number | null {
   return null;
 }
 
-export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
+export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = (props) => {
+  if (props.session.type === 'spice') {
+    return (
+      <Suspense
+        fallback={
+          <div className="w-full h-full flex items-center justify-center bg-[#090d16]">
+            <Loader2 className="w-7 h-7 text-indigo-400 animate-spin" />
+          </div>
+        }
+      >
+        <SpiceEmbeddedView
+          session={props.session}
+          aiConfig={props.aiConfig}
+          isSplitMode={props.isSplitMode}
+          onUpdateSessionStatus={props.onUpdateSessionStatus}
+          onOpenCopilot={props.onOpenCopilot}
+        />
+      </Suspense>
+    );
+  }
+  return <VncRdpDesktopView {...props} />;
+};
+
+const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
   session,
   aiConfig,
   isActive = true,

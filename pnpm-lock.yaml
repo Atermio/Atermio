@@ -11,6 +11,9 @@ importers:
       '@crabnebula/tauri-plugin-drag':
         specifier: ^2.1.0
         version: 2.1.0
+      '@spice-project/spice-html5':
+        specifier: 0.2.1
+        version: 0.2.1
       '@tauri-apps/api':
         specifier: ^2
         version: 2.12.3
@@ -376,6 +379,9 @@ packages:
 
   '@rrweb/utils@2.2.2':
     resolution: {integrity: sha512-C078kPGG4iJ6uuSPELy/RkXZ6Ge3rUsSrX0KYzbtSjoCwMErrqF0RMbWjxpUROI0Hx7ewKeiDTp+Og9AYzYzjg==}
+
+  '@spice-project/spice-html5@0.2.1':
+    resolution: {integrity: sha512-NY86i+x/0ldKK89enXghsXCzWwfb5DQ91hQFu9hbyLcAfCVn+ZKoYsw7xUWX6/HQBRrdu/4F1id7SdOwNqpG9g==}
 
   '@tailwindcss/node@4.3.3':
     resolution: {integrity: sha512-/T8IKEsf9VTU6tLjgC7+sv2mOPtQxzE2jMw7u4Tt40Tx+QSZxpzh95/H6cMKoja9XuW7iMdLJYBB0o9G1CaAgg==}
@@ -1774,6 +1780,8 @@ snapshots:
   '@rrweb/types@2.2.2': {}
 
   '@rrweb/utils@2.2.2': {}
+
+  '@spice-project/spice-html5@0.2.1': {}
 
   '@tailwindcss/node@4.3.3':
     dependencies:
