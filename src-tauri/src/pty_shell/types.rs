@@ -95,9 +95,14 @@ pub(super) fn normalize_osc7_cwd(raw: &str) -> Option<String> {
 }
 
 static NEXT_CANVAS_EPOCH: AtomicU64 = AtomicU64::new(1);
+static NEXT_STATE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn next_canvas_epoch() -> u64 {
     NEXT_CANVAS_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn next_state_seq() -> u64 {
+    NEXT_STATE_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -257,6 +262,22 @@ pub struct UnifiedReplStmtEvent {
 pub struct UnifiedShellOfferEvent {
     pub session_id: String,
     pub prompt: String,
+}
+
+/// Single atomic frontend state frame combining shell stack metadata, ordered canvas open/close
+/// transitions, and Smart REPL lifecycle updates under a strictly monotonic sequence number.
+/// Eliminates cross-channel race conditions between separate `state`, `alt-screen`, and `repl` IPC events.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnifiedAtomicStateFrame {
+    pub session_id: String,
+    /// Strictly monotonic frame sequence number across emitted state updates.
+    pub seq: u64,
+    /// Updated shell stack, CWD, host/user/prompt, and phase snapshot.
+    pub state: Option<UnifiedSessionStateEvent>,
+    /// Ordered canvas transitions (alt-screen / native canvas open/close) produced on this tick.
+    pub canvas_transitions: Vec<UnifiedAltScreenEvent>,
+    /// Optional Smart REPL lifecycle update produced on this tick.
+    pub repl: Option<UnifiedReplEvent>,
 }
 
 /// Payload of `unified-pty-async-output` (background/detached process output while idle, or raw shell archive).

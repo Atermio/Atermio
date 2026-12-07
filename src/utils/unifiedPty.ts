@@ -142,6 +142,18 @@ export interface UnifiedShellOfferEvent {
   prompt: string;
 }
 
+/**
+ * Single atomic backend state frame (`unified-pty-frame`) bundling shell stack state,
+ * ordered canvas transitions, and Smart REPL updates under a strictly monotonic sequence number.
+ */
+export interface UnifiedAtomicStateFrame {
+  session_id: string;
+  seq: number;
+  state?: UnifiedSessionStateEvent | null;
+  canvas_transitions: UnifiedAltScreenEvent[];
+  repl?: UnifiedReplEvent | null;
+}
+
 /** Payload of `unified-pty-async-output` (background/detached process output arriving while shell is idle, or raw shell archive). */
 export interface UnifiedAsyncOutputEvent {
   session_id: string;

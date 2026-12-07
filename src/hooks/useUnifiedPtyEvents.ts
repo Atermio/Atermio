@@ -1,8 +1,8 @@
 import { useEffect } from 'react';
 import type { Session, StreamBlock } from '../types';
 import type {
-  UnifiedAltScreenEvent,
   UnifiedAsyncOutputEvent,
+  UnifiedAtomicStateFrame,
   UnifiedReplEvent,
   UnifiedReplStmtEvent,
   UnifiedSessionExitEvent,
@@ -11,6 +11,10 @@ import type {
   UnifiedShellOfferEvent,
   UnifiedStreamUpdate,
 } from '../utils/unifiedPty';
+import {
+  resolveAtomicCanvasFrame,
+  type UnifiedAltScreenState,
+} from '../utils/unifiedStateFrame';
 import { ignoreNonFatal } from '../utils/errorHandling';
 import { appendSessionLog, isAutoLogEnabled } from '../utils/logging';
 import { loadReplHistory } from '../utils/replSession';
@@ -18,14 +22,7 @@ import { stripTerminalEscapes } from '../utils/terminalColorizer';
 import type { useI18n } from '../utils/i18n';
 import { createSafeTauriListenerBag } from './useTauriEvent';
 
-export interface UnifiedAltScreenState {
-  active: boolean;
-  mode?: 'alt_screen' | 'native';
-  allowHookInject?: boolean;
-  isFullscreenTui?: boolean;
-  initialData?: string;
-  openId?: number;
-}
+export type { UnifiedAltScreenState };
 
 export interface ReplSessionState {
   dialect: string;
@@ -105,11 +102,10 @@ export interface UseUnifiedPtyEventsOptions {
 
 /**
  * Unified Real PTY event subscription engine for `AgentStreamView`.
- * Subscribes via race-free `createSafeTauriListenerBag` to all 8 Unified PTY channels:
+ * Subscribes via race-free `createSafeTauriListenerBag` to the converged Unified PTY channels:
+ *   - `unified-pty-frame` (single monotonic atomic frame bundling shell stack state, canvas transitions, and Smart REPL lifecycle)
  *   - `unified-pty-stream` (rAF-throttled live block output)
- *   - `unified-pty-state` (shell stack, CWD/host/user/prompt, epoch-guarded canvas sync)
- *   - `unified-pty-alt-screen` (fullscreen TUI / native canvas open & close)
- *   - `unified-pty-repl` & `unified-pty-repl-stmt` (Smart REPL lifecycle & Copilot/MCP mirroring)
+ *   - `unified-pty-repl-stmt` (Smart REPL statement mirroring)
  *   - `unified-pty-shell-offer`, `unified-pty-async-output`, `unified-pty-exit`
  */
 export function useUnifiedPtyEvents(opts: UseUnifiedPtyEventsOptions): void {
@@ -158,6 +154,7 @@ export function useUnifiedPtyEvents(opts: UseUnifiedPtyEventsOptions): void {
   useEffect(() => {
     let rafId: number | null = null;
     let pendingUpdate: UnifiedStreamUpdate | null = null;
+    let lastFrameSeq = 0;
     const bag = createSafeTauriListenerBag('useUnifiedPtyEvents');
 
     const flushUnifiedStream = () => {
@@ -195,117 +192,9 @@ export function useUnifiedPtyEvents(opts: UseUnifiedPtyEventsOptions): void {
       }
     });
 
-    void bag.add<UnifiedSessionStateEvent>('unified-pty-state', (st) => {
-      if (st?.session_id !== sessionId) return;
-      setUnifiedShellStack(st.stack || []);
-      setUnifiedNestingDepth(st.active_depth || 0);
-      setUnifiedSessionChain(st.session_chain || '');
-      const top = st.stack && st.stack.length > 0 ? st.stack[st.stack.length - 1] : null;
-      if (top) {
-        if (top.os_name) setUnifiedOsName(top.os_name);
-        if (top.cwd) {
-          currentCwdRef.current = top.cwd;
-          setCurrentCwd(top.cwd);
-          syncRootCwdToSftp(top.cwd, st.active_depth || 0);
-        }
-        if (top.hostname) setRemoteHostname(top.hostname);
-        if (top.user) setRuntimeUser(top.user);
-        if (typeof top.prompt === 'string') {
-          const nextP = top.prompt.trim();
-          unifiedPromptRef.current = nextP;
-          setUnifiedPrompt(nextP);
-        }
-        if (st.phase === 'idle' && top.host_key) {
-          switchActiveHostHistory(top.host_key, st.active_depth || 0);
-        }
-      }
-      // Self-heal interactive canvas visibility only when `canvas_epoch` advances past the latest
-      // processed transition, preventing dual-event races between `unified-pty-state` and `unified-pty-alt-screen`.
-      const stEpoch = typeof st.canvas_epoch === 'number' ? st.canvas_epoch : 0;
-      const isNewerStateEpoch = stEpoch === 0 || stEpoch > lastCanvasEpochRef.current;
-      if (isNewerStateEpoch && (st.phase === 'native_canvas' || st.phase === 'alt_screen')) {
-        if (stEpoch > lastCanvasEpochRef.current) {
-          lastCanvasEpochRef.current = stEpoch;
-        }
-        const expectedMode: 'native' | 'alt_screen' =
-          st.phase === 'native_canvas' ? 'native' : 'alt_screen';
-        const expectedFullscreen = Boolean(st.is_fullscreen_tui);
-        setUnifiedAltScreen((prev) => {
-          if (prev.active) {
-            return prev.mode === expectedMode && Boolean(prev.isFullscreenTui) === expectedFullscreen
-              ? prev
-              : { ...prev, mode: expectedMode, isFullscreenTui: expectedFullscreen };
-          }
-          return {
-            active: true,
-            mode: expectedMode,
-            allowHookInject: false,
-            isFullscreenTui: expectedFullscreen,
-            openId: (prev.openId || 0) + 1,
-          };
-        });
-      } else if (isNewerStateEpoch && st.phase === 'idle' && unifiedAltScreenRef.current) {
-        if (stEpoch > lastCanvasEpochRef.current) {
-          lastCanvasEpochRef.current = stEpoch;
-        }
-        setUnifiedAltScreen((prev) => (prev.active ? { active: false, openId: prev.openId || 0 } : prev));
-        setTimeout(() => {
-          if (!isEffectivelyActiveRef.current) return;
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }, 30);
-      }
-    });
-
-    void bag.add<UnifiedAltScreenEvent>('unified-pty-alt-screen', (payload) => {
-      if (payload?.session_id !== sessionId) return;
-      const evEpoch = typeof payload.canvas_epoch === 'number' ? payload.canvas_epoch : 0;
-      if (evEpoch > 0 && evEpoch < lastCanvasEpochRef.current) {
-        return;
-      }
-      if (evEpoch > lastCanvasEpochRef.current) {
-        lastCanvasEpochRef.current = evEpoch;
-      }
-      if (payload.active) {
-        setUnifiedWaitingForInput(false);
-        const nextMode = payload.mode || 'alt_screen';
-        const nextAllowHook = Boolean(payload.allow_hook_inject);
-        const nextFullscreenTui = Boolean(payload.is_fullscreen_tui);
-        const nextInitialData = payload.initial_data || undefined;
-        setUnifiedAltScreen((prev) => {
-          const isRedundantOpen =
-            prev.active &&
-            prev.mode === nextMode &&
-            prev.allowHookInject === nextAllowHook &&
-            Boolean(prev.isFullscreenTui) === nextFullscreenTui &&
-            !nextInitialData;
-          if (isRedundantOpen) {
-            return prev;
-          }
-          return {
-            active: true,
-            mode: nextMode,
-            allowHookInject: nextAllowHook,
-            isFullscreenTui: nextFullscreenTui,
-            initialData: nextInitialData,
-            openId: (prev.openId || 0) + 1,
-          };
-        });
-      } else {
-        setIsEnablingBlocks(false);
-        setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
-        setTimeout(() => {
-          if (!isEffectivelyActiveRef.current) return;
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }, 30);
-      }
-    });
-
-    // Smart REPL session lifecycle (entered / exited / view mode switched / canvas transcript archived)
-    void bag.add<UnifiedReplEvent>('unified-pty-repl', (p) => {
-      if (p?.session_id !== sessionId) return;
+    const applyReplEvent = (p: UnifiedReplEvent) => {
       if (!p.active) {
+        replSessionRef.current = null;
         setReplSession(null);
         return;
       }
@@ -439,11 +328,84 @@ export function useUnifiedPtyEvents(opts: UseUnifiedPtyEventsOptions): void {
       }
       if (p.mode === 'blocks') {
         setTimeout(() => {
+          if (!isEffectivelyActiveRef.current) return;
           inputRef.current?.focus({ preventScroll: true });
           setIsInputFocused(true);
         }, 30);
       }
       unifiedEventsRef.current.scrollToBottom(true);
+    };
+
+    const applyStateMetadata = (st: UnifiedSessionStateEvent) => {
+      setUnifiedShellStack(st.stack || []);
+      setUnifiedNestingDepth(st.active_depth || 0);
+      setUnifiedSessionChain(st.session_chain || '');
+      const top = st.stack && st.stack.length > 0 ? st.stack[st.stack.length - 1] : null;
+      if (top) {
+        if (top.os_name) setUnifiedOsName(top.os_name);
+        if (top.cwd) {
+          currentCwdRef.current = top.cwd;
+          setCurrentCwd(top.cwd);
+          syncRootCwdToSftp(top.cwd, st.active_depth || 0);
+        }
+        if (top.hostname) setRemoteHostname(top.hostname);
+        if (top.user) setRuntimeUser(top.user);
+        if (typeof top.prompt === 'string') {
+          const nextP = top.prompt.trim();
+          unifiedPromptRef.current = nextP;
+          setUnifiedPrompt(nextP);
+        }
+        if (st.phase === 'idle' && top.host_key) {
+          switchActiveHostHistory(top.host_key, st.active_depth || 0);
+        }
+      }
+    };
+
+    // Single monotonic atomic state frame: applies REPL entry -> canvas transitions -> shell stack metadata
+    // in one coherent pass so `xterm.js` never double-mounts or flips out of order across IPC channels.
+    void bag.add<UnifiedAtomicStateFrame>('unified-pty-frame', (frame) => {
+      if (frame?.session_id !== sessionId) return;
+      if (typeof frame.seq === 'number' && frame.seq > 0) {
+        if (frame.seq <= lastFrameSeq) return;
+        lastFrameSeq = frame.seq;
+      }
+
+      // 1. Apply REPL lifecycle first so launcher block banner (`replHeader`) is ready before canvas opens
+      if (frame.repl) {
+        applyReplEvent(frame.repl);
+      }
+
+      // 2. Apply shell stack / CWD / prompt metadata
+      if (frame.state) {
+        applyStateMetadata(frame.state);
+      }
+
+      // 3. Reconcile ordered canvas transitions + state epoch atomically
+      const hasCanvasWork =
+        (frame.canvas_transitions && frame.canvas_transitions.length > 0) || Boolean(frame.state);
+      if (hasCanvasWork) {
+        let postClearWaiting = false;
+        let postClearEnabling = false;
+        let postFocusInput = false;
+        setUnifiedAltScreen((prev) => {
+          const res = resolveAtomicCanvasFrame(prev, lastCanvasEpochRef.current, frame);
+          lastCanvasEpochRef.current = res.nextCanvasEpoch;
+          unifiedAltScreenRef.current = res.nextCanvas.active;
+          postClearWaiting = res.clearWaitingForInput;
+          postClearEnabling = res.clearEnablingBlocks;
+          postFocusInput = res.shouldFocusInput;
+          return res.changed ? res.nextCanvas : prev;
+        });
+        if (postClearWaiting) setUnifiedWaitingForInput(false);
+        if (postClearEnabling) setIsEnablingBlocks(false);
+        if (postFocusInput) {
+          setTimeout(() => {
+            if (!isEffectivelyActiveRef.current) return;
+            inputRef.current?.focus({ preventScroll: true });
+            setIsInputFocused(true);
+          }, 30);
+        }
+      }
     });
 
     // Smart REPL statement lifecycle: mirrors Copilot / MCP statements as blocks and finalizes every block

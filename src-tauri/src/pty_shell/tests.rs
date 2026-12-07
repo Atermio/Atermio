@@ -1980,3 +1980,38 @@ mod vt100_differential_tests {
         }
     }
 }
+
+#[test]
+fn atomic_state_frame_sequence_is_strictly_monotonic_and_serializes_cleanly() {
+    let s1 = next_state_seq();
+    let s2 = next_state_seq();
+    assert!(s2 > s1);
+    let epoch = next_canvas_epoch();
+    let frame = UnifiedAtomicStateFrame {
+        session_id: "sess-atomic".to_string(),
+        seq: s2,
+        state: Some(UnifiedSessionStateEvent {
+            session_id: "sess-atomic".to_string(),
+            phase: "alt_screen".to_string(),
+            stack: Vec::new(),
+            active_depth: 0,
+            session_chain: "root@ks".to_string(),
+            is_fullscreen_tui: false,
+            canvas_epoch: epoch,
+        }),
+        canvas_transitions: vec![UnifiedAltScreenEvent {
+            session_id: "sess-atomic".to_string(),
+            active: true,
+            mode: "alt_screen".to_string(),
+            allow_hook_inject: false,
+            is_fullscreen_tui: false,
+            canvas_epoch: epoch,
+            initial_data: Some("\x1b[?1049h".to_string()),
+        }],
+        repl: None,
+    };
+    let json = serde_json::to_value(&frame).expect("serialize UnifiedAtomicStateFrame");
+    assert_eq!(json["seq"], serde_json::json!(s2));
+    assert_eq!(json["canvas_transitions"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!(json["state"]["canvas_epoch"], serde_json::json!(epoch));
+}

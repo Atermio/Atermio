@@ -50,11 +50,34 @@ mod win_console;
 
 pub use types::{
     ReplStatementResult, ReplViewMode, ShellKind, UnifiedAltDataChunk, UnifiedAltScreenEvent,
-    UnifiedAsyncOutputEvent, UnifiedCommandResult, UnifiedLiveSnapshot, UnifiedReplEvent,
-    UnifiedReplStmtEvent, UnifiedSessionExitEvent, UnifiedSessionInfo, UnifiedSessionStateEvent,
-    UnifiedShellFrameInfo, UnifiedShellOfferEvent, UnifiedStreamUpdate,
+    UnifiedAsyncOutputEvent, UnifiedAtomicStateFrame, UnifiedCommandResult, UnifiedLiveSnapshot,
+    UnifiedReplEvent, UnifiedReplStmtEvent, UnifiedSessionExitEvent, UnifiedSessionInfo,
+    UnifiedSessionStateEvent, UnifiedShellFrameInfo, UnifiedShellOfferEvent, UnifiedStreamUpdate,
 };
-use types::{next_canvas_epoch, normalize_osc7_cwd};
+use types::{next_canvas_epoch, next_state_seq, normalize_osc7_cwd};
+
+/// Emits a single monotonically sequenced atomic state frame (`unified-pty-frame`) bundling
+/// shell stack metadata, ordered canvas transitions, and Smart REPL updates so React reconciles
+/// every tick atomically without split-brain races across separate IPC channels.
+pub(super) fn emit_unified_state_frame(
+    app: &AppHandle,
+    session_id: &str,
+    state: Option<UnifiedSessionStateEvent>,
+    canvas_transitions: Vec<UnifiedAltScreenEvent>,
+    repl: Option<UnifiedReplEvent>,
+) {
+    if state.is_none() && canvas_transitions.is_empty() && repl.is_none() {
+        return;
+    }
+    let frame = UnifiedAtomicStateFrame {
+        session_id: session_id.to_string(),
+        seq: next_state_seq(),
+        state,
+        canvas_transitions,
+        repl,
+    };
+    let _ = app.emit("unified-pty-frame", frame);
+}
 #[cfg(test)]
 use repl_helpers::{merge_pager_snapshots, strip_statement_echo};
 #[cfg(test)]
@@ -956,7 +979,7 @@ impl UnifiedPtyManager {
                 );
                 let state_ev = rt.state_snapshot(&session_id);
                 drop(rt);
-                let _ = sess.app.emit("unified-pty-state", state_ev);
+                emit_unified_state_frame(&sess.app, &session_id, Some(state_ev), Vec::new(), None);
                 return Ok(info);
             }
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -1079,7 +1102,7 @@ impl UnifiedPtyManager {
                         );
                         let state_ev = rt.state_snapshot(&session_id);
                         drop(rt);
-                        let _ = app.emit("unified-pty-state", state_ev);
+                        emit_unified_state_frame(&app, &session_id, Some(state_ev), Vec::new(), None);
                         return Ok(info);
                     }
                 }
@@ -1117,7 +1140,7 @@ impl UnifiedPtyManager {
                                 );
                                 let state_ev = rt.state_snapshot(&session_id);
                                 drop(rt);
-                                let _ = app.emit("unified-pty-state", state_ev);
+                                emit_unified_state_frame(&app, &session_id, Some(state_ev), Vec::new(), None);
                                 return Ok(info);
                             }
                         }
@@ -1199,9 +1222,11 @@ impl UnifiedPtyManager {
                             let epoch = rt.canvas_epoch;
                             let state_ev = rt.state_snapshot(&session_id);
                             drop(rt);
-                            let _ = app.emit(
-                                "unified-pty-alt-screen",
-                                UnifiedAltScreenEvent {
+                            emit_unified_state_frame(
+                                &app,
+                                &session_id,
+                                Some(state_ev),
+                                vec![UnifiedAltScreenEvent {
                                     session_id: session_id.clone(),
                                     active: true,
                                     mode: "native".to_string(),
@@ -1209,9 +1234,9 @@ impl UnifiedPtyManager {
                                     is_fullscreen_tui: false,
                                     canvas_epoch: epoch,
                                     initial_data: if seed.is_empty() { None } else { Some(seed) },
-                                },
+                                }],
+                                None,
                             );
-                            let _ = app.emit("unified-pty-state", state_ev);
                             return Ok(info);
                         }
                         injected = true;
@@ -1280,7 +1305,7 @@ impl UnifiedPtyManager {
                 );
                 let state_ev = rt.state_snapshot(&session_id);
                 drop(rt);
-                let _ = app.emit("unified-pty-state", state_ev);
+                emit_unified_state_frame(&app, &session_id, Some(state_ev), Vec::new(), None);
                 return Ok(info);
             }
 
@@ -2704,10 +2729,17 @@ impl UnifiedPtyManager {
                                 }
                             });
                         }
-                        for (active, mode, allow_hook_inject, is_fullscreen_tui, canvas_epoch, initial_data) in emit_alt_transitions {
-                            let _ = app_reader.emit(
-                                "unified-pty-alt-screen",
-                                UnifiedAltScreenEvent {
+                        let canvas_transitions: Vec<UnifiedAltScreenEvent> = emit_alt_transitions
+                            .into_iter()
+                            .map(
+                                |(
+                                    active,
+                                    mode,
+                                    allow_hook_inject,
+                                    is_fullscreen_tui,
+                                    canvas_epoch,
+                                    initial_data,
+                                )| UnifiedAltScreenEvent {
                                     session_id: sid_reader.clone(),
                                     active,
                                     mode: mode.to_string(),
@@ -2716,8 +2748,15 @@ impl UnifiedPtyManager {
                                     canvas_epoch,
                                     initial_data,
                                 },
-                            );
-                        }
+                            )
+                            .collect();
+                        emit_unified_state_frame(
+                            &app_reader,
+                            &sid_reader,
+                            state_event,
+                            canvas_transitions,
+                            repl_exit_event,
+                        );
                         if let Some(alt_chunk) = forward_alt_chunk {
                             let _ = app_reader.emit(&alt_data_event, alt_chunk);
                         }
@@ -2726,12 +2765,6 @@ impl UnifiedPtyManager {
                         }
                         if let Some(async_ev) = async_output_event {
                             let _ = app_reader.emit("unified-pty-async-output", async_ev);
-                        }
-                        if let Some(st) = state_event {
-                            let _ = app_reader.emit("unified-pty-state", st);
-                        }
-                        if let Some(ev) = repl_exit_event {
-                            let _ = app_reader.emit("unified-pty-repl", ev);
                         }
                     }
                     Err(_) => break,
@@ -2989,7 +3022,7 @@ impl UnifiedPtyManager {
         };
 
         if let Some(st) = state_to_emit {
-            let _ = app.emit("unified-pty-state", st);
+            emit_unified_state_frame(&app, session_id, Some(st), Vec::new(), None);
         }
 
         // Heal Windows ConPTY console input mode (clear leftover ENABLE_VIRTUAL_TERMINAL_INPUT and
@@ -3079,9 +3112,11 @@ impl UnifiedPtyManager {
                             let epoch = rt.canvas_epoch;
                             let st = rt.state_snapshot(session_id);
                             drop(rt);
-                            let _ = app.emit(
-                                "unified-pty-alt-screen",
-                                UnifiedAltScreenEvent {
+                            emit_unified_state_frame(
+                                &app,
+                                session_id,
+                                Some(st),
+                                vec![UnifiedAltScreenEvent {
                                     session_id: session_id.to_string(),
                                     active: true,
                                     mode: "native".to_string(),
@@ -3089,9 +3124,9 @@ impl UnifiedPtyManager {
                                     is_fullscreen_tui: false,
                                     canvas_epoch: epoch,
                                     initial_data: seed,
-                                },
+                                }],
+                                None,
                             );
-                            let _ = app.emit("unified-pty-state", st);
                             rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
                             continue;
                         }
@@ -3207,13 +3242,14 @@ impl UnifiedPtyManager {
                     {
                         let (repl_ev, alt_ev, st) = self.enter_repl_session(&mut rt, session_id, shell_fallback);
                         drop(rt);
-                        // Emit `unified-pty-repl` BEFORE `unified-pty-alt-screen` so the launcher block
-                        // holds the banner (`replHeader`) before `UnifiedAltScreenCanvas` snapshots history.
-                        let _ = app.emit("unified-pty-repl", repl_ev);
-                        if let Some(ev) = alt_ev {
-                            let _ = app.emit("unified-pty-alt-screen", ev);
-                        }
-                        let _ = app.emit("unified-pty-state", st);
+                        // Emit REPL entry, optional canvas transition, and state snapshot in one atomic frame.
+                        emit_unified_state_frame(
+                            &app,
+                            session_id,
+                            Some(st),
+                            alt_ev.into_iter().collect(),
+                            Some(repl_ev),
+                        );
                         last_flush = Instant::now();
                         rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         continue;
@@ -3351,9 +3387,11 @@ impl UnifiedPtyManager {
             (seed, rt.state_snapshot(session_id), repl_ev, allow_hook, is_fs, epoch)
         };
         sess.apply_pending_pty_resize();
-        let _ = app.emit(
-            "unified-pty-alt-screen",
-            UnifiedAltScreenEvent {
+        emit_unified_state_frame(
+            &app,
+            session_id,
+            Some(state_ev),
+            vec![UnifiedAltScreenEvent {
                 session_id: session_id.to_string(),
                 active: true,
                 mode: "native".to_string(),
@@ -3361,12 +3399,9 @@ impl UnifiedPtyManager {
                 is_fullscreen_tui,
                 canvas_epoch,
                 initial_data,
-            },
+            }],
+            repl_ev,
         );
-        if let Some(ev) = repl_ev {
-            let _ = app.emit("unified-pty-repl", ev);
-        }
-        let _ = app.emit("unified-pty-state", state_ev);
         Ok(())
     }
 
@@ -3380,7 +3415,7 @@ impl UnifiedPtyManager {
                 None => return Ok(()),
             }
         };
-        let (state_ev, stream_ev, repl_ev) = {
+        let (state_ev, stream_ev, repl_ev, leave_epoch) = {
             let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if !rt.in_native_canvas && !rt.vt.in_alt_screen {
                 return Ok(());
@@ -3391,6 +3426,7 @@ impl UnifiedPtyManager {
             rt.in_native_canvas = false;
             rt.vt.in_alt_screen = false;
             rt.canvas_epoch = next_canvas_epoch();
+            let leave_epoch = rt.canvas_epoch;
             rt.alt_screen_buf.clear();
             rt.alt_screen_seq = 0;
 
@@ -3422,7 +3458,7 @@ impl UnifiedPtyManager {
                     }
                 }
                 let ev = Self::repl_event_snapshot(&rt, session_id, archived);
-                (rt.state_snapshot(session_id), None, ev)
+                (rt.state_snapshot(session_id), None, ev, leave_epoch)
             } else {
                 if rt.active_cmd.phase == ActiveCmdPhase::Running {
                     rt.active_cmd.user_left_native_canvas = true;
@@ -3444,17 +3480,28 @@ impl UnifiedPtyManager {
                 } else {
                     None
                 };
-                (rt.state_snapshot(session_id), stream, None)
+                (rt.state_snapshot(session_id), stream, None, leave_epoch)
             }
         };
         sess.apply_pending_pty_resize();
         if let Some(upd) = stream_ev {
             let _ = app.emit("unified-pty-stream", upd);
         }
-        if let Some(ev) = repl_ev {
-            let _ = app.emit("unified-pty-repl", ev);
-        }
-        let _ = app.emit("unified-pty-state", state_ev);
+        emit_unified_state_frame(
+            &app,
+            session_id,
+            Some(state_ev),
+            vec![UnifiedAltScreenEvent {
+                session_id: session_id.to_string(),
+                active: false,
+                mode: "native".to_string(),
+                allow_hook_inject: false,
+                is_fullscreen_tui: false,
+                canvas_epoch: leave_epoch,
+                initial_data: None,
+            }],
+            repl_ev,
+        );
         Ok(())
     }
 
