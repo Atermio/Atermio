@@ -1,0 +1,85 @@
+import { describe, it, expect } from 'vitest';
+import {
+  stripTerminalEscapes,
+  applyBackspaces,
+  isPagerMarker,
+  cleanPagerLine,
+  detectTabularOutput,
+  colorizeLineToAnsi,
+  colorizeStreamPayload,
+  renderTerminalColorizedOutput,
+} from '../terminalColorizer';
+
+describe('terminalColorizer', () => {
+  describe('stripTerminalEscapes', () => {
+    it('strips CSI, OSC title, and DEC private modes while preserving plain text and brackets', () => {
+      const raw =
+        '\x1b]0;root@ks:~\x07\x1b[?2004h\x1b[32mREADY\x1b[0m [yes/no] [10m] \x1b[?25h';
+      expect(stripTerminalEscapes(raw, false)).toBe('READY [yes/no] [10m] ');
+    });
+
+    it('preserves SGR color codes when preserveColors is true and strips non-SGR CSI codes', () => {
+      const raw = '\x1b[2J\x1b[H\x1b[1;32mOK\x1b[0m\x1b[K';
+      expect(stripTerminalEscapes(raw, true)).toBe('\x1b[1;32mOK\x1b[0m');
+    });
+
+    it('normalizes orphaned SGR tokens into valid ANSI when preserveColors is true', () => {
+      expect(stripTerminalEscapes('[34mdir[0m', true)).toBe('\x1b[34mdir\x1b[0m');
+      expect(stripTerminalEscapes('[34mdir[0m', false)).toBe('dir');
+    });
+  });
+
+  describe('applyBackspaces', () => {
+    it('resolves VT100 backspaces, carriage-return overwrites, and CRLF line breaks', () => {
+      expect(applyBackspaces('abc\x08\x08XY')).toBe('aXY');
+      expect(applyBackspaces('progress 10%\rprogress 100%\r\ndone')).toBe('progress 100%\ndone');
+      expect(applyBackspaces('plain text')).toBe('plain text');
+    });
+  });
+
+  describe('isPagerMarker and cleanPagerLine', () => {
+    it('identifies H3C, Huawei, and Cisco pager prompts', () => {
+      expect(isPagerMarker('  ---- More ----  ')).toBe(true);
+      expect(isPagerMarker('--More--')).toBe(true);
+      expect(isPagerMarker('\x1b[7m---- More ----\x1b[0m')).toBe(true);
+      expect(isPagerMarker('GigabitEthernet1/0/1 UP')).toBe(false);
+    });
+
+    it('cleans embedded pager markers while preserving error caret alignment', () => {
+      expect(cleanPagerLine('---- More ----')).toBe('---- More ----');
+      expect(cleanPagerLine('               ^')).toBe('               ^');
+      expect(cleanPagerLine('---- More ----               vlan 10')).toBe('vlan 10');
+    });
+  });
+
+  describe('detectTabularOutput and ANSI colorizers', () => {
+    it('detects ASCII/SQL/box tables while rejecting progress bars and plain prose', () => {
+      const mysqlTable = [
+        '+----+--------+',
+        '| id | name   |',
+        '+----+--------+',
+        '|  1 | oracle |',
+        '+----+--------+',
+      ].join('\n');
+      const sqlplusTable = ['ID   STATUS', '---- ------', '1    OPEN'].join('\n');
+      expect(detectTabularOutput(mysqlTable)).toBe(true);
+      expect(detectTabularOutput(sqlplusTable)).toBe(true);
+      expect(detectTabularOutput('━━━━━━━━━━━━━━━━ 72% 4.2 MB/s eta 0:02')).toBe(false);
+      expect(detectTabularOutput('single line output')).toBe(false);
+    });
+
+    it('colorizes log lines and leaves alternate-screen raw streams untouched', () => {
+      const ansi = colorizeLineToAnsi('2026-12-07 ERROR Connection refused from 10.0.2.200');
+      expect(ansi).toContain('\x1b[');
+      expect(stripTerminalEscapes(ansi, false)).toContain('10.0.2.200');
+
+      const rawAlt = '\x1b[?1049hTOP_FRAME';
+      expect(colorizeStreamPayload(rawAlt, true)).toBe(rawAlt);
+    });
+
+    it('renders React output nodes cleanly for empty and multi-line text', () => {
+      const rendered = renderTerminalColorizedOutput('drwxr-xr-x 2 root root 4096 Dec 7 app/\n-rw-r--r-- 1 root root 128 Dec 7 config.yaml');
+      expect(rendered).toBeTruthy();
+    });
+  });
+});

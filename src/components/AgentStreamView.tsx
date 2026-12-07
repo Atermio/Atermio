@@ -114,6 +114,49 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const { t, lang } = useI18n();
   const isEffectivelyActiveRef = useRef<boolean>(isActive && isViewSelected);
   isEffectivelyActiveRef.current = isActive && isViewSelected;
+  const pendingFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleInputFocus = useCallback((delayMs: number = 30, markFocused: boolean = false) => {
+    if (pendingFocusTimerRef.current !== null) {
+      clearTimeout(pendingFocusTimerRef.current);
+      pendingFocusTimerRef.current = null;
+    }
+    pendingFocusTimerRef.current = setTimeout(() => {
+      pendingFocusTimerRef.current = null;
+      if (!isEffectivelyActiveRef.current) return;
+      const el = inputRef.current;
+      if (!el || el.disabled) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        activeEl !== document.body &&
+        activeEl !== el &&
+        !scrollContainerRef.current?.contains(activeEl) &&
+        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)
+      ) {
+        return;
+      }
+      el.focus({ preventScroll: true });
+      if (markFocused) {
+        setIsInputFocused(true);
+      }
+    }, delayMs);
+  }, []);
+
+  useEffect(() => {
+    if (!isActive || !isViewSelected) {
+      if (pendingFocusTimerRef.current !== null) {
+        clearTimeout(pendingFocusTimerRef.current);
+        pendingFocusTimerRef.current = null;
+      }
+    }
+    return () => {
+      if (pendingFocusTimerRef.current !== null) {
+        clearTimeout(pendingFocusTimerRef.current);
+        pendingFocusTimerRef.current = null;
+      }
+    };
+  }, [isActive, isViewSelected]);
   const handleReplCtrlCRef = useRef<() => boolean>(() => false);
   const handleCancelExecutionRef = useRef<(blockId: string) => Promise<void> | void>(() => {});
   const [blocks, setBlocks] = useState<StreamBlock[]>([]);
@@ -467,16 +510,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Scroll to bottom and focus input on tab activation
   useEffect(() => {
-    if (isActive) {
+    if (isActive && isViewSelected) {
       scrollToBottom(true);
-      setTimeout(() => {
-        if (!inputRef.current?.disabled) {
-          inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
-        }
-      }, 50);
+      scheduleInputFocus(50, true);
     }
-  }, [isActive, scrollToBottom]);
+  }, [isActive, isViewSelected, scrollToBottom, scheduleInputFocus]);
 
   const connectBootstrapRef = useRef<{
     session: Session;
@@ -1035,17 +1073,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const isInteractivePromptWaiting = Boolean(interactivePromptInfo);
 
-  // Auto-focus input box whenever remote device requires interactive response
+  // Auto-focus input box whenever remote device requires interactive response (only on active tab)
   useEffect(() => {
-    if (interactivePromptInfo) {
+    if (interactivePromptInfo && isActive && isViewSelected) {
       scrollToBottom(true);
-      const timer = setTimeout(() => {
-        inputRef.current?.focus({ preventScroll: true });
-        setIsInputFocused(true);
-      }, 15);
-      return () => clearTimeout(timer);
+      scheduleInputFocus(15, true);
     }
-  }, [interactivePromptInfo, scrollToBottom]);
+  }, [interactivePromptInfo, isActive, isViewSelected, scrollToBottom, scheduleInputFocus]);
 
   const {
     hasPagerTriggered,
@@ -1150,13 +1184,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       invoke('unified_pty_repl_set_mode', { sessionId: session.id, mode }).catch(ignoreNonFatal('AgentStreamView'));
       if (mode === 'blocks') {
         setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
-        setTimeout(() => {
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }, 30);
+        scheduleInputFocus(30, true);
       }
     },
-    [session.id]
+    [session.id, scheduleInputFocus]
   );
 
 
@@ -1572,7 +1603,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
       setIsExecuting(false);
       setShowPendingBar(false);
-      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      scheduleInputFocus(30);
       return;
     }
 
@@ -1764,10 +1795,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           setLoginPromptStage('need_setup_input');
         }
         scrollToBottom(true);
-        setTimeout(() => {
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }, 50);
+        scheduleInputFocus(50, true);
       }
     } catch (err: unknown) {
       setIsReconnecting(false);
@@ -1886,10 +1914,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           },
         ]);
         scrollToBottom(true);
-        setTimeout(() => {
-          inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
-        }, 50);
+        scheduleInputFocus(50, true);
       } else {
         // Not logged in yet: maintain 'connecting' status and show interactive login or setup prompt
         onUpdateSessionStatus?.('connecting');
@@ -1906,10 +1931,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           setLoginPromptStage('need_user');
         }
         scrollToBottom(true);
-        setTimeout(() => {
-          inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
-        }, 50);
+        scheduleInputFocus(50, true);
       }
     } catch (err: unknown) {
       setIsReconnecting(false);
@@ -2191,10 +2213,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     } finally {
       setIsReconnecting(false);
       scrollToBottom(true);
-      setTimeout(() => {
-        inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
-      }, 50);
+      scheduleInputFocus(50, true);
     }
   };
   connectBootstrapRef.current.connectWithCredentials = connectWithCredentials;
@@ -2262,7 +2281,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setLoginPromptStage('need_password');
       }
       setIsReconnecting(false);
-      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+      scheduleInputFocus(50);
       return;
     }
 
@@ -2292,7 +2311,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (!hasConfiguredPassword) {
           setLoginPromptStage('need_password');
           setIsReconnecting(false);
-          setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+          scheduleInputFocus(50);
           return;
         }
         await handleConnectTelnetSession(effectiveUser, effectivePass);
@@ -2305,14 +2324,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (!effectiveUser) {
         setLoginPromptStage('need_user');
         setIsReconnecting(false);
-        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+        scheduleInputFocus(50);
         return;
       }
 
       if (session.authType !== 'key' && !hasConfiguredPassword) {
         setLoginPromptStage('need_password');
         setIsReconnecting(false);
-        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+        scheduleInputFocus(50);
         return;
       }
 
@@ -2464,7 +2483,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (/permission denied|authentication failed/i.test(errMsg)) {
         setRuntimePassword('');
         setLoginPromptStage('need_password');
-        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+        scheduleInputFocus(50);
       } else {
         setLoginPromptStage('idle');
       }
@@ -2880,7 +2899,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       setIsExecuting(false);
       setRemoteHostname(parent);
       pendingDone?.();
-      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+      scheduleInputFocus(30);
     }
   };
 
@@ -3271,7 +3290,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                   setSubshellConfirmPrompt('> ');
                 }
                 setIsExecuting(false);
-                setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 20);
+                scheduleInputFocus(20);
               }
             }, 200);
           }
@@ -4017,10 +4036,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           // Allow user to continue typing or press Enter to wake prompt
           setLoginPromptStage('need_setup_input');
         }
-        setTimeout(() => {
-          inputRef.current?.focus({ preventScroll: true });
-          setIsInputFocused(true);
-        }, 50);
+        scheduleInputFocus(50, true);
       } catch (err: unknown) {
         const errMsg = getErrorMessage(err);
         setBlocks((prev) => [
@@ -4132,11 +4148,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           } else if (authRes?.needs_password) {
             setSetupPromptLabel(authRes.interactive_prompt || 'Password: ');
             setLoginPromptStage('need_password');
-            setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+            scheduleInputFocus(50);
           } else if (authRes?.interactive_prompt) {
             setSetupPromptLabel(authRes.interactive_prompt);
             setLoginPromptStage('need_setup_input');
-            setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+            scheduleInputFocus(50);
           } else if (authRes?.error) {
             setBlocks((prev) => [
               ...prev,
@@ -4152,10 +4168,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               },
             ]);
             setLoginPromptStage('need_user');
-            setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+            scheduleInputFocus(50);
           } else {
             setLoginPromptStage('need_password');
-            setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+            scheduleInputFocus(50);
           }
         } catch (err: unknown) {
           const errMsg = getErrorMessage(err);
@@ -4196,7 +4212,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const needsPass = session.authType !== 'key' && !runtimePassword && !session.password;
       if (needsPass) {
         setLoginPromptStage('need_password');
-        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 30);
+        scheduleInputFocus(30);
       } else {
         setLoginPromptStage('authenticating');
         connectWithCredentials(enteredUser, runtimePassword || session.password || '');
@@ -4302,7 +4318,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           } else if (authRes?.interactive_prompt && !authRes?.needs_password) {
             setSetupPromptLabel(authRes.interactive_prompt);
             setLoginPromptStage('need_setup_input');
-            setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+            scheduleInputFocus(50);
           } else {
             authRetryCountRef.current += 1;
             if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
@@ -4321,7 +4337,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 },
               ]);
               setLoginPromptStage(session.user ? 'need_password' : 'need_user');
-              setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 50);
+              scheduleInputFocus(50);
             } else {
               authRetryCountRef.current = 0;
               authAbortedRef.current = true;
@@ -5861,11 +5877,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }}
       onTogglePasswordMask={() => {
         setManualPasswordMask((prev) => !prev);
-        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
+        scheduleInputFocus(0);
       }}
       onSendStdinEof={() => {
         invoke('unified_pty_write_stdin', { sessionId: session.id, data: '\x04' }).catch(ignoreNonFatal('AgentStreamView'));
-        setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
+        scheduleInputFocus(0);
       }}
       onEnterNativeCanvas={() => {
         invoke('unified_pty_enter_native_canvas', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
@@ -5955,10 +5971,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           setInput={setInput}
           setAgentStep={setAgentStep}
           onFocusInputWithCursor={() => {
-            setTimeout(() => {
-              inputRef.current?.focus({ preventScroll: true });
-              setIsInputFocused(true);
-            }, 10);
+            scheduleInputFocus(10, true);
           }}
         />
         {/* Display thinking badge, real-time AI tool trace, streaming plan & review previews */}
@@ -6056,10 +6069,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         onForceFoldCanvas={() => {
           invoke('unified_pty_leave_native_canvas', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
           setUnifiedAltScreen((prev) => ({ active: false, openId: prev.openId || 0 }));
-          setTimeout(() => {
-            inputRef.current?.focus({ preventScroll: true });
-            setIsInputFocused(true);
-          }, 30);
+          scheduleInputFocus(30, true);
         }}
         onApproveBlock={(blockId, cmd, goal) => handleApproveBlock(blockId, cmd, goal)}
         onRejectBlock={(blockId) => handleCancelBlock(blockId)}
@@ -6185,10 +6195,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               : `${slashCommand} `
           );
           setSkillsPopoverOpen(false);
-          setTimeout(() => {
-            inputRef.current?.focus({ preventScroll: true });
-            setIsInputFocused(true);
-          }, 20);
+          scheduleInputFocus(20, true);
         }}
         autoReview={autoReview}
         onToggleAutoReview={() => setAutoReview(!autoReview)}

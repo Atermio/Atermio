@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ExecutionReview } from '../types';
 import { CheckCircle2, AlertCircle, Play, Edit3, X, Copy, Check, Sparkles, ChevronDown, ChevronUp } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
@@ -6,6 +6,7 @@ import { useI18n } from '../utils/i18n';
 interface AiReviewCardProps {
   review: ExecutionReview;
   isAgentMode?: boolean;
+  isActive?: boolean;
   agentStep?: number;
   onApproveNext?: (command: string) => void;
   onFillInNext?: (command: string) => void;
@@ -15,6 +16,7 @@ interface AiReviewCardProps {
 export const AiReviewCard: React.FC<AiReviewCardProps> = ({
   review,
   isAgentMode = false,
+  isActive = true,
   agentStep = 1,
   onApproveNext,
   onFillInNext,
@@ -25,6 +27,15 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
   const [copied, setCopied] = useState<boolean>(false);
   const [agentCountdown, setAgentCountdown] = useState<number>(3);
   const [autoExecuting, setAutoExecuting] = useState<boolean>(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const hasNextCmd = !!review.next_command && !review.is_goal_met;
 
@@ -55,6 +66,7 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
   // Ctrl+E or Tab -> Fill in next command
   // Esc -> Dismiss
   useEffect(() => {
+    if (!isActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey && e.key === 'Enter') || (e.key === 'Enter' && hasNextCmd && review.next_command)) {
         if (hasNextCmd && review.next_command) {
@@ -76,13 +88,14 @@ export const AiReviewCard: React.FC<AiReviewCardProps> = ({
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [hasNextCmd, review.next_command, onApproveNext, onFillInNext, onDismiss]);
+  }, [isActive, hasNextCmd, review.next_command, onApproveNext, onFillInNext, onDismiss]);
 
   const handleCopy = () => {
     if (!review.next_command) return;
     navigator.clipboard.writeText(review.next_command);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
   };
 
   return (

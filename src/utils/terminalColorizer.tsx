@@ -2042,7 +2042,13 @@ export function cleanPagerLine(line: string): string {
   if (stripped === '^') {
     return line;
   }
-  if (isPagerMarker(stripped)) {
+  const isStandalonePager =
+    stripped === '---- More ----' ||
+    stripped === '--More--' ||
+    stripped === '---- More' ||
+    stripped === '----' ||
+    (stripped.startsWith('---- More') && stripped.endsWith('----') && stripped.length <= 24);
+  if (isStandalonePager) {
     return '---- More ----';
   }
   let res = line;

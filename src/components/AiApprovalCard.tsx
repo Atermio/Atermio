@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AiSuggestion } from '../types';
 import { Check, Edit3, X, Copy, ShieldAlert, AlertTriangle, Loader2, Settings } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
@@ -7,6 +7,7 @@ interface AiApprovalCardProps {
   suggestion: AiSuggestion;
   loading?: boolean;
   isAgentMode?: boolean;
+  isActive?: boolean;
   onApprove: (command: string) => void;
   onFillIn: (command: string) => void;
   onCancel: () => void;
@@ -17,6 +18,7 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
   suggestion,
   loading = false,
   isAgentMode = false,
+  isActive = true,
   onApprove,
   onFillIn,
   onCancel,
@@ -26,6 +28,15 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
   const [approved, setApproved] = useState(false);
   const [agentCountdown, setAgentCountdown] = useState<number>(2);
   const [copied, setCopied] = useState<boolean>(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // In Agent mode, auto-approve safe commands after countdown
   useEffect(() => {
@@ -54,7 +65,7 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
   // Ctrl+E or Tab -> Fill-in / Edit
   // Ctrl+Backspace or Esc -> Reject / Cancel
   useEffect(() => {
-    if (approved || loading || !suggestion.command) return;
+    if (!isActive || approved || loading || !suggestion.command) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey && e.key === 'Enter') || e.key === 'Enter') {
@@ -75,13 +86,14 @@ export const AiApprovalCard: React.FC<AiApprovalCardProps> = ({
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [suggestion, approved, loading, onApprove, onFillIn, onCancel]);
+  }, [isActive, suggestion, approved, loading, onApprove, onFillIn, onCancel]);
 
   const handleCopy = () => {
     if (!suggestion.command) return;
     navigator.clipboard.writeText(suggestion.command);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
   };
 
   return (
