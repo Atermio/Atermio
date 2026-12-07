@@ -769,33 +769,33 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
     const active = findMatchingActive(saved);
     if (!active) {
       return (
-        <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
-          <span className="w-1.5 h-1.5 rounded-full bg-slate-600" />
-          {t('session_manager_status_idle')}
+        <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 whitespace-nowrap shrink-0">
+          <span className="w-1.5 h-1.5 rounded-full bg-slate-500 shrink-0" />
+          <span>{t('session_manager_status_idle')}</span>
         </span>
       );
     }
     const status = active.connectionStatus || 'connected';
     if (status === 'connecting') {
       return (
-        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-amber-500/15 text-amber-300 border border-amber-500/30">
-          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-          {t('session_connecting')}
+        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-amber-500/15 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0">
+          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+          <span>{t('session_connecting')}</span>
         </span>
       );
     }
     if (status === 'error') {
       return (
-        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-rose-500/15 text-rose-300 border border-rose-500/30">
-          <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
-          {t('session_error')}
+        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-rose-500/15 text-rose-300 border border-rose-500/30 whitespace-nowrap shrink-0">
+          <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
+          <span>{t('session_error')}</span>
         </span>
       );
     }
     return (
-      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-        {t('session_connected')}
+      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0">
+        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+        <span>{t('session_connected')}</span>
       </span>
     );
   };
@@ -1317,7 +1317,7 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
                 </div>
               ) : viewMode === 'table' ? (
                 <div
-                  className={`rounded-xl border overflow-hidden ${
+                  className={`rounded-xl border overflow-x-auto ${
                     isLight ? 'bg-white border-slate-200' : 'bg-slate-950/60 border-slate-800/80'
                   }`}
                 >
@@ -1330,7 +1330,7 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
                             : 'bg-slate-900/80 border-slate-800 text-slate-400'
                         }`}
                       >
-                        <th className="w-10 px-3 py-2.5 text-center">
+                        <th className="w-10 px-3 py-2.5 text-center whitespace-nowrap">
                           <button
                             type="button"
                             onClick={toggleSelectAllFiltered}
@@ -1344,12 +1344,12 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
                             )}
                           </button>
                         </th>
-                        <th className="px-3 py-2.5 font-semibold">{t('session_manager_col_name')}</th>
-                        <th className="px-3 py-2.5 font-semibold w-24">{t('session_manager_col_protocol')}</th>
-                        <th className="px-3 py-2.5 font-semibold">{t('session_manager_col_endpoint')}</th>
-                        <th className="px-3 py-2.5 font-semibold hidden xl:table-cell">{t('session_manager_col_group')}</th>
-                        <th className="px-3 py-2.5 font-semibold w-28">{t('session_manager_col_status')}</th>
-                        <th className="px-3 py-2.5 font-semibold text-right w-52">{t('session_manager_col_actions')}</th>
+                        <th className="px-3 py-2.5 font-semibold whitespace-nowrap">{t('session_manager_col_name')}</th>
+                        <th className="px-3 py-2.5 font-semibold w-24 min-w-[84px] whitespace-nowrap">{t('session_manager_col_protocol')}</th>
+                        <th className="px-3 py-2.5 font-semibold whitespace-nowrap">{t('session_manager_col_endpoint')}</th>
+                        <th className="px-3 py-2.5 font-semibold hidden xl:table-cell whitespace-nowrap">{t('session_manager_col_group')}</th>
+                        <th className="px-3 py-2.5 font-semibold w-32 min-w-[104px] whitespace-nowrap">{t('session_manager_col_status')}</th>
+                        <th className="px-3 py-2.5 font-semibold text-right w-52 min-w-[196px] whitespace-nowrap">{t('session_manager_col_actions')}</th>
                       </tr>
                     </thead>
                     <tbody className={`divide-y ${isLight ? 'divide-slate-100' : 'divide-slate-800/60'}`}>
@@ -1388,7 +1388,7 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
                             </td>
                             <td className="px-3 py-2.5 max-w-[260px]">
                               <div className="flex items-center gap-2.5 min-w-0">
-                                {getIcon(session.type, 'w-4 h-4')}
+                                {getIcon(session.type, 'w-4 h-4 shrink-0')}
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-1.5 min-w-0">
                                     <span
@@ -1426,9 +1426,9 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
                                 </div>
                               </div>
                             </td>
-                            <td className="px-3 py-2.5">
+                            <td className="px-3 py-2.5 whitespace-nowrap">
                               <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono uppercase border ${getProtocolBadgeClasses(
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono uppercase border whitespace-nowrap ${getProtocolBadgeClasses(
                                   session.type,
                                   isLight
                                 )}`}
@@ -1485,8 +1485,8 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
                                 </button>
                               )}
                             </td>
-                            <td className="px-3 py-2.5">{renderStatusBadge(session)}</td>
-                            <td className="px-3 py-2.5">
+                            <td className="px-3 py-2.5 whitespace-nowrap">{renderStatusBadge(session)}</td>
+                            <td className="px-3 py-2.5 whitespace-nowrap">
                               <div className="flex items-center justify-end gap-1">
                                 <button
                                   type="button"

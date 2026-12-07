@@ -4,6 +4,7 @@ pub mod cloud_sync;
 pub mod completion;
 pub mod device;
 pub mod file_manager;
+pub mod git_info;
 pub mod graphical;
 pub mod hub;
 pub mod kb;
@@ -2607,6 +2608,7 @@ pub fn run() {
             file_manager::local_ops::get_desktop_dir,
             file_manager::local_ops::open_path_in_os,
             file_manager::local_ops::read_local_file_bytes,
+            git_info::get_local_git_status,
             save_zmodem_file,
             ssh_config::get_default_ssh_config_path,
             ssh_config::parse_ssh_config_hosts,

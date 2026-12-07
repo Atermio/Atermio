@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { formatTerminalPrompt } from '../streamPromptFormatter';
+import {
+  formatGitPromptSummary,
+  formatGitProviderLabel,
+  formatTerminalPrompt,
+} from '../streamPromptFormatter';
 import type { Session } from '../../types';
 
 const baseSshSession: Session = {
@@ -77,5 +81,33 @@ describe('formatTerminalPrompt', () => {
       unifiedNestingDepth: 0,
     });
     expect(fallback).toBe('[root@10.0.2.200 log]# ');
+  });
+
+  it('formats local git repository provider labels and compact/full prompt summaries', () => {
+    expect(formatGitProviderLabel('github')).toBe('GitHub');
+    expect(formatGitProviderLabel('gitee')).toBe('Gitee');
+    expect(formatGitProviderLabel('gitlab')).toBe('GitLab');
+    expect(formatGitProviderLabel(null)).toBe('Git');
+
+    const sample = {
+      repo_name: 'aiterminal',
+      repo_slug: 'octocat/aiterminal',
+      provider: 'github',
+      branch: 'main',
+      dirty: true,
+      staged: 1,
+      modified: 2,
+      untracked: 0,
+      ahead: 3,
+      behind: 1,
+    };
+    expect(formatGitPromptSummary(sample, false)).toBe('octocat/aiterminal · main* ↑3 ↓1');
+    expect(formatGitPromptSummary(sample, true)).toBe('main* ↑3 ↓1');
+    expect(
+      formatGitPromptSummary(
+        { ...sample, repo_slug: null, dirty: false, ahead: 0, behind: 0 },
+        false
+      )
+    ).toBe('aiterminal · main');
   });
 });

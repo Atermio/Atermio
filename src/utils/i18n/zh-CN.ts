@@ -2238,6 +2238,14 @@ export const zhCN = {
   status_disk_partitions_count: '共 {count} 个分区',
   status_disk_local_primary: '本地主分区',
   status_copy_disk_tooltip: '一键复制所有磁盘分区使用详情',
+  git_prompt_repo: '仓库',
+  git_prompt_branch: '分支',
+  git_prompt_clean: '工作区干净',
+  git_prompt_staged: '已暂存',
+  git_prompt_modified: '已修改',
+  git_prompt_untracked: '未跟踪',
+  git_prompt_ahead: '领先',
+  git_prompt_behind: '落后',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;

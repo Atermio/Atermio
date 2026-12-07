@@ -1,8 +1,9 @@
 import React from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Database, RefreshCw, Terminal, XCircle } from 'lucide-react';
+import { Database, GitBranch, RefreshCw, Terminal, XCircle } from 'lucide-react';
 import type { Session } from '../types';
 import type { GhostCandidate, InlineTypoHint } from '../utils/commandCorrector';
+import { formatGitProviderLabel, type LocalGitStatus } from '../utils/streamPromptFormatter';
 import { replDialectLabel } from '../utils/unifiedPty';
 import { useI18n } from '../utils/i18n';
 import { StreamPromptHelperBanners } from './StreamPromptHelperBanners';
@@ -25,6 +26,8 @@ interface InteractivePromptInfo {
 interface StreamCommandInputBarProps {
   session: Session;
   isLightTheme?: boolean;
+  isSplitMode?: boolean;
+  localGitStatus?: LocalGitStatus | null;
   input: string;
   inputRef: React.RefObject<HTMLInputElement | HTMLTextAreaElement | null>;
   isInputDisabled: boolean;
@@ -80,6 +83,8 @@ interface StreamCommandInputBarProps {
 export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
   session,
   isLightTheme,
+  isSplitMode,
+  localGitStatus,
   input,
   inputRef,
   isInputDisabled,
@@ -174,6 +179,52 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
       ? t('input_placeholder_agent')
       : t('input_placeholder_shell');
 
+  const showInlineGitPrompt = Boolean(
+    localGitStatus &&
+      session.type === 'local' &&
+      !isPasswordMode &&
+      !isSubshellPasswordPrompt &&
+      !subshellConfirmPrompt &&
+      !isUnifiedStdinPassthrough &&
+      !interactivePromptInfo &&
+      !replSession &&
+      loginPromptStage === 'idle'
+  );
+
+  const gitTooltip = React.useMemo(() => {
+    if (!localGitStatus) return '';
+    const providerLabel = formatGitProviderLabel(localGitStatus.provider);
+    const repoTarget = localGitStatus.repo_slug || localGitStatus.repo_name;
+    const parts: string[] = [
+      `${providerLabel} · ${repoTarget}`,
+      `${t('git_prompt_branch')}: ${localGitStatus.branch}`,
+    ];
+    if (!localGitStatus.dirty) {
+      parts.push(t('git_prompt_clean'));
+    } else {
+      const changes: string[] = [];
+      if (localGitStatus.staged > 0) {
+        changes.push(`${t('git_prompt_staged')} ${localGitStatus.staged}`);
+      }
+      if (localGitStatus.modified > 0) {
+        changes.push(`${t('git_prompt_modified')} ${localGitStatus.modified}`);
+      }
+      if (localGitStatus.untracked > 0) {
+        changes.push(`${t('git_prompt_untracked')} ${localGitStatus.untracked}`);
+      }
+      if (changes.length > 0) {
+        parts.push(changes.join(' · '));
+      }
+    }
+    if (localGitStatus.ahead > 0 || localGitStatus.behind > 0) {
+      const syncParts: string[] = [];
+      if (localGitStatus.ahead > 0) syncParts.push(`${t('git_prompt_ahead')} ${localGitStatus.ahead}`);
+      if (localGitStatus.behind > 0) syncParts.push(`${t('git_prompt_behind')} ${localGitStatus.behind}`);
+      parts.push(syncParts.join(' / '));
+    }
+    return parts.join(' | ');
+  }, [localGitStatus, t]);
+
   return (
     <div
       className={`flex flex-col pt-0.5 pb-6 min-w-0 ${
@@ -244,7 +295,7 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
       )}
 
       <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
-        <div className="flex items-center max-w-full font-mono text-xs select-none">
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 max-w-full font-mono text-xs select-none">
           <span
             className={`${
               isRemoteNotConnected && !isLoginPrompt
@@ -272,6 +323,54 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                 : '> '
               : promptLabel}
           </span>
+          {showInlineGitPrompt && localGitStatus && (
+            <span
+              title={gitTooltip}
+              className="inline-flex items-center gap-1 font-mono text-[11px] leading-none"
+            >
+              <GitBranch
+                className={`w-3 h-3 shrink-0 ${
+                  isLightTheme ? 'text-blue-600' : 'text-sky-400'
+                }`}
+              />
+              {!isSplitMode && (localGitStatus.repo_slug || localGitStatus.repo_name) && (
+                <span className={isLightTheme ? 'text-slate-500' : 'text-slate-400'}>
+                  {localGitStatus.repo_slug || localGitStatus.repo_name}
+                </span>
+              )}
+              {!isSplitMode && (localGitStatus.repo_slug || localGitStatus.repo_name) && (
+                <span className={isLightTheme ? 'text-slate-400' : 'text-slate-600'}>·</span>
+              )}
+              <span
+                className={`font-semibold ${
+                  isLightTheme ? 'text-blue-600' : 'text-sky-400'
+                }`}
+              >
+                {localGitStatus.branch}
+              </span>
+              {localGitStatus.dirty && (
+                <span
+                  className={`font-bold ${
+                    isLightTheme ? 'text-amber-600' : 'text-amber-400'
+                  }`}
+                >
+                  *
+                </span>
+              )}
+              {localGitStatus.ahead > 0 && (
+                <span
+                  className={isLightTheme ? 'text-emerald-700' : 'text-emerald-400'}
+                >
+                  ↑{localGitStatus.ahead}
+                </span>
+              )}
+              {localGitStatus.behind > 0 && (
+                <span className={isLightTheme ? 'text-rose-600' : 'text-rose-400'}>
+                  ↓{localGitStatus.behind}
+                </span>
+              )}
+            </span>
+          )}
           {isPasswordMode && (
             <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5 flex-shrink-0" />
           )}

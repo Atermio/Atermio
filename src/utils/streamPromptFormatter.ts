@@ -1,5 +1,48 @@
 import type { Session } from '../types';
 
+export interface LocalGitStatus {
+  repo_name: string;
+  repo_slug?: string | null;
+  provider?: string | null;
+  branch: string;
+  dirty: boolean;
+  staged: number;
+  modified: number;
+  untracked: number;
+  ahead: number;
+  behind: number;
+}
+
+export function formatGitProviderLabel(provider?: string | null): string {
+  switch ((provider || '').toLowerCase()) {
+    case 'github':
+      return 'GitHub';
+    case 'gitee':
+      return 'Gitee';
+    case 'gitlab':
+      return 'GitLab';
+    case 'bitbucket':
+      return 'Bitbucket';
+    default:
+      return 'Git';
+  }
+}
+
+export function formatGitPromptSummary(git: LocalGitStatus, compact: boolean = false): string {
+  const dirtyMark = git.dirty ? '*' : '';
+  const abParts: string[] = [];
+  if (git.ahead > 0) abParts.push(`↑${git.ahead}`);
+  if (git.behind > 0) abParts.push(`↓${git.behind}`);
+  const abSuffix = abParts.length > 0 ? ` ${abParts.join(' ')}` : '';
+  if (compact) {
+    return `${git.branch}${dirtyMark}${abSuffix}`;
+  }
+  const repoDisplay = git.repo_slug || git.repo_name;
+  return repoDisplay
+    ? `${repoDisplay} · ${git.branch}${dirtyMark}${abSuffix}`
+    : `${git.branch}${dirtyMark}${abSuffix}`;
+}
+
 export interface FormatTerminalPromptParams {
   session: Session;
   replMode?: 'blocks' | 'canvas' | null;

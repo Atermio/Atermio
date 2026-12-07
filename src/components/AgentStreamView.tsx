@@ -51,7 +51,7 @@ import {
   isCommandNotFoundOutput as checkCommandNotFoundOutput,
   isNonErrorNonZeroExit,
 } from '../utils/streamExecutionHelpers';
-import { formatTerminalPrompt } from '../utils/streamPromptFormatter';
+import { formatTerminalPrompt, type LocalGitStatus } from '../utils/streamPromptFormatter';
 import { buildNativeCanvasHistorySeed } from '../utils/streamCanvasHistory';
 import { AiThinkingPreview } from './AiThinkingPreview';
 import { StreamCompletionPopovers } from './StreamCompletionPopovers';
@@ -404,6 +404,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [currentCwd, setCurrentCwd] = useState<string>('~');
   const currentCwdRef = useRef<string>('~');
   currentCwdRef.current = currentCwd;
+  const [localGitStatus, setLocalGitStatus] = useState<LocalGitStatus | null>(null);
+  const gitQuerySeqRef = useRef<number>(0);
   const batchAbortRef = useRef<boolean>(false);
   const rootCwdRef = useRef<string>('~');
   const onCwdChangeRef = useRef(onCwdChange);
@@ -5790,11 +5792,41 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
   }, [input, replSession?.mode, isInputDisabled]);
 
+  // Refresh local Git repository metadata (branch, remote slug, dirty, ahead/behind)
+  // whenever CWD changes, a command finishes, or the local tab regains focus.
+  useEffect(() => {
+    if (session.type !== 'local' || unifiedNestingDepth > 0 || replSession) {
+      setLocalGitStatus(null);
+      return;
+    }
+    if (isExecuting) {
+      return;
+    }
+    const seq = ++gitQuerySeqRef.current;
+    const queryCwd = currentCwd || '~';
+    const timer = window.setTimeout(() => {
+      invoke<LocalGitStatus | null>('get_local_git_status', { cwd: queryCwd })
+        .then((res) => {
+          if (gitQuerySeqRef.current === seq) {
+            setLocalGitStatus(res || null);
+          }
+        })
+        .catch(() => {
+          if (gitQuerySeqRef.current === seq) {
+            setLocalGitStatus(null);
+          }
+        });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [session.type, currentCwd, unifiedNestingDepth, replSession, isExecuting, isActive]);
+
   // Unified command line input component (reused in both default stream mode and interactive sessions)
   const renderCommandLineInput = () => (
     <StreamCommandInputBar
       session={session}
       isLightTheme={theme.isLight}
+      isSplitMode={isSplitMode}
+      localGitStatus={localGitStatus}
       input={input}
       inputRef={inputRef}
       isInputDisabled={isInputDisabled}

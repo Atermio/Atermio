@@ -2236,4 +2236,12 @@ export const enUS: Record<I18nKey, string> = {
   status_disk_partitions_count: '{count} Partitions',
   status_disk_local_primary: 'Local Disk',
   status_copy_disk_tooltip: 'Copy Disk Mount Info',
+  git_prompt_repo: 'Repo',
+  git_prompt_branch: 'Branch',
+  git_prompt_clean: 'Working tree clean',
+  git_prompt_staged: 'Staged',
+  git_prompt_modified: 'Modified',
+  git_prompt_untracked: 'Untracked',
+  git_prompt_ahead: 'Ahead',
+  git_prompt_behind: 'Behind',
 };
