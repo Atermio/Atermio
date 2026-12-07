@@ -24,7 +24,6 @@ import {
   ChevronUp,
   CornerLeftUp,
   Search,
-  MoreVertical,
   X,
   Check,
   AlertCircle,
@@ -36,7 +35,6 @@ import {
   ArrowLeftRight,
   ArrowRight,
   ArrowLeft,
-  ExternalLink,
   Files,
   FolderUp,
   SlidersHorizontal,
@@ -70,6 +68,7 @@ import {
   type FileManagerPromptState,
 } from './fileManager/FileManagerContextMenu';
 import { FileManagerPromptModal } from './fileManager/FileManagerPromptModal';
+import { FileManagerTableCell } from './fileManager/FileManagerTableCell';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 export { formatPermissions, formatFileTime };
@@ -2353,149 +2352,25 @@ export const FileManager: React.FC<FileManagerProps> = ({
     }, 0);
   }, [columnOrder, columnWidths]);
 
-  const renderRemoteTableCell = (file: RemoteFileInfo, colKey: ColumnKey) => {
-    switch (colKey) {
-      case 'name':
-        return (
-          <td
-            key="name"
-            style={{ width: `${columnWidths.name}px` }}
-            className="py-1.5 px-2.5 truncate overflow-hidden align-middle"
-          >
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span
-                data-native-drag="true"
-                draggable={!file.is_dir}
-                onMouseEnter={() => {
-                  if (!file.is_dir && !stagedRemoteFilesRef.current.has(file.path)) {
-                    invoke<string>('prepare_remote_file_for_drag', {
-                      session: getBackendSession(),
-                      remotePath: file.path,
-                    }).then((staged) => {
-                      stagedRemoteFilesRef.current.set(file.path, staged);
-                    }).catch(ignoreNonFatal('FileManager'));
-                  }
-                }}
-                onDragStart={(e) => handleNativeDragStart(e, file, false)}
-                className="cursor-grab active:cursor-grabbing hover:scale-110 transition-transform flex-shrink-0"
-                title={t('drag_to_desktop_tip')}
-              >
-                {getFileIcon(file)}
-              </span>
-              <span className="truncate">{file.name}</span>
-              {file.is_symlink && file.target && (
-                <span className="text-[10px] text-slate-500 truncate">→ {file.target}</span>
-              )}
-            </div>
-          </td>
-        );
-      case 'size':
-        return (
-          <td
-            key="size"
-            style={{ width: `${columnWidths.size || DEFAULT_COLUMN_WIDTHS.size}px` }}
-            className="py-1.5 px-1.5 text-right text-slate-400 font-mono text-[11px] whitespace-nowrap overflow-hidden align-middle"
-          >
-            {file.is_dir ? '-' : formatBytes(file.size)}
-          </td>
-        );
-      case 'actions': {
-        const actWidth = 78;
-        return (
-          <td
-            key="actions"
-            style={{ width: `${actWidth}px` }}
-            className="py-1 px-1 text-left whitespace-nowrap overflow-visible align-middle"
-          >
-            <div className="flex items-center justify-start gap-0.5 opacity-70 group-hover:opacity-100 transition-opacity">
-              {!file.is_dir ? (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleOpenWithLocalApp(file, false);
-                  }}
-                  className="p-1 w-[22px] h-[22px] flex items-center justify-center rounded hover:bg-slate-700/60 text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer flex-shrink-0"
-                  title={t('open_with_local_app')}
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </button>
-              ) : (
-                <div className="w-[22px] h-[22px] flex-shrink-0 pointer-events-none" />
-              )}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startDownloadTask(file);
-                }}
-                className="p-1 w-[22px] h-[22px] flex items-center justify-center rounded hover:bg-slate-700/60 text-slate-400 hover:text-sky-300 transition-colors cursor-pointer flex-shrink-0"
-                title={file.is_dir ? t('download_folder') : t('download_file')}
-              >
-                <DownloadCloud className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedRemoteFiles([file]);
-                  setContextMenu({
-                    x: e.clientX,
-                    y: e.clientY,
-                    file,
-                    isLocal: false,
-                  });
-                }}
-                className="p-1 w-[22px] h-[22px] flex items-center justify-center rounded hover:bg-slate-700/60 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer flex-shrink-0"
-              >
-                <MoreVertical className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </td>
-        );
-      }
-      case 'modified':
-        return (
-          <td
-            key="modified"
-            style={{ width: `${columnWidths.modified}px` }}
-            className="py-1.5 px-2 text-slate-500 font-mono text-[11px] whitespace-nowrap overflow-hidden truncate"
-          >
-            {formatFileTime(file.modified, file.modified_str)}
-          </td>
-        );
-      case 'permissions':
-        return (
-          <td
-            key="permissions"
-            style={{ width: `${columnWidths.permissions}px` }}
-            className="py-1.5 px-2 text-slate-300 font-mono text-[11px] whitespace-nowrap overflow-hidden"
-          >
-            {formatPermissions(file.permissions, file.is_dir)}
-          </td>
-        );
-      case 'owner':
-        return (
-          <td
-            key="owner"
-            style={{ width: `${columnWidths.owner}px` }}
-            className="py-1.5 px-2 text-slate-400 font-mono text-[11px] truncate overflow-hidden"
-          >
-            {file.owner || '-'}
-          </td>
-        );
-      case 'group':
-        return (
-          <td
-            key="group"
-            style={{ width: `${columnWidths.group}px` }}
-            className="py-1.5 px-2 text-slate-400 font-mono text-[11px] truncate overflow-hidden"
-          >
-            {file.group || '-'}
-          </td>
-        );
-    }
-  };
+  const renderRemoteTableCell = (file: RemoteFileInfo, colKey: ColumnKey) => (
+    <FileManagerTableCell
+      key={colKey}
+      file={file}
+      colKey={colKey}
+      isLocal={false}
+      columnWidths={columnWidths}
+      defaultColumnWidths={DEFAULT_COLUMN_WIDTHS}
+      stagedRemoteFilesRef={stagedRemoteFilesRef}
+      getBackendSession={getBackendSession}
+      getFileIcon={getFileIcon}
+      onNativeDragStart={handleNativeDragStart}
+      onOpenWithLocalApp={handleOpenWithLocalApp}
+      onTransferPrimary={startDownloadTask}
+      onSelectForContextMenu={(f) => setSelectedRemoteFiles([f])}
+      onOpenContextMenu={setContextMenu}
+      t={t}
+    />
+  );
 
   const localTableMinWidth = useMemo(() => {
     return localColumnOrder.reduce((sum, key) => {
@@ -2504,139 +2379,23 @@ export const FileManager: React.FC<FileManagerProps> = ({
     }, 0);
   }, [localColumnOrder, localColumnWidths]);
 
-  const renderLocalTableCell = (file: RemoteFileInfo, colKey: ColumnKey) => {
-    switch (colKey) {
-      case 'name':
-        return (
-          <td
-            key="name"
-            style={{ width: `${localColumnWidths.name}px` }}
-            className="py-1.5 px-2.5 truncate overflow-hidden align-middle"
-          >
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span
-                data-native-drag="true"
-                draggable={!file.is_dir}
-                onDragStart={(e) => handleNativeDragStart(e, file, true)}
-                className="cursor-grab active:cursor-grabbing hover:scale-110 transition-transform flex-shrink-0"
-                title={t('drag_to_desktop_tip')}
-              >
-                {getFileIcon(file)}
-              </span>
-              <span className="truncate">{file.name}</span>
-              {file.is_symlink && file.target && (
-                <span className="text-[10px] text-slate-500 truncate">→ {file.target}</span>
-              )}
-            </div>
-          </td>
-        );
-      case 'size':
-        return (
-          <td
-            key="size"
-            style={{ width: `${localColumnWidths.size || DEFAULT_COLUMN_WIDTHS.size}px` }}
-            className="py-1.5 px-1.5 text-right text-slate-400 font-mono text-[11px] whitespace-nowrap overflow-hidden align-middle"
-          >
-            {file.is_dir ? '-' : formatBytes(file.size)}
-          </td>
-        );
-      case 'actions': {
-        const actWidth = 78;
-        return (
-          <td
-            key="actions"
-            style={{ width: `${actWidth}px` }}
-            className="py-1 px-1 text-left whitespace-nowrap overflow-visible align-middle"
-          >
-            <div className="flex items-center justify-start gap-0.5 opacity-70 group-hover:opacity-100 transition-opacity">
-              {!file.is_dir ? (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleOpenWithLocalApp(file, true);
-                  }}
-                  className="p-1 w-[22px] h-[22px] flex items-center justify-center rounded hover:bg-slate-700/60 text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer flex-shrink-0"
-                  title={t('open_with_local_app')}
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </button>
-              ) : (
-                <div className="w-[22px] h-[22px] flex-shrink-0 pointer-events-none" />
-              )}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startUploadTask(file);
-                }}
-                className="p-1 w-[22px] h-[22px] flex items-center justify-center rounded hover:bg-slate-700/60 text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer flex-shrink-0"
-                title={file.is_dir ? t('upload_folder') : t('upload_to_remote')}
-              >
-                <UploadCloud className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedLocalFiles([file]);
-                  setContextMenu({
-                    x: e.clientX,
-                    y: e.clientY,
-                    file,
-                    isLocal: true,
-                  });
-                }}
-                className="p-1 w-[22px] h-[22px] flex items-center justify-center rounded hover:bg-slate-700/60 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer flex-shrink-0"
-              >
-                <MoreVertical className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </td>
-        );
-      }
-      case 'modified':
-        return (
-          <td
-            key="modified"
-            style={{ width: `${localColumnWidths.modified}px` }}
-            className="py-1.5 px-2 text-slate-500 font-mono text-[11px] whitespace-nowrap overflow-hidden truncate"
-          >
-            {formatFileTime(file.modified, file.modified_str)}
-          </td>
-        );
-      case 'permissions':
-        return (
-          <td
-            key="permissions"
-            style={{ width: `${localColumnWidths.permissions}px` }}
-            className="py-1.5 px-2 text-slate-300 font-mono text-[11px] whitespace-nowrap overflow-hidden"
-          >
-            {formatPermissions(file.permissions, file.is_dir)}
-          </td>
-        );
-      case 'owner':
-        return (
-          <td
-            key="owner"
-            style={{ width: `${localColumnWidths.owner}px` }}
-            className="py-1.5 px-2 text-slate-400 font-mono text-[11px] truncate overflow-hidden"
-          >
-            {file.owner || '-'}
-          </td>
-        );
-      case 'group':
-        return (
-          <td
-            key="group"
-            style={{ width: `${localColumnWidths.group}px` }}
-            className="py-1.5 px-2 text-slate-400 font-mono text-[11px] truncate overflow-hidden"
-          >
-            {file.group || '-'}
-          </td>
-        );
-    }
-  };
+  const renderLocalTableCell = (file: RemoteFileInfo, colKey: ColumnKey) => (
+    <FileManagerTableCell
+      key={colKey}
+      file={file}
+      colKey={colKey}
+      isLocal={true}
+      columnWidths={localColumnWidths}
+      defaultColumnWidths={DEFAULT_COLUMN_WIDTHS}
+      getFileIcon={getFileIcon}
+      onNativeDragStart={handleNativeDragStart}
+      onOpenWithLocalApp={handleOpenWithLocalApp}
+      onTransferPrimary={startUploadTask}
+      onSelectForContextMenu={(f) => setSelectedLocalFiles([f])}
+      onOpenContextMenu={setContextMenu}
+      t={t}
+    />
+  );
 
   if (!isOpen) return null;
 

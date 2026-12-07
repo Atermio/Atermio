@@ -1,0 +1,508 @@
+//! Session startup and shell-integration handshake (`open_local` & `open_ssh`)
+//! for `UnifiedPtyManager`.
+
+use std::time::{Duration, Instant};
+use tauri::AppHandle;
+
+use crate::remote::{self, RemoteSessionConfig};
+
+use super::bootstrap::{build_posix_bootstrap_line, build_powershell_bootstrap};
+use super::command_builder::build_unified_ssh_args_and_envs;
+use super::output_clean::build_clean_output;
+use super::protocol::{
+    detect_explicit_osc133_shell_banner, looks_like_interactive_login_menu,
+    looks_like_network_switch_banner, looks_like_non_posix_bootstrap_error,
+    looks_like_ssh_auth_error, looks_like_strict_posix_prompt,
+};
+use super::types::{next_canvas_epoch, ShellKind, UnifiedAltScreenEvent, UnifiedSessionInfo};
+use super::{emit_unified_state_frame, UnifiedPtyManager};
+
+impl UnifiedPtyManager {
+    /// Opens (or re-opens) a persistent Unified Real PTY for a local PowerShell / Bash / Zsh session.
+    pub fn open_local(
+        &self,
+        app: AppHandle,
+        session_id: String,
+        initial_cwd: Option<String>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<UnifiedSessionInfo, String> {
+        self.close_session(&session_id);
+
+        let c = cols.max(40);
+        let r = rows.max(12);
+        let nonce = format!("{:x}", uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF);
+
+        #[cfg(target_os = "windows")]
+        let (program, args, default_kind) = (
+            "powershell.exe".to_string(),
+            vec![
+                "-NoLogo".to_string(),
+                "-NoProfile".to_string(),
+                "-NoExit".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+            ],
+            ShellKind::PowerShell,
+        );
+
+        #[cfg(not(target_os = "windows"))]
+        let (program, args, default_kind) = {
+            let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+            let base = sh.rsplit('/').next().unwrap_or(&sh);
+            let kind = match base {
+                "zsh" => ShellKind::Zsh,
+                "bash" => ShellKind::Bash,
+                "fish" => ShellKind::Fish,
+                "nu" | "nushell" => ShellKind::Nushell,
+                _ => ShellKind::Sh,
+            };
+            let launch_args = if kind == ShellKind::Nushell {
+                vec!["--interactive".to_string()]
+            } else {
+                vec!["-i".to_string()]
+            };
+            (sh, launch_args, kind)
+        };
+
+        let resolved_cwd = initial_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != "~" && std::path::Path::new(d).is_dir())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|p| p.to_str().map(|s| s.strip_prefix(r"\\?\").unwrap_or(s).to_string()))
+            });
+
+        let envs = vec![
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+            ("CLICOLOR".to_string(), "1".to_string()),
+            ("FORCE_COLOR".to_string(), "1".to_string()),
+        ];
+
+        let sess = self.spawn_unified_pty(
+            app,
+            session_id.clone(),
+            false,
+            default_kind,
+            nonce.clone(),
+            program,
+            args,
+            envs,
+            resolved_cwd,
+            None,
+            c,
+            r,
+            None,
+        )?;
+
+        // Inject in-memory shell integration bootstrap for POSIX / PowerShell shells;
+        // native OSC 133 shells (`fish`, `nushell`) emit `OSC 133;A/B/C/D` natively without a POSIX hook.
+        if !default_kind.is_native_osc133() {
+            let bootstrap = if cfg!(target_os = "windows") {
+                build_powershell_bootstrap(&nonce)
+            } else {
+                build_posix_bootstrap_line(&nonce, c, r)
+            };
+            sess.write_raw(bootstrap.as_bytes())?;
+        }
+
+        // Wait up to 8s for READY frame (or native OSC 133 prompt readiness)
+        let started_wait = Instant::now();
+        let deadline = started_wait + Duration::from_secs(8);
+        let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        while rt.ready_info.is_none() && rt.alive && rt.boot_error.is_none() {
+            if rt.saw_native_osc133_prompt
+                && (default_kind.is_native_osc133()
+                    && (rt.saw_native_osc133_prompt_end
+                        || started_wait.elapsed() >= Duration::from_millis(900))
+                    || (!default_kind.is_native_osc133()
+                        && (looks_like_non_posix_bootstrap_error(&rt.pre_ready_plain).is_some()
+                            || started_wait.elapsed() >= Duration::from_millis(3500))))
+            {
+                let kind = detect_explicit_osc133_shell_banner(&rt.pre_ready_plain)
+                    .or_else(|| looks_like_non_posix_bootstrap_error(&rt.pre_ready_plain))
+                    .unwrap_or_else(|| {
+                        if default_kind.is_native_osc133() {
+                            default_kind
+                        } else {
+                            ShellKind::OscNative
+                        }
+                    });
+                let local_host = std::env::var("HOSTNAME")
+                    .or_else(|_| std::env::var("COMPUTERNAME"))
+                    .unwrap_or_else(|_| "localhost".to_string());
+                let local_user = std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_default();
+                let local_os = std::env::consts::OS.to_string();
+                let info = rt.promote_root_to_native_osc133(
+                    &session_id,
+                    kind,
+                    &local_host,
+                    &local_user,
+                    &local_os,
+                    &nonce,
+                    true,
+                );
+                let state_ev = rt.state_snapshot(&session_id);
+                drop(rt);
+                emit_unified_state_frame(&sess.app, &session_id, Some(state_ev), Vec::new(), None);
+                return Ok(info);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, _) = sess
+                .notify
+                .wait_timeout(rt, rem.min(Duration::from_millis(100)))
+                .unwrap_or_else(|e| e.into_inner());
+            rt = guard;
+        }
+
+        if let Some(info) = rt.ready_info.clone() {
+            return Ok(info);
+        }
+        let err = rt
+            .boot_error
+            .clone()
+            .unwrap_or_else(|| "Local unified PTY initialization timed out".to_string());
+        drop(rt);
+        self.close_session(&session_id);
+        Err(err)
+    }
+
+    /// Opens a persistent Unified Real PTY for an SSH session.
+    /// Automatically detects Network Switches / non-POSIX appliances and returns `is_switch = true`
+    /// so the caller seamlessly hands off to the independent Switch Engine.
+    pub fn open_ssh(
+        &self,
+        app: AppHandle,
+        sess_cfg: RemoteSessionConfig,
+        cols: u16,
+        rows: u16,
+        prefer_block_stream_after_menu: bool,
+    ) -> Result<UnifiedSessionInfo, String> {
+        let session_id = sess_cfg.id.clone();
+        self.close_session(&session_id);
+
+        // Immediately route known switch sessions to the independent Device Engine
+        if remote::is_network_device_session(&sess_cfg) || remote::is_ssh_session_switch(&session_id) {
+            return Ok(UnifiedSessionInfo {
+                session_id,
+                cwd: "~".into(),
+                hostname: sess_cfg.host.unwrap_or_default(),
+                user: sess_cfg.user.unwrap_or_default(),
+                os_name: "Network Switch CLI".into(),
+                os_kernel: String::new(),
+                welcome_banner: String::new(),
+                shell_kind: "switch".into(),
+                is_switch: true,
+                prompt: String::new(),
+            });
+        }
+
+        let c = cols.max(40);
+        let r = rows.max(12);
+        let nonce = format!("{:x}", uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF);
+
+        let (program, args, envs, cleanup) = build_unified_ssh_args_and_envs(&app, &sess_cfg);
+        let sess = self.spawn_unified_pty(
+            app.clone(),
+            session_id.clone(),
+            true,
+            ShellKind::Bash,
+            nonce.clone(),
+            program,
+            args,
+            envs,
+            None,
+            cleanup,
+            c,
+            r,
+            Some(sess_cfg.clone()),
+        )?;
+
+        // Phase A: wait briefly for initial SSH handshake & remote prompt/banner (detecting auth
+        // errors, switch prompts, native OSC 133 non-POSIX shells, or interactive login menus).
+        let handshake_deadline = Instant::now() + Duration::from_secs(12);
+        let mut injected = false;
+        let mut injected_at: Option<Instant> = None;
+        let mut last_len = 0usize;
+        let mut quiet_since: Option<Instant> = None;
+
+        {
+            let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            while rt.alive && rt.boot_error.is_none() && !rt.detected_switch && rt.ready_info.is_none() {
+                if Instant::now() >= handshake_deadline {
+                    break;
+                }
+                let cur_len = rt.pre_ready_plain.len();
+                if cur_len > last_len {
+                    last_len = cur_len;
+                    quiet_since = Some(Instant::now());
+                }
+
+                // If POSIX bootstrap was already injected and rejected (or timed out after 3s) on a
+                // remote shell that emits native `OSC 133;A/B` (e.g. `fish` with empty greeting,
+                // `nushell`, or no-`base64` Starship container), promote straight into Native OSC 133
+                // Smart Block Stream instead of degrading to a non-POSIX legacy fallback!
+                if injected && rt.saw_native_osc133_prompt {
+                    let boot_err_kind = looks_like_non_posix_bootstrap_error(&rt.pre_ready_plain);
+                    let timed_out = injected_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(3))
+                        .unwrap_or(false);
+                    if boot_err_kind.is_some() || timed_out {
+                        let kind = boot_err_kind
+                            .or_else(|| detect_explicit_osc133_shell_banner(&rt.pre_ready_plain))
+                            .unwrap_or(ShellKind::OscNative);
+                        let host_str = sess_cfg.host.clone().unwrap_or_default();
+                        let user_str = sess_cfg.user.clone().unwrap_or_default();
+                        let info = rt.promote_root_to_native_osc133(
+                            &session_id,
+                            kind,
+                            &host_str,
+                            &user_str,
+                            "Linux",
+                            &nonce,
+                            false,
+                        );
+                        let state_ev = rt.state_snapshot(&session_id);
+                        drop(rt);
+                        emit_unified_state_frame(&app, &session_id, Some(state_ev), Vec::new(), None);
+                        return Ok(info);
+                    }
+                }
+
+                if !injected && cur_len > 0 {
+                    if looks_like_network_switch_banner(&rt.pre_ready_plain) {
+                        rt.detected_switch = true;
+                        break;
+                    }
+                    if let Some(auth_err) = looks_like_ssh_auth_error(&rt.pre_ready_plain) {
+                        rt.boot_error = Some(auth_err);
+                        break;
+                    }
+                    // Explicit `fish` / `nushell` greeting WITH active native OSC 133 signals:
+                    // skip POSIX bootstrap entirely and enter Smart Block Stream cleanly!
+                    if rt.saw_native_osc133_prompt {
+                        if let Some(explicit_kind) =
+                            detect_explicit_osc133_shell_banner(&rt.pre_ready_plain)
+                        {
+                            let ready_now = rt.saw_native_osc133_prompt_end
+                                || quiet_since
+                                    .map(|t| t.elapsed() >= Duration::from_millis(120))
+                                    .unwrap_or(false);
+                            if ready_now {
+                                let host_str = sess_cfg.host.clone().unwrap_or_default();
+                                let user_str = sess_cfg.user.clone().unwrap_or_default();
+                                let info = rt.promote_root_to_native_osc133(
+                                    &session_id,
+                                    explicit_kind,
+                                    &host_str,
+                                    &user_str,
+                                    "Linux",
+                                    &nonce,
+                                    false,
+                                );
+                                let state_ev = rt.state_snapshot(&session_id);
+                                drop(rt);
+                                emit_unified_state_frame(&app, &session_id, Some(state_ev), Vec::new(), None);
+                                return Ok(info);
+                            }
+                        }
+                    }
+                    let last_non_empty = rt
+                        .pre_ready_plain
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let is_strict_shell = looks_like_strict_posix_prompt(last_non_empty);
+                    let is_login_menu = !is_strict_shell
+                        && looks_like_interactive_login_menu(&rt.pre_ready_plain);
+                    // Fast settle (120ms) when a genuine POSIX shell prompt is already visible;
+                    // 180ms when an interactive login menu is visible; 1500ms when only `Last login:`
+                    // or MOTD arrived so slow `.profile` scripts finish printing before we decide.
+                    let required_quiet = if is_strict_shell {
+                        Duration::from_millis(120)
+                    } else if is_login_menu {
+                        Duration::from_millis(180)
+                    } else {
+                        Duration::from_millis(1500)
+                    };
+                    let settled = quiet_since
+                        .map(|t| t.elapsed() >= required_quiet)
+                        .unwrap_or(false);
+                    if settled {
+                        if is_login_menu {
+                            // Keep the live SSH PTY open and hand control directly to the user in
+                            // same-PTY `NativeCanvas` (NEVER type the POSIX bootstrap into a menu
+                            // with `*)Exit`!). The user can interact with the menu natively and
+                            // optionally click "Enable Smart Blocks" once at a POSIX shell prompt.
+                            let nonces = rt.all_nonces();
+                            let lines = rt.vt.extract_logical_lines_since(0);
+                            let (clean, _) = build_clean_output(&lines, &nonces, false);
+                            let mut seed = clean.replace('\n', "\r\n");
+                            let cur_plain = rt.vt.current_cursor_line_plain();
+                            let trailing_spaces = cur_plain
+                                .len()
+                                .saturating_sub(cur_plain.trim_end_matches(' ').len());
+                            if trailing_spaces > 0 && !cur_plain.trim().is_empty() {
+                                for _ in 0..trailing_spaces {
+                                    seed.push(' ');
+                                }
+                            }
+                            let host_str = sess_cfg.host.clone().unwrap_or_default();
+                            let user_str = sess_cfg.user.clone().unwrap_or_default();
+                            rt.hostname = host_str.clone();
+                            rt.user = user_str.clone();
+                            rt.os_name = "Interactive Login SSH".to_string();
+                            if let Some(root) = rt.shell_stack.first_mut() {
+                                root.hostname = host_str.clone();
+                                root.user = user_str.clone();
+                                root.os_name = "Interactive Login SSH".to_string();
+                            }
+                            rt.in_native_canvas = true;
+                            rt.canvas_epoch = next_canvas_epoch();
+                            rt.root_hook_pending = true;
+                            rt.auto_hook_after_menu = prefer_block_stream_after_menu;
+                            rt.login_menu_submitted = false;
+                            rt.active_cmd.used_interactive_canvas = true;
+                            rt.active_cmd.promoted_repl = true;
+                            rt.alt_screen_buf = seed.clone();
+                            rt.alt_screen_seq = if seed.is_empty() { 0 } else { 1 };
+                            let info = UnifiedSessionInfo {
+                                session_id: session_id.clone(),
+                                cwd: "~".into(),
+                                hostname: host_str,
+                                user: user_str,
+                                os_name: "Interactive Login SSH".into(),
+                                os_kernel: String::new(),
+                                welcome_banner: String::new(),
+                                shell_kind: "bash".into(),
+                                is_switch: false,
+                                prompt: String::new(),
+                            };
+                            rt.ready_info = Some(info.clone());
+                            let epoch = rt.canvas_epoch;
+                            let state_ev = rt.state_snapshot(&session_id);
+                            drop(rt);
+                            emit_unified_state_frame(
+                                &app,
+                                &session_id,
+                                Some(state_ev),
+                                vec![UnifiedAltScreenEvent {
+                                    session_id: session_id.clone(),
+                                    active: true,
+                                    mode: "native".to_string(),
+                                    allow_hook_inject: true,
+                                    is_fullscreen_tui: false,
+                                    canvas_epoch: epoch,
+                                    initial_data: if seed.is_empty() { None } else { Some(seed) },
+                                }],
+                                None,
+                            );
+                            return Ok(info);
+                        }
+                        injected = true;
+                        injected_at = Some(Instant::now());
+                        drop(rt);
+                        let hook = build_posix_bootstrap_line(&nonce, c, r);
+                        if let Err(e) = sess.write_raw(hook.as_bytes()) {
+                            self.close_session(&session_id);
+                            return Err(e);
+                        }
+                        rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                }
+
+                let (guard, _) = sess
+                    .notify
+                    .wait_timeout(rt, Duration::from_millis(80))
+                    .unwrap_or_else(|e| e.into_inner());
+                rt = guard;
+            }
+
+            if rt.detected_switch {
+                drop(rt);
+                self.close_session(&session_id);
+                return Ok(UnifiedSessionInfo {
+                    session_id,
+                    cwd: "~".into(),
+                    hostname: sess_cfg.host.unwrap_or_default(),
+                    user: sess_cfg.user.unwrap_or_default(),
+                    os_name: "Network Switch CLI".into(),
+                    os_kernel: String::new(),
+                    welcome_banner: String::new(),
+                    shell_kind: "switch".into(),
+                    is_switch: true,
+                    prompt: String::new(),
+                });
+            }
+
+            if let Some(err) = rt.boot_error.clone() {
+                drop(rt);
+                self.close_session(&session_id);
+                return Err(err);
+            }
+
+            if let Some(info) = rt.ready_info.clone() {
+                return Ok(info);
+            }
+
+            // Final rescue before deadline fallback: if the remote shell stayed alive and emitted
+            // native `OSC 133` prompt markers, keep it in Smart Block Stream instead of downgrading.
+            if rt.alive && rt.saw_native_osc133_prompt {
+                let kind = looks_like_non_posix_bootstrap_error(&rt.pre_ready_plain)
+                    .or_else(|| detect_explicit_osc133_shell_banner(&rt.pre_ready_plain))
+                    .unwrap_or(ShellKind::OscNative);
+                let host_str = sess_cfg.host.clone().unwrap_or_default();
+                let user_str = sess_cfg.user.clone().unwrap_or_default();
+                let info = rt.promote_root_to_native_osc133(
+                    &session_id,
+                    kind,
+                    &host_str,
+                    &user_str,
+                    "Linux",
+                    &nonce,
+                    false,
+                );
+                let state_ev = rt.state_snapshot(&session_id);
+                drop(rt);
+                emit_unified_state_frame(&app, &session_id, Some(state_ev), Vec::new(), None);
+                return Ok(info);
+            }
+
+            if !rt.alive {
+                let err = looks_like_ssh_auth_error(&rt.pre_ready_plain)
+                    .unwrap_or_else(|| "SSH connection closed before shell became ready".to_string());
+                drop(rt);
+                self.close_session(&session_id);
+                return Err(err);
+            }
+        }
+
+        // If the remote host connected cleanly without auth failure, yet didn't respond to POSIX hook
+        // (e.g. non-POSIX appliance / custom menu CLI), fall back cleanly to the independent device/legacy engine.
+        self.close_session(&session_id);
+        Ok(UnifiedSessionInfo {
+            session_id,
+            cwd: "~".into(),
+            hostname: sess_cfg.host.unwrap_or_default(),
+            user: sess_cfg.user.unwrap_or_default(),
+            os_name: "Non-POSIX Remote CLI".into(),
+            os_kernel: String::new(),
+            welcome_banner: String::new(),
+            shell_kind: "switch".into(),
+            is_switch: true,
+            prompt: String::new(),
+        })
+    }
+}
