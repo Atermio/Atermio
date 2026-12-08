@@ -1091,6 +1091,8 @@ export const enUS: Record<I18nKey, string> = {
   rdp_launch_btn: 'Launch Cross-Platform RDP Session',
   rdp_disconnect_btn: 'Disconnect & Close Client',
   rdp_export_profile: 'Export .rdp Profile',
+  rdp_export_profile_saved: 'Saved RDP config: {path}',
+  rdp_export_profile_failed: 'Failed to export .rdp config: {error}',
   rdp_probe_btn: 'Re-probe Endpoint',
   rdp_active_window: 'RDP Client Active',
 
@@ -1102,6 +1104,8 @@ export const enUS: Record<I18nKey, string> = {
   spice_usb_redirect: 'Enable Automatic USB Redirection',
   spice_import_vv: 'Import .vv Ticket (Proxmox/oVirt)',
   spice_export_vv: 'Export .vv File',
+  spice_export_vv_saved: 'Saved SPICE config: {path}',
+  spice_export_vv_failed: 'Failed to export .vv config: {error}',
   spice_vv_imported: 'Parsed SPICE .vv connection ticket successfully',
   spice_launch_btn: 'Launch SPICE Console',
   spice_active_window: 'SPICE Client Active',

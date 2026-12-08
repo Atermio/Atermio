@@ -33,6 +33,7 @@ import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+import { exportTextFileWithDialog } from '../utils/exportTextFile';
 
 const SpiceEmbeddedView = lazy(() =>
   import('./SpiceEmbeddedView').then((m) => ({ default: m.SpiceEmbeddedView }))
@@ -1540,16 +1541,25 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           ssh_key_path: null,
         },
       });
-      const blob = new Blob([content], { type: 'application/x-rdp' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${(session.name || session.host || 'remote').replace(/[^a-zA-Z0-9_-]/g, '_')}.rdp`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      const res = await exportTextFileWithDialog({
+        content,
+        defaultName: session.name || session.host || 'remote',
+        extension: 'rdp',
+        title: t('rdp_export_profile'),
+        filter: 'Remote Desktop Profile (*.rdp)|*.rdp|All Files (*.*)|*.*',
+        mimeType: 'application/x-rdp;charset=utf-8',
+      });
+      if (res.status === 'saved') {
+        setRdpToast(t('rdp_export_profile_saved', { path: res.filePath || 'remote.rdp' }));
+        setTimeout(() => setRdpToast(null), 3500);
+      } else if (res.status === 'error') {
+        setRdpToast(t('rdp_export_profile_failed', { error: res.error }));
+        setTimeout(() => setRdpToast(null), 3500);
+        reportNonFatalError('RemoteDesktopView', res.error);
+      }
     } catch (nonFatalErr) {
+      setRdpToast(t('rdp_export_profile_failed', { error: getErrorMessage(nonFatalErr) }));
+      setTimeout(() => setRdpToast(null), 3500);
       reportNonFatalError('RemoteDesktopView', nonFatalErr);
     }
   };
@@ -1654,9 +1664,9 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
       const vv = await invoke<string>('generate_spice_vv_text', {
         options: {
           session_id: session.id,
-          name: session.name,
+          name: session.name || spiceHost || 'SPICE',
           host: spiceHost || '127.0.0.1',
-          port: spicePort ? Number(spicePort) : null,
+          port: spicePort ? Number(spicePort) : !spiceTlsPort ? 5900 : null,
           tls_port: spiceTlsPort ? Number(spiceTlsPort) : null,
           password: spicePassword || null,
           proxy: spiceProxy.trim() || null,
@@ -1665,20 +1675,30 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           usb_redirect: spiceUsb,
           fullscreen: false,
           jump_host: null,
+          jump_host_password: null,
           ssh_key_path: null,
           raw_vv_content: null,
         },
       });
-      const blob = new Blob([vv], { type: 'application/x-virt-viewer' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${(session.name || spiceHost || 'console').replace(/[^a-zA-Z0-9_-]/g, '_')}.vv`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      const res = await exportTextFileWithDialog({
+        content: vv,
+        defaultName: session.name || spiceHost || 'spice_console',
+        extension: 'vv',
+        title: t('spice_export_vv'),
+        filter: 'SPICE VirtViewer Config (*.vv)|*.vv|All Files (*.*)|*.*',
+        mimeType: 'application/x-virt-viewer;charset=utf-8',
+      });
+      if (res.status === 'saved') {
+        setRdpToast(t('spice_export_vv_saved', { path: res.filePath || 'console.vv' }));
+        setTimeout(() => setRdpToast(null), 3500);
+      } else if (res.status === 'error') {
+        setRdpToast(t('spice_export_vv_failed', { error: res.error }));
+        setTimeout(() => setRdpToast(null), 3500);
+        reportNonFatalError('RemoteDesktopView', res.error);
+      }
     } catch (nonFatalErr) {
+      setRdpToast(t('spice_export_vv_failed', { error: getErrorMessage(nonFatalErr) }));
+      setTimeout(() => setRdpToast(null), 3500);
       reportNonFatalError('RemoteDesktopView', nonFatalErr);
     }
   };

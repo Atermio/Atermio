@@ -1093,6 +1093,8 @@ export const zhCN = {
   rdp_launch_btn: '启动跨平台 RDP 桌面会话',
   rdp_disconnect_btn: '断开并关闭客户端',
   rdp_export_profile: '导出 .rdp 配置文件',
+  rdp_export_profile_saved: '已导出 RDP 配置：{path}',
+  rdp_export_profile_failed: '导出 .rdp 配置失败：{error}',
   rdp_probe_btn: '重新探测协议状态',
   rdp_active_window: 'RDP 客户端运行中',
 
@@ -1104,6 +1106,8 @@ export const zhCN = {
   spice_usb_redirect: '启用 USB 设备自动重定向',
   spice_import_vv: '导入 .vv 凭据文件 (Proxmox/oVirt)',
   spice_export_vv: '导出 .vv 配置文件',
+  spice_export_vv_saved: '已导出 SPICE 配置：{path}',
+  spice_export_vv_failed: '导出 .vv 配置失败：{error}',
   spice_vv_imported: '已成功解析 .vv 虚拟化连接凭据',
   spice_launch_btn: '启动 SPICE 远程控制台',
   spice_active_window: 'SPICE 客户端运行中',

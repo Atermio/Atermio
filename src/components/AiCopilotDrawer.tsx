@@ -47,6 +47,7 @@ import {
   ProposedFileEdit,
 } from '../types';
 import { useI18n, type I18nKey } from '../utils/i18n';
+import { exportTextFileWithDialog } from '../utils/exportTextFile';
 import {
   getSavedAiSkills,
   isAiToolsEnabled,
@@ -1535,7 +1536,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     saveKbConfig({ ...cur, enabled: next });
   };
 
-  const handleExportPostMortem = () => {
+  const handleExportPostMortem = async () => {
     const nowIso = new Date().toISOString();
     const hostHeader = activeSession
       ? `${activeSession.name} (${activeSession.type.toUpperCase()}${
@@ -1593,18 +1594,17 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     lines.push('```');
     lines.push('');
 
-    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `postmortem_${nowIso.slice(0, 10)}_${
-      activeSession?.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'session'
-    }.md`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    showToast(t('copilot_postmortem_saved'));
+    const res = await exportTextFileWithDialog({
+      content: lines.join('\n'),
+      defaultName: `postmortem_${nowIso.slice(0, 10)}_${activeSession?.name || 'session'}`,
+      extension: 'md',
+      title: t('copilot_export_postmortem'),
+      filter: 'Markdown (*.md)|*.md|All Files (*.*)|*.*',
+      mimeType: 'text/markdown;charset=utf-8',
+    });
+    if (res.status === 'saved') {
+      showToast(t('copilot_postmortem_saved'));
+    }
   };
 
   const renderCommandStepsPanel = (steps: CopilotCommandStep[], isLiveStream: boolean) => {

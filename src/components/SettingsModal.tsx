@@ -44,6 +44,7 @@ import {
   Search,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
+import { exportTextFileWithDialog } from '../utils/exportTextFile';
 import {
   SettingsAppearanceTab,
   SettingsUpdaterTab,
@@ -905,17 +906,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     e.target.value = '';
   };
 
-  const handleExportSkillMd = (skill: AiSkill) => {
+  const handleExportSkillMd = async (skill: AiSkill) => {
     const md = serializeSkillToMarkdown(skill);
-    const blob = new Blob([md], { type: 'text/markdown' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${skill.slashCommand.replace(/^\//, '') || 'SKILL'}.SKILL.md`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    const baseName = skill.slashCommand.replace(/^\//, '') || 'SKILL';
+    await exportTextFileWithDialog({
+      content: md,
+      defaultName: `${baseName}.SKILL`,
+      extension: 'md',
+      title: t('ai_skill_export_md'),
+      filter: 'Markdown Skill (*.md)|*.md|All Files (*.*)|*.*',
+      mimeType: 'text/markdown;charset=utf-8',
+    });
   };
 
   const handlePickDirectory = async () => {

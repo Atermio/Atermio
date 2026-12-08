@@ -35,6 +35,7 @@ import {
   Session,
 } from '../types';
 import { useI18n } from '../utils/i18n';
+import { exportTextFileWithDialog } from '../utils/exportTextFile';
 import {
   BUILTIN_DEPLOY_RECIPES,
   BUILTIN_HUB_KB_PACKS,
@@ -1115,15 +1116,14 @@ export const HubModal: React.FC<HubModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          const blob = new Blob([OFFICIAL_HUB_REGISTRY_TEMPLATE], {
-                            type: 'application/json;charset=utf-8',
+                          void exportTextFileWithDialog({
+                            content: OFFICIAL_HUB_REGISTRY_TEMPLATE,
+                            defaultName: 'registry.template',
+                            extension: 'json',
+                            title: t('hub_registry_template_download'),
+                            filter: 'JSON File (*.json)|*.json|All Files (*.*)|*.*',
+                            mimeType: 'application/json;charset=utf-8',
                           });
-                          const url = URL.createObjectURL(blob);
-                          const a = document.createElement('a');
-                          a.href = url;
-                          a.download = 'registry.template.json';
-                          a.click();
-                          URL.revokeObjectURL(url);
                         }}
                         className="px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-[11px] text-indigo-200 font-medium flex items-center gap-1 cursor-pointer transition-colors"
                       >

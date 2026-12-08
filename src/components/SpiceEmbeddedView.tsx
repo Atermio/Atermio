@@ -29,6 +29,7 @@ import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+import { exportTextFileWithDialog } from '../utils/exportTextFile';
 import {
   EmbeddedSpiceSession,
   SpiceCompressionMode,
@@ -131,6 +132,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
 
   // Toast, live diagnostics & AI troubleshooting state
   const [toast, setToast] = useState<string | null>(null);
+  const exportingVvRef = useRef<boolean>(false);
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
   const [diagSnapshot, setDiagSnapshot] = useState<SpiceDiagnosticsSnapshot | null>(null);
   const [uiMaxGapMs, setUiMaxGapMs] = useState<number>(0);
@@ -624,13 +626,15 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   };
 
   const handleExportSpiceVv = async () => {
+    if (exportingVvRef.current) return;
+    exportingVvRef.current = true;
     try {
       const vv = await invoke<string>('generate_spice_vv_text', {
         options: {
           session_id: session.id,
-          name: session.name,
+          name: session.name || targetHost || 'SPICE',
           host: targetHost,
-          port: session.port || null,
+          port: session.port || (!session.spiceTlsPort ? targetPort : null),
           tls_port: session.spiceTlsPort || null,
           password: spiceRuntimePasswordRef.current || session.password || null,
           proxy: session.spiceProxy?.trim() || null,
@@ -639,21 +643,30 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           usb_redirect: session.spiceUsbRedirect ?? false,
           fullscreen: false,
           jump_host: null,
+          jump_host_password: null,
           ssh_key_path: null,
           raw_vv_content: null,
         },
       });
-      const blob = new Blob([vv], { type: 'application/x-virt-viewer' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${(session.name || targetHost || 'console').replace(/[^a-zA-Z0-9_-]/g, '_')}.vv`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      const res = await exportTextFileWithDialog({
+        content: vv,
+        defaultName: session.name || targetHost || 'spice_console',
+        extension: 'vv',
+        title: t('spice_export_vv'),
+        filter: 'SPICE VirtViewer Config (*.vv)|*.vv|All Files (*.*)|*.*',
+        mimeType: 'application/x-virt-viewer;charset=utf-8',
+      });
+      if (res.status === 'saved') {
+        showToast(t('spice_export_vv_saved', { path: res.filePath || 'console.vv' }));
+      } else if (res.status === 'error') {
+        showToast(t('spice_export_vv_failed', { error: res.error }));
+        reportNonFatalError('SpiceEmbeddedView', res.error);
+      }
     } catch (nonFatalErr) {
+      showToast(t('spice_export_vv_failed', { error: getErrorMessage(nonFatalErr) }));
       reportNonFatalError('SpiceEmbeddedView', nonFatalErr);
+    } finally {
+      exportingVvRef.current = false;
     }
   };
 
@@ -862,7 +875,10 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
             </span>
           )}
           {toast && !isCompact && (
-            <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] whitespace-nowrap shrink-0">
+            <span
+              className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] whitespace-nowrap shrink-0 max-w-[260px] truncate"
+              title={toast}
+            >
               {toast}
             </span>
           )}
