@@ -626,10 +626,12 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
       className="w-full h-full flex flex-col bg-[#0c1220] text-slate-200 overflow-hidden select-none"
     >
       {/* Control Toolbar */}
-      <div className="px-2.5 py-1.5 border-b border-slate-800/90 bg-slate-950/80 flex items-center justify-between gap-2 text-xs overflow-hidden">
+      <div className="h-9 px-2.5 border-b border-slate-800/90 bg-slate-950/80 flex items-center justify-between gap-2 text-xs shrink-0 overflow-hidden">
         <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
           <span
-            className={`inline-flex items-center gap-1.5 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded-lg border font-medium shrink-0 whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+              isSplitMode ? 'w-6 px-0' : 'px-2'
+            } rounded border text-[11px] leading-none font-medium shrink-0 whitespace-nowrap ${
               isRunning
                 ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
                 : 'bg-slate-900 border-slate-800 text-slate-400'
@@ -637,7 +639,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
             title={isRunning ? t('x11_status_running') : t('x11_status_stopped')}
           >
             <span
-              className={`w-2 h-2 rounded-full ${
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                 isRunning ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
               }`}
             />
@@ -654,7 +656,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
                 handleStartServer(nextMode);
               }
             }}
-            className={`px-2 py-1 rounded-lg bg-slate-900 border border-slate-700/80 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer min-w-0 ${
+            className={`h-6 px-2 rounded bg-slate-900 border border-slate-700/80 text-[11px] leading-none text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer min-w-0 ${
               isSplitMode ? 'max-w-[120px]' : 'max-w-[260px]'
             } truncate`}
           >
@@ -666,27 +668,27 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
           <button
             type="button"
             onClick={handleCopyDisplay}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-mono text-cyan-300 transition-colors cursor-pointer min-w-0 truncate"
+            className="inline-flex items-center gap-1 h-6 px-2 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] leading-none font-mono text-cyan-300 transition-colors cursor-pointer min-w-0 truncate"
             title={`${t('copy')}: export DISPLAY=${status?.display_env || '127.0.0.1:0.0'}`}
           >
             {!isSplitMode && <span className="text-slate-400 shrink-0">{t('x11_display_label')}:</span>}
             <span className="truncate">{status?.display_env || '127.0.0.1:0.0'}</span>
             {copiedDisplay ? (
-              <Check className="w-3 h-3 text-emerald-400 shrink-0" />
+              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             ) : (
-              <Copy className="w-3 h-3 text-slate-400 shrink-0" />
+              <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             )}
           </button>
 
           {!isSplitMode && (
-            <span className="px-2 py-0.5 rounded bg-slate-900/90 border border-slate-800 text-[11px] text-slate-400 font-mono shrink-0 whitespace-nowrap">
+            <span className="inline-flex items-center gap-1 h-6 px-2 rounded bg-slate-900/90 border border-slate-800 text-[11px] leading-none text-slate-400 font-mono shrink-0 whitespace-nowrap">
               {t('x11_clients_label')}: <strong className="text-slate-200">{status?.connected_clients ?? 0}</strong>
             </span>
           )}
 
           {savedToast && (
             <span
-              className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] truncate max-w-[180px]"
+              className="inline-flex items-center h-6 px-2 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] leading-none truncate max-w-[180px]"
               title={savedToast}
             >
               {savedToast}
@@ -701,13 +703,15 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
               <button
                 type="button"
                 onClick={() => setScaleMode((m) => (m === 'fit' ? 'actual' : 'fit'))}
-                className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 cursor-pointer whitespace-nowrap`}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isSplitMode ? 'w-6 px-0' : 'px-2'
+                } rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] leading-none text-slate-300 transition-colors cursor-pointer whitespace-nowrap shrink-0`}
                 title={scaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}
               >
                 {scaleMode === 'fit' ? (
-                  <Maximize2 className="w-3.5 h-3.5 text-sky-400" />
+                  <Maximize2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                 ) : (
-                  <Minimize2 className="w-3.5 h-3.5 text-sky-400" />
+                  <Minimize2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                 )}
                 {!isSplitMode && <span>{scaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}</span>}
               </button>
@@ -715,20 +719,24 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
               <button
                 type="button"
                 onClick={handleSaveScreenshot}
-                className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2'} py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 cursor-pointer whitespace-nowrap`}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isSplitMode ? 'w-6 px-0' : 'px-2'
+                } rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] leading-none text-slate-300 transition-colors cursor-pointer whitespace-nowrap shrink-0`}
                 title={t('x11_screenshot_btn')}
               >
-                <Camera className="w-3.5 h-3.5 text-cyan-400" />
+                <Camera className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
                 {!isSplitMode && <span>{t('x11_screenshot_btn')}</span>}
               </button>
 
               <button
                 type="button"
                 onClick={handleAskAiWithScreen}
-                className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded-lg bg-gradient-to-r from-indigo-600/80 to-sky-600/80 hover:from-indigo-500 hover:to-sky-500 text-white text-[11px] font-medium shadow-xs cursor-pointer whitespace-nowrap`}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isSplitMode ? 'w-6 px-0' : 'px-2.5'
+                } rounded bg-gradient-to-r from-indigo-600/80 to-sky-600/80 hover:from-indigo-500 hover:to-sky-500 border border-indigo-400/40 text-white text-[11px] leading-none font-medium shadow-xs transition-colors cursor-pointer whitespace-nowrap shrink-0`}
                 title={t('vnc_ask_ai_screen_tip')}
               >
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 {!isSplitMode && <span>{t('vnc_ask_ai_screen')}</span>}
               </button>
             </>
@@ -740,30 +748,34 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
               refreshStatus();
               invoke('x11_request_refresh').catch(ignoreNonFatal('X11ServerView'));
             }}
-            className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
+            className="inline-flex items-center justify-center h-6 w-6 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer shrink-0"
             title={t('refresh')}
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className="w-3.5 h-3.5 shrink-0" />
           </button>
 
           {isRunning ? (
             <button
               type="button"
               onClick={handleStopServer}
-              className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-[11px] font-medium cursor-pointer whitespace-nowrap`}
+              className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                isSplitMode ? 'w-6 px-0' : 'px-2.5'
+              } rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-[11px] leading-none font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0`}
               title={t('x11_stop_btn')}
             >
-              <Square className="w-3 h-3 fill-current" />
+              <Square className="w-3.5 h-3.5 fill-current shrink-0" />
               {!isSplitMode && <span>{t('x11_stop_btn')}</span>}
             </button>
           ) : (
             <button
               type="button"
               onClick={() => handleStartServer()}
-              className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap`}
+              className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                isSplitMode ? 'w-6 px-0' : 'px-2.5'
+              } rounded bg-emerald-600 hover:bg-emerald-500 border border-emerald-500/40 text-white text-[11px] leading-none font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0`}
               title={t('x11_start_btn')}
             >
-              <Play className="w-3 h-3 fill-current" />
+              <Play className="w-3.5 h-3.5 fill-current shrink-0" />
               {!isSplitMode && <span>{t('x11_start_btn')}</span>}
             </button>
           )}

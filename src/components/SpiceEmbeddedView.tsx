@@ -720,19 +720,19 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
             <button
               type="button"
               onClick={() => onOpenCopilot?.()}
-              className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] cursor-pointer whitespace-nowrap`}
+              className={`inline-flex items-center justify-center gap-1.5 h-6 ${isSplitMode ? 'w-6 px-0' : 'px-2'} rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] leading-none cursor-pointer whitespace-nowrap shrink-0`}
               title={t('copilot_toggle_btn')}
             >
-              <Bot className="w-3.5 h-3.5" />
+              <Bot className="w-3.5 h-3.5 shrink-0" />
               {!isSplitMode && <span>{t('copilot_toggle_btn')}</span>}
             </button>
             <button
               type="button"
               onClick={() => setRuntimeMode('embedded')}
-              className={`inline-flex items-center gap-1 ${isSplitMode ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-indigo-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              className={`inline-flex items-center justify-center gap-1.5 h-6 ${isSplitMode ? 'w-6 px-0' : 'px-2'} rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-indigo-300 text-[11px] leading-none cursor-pointer whitespace-nowrap shrink-0`}
               title={t('spice_mode_embedded')}
             >
-              <Monitor className="w-3 h-3" />
+              <Monitor className="w-3.5 h-3.5 shrink-0" />
               {!isSplitMode && <span>{t('spice_mode_embedded')}</span>}
             </button>
           </div>
@@ -781,6 +781,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
     );
   }
 
+  const isMedium = isSplitMode || (viewportSize.w > 0 && viewportSize.w < 1180);
   const isNarrow = isSplitMode || (viewportSize.w > 0 && viewportSize.w < 860);
   const isCompact = viewportSize.w > 0 && viewportSize.w < 540;
   const isUltraCompact = viewportSize.w > 0 && viewportSize.w < 380;
@@ -832,16 +833,18 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           )}
           {viaTunnel && (
             <span
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-[10px] whitespace-nowrap shrink-0"
+              className={`inline-flex items-center justify-center gap-1 h-6 ${
+                isMedium ? 'w-6 px-0' : 'px-2'
+              } rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-[11px] leading-none whitespace-nowrap shrink-0`}
               title={t('graphical_tunnel_active')}
             >
-              <ShieldCheck className="w-3 h-3 shrink-0" />
-              {!isCompact && <span>{t('graphical_tunnel_active')}</span>}
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              {!isMedium && <span>{t('graphical_tunnel_active')}</span>}
             </span>
           )}
           {!isCompact && (
             <span
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium border shrink-0 whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 h-6 px-2 rounded text-[11px] leading-none font-medium border shrink-0 whitespace-nowrap ${
                 isConnectedNow
                   ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
                   : isConnectingNow
@@ -871,7 +874,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           )}
           {toast && !isCompact && (
             <span
-              className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] whitespace-nowrap shrink-0 max-w-[260px] truncate"
+              className="inline-flex items-center h-6 px-2 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] leading-none whitespace-nowrap shrink-0 max-w-[260px] truncate"
               title={toast}
             >
               {toast}
@@ -879,21 +882,23 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1 shrink-0" data-spice-toolbar-actions>
           {runtimeMode === 'embedded' && (
             <>
               <button
                 type="button"
                 onClick={handleToggleCompression}
                 disabled={!isConnectedNow}
-                className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer disabled:opacity-40 transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isNarrow ? 'w-6 px-0' : 'px-2'
+                } rounded border text-[11px] leading-none cursor-pointer disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 ${
                   compressionMode === 'auto'
                     ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
                     : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
                 }`}
                 title={t('spice_codec_toggle_tip')}
               >
-                <Zap className="w-3 h-3" />
+                <Zap className="w-3.5 h-3.5 shrink-0" />
                 {!isNarrow && (
                   <span>{compressionMode === 'auto' ? t('spice_codec_auto') : t('spice_codec_lz')}</span>
                 )}
@@ -902,48 +907,56 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
               <button
                 type="button"
                 onClick={() => setShowDiagnostics((v) => !v)}
-                className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center justify-center h-6 w-6 rounded border text-[11px] leading-none cursor-pointer transition-colors shrink-0 ${
                   showDiagnostics
                     ? 'bg-sky-500/20 border-sky-500/50 text-sky-300'
                     : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
                 }`}
                 title={t('spice_diag_toggle_tip')}
               >
-                <Activity className="w-3 h-3" />
+                <Activity className="w-3.5 h-3.5 shrink-0" />
               </button>
 
               <button
                 type="button"
                 onClick={() => setViewOnly((v) => !v)}
-                className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded border text-[11px] cursor-pointer transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center justify-center h-6 w-6 rounded border text-[11px] leading-none cursor-pointer transition-colors shrink-0 ${
                   viewOnly
                     ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
                     : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
                 }`}
                 title={t('vnc_view_only')}
               >
-                <Eye className="w-3 h-3" />
+                <Eye className="w-3.5 h-3.5 shrink-0" />
               </button>
 
               <button
                 type="button"
                 onClick={() => setScaleMode((m) => (m === 'fit' ? 'actual' : 'fit'))}
-                className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isMedium ? 'w-6 px-0' : 'px-2'
+                } rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-[11px] leading-none cursor-pointer transition-colors whitespace-nowrap shrink-0`}
                 title={scaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}
               >
-                {scaleMode === 'fit' ? <Maximize2 className="w-3 h-3" /> : <Minimize2 className="w-3 h-3" />}
-                {!isNarrow && <span>{scaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}</span>}
+                {scaleMode === 'fit' ? (
+                  <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                )}
+                {!isMedium && <span>{scaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}</span>}
               </button>
 
               {agentReady && isConnectedNow && (
                 <button
                   type="button"
                   onClick={handleFitGuestResolution}
-                  className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-sky-300 text-[11px] cursor-pointer whitespace-nowrap`}
+                  className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                    isMedium ? 'w-6 px-0' : 'px-2'
+                  } rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-sky-300 text-[11px] leading-none cursor-pointer transition-colors whitespace-nowrap shrink-0`}
                   title={t('spice_fit_guest_res_tip')}
                 >
-                  <Maximize2 className="w-3 h-3" />
-                  {!isNarrow && <span>{t('spice_fit_guest_res')}</span>}
+                  <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                  {!isMedium && <span>{t('spice_fit_guest_res')}</span>}
                 </button>
               )}
 
@@ -951,10 +964,12 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
                 type="button"
                 onClick={handleSendCtrlAltDel}
                 disabled={!isConnectedNow || viewOnly}
-                className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-rose-300 text-[11px] cursor-pointer whitespace-nowrap`}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isNarrow ? 'w-6 px-0' : 'px-2'
+                } rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-rose-300 text-[11px] leading-none cursor-pointer transition-colors whitespace-nowrap shrink-0`}
                 title={t('vnc_send_cad')}
               >
-                <Keyboard className="w-3 h-3" />
+                <Keyboard className="w-3.5 h-3.5 shrink-0" />
                 {!isNarrow && <span>{t('vnc_send_cad')}</span>}
               </button>
 
@@ -962,20 +977,22 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
                 type="button"
                 onClick={handleSaveScreenshot}
                 disabled={!hasVisibleSurface}
-                className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap`}
+                className="inline-flex items-center justify-center h-6 w-6 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] leading-none cursor-pointer transition-colors shrink-0"
                 title={t('vnc_screenshot')}
               >
-                <Camera className="w-3 h-3" />
+                <Camera className="w-3.5 h-3.5 shrink-0" />
               </button>
 
               <button
                 type="button"
                 onClick={handleAskAiWithScreen}
                 disabled={!hasVisibleSurface}
-                className={`flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-gradient-to-r from-indigo-600/30 to-sky-600/30 hover:from-indigo-600/50 hover:to-sky-600/50 disabled:opacity-40 border border-indigo-500/50 text-indigo-200 text-[11px] font-medium cursor-pointer whitespace-nowrap`}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isNarrow ? 'w-6 px-0' : 'px-2.5'
+                } rounded bg-gradient-to-r from-indigo-600/30 to-sky-600/30 hover:from-indigo-600/50 hover:to-sky-600/50 disabled:opacity-40 border border-indigo-500/50 text-indigo-200 text-[11px] leading-none font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0`}
                 title={t('vnc_ask_ai_screen_tip')}
               >
-                <Bot className="w-3.5 h-3.5 text-sky-300" />
+                <Bot className="w-3.5 h-3.5 text-sky-300 shrink-0" />
                 {!isNarrow && <span>{t('vnc_ask_ai_screen')}</span>}
               </button>
             </>
@@ -991,11 +1008,13 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
               }
             }}
             disabled={isConnectingNow}
-            className={`inline-flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 text-[11px] transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap`}
+            className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+              isMedium ? 'w-6 px-0' : 'px-2'
+            } rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 text-[11px] leading-none transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0`}
             title={t('rdp_reconnect')}
           >
-            <RefreshCw className={`w-3 h-3 ${isConnectingNow ? 'animate-spin text-indigo-400' : ''}`} />
-            {!isNarrow && <span>{t('rdp_reconnect')}</span>}
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isConnectingNow ? 'animate-spin text-indigo-400' : ''}`} />
+            {!isMedium && <span>{t('rdp_reconnect')}</span>}
           </button>
 
           {runtimeMode === 'embedded' ? (
@@ -1005,10 +1024,10 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
                 await handleDisconnectEmbedded();
                 setRuntimeMode('external');
               }}
-              className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 text-[11px] cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center justify-center h-6 w-6 rounded bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 text-[11px] leading-none transition-colors cursor-pointer shrink-0"
               title={t('rdp_popout_external')}
             >
-              <ExternalLink className="w-3 h-3" />
+              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
             </button>
           ) : (
             <button
@@ -1017,10 +1036,12 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
                 await handleDisconnectExternal();
                 setRuntimeMode('embedded');
               }}
-              className={`inline-flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2.5'} py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] cursor-pointer whitespace-nowrap`}
+              className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                isNarrow ? 'w-6 px-0' : 'px-2.5'
+              } rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] leading-none transition-colors cursor-pointer whitespace-nowrap shrink-0`}
               title={t('spice_mode_embedded')}
             >
-              <Monitor className="w-3 h-3" />
+              <Monitor className="w-3.5 h-3.5 shrink-0" />
               {!isNarrow && <span>{t('spice_mode_embedded')}</span>}
             </button>
           )}
@@ -1028,10 +1049,10 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           <button
             type="button"
             onClick={handleExportSpiceVv}
-            className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-[11px] cursor-pointer"
+            className="inline-flex items-center justify-center h-6 w-6 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-[11px] leading-none transition-colors cursor-pointer shrink-0"
             title={t('spice_export_vv')}
           >
-            <Download className="w-3 h-3" />
+            <Download className="w-3.5 h-3.5 shrink-0" />
           </button>
 
           {isConnectedNow && (
@@ -1044,10 +1065,12 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
                   handleDisconnectExternal();
                 }
               }}
-              className={`inline-flex items-center gap-1 ${isNarrow ? 'px-1.5' : 'px-2'} py-1 rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-[11px] cursor-pointer whitespace-nowrap`}
+              className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                isNarrow ? 'w-6 px-0' : 'px-2'
+              } rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-[11px] leading-none transition-colors cursor-pointer whitespace-nowrap shrink-0`}
               title={t('rdp_disconnect')}
             >
-              <PowerOff className="w-3 h-3" />
+              <PowerOff className="w-3.5 h-3.5 shrink-0" />
               {!isNarrow && <span>{t('rdp_disconnect')}</span>}
             </button>
           )}

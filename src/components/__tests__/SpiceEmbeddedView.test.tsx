@@ -154,4 +154,38 @@ describe('SpiceEmbeddedView', () => {
       expect(capturedSpiceOpts?.password).toBe('spice-secret');
     });
   });
+
+  it('enforces uniform button height (h-6) and icon sizing (w-3.5 h-3.5) across the SPICE toolbar', async () => {
+    mockInvoke.mockResolvedValue({
+      ws_url: 'ws://127.0.0.1:41236',
+      local_port: 41236,
+      via_tunnel: true,
+    });
+
+    const { container } = render(
+      <SpiceEmbeddedView session={baseSession} aiConfig={baseAiConfig} />
+    );
+
+    await waitFor(() => {
+      expect(capturedSpiceOpts).not.toBeNull();
+    });
+    capturedSpiceOpts!.onConnected?.();
+
+    const actionBar = await waitFor(() => {
+      const el = container.querySelector('[data-spice-toolbar-actions]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    const buttons = Array.from(actionBar.querySelectorAll('button'));
+    expect(buttons.length).toBeGreaterThanOrEqual(10);
+    for (const btn of buttons) {
+      expect(btn.className).toContain('h-6');
+      const icon = btn.querySelector('svg');
+      expect(icon).not.toBeNull();
+      const cls = icon!.getAttribute('class') || '';
+      expect(cls).toContain('w-3.5');
+      expect(cls).toContain('h-3.5');
+    }
+  });
 });
