@@ -595,6 +595,8 @@ export const enUS: Record<I18nKey, string> = {
   save_password: 'Save password',
 
   terminal_paste: 'Paste',
+  terminal_copy_link: 'Copy Link',
+  terminal_open_link: 'Open Link in Browser',
   terminal_ai_analyze: 'Analyze Selection with AI',
   terminal_hide_ai_process: 'Hide AI Cards',
   terminal_show_ai_process: 'Show AI Cards',
@@ -873,6 +875,9 @@ export const enUS: Record<I18nKey, string> = {
   diagnostic_conclusion: 'Diagnostics / Findings',
   agent_step_badge: 'Agent Step {step}',
   agent_step_limit_reached: 'Auto-troubleshooting step limit reached ({step}/{max}). Automatic progression is paused — click "Execute Next" manually to continue, or raise the limit in Settings → AI Assistant.',
+  agent_paused_by_user: 'Auto-execution paused. Review the command below and click "Execute Next" when ready.',
+  agent_paused_unsafe_cmd: 'Paused for safety confirmation: under "Safe Auto" mode, commands that modify files or run risky operations (e.g. mv, rm, redirects) require your approval. Review and click "Execute Next" to continue, or switch to "Full Auto".',
+  agent_paused_manual_mode: 'Waiting for manual confirmation: under "Manual Approval" mode, click "Execute Next" to run this step.',
   ai_review_title: 'AI Execution Review & Diagnostics',
   collapse_details: 'Collapse details',
   expand_details: 'Expand details',

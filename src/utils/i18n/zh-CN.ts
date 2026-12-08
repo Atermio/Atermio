@@ -595,6 +595,8 @@ export const zhCN = {
 
   // 终端右键菜单
   terminal_paste: '粘贴',
+  terminal_copy_link: '复制链接',
+  terminal_open_link: '在浏览器中打开链接',
   terminal_ai_analyze: 'AI 分析选中文本',
   terminal_hide_ai_process: '隐藏 AI 卡片',
   terminal_show_ai_process: '显示 AI 卡片',
@@ -875,6 +877,9 @@ export const zhCN = {
   diagnostic_conclusion: '诊断结论 / 发现异常',
   agent_step_badge: 'Agent 第 {step} 步',
   agent_step_limit_reached: '已达到自动化排障步数上限（第 {step}/{max} 步），自动推进已暂停。你仍可手动点击“执行下一步”继续，或在「系统设置 → AI 助手」中调大步数上限。',
+  agent_paused_by_user: '自动推进已暂停。核对下方命令后点击“执行下一步”即可继续。',
+  agent_paused_unsafe_cmd: '安全审批已暂停：当前为「安全自动」模式，该命令包含文件改动或风险操作（如 mv、rm、覆盖重定向等），需你核对后点击“执行下一步”继续（或切换为「全自动」模式）。',
+  agent_paused_manual_mode: '等待人工确认：当前为「手动审批」模式，请核对命令后点击“执行下一步”继续执行。',
   ai_review_title: 'AI 执行复盘与诊断',
   collapse_details: '收起详情',
   expand_details: '展开详情',

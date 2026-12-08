@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
 import {
   stripTerminalEscapes,
   applyBackspaces,
@@ -80,6 +81,17 @@ describe('terminalColorizer', () => {
     it('renders React output nodes cleanly for empty and multi-line text', () => {
       const rendered = renderTerminalColorizedOutput('drwxr-xr-x 2 root root 4096 Dec 7 app/\n-rw-r--r-- 1 root root 128 Dec 7 config.yaml');
       expect(rendered).toBeTruthy();
+    });
+
+    it('renders clickable and copyable link anchors with data-terminal-link while stripping trailing punctuation', () => {
+      const qrUrl = 'https://www.google.com/chart?chs=200x200&chld=M|0&cht=qr&chl=otpauth://totp/root@ks%3Fsecret%3DTEST1234%26issuer%3Dks';
+      const html = renderToStaticMarkup(
+        renderTerminalColorizedOutput(`Open ${qrUrl}.`) as React.ReactElement
+      );
+      const escapedUrl = qrUrl.replace(/&/g, '&amp;');
+      expect(html).toContain(`href="${escapedUrl}"`);
+      expect(html).toContain(`data-terminal-link="${escapedUrl}"`);
+      expect(html).toContain(`</a>.`);
     });
   });
 });

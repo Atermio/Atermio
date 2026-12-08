@@ -23,6 +23,12 @@ export class PrivacyMasker {
       if (session.password && session.password.trim().length > 0) {
         this.registerSecret(session.password.trim(), 'PWD');
       }
+      if (session.jumpHostPassword && session.jumpHostPassword.trim().length > 0) {
+        this.registerSecret(session.jumpHostPassword.trim(), 'JUMP_PWD');
+      }
+      if (session.proxyPassword && session.proxyPassword.trim().length > 0) {
+        this.registerSecret(session.proxyPassword.trim(), 'PROXY_PWD');
+      }
       if (session.keyPath && session.keyPath.trim().length > 0) {
         this.registerSecret(session.keyPath.trim(), 'KEY_PATH');
       }
@@ -71,6 +77,69 @@ export class PrivacyMasker {
     masked = masked.replace(privateKeyRegex, (match) => {
       return this.registerSecret(match, 'PRIVATE_KEY');
     });
+
+    // B2. 2FA / TOTP secrets in `otpauth://` or Google Charts QR URLs (`?secret=...`, `%3Fsecret%3D...`),
+    // `google-authenticator` secret key / verification code lines, and emergency scratch code blocks
+    const otpSecretsFound: string[] = [];
+    const otpUriSecretRegex = /(\?|&|%3F|%26)(secret(?:=|%3D))([A-Za-z2-7=]{8,})/gi;
+    masked = masked.replace(otpUriSecretRegex, (fullMatch, delim, keyEq, secretVal) => {
+      if (secretVal.startsWith('__REDACTED_')) return fullMatch;
+      const ph = this.registerSecret(secretVal, 'OTP_SECRET');
+      otpSecretsFound.push(secretVal);
+      return `${delim}${keyEq}${ph}`;
+    });
+
+    const otpSecretLabelRegex = /((?:your\s+new\s+|new\s+|totp\s+|2fa\s+)?secret\s+key(?:\s+is)?\s*[:：]\s*|(?:totp|2fa)\s+secret\s*[:：]\s*)([A-Za-z2-7][A-Za-z2-7-]{10,}[A-Za-z2-7=])/gi;
+    masked = masked.replace(otpSecretLabelRegex, (fullMatch, prefix, secretVal) => {
+      if (secretVal.startsWith('__REDACTED_')) return fullMatch;
+      const ph = this.registerSecret(secretVal, 'OTP_SECRET');
+      otpSecretsFound.push(secretVal);
+      return `${prefix}${ph}`;
+    });
+
+    const otpVerifyCodeRegex = /(your\s+verification\s+code\s+is\s*[:：]?\s+)(\d{6,8})\b/gi;
+    masked = masked.replace(otpVerifyCodeRegex, (fullMatch, prefix, codeVal) => {
+      if (codeVal.startsWith('__REDACTED_')) return fullMatch;
+      const ph = this.registerSecret(codeVal, 'OTP_CODE');
+      return `${prefix}${ph}`;
+    });
+
+    // Mask multi-line emergency scratch codes / recovery codes right below their header line
+    if (/(?:emergency\s+scratch\s+codes|scratch\s+codes\s+are|recovery\s+codes\s+are|backup\s+codes\s+are)\s*[:：]/i.test(masked)) {
+      const lines = masked.split(/\r?\n/);
+      let inScratchBlock = false;
+      const scratchLineRegex = /^(\s*)(\d{6,12}|[A-Za-z0-9]{3,6}(?:-[A-Za-z0-9]{3,6})+)(\s*)$/;
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        const trimmed = line.trim();
+        if (inScratchBlock) {
+          if (!trimmed) {
+            inScratchBlock = false;
+            continue;
+          }
+          const m = !trimmed.includes('__REDACTED_') ? line.match(scratchLineRegex) : null;
+          if (m) {
+            const ph = this.registerSecret(m[2], 'SCRATCH_CODE');
+            otpSecretsFound.push(m[2]);
+            lines[idx] = `${m[1]}${ph}${m[3]}`;
+            continue;
+          }
+          inScratchBlock = false;
+        }
+        if (/(?:emergency\s+scratch\s+codes|scratch\s+codes\s+are|recovery\s+codes\s+are|backup\s+codes\s+are)\s*[:：]\s*$/i.test(trimmed)) {
+          inScratchBlock = true;
+        }
+      }
+      masked = lines.join('\n');
+    }
+
+    // Propagate newly discovered OTP/scratch secrets to bare duplicates elsewhere in the text
+    for (const sec of otpSecretsFound) {
+      const ph = this.secretToPlaceholder.get(sec);
+      if (ph && sec.length >= 6) {
+        masked = masked.split(sec).join(ph);
+      }
+    }
 
     // C. Regex scan: CLI password arguments (--password=xxx, -p secret)
     // 1) Arguments with equals or space delimiters

@@ -74,6 +74,7 @@ impl RequestSanitizer {
 
         let mut masked = self.mask_reusable_known_secrets(text);
         masked = self.mask_pem_private_keys(&masked);
+        masked = self.mask_otp_and_scratch_secrets(&masked);
         masked = self.mask_url_credentials(&masked);
         masked = self.mask_sql_identified_by(&masked);
         masked = self.mask_sql_set_password(&masked);
@@ -590,6 +591,112 @@ impl RequestSanitizer {
             push_next_char(s, &mut i, &mut out);
         }
         out
+    }
+
+    fn mask_otp_and_scratch_secrets(&mut self, s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0usize;
+        let before_count = self.reusable_secrets.len();
+
+        while i < s.len() {
+            if let Some(tok_len) = redacted_token_len_at(s, i) {
+                out.push_str(&s[i..i + tok_len]);
+                i += tok_len;
+                continue;
+            }
+
+            // 1. OTP URI query param: `?secret=BASE32`, `&secret=BASE32`, `%3Fsecret%3DBASE32`, `%26secret%3DBASE32`
+            if let Some((prefix_len, secret_len)) = match_otp_uri_secret_at(s, i) {
+                let secret = &s[i + prefix_len..i + prefix_len + secret_len];
+                let ph = self.register_secret(secret, "OTP_SECRET", true);
+                out.push_str(&s[i..i + prefix_len]);
+                out.push_str(&ph);
+                i += prefix_len + secret_len;
+                continue;
+            }
+
+            // 2. `Your new secret key is: <BASE32>` / `secret key: <BASE32>` / `2FA secret: <BASE32>`
+            if let Some((prefix_len, secret_len)) = match_otp_secret_label_at(s, i) {
+                let secret = &s[i + prefix_len..i + prefix_len + secret_len];
+                let ph = self.register_secret(secret, "OTP_SECRET", true);
+                out.push_str(&s[i..i + prefix_len]);
+                out.push_str(&ph);
+                i += prefix_len + secret_len;
+                continue;
+            }
+
+            // 3. `Your verification code is <6-8 digits>`
+            if let Some((prefix_len, code_len)) = match_otp_verification_code_at(s, i) {
+                let code = &s[i + prefix_len..i + prefix_len + code_len];
+                let ph = self.register_secret(code, "OTP_CODE", false);
+                out.push_str(&s[i..i + prefix_len]);
+                out.push_str(&ph);
+                i += prefix_len + code_len;
+                continue;
+            }
+
+            push_next_char(s, &mut i, &mut out);
+        }
+
+        // 4. Multi-line `google-authenticator` emergency scratch codes / recovery codes block
+        let mut line_out = String::with_capacity(out.len());
+        let mut in_scratch_block = false;
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let line_end = match out[cursor..].find('\n') {
+                Some(rel) => cursor + rel + 1,
+                None => out.len(),
+            };
+            let full_line = &out[cursor..line_end];
+            cursor = line_end;
+
+            let (line_body, line_ending) = if let Some(stripped) = full_line.strip_suffix("\r\n") {
+                (stripped, "\r\n")
+            } else if let Some(stripped) = full_line.strip_suffix('\n') {
+                (stripped, "\n")
+            } else {
+                (full_line, "")
+            };
+
+            let trimmed = line_body.trim();
+            let lower = trimmed.to_ascii_lowercase();
+
+            if in_scratch_block {
+                if trimmed.is_empty() {
+                    in_scratch_block = false;
+                    line_out.push_str(full_line);
+                    continue;
+                }
+                if !trimmed.contains("__REDACTED_") && looks_like_scratch_code(trimmed) {
+                    let lead_len = line_body.len() - line_body.trim_start().len();
+                    let trail_start = lead_len + trimmed.len();
+                    let ph = self.register_secret(trimmed, "SCRATCH_CODE", true);
+                    line_out.push_str(&line_body[..lead_len]);
+                    line_out.push_str(&ph);
+                    line_out.push_str(&line_body[trail_start..]);
+                    line_out.push_str(line_ending);
+                    continue;
+                }
+                in_scratch_block = false;
+            }
+
+            if (lower.contains("emergency scratch codes")
+                || lower.contains("scratch codes are")
+                || lower.contains("recovery codes are")
+                || lower.contains("backup codes are"))
+                && (trimmed.ends_with(':') || trimmed.ends_with('：'))
+            {
+                in_scratch_block = true;
+            }
+            line_out.push_str(full_line);
+        }
+
+        // Propagate any newly discovered reusable OTP/scratch secrets to bare occurrences elsewhere
+        if self.reusable_secrets.len() > before_count {
+            self.mask_reusable_known_secrets(&line_out)
+        } else {
+            line_out
+        }
     }
 
     fn mask_known_api_keys(&mut self, s: &str) -> String {
@@ -1543,4 +1650,174 @@ mod tests {
         assert!(!masked_cli.contains("10.0.0.2"));
         assert_eq!(san.restore(&masked_cli), cli_flag);
     }
+
+    #[test]
+    fn test_google_authenticator_otp_secrets_and_scratch_codes_masked() {
+        let mut san = RequestSanitizer::new(true);
+        let raw = "\
+Warning: pasting the following URL into your browser exposes the OTP secret to Google:\n\
+  https://www.google.com/chart?chs=200x200&chld=M|0&cht=qr&chl=otpauth://totp/root@ks%3Fsecret%3D72GS7QH5YAKVK5CYO3YHRYZNCU%26issuer%3Dks\n\
+Your new secret key is: 72GS7QH5YAKVK5CYO3YHRYZNCU\n\
+Your verification code is 482910\n\
+Your emergency scratch codes are:\n\
+  12345678\n\
+  23456789\n\
+  34567890\n\
+  45678901\n\
+  56789012\n\
+Do you want me to update your \"/root/.google_authenticator\" file? (y/n)\n\
+Also plain otpauth://totp/ops?secret=JBSWY3DPEHPK3PXP&issuer=Corp and normal number 87654321\n";
+
+        let masked = san.mask(raw);
+        assert!(!masked.contains("72GS7QH5YAKVK5CYO3YHRYZNCU"));
+        assert!(!masked.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!masked.contains("482910"));
+        assert!(!masked.contains("12345678"));
+        assert!(!masked.contains("56789012"));
+        // Normal numbers outside the scratch code block stay visible
+        assert!(masked.contains("87654321"));
+        assert!(masked.contains("__REDACTED_RT_OTP_SECRET_"));
+        assert!(masked.contains("__REDACTED_RT_OTP_CODE_"));
+        assert!(masked.contains("__REDACTED_RT_SCRATCH_CODE_"));
+        // Idempotent and lossless round-trip
+        assert_eq!(san.mask(&masked), masked);
+        assert_eq!(san.restore(&masked), raw);
+    }
+}
+
+fn is_base32_char(b: u8) -> bool {
+    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7' | b'=')
+}
+
+fn match_otp_uri_secret_at(s: &str, i: usize) -> Option<(usize, usize)> {
+    let rest = &s[i..];
+    let bytes = rest.as_bytes();
+    let delim_len = if bytes.starts_with(b"?") || bytes.starts_with(b"&") {
+        1
+    } else if bytes.len() >= 3
+        && (bytes[..3].eq_ignore_ascii_case(b"%3f") || bytes[..3].eq_ignore_ascii_case(b"%26"))
+    {
+        3
+    } else {
+        return None;
+    };
+
+    let after_bytes = &bytes[delim_len..];
+    let key_eq_len = if after_bytes.len() >= 7 && after_bytes[..7].eq_ignore_ascii_case(b"secret=") {
+        7
+    } else if after_bytes.len() >= 9 && after_bytes[..9].eq_ignore_ascii_case(b"secret%3d") {
+        9
+    } else {
+        return None;
+    };
+
+    let val_start = delim_len + key_eq_len;
+    let val_bytes = &bytes[val_start..];
+    if val_bytes.starts_with(b"__REDACTED_") {
+        return None;
+    }
+    let val_len = val_bytes
+        .iter()
+        .take_while(|&&b| is_base32_char(b))
+        .count();
+    if val_len >= 8 {
+        Some((val_start, val_len))
+    } else {
+        None
+    }
+}
+
+fn match_otp_secret_label_at(s: &str, i: usize) -> Option<(usize, usize)> {
+    if !is_word_boundary_before(s, i) {
+        return None;
+    }
+    let rest = &s[i..];
+    let prefixes = [
+        "your new secret key is:",
+        "new secret key is:",
+        "secret key is:",
+        "totp secret:",
+        "2fa secret:",
+    ];
+    let mut matched_len = None;
+    for p in prefixes {
+        if rest.len() >= p.len() && rest.is_char_boundary(p.len()) && rest[..p.len()].eq_ignore_ascii_case(p) {
+            matched_len = Some(p.len());
+            break;
+        }
+    }
+    let mut pos = matched_len?;
+    while pos < rest.len() && matches!(rest.as_bytes()[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let val_slice = &rest[pos..];
+    if val_slice.starts_with("__REDACTED_") {
+        return None;
+    }
+    let val_len = val_slice
+        .as_bytes()
+        .iter()
+        .take_while(|&&b| is_base32_char(b) || b == b'-')
+        .count();
+    let b32_count = val_slice.as_bytes()[..val_len]
+        .iter()
+        .filter(|&&b| is_base32_char(b) && b != b'=')
+        .count();
+    if b32_count >= 12 {
+        Some((pos, val_len))
+    } else {
+        None
+    }
+}
+
+fn match_otp_verification_code_at(s: &str, i: usize) -> Option<(usize, usize)> {
+    if !is_word_boundary_before(s, i) {
+        return None;
+    }
+    let rest = &s[i..];
+    let prefix = "your verification code is";
+    if rest.len() <= prefix.len()
+        || !rest.is_char_boundary(prefix.len())
+        || !rest[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        return None;
+    }
+    let mut pos = prefix.len();
+    let ws_start = pos;
+    while pos < rest.len() && matches!(rest.as_bytes()[pos], b' ' | b'\t' | b':') {
+        pos += 1;
+    }
+    if pos == ws_start {
+        return None;
+    }
+    let digit_len = rest[pos..]
+        .as_bytes()
+        .iter()
+        .take_while(|&&b| b.is_ascii_digit())
+        .count();
+    if (6..=8).contains(&digit_len) && is_word_boundary_after(s, i + pos + digit_len) {
+        Some((pos, digit_len))
+    } else {
+        None
+    }
+}
+
+fn looks_like_scratch_code(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    // Standard 8-digit (6..=12 digit) google-authenticator emergency scratch codes
+    if (6..=12).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // Common recovery code format like `ABCD-EFGH` or `1234-5678` or `ABCD-EFGH-IJKL`
+    if trimmed.contains('-') && (8..=24).contains(&bytes.len()) {
+        let parts: Vec<&str> = trimmed.split('-').collect();
+        if parts.len() >= 2
+            && parts
+                .iter()
+                .all(|p| (3..=6).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return true;
+        }
+    }
+    false
 }

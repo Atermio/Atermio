@@ -1397,7 +1397,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
             activeSession.id,
             activeSession.name,
             activeSession.host,
-            `[AI PLAN] (Copilot) ${restoredReply.slice(0, 1200)}\n`
+            `[AI PLAN] (Copilot)\n${restoredReply}\n`
           );
         }
       } catch (err: unknown) {

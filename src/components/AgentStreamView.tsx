@@ -37,6 +37,8 @@ import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlob
 import { useTheme } from '../utils/theme';
 import { useI18n, type I18nKey } from '../utils/i18n';
 import { buildSshProxyPayload } from '../utils/sshProxy';
+import { openTerminalExternalUrl } from '../utils/xtermLinks';
+import { formatAiPlanLog, formatAiReviewLog } from '../utils/aiLogFormatter';
 import {
   utf8ToBase64,
   cleanSubshellVtLines,
@@ -1307,7 +1309,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   );
 
   // Context Menu state
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    hasSelection: boolean;
+    linkUrl?: string;
+  } | null>(null);
 
   const {
     setSlashPaletteDismissed,
@@ -1593,14 +1600,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const handleContextMenu = async (e: React.MouseEvent) => {
     e.preventDefault();
     const sel = window.getSelection()?.toString()?.trim() || '';
+    const targetEl = e.target as HTMLElement | null;
+    const linkUrl =
+      targetEl?.closest<HTMLElement>('[data-terminal-link]')?.dataset.terminalLink || undefined;
     const action = localStorage.getItem('aiterminal_right_click_action') || 'smart';
 
-    // 1. Shift+Right-Click unconditionally opens context menu
-    if (e.shiftKey) {
+    // 1. Right-clicking on a link or Shift+Right-Click unconditionally opens context menu
+    if (linkUrl || e.shiftKey) {
       setContextMenu({
         x: e.clientX,
         y: e.clientY,
         hasSelection: sel.length > 0,
+        linkUrl,
       });
       return;
     }
@@ -2938,7 +2949,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const rev: ExecutionReview = masker ? masker.restoreReview(rawRev) : rawRev;
 
       if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
-        const reviewLog = `[${new Date().toLocaleTimeString()}] [AI REVIEW]\nSummary: ${rev.summary}\n${rev.recommendation ? `Recommendation: ${rev.recommendation}\n` : ''}${rev.next_command ? `Suggested Next Command: ${rev.next_command}\n` : ''}`;
+        const reviewLog = formatAiReviewLog(rev, {
+          agentStep,
+          maxAgentSteps: aiConfig.maxAgentSteps || 8,
+          goal: goal || cmd,
+        });
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, reviewLog).catch(ignoreNonFatal('AgentStreamView'));
       }
 
@@ -5273,7 +5288,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const sug: AiSuggestion = masker ? masker.restoreSuggestion(rawSug) : rawSug;
 
         if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
-          const planLog = `[${new Date().toLocaleTimeString()}] [AI PLAN]\nExplanation: ${sug.explanation}\nSuggested Command: $ ${sug.command}\n`;
+          const planLog = formatAiPlanLog(sug, { goal: raw });
           appendSessionLog(session.id, session.name || session.host || session.type, session.host, planLog).catch(ignoreNonFatal('AgentStreamView'));
         }
 
@@ -6362,6 +6377,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           x={contextMenu.x}
           y={contextMenu.y}
           hasSelection={contextMenu.hasSelection}
+          linkUrl={contextMenu.linkUrl}
+          onCopyLink={(url) => {
+            navigator.clipboard.writeText(url).catch(ignoreNonFatal('AgentStreamView'));
+          }}
+          onOpenLink={(url) => {
+            openTerminalExternalUrl(url);
+          }}
           isSplitMode={isSplitMode}
           onSplitScreen={onSplitScreen}
           onCloseSplit={onCloseSplit}

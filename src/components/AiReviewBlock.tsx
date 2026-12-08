@@ -4,6 +4,7 @@ import { Bot, Check, Copy, RotateCw, Play, Edit3, Lightbulb, Pause, AlertTriangl
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { highlightShellCommand } from '../utils/codeHighlighter';
+import { formatAiReviewCopyText } from '../utils/aiLogFormatter';
 
 /**
  * Determine whether recommended command is safe read-only (non-destructive)
@@ -121,14 +122,12 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
 
   const handleCopyReview = (e: React.MouseEvent) => {
     e.stopPropagation();
-    const text = [
-      `[${t('ai_review_title')}] ${review.summary}`,
-      review.analysis?.length ? `\n${t('diagnostic_analysis_title')}\n${review.analysis.map((a) => `• ${a}`).join('\n')}` : '',
-      review.recommendation ? `\n${t('recommendation_prefix')}${review.recommendation}` : '',
-      review.next_command ? `\n${t('recommended_next_cmd')} ${review.next_command}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const text = formatAiReviewCopyText(review, {
+      title: t('ai_review_title'),
+      analysisTitle: t('diagnostic_analysis_title'),
+      recommendationPrefix: t('recommendation_prefix'),
+      nextCmdPrefix: t('recommended_next_cmd'),
+    });
 
     navigator.clipboard.writeText(text);
     setCopiedReview(true);
@@ -270,7 +269,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
               </span>
 
               <div className="flex items-center gap-2">
-                {autoApprove && isLatest && !isNextExecuted && !isPaused && (
+                {isAutoAllowed && (
                   <span className="text-[11px] text-cyan-300 bg-cyan-950/80 border border-cyan-700/60 px-2 py-0.5 rounded flex items-center gap-1.5">
                     <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
                     <span>
@@ -341,6 +340,25 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
                   {t('agent_step_limit_reached')
                     .replace('{step}', String(agentStep))
                     .replace('{max}', String(maxAgentSteps))}
+                </span>
+              </div>
+            )}
+
+            {isLatest && !isNextExecuted && !isAutoAllowed && !isStepLimitReached && (
+              <div
+                className={`flex items-start gap-2 px-2.5 py-2 rounded-lg border text-[11px] leading-relaxed ${
+                  theme.isLight
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-amber-950/40 border-amber-500/35 text-amber-200'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 mt-0.5" />
+                <span>
+                  {isPaused
+                    ? t('agent_paused_by_user')
+                    : approvalMode === 'safe' && !isNextSafe
+                    ? t('agent_paused_unsafe_cmd')
+                    : t('agent_paused_manual_mode')}
                 </span>
               </div>
             )}

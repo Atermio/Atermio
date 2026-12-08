@@ -14,6 +14,8 @@ import {
   EyeOff,
   FoldVertical,
   UnfoldVertical,
+  Link2,
+  ExternalLink,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { Z_INDEX } from '../utils/zIndex';
@@ -22,6 +24,9 @@ interface TerminalContextMenuProps {
   x: number;
   y: number;
   hasSelection: boolean;
+  linkUrl?: string;
+  onCopyLink?: (url: string) => void;
+  onOpenLink?: (url: string) => void;
   isSplitMode?: boolean;
   onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
   onCloseSplit?: () => void;
@@ -44,6 +49,9 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
   x,
   y,
   hasSelection,
+  linkUrl,
+  onCopyLink,
+  onOpenLink,
   isSplitMode = false,
   onSplitScreen,
   onCloseSplit,
@@ -97,6 +105,39 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
       className="fixed min-w-[190px] bg-[#0e1626]/95 border border-slate-700/80 rounded-lg shadow-2xl py-1 text-xs text-slate-200 select-none animate-in fade-in zoom-in-95 duration-100 backdrop-blur-md"
       onContextMenu={(e) => e.preventDefault()}
     >
+      {/* Direct link actions when right-clicking a URL */}
+      {linkUrl && (
+        <>
+          {onCopyLink && (
+            <button
+              type="button"
+              onClick={() => {
+                onCopyLink(linkUrl);
+                onClose();
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-indigo-600 hover:text-white text-sky-300 transition-colors cursor-pointer"
+            >
+              <Link2 className="w-3.5 h-3.5 text-sky-400" />
+              <span>{t('terminal_copy_link')}</span>
+            </button>
+          )}
+          {onOpenLink && /^https?:\/\//i.test(linkUrl) && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenLink(linkUrl);
+                onClose();
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-indigo-600 hover:text-white text-sky-300 transition-colors cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-sky-400" />
+              <span>{t('terminal_open_link')}</span>
+            </button>
+          )}
+          <div className="h-px bg-slate-800 my-1" />
+        </>
+      )}
+
       {/* Copy */}
       <button
         type="button"

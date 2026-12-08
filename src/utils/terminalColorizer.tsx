@@ -2,6 +2,101 @@ import React from 'react';
 import { getActiveTheme, ThemeConfig } from './theme';
 import { parseStrictProgressBarLine, ParsedProgressBarLine } from './terminalProgressBar';
 import { charCellWidth, stringCellWidth } from './cellWidth';
+import { openTerminalExternalUrl } from './xtermLinks';
+
+const ANSI_EMBEDDED_URL_RE = /((?:https?|ssh|ftp|wss?):\/\/[^\s"'<>()]+)/gi;
+
+function splitTrailingUrlPunctuation(rawUrl: string): { cleanUrl: string; trailing: string } {
+  let clean = rawUrl;
+  while (clean.length > 0) {
+    const last = clean[clean.length - 1];
+    if ('.,;:!?'.includes(last)) {
+      clean = clean.slice(0, -1);
+      continue;
+    }
+    if (last === ']' && (clean.match(/\[/g)?.length || 0) < (clean.match(/\]/g)?.length || 0)) {
+      clean = clean.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return {
+    cleanUrl: clean,
+    trailing: rawUrl.slice(clean.length),
+  };
+}
+
+function renderTerminalLinkToken(
+  rawToken: string,
+  key: React.Key,
+  inheritColor: boolean = false
+): React.ReactNode {
+  const { cleanUrl, trailing } = splitTrailingUrlPunctuation(rawToken);
+  if (!cleanUrl) return rawToken;
+  const isHttp = /^https?:\/\//i.test(cleanUrl);
+  const linkClass = inheritColor
+    ? 'underline underline-offset-2 cursor-pointer hover:opacity-85'
+    : 'text-sky-400 hover:text-sky-300 underline underline-offset-2 cursor-pointer';
+
+  const linkNode = isHttp ? (
+    <a
+      href={cleanUrl}
+      data-terminal-link={cleanUrl}
+      rel="noreferrer"
+      className={linkClass}
+      onClick={(e) => {
+        const sel = window.getSelection()?.toString();
+        if (sel && sel.length > 0) {
+          e.preventDefault();
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        openTerminalExternalUrl(cleanUrl);
+      }}
+    >
+      {cleanUrl}
+    </a>
+  ) : (
+    <span
+      data-terminal-link={cleanUrl}
+      className={inheritColor ? 'underline underline-offset-2' : 'text-sky-400 underline underline-offset-2'}
+    >
+      {cleanUrl}
+    </span>
+  );
+
+  if (!trailing) {
+    return <React.Fragment key={key}>{linkNode}</React.Fragment>;
+  }
+  return (
+    <React.Fragment key={key}>
+      {linkNode}
+      {trailing}
+    </React.Fragment>
+  );
+}
+
+function renderAnsiSegmentWithLinks(segment: string): React.ReactNode {
+  if (!segment.includes('://')) return segment;
+  const parts: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  let idx = 0;
+  ANSI_EMBEDDED_URL_RE.lastIndex = 0;
+  while ((m = ANSI_EMBEDDED_URL_RE.exec(segment)) !== null) {
+    if (m.index > lastIdx) {
+      parts.push(segment.slice(lastIdx, m.index));
+    }
+    parts.push(renderTerminalLinkToken(m[0], `ansi-url-${idx++}`, true));
+    lastIdx = ANSI_EMBEDDED_URL_RE.lastIndex;
+  }
+  if (parts.length === 0) return segment;
+  if (lastIdx < segment.length) {
+    parts.push(segment.slice(lastIdx));
+  }
+  return parts;
+}
 
 /**
  * Get terminal highlight styling based on filename extension or name
@@ -665,7 +760,7 @@ function parseAnsiSegments(
     } else {
       elements.push(
         <span key={elements.length} className={className || undefined} style={style}>
-          {segment}
+          {renderAnsiSegmentWithLinks(segment)}
         </span>
       );
     }
@@ -744,7 +839,7 @@ function colorizeTokensInline(line: string, isSwitch: boolean = false): React.Re
     } else if (/^\d{4}[-/]\d{2}[-/]\d{2}[T ]/.test(part) || /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d/.test(part)) {
       nodes.push(<span key={key} className="text-slate-400">{part}</span>);
     } else if (/^(?:https?|ssh|ftp|wss?):\/\//i.test(part)) {
-      nodes.push(<span key={key} className="text-sky-400 underline underline-offset-2">{part}</span>);
+      nodes.push(renderTerminalLinkToken(part, key));
     } else if (/^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$|^(?:[0-9a-fA-F]{4}[-.]){2}[0-9a-fA-F]{4}$/.test(part)) {
       nodes.push(<span key={key} className="text-purple-300 font-medium">{part}</span>);
     } else if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?$/.test(part)) {
@@ -1114,7 +1209,7 @@ function colorizeSqlTableRow(line: string, isLight: boolean): React.ReactNode {
     ) {
       nodes.push(<span key={k} className={isLight ? 'text-sky-600' : 'text-sky-300'}>{tok}</span>);
     } else if (/^(?:https?|ssh|ftp|wss?):\/\//i.test(tok)) {
-      nodes.push(<span key={k} className="text-sky-400 underline underline-offset-2">{tok}</span>);
+      nodes.push(renderTerminalLinkToken(tok, k));
     } else if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+|\/\d+)?$/.test(tok)) {
       nodes.push(<span key={k} className={isLight ? 'text-sky-600 font-medium' : 'text-sky-300 font-medium'}>{tok}</span>);
     } else if (/^\d+(?:\.\d+)?%$/.test(tok)) {
