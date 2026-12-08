@@ -366,7 +366,7 @@ impl SshPortTunnel {
             connect_timeout_secs: 8,
             server_alive_interval_secs: 15,
             server_alive_count_max: Some(3),
-            num_password_prompts: 3,
+            num_password_prompts: 1,
             log_level_error: false,
             batch_mode_no: false,
             low_delay_qos: true,

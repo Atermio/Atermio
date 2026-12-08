@@ -492,7 +492,7 @@ pub(super) fn build_unified_ssh_args_and_envs(
             connect_timeout_secs: 10,
             server_alive_interval_secs: 15,
             server_alive_count_max: None,
-            num_password_prompts: 3,
+            num_password_prompts: 1,
             log_level_error: true,
             batch_mode_no: false,
             low_delay_qos: true,

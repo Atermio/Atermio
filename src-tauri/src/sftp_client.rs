@@ -1663,7 +1663,7 @@ impl LiveSftpChannel {
             connect_timeout_secs: 10,
             server_alive_interval_secs: 30,
             server_alive_count_max: Some(3),
-            num_password_prompts: 2,
+            num_password_prompts: 1,
             log_level_error: true,
             batch_mode_no: true,
             low_delay_qos: false,
