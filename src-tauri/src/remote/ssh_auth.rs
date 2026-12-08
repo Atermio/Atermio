@@ -224,9 +224,32 @@ mod ssh_transport_tests {
     }
 }
 
+/// Strips leading OpenSSH target prefixes like `(root@10.0.2.200) ` or `root@2fa-host's `
+/// so hostnames or usernames containing `otp` / `2fa` / `mfa` / `token` never misclassify
+/// a regular password prompt as a 2FA challenge.
+fn strip_ssh_prompt_target_prefix(prompt: &str) -> &str {
+    let trimmed = prompt.trim();
+    if let Some(rest) = trimmed.strip_prefix('(') {
+        if let Some(close_idx) = rest.find(')') {
+            let inside = &rest[..close_idx];
+            if inside.contains('@') {
+                return rest[close_idx + 1..].trim_start();
+            }
+        }
+    }
+    if let Some(pos) = trimmed.find("'s ") {
+        let before = &trimmed[..pos];
+        if !before.contains(' ') && before.contains('@') {
+            return trimmed[pos + 3..].trim_start();
+        }
+    }
+    trimmed
+}
+
 /// Returns `true` when an OpenSSH prompt is requesting a 2FA / TOTP / MFA verification code.
 pub fn is_ssh_otp_prompt(prompt: &str) -> bool {
-    let prompt_lower = prompt.to_ascii_lowercase();
+    let body = strip_ssh_prompt_target_prefix(prompt);
+    let prompt_lower = body.to_ascii_lowercase();
     prompt_lower.contains("verification")
         || prompt_lower.contains("otp")
         || prompt_lower.contains("mfa")
@@ -236,10 +259,10 @@ pub fn is_ssh_otp_prompt(prompt: &str) -> bool {
         || prompt_lower.contains("one time")
         || prompt_lower.contains("token")
         || prompt_lower.contains("passcode")
-        || prompt.contains("验证码")
-        || prompt.contains("动态口令")
-        || prompt.contains("二次验证")
-        || prompt.contains("双因素")
+        || body.contains("验证码")
+        || body.contains("动态口令")
+        || body.contains("二次验证")
+        || body.contains("双因素")
 }
 
 /// Reads the 2FA challenge prompt recorded by `run_internal_askpass` when the remote SSH server
@@ -252,6 +275,42 @@ pub fn read_askpass_otp_requested_prompt(auth_dir: &std::path::Path) -> Option<S
         Some("Verification code:".to_string())
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+/// Appends a single secret-free askpass event line (`otp:...`, `pwd:...`, `need_otp:...`,
+/// `missing_pwd:...`) to `askpass_trace.txt` for diagnosing multi-step PAM/2FA handshakes.
+fn append_askpass_trace(auth_dir: &std::path::Path, kind: &str, prompt: &str) {
+    use std::io::Write as _;
+    let clean_prompt: String = prompt
+        .trim()
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .take(96)
+        .collect();
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(auth_dir.join("askpass_trace.txt"))
+    {
+        let _ = writeln!(f, "{}: {}", kind, clean_prompt);
+    }
+}
+
+/// Returns a concise, secret-free summary of the askpass prompts answered during the handshake
+/// (e.g. `otp: (root@10.0.2.200) Verification code: -> pwd: (root@10.0.2.200) Password:`).
+pub fn read_askpass_trace_summary(auth_dir: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(auth_dir.join("askpass_trace.txt")).ok()?;
+    let entries: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(6)
+        .collect();
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries.join(" -> "))
     }
 }
 
@@ -273,6 +332,7 @@ pub fn run_internal_askpass(auth_dir: &std::path::Path, prompt_args: &[String]) 
             } else {
                 prompt_text
             };
+            append_askpass_trace(auth_dir, "need_otp", recorded);
             let _ = std::fs::write(auth_dir.join("otp_requested.txt"), recorded.as_bytes());
             return 1;
         }
@@ -284,14 +344,33 @@ pub fn run_internal_askpass(auth_dir: &std::path::Path, prompt_args: &[String]) 
     };
     match std::fs::read(&target) {
         Ok(bytes) => {
+            if !is_otp_prompt && bytes.is_empty() {
+                append_askpass_trace(auth_dir, "missing_pwd", &joined_prompt);
+                return 1;
+            }
+            append_askpass_trace(
+                auth_dir,
+                if is_otp_prompt { "otp" } else { "pwd" },
+                &joined_prompt,
+            );
             let mut out = std::io::stdout().lock();
-            if out.write_all(&bytes).is_ok() && out.flush().is_ok() {
+            if out.write_all(&bytes).is_ok()
+                && out.write_all(b"\n").is_ok()
+                && out.flush().is_ok()
+            {
                 0
             } else {
                 1
             }
         }
-        Err(_) => 1,
+        Err(_) => {
+            append_askpass_trace(
+                auth_dir,
+                if is_otp_prompt { "missing_otp" } else { "missing_pwd" },
+                &joined_prompt,
+            );
+            1
+        }
     }
 }
 

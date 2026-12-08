@@ -477,9 +477,33 @@ impl UnifiedPtyManager {
                 return Err(format!("SSH_2FA_REQUIRED::{}", otp_prompt));
             }
 
+            let has_2fa_attempt = sess_cfg
+                .one_time_otp
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+                || (sess_cfg.totp_auto_fill == Some(true)
+                    && sess_cfg
+                        .totp_entry_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some());
+            let askpass_trace = if has_2fa_attempt {
+                askpass_dir_for_otp
+                    .as_deref()
+                    .and_then(remote::read_askpass_trace_summary)
+            } else {
+                None
+            };
+
             if let Some(err) = rt.boot_error.clone() {
                 drop(rt);
                 self.close_session(&session_id);
+                if let Some(trace) = askpass_trace {
+                    return Err(format!("{} [2FA trace: {}]", err, trace));
+                }
                 return Err(err);
             }
 
@@ -515,6 +539,9 @@ impl UnifiedPtyManager {
                     .unwrap_or_else(|| "SSH connection closed before shell became ready".to_string());
                 drop(rt);
                 self.close_session(&session_id);
+                if let Some(trace) = askpass_trace {
+                    return Err(format!("{} [2FA trace: {}]", err, trace));
+                }
                 return Err(err);
             }
 

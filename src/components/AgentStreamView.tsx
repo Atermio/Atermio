@@ -413,8 +413,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const MAX_AUTH_RETRIES = 3;
   const authRetryCountRef = useRef<number>(0);
   const authAbortedRef = useRef<boolean>(false);
-  // Explicitly saved password in session configuration (immutable throughout session lifetime)
-  const isPasswordConfiguredRef = useRef<boolean>(Boolean((session.password || '').trim()));
+  // Explicitly saved password in session configuration (kept in sync if session is edited)
+  const isPasswordConfiguredRef = useRef<boolean>(Boolean(session.password));
+  isPasswordConfiguredRef.current = Boolean(session.password);
   const [runtimeUser, setRuntimeUser] = useState<string>(() => (session.user || '').trim());
   const runtimeUserRef = useRef<string>((session.user || '').trim());
   runtimeUserRef.current = runtimeUser;
@@ -2433,6 +2434,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (isAuthErr && oneTimeOtp?.trim() && (session.authType === 'key' || isPasswordConfiguredRef.current)) {
         authRetryCountRef.current += 1;
         if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
+          const detailLine = errMsg && !errMsg.includes('SSH_2FA_REQUIRED') ? `\n${errMsg}` : '';
           setBlocks((prev) => [
             ...prev,
             {
@@ -2441,7 +2443,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               timestamp: Date.now(),
               data: {
                 command: '',
-                output: t('permission_denied_retry'),
+                output: `${t('permission_denied_retry')}${detailLine}`,
                 status: 'error',
               },
             },
@@ -2632,7 +2634,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
 
       const effectiveUser = (session.user || runtimeUser || '').trim();
-      const effectivePass = hasConfiguredPassword ? (session.password || '').trim() : '';
+      const effectivePass = hasConfiguredPassword ? session.password || '' : '';
 
       if (!effectiveUser) {
         setLoginPromptStage('need_user');
@@ -2808,7 +2810,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           errMsg.slice(otpMarkerIdx + 'SSH_2FA_REQUIRED::'.length).trim() ||
           'Verification code:';
         const effectiveUser = (session.user || runtimeUser || '').trim();
-        const effectivePass = isPasswordConfiguredRef.current ? (session.password || '').trim() : '';
+        const effectivePass = isPasswordConfiguredRef.current ? session.password || '' : '';
         await openTotpChallenge(promptText, {
           user: effectiveUser,
           pass: effectivePass,
@@ -2820,6 +2822,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (resolvedOtp && (session.authType === 'key' || isPasswordConfiguredRef.current)) {
           authRetryCountRef.current += 1;
           if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
+            const detailLine = errMsg && !errMsg.includes('SSH_2FA_REQUIRED') ? `\n${errMsg}` : '';
             setBlocks((prev) => [
               ...prev,
               {
@@ -2828,13 +2831,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 timestamp: Date.now(),
                 data: {
                   command: '',
-                  output: t('permission_denied_retry'),
+                  output: `${t('permission_denied_retry')}${detailLine}`,
                   status: 'error',
                 },
               },
             ]);
             const effectiveUser = (session.user || runtimeUser || '').trim();
-            const effectivePass = isPasswordConfiguredRef.current ? (session.password || '').trim() : '';
+            const effectivePass = isPasswordConfiguredRef.current ? session.password || '' : '';
             await openTotpChallenge(setupPromptLabel || 'Verification code:', {
               user: effectiveUser,
               pass: effectivePass,
@@ -6649,7 +6652,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                     {totpChallenge.entries.map((entry) => (
                       <option key={entry.id} value={entry.id}>
                         {entry.label}
-                        {entry.account ? ` (${entry.account})` : ''}
+                        {entry.account && !entry.label.includes(entry.account)
+                          ? ` (${entry.account})`
+                          : ''}
                       </option>
                     ))}
                   </select>

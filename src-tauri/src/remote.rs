@@ -2918,6 +2918,13 @@ wait; unset KEY"#;
         let otp_args = vec!["Verification code (MFA): $(id)".to_string()];
         assert_eq!(run_internal_askpass(&auth_dir, &otp_args), 0);
         assert!(read_askpass_otp_requested_prompt(&auth_dir).is_none());
+        // Hostname containing `2fa` / `otp` must NOT misclassify a Password prompt as OTP
+        assert!(!is_ssh_otp_prompt("(root@2fa-otp-box.local) Password: "));
+        assert!(!is_ssh_otp_prompt("root@otp-gw.internal's password: "));
+        assert!(is_ssh_otp_prompt("(root@10.0.2.200) Verification code: "));
+        let trace = read_askpass_trace_summary(&auth_dir).expect("trace summary present");
+        assert!(trace.contains("pwd:") && trace.contains("otp:"));
+        assert!(!trace.contains("S3cr3t&Pass!") && !trace.contains("654321"));
         let _ = std::fs::remove_dir_all(&auth_dir);
 
         // When no OTP is provisioned, an OTP prompt must NEVER receive pwd.txt; instead it
