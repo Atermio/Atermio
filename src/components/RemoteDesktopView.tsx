@@ -219,6 +219,8 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
   onOpenCopilot,
 }) => {
   const { t, lang } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const { theme } = useTheme();
 
   // VNC live canvas state (backing 1:1 framebuffer canvas + HiDPI crisp display canvas)
@@ -735,7 +737,14 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
         listen<string>(`vnc-clipboard-${session.id}`, (ev) => {
           if (disposed || !ev.payload) return;
           lastSyncedVncClipRef.current = ev.payload;
-          writeHostClipboardText(ev.payload).catch(ignoreNonFatal('RemoteDesktopView'));
+          writeHostClipboardText(ev.payload)
+            .then((ok) => {
+              if (ok && !disposed) {
+                setClipboardBanner(tRef.current('spice_clipboard_received'));
+                setTimeout(() => setClipboardBanner(null), 1800);
+              }
+            })
+            .catch(ignoreNonFatal('RemoteDesktopView'));
         }),
         listen<string>(`vnc-closed-${session.id}`, (ev) => {
           if (disposed) return;

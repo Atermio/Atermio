@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress};
 use serde::{Deserialize, Serialize};
@@ -1180,12 +1179,12 @@ fn parse_vnc_ext_clip_provide_text(flags: u32, body: &[u8]) -> Option<String> {
     if (flags & RFB_EXT_CLIP_FORMAT_TEXT) == 0 || body.is_empty() {
         return None;
     }
-    let mut dec = ZlibDecoder::new(body).take((RFB_EXT_CLIP_MAX_INFLATE_BYTES as u64) + 1);
-    let mut inflated = Vec::new();
-    if dec.read_to_end(&mut inflated).is_err() {
-        return None;
-    }
-    if inflated.len() > RFB_EXT_CLIP_MAX_INFLATE_BYTES || inflated.len() < 4 {
+    // Use `FlushDecompress::Sync` via `inflate_zlib_stream_all` rather than `ZlibDecoder::read_to_end`,
+    // because TigerVNC `SMsgWriter::writeClipboardProvide` flushes `rdr::ZlibOutStream` with
+    // `Z_SYNC_FLUSH` (no `Z_FINISH` trailer), which makes `read_to_end` fail with `UnexpectedEof`.
+    let mut inflater = Decompress::new(true);
+    let inflated = inflate_zlib_stream_all(&mut inflater, body, RFB_EXT_CLIP_MAX_INFLATE_BYTES).ok()?;
+    if inflated.len() < 4 {
         return None;
     }
     let item_len = u32::from_be_bytes([inflated[0], inflated[1], inflated[2], inflated[3]]) as usize;
@@ -4683,6 +4682,25 @@ mod tests {
             ),
             None
         );
+
+        // TigerVNC `SMsgWriter::writeClipboardProvide` flushes with Z_SYNC_FLUSH (no Z_FINISH trailer)
+        let tiger_text = "TigerVNC 远端复制中文 123\n第二行\0";
+        let mut tiger_raw = Vec::with_capacity(4 + tiger_text.len());
+        tiger_raw.extend_from_slice(&(tiger_text.len() as u32).to_be_bytes());
+        tiger_raw.extend_from_slice(tiger_text.as_bytes());
+        let mut comp = flate2::Compress::new(Compression::fast(), true);
+        let mut sync_z = vec![0u8; tiger_raw.len() + 64];
+        let status = comp
+            .compress(&tiger_raw, &mut sync_z, flate2::FlushCompress::Sync)
+            .unwrap();
+        assert_eq!(status, flate2::Status::Ok);
+        sync_z.truncate(comp.total_out() as usize);
+        let tiger_decoded = parse_vnc_ext_clip_provide_text(
+            RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_TEXT,
+            &sync_z,
+        )
+        .expect("must decode TigerVNC Z_SYNC_FLUSH clipboard payload");
+        assert_eq!(tiger_decoded, "TigerVNC 远端复制中文 123\n第二行");
 
         // Legacy Latin-1 decoding never produces U+FFFD replacement glyphs for 0x80..0xFF bytes
         let latin1_bytes = [0x63u8, 0x61, 0x66, 0xE9, b'\r', b'\n']; // "café\r\n" in ISO-8859-1

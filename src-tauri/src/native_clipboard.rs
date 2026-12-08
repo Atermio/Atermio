@@ -57,6 +57,7 @@ mod win_clip {
 
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
+    const HWND_MESSAGE: isize = -3;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -66,6 +67,21 @@ mod win_clip {
         fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn GetClipboardData(format: u32) -> *mut c_void;
         fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: *mut c_void,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -77,18 +93,59 @@ mod win_clip {
         fn GlobalSize(mem: *mut c_void) -> usize;
     }
 
-    struct ClipboardGuard;
+    struct ClipboardGuard {
+        temp_hwnd: *mut c_void,
+    }
 
     impl ClipboardGuard {
-        fn open() -> Result<Self, String> {
-            // Retry briefly in case another app (e.g. Clipboard History) momentarily holds the lock.
-            for attempt in 0..6 {
-                // SAFETY: Passing NULL opens the clipboard associated with the current task.
-                if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-                    return Ok(Self);
+        fn open(require_owner: bool) -> Result<Self, String> {
+            let mut hwnd = std::ptr::null_mut();
+            let mut temp_hwnd = std::ptr::null_mut();
+
+            // Per MSDN EmptyClipboard & OpenClipboard thread-affinity rules:
+            // 1. OpenClipboard(NULL) + EmptyClipboard() sets clipboard owner to NULL, causing SetClipboardData() to fail.
+            // 2. OpenClipboard(hwnd) must receive an HWND created on the *exact same calling thread*.
+            // Creating a lightweight same-thread HWND_MESSAGE ("STATIC") window guarantees both invariants
+            // regardless of whether Tauri dispatches the command on the UI thread or a worker thread.
+            if require_owner {
+                let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+                // SAFETY: Valid NUL-terminated UTF-16 built-in class name with HWND_MESSAGE parent.
+                temp_hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE as *mut c_void,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if temp_hwnd.is_null() {
+                    return Err("Failed creating message-only clipboard owner window".to_string());
                 }
-                if attempt < 5 {
+                hwnd = temp_hwnd;
+            }
+
+            // Retry briefly in case another app (e.g. Clipboard History) momentarily holds the lock.
+            for attempt in 0..8 {
+                // SAFETY: `hwnd` is either our same-thread message-only HWND (for writes) or NULL (for reads).
+                if unsafe { OpenClipboard(hwnd) } != 0 {
+                    return Ok(Self { temp_hwnd });
+                }
+                if attempt < 7 {
                     thread::sleep(Duration::from_millis(6));
+                }
+            }
+            if !temp_hwnd.is_null() {
+                // SAFETY: We created `temp_hwnd` above and failed to open clipboard.
+                unsafe {
+                    let _ = DestroyWindow(temp_hwnd);
                 }
             }
             Err("Windows clipboard is currently locked by another application".to_string())
@@ -100,12 +157,15 @@ mod win_clip {
             // SAFETY: Always paired with a successful OpenClipboard in `ClipboardGuard::open`.
             unsafe {
                 let _ = CloseClipboard();
+                if !self.temp_hwnd.is_null() {
+                    let _ = DestroyWindow(self.temp_hwnd);
+                }
             }
         }
     }
 
     pub fn read_text() -> Result<Option<String>, String> {
-        let _guard = ClipboardGuard::open()?;
+        let _guard = ClipboardGuard::open(false)?;
         // SAFETY: Clipboard is open and owned for the duration of `_guard`.
         if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
             return Ok(None);
@@ -146,8 +206,8 @@ mod win_clip {
         wide.push(0);
         let byte_len = wide.len().saturating_mul(2);
 
-        let _guard = ClipboardGuard::open()?;
-        // SAFETY: Clipboard is open and held by `_guard`.
+        let _guard = ClipboardGuard::open(true)?;
+        // SAFETY: Clipboard is open with a valid owner HWND held by `_guard`.
         if unsafe { EmptyClipboard() } == 0 {
             return Err("Failed clearing Windows clipboard".to_string());
         }
@@ -179,6 +239,12 @@ mod win_clip {
             }
             return Err("Failed writing UTF-16 text to Windows clipboard".to_string());
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn verify_owner_open_non_destructive() -> Result<(), String> {
+        let _guard = ClipboardGuard::open(true)?;
         Ok(())
     }
 }
@@ -315,5 +381,14 @@ mod tests {
             normalize_line_endings_crlf("你好\r\nworld\n测试"),
             "你好\r\nworld\r\n测试"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win_clipboard_owner_window_opens_without_touching_contents() {
+        // Verifies same-thread HWND_MESSAGE creation + OpenClipboard + CloseClipboard + DestroyWindow
+        // without calling EmptyClipboard / SetClipboardData (leaves the user's live clipboard untouched).
+        let res = super::win_clip::verify_owner_open_non_destructive();
+        assert!(res.is_ok(), "unexpected error: {:?}", res);
     }
 }
