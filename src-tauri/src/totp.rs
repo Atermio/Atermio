@@ -312,14 +312,26 @@ pub fn parse_otp_uris(raw: &str) -> Result<Vec<ParsedOtpDraft>, String> {
     if trimmed.is_empty() {
         return Err("Empty URI or 2FA secret".to_string());
     }
-    if trimmed.to_lowercase().starts_with("otpauth-migration://") {
+    let trimmed_lower = trimmed.to_ascii_lowercase();
+    if trimmed_lower.starts_with("otpauth-migration://") {
         return parse_google_migration_uri(trimmed);
     }
-    if trimmed.to_lowercase().starts_with("otpauth://") {
+    if trimmed_lower.starts_with("otpauth://") {
         return Ok(vec![parse_single_otpauth_uri(trimmed)?]);
     }
+    // Unwrap a single (possibly terminal-wrapped) QR generator URL such as `google-authenticator`'s
+    // `https://www.google.com/chart?...&chl=otpauth://totp/...`
+    if (trimmed_lower.starts_with("http://") || trimmed_lower.starts_with("https://"))
+        && trimmed_lower.matches("http://").count() + trimmed_lower.matches("https://").count() == 1
+        && trimmed_lower.contains("otpauth")
+    {
+        if let Some(embedded) = extract_embedded_otp_uri(trimmed) {
+            return parse_otp_uris(&embedded);
+        }
+    }
 
-    // Support pasting multiple lines: mixed `otpauth://`, `Label: SECRET`, `Issuer,Account,SECRET`, or bare Base32 keys
+    // Support pasting multiple lines: mixed `otpauth://`, QR wrapper URLs, `Label: SECRET`,
+    // `Issuer,Account,SECRET`, or bare Base32 keys
     let lines: Vec<&str> = trimmed
         .lines()
         .map(str::trim)
@@ -330,17 +342,41 @@ pub fn parse_otp_uris(raw: &str) -> Result<Vec<ParsedOtpDraft>, String> {
     }
 
     let mut out = Vec::new();
+    let mut uri_secrets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut plain_drafts: Vec<ParsedOtpDraft> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        let lower = line.to_lowercase();
+        let lower = line.to_ascii_lowercase();
         if lower.starts_with("otpauth-migration://") {
-            out.extend(parse_google_migration_uri(line)?);
+            let drafts = parse_google_migration_uri(line)?;
+            for d in &drafts {
+                uri_secrets.insert(d.secret.clone());
+            }
+            out.extend(drafts);
             continue;
         }
         if lower.starts_with("otpauth://") {
-            out.push(parse_single_otpauth_uri(line)?);
+            let draft = parse_single_otpauth_uri(line)?;
+            uri_secrets.insert(draft.secret.clone());
+            out.push(draft);
+            continue;
+        }
+        if let Some(embedded) = extract_embedded_otp_uri(line) {
+            let drafts = parse_otp_uris(&embedded)?;
+            for d in &drafts {
+                uri_secrets.insert(d.secret.clone());
+            }
+            out.extend(drafts);
             continue;
         }
         if let Some(draft) = parse_plain_secret_line(line, idx + 1) {
+            plain_drafts.push(draft);
+        }
+    }
+
+    for draft in plain_drafts {
+        // Avoid duplicate entries when pasting full `google-authenticator` console output
+        // containing both the QR URL and `Your new secret key is: <SECRET>`.
+        if !uri_secrets.contains(&draft.secret) {
             out.push(draft);
         }
     }
@@ -348,7 +384,42 @@ pub fn parse_otp_uris(raw: &str) -> Result<Vec<ParsedOtpDraft>, String> {
     if !out.is_empty() {
         return Ok(out);
     }
-    Err("Unsupported format. Paste a Base32 2FA secret, `Name: SECRET`, `otpauth://`, or `otpauth-migration://`".to_string())
+    Err("Unsupported format. Paste a Base32 2FA secret, `Name: SECRET`, `otpauth://`, `otpauth-migration://`, or a google-authenticator QR URL".to_string())
+}
+
+/// Extracts an embedded `otpauth://` or `otpauth-migration://` URI from an HTTP(S) QR wrapper URL
+/// (e.g., `google-authenticator`'s `https://www.google.com/chart?...&chl=otpauth://totp/...`).
+fn extract_embedded_otp_uri(input: &str) -> Option<String> {
+    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let lower = compact.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    if let Ok(parsed) = Url::parse(&compact) {
+        for (_, val) in parsed.query_pairs() {
+            let v = val.trim();
+            let vl = v.to_ascii_lowercase();
+            if vl.starts_with("otpauth://") || vl.starts_with("otpauth-migration://") {
+                return Some(v.to_string());
+            }
+            let decoded = percent_decode(v);
+            let dl = decoded.to_ascii_lowercase();
+            if dl.starts_with("otpauth://") || dl.starts_with("otpauth-migration://") {
+                return Some(decoded);
+            }
+        }
+    }
+    for prefix in ["otpauth-migration://", "otpauth://"] {
+        if let Some(pos) = lower.find(prefix) {
+            let candidate = &compact[pos..];
+            let raw_slice = candidate.split('&').next().unwrap_or(candidate);
+            let decoded = percent_decode(raw_slice);
+            if decoded.to_ascii_lowercase().starts_with(prefix) {
+                return Some(decoded);
+            }
+        }
+    }
+    None
 }
 
 fn parse_plain_secret_line(line: &str, index: usize) -> Option<ParsedOtpDraft> {
@@ -1179,5 +1250,34 @@ mod tests {
         assert_eq!(batch[0].label, "安恒堡垒机");
         assert_eq!(batch[1].issuer, "JumpServer");
         assert_eq!(batch[1].account, "ops@corp");
+    }
+
+    #[test]
+    fn test_google_authenticator_qr_url_and_console_output_parsing() {
+        // Exact format emitted by Linux `google-authenticator` when libqrencode is unavailable
+        let qr_url = "https://www.google.com/chart?chs=200x200&chld=M|0&cht=qr&chl=otpauth://totp/root@ks%3Fsecret%3DJBSWY3DPEHPK3PXP%26issuer%3Dks";
+        let single = parse_otp_uris(qr_url).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].issuer, "ks");
+        assert_eq!(single[0].account, "root@ks");
+        assert_eq!(single[0].secret, "JBSWY3DPEHPK3PXP");
+
+        // Wrapped across lines from narrow terminal copy
+        let wrapped = "https://www.google.com/chart?\nchs=200x200&chld=M|0&cht=qr&chl=otpauth://totp/root@ks%3Fsecret%3DJBSWY3DPEHPK3PXP%26issuer%3Dks";
+        let parsed_wrapped = parse_otp_uris(wrapped).unwrap();
+        assert_eq!(parsed_wrapped.len(), 1);
+        assert_eq!(parsed_wrapped[0].secret, "JBSWY3DPEHPK3PXP");
+
+        // Whole google-authenticator terminal block should deduplicate the secret line cleanly
+        let full_console = "\
+Warning: pasting the following URL into your browser exposes the OTP secret to Google:\n\
+  https://www.google.com/chart?chs=200x200&chld=M|0&cht=qr&chl=otpauth://totp/root@ks%3Fsecret%3DJBSWY3DPEHPK3PXP%26issuer%3Dks\n\
+Your new secret key is: JBSWY3DPEHPK3PXP\n\
+Enter code from app (-1 to skip):\n";
+        let deduped = parse_otp_uris(full_console).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].issuer, "ks");
+        assert_eq!(deduped[0].account, "root@ks");
+        assert_eq!(deduped[0].secret, "JBSWY3DPEHPK3PXP");
     }
 }
