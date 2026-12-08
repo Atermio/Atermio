@@ -225,7 +225,7 @@ pub fn build_ssh_pty_args_and_envs(
         args.push("PreferredAuthentications=publickey,keyboard-interactive,password".into());
     } else if sess.password.is_some() {
         args.push("-o".into());
-        args.push("PreferredAuthentications=password,keyboard-interactive".into());
+        args.push("PreferredAuthentications=keyboard-interactive,password".into());
     }
     for extra in &endpoint.extra_ssh_args {
         args.push(extra.clone());
@@ -272,15 +272,43 @@ pub fn build_ssh_pty_args_and_envs(
     };
 
     let mut cleanup: Option<std::path::PathBuf> = None;
-    if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
-        if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "pty") {
-            envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
-            envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
-            envs.push(("SSH_ASKPASS_REQUIRE".into(), "prefer".into()));
-            if resolved_x11_display.is_none() {
-                envs.push(("DISPLAY".into(), "1".into()));
+    let otp_code = sess
+        .one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // When user bound a 2FA token with auto-fill OFF in NativeTerminal, let OpenSSH prompt
+    // interactively on the PTY so NativeTerminal's built-in 2FA confirmation bar handles it.
+    let defer_native_totp_to_pty =
+        otp_code.is_none() && sess.totp_entry_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() && sess.totp_auto_fill != Some(true);
+    if !defer_native_totp_to_pty {
+        if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
+            if let Some((script_path, auth_dir)) =
+                remote::create_ssh_askpass_dir_with_otp(pass, otp_code, "pty")
+            {
+                envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
+                envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
+                envs.push((
+                    "SSH_ASKPASS_REQUIRE".into(),
+                    if otp_code.is_some() { "force" } else { "prefer" }.into(),
+                ));
+                if resolved_x11_display.is_none() {
+                    envs.push(("DISPLAY".into(), "1".into()));
+                }
+                cleanup = Some(auth_dir);
             }
-            cleanup = Some(auth_dir);
+        } else if otp_code.is_some() {
+            if let Some((script_path, auth_dir)) =
+                remote::create_ssh_askpass_dir_with_otp("", otp_code, "pty_otp")
+            {
+                envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
+                envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
+                envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
+                if resolved_x11_display.is_none() {
+                    envs.push(("DISPLAY".into(), "1".into()));
+                }
+                cleanup = Some(auth_dir);
+            }
         }
     }
     if let Some(disp) = resolved_x11_display {
@@ -551,6 +579,28 @@ fn spawn_interactive_command(
                                 resolved_sess.password = Some(kp);
                             }
                         }
+                    }
+                }
+            }
+        }
+        if resolved_sess
+            .one_time_otp
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && resolved_sess.totp_auto_fill == Some(true)
+        {
+            if let Some(tid) = resolved_sess
+                .totp_entry_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                use tauri::Manager;
+                if let Some(vm) = app.try_state::<vault::VaultManager>() {
+                    if let Ok(live) = totp::generate_code_for_entry(&vm, tid, 4) {
+                        resolved_sess.one_time_otp = Some(live.code);
                     }
                 }
             }

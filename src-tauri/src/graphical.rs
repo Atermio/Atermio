@@ -11,7 +11,7 @@ use base64::Engine as _;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -218,6 +218,15 @@ pub struct SshPortTunnel {
     cleanup_dir: Option<PathBuf>,
 }
 
+pub(crate) fn resolve_jump_host_otp(app: &AppHandle, entry_id: Option<&str>) -> Option<String> {
+    let tid = entry_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let vm = app.try_state::<crate::vault::VaultManager>()?;
+    match crate::totp::generate_code_for_entry(&vm, tid, 4) {
+        Ok(live) if !live.code.trim().is_empty() => Some(live.code),
+        _ => None,
+    }
+}
+
 impl SshPortTunnel {
     pub fn establish(
         jump_host: &str,
@@ -232,6 +241,26 @@ impl SshPortTunnel {
             remote_port,
             ssh_password,
             ssh_key_path,
+            None,
+            true,
+        )
+    }
+
+    pub fn establish_with_otp(
+        jump_host: &str,
+        remote_host: &str,
+        remote_port: u16,
+        ssh_password: Option<&str>,
+        ssh_key_path: Option<&str>,
+        ssh_otp_code: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::establish_with_options(
+            jump_host,
+            remote_host,
+            remote_port,
+            ssh_password,
+            ssh_key_path,
+            ssh_otp_code,
             true,
         )
     }
@@ -249,6 +278,26 @@ impl SshPortTunnel {
             remote_port,
             ssh_password,
             ssh_key_path,
+            None,
+            false,
+        )
+    }
+
+    pub fn establish_exact_with_otp(
+        jump_host: &str,
+        remote_host: &str,
+        remote_port: u16,
+        ssh_password: Option<&str>,
+        ssh_key_path: Option<&str>,
+        ssh_otp_code: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::establish_with_options(
+            jump_host,
+            remote_host,
+            remote_port,
+            ssh_password,
+            ssh_key_path,
+            ssh_otp_code,
             false,
         )
     }
@@ -259,6 +308,7 @@ impl SshPortTunnel {
         remote_port: u16,
         ssh_password: Option<&str>,
         ssh_key_path: Option<&str>,
+        ssh_otp_code: Option<&str>,
         prefer_loopback_on_same_host: bool,
     ) -> Result<Self, String> {
         let trimmed_jump = jump_host.trim();
@@ -316,7 +366,7 @@ impl SshPortTunnel {
             connect_timeout_secs: 8,
             server_alive_interval_secs: 15,
             server_alive_count_max: Some(3),
-            num_password_prompts: 1,
+            num_password_prompts: 3,
             log_level_error: false,
             batch_mode_no: false,
             low_delay_qos: true,
@@ -331,23 +381,29 @@ impl SshPortTunnel {
 
         let has_key = ssh_key_path.map(|s| !s.trim().is_empty()).unwrap_or(false);
         let has_pass = ssh_password.map(|p| !p.is_empty()).unwrap_or(false);
+        let otp_trimmed = ssh_otp_code.map(str::trim).filter(|s| !s.is_empty());
+        let has_otp = otp_trimmed.is_some();
 
         if let Some(k) = ssh_key_path.filter(|s| !s.trim().is_empty()) {
             cmd.args(["-i", k.trim()]);
         }
 
         let mut cleanup_dir = None;
-        if let Some(pass) = ssh_password.filter(|p| !p.is_empty()) {
+        if has_pass || has_otp {
             cmd.args(["-o", "BatchMode=no"]);
             if !has_key {
                 cmd.args([
                     "-o",
                     "PubkeyAuthentication=no",
                     "-o",
-                    "PreferredAuthentications=password,keyboard-interactive",
+                    "PreferredAuthentications=keyboard-interactive,password",
                 ]);
             }
-            if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "gtunnel") {
+            if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir_with_otp(
+                ssh_password.unwrap_or(""),
+                otp_trimmed,
+                "gtunnel",
+            ) {
                 cmd.env("SSH_ASKPASS", script_path.to_string_lossy().to_string());
                 cmd.env("AITERMINAL_ASKPASS_DIR", auth_dir.to_string_lossy().to_string());
                 cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -355,8 +411,8 @@ impl SshPortTunnel {
                 cleanup_dir = Some(auth_dir);
             }
         } else {
-            // No tunnel password provided: try SSH keys / ssh-agent non-interactively and fail fast
-            // with SSH_TUNNEL_AUTH_REQUIRED if the bastion requests a password!
+            // No tunnel password or OTP provided: try SSH keys / ssh-agent non-interactively
+            // and fail fast with SSH_TUNNEL_AUTH_REQUIRED / SSH_TUNNEL_2FA_REQUIRED if needed.
             cmd.args(["-o", "BatchMode=yes"]);
         }
 
@@ -470,11 +526,26 @@ impl SshPortTunnel {
                 }
                 Ok(TunnelSignal::Closed(err_summary)) => {
                     let status_code = child.wait().ok().and_then(|s| s.code());
+                    let otp_requested_prompt = cleanup_dir
+                        .as_deref()
+                        .and_then(remote::read_askpass_otp_requested_prompt);
                     if let Some(p) = cleanup_dir.take() {
                         let _ = std::fs::remove_dir_all(p);
                     }
+                    if let Some(otp_prompt) = otp_requested_prompt {
+                        return Err(format!(
+                            "SSH_TUNNEL_2FA_REQUIRED: SSH jump host {} requires a 2FA code ({}). Bind a 2FA token in Tunnel & Proxy settings.",
+                            jump_target, otp_prompt
+                        ));
+                    }
                     let trimmed_err = err_summary.trim();
                     let lower_err = trimmed_err.to_lowercase();
+                    if !has_otp && lower_err.contains("permission denied (keyboard-interactive)") {
+                        return Err(format!(
+                            "SSH_TUNNEL_2FA_REQUIRED: SSH jump host {} requires keyboard-interactive 2FA ({}). Bind a 2FA token in Tunnel & Proxy settings.",
+                            jump_target, trimmed_err
+                        ));
+                    }
                     let is_auth_err = lower_err.contains("permission denied")
                         || lower_err.contains("authentication failed")
                         || lower_err.contains("publickey,password")
@@ -556,6 +627,8 @@ pub struct VncSessionOptions {
     pub view_only: Option<bool>,
     pub jump_host: Option<String>,
     pub jump_host_password: Option<String>,
+    #[serde(default)]
+    pub jump_host_totp_entry_id: Option<String>,
     pub ssh_key_path: Option<String>,
 }
 
@@ -1279,6 +1352,8 @@ pub struct RdpLaunchOptions {
     pub redirect_drives: Option<bool>,
     pub jump_host: Option<String>,
     pub jump_host_password: Option<String>,
+    #[serde(default)]
+    pub jump_host_totp_entry_id: Option<String>,
     pub ssh_key_path: Option<String>,
 }
 
@@ -1297,6 +1372,8 @@ pub struct SpiceLaunchOptions {
     pub fullscreen: Option<bool>,
     pub jump_host: Option<String>,
     pub jump_host_password: Option<String>,
+    #[serde(default)]
+    pub jump_host_totp_entry_id: Option<String>,
     pub ssh_key_path: Option<String>,
     pub raw_vv_content: Option<String>,
 }
@@ -1467,6 +1544,7 @@ impl GraphicalSessionManager {
             .as_ref()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let jump_otp = resolve_jump_host_otp(&app, opts.jump_host_totp_entry_id.as_deref());
         let mut tunnel_holder: Option<Arc<Mutex<SshPortTunnel>>> = None;
         let mut active_forward_host = host_trimmed.clone();
         let (mut connect_host, mut connect_port, via_tunnel) = if let Some(ref jh) = jump_host_opt {
@@ -1475,8 +1553,16 @@ impl GraphicalSessionManager {
             let rp = opts.port;
             let kp = opts.ssh_key_path.clone();
             let pw = opts.jump_host_password.clone();
+            let otp_clone = jump_otp.clone();
             let tun = tokio::task::spawn_blocking(move || {
-                SshPortTunnel::establish(&jh_clone, &rh, rp, pw.as_deref(), kp.as_deref())
+                SshPortTunnel::establish_with_otp(
+                    &jh_clone,
+                    &rh,
+                    rp,
+                    pw.as_deref(),
+                    kp.as_deref(),
+                    otp_clone.as_deref(),
+                )
             })
             .await
             .map_err(|e| format!("SSH tunnel task error: {}", e))??;
@@ -1518,13 +1604,16 @@ impl GraphicalSessionManager {
                     let rp = opts.port;
                     let kp = opts.ssh_key_path.clone();
                     let pw = opts.jump_host_password.clone();
+                    let otp_retry = resolve_jump_host_otp(&app, opts.jump_host_totp_entry_id.as_deref())
+                        .or_else(|| jump_otp.clone());
                     let tun = tokio::task::spawn_blocking(move || {
-                        SshPortTunnel::establish_exact(
+                        SshPortTunnel::establish_exact_with_otp(
                             &jh_clone,
                             &rh,
                             rp,
                             pw.as_deref(),
                             kp.as_deref(),
+                            otp_retry.as_deref(),
                         )
                     })
                     .await
@@ -2845,7 +2934,11 @@ impl GraphicalSessionManager {
     // Cross-Platform RDP Launch & Lifecycle Management
     // ========================================================================
 
-    pub fn launch_rdp(&self, opts: RdpLaunchOptions) -> Result<ExternalLaunchResult, String> {
+    pub fn launch_rdp(
+        &self,
+        opts: RdpLaunchOptions,
+        jump_otp: Option<&str>,
+    ) -> Result<ExternalLaunchResult, String> {
         self.disconnect_external(&opts.session_id);
 
         let host_trimmed = opts.host.trim().to_string();
@@ -2860,12 +2953,13 @@ impl GraphicalSessionManager {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            let tun = SshPortTunnel::establish(
+            let tun = SshPortTunnel::establish_with_otp(
                 jh,
                 &host_trimmed,
                 opts.port,
                 opts.jump_host_password.as_deref(),
                 opts.ssh_key_path.as_deref(),
+                jump_otp,
             )?;
             let lp = tun.local_port;
             tunnel = Some(tun);
@@ -3052,7 +3146,11 @@ impl GraphicalSessionManager {
     // Cross-Platform SPICE Launch & .vv (virt-viewer) Orchestration
     // ========================================================================
 
-    pub fn launch_spice(&self, opts: SpiceLaunchOptions) -> Result<ExternalLaunchResult, String> {
+    pub fn launch_spice(
+        &self,
+        opts: SpiceLaunchOptions,
+        jump_otp: Option<&str>,
+    ) -> Result<ExternalLaunchResult, String> {
         self.disconnect_external(&opts.session_id);
 
         let parsed_vv = opts
@@ -3080,12 +3178,13 @@ impl GraphicalSessionManager {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            let tun = SshPortTunnel::establish(
+            let tun = SshPortTunnel::establish_with_otp(
                 jh,
                 &effective_host,
                 main_port,
                 opts.jump_host_password.as_deref(),
                 opts.ssh_key_path.as_deref(),
+                jump_otp,
             )?;
             let lp = tun.local_port;
             tunnel = Some(tun);
@@ -3622,12 +3721,20 @@ pub fn probe_rdp_server(
     jump_host: Option<&str>,
     password: Option<&str>,
     ssh_key_path: Option<&str>,
+    jump_otp: Option<&str>,
 ) -> Result<ProtocolProbeResult, String> {
     let start = Instant::now();
     let mut _tunnel: Option<SshPortTunnel> = None;
     let (connect_host, connect_port, via_tunnel) =
         if let Some(jh) = jump_host.map(str::trim).filter(|s| !s.is_empty()) {
-            let tun = SshPortTunnel::establish(jh, host.trim(), port, password, ssh_key_path)?;
+            let tun = SshPortTunnel::establish_with_otp(
+                jh,
+                host.trim(),
+                port,
+                password,
+                ssh_key_path,
+                jump_otp,
+            )?;
             let lp = tun.local_port;
             _tunnel = Some(tun);
             ("127.0.0.1".to_string(), lp, true)
@@ -3712,13 +3819,21 @@ pub fn probe_spice_server(
     jump_host: Option<&str>,
     password: Option<&str>,
     ssh_key_path: Option<&str>,
+    jump_otp: Option<&str>,
 ) -> Result<ProtocolProbeResult, String> {
     let start = Instant::now();
     let mut _tunnel: Option<SshPortTunnel> = None;
 
     let (tcp_host, tcp_port, via_tunnel, use_http_connect) =
         if let Some(jh) = jump_host.map(str::trim).filter(|s| !s.is_empty()) {
-            let tun = SshPortTunnel::establish(jh, host.trim(), port, password, ssh_key_path)?;
+            let tun = SshPortTunnel::establish_with_otp(
+                jh,
+                host.trim(),
+                port,
+                password,
+                ssh_key_path,
+                jump_otp,
+            )?;
             let lp = tun.local_port;
             _tunnel = Some(tun);
             ("127.0.0.1".to_string(), lp, true, false)
@@ -3934,14 +4049,17 @@ pub async fn launch_external_vnc_session(
 
 #[tauri::command]
 pub async fn probe_rdp_endpoint(
+    app: AppHandle,
     host: String,
     port: u16,
     jump_host: Option<String>,
     jump_host_password: Option<String>,
+    jump_host_totp_entry_id: Option<String>,
     password: Option<String>,
     ssh_key_path: Option<String>,
 ) -> Result<ProtocolProbeResult, String> {
     let tunnel_pw = jump_host_password.or(password);
+    let jump_otp = resolve_jump_host_otp(&app, jump_host_totp_entry_id.as_deref());
     tokio::task::spawn_blocking(move || {
         probe_rdp_server(
             &host,
@@ -3949,6 +4067,7 @@ pub async fn probe_rdp_endpoint(
             jump_host.as_deref(),
             tunnel_pw.as_deref(),
             ssh_key_path.as_deref(),
+            jump_otp.as_deref(),
         )
     })
     .await
@@ -3957,11 +4076,13 @@ pub async fn probe_rdp_endpoint(
 
 #[tauri::command]
 pub async fn launch_rdp_session(
+    app: AppHandle,
     state: tauri::State<'_, GraphicalSessionManager>,
     options: RdpLaunchOptions,
 ) -> Result<ExternalLaunchResult, String> {
     let mgr = state.inner().clone();
-    tokio::task::spawn_blocking(move || mgr.launch_rdp(options))
+    let jump_otp = resolve_jump_host_otp(&app, options.jump_host_totp_entry_id.as_deref());
+    tokio::task::spawn_blocking(move || mgr.launch_rdp(options, jump_otp.as_deref()))
         .await
         .map_err(|e| format!("RDP launch task error: {}", e))?
 }
@@ -3985,15 +4106,18 @@ pub fn generate_rdp_file_text(options: RdpLaunchOptions) -> String {
 
 #[tauri::command]
 pub async fn probe_spice_endpoint(
+    app: AppHandle,
     host: String,
     port: u16,
     proxy: Option<String>,
     jump_host: Option<String>,
     jump_host_password: Option<String>,
+    jump_host_totp_entry_id: Option<String>,
     password: Option<String>,
     ssh_key_path: Option<String>,
 ) -> Result<ProtocolProbeResult, String> {
     let tunnel_pw = jump_host_password.or(password);
+    let jump_otp = resolve_jump_host_otp(&app, jump_host_totp_entry_id.as_deref());
     tokio::task::spawn_blocking(move || {
         probe_spice_server(
             &host,
@@ -4002,6 +4126,7 @@ pub async fn probe_spice_endpoint(
             jump_host.as_deref(),
             tunnel_pw.as_deref(),
             ssh_key_path.as_deref(),
+            jump_otp.as_deref(),
         )
     })
     .await
@@ -4010,11 +4135,13 @@ pub async fn probe_spice_endpoint(
 
 #[tauri::command]
 pub async fn launch_spice_session(
+    app: AppHandle,
     state: tauri::State<'_, GraphicalSessionManager>,
     options: SpiceLaunchOptions,
 ) -> Result<ExternalLaunchResult, String> {
     let mgr = state.inner().clone();
-    tokio::task::spawn_blocking(move || mgr.launch_spice(options))
+    let jump_otp = resolve_jump_host_otp(&app, options.jump_host_totp_entry_id.as_deref());
+    tokio::task::spawn_blocking(move || mgr.launch_spice(options, jump_otp.as_deref()))
         .await
         .map_err(|e| format!("SPICE launch task error: {}", e))?
 }
@@ -4330,6 +4457,7 @@ async fn relay_ws_to_tcp_client(
 
 #[tauri::command]
 pub async fn start_ws_tcp_bridge(
+    app: AppHandle,
     state: tauri::State<'_, GraphicalSessionManager>,
     session_id: String,
     host: String,
@@ -4337,11 +4465,13 @@ pub async fn start_ws_tcp_bridge(
     proxy: Option<String>,
     jump_host: Option<String>,
     jump_host_password: Option<String>,
+    jump_host_totp_entry_id: Option<String>,
     password: Option<String>,
     ssh_key_path: Option<String>,
 ) -> Result<WsBridgeInfo, String> {
     state.stop_ws_bridge(&session_id);
 
+    let jump_otp = resolve_jump_host_otp(&app, jump_host_totp_entry_id.as_deref());
     let mut tunnel_holder: Option<Arc<Mutex<SshPortTunnel>>> = None;
     let (upstream_host, upstream_port, via_tunnel, effective_proxy) = if let Some(jh) =
         jump_host.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -4349,8 +4479,16 @@ pub async fn start_ws_tcp_bridge(
         let rh = host.trim().to_string();
         let pw = jump_host_password.or(password);
         let kp = ssh_key_path.clone();
+        let otp_clone = jump_otp.clone();
         let tun = tokio::task::spawn_blocking(move || {
-            SshPortTunnel::establish(&jh, &rh, port, pw.as_deref(), kp.as_deref())
+            SshPortTunnel::establish_with_otp(
+                &jh,
+                &rh,
+                port,
+                pw.as_deref(),
+                kp.as_deref(),
+                otp_clone.as_deref(),
+            )
         })
         .await
         .map_err(|e| format!("Tunnel task error: {}", e))??;

@@ -68,7 +68,7 @@ export interface FormatTerminalPromptParams {
   replPrompt?: string | null;
   activeSubshellPrompt?: string | null;
   isInteractivePasswordPrompt: boolean;
-  loginPromptStage: 'idle' | 'need_user' | 'need_password' | 'need_setup_input' | 'authenticating';
+  loginPromptStage: 'idle' | 'need_user' | 'need_password' | 'need_totp' | 'need_setup_input' | 'authenticating';
   setupPromptLabel: string;
   isSwitch: boolean;
   runtimeUser: string;
@@ -125,6 +125,9 @@ export function formatTerminalPrompt(params: FormatTerminalPromptParams): string
       return setupPromptLabel ? `${setupPromptLabel.trim()} ` : 'Username: ';
     }
     return 'login as: ';
+  }
+  if (loginPromptStage === 'need_totp') {
+    return setupPromptLabel ? `${setupPromptLabel.trim()} ` : 'Verification code: ';
   }
   if (loginPromptStage === 'need_password') {
     if (session.type === 'telnet' || session.type === 'serial') {

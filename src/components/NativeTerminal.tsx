@@ -489,6 +489,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         key_path: sess.keyPath || null,
         managed_key_id: sess.managedKeyId || null,
         totp_entry_id: sess.totpEntryId || null,
+        totp_auto_fill: Boolean(sess.totpAutoFill),
         passphrase: sess.passphrase || null,
         jump_host: sess.jumpHost || null,
         proxy_command: sess.proxyCommand || null,

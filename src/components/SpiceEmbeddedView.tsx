@@ -63,11 +63,14 @@ interface ExternalLaunchResult {
 
 function isTunnelAuthFailure(msg: string): boolean {
   const lower = msg.toLowerCase();
+  if (lower.includes('ssh_tunnel_2fa_required')) return false;
   return (
+    lower.includes('ssh_tunnel_auth_required') ||
+    lower.includes('ssh_tunnel_auth_failed') ||
     lower.includes('ssh tunnel authentication required') ||
     lower.includes('ssh tunnel password authentication failed') ||
-    lower.includes('ssh tunnel') &&
-      (lower.includes('permission denied') || lower.includes('auth') || lower.includes('password'))
+    (lower.includes('ssh tunnel') &&
+      (lower.includes('permission denied') || lower.includes('auth') || lower.includes('password')))
   );
 }
 
@@ -259,6 +262,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           proxy: session.spiceProxy?.trim() || null,
           jumpHost: session.jumpHost?.trim() || null,
           jumpHostPassword: effectiveTunnelPassword || null,
+          jumpHostTotpEntryId: session.jumpHostTotpEntryId || null,
           password: null,
           sshKeyPath: session.keyPath || null,
         });
@@ -363,8 +367,10 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           onStatusRef.current?.('disconnected');
           return;
         }
-        setSpiceError(msg);
-        setSpiceErrorKind('network');
+        setSpiceError(
+          msg.includes('SSH_TUNNEL_2FA_REQUIRED') ? t('tunnel_2fa_required_error') : msg
+        );
+        setSpiceErrorKind(msg.includes('SSH_TUNNEL_2FA_REQUIRED') ? 'auth' : 'network');
         onStatusRef.current?.('error');
       }
     },
@@ -372,6 +378,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
       session.id,
       session.jumpHost,
       session.jumpHostPassword,
+      session.jumpHostTotpEntryId,
       session.keyPath,
       session.password,
       session.spiceProxy,
@@ -480,6 +487,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
             fullscreen: false,
             jump_host: session.jumpHost || null,
             jump_host_password: effectiveTunnelPassword,
+            jump_host_totp_entry_id: session.jumpHostTotpEntryId || null,
             ssh_key_path: session.keyPath || null,
             raw_vv_content: session.spiceRawVv || null,
           },
@@ -500,7 +508,9 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           onStatusRef.current?.('disconnected');
           return;
         }
-        setExternalError(msg);
+        setExternalError(
+          msg.includes('SSH_TUNNEL_2FA_REQUIRED') ? t('tunnel_2fa_required_error') : msg
+        );
         onStatusRef.current?.('error');
       } finally {
         setIsLaunchingExternal(false);
@@ -518,9 +528,11 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
       session.spiceUsbRedirect,
       session.jumpHost,
       session.jumpHostPassword,
+      session.jumpHostTotpEntryId,
       session.keyPath,
       session.spiceRawVv,
       targetHost,
+      t,
     ]
   );
 

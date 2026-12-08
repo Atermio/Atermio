@@ -13,10 +13,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{State, WebviewWindow, Window};
+#[cfg(target_os = "windows")]
+use tauri::Manager;
 
 use crate::graphical::RdpLaunchOptions;
 #[cfg(target_os = "windows")]
-use crate::graphical::SshPortTunnel;
+use crate::graphical::{resolve_jump_host_otp, SshPortTunnel};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
 pub struct RdpViewportBounds {
@@ -1567,6 +1569,10 @@ pub async fn connect_embedded_rdp(
         state.close_session_on_window(&window, &options.session_id);
 
         // Establish optional SSH Bastion Jump Host local TCP forwarder off the UI thread
+        let jump_otp = resolve_jump_host_otp(
+            window.app_handle(),
+            options.jump_host_totp_entry_id.as_deref(),
+        );
         let opts_for_tunnel = options.clone();
         let (target_host, target_port, via_tunnel, tunnel) = tokio::task::spawn_blocking(move || {
             if let Some(jh) = opts_for_tunnel
@@ -1575,12 +1581,13 @@ pub async fn connect_embedded_rdp(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let tun = SshPortTunnel::establish(
+                let tun = SshPortTunnel::establish_with_otp(
                     jh,
                     &host_trimmed,
                     opts_for_tunnel.port,
                     opts_for_tunnel.jump_host_password.as_deref(),
                     opts_for_tunnel.ssh_key_path.as_deref(),
+                    jump_otp.as_deref(),
                 )?;
                 let lp = tun.local_port;
                 Ok::<_, String>(("127.0.0.1".to_string(), lp, true, Some(tun)))

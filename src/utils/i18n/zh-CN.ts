@@ -2348,6 +2348,15 @@ export const zhCN = {
   pinned_bar_rows_label: '显示行数',
   pinned_bar_rows_value: '{count} 行',
   pinned_bar_rows_tip: '自定义常驻快捷命令栏显示行数（1~6 行）',
+  ssh_2fa_prompt_title: '需要 2FA 双因素验证码',
+  ssh_2fa_fill_and_login: '一键填入并登录',
+  ssh_2fa_manual_hint: '请在下方输入手机验证器中的 6 位动态验证码并按回车',
+  ssh_2fa_vault_locked_hint: '密码库已锁定 — 解锁后可一键填入，或直接在下方手动输入验证码',
+  ssh_2fa_code_placeholder: '输入 6 位 2FA 验证码并按回车登录...',
+  tunnel_totp_label: '跳板机 2FA 动态口令（可选）',
+  tunnel_totp_none: '不启用（跳板机未开启 2FA）',
+  tunnel_totp_hint: '仅当 SSH 跳板机本身开启了 2FA 双因素认证时选择；VNC/RDP/SPICE 协议本身无需配置。',
+  tunnel_2fa_required_error: 'SSH 跳板机要求输入 2FA 双因素验证码。请编辑该会话 →「跳板与代理」绑定跳板机对应的 2FA 令牌（并确保密码库已解锁）。',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;

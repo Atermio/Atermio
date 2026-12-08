@@ -8,7 +8,7 @@ import { replCompletionCandidates } from '../utils/replSession';
 import type { SlashMenuItem } from './useStreamAutocomplete';
 import type { ReplSessionState } from './useUnifiedPtyEvents';
 
-export type StreamLoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'need_setup_input' | 'authenticating';
+export type StreamLoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'need_totp' | 'need_setup_input' | 'authenticating';
 
 export interface UseStreamInputKeyDownOptions {
   session: Session;
@@ -588,7 +588,12 @@ export function useStreamInputKeyDown(
       setGhostListDismissed(false);
       setGhostListManualOpen(false);
       setIsHistoryBrowsing(false);
-      if (loginPromptStage === 'need_user' || loginPromptStage === 'need_password' || loginPromptStage === 'need_setup_input') {
+      if (
+        loginPromptStage === 'need_user' ||
+        loginPromptStage === 'need_password' ||
+        loginPromptStage === 'need_totp' ||
+        loginPromptStage === 'need_setup_input'
+      ) {
         e.preventDefault();
         e.stopPropagation();
         setInput('');
@@ -601,7 +606,7 @@ export function useStreamInputKeyDown(
             data: {
               promptText: '^C',
               promptPrefix:
-                loginPromptStage === 'need_setup_input'
+                loginPromptStage === 'need_setup_input' || loginPromptStage === 'need_totp'
                   ? (setupPromptLabel || getFormattedPrompt())
                   : getFormattedPrompt(),
               isAiIntent: false,

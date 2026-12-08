@@ -1663,7 +1663,7 @@ impl LiveSftpChannel {
             connect_timeout_secs: 10,
             server_alive_interval_secs: 30,
             server_alive_count_max: Some(3),
-            num_password_prompts: 1,
+            num_password_prompts: 2,
             log_level_error: true,
             batch_mode_no: true,
             low_delay_qos: false,
@@ -1697,13 +1697,30 @@ impl LiveSftpChannel {
                 "-o",
                 "PubkeyAuthentication=no",
                 "-o",
-                "PreferredAuthentications=password,keyboard-interactive",
+                "PreferredAuthentications=keyboard-interactive,password",
             ]);
         }
 
         let mut temp_askpass: Option<PathBuf> = None;
+        let otp_code = sess
+            .one_time_otp
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
-            if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "sftp_v3") {
+            if let Some((script_path, auth_dir)) =
+                remote::create_ssh_askpass_dir_with_otp(pass, otp_code, "sftp_v3")
+            {
+                cmd.env("SSH_ASKPASS", &script_path);
+                cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+                cmd.env("SSH_ASKPASS_REQUIRE", "force");
+                cmd.env("DISPLAY", "1");
+                temp_askpass = Some(auth_dir);
+            }
+        } else if otp_code.is_some() {
+            if let Some((script_path, auth_dir)) =
+                remote::create_ssh_askpass_dir_with_otp("", otp_code, "sftp_v3_otp")
+            {
                 cmd.env("SSH_ASKPASS", &script_path);
                 cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
                 cmd.env("SSH_ASKPASS_REQUIRE", "force");

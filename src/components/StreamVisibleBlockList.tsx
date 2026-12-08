@@ -49,7 +49,7 @@ export interface StreamVisibleBlockListProps {
   unifiedPasswordHint: boolean;
   unifiedWaitingForInput: boolean;
   activeInlinePromptForDedup: string;
-  loginPromptStage: 'idle' | 'need_user' | 'need_password' | 'need_setup_input' | 'authenticating';
+  loginPromptStage: 'idle' | 'need_user' | 'need_password' | 'need_totp' | 'need_setup_input' | 'authenticating';
   collapsedOutputBlocks: Record<string, boolean>;
   getFormattedPrompt: () => string;
   formatFixReason: (fix: CommandFixSuggestion) => string;
@@ -283,6 +283,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
                 (loginPromptStage === 'need_setup_input' ||
                   loginPromptStage === 'need_user' ||
                   loginPromptStage === 'need_password' ||
+                  loginPromptStage === 'need_totp' ||
                   Boolean(subshellConfirmPrompt) ||
                   isSubshellPasswordPrompt)));
           const displayOutput = shouldDedupTrailingPrompt

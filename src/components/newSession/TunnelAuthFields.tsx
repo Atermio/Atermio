@@ -1,6 +1,6 @@
 import React from 'react';
-import { Eye, EyeOff, Globe, KeyRound } from 'lucide-react';
-import type { SavedSession, SessionType, SshProxyType } from '../../types';
+import { ExternalLink, Eye, EyeOff, Globe, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import type { SavedSession, SessionType, SshProxyType, TotpEntrySummary } from '../../types';
 import { useI18n } from '../../utils/i18n';
 
 interface TunnelAuthFieldsProps {
@@ -17,6 +17,11 @@ interface TunnelAuthFieldsProps {
   onToggleShowJumpHostPassword: () => void;
   saveJumpHostPassword: boolean;
   onSaveJumpHostPasswordChange: (val: boolean) => void;
+  jumpHostTotpEntryId: string;
+  onJumpHostTotpEntryIdChange: (val: string) => void;
+  availableTotps: TotpEntrySummary[];
+  vaultLocked?: boolean;
+  onOpenTotpVault?: () => void;
   keyPath: string;
   onKeyPathChange: (val: string) => void;
   proxyType: SshProxyType;
@@ -51,6 +56,11 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
   onToggleShowJumpHostPassword,
   saveJumpHostPassword,
   onSaveJumpHostPasswordChange,
+  jumpHostTotpEntryId,
+  onJumpHostTotpEntryIdChange,
+  availableTotps,
+  vaultLocked = false,
+  onOpenTotpVault,
   keyPath,
   onKeyPathChange,
   proxyType,
@@ -99,6 +109,7 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
                       onJumpHostPasswordChange(sshSess.password || '');
                       onSaveJumpHostPasswordChange(Boolean(sshSess.password));
                     }
+                    onJumpHostTotpEntryIdChange(sshSess.totpEntryId || '');
                   }}
                   className="bg-slate-900 border border-slate-700 rounded-md px-2 py-0.5 text-[11px] text-indigo-300 focus:outline-none focus:border-indigo-500 cursor-pointer"
                 >
@@ -204,6 +215,49 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
                 />
               </div>
             )}
+
+            {/* Optional 2FA token for the SSH jump host itself */}
+            <div className="pt-2 border-t border-slate-800/70 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <label className="text-[11px] text-slate-300 flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span>{t('tunnel_totp_label')}</span>
+                </label>
+                {onOpenTotpVault && (
+                  <button
+                    type="button"
+                    onClick={onOpenTotpVault}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-[10px] font-medium text-sky-300 transition-colors cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>{t('session_2fa_manage_vault')}</span>
+                  </button>
+                )}
+              </div>
+              <select
+                data-testid="jump-host-totp-select"
+                value={jumpHostTotpEntryId}
+                onChange={(e) => onJumpHostTotpEntryIdChange(e.target.value)}
+                className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              >
+                <option value="">{t('tunnel_totp_none')}</option>
+                {availableTotps.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label}
+                  </option>
+                ))}
+              </select>
+              {vaultLocked && availableTotps.length === 0 ? (
+                <div className="flex items-start gap-1.5 text-[10px] text-amber-300/90 leading-relaxed">
+                  <Lock className="w-3 h-3 text-amber-400 shrink-0 mt-0.5" />
+                  <span>{t('session_2fa_vault_locked_hint')}</span>
+                </div>
+              ) : (
+                <p className="text-[10px] text-slate-400 leading-relaxed">
+                  {t('tunnel_totp_hint')}
+                </p>
+              )}
+            </div>
           </div>
         )}
       </div>

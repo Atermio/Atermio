@@ -10,7 +10,7 @@ export interface UseStreamCompletionOptions {
   currentCwd: string;
   runtimeUser: string;
   runtimePassword: string;
-  loginPromptStage: 'idle' | 'need_user' | 'need_password' | 'need_setup_input' | 'authenticating';
+  loginPromptStage: 'idle' | 'need_user' | 'need_password' | 'need_totp' | 'need_setup_input' | 'authenticating';
   activeTabCandidates: string[];
   inputRef: React.RefObject<HTMLInputElement | HTMLTextAreaElement | null>;
   candidatesListRef: React.RefObject<HTMLDivElement | null>;

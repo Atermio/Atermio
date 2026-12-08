@@ -127,6 +127,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [jumpHost, setJumpHost] = useState('');
   const [jumpHostAuthType, setJumpHostAuthType] = useState<'password' | 'key'>('password');
   const [jumpHostPassword, setJumpHostPassword] = useState('');
+  const [jumpHostTotpEntryId, setJumpHostTotpEntryId] = useState('');
   const [showJumpHostPassword, setShowJumpHostPassword] = useState(false);
   const [saveJumpHostPassword, setSaveJumpHostPassword] = useState(true);
   const [proxyType, setProxyType] = useState<SshProxyType>('none');
@@ -271,6 +272,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           (initialData.keyPath && !initialData.jumpHostPassword ? 'key' : 'password')
       );
       setJumpHostPassword(initialData.jumpHostPassword || '');
+      setJumpHostTotpEntryId(initialData.jumpHostTotpEntryId || '');
       setSaveJumpHostPassword(true);
       const initProxyType: SshProxyType =
         initialData.proxyType === 'socks5' || initialData.proxyType === 'http'
@@ -337,6 +339,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setJumpHost('');
       setJumpHostAuthType('password');
       setJumpHostPassword('');
+      setJumpHostTotpEntryId('');
       setSaveJumpHostPassword(true);
       setProxyType('none');
       setProxyHost('');
@@ -787,6 +790,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           saveJumpHostPassword &&
           jumpHostPassword
             ? jumpHostPassword
+            : undefined,
+        jumpHostTotpEntryId:
+          isGraphicalType && type !== 'x11' && jumpHost.trim() && jumpHostTotpEntryId
+            ? jumpHostTotpEntryId
             : undefined,
         proxyCommand: type === 'ssh' && proxyCommand.trim() ? proxyCommand.trim() : undefined,
         proxyType:
@@ -1625,6 +1632,11 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       onToggleShowJumpHostPassword={() => setShowJumpHostPassword((v) => !v)}
                       saveJumpHostPassword={saveJumpHostPassword}
                       onSaveJumpHostPasswordChange={setSaveJumpHostPassword}
+                      jumpHostTotpEntryId={jumpHostTotpEntryId}
+                      onJumpHostTotpEntryIdChange={setJumpHostTotpEntryId}
+                      availableTotps={availableTotps}
+                      vaultLocked={vaultLocked}
+                      onOpenTotpVault={onOpenTotpVault}
                       keyPath={keyPath}
                       onKeyPathChange={setKeyPath}
                       proxyType={proxyType}

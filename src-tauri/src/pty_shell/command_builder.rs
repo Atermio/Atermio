@@ -441,13 +441,26 @@ pub(super) fn build_unified_ssh_args_and_envs(
         }
     }
 
-    // Resolve live TOTP 2FA code if bound
+    // Resolve live TOTP 2FA code:
+    // 1. Explicit one-time code submitted by user (from 2FA prompt bar or manual entry) always applies.
+    // 2. Bound Vault 2FA token auto-generates ONLY when `totp_auto_fill` is explicitly enabled;
+    //    otherwise leave `otp_code = None` so `run_internal_askpass` signals `SSH_2FA_REQUIRED`
+    //    and lets the user confirm with one click or enter a code from their authenticator app.
     let otp_code: Option<String> = resolved
-        .totp_entry_id
+        .one_time_otp
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|tid| {
+        .map(str::to_string)
+        .or_else(|| {
+            if resolved.totp_auto_fill != Some(true) {
+                return None;
+            }
+            let tid = resolved
+                .totp_entry_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
             let vm = app.try_state::<crate::vault::VaultManager>()?;
             crate::totp::generate_code_for_entry(&vm, tid, 4)
                 .ok()
@@ -479,7 +492,7 @@ pub(super) fn build_unified_ssh_args_and_envs(
             connect_timeout_secs: 10,
             server_alive_interval_secs: 15,
             server_alive_count_max: None,
-            num_password_prompts: 1,
+            num_password_prompts: 3,
             log_level_error: true,
             batch_mode_no: false,
             low_delay_qos: true,
@@ -491,12 +504,6 @@ pub(super) fn build_unified_ssh_args_and_envs(
         },
     ));
 
-    let has_key = resolved
-        .key_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some();
     let has_pass = resolved.password.as_deref().filter(|p| !p.is_empty()).is_some();
 
     if let Some(k) = resolved.key_path.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
@@ -510,7 +517,7 @@ pub(super) fn build_unified_ssh_args_and_envs(
         args.push("-o".into());
         args.push("PubkeyAuthentication=no".into());
         args.push("-o".into());
-        args.push("PreferredAuthentications=password,keyboard-interactive".into());
+        args.push("PreferredAuthentications=keyboard-interactive,password".into());
     }
 
     for extra in &endpoint.extra_ssh_args {
@@ -567,7 +574,7 @@ pub(super) fn build_unified_ssh_args_and_envs(
             }
             cleanup = Some(auth_dir);
         }
-    } else if !has_key && otp_code.is_some() {
+    } else if otp_code.is_some() {
         if let Some((script_path, auth_dir)) =
             remote::create_ssh_askpass_dir_with_otp("", otp_code.as_deref(), "upty_otp")
         {

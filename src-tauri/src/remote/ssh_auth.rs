@@ -224,20 +224,60 @@ mod ssh_transport_tests {
     }
 }
 
+/// Returns `true` when an OpenSSH prompt is requesting a 2FA / TOTP / MFA verification code.
+pub fn is_ssh_otp_prompt(prompt: &str) -> bool {
+    let prompt_lower = prompt.to_ascii_lowercase();
+    prompt_lower.contains("verification")
+        || prompt_lower.contains("otp")
+        || prompt_lower.contains("mfa")
+        || prompt_lower.contains("2fa")
+        || prompt_lower.contains("authenticator")
+        || prompt_lower.contains("one-time")
+        || prompt_lower.contains("one time")
+        || prompt_lower.contains("token")
+        || prompt_lower.contains("passcode")
+        || prompt.contains("验证码")
+        || prompt.contains("动态口令")
+        || prompt.contains("二次验证")
+        || prompt.contains("双因素")
+}
+
+/// Reads the 2FA challenge prompt recorded by `run_internal_askpass` when the remote SSH server
+/// requested a verification code but no OTP was provisioned for this handshake.
+pub fn read_askpass_otp_requested_prompt(auth_dir: &std::path::Path) -> Option<String> {
+    let marker = auth_dir.join("otp_requested.txt");
+    let raw = std::fs::read_to_string(marker).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Some("Verification code:".to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Native, shell-free SSH_ASKPASS handler invoked directly by OpenSSH via `AITERMINAL_ASKPASS_DIR`.
 /// Evaluates prompt arguments purely in Rust (immune to CVE-2024-24576 `cmd.exe` injection) and
 /// writes the matching secret (`otp.txt` for 2FA/OTP prompts, else `pwd.txt`) directly to stdout.
+/// Never falls back to `pwd.txt` when an OTP prompt arrives without `otp.txt`; instead records
+/// `otp_requested.txt` and exits non-zero so the caller can display an interactive 2FA challenge.
 pub fn run_internal_askpass(auth_dir: &std::path::Path, prompt_args: &[String]) -> i32 {
     use std::io::Write as _;
-    let prompt_lower = prompt_args.join(" ").to_ascii_lowercase();
-    let is_otp_prompt = prompt_lower.contains("verification")
-        || prompt_lower.contains("otp")
-        || prompt_lower.contains("mfa")
-        || prompt_lower.contains("authenticator")
-        || prompt_lower.contains("token")
-        || prompt_lower.contains("passcode");
+    let joined_prompt = prompt_args.join(" ");
+    let is_otp_prompt = is_ssh_otp_prompt(&joined_prompt);
     let otp_file = auth_dir.join("otp.txt");
-    let target = if is_otp_prompt && otp_file.is_file() {
+    if is_otp_prompt {
+        if !otp_file.is_file() {
+            let prompt_text = joined_prompt.trim();
+            let recorded = if prompt_text.is_empty() {
+                "Verification code:"
+            } else {
+                prompt_text
+            };
+            let _ = std::fs::write(auth_dir.join("otp_requested.txt"), recorded.as_bytes());
+            return 1;
+        }
+    }
+    let target = if is_otp_prompt {
         otp_file
     } else {
         auth_dir.join("pwd.txt")
@@ -335,13 +375,23 @@ pub fn create_ssh_askpass_dir_with_otp(
                     "#!/bin/sh\n",
                     "PROMPT=$(printf '%s' \"$*\" | tr '[:upper:]' '[:lower:]')\n",
                     "case \"$PROMPT\" in\n",
-                    "  *verification*|*otp*|*mfa*|*authenticator*|*token*|*passcode*) cat \"$(dirname \"$0\")/otp.txt\" ;;\n",
+                    "  *verification*|*otp*|*mfa*|*2fa*|*authenticator*|*one-time*|*\"one time\"*|*token*|*passcode*|*验证码*|*动态口令*|*二次验证*|*双因素*) cat \"$(dirname \"$0\")/otp.txt\" ;;\n",
                     "  *) cat \"$(dirname \"$0\")/pwd.txt\" ;;\n",
                     "esac\n"
                 ),
             )
         } else {
-            ("askpass.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/pwd.txt\"\n")
+            (
+                "askpass.sh",
+                concat!(
+                    "#!/bin/sh\n",
+                    "PROMPT=$(printf '%s' \"$*\" | tr '[:upper:]' '[:lower:]')\n",
+                    "case \"$PROMPT\" in\n",
+                    "  *verification*|*otp*|*mfa*|*2fa*|*authenticator*|*one-time*|*\"one time\"*|*token*|*passcode*|*验证码*|*动态口令*|*二次验证*|*双因素*) printf '%s' \"$*\" > \"$(dirname \"$0\")/otp_requested.txt\"; exit 1 ;;\n",
+                    "  *) cat \"$(dirname \"$0\")/pwd.txt\" ;;\n",
+                    "esac\n"
+                ),
+            )
         };
 
         let script_path = auth_dir.join(script_name);

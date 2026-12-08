@@ -476,4 +476,59 @@ describe('NewSessionModal tabbed protocol configuration', () => {
     expect(payload.remoteCommand).toBe('cd /opt/service && ls -la');
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('auto-copies and persists jumpHostTotpEntryId when reusing a 2FA-enabled SSH bastion for graphical sessions', async () => {
+    vaultMocks.listTotpEntries.mockResolvedValue([SAMPLE_TOTP_ENTRY]);
+    const onSave = vi.fn();
+    const onClose = vi.fn();
+    const savedSshBastion: SavedSession = {
+      id: 'ssh-bastion-2fa',
+      name: 'KVM Bastion',
+      type: 'ssh',
+      groupId: 'default',
+      host: '10.0.2.200',
+      port: 22,
+      user: 'root',
+      authType: 'password',
+      password: 'bastion-secret-pass',
+      totpEntryId: SAMPLE_TOTP_ENTRY.id,
+      totpAutoFill: true,
+      savedAt: Date.now(),
+    };
+
+    render(
+      <NewSessionModal
+        isOpen={true}
+        onClose={onClose}
+        onSave={onSave}
+        initialData={null}
+        groups={DEFAULT_GROUPS}
+        defaultGroupId="default"
+        savedSessions={[savedSshBastion]}
+      />
+    );
+
+    fireEvent.click(screen.getByText('SPICE Console'));
+    fireEvent.change(screen.getByPlaceholderText('192.168.1.100 or example.com'), {
+      target: { value: '127.0.0.1' },
+    });
+
+    fireEvent.click(document.querySelector('[data-section-tab="tunnel"]')!);
+    const reuseSelect = screen.getByDisplayValue('Select a saved SSH session...');
+    fireEvent.change(reuseSelect, { target: { value: savedSshBastion.id } });
+
+    await waitFor(() => {
+      const jumpTotpSelect = screen.getByTestId('jump-host-totp-select') as HTMLSelectElement;
+      expect(jumpTotpSelect.value).toBe(SAMPLE_TOTP_ENTRY.id);
+    });
+
+    fireEvent.submit(document.querySelector('form')!);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const payload = onSave.mock.calls[0][0];
+    expect(payload.type).toBe('spice');
+    expect(payload.jumpHost).toBe('root@10.0.2.200:22');
+    expect(payload.jumpHostPassword).toBe('bastion-secret-pass');
+    expect(payload.jumpHostTotpEntryId).toBe(SAMPLE_TOTP_ENTRY.id);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

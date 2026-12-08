@@ -2346,4 +2346,13 @@ export const enUS: Record<I18nKey, string> = {
   pinned_bar_rows_label: 'Rows',
   pinned_bar_rows_value: '{count} rows',
   pinned_bar_rows_tip: 'Customize visible rows of pinned quick-commands bar (1–6 rows)',
+  ssh_2fa_prompt_title: '2FA Verification Required',
+  ssh_2fa_fill_and_login: 'Fill & Login',
+  ssh_2fa_manual_hint: 'Enter the 6-digit code from your authenticator app below and press Enter',
+  ssh_2fa_vault_locked_hint: 'Vault is locked — unlock to auto-fill, or enter the 6-digit code manually below',
+  ssh_2fa_code_placeholder: 'Enter 6-digit 2FA verification code and press Enter...',
+  tunnel_totp_label: 'Jump Host 2FA Token (Optional)',
+  tunnel_totp_none: 'None (Jump host does not require 2FA)',
+  tunnel_totp_hint: 'Required only when the SSH jump host itself enforces 2FA; VNC/RDP/SPICE protocols do not use TOTP.',
+  tunnel_2fa_required_error: 'SSH jump host requires a 2FA verification code. Edit this session → Tunnel & Proxy to bind a 2FA token (and unlock the Vault).',
 };

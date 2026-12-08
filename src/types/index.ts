@@ -198,6 +198,8 @@ export interface RemoteSessionPayload {
   passphrase?: string | null;
   managed_key_id?: string | null;
   totp_entry_id?: string | null;
+  totp_auto_fill?: boolean | null;
+  one_time_otp?: string | null;
   jump_host?: string | null;
   proxy_command?: string | null;
   proxy_type?: string | null;

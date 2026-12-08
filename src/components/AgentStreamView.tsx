@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
-import { Paperclip, AlertCircle } from 'lucide-react';
-import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, RemoteSessionPayload } from '../types';
+import { Paperclip, AlertCircle, ShieldCheck, Lock, X } from 'lucide-react';
+import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, RemoteSessionPayload, TotpEntrySummary } from '../types';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
 import {
@@ -37,6 +37,7 @@ import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlob
 import { useTheme } from '../utils/theme';
 import { useI18n, type I18nKey } from '../utils/i18n';
 import { buildSshProxyPayload } from '../utils/sshProxy';
+import { fetchVaultStatus, listTotpEntries, generateSingleTotpCode } from '../utils/vault';
 import { openTerminalExternalUrl } from '../utils/xtermLinks';
 import { formatAiPlanLog, formatAiReviewLog } from '../utils/aiLogFormatter';
 import {
@@ -395,8 +396,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const bufferReaderRef = useRef<(() => string) | null>(null);
   const [isInteractivePasswordPrompt, setIsInteractivePasswordPrompt] = useState<boolean>(false);
 
-  // Remote terminal login / setup stage ('idle': normal execution; 'need_user': waiting for username; 'need_password': waiting for password; 'need_setup_input': device setup wizard / confirm dialog; 'authenticating': authenticating)
-  type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'need_setup_input' | 'authenticating';
+  // Remote terminal login / setup stage ('idle': normal execution; 'need_user': waiting for username; 'need_password': waiting for password; 'need_totp': waiting for SSH 2FA OTP; 'need_setup_input': device setup wizard / confirm dialog; 'authenticating': authenticating)
+  type LoginPromptStage = 'idle' | 'need_user' | 'need_password' | 'need_totp' | 'need_setup_input' | 'authenticating';
+
+  interface TotpChallengeState {
+    promptText: string;
+    entries: TotpEntrySummary[];
+    selectedId: string;
+    code: string;
+    remaining: number;
+    period: number;
+    vaultLocked: boolean;
+  }
 
   // Dynamic runtime credentials (supports connecting without credentials initially)
   const MAX_AUTH_RETRIES = 3;
@@ -410,6 +421,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const [runtimePassword, setRuntimePassword] = useState<string>(() => session.password || '');
   const [loginPromptStage, setLoginPromptStage] = useState<LoginPromptStage>('idle');
   const [setupPromptLabel, setSetupPromptLabel] = useState<string>('');
+  const [totpChallenge, setTotpChallenge] = useState<TotpChallengeState | null>(null);
+  const pendingTotpCredsRef = useRef<{ user: string; pass: string; isReconnect: boolean } | null>(null);
 
   // Command cancellation and connection lock flags
   const isCancellingRef = useRef<boolean>(false);
@@ -617,6 +630,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setDisconnectReason(null);
     setIsReconnecting(false);
     setSetupPromptLabel('');
+    setTotpChallenge(null);
+    pendingTotpCredsRef.current = null;
     authRetryCountRef.current = 0;
     authAbortedRef.current = false;
     hasAppendedTimeoutNoticeRef.current = false;
@@ -2060,8 +2075,151 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     }
   };
 
+  const loadTotpChallengeState = useCallback(
+    async (promptText: string, preferredId?: string) => {
+      let vaultLocked = false;
+      try {
+        const st = await fetchVaultStatus();
+        vaultLocked = !st.unlocked;
+      } catch {
+        // Default to unlocked/manual fallback if vault status query is unavailable
+      }
+      const entries = await listTotpEntries().catch(() => []);
+      const chosenId =
+        (preferredId && entries.some((e) => e.id === preferredId) ? preferredId : '') ||
+        (session.totpEntryId && entries.some((e) => e.id === session.totpEntryId)
+          ? session.totpEntryId
+          : '') ||
+        entries[0]?.id ||
+        '';
+      let code = '';
+      let remaining = 30;
+      let period = 30;
+      if (!vaultLocked && chosenId) {
+        try {
+          const live = await generateSingleTotpCode(chosenId, 0);
+          code = live.code;
+          remaining = live.remainingSeconds ?? 30;
+          period = live.period ?? 30;
+        } catch (err) {
+          const msg = getErrorMessage(err).toLowerCase();
+          if (msg.includes('locked')) {
+            vaultLocked = true;
+          }
+        }
+      }
+      setTotpChallenge({
+        promptText,
+        entries,
+        selectedId: chosenId,
+        code,
+        remaining,
+        period,
+        vaultLocked,
+      });
+    },
+    [session.totpEntryId]
+  );
+
+  const openTotpChallenge = useCallback(
+    async (
+      promptText: string,
+      creds: { user: string; pass: string; isReconnect: boolean }
+    ) => {
+      pendingTotpCredsRef.current = creds;
+      setSetupPromptLabel(promptText);
+      setLoginPromptStage('need_totp');
+      setDisconnectReason(null);
+      onUpdateSessionStatus?.('connecting');
+      await loadTotpChallengeState(promptText);
+      scrollToBottom(true);
+      scheduleInputFocus(40, true);
+    },
+    [loadTotpChallengeState, onUpdateSessionStatus, scrollToBottom, scheduleInputFocus]
+  );
+
+  const handleSelectTotpChallengeEntry = useCallback(async (nextId: string) => {
+    setTotpChallenge((prev) => (prev ? { ...prev, selectedId: nextId, code: '' } : prev));
+    if (!nextId) return;
+    try {
+      const live = await generateSingleTotpCode(nextId, 0);
+      setTotpChallenge((prev) =>
+        prev && prev.selectedId === nextId
+          ? {
+              ...prev,
+              code: live.code,
+              remaining: live.remainingSeconds ?? 30,
+              period: live.period ?? 30,
+              vaultLocked: false,
+            }
+          : prev
+      );
+    } catch {
+      // Keep manual input available even if code generation fails
+    }
+  }, []);
+
+  useEffect(() => {
+    if (loginPromptStage !== 'need_totp') {
+      setTotpChallenge(null);
+      return;
+    }
+    const onVaultRefresh = () => {
+      const promptNow = setupPromptLabel || 'Verification code:';
+      void loadTotpChallengeState(promptNow, totpChallenge?.selectedId);
+    };
+    window.addEventListener('aiterminal_vault_changed', onVaultRefresh);
+    window.addEventListener('aiterminal_totp_updated', onVaultRefresh);
+    return () => {
+      window.removeEventListener('aiterminal_vault_changed', onVaultRefresh);
+      window.removeEventListener('aiterminal_totp_updated', onVaultRefresh);
+    };
+  }, [loginPromptStage, setupPromptLabel, totpChallenge?.selectedId, loadTotpChallengeState]);
+
+  const activeTotpSelectedId = totpChallenge?.selectedId ?? '';
+  const activeTotpVaultLocked = totpChallenge?.vaultLocked ?? false;
+
+  useEffect(() => {
+    if (
+      loginPromptStage !== 'need_totp' ||
+      activeTotpVaultLocked ||
+      !activeTotpSelectedId
+    ) {
+      return;
+    }
+    const selectedId = activeTotpSelectedId;
+    const timer = window.setInterval(() => {
+      setTotpChallenge((prev) => {
+        if (!prev || prev.selectedId !== selectedId || prev.vaultLocked) return prev;
+        if (prev.remaining <= 1 || !prev.code) {
+          void generateSingleTotpCode(selectedId, 0)
+            .then((live) => {
+              setTotpChallenge((curr) =>
+                curr && curr.selectedId === selectedId
+                  ? {
+                      ...curr,
+                      code: live.code,
+                      remaining: live.remainingSeconds ?? 30,
+                      period: live.period ?? 30,
+                    }
+                  : curr
+              );
+            })
+            .catch(() => {});
+          return { ...prev, remaining: prev.period || 30 };
+        }
+        return { ...prev, remaining: prev.remaining - 1 };
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [loginPromptStage, activeTotpSelectedId, activeTotpVaultLocked]);
+
   // Establish remote connection after interactive username/password entry
-  const connectWithCredentials = async (userToUse: string, passToUse: string) => {
+  const connectWithCredentials = async (
+    userToUse: string,
+    passToUse: string,
+    oneTimeOtp?: string
+  ) => {
     setIsReconnecting(true);
     onUpdateSessionStatus?.('connecting');
 
@@ -2089,8 +2247,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         remote_command: session.remoteCommand || null,
         managed_key_id: session.managedKeyId || null,
         totp_entry_id: session.totpEntryId || null,
-      x11_forwarding: Boolean(session.x11Forwarding),
-      x11_display: session.x11Display || null,
+        totp_auto_fill: Boolean(session.totpAutoFill),
+        one_time_otp: oneTimeOtp?.trim() ? oneTimeOtp.trim() : null,
+        x11_forwarding: Boolean(session.x11Forwarding),
+        x11_display: session.x11Display || null,
       };
 
       if (session.type === 'ssh') {
@@ -2168,6 +2328,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         onUpdateSessionCredentials?.(userToUse, passToUse);
         authRetryCountRef.current = 0;
         authAbortedRef.current = false;
+        pendingTotpCredsRef.current = null;
+        setTotpChallenge(null);
+        setSetupPromptLabel('');
         setLoginPromptStage('idle');
         loadNativeCommandHistory(remoteSession);
 
@@ -2254,7 +2417,43 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     } catch (err) {
       const errMsg = String(err);
+      const otpMarkerIdx = errMsg.indexOf('SSH_2FA_REQUIRED::');
+      if (otpMarkerIdx !== -1) {
+        const promptText =
+          errMsg.slice(otpMarkerIdx + 'SSH_2FA_REQUIRED::'.length).trim() ||
+          'Verification code:';
+        await openTotpChallenge(promptText, {
+          user: userToUse,
+          pass: passToUse,
+          isReconnect: false,
+        });
+        return;
+      }
       const isAuthErr = /permission denied|authentication failed|password/i.test(errMsg);
+      if (isAuthErr && oneTimeOtp?.trim() && (session.authType === 'key' || isPasswordConfiguredRef.current)) {
+        authRetryCountRef.current += 1;
+        if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
+          setBlocks((prev) => [
+            ...prev,
+            {
+              id: `auth-fail-${Date.now()}`,
+              type: 'command_output',
+              timestamp: Date.now(),
+              data: {
+                command: '',
+                output: t('permission_denied_retry'),
+                status: 'error',
+              },
+            },
+          ]);
+          await openTotpChallenge(setupPromptLabel || 'Verification code:', {
+            user: userToUse,
+            pass: passToUse,
+            isReconnect: false,
+          });
+          return;
+        }
+      }
       setRuntimePassword('');
       if (isAuthErr) {
         authRetryCountRef.current += 1;
@@ -2358,11 +2557,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   };
 
   // Manually reconnect remote SSH / Telnet / Serial session
-  const handleManualReconnect = async () => {
+  const handleManualReconnect = async (oneTimeOtp?: string) => {
+    const resolvedOtp = typeof oneTimeOtp === 'string' && oneTimeOtp.trim() ? oneTimeOtp.trim() : undefined;
     if (isReconnecting || session.type === 'local') return;
     setDisconnectReason(null);
     hasAppendedTimeoutNoticeRef.current = false;
-    authRetryCountRef.current = 0;
+    if (!resolvedOtp) {
+      authRetryCountRef.current = 0;
+    }
 
     // Serial console reconnects directly to the UART/COM port without prompting for SSH credentials
     if (session.type === 'serial') {
@@ -2469,8 +2671,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         remote_command: session.remoteCommand || null,
         managed_key_id: session.managedKeyId || null,
         totp_entry_id: session.totpEntryId || null,
-      x11_forwarding: Boolean(session.x11Forwarding),
-      x11_display: session.x11Display || null,
+        totp_auto_fill: Boolean(session.totpAutoFill),
+        one_time_otp: resolvedOtp || null,
+        x11_forwarding: Boolean(session.x11Forwarding),
+        x11_display: session.x11Display || null,
       };
 
       if (session.type === 'ssh') {
@@ -2543,6 +2747,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
         setDisconnectReason(null);
         hasAppendedTimeoutNoticeRef.current = false;
+        pendingTotpCredsRef.current = null;
+        setTotpChallenge(null);
+        setSetupPromptLabel('');
+        setLoginPromptStage('idle');
         setReconnectTrigger((prev) => prev + 1);
         onUpdateSessionStatus?.('connected');
         loadNativeCommandHistory(remoteSession);
@@ -2594,7 +2802,47 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }
     } catch (err) {
       const errMsg = String(err);
+      const otpMarkerIdx = errMsg.indexOf('SSH_2FA_REQUIRED::');
+      if (otpMarkerIdx !== -1) {
+        const promptText =
+          errMsg.slice(otpMarkerIdx + 'SSH_2FA_REQUIRED::'.length).trim() ||
+          'Verification code:';
+        const effectiveUser = (session.user || runtimeUser || '').trim();
+        const effectivePass = isPasswordConfiguredRef.current ? (session.password || '').trim() : '';
+        await openTotpChallenge(promptText, {
+          user: effectiveUser,
+          pass: effectivePass,
+          isReconnect: true,
+        });
+        return;
+      }
       if (/permission denied|authentication failed/i.test(errMsg)) {
+        if (resolvedOtp && (session.authType === 'key' || isPasswordConfiguredRef.current)) {
+          authRetryCountRef.current += 1;
+          if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
+            setBlocks((prev) => [
+              ...prev,
+              {
+                id: `reconnect-otp-fail-${Date.now()}`,
+                type: 'command_output',
+                timestamp: Date.now(),
+                data: {
+                  command: '',
+                  output: t('permission_denied_retry'),
+                  status: 'error',
+                },
+              },
+            ]);
+            const effectiveUser = (session.user || runtimeUser || '').trim();
+            const effectivePass = isPasswordConfiguredRef.current ? (session.password || '').trim() : '';
+            await openTotpChallenge(setupPromptLabel || 'Verification code:', {
+              user: effectiveUser,
+              pass: effectivePass,
+              isReconnect: true,
+            });
+            return;
+          }
+        }
         setRuntimePassword('');
         setLoginPromptStage('need_password');
         scheduleInputFocus(50);
@@ -4546,6 +4794,47 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       return;
     }
 
+    // Interactive SSH 2FA verification code input stage
+    if (loginPromptStage === 'need_totp') {
+      const enteredOtp = (overrideText !== undefined ? overrideText : input)
+        .replace(/\s+/g, '')
+        .trim();
+      if (!enteredOtp) {
+        scheduleInputFocus(0);
+        return;
+      }
+      const promptPrefix = `${(setupPromptLabel || 'Verification code:').trim()} `;
+      setInput('');
+      setTotpChallenge(null);
+      authAbortedRef.current = false;
+      setBlocks((prev) => [
+        ...prev,
+        {
+          id: `login-totp-${Date.now()}`,
+          type: 'user_prompt',
+          timestamp: Date.now(),
+          data: {
+            promptText: '•'.repeat(Math.min(Math.max(enteredOtp.length, 6), 8)),
+            promptPrefix,
+            isAiIntent: false,
+          },
+        },
+      ]);
+      scrollToBottom(true);
+      setLoginPromptStage('authenticating');
+      const creds = pendingTotpCredsRef.current || {
+        user: runtimeUser || session.user || 'root',
+        pass: runtimePassword || session.password || '',
+        isReconnect: false,
+      };
+      if (creds.isReconnect) {
+        void handleManualReconnect(enteredOtp);
+      } else {
+        void connectWithCredentials(creds.user, creds.pass, enteredOtp);
+      }
+      return;
+    }
+
     const raw = (overrideText !== undefined ? overrideText : input)
       .replace(/\r\n/g, '\n')
       .replace(/\r/g, '\n')
@@ -5901,7 +6190,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     ? interactivePromptInfo.prompt
     : loginPromptStage === 'need_setup_input' ||
       loginPromptStage === 'need_user' ||
-      loginPromptStage === 'need_password'
+      loginPromptStage === 'need_password' ||
+      loginPromptStage === 'need_totp'
     ? setupPromptLabel
     : '';
 
@@ -6318,13 +6608,114 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           disconnectReason={disconnectReason}
           isReconnecting={isReconnecting}
           onSwitchToNativeMode={onSwitchToNativeMode}
-          onManualReconnect={handleManualReconnect}
+          onManualReconnect={() => {
+            void handleManualReconnect();
+          }}
           pendingAttachments={pendingAttachments}
           onRemoveAttachment={(id) =>
             setPendingAttachments((prev) => prev.filter((item) => item.id !== id))
           }
           onClearAttachments={() => setPendingAttachments([])}
         />
+
+        {/* Interactive SSH 2FA Quick-Fill Bar */}
+        {loginPromptStage === 'need_totp' && totpChallenge && (
+          <div
+            data-testid="ssh-2fa-quick-bar"
+            className={`mb-2 px-3 py-2 rounded-xl border flex items-center justify-between gap-2.5 flex-wrap text-xs transition-colors ${
+              theme.isLight
+                ? 'bg-indigo-50/90 border-indigo-300/80 text-slate-900'
+                : 'bg-slate-900/90 border-indigo-500/40 text-slate-100 shadow-lg shadow-indigo-950/30'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-400 shrink-0">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>{t('ssh_2fa_prompt_title')}</span>
+              </span>
+              {!totpChallenge.vaultLocked && totpChallenge.entries.length > 0 ? (
+                <>
+                  <select
+                    value={totpChallenge.selectedId}
+                    onChange={(e) => {
+                      void handleSelectTotpChallengeEntry(e.target.value);
+                    }}
+                    className={`px-2 py-1 rounded-lg border text-xs max-w-[200px] truncate cursor-pointer focus:outline-none focus:border-indigo-500 ${
+                      theme.isLight
+                        ? 'bg-white border-slate-300 text-slate-800'
+                        : 'bg-slate-950 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    {totpChallenge.entries.map((entry) => (
+                      <option key={entry.id} value={entry.id}>
+                        {entry.label}
+                        {entry.account ? ` (${entry.account})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  {totpChallenge.code && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg font-mono font-bold tracking-widest text-sm border ${
+                        theme.isLight
+                          ? 'bg-white border-indigo-200 text-indigo-700'
+                          : 'bg-slate-950/90 border-indigo-500/30 text-sky-300'
+                      }`}
+                    >
+                      <span>
+                        {totpChallenge.code.length === 6
+                          ? `${totpChallenge.code.slice(0, 3)} ${totpChallenge.code.slice(3)}`
+                          : totpChallenge.code}
+                      </span>
+                      <span
+                        className={`text-[10px] font-semibold px-1.5 py-0.2 rounded ${
+                          totpChallenge.remaining <= 5
+                            ? 'bg-rose-500/20 text-rose-400'
+                            : 'bg-indigo-500/15 text-indigo-300'
+                        }`}
+                      >
+                        {totpChallenge.remaining}s
+                      </span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!totpChallenge.code}
+                    onClick={() => {
+                      if (totpChallenge.code) {
+                        void handleSubmit(totpChallenge.code, false);
+                      }
+                    }}
+                    className="px-3 py-1 rounded-lg bg-gradient-to-r from-indigo-500 to-sky-500 hover:from-indigo-400 hover:to-sky-400 disabled:opacity-40 text-white font-medium text-xs shadow-sm transition-all cursor-pointer shrink-0"
+                  >
+                    {t('ssh_2fa_fill_and_login')}
+                  </button>
+                </>
+              ) : totpChallenge.vaultLocked ? (
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-amber-400">
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t('ssh_2fa_vault_locked_hint')}</span>
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-400">{t('ssh_2fa_manual_hint')}</span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setTotpChallenge(null);
+                pendingTotpCredsRef.current = null;
+                setSetupPromptLabel('');
+                setLoginPromptStage('idle');
+                authAbortedRef.current = true;
+                onUpdateSessionStatus?.('disconnected');
+              }}
+              className="p-1 rounded-md text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition-colors cursor-pointer shrink-0"
+              title={t('cancel')}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Unified Native command line input */}
         {renderCommandLineInput()}

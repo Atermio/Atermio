@@ -212,6 +212,7 @@ impl UnifiedPtyManager {
         let nonce = format!("{:x}", uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF);
 
         let (program, args, envs, cleanup) = build_unified_ssh_args_and_envs(&app, &sess_cfg)?;
+        let askpass_dir_for_otp = cleanup.clone();
         let sess = self.spawn_unified_pty(
             app.clone(),
             session_id.clone(),
@@ -239,6 +240,14 @@ impl UnifiedPtyManager {
         {
             let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
             while rt.alive && rt.boot_error.is_none() && !rt.detected_switch && rt.ready_info.is_none() {
+                if let Some(otp_prompt) = askpass_dir_for_otp
+                    .as_deref()
+                    .and_then(remote::read_askpass_otp_requested_prompt)
+                {
+                    drop(rt);
+                    self.close_session(&session_id);
+                    return Err(format!("SSH_2FA_REQUIRED::{}", otp_prompt));
+                }
                 if Instant::now() >= handshake_deadline {
                     break;
                 }
@@ -372,6 +381,21 @@ impl UnifiedPtyManager {
                         .find(|l| !l.trim().is_empty())
                         .map(str::trim)
                         .unwrap_or("");
+                    if !last_non_empty.is_empty()
+                        && last_non_empty.len() <= 120
+                        && (last_non_empty.ends_with(':')
+                            || last_non_empty.ends_with('：')
+                            || last_non_empty.ends_with('?'))
+                        && remote::is_ssh_otp_prompt(last_non_empty)
+                        && quiet_since
+                            .map(|t| t.elapsed() >= Duration::from_millis(120))
+                            .unwrap_or(false)
+                    {
+                        let otp_prompt = last_non_empty.to_string();
+                        drop(rt);
+                        self.close_session(&session_id);
+                        return Err(format!("SSH_2FA_REQUIRED::{}", otp_prompt));
+                    }
                     let is_strict_shell = looks_like_strict_posix_prompt(last_non_empty);
                     let is_login_menu = !is_strict_shell
                         && looks_like_interactive_login_menu(&rt.pre_ready_plain);
@@ -442,6 +466,15 @@ impl UnifiedPtyManager {
                     is_switch: true,
                     prompt: String::new(),
                 });
+            }
+
+            if let Some(otp_prompt) = askpass_dir_for_otp
+                .as_deref()
+                .and_then(remote::read_askpass_otp_requested_prompt)
+            {
+                drop(rt);
+                self.close_session(&session_id);
+                return Err(format!("SSH_2FA_REQUIRED::{}", otp_prompt));
             }
 
             if let Some(err) = rt.boot_error.clone() {

@@ -148,6 +148,8 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
       ? ''
       : loginPromptStage === 'need_user'
       ? t('input_placeholder_user')
+      : loginPromptStage === 'need_totp'
+      ? t('ssh_2fa_code_placeholder')
       : isSubshellPasswordPrompt
       ? ''
       : subshellConfirmPrompt
@@ -494,7 +496,8 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                 !isSubshellPasswordPrompt &&
                 (loginPromptStage === 'idle' ||
                   loginPromptStage === 'need_setup_input' ||
-                  loginPromptStage === 'need_user') && (
+                  loginPromptStage === 'need_user' ||
+                  loginPromptStage === 'need_totp') && (
                   <span
                     className={`absolute left-0 top-[2px] w-[2px] h-[15px] terminal-cursor-blink pointer-events-none select-none z-10 ${
                       isLightTheme

@@ -468,11 +468,18 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
     pendingTunnelActionRef.current = null;
   }, [session.id, session.connectNonce]);
 
+  const formatGraphicalError = useCallback(
+    (msg: string) =>
+      msg.includes('SSH_TUNNEL_2FA_REQUIRED') ? t('tunnel_2fa_required_error') : msg,
+    [t]
+  );
+
   const handleTunnelAuthError = useCallback(
     (
       msg: string,
       action: 'vnc' | 'rdp_embedded' | 'rdp_external' | 'spice_external' | 'probe' | 'ws_bridge'
     ): boolean => {
+      if (msg.includes('SSH_TUNNEL_2FA_REQUIRED')) return false;
       const isRequired = msg.includes('SSH_TUNNEL_AUTH_REQUIRED');
       const isFailed = msg.includes('SSH_TUNNEL_AUTH_FAILED');
       if (!isRequired && !isFailed) return false;
@@ -551,6 +558,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           view_only: vncViewOnly,
           jump_host: session.jumpHost || null,
           jump_host_password: effectiveTunnelPassword ? effectiveTunnelPassword : null,
+          jump_host_totp_entry_id: session.jumpHostTotpEntryId || null,
           ssh_key_path: session.keyPath || null,
         },
       });
@@ -588,14 +596,14 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
         setVncConnected(false);
         onStatusRef.current?.(isAuthFailed ? 'error' : 'disconnected');
       } else {
-        setVncError(msg);
+        setVncError(formatGraphicalError(msg));
         setVncConnected(false);
         onStatusRef.current?.('error');
       }
     } finally {
       setVncConnecting(false);
     }
-  }, [session.id, session.type, session.host, session.port, session.password, session.jumpHost, session.jumpHostAuthType, session.jumpHostPassword, session.keyPath, vncViewOnly, scheduleVncBlit, handleTunnelAuthError]);
+  }, [session.id, session.type, session.host, session.port, session.password, session.jumpHost, session.jumpHostAuthType, session.jumpHostPassword, session.jumpHostTotpEntryId, session.keyPath, vncViewOnly, scheduleVncBlit, handleTunnelAuthError, formatGraphicalError]);
 
   const scheduleVncBlitRef = useRef(scheduleVncBlit);
   scheduleVncBlitRef.current = scheduleVncBlit;
@@ -815,6 +823,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           port: session.port || 3389,
           jumpHost: session.jumpHost || null,
           jumpHostPassword: effectiveTunnelPassword,
+          jumpHostTotpEntryId: session.jumpHostTotpEntryId || null,
           password: null,
           sshKeyPath: session.keyPath || null,
         });
@@ -829,6 +838,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           proxy: spiceProxy.trim() || null,
           jumpHost: session.jumpHost || null,
           jumpHostPassword: effectiveTunnelPassword,
+          jumpHostTotpEntryId: session.jumpHostTotpEntryId || null,
           password: null,
           sshKeyPath: session.keyPath || null,
         });
@@ -842,13 +852,13 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
         setProbeResult(null);
         return;
       }
-      setProbeError(msg);
+      setProbeError(formatGraphicalError(msg));
       setProbeResult(null);
       onStatusRef.current?.('error');
     } finally {
       setProbeLoading(false);
     }
-  }, [session.type, session.host, session.port, session.jumpHost, session.jumpHostPassword, session.keyPath, spiceHost, spicePort, spiceTlsPort, spiceProxy, activeExternalClient, handleTunnelAuthError]);
+  }, [session.type, session.host, session.port, session.jumpHost, session.jumpHostPassword, session.jumpHostTotpEntryId, session.keyPath, spiceHost, spicePort, spiceTlsPort, spiceProxy, activeExternalClient, handleTunnelAuthError, formatGraphicalError]);
 
   const runEndpointProbeRef = useRef(runEndpointProbe);
   runEndpointProbeRef.current = runEndpointProbe;
@@ -918,6 +928,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           redirect_drives: rdpDrives,
           jump_host: session.jumpHost || null,
           jump_host_password: effectiveTunnelPassword,
+          jump_host_totp_entry_id: session.jumpHostTotpEntryId || null,
           ssh_key_path: session.keyPath || null,
         },
         bounds: safeBounds,
@@ -939,7 +950,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
         setRdpEmbeddedState('disconnected');
         return;
       }
-      setRdpEmbeddedError(msg);
+      setRdpEmbeddedError(formatGraphicalError(msg));
       setRdpEmbeddedState('disconnected');
       onStatusRef.current?.('error');
     }
@@ -953,6 +964,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
     session.password,
     session.jumpHost,
     session.jumpHostPassword,
+    session.jumpHostTotpEntryId,
     session.keyPath,
     rdpResolution,
     rdpClipboard,
@@ -960,6 +972,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
     rdpDrives,
     measureRdpBounds,
     handleTunnelAuthError,
+    formatGraphicalError,
   ]);
 
   const handleDisconnectEmbeddedRdp = useCallback(async () => {
@@ -1535,6 +1548,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           proxy: session.type === 'spice' && spiceProxy.trim() ? spiceProxy.trim() : null,
           jumpHost: session.jumpHost || null,
           jumpHostPassword: effectiveTunnelPassword,
+          jumpHostTotpEntryId: session.jumpHostTotpEntryId || null,
           password: null,
           sshKeyPath: session.keyPath || null,
         }
@@ -1547,7 +1561,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
       if (handleTunnelAuthError(msg, 'ws_bridge')) {
         return;
       }
-      setLaunchError(msg);
+      setLaunchError(formatGraphicalError(msg));
     } finally {
       setWsBridgeLoading(false);
     }
@@ -1585,6 +1599,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           redirect_drives: rdpDrives,
           jump_host: session.jumpHost || null,
           jump_host_password: effectiveTunnelPassword,
+          jump_host_totp_entry_id: session.jumpHostTotpEntryId || null,
           ssh_key_path: session.keyPath || null,
         },
       });
@@ -1596,7 +1611,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
       if (handleTunnelAuthError(msg, 'rdp_external')) {
         return;
       }
-      setLaunchError(msg);
+      setLaunchError(formatGraphicalError(msg));
       onStatusRef.current?.('error');
     } finally {
       setIsLaunching(false);
@@ -1697,6 +1712,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           fullscreen: false,
           jump_host: session.jumpHost || null,
           jump_host_password: effectiveTunnelPassword,
+          jump_host_totp_entry_id: session.jumpHostTotpEntryId || null,
           ssh_key_path: session.keyPath || null,
           raw_vv_content: spiceRawVv || null,
         },
@@ -1709,7 +1725,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
       if (handleTunnelAuthError(msg, 'spice_external')) {
         return;
       }
-      setLaunchError(msg);
+      setLaunchError(formatGraphicalError(msg));
       onStatusRef.current?.('error');
     } finally {
       setIsLaunching(false);

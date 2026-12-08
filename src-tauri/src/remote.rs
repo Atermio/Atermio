@@ -78,6 +78,10 @@ pub struct RemoteSessionConfig {
     #[serde(default)]
     pub totp_entry_id: Option<String>,
     #[serde(default)]
+    pub totp_auto_fill: Option<bool>,
+    #[serde(default)]
+    pub one_time_otp: Option<String>,
+    #[serde(default)]
     pub encoding: Option<String>,
 }
 
@@ -508,7 +512,7 @@ fn spawn_ssh_child_process(
                 "-o",
                 "PubkeyAuthentication=no",
                 "-o",
-                "PreferredAuthentications=password,keyboard-interactive",
+                "PreferredAuthentications=keyboard-interactive,password",
             ]);
         }
     }
@@ -562,8 +566,27 @@ fn spawn_ssh_child_process(
     };
 
     let mut temp_askpass_file: Option<std::path::PathBuf> = None;
+    let otp_code = sess
+        .one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(pass) = password.filter(|p| !p.is_empty()) {
-        if let Some((script_path, auth_dir)) = create_ssh_askpass_dir(pass, "shell") {
+        if let Some((script_path, auth_dir)) =
+            create_ssh_askpass_dir_with_otp(pass, otp_code, "shell")
+        {
+            cmd.env("SSH_ASKPASS", &script_path);
+            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            if resolved_x11_display.is_none() {
+                cmd.env("DISPLAY", "1");
+            }
+            temp_askpass_file = Some(auth_dir);
+        }
+    } else if otp_code.is_some() {
+        if let Some((script_path, auth_dir)) =
+            create_ssh_askpass_dir_with_otp("", otp_code, "shell_otp")
+        {
             cmd.env("SSH_ASKPASS", &script_path);
             cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -2894,7 +2917,22 @@ wait; unset KEY"#;
         assert_eq!(run_internal_askpass(&auth_dir, &hostile_args), 0);
         let otp_args = vec!["Verification code (MFA): $(id)".to_string()];
         assert_eq!(run_internal_askpass(&auth_dir, &otp_args), 0);
+        assert!(read_askpass_otp_requested_prompt(&auth_dir).is_none());
         let _ = std::fs::remove_dir_all(&auth_dir);
+
+        // When no OTP is provisioned, an OTP prompt must NEVER receive pwd.txt; instead it
+        // records `otp_requested.txt` and returns exit code 1 so the caller triggers 2FA UI.
+        let (_script2, auth_dir_no_otp) =
+            create_ssh_askpass_dir_with_otp("S3cr3t&Pass!", None, "ut_no_otp")
+                .expect("create askpass dir without otp");
+        assert!(!auth_dir_no_otp.join("otp.txt").is_file());
+        let vcode_args = vec!["(root@10.0.2.200) Verification code: ".to_string()];
+        assert_eq!(run_internal_askpass(&auth_dir_no_otp, &vcode_args), 1);
+        assert_eq!(
+            read_askpass_otp_requested_prompt(&auth_dir_no_otp).as_deref(),
+            Some("(root@10.0.2.200) Verification code:")
+        );
+        let _ = std::fs::remove_dir_all(&auth_dir_no_otp);
     }
 
     #[test]

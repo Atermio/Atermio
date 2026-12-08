@@ -242,13 +242,30 @@ pub fn spawn_sftp_ssh_cmd(
             "-o",
             "PubkeyAuthentication=no",
             "-o",
-            "PreferredAuthentications=password,keyboard-interactive",
+            "PreferredAuthentications=keyboard-interactive,password",
         ]);
     }
 
     let mut temp_askpass: Option<PathBuf> = None;
+    let otp_code = sess
+        .one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
-        if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "sftp") {
+        if let Some((script_path, auth_dir)) =
+            remote::create_ssh_askpass_dir_with_otp(pass, otp_code, "sftp")
+        {
+            cmd.env("SSH_ASKPASS", &script_path);
+            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            cmd.env("DISPLAY", "1");
+            temp_askpass = Some(auth_dir);
+        }
+    } else if otp_code.is_some() {
+        if let Some((script_path, auth_dir)) =
+            remote::create_ssh_askpass_dir_with_otp("", otp_code, "sftp_otp")
+        {
             cmd.env("SSH_ASKPASS", &script_path);
             cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -459,13 +476,30 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
             "-o",
             "PubkeyAuthentication=no",
             "-o",
-            "PreferredAuthentications=password,keyboard-interactive",
+            "PreferredAuthentications=keyboard-interactive,password",
         ]);
     }
 
     let mut temp_askpass: Option<PathBuf> = None;
+    let otp_code = sess
+        .one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
-        if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir(pass, "sftp_native") {
+        if let Some((script_path, auth_dir)) =
+            remote::create_ssh_askpass_dir_with_otp(pass, otp_code, "sftp_native")
+        {
+            cmd.env("SSH_ASKPASS", &script_path);
+            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            cmd.env("DISPLAY", "1");
+            temp_askpass = Some(auth_dir);
+        }
+    } else if otp_code.is_some() {
+        if let Some((script_path, auth_dir)) =
+            remote::create_ssh_askpass_dir_with_otp("", otp_code, "sftp_native_otp")
+        {
             cmd.env("SSH_ASKPASS", &script_path);
             cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -2445,6 +2479,27 @@ fn resolve_sftp_session_with_vault(app: &AppHandle, sess: &RemoteSessionConfig) 
                             resolved.password = Some(kp);
                         }
                     }
+                }
+            }
+        }
+    }
+    if resolved
+        .one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        if let Some(tid) = resolved
+            .totp_entry_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+        {
+            if let Some(vm) = app.try_state::<crate::vault::VaultManager>() {
+                if let Ok(live) = crate::totp::generate_code_for_entry(&vm, &tid, 4) {
+                    resolved.one_time_otp = Some(live.code);
                 }
             }
         }
