@@ -5914,6 +5914,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         showAttachmentNotice(t('ai_attachment_too_large'));
       } else if (summary.skippedDirectories > 0) {
         showAttachmentNotice(t('ai_attach_directory_unsupported'));
+      } else if (summary.skippedLegacyOffice > 0) {
+        showAttachmentNotice(t('ai_attach_legacy_office_unsupported'));
       } else if (summary.skippedBinary > 0) {
         showAttachmentNotice(t('ai_attach_unsupported_binary'));
       } else if (summary.failed > 0 && summary.attachments.length === 0) {

@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import {
   physicalToCssPoint,
   resolveDropZoneAtCssPoint,
@@ -9,6 +10,10 @@ import {
   extractClipboardFiles,
   loadBrowserFilesAsAiAttachments,
 } from '../aiAttachmentLoader';
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+}));
 
 function mockElementRect(
   el: HTMLElement,
@@ -139,5 +144,33 @@ describe('dragDropZones & aiAttachmentLoader', () => {
     expect(summary.attachments[0].content).toBe('hello world\n');
     expect(summary.skippedBinary).toBe(1);
     expect(summary.skippedTooLarge).toBe(1);
+  });
+
+  it('delegates modern Office (.docx/.xlsx) files to Rust extractor and flags legacy .doc/.xls cleanly', async () => {
+    const mockedInvoke = vi.mocked(invoke);
+    mockedInvoke.mockResolvedValueOnce({
+      name: 'servers.xlsx',
+      kind: 'text',
+      content: '### Sheet: Sheet1\n| Host | IP |\n| --- | --- |\n| web-01 | 10.0.2.201 |',
+      size_bytes: 128,
+      mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+
+    const xlsxFile = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], 'servers.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    const legacyDoc = new File([new Uint8Array([0xd0, 0xcf, 0x11, 0xe0])], 'old.doc', {
+      type: 'application/msword',
+    });
+
+    const summary = await loadBrowserFilesAsAiAttachments([xlsxFile, legacyDoc]);
+    expect(mockedInvoke).toHaveBeenCalledWith(
+      'extract_office_attachment_bytes',
+      expect.objectContaining({ name: 'servers.xlsx' })
+    );
+    expect(summary.attachments).toHaveLength(1);
+    expect(summary.attachments[0].kind).toBe('text');
+    expect(summary.attachments[0].content).toContain('10.0.2.201');
+    expect(summary.skippedLegacyOffice).toBe(1);
   });
 });

@@ -12,6 +12,7 @@ use crate::sftp_client::{self, LiveSftpChannel, SftpError};
 
 pub mod ftp;
 pub mod local_ops;
+pub mod office_extract;
 pub mod parsers;
 
 pub use ftp::SimpleFtpClient;

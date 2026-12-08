@@ -15,6 +15,7 @@ import type { AiConfig, AiSkill, ApprovalMode } from '../types';
 import { isIndustrialTheme, type ThemeConfig } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 import { getLocalizedSkillText } from '../utils/aiSkills';
+import { AI_ATTACHMENT_FILE_ACCEPT } from '../utils/aiAttachmentLoader';
 
 export interface StreamStatusFooterProps {
   theme: ThemeConfig;
@@ -290,7 +291,7 @@ export const StreamStatusFooter: React.FC<StreamStatusFooterProps> = React.memo(
                 ref={attachFileInputRef}
                 type="file"
                 multiple
-                accept=".log,.txt,.conf,.cfg,.yaml,.yml,.json,.toml,.ini,.sh,.ps1,.py,.md,.csv,.xml,image/*"
+                accept={AI_ATTACHMENT_FILE_ACCEPT}
                 onChange={(e) => {
                   const files = Array.from(e.target.files || []);
                   if (files.length > 0) onAttachFiles(files);

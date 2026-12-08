@@ -32,13 +32,14 @@ import type {
 // Official spice-protocol constants absent from spice-html5@0.2.1 enums.js
 const SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION = 103;
 const SPICE_IMAGE_COMPRESSION_AUTO_GLZ = 2;
+const SPICE_IMAGE_COMPRESSION_GLZ = 5;
 const SPICE_IMAGE_COMPRESSION_LZ = 6;
 const SPICE_PIXMAP_CACHE_PIXELS = 20 * 1024 * 1024;
 const SPICE_GLZ_WINDOW_PIXELS = 4 * 1024 * 1024;
 const WS_READY_STATE_OPEN = 1;
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
-export type SpiceCompressionMode = 'auto' | 'lz';
+export type SpiceCompressionMode = 'auto' | 'glz' | 'lz';
 
 export interface SpiceDiagnosticsSnapshot {
   mainState: string;
@@ -47,7 +48,7 @@ export interface SpiceDiagnosticsSnapshot {
   cursorState: string;
   mouseMode: 'client' | 'server' | 'unknown';
   supportedMouseModes: number;
-  preferredCompression: 'AUTO_GLZ' | 'AUTO_LZ' | 'LZ' | 'default';
+  preferredCompression: 'AUTO_GLZ' | 'GLZ' | 'AUTO_LZ' | 'LZ' | 'default';
   mouseMoveTx: number;
   mouseClickTx: number;
   mouseAckRx: number;
@@ -83,7 +84,7 @@ export interface SpiceDiagnosticsSnapshot {
 interface InternalSpiceDiagnostics {
   mouseMode: 'client' | 'server' | 'unknown';
   supportedMouseModes: number;
-  preferredCompression: 'AUTO_GLZ' | 'AUTO_LZ' | 'LZ' | 'default';
+  preferredCompression: 'AUTO_GLZ' | 'GLZ' | 'AUTO_LZ' | 'LZ' | 'default';
   mouseMoveTx: number;
   mouseClickTx: number;
   mouseAckRx: number;
@@ -1720,7 +1721,11 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
   ): boolean => {
     if (!serverSupportsPrefCompression || conn.state !== 'ready') return false;
     const wireVal =
-      mode === 'lz' ? SPICE_IMAGE_COMPRESSION_LZ : SPICE_IMAGE_COMPRESSION_AUTO_GLZ;
+      mode === 'glz'
+        ? SPICE_IMAGE_COMPRESSION_GLZ
+        : mode === 'lz'
+        ? SPICE_IMAGE_COMPRESSION_LZ
+        : SPICE_IMAGE_COMPRESSION_AUTO_GLZ;
     const prefPayload = new Uint8Array([wireVal]);
     const prefMsg = new Messages.SpiceMiniData();
     prefMsg.type = SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION;
@@ -1732,10 +1737,11 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     if (parent) {
       if (!isAutoFallback) {
         parent.__aitCompressionMode = mode;
-        autoQuicGuardLocked = mode === 'lz';
+        autoQuicGuardLocked = mode === 'glz' || mode === 'lz';
       }
       if (parent.__aitDiag) {
-        parent.__aitDiag.preferredCompression = mode === 'lz' ? 'LZ' : 'AUTO_GLZ';
+        parent.__aitDiag.preferredCompression =
+          mode === 'glz' ? 'GLZ' : mode === 'lz' ? 'LZ' : 'AUTO_GLZ';
       }
     }
     return true;
@@ -2561,7 +2567,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
           recordDisplayFrameMetric(diag, 'quic', quicDecodeMs);
         });
         // Smart QUIC Auto-Guard: if a server lacks JPEG WAN compression and sends slow strict-mode
-        // JS QUIC frames while we are in `auto` mode, dynamically downgrade to fast lossless LZ (6).
+        // JS QUIC frames while we are in `auto` mode, dynamically downgrade to fast lossless GLZ (5).
         if (
           !autoQuicGuardLocked &&
           parent?.__aitCompressionMode === 'auto' &&
@@ -2571,7 +2577,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
           diag.totalQuicDecodeMs / diag.framesQuic > 18
         ) {
           autoQuicGuardLocked = true;
-          sendPreferredCompression(this, 'lz', true);
+          sendPreferredCompression(this, 'glz', true);
         }
         return true;
       }

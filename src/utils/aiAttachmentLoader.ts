@@ -2,6 +2,9 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AiAttachment } from '../types';
 
 export const DEFAULT_MAX_AI_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MAX_OFFICE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const AI_ATTACHMENT_FILE_ACCEPT =
+  '.log,.txt,.md,.json,.yaml,.yml,.toml,.conf,.cfg,.ini,.sh,.ps1,.py,.csv,.tsv,.xml,.sql,.docx,.xlsx,.pptx,image/*';
 
 interface BackendLocalAttachmentResult {
   name: string;
@@ -15,6 +18,7 @@ export interface AttachmentLoadSummary {
   attachments: AiAttachment[];
   skippedTooLarge: number;
   skippedDirectories: number;
+  skippedLegacyOffice: number;
   skippedBinary: number;
   failed: number;
 }
@@ -50,6 +54,28 @@ function isImageFile(file: File): boolean {
     return true;
   }
   return /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name || '');
+}
+
+function isModernOfficeFile(file: File): boolean {
+  if (/\.(docx|xlsx|pptx)$/i.test(file.name || '')) {
+    return true;
+  }
+  return (
+    file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    file.type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    file.type === 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+  );
+}
+
+function isLegacyOfficeFile(file: File): boolean {
+  if (/\.(doc|xls|ppt)$/i.test(file.name || '')) {
+    return true;
+  }
+  return (
+    file.type === 'application/msword' ||
+    file.type === 'application/vnd.ms-excel' ||
+    file.type === 'application/vnd.ms-powerpoint'
+  );
 }
 
 function bytesLookBinary(bytes: Uint8Array): boolean {
@@ -137,19 +163,61 @@ function fallbackAttachmentName(file: File, isImg: boolean): string {
  */
 export async function loadBrowserFilesAsAiAttachments(
   files: File[],
-  maxBytes: number = DEFAULT_MAX_AI_ATTACHMENT_BYTES
+  maxBytes?: number
 ): Promise<AttachmentLoadSummary> {
   const summary: AttachmentLoadSummary = {
     attachments: [],
     skippedTooLarge: 0,
     skippedDirectories: 0,
+    skippedLegacyOffice: 0,
     skippedBinary: 0,
     failed: 0,
   };
 
   for (const file of files) {
-    if (file.size > maxBytes) {
+    if (isLegacyOfficeFile(file)) {
+      summary.skippedLegacyOffice++;
+      continue;
+    }
+
+    const isOffice = isModernOfficeFile(file);
+    const effectiveLimit =
+      maxBytes !== undefined
+        ? maxBytes
+        : isOffice
+        ? DEFAULT_MAX_OFFICE_ATTACHMENT_BYTES
+        : DEFAULT_MAX_AI_ATTACHMENT_BYTES;
+
+    if (file.size > effectiveLimit) {
       summary.skippedTooLarge++;
+      continue;
+    }
+
+    if (isOffice) {
+      try {
+        const buf = await readBlobAsArrayBuffer(file);
+        const res = await invoke<BackendLocalAttachmentResult>('extract_office_attachment_bytes', {
+          name: file.name || 'document.docx',
+          bytes: Array.from(new Uint8Array(buf)),
+        });
+        summary.attachments.push({
+          id: makeAttachmentId('office'),
+          name: res.name,
+          kind: 'text',
+          content: res.content,
+          sizeBytes: res.size_bytes,
+          mimeType: res.mime_type,
+        });
+      } catch (err: unknown) {
+        const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('FILE_TOO_LARGE:')) {
+          summary.skippedTooLarge++;
+        } else if (msg.startsWith('LEGACY_OFFICE_UNSUPPORTED:')) {
+          summary.skippedLegacyOffice++;
+        } else {
+          summary.failed++;
+        }
+      }
       continue;
     }
 
@@ -207,12 +275,13 @@ export async function loadBrowserFilesAsAiAttachments(
  */
 export async function loadLocalPathsAsAiAttachments(
   paths: string[],
-  maxBytes: number = DEFAULT_MAX_AI_ATTACHMENT_BYTES
+  maxBytes?: number
 ): Promise<AttachmentLoadSummary> {
   const summary: AttachmentLoadSummary = {
     attachments: [],
     skippedTooLarge: 0,
     skippedDirectories: 0,
+    skippedLegacyOffice: 0,
     skippedBinary: 0,
     failed: 0,
   };
@@ -223,7 +292,7 @@ export async function loadLocalPathsAsAiAttachments(
     try {
       const res = await invoke<BackendLocalAttachmentResult>('read_local_attachment_file', {
         path: trimmed,
-        maxBytes,
+        maxBytes: maxBytes ?? null,
       });
       summary.attachments.push({
         id: makeAttachmentId('drop'),
@@ -239,6 +308,8 @@ export async function loadLocalPathsAsAiAttachments(
         summary.skippedTooLarge++;
       } else if (msg === 'DIRECTORY_NOT_SUPPORTED') {
         summary.skippedDirectories++;
+      } else if (msg.startsWith('LEGACY_OFFICE_UNSUPPORTED:')) {
+        summary.skippedLegacyOffice++;
       } else if (msg.startsWith('UNSUPPORTED_BINARY_FILE:')) {
         summary.skippedBinary++;
       } else {

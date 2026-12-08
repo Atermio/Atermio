@@ -146,7 +146,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   }, []);
 
   const handleToggleCompression = useCallback(() => {
-    const next: SpiceCompressionMode = compressionModeRef.current === 'auto' ? 'lz' : 'auto';
+    const next: SpiceCompressionMode = compressionModeRef.current === 'auto' ? 'glz' : 'auto';
     setCompressionMode(next);
     compressionModeRef.current = next;
     spiceRef.current?.setPreferredCompression(next);

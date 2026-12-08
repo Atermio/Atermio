@@ -391,15 +391,20 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
 
     expect(session.getDiagnostics().preferredCompression).toBe('AUTO_GLZ');
 
-    // Live mid-session toggle to lossless LZ (6) and back to AUTO_GLZ (2)
-    expect(session.setPreferredCompression('lz')).toBe(true);
+    // Live mid-session toggle to lossless cross-frame GLZ (5), single-frame LZ (6), and back to AUTO_GLZ (2)
+    expect(session.setPreferredCompression('glz')).toBe(true);
     expect(dispWs.sent).toHaveLength(4);
-    expect(new DataView(dispWs.sent[3]).getUint8(6)).toBe(6);
+    expect(new DataView(dispWs.sent[3]).getUint8(6)).toBe(5);
+    expect(session.getDiagnostics().preferredCompression).toBe('GLZ');
+
+    expect(session.setPreferredCompression('lz')).toBe(true);
+    expect(dispWs.sent).toHaveLength(5);
+    expect(new DataView(dispWs.sent[4]).getUint8(6)).toBe(6);
     expect(session.getDiagnostics().preferredCompression).toBe('LZ');
 
     expect(session.setPreferredCompression('auto')).toBe(true);
-    expect(dispWs.sent).toHaveLength(5);
-    expect(new DataView(dispWs.sent[4]).getUint8(6)).toBe(2);
+    expect(dispWs.sent).toHaveLength(6);
+    expect(new DataView(dispWs.sent[5]).getUint8(6)).toBe(2);
     expect(session.getDiagnostics().preferredCompression).toBe('AUTO_GLZ');
 
     // Cursor visibility protection: visible=1 + FLAGS_NONE must keep cursor 'default' (NOT 'none')

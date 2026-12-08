@@ -71,6 +71,7 @@ import { AttachmentChip, ImageLightboxModal } from './AttachmentChip';
 import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
 import { subscribeNativeDropZone } from '../utils/dragDropZones';
 import {
+  AI_ATTACHMENT_FILE_ACCEPT,
   extractClipboardFiles,
   loadBrowserFilesAsAiAttachments,
   loadLocalPathsAsAiAttachments,
@@ -1468,6 +1469,8 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         showToast(t('ai_attachment_too_large'));
       } else if (summary.skippedDirectories > 0) {
         showToast(t('ai_attach_directory_unsupported'));
+      } else if (summary.skippedLegacyOffice > 0) {
+        showToast(t('ai_attach_legacy_office_unsupported'));
       } else if (summary.skippedBinary > 0) {
         showToast(t('ai_attach_unsupported_binary'));
       } else if (summary.failed > 0 && summary.attachments.length === 0) {
@@ -2547,7 +2550,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept=".log,.txt,.md,.json,.yaml,.yml,.toml,.conf,.cfg,.ini,.sh,.ps1,.py,.csv,image/*"
+                accept={AI_ATTACHMENT_FILE_ACCEPT}
                 onChange={handleFileChange}
                 className="hidden"
               />

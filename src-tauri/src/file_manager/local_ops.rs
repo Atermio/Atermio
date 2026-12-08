@@ -9,8 +9,8 @@ use tauri::AppHandle;
 use crate::remote::RemoteSessionConfig;
 
 use super::{
-    read_sftp_file, read_sftp_file_bytes, resolve_sftp_session_with_vault, run_sftp_ssh_cmd,
-    write_sftp_file, RemoteDirectoryResult, RemoteFileInfo,
+    office_extract, read_sftp_file, read_sftp_file_bytes, resolve_sftp_session_with_vault,
+    run_sftp_ssh_cmd, write_sftp_file, RemoteDirectoryResult, RemoteFileInfo,
 };
 
 #[tauri::command]
@@ -536,6 +536,7 @@ pub struct LocalAttachmentResult {
 }
 
 const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_MAX_OFFICE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 const HARD_MAX_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
 
 fn detect_image_mime(ext_lower: &str, bytes: &[u8]) -> Option<&'static str> {
@@ -578,14 +579,6 @@ pub fn read_local_attachment_file(
         return Err("DIRECTORY_NOT_SUPPORTED".to_string());
     }
 
-    let limit = max_bytes
-        .unwrap_or(DEFAULT_MAX_ATTACHMENT_BYTES)
-        .clamp(1024, HARD_MAX_ATTACHMENT_BYTES);
-    let size_bytes = meta.len();
-    if size_bytes > limit {
-        return Err(format!("FILE_TOO_LARGE:{}", size_bytes));
-    }
-
     let name = pb
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -596,8 +589,36 @@ pub fn read_local_attachment_file(
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
+    let default_limit = if office_extract::is_supported_office_ext(&ext_lower) {
+        DEFAULT_MAX_OFFICE_ATTACHMENT_BYTES
+    } else {
+        DEFAULT_MAX_ATTACHMENT_BYTES
+    };
+    let limit = max_bytes
+        .unwrap_or(default_limit)
+        .clamp(1024, HARD_MAX_ATTACHMENT_BYTES);
+    let size_bytes = meta.len();
+    if size_bytes > limit {
+        return Err(format!("FILE_TOO_LARGE:{}", size_bytes));
+    }
+
     let bytes = std::fs::read(&pb)
         .map_err(|e| format!("Failed to read local file '{}': {}", trimmed, e))?;
+
+    if office_extract::is_supported_office_ext(&ext_lower) {
+        let content = office_extract::extract_office_text(&ext_lower, &bytes)?;
+        return Ok(LocalAttachmentResult {
+            name,
+            kind: "text".to_string(),
+            content,
+            size_bytes,
+            mime_type: office_extract::office_mime_type(&ext_lower).to_string(),
+        });
+    }
+
+    if office_extract::is_legacy_office_file(&ext_lower, &bytes) {
+        return Err(format!("LEGACY_OFFICE_UNSUPPORTED:{}", name));
+    }
 
     if let Some(mime) = detect_image_mime(&ext_lower, &bytes) {
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -656,6 +677,45 @@ pub fn read_local_attachment_file(
         content: text,
         size_bytes,
         mime_type: "text/plain".to_string(),
+    })
+}
+
+/// Extracts structured Markdown/plain text from in-memory `.docx` / `.xlsx` / `.pptx` bytes
+/// supplied by browser `<input type="file">`, clipboard paste, or HTML5 drag-and-drop.
+#[tauri::command]
+pub fn extract_office_attachment_bytes(
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<LocalAttachmentResult, String> {
+    let trimmed_name = name.trim();
+    let display_name = if trimmed_name.is_empty() {
+        "document.docx".to_string()
+    } else {
+        trimmed_name.to_string()
+    };
+    let size_bytes = bytes.len() as u64;
+    if size_bytes > DEFAULT_MAX_OFFICE_ATTACHMENT_BYTES {
+        return Err(format!("FILE_TOO_LARGE:{}", size_bytes));
+    }
+    let ext_lower = Path::new(&display_name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if office_extract::is_legacy_office_file(&ext_lower, &bytes) {
+        return Err(format!("LEGACY_OFFICE_UNSUPPORTED:{}", display_name));
+    }
+    if !office_extract::is_supported_office_ext(&ext_lower) {
+        return Err(format!("UNSUPPORTED_BINARY_FILE:{}", display_name));
+    }
+
+    let content = office_extract::extract_office_text(&ext_lower, &bytes)?;
+    Ok(LocalAttachmentResult {
+        name: display_name,
+        kind: "text".to_string(),
+        content,
+        size_bytes,
+        mime_type: office_extract::office_mime_type(&ext_lower).to_string(),
     })
 }
 
@@ -913,6 +973,13 @@ mod tests {
         let pdf_err = read_local_attachment_file(pdf_file.to_string_lossy().to_string(), None)
             .expect_err("binary pdf must be rejected");
         assert!(pdf_err.starts_with("UNSUPPORTED_BINARY_FILE:"));
+
+        // 6. Legacy .doc/.xls binary OLE2 file returns specific LEGACY_OFFICE_UNSUPPORTED code
+        let doc_file = root.join("legacy.doc");
+        std::fs::write(&doc_file, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1legacy").expect("write doc");
+        let doc_err = read_local_attachment_file(doc_file.to_string_lossy().to_string(), None)
+            .expect_err("legacy .doc must return specific error");
+        assert!(doc_err.starts_with("LEGACY_OFFICE_UNSUPPORTED:"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
