@@ -30,6 +30,7 @@ import { useTheme } from '../utils/theme';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 import { exportTextFileWithDialog } from '../utils/exportTextFile';
+import { requestCopilotAsk } from '../utils/copilotBridge';
 import {
   EmbeddedSpiceSession,
   SpiceCompressionMode,
@@ -612,17 +613,11 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
       mimeType: 'image/png',
     };
     onOpenCopilot?.();
-    setTimeout(() => {
-      window.dispatchEvent(
-        new CustomEvent('aiterminal:ai-prefill', {
-          detail: {
-            prompt: t('vnc_ask_ai_default_prompt'),
-            attachment: att,
-            autoSend: false,
-          },
-        })
-      );
-    }, 60);
+    requestCopilotAsk({
+      prompt: t('vnc_ask_ai_default_prompt'),
+      attachment: att,
+      autoSend: false,
+    });
   };
 
   const handleExportSpiceVv = async () => {

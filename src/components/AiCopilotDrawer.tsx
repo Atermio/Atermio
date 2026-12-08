@@ -49,6 +49,11 @@ import {
 import { useI18n, type I18nKey } from '../utils/i18n';
 import { exportTextFileWithDialog } from '../utils/exportTextFile';
 import {
+  COPILOT_ASK_EVENT,
+  registerCopilotAskReceiver,
+  type CopilotAskPayload,
+} from '../utils/copilotBridge';
+import {
   getSavedAiSkills,
   isAiToolsEnabled,
   setAiToolsEnabled,
@@ -1431,14 +1436,11 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     ]
   );
 
-  // Global listener for external "Ask AI with Screen" / diagnostic events
+  // Global receiver & listener for external "Ask AI with Screen" / diagnostic events.
+  // Registers with `copilotBridge` so payloads fired while this lazy-loaded drawer is mounting
+  // are drained immediately with zero dropped screenshots or prompts.
   useEffect(() => {
-    const handler = (ev: Event) => {
-      const detail = (ev as CustomEvent).detail as {
-        prompt?: string;
-        attachment?: AiAttachment;
-        autoSend?: boolean;
-      };
+    const applyAskPayload = (detail: CopilotAskPayload) => {
       if (!detail) return;
       if (detail.autoSend) {
         sendCopilotTurn(
@@ -1453,8 +1455,21 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         setTimeout(() => textareaRef.current?.focus(), 80);
       }
     };
-    window.addEventListener('aiterminal-copilot-ask', handler);
-    return () => window.removeEventListener('aiterminal-copilot-ask', handler);
+
+    const unregister = registerCopilotAskReceiver(applyAskPayload);
+
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail as
+        | (CopilotAskPayload & { __handledByBridge?: boolean })
+        | undefined;
+      if (!detail || detail.__handledByBridge) return;
+      applyAskPayload(detail);
+    };
+    window.addEventListener(COPILOT_ASK_EVENT, handler);
+    return () => {
+      unregister();
+      window.removeEventListener(COPILOT_ASK_EVENT, handler);
+    };
   }, [sendCopilotTurn, t]);
 
   const [isDragOverCopilot, setIsDragOverCopilot] = useState(false);

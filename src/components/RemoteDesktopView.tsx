@@ -34,6 +34,7 @@ import { useTheme } from '../utils/theme';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 import { exportTextFileWithDialog } from '../utils/exportTextFile';
+import { requestCopilotAsk } from '../utils/copilotBridge';
 
 const SpiceEmbeddedView = lazy(() =>
   import('./SpiceEmbeddedView').then((m) => ({ default: m.SpiceEmbeddedView }))
@@ -1135,17 +1136,11 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
         mimeType: 'image/png',
       };
       onOpenCopilot?.();
-      setTimeout(() => {
-        window.dispatchEvent(
-          new CustomEvent('aiterminal-copilot-ask', {
-            detail: {
-              prompt: t('vnc_ask_ai_default_prompt'),
-              attachment: att,
-              autoSend: false,
-            },
-          })
-        );
-      }, 120);
+      requestCopilotAsk({
+        prompt: t('vnc_ask_ai_default_prompt'),
+        attachment: att,
+        autoSend: false,
+      });
     } catch (err: unknown) {
       setRdpEmbeddedError(String(err));
     } finally {
@@ -1421,17 +1416,11 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
       mimeType: 'image/png',
     };
     onOpenCopilot?.();
-    setTimeout(() => {
-      window.dispatchEvent(
-        new CustomEvent('aiterminal-copilot-ask', {
-          detail: {
-            prompt: t('vnc_ask_ai_default_prompt'),
-            attachment: att,
-            autoSend: false,
-          },
-        })
-      );
-    }, 60);
+    requestCopilotAsk({
+      prompt: t('vnc_ask_ai_default_prompt'),
+      attachment: att,
+      autoSend: false,
+    });
   };
 
   const handleStartWsBridge = async () => {

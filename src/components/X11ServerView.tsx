@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Session, X11ServerStatus, X11WindowSummary } from '../types';
 import { useI18n } from '../utils/i18n';
+import { requestCopilotAsk } from '../utils/copilotBridge';
 import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface X11WindowLayer {
@@ -602,22 +603,18 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
     if (!canvas) return;
     const dataUrl = canvas.toDataURL('image/png');
     onOpenCopilot?.();
-    window.dispatchEvent(
-      new CustomEvent('aiterminal-copilot-ask', {
-        detail: {
-          prompt: t('vnc_ask_ai_default_prompt'),
-          attachment: {
-            id: `x11-shot-${Date.now()}`,
-            name: `x11_screen_${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`,
-            kind: 'image',
-            content: dataUrl,
-            sizeBytes: Math.round(dataUrl.length * 0.75),
-            mimeType: 'image/png',
-          },
-          autoSend: false,
-        },
-      })
-    );
+    requestCopilotAsk({
+      prompt: t('vnc_ask_ai_default_prompt'),
+      attachment: {
+        id: `x11-shot-${Date.now()}`,
+        name: `x11_screen_${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`,
+        kind: 'image',
+        content: dataUrl,
+        sizeBytes: Math.round(dataUrl.length * 0.75),
+        mimeType: 'image/png',
+      },
+      autoSend: false,
+    });
   };
 
   const isRunning = Boolean(status?.running);
