@@ -34,7 +34,10 @@ export const FileManagerTransferDrawer: React.FC<FileManagerTransferDrawerProps>
   const { t } = useI18n();
 
   return (
-    <div className="absolute inset-x-0 bottom-0 max-h-72 bg-slate-900/98 border-t border-slate-700/80 shadow-2xl backdrop-blur-md flex flex-col z-40 animate-slide-up">
+    <div
+      data-testid="file-manager-transfer-drawer"
+      className="relative w-full max-h-56 shrink-0 bg-slate-900/98 border-t border-slate-700/80 shadow-2xl backdrop-blur-md flex flex-col z-20 animate-slide-up"
+    >
       <div className="px-2.5 py-2 border-b border-slate-800 flex items-center justify-between gap-2 text-xs min-w-0">
         <div className="flex items-center gap-1.5 text-slate-200 font-semibold min-w-0">
           <ArrowUpDown className="w-3.5 h-3.5 text-indigo-400 shrink-0" />

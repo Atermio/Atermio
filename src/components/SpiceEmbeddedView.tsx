@@ -1138,7 +1138,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
 
               <span className="text-slate-400">{t('spice_diag_display_codec')}</span>
               <span className="text-right text-slate-200">
-                [{diagSnapshot.preferredCompression}] {diagSnapshot.fps}fps · JPG:{diagSnapshot.framesJpeg} LZ:{diagSnapshot.framesLz} HIT:{diagSnapshot.framesSurface} BMP:{diagSnapshot.framesBitmap} QUIC:{diagSnapshot.framesQuic} CP:{diagSnapshot.framesCopyBits}
+                [{diagSnapshot.preferredCompression}] {diagSnapshot.fps}fps · GLZ:{diagSnapshot.framesGlz} JPG:{diagSnapshot.framesJpeg} LZ:{diagSnapshot.framesLz} HIT:{diagSnapshot.framesSurface} BMP:{diagSnapshot.framesBitmap} QUIC:{diagSnapshot.framesQuic} CP:{diagSnapshot.framesCopyBits}
               </span>
 
               <span className="text-slate-400">{t('spice_diag_decode_time')}</span>
@@ -1154,6 +1154,9 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
 
               <span className="text-slate-400">{t('spice_diag_payload_ui')}</span>
               <span className="text-right text-slate-200">
+                {diagSnapshot.framesGlz > 0
+                  ? `GLZ ${diagSnapshot.avgGlzKb.toFixed(1)}KB · `
+                  : ''}
                 LZ {diagSnapshot.avgLzKb.toFixed(1)}KB · JPG {diagSnapshot.avgJpgKb.toFixed(1)}KB · VID:{diagSnapshot.framesMjpeg} · UI {Math.round(uiMaxGapMs)}ms
               </span>
             </div>

@@ -69,6 +69,13 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 import { highlightCode, highlightShellCommand } from '../utils/codeHighlighter';
 import { AttachmentChip, ImageLightboxModal } from './AttachmentChip';
 import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
+import { subscribeNativeDropZone } from '../utils/dragDropZones';
+import {
+  extractClipboardFiles,
+  loadBrowserFilesAsAiAttachments,
+  loadLocalPathsAsAiAttachments,
+  type AttachmentLoadSummary,
+} from '../utils/aiAttachmentLoader';
 import {
   AI_PROVIDER_PRESETS,
   AiProviderProfile,
@@ -961,10 +968,10 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     }
   }, [messages, isThinking, liveToolSteps, liveCmdSteps, liveStreamReply, isOpen]);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastText(msg);
     setTimeout(() => setToastText(null), 2600);
-  };
+  }, []);
 
   const handleSetApprovalRule = (mode: ApprovalMode) => {
     setApprovalModeState(mode);
@@ -1448,57 +1455,67 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     return () => window.removeEventListener('aiterminal-copilot-ask', handler);
   }, [sendCopilotTurn, t]);
 
+  const [isDragOverCopilot, setIsDragOverCopilot] = useState(false);
+  const copilotHtmlDragCounterRef = useRef(0);
+
+  const applyCopilotAttachmentSummary = useCallback(
+    (summary: AttachmentLoadSummary) => {
+      if (summary.attachments.length > 0) {
+        setAttachments((prev) => [...prev, ...summary.attachments]);
+        setTimeout(() => textareaRef.current?.focus(), 40);
+      }
+      if (summary.skippedTooLarge > 0) {
+        showToast(t('ai_attachment_too_large'));
+      } else if (summary.skippedDirectories > 0) {
+        showToast(t('ai_attach_directory_unsupported'));
+      } else if (summary.skippedBinary > 0) {
+        showToast(t('ai_attach_unsupported_binary'));
+      } else if (summary.failed > 0 && summary.attachments.length === 0) {
+        showToast(t('ai_attach_read_failed'));
+      }
+    },
+    [showToast, t]
+  );
+
+  const handleCopilotAttachFiles = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
+      void loadBrowserFilesAsAiAttachments(files).then(applyCopilotAttachmentSummary);
+    },
+    [applyCopilotAttachmentSummary]
+  );
+
+  const handleCopilotDropPathsRef = useRef<(paths: string[]) => void>(() => {});
+  handleCopilotDropPathsRef.current = (paths: string[]) => {
+    if (paths.length === 0) return;
+    void loadLocalPathsAsAiAttachments(paths).then(applyCopilotAttachmentSummary);
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      setIsDragOverCopilot(false);
+      return;
+    }
+    return subscribeNativeDropZone('copilot-ai', 'copilot', {
+      onHoverChange: (active) => setIsDragOverCopilot(active),
+      onDropPaths: (paths) => {
+        setIsDragOverCopilot(false);
+        handleCopilotDropPathsRef.current(paths);
+      },
+    });
+  }, [isOpen]);
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
-    files.forEach((file) => {
-      if (file.size > 4 * 1024 * 1024) {
-        showToast(t('ai_attachment_too_large'));
-        return;
-      }
-      const isImg = file.type.startsWith('image/');
-      const reader = new FileReader();
-      reader.onload = () => {
-        setAttachments((prev) => [
-          ...prev,
-          {
-            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            name: file.name,
-            kind: isImg ? 'image' : 'text',
-            content: String(reader.result || ''),
-            sizeBytes: file.size,
-            mimeType: file.type || undefined,
-          },
-        ]);
-      };
-      if (isImg) reader.readAsDataURL(file);
-      else reader.readAsText(file);
-    });
+    handleCopilotAttachFiles(files);
     e.target.value = '';
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = Array.from(e.clipboardData?.items || []);
-    for (const item of items) {
-      if (item.type.startsWith('image/')) {
-        const blob = item.getAsFile();
-        if (!blob) continue;
-        e.preventDefault();
-        const reader = new FileReader();
-        reader.onload = () => {
-          setAttachments((prev) => [
-            ...prev,
-            {
-              id: `paste-${Date.now()}`,
-              name: `screenshot_${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`,
-              kind: 'image',
-              content: String(reader.result || ''),
-              sizeBytes: blob.size,
-              mimeType: blob.type,
-            },
-          ]);
-        };
-        reader.readAsDataURL(blob);
-      }
+    const pastedFiles = extractClipboardFiles(e.clipboardData);
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      handleCopilotAttachFiles(pastedFiles);
     }
   };
 
@@ -1916,9 +1933,49 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
 
   return (
     <aside
+      data-drop-zone="copilot-ai"
+      data-drop-zone-id="copilot"
+      data-drop-active={isOpen ? 'true' : 'false'}
+      data-drop-priority="25"
       style={{ width: `${drawerWidth}px` }}
       className="shrink-0 h-full flex flex-col border-l border-slate-800/80 bg-[#0c1220] text-slate-200 select-text relative z-30 shadow-2xl"
+      onDragEnter={(e) => {
+        if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
+          e.preventDefault();
+          copilotHtmlDragCounterRef.current += 1;
+          setIsDragOverCopilot(true);
+        }
+      }}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          if (!isDragOverCopilot) setIsDragOverCopilot(true);
+        }
+      }}
+      onDragLeave={() => {
+        copilotHtmlDragCounterRef.current = Math.max(0, copilotHtmlDragCounterRef.current - 1);
+        if (copilotHtmlDragCounterRef.current === 0) {
+          setIsDragOverCopilot(false);
+        }
+      }}
+      onDrop={(e) => {
+        copilotHtmlDragCounterRef.current = 0;
+        setIsDragOverCopilot(false);
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          handleCopilotAttachFiles(Array.from(e.dataTransfer.files));
+        }
+      }}
     >
+      {isDragOverCopilot && (
+        <div className="pointer-events-none absolute inset-0 z-50 border-2 border-dashed border-indigo-400 bg-indigo-500/12 backdrop-blur-[1px] flex items-center justify-center animate-fade-in">
+          <div className="px-4 py-2.5 rounded-xl bg-slate-900/95 border border-indigo-400/50 text-indigo-200 font-medium text-xs shadow-2xl flex items-center gap-2 whitespace-nowrap">
+            <Paperclip className="w-4 h-4 text-indigo-400 shrink-0" />
+            <span>{t('copilot_drag_attach_ai')}</span>
+          </div>
+        </div>
+      )}
       {/* Left-Edge Interactive Width Resizer Handle */}
       <div
         onMouseDown={(e) => e.stopPropagation()}

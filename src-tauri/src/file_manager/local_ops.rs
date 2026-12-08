@@ -1,6 +1,7 @@
 //! Local filesystem operations, OS pickers/dialogs, temp staging for drag-and-drop / open,
 //! and unified local/remote file diff-read + backup-apply Tauri commands.
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::AppHandle;
@@ -526,6 +527,139 @@ pub fn read_local_file_bytes(path: String) -> Result<Vec<u8>, String> {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LocalAttachmentResult {
+    pub name: String,
+    pub kind: String,
+    pub content: String,
+    pub size_bytes: u64,
+    pub mime_type: String,
+}
+
+const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 4 * 1024 * 1024;
+const HARD_MAX_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn detect_image_mime(ext_lower: &str, bytes: &[u8]) -> Option<&'static str> {
+    match ext_lower {
+        "png" => return Some("image/png"),
+        "jpg" | "jpeg" => return Some("image/jpeg"),
+        "webp" => return Some("image/webp"),
+        "gif" => return Some("image/gif"),
+        "bmp" => return Some("image/bmp"),
+        _ => {}
+    }
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+#[tauri::command]
+pub fn read_local_attachment_file(
+    path: String,
+    max_bytes: Option<u64>,
+) -> Result<LocalAttachmentResult, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("File path cannot be empty".to_string());
+    }
+    let pb = PathBuf::from(trimmed);
+    let meta = std::fs::metadata(&pb)
+        .map_err(|e| format!("Failed to inspect local file '{}': {}", trimmed, e))?;
+    if meta.is_dir() {
+        return Err("DIRECTORY_NOT_SUPPORTED".to_string());
+    }
+
+    let limit = max_bytes
+        .unwrap_or(DEFAULT_MAX_ATTACHMENT_BYTES)
+        .clamp(1024, HARD_MAX_ATTACHMENT_BYTES);
+    let size_bytes = meta.len();
+    if size_bytes > limit {
+        return Err(format!("FILE_TOO_LARGE:{}", size_bytes));
+    }
+
+    let name = pb
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "attachment".to_string());
+    let ext_lower = pb
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let bytes = std::fs::read(&pb)
+        .map_err(|e| format!("Failed to read local file '{}': {}", trimmed, e))?;
+
+    if let Some(mime) = detect_image_mime(&ext_lower, &bytes) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Ok(LocalAttachmentResult {
+            name,
+            kind: "image".to_string(),
+            content: format!("data:{};base64,{}", mime, encoded),
+            size_bytes,
+            mime_type: mime.to_string(),
+        });
+    }
+
+    // Handle UTF-16 BOM text files before binary NUL-byte sniffing
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
+        let (decoded, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+        return Ok(LocalAttachmentResult {
+            name,
+            kind: "text".to_string(),
+            content: decoded.into_owned(),
+            size_bytes,
+            mime_type: "text/plain".to_string(),
+        });
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        let (decoded, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        return Ok(LocalAttachmentResult {
+            name,
+            kind: "text".to_string(),
+            content: decoded.into_owned(),
+            size_bytes,
+            mime_type: "text/plain".to_string(),
+        });
+    }
+
+    let probe_len = bytes.len().min(8192);
+    let probe = &bytes[..probe_len];
+    let looks_binary = probe.contains(&0)
+        || bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"\x7fELF");
+    if looks_binary {
+        return Err(format!("UNSUPPORTED_BINARY_FILE:{}", name));
+    }
+
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(valid) => valid.strip_prefix('\u{feff}').unwrap_or(valid).to_string(),
+        Err(_) => {
+            let (decoded, _, _) = encoding_rs::GB18030.decode(&bytes);
+            decoded.into_owned()
+        }
+    };
+
+    Ok(LocalAttachmentResult {
+        name,
+        kind: "text".to_string(),
+        content: text,
+        size_bytes,
+        mime_type: "text/plain".to_string(),
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DiffReadResult {
     pub exists: bool,
     pub content: String,
@@ -728,6 +862,57 @@ mod tests {
             std::fs::read_to_string(&file).expect("read updated file"),
             "worker_processes auto;\n"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_local_attachment_file_handles_text_images_and_guards_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "aiterminal_local_attach_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp test dir");
+
+        // 1. Directory should be rejected before reading
+        let dir_err = read_local_attachment_file(root.to_string_lossy().to_string(), None)
+            .expect_err("directory must be rejected");
+        assert_eq!(dir_err, "DIRECTORY_NOT_SUPPORTED");
+
+        // 2. UTF-8 text file returns kind="text"
+        let log_file = root.join("error.log");
+        std::fs::write(&log_file, "ERROR: connection refused\n").expect("write log");
+        let log_att = read_local_attachment_file(log_file.to_string_lossy().to_string(), None)
+            .expect("read text attachment");
+        assert_eq!(log_att.kind, "text");
+        assert_eq!(log_att.name, "error.log");
+        assert_eq!(log_att.content, "ERROR: connection refused\n");
+
+        // 3. PNG image returns base64 Data URL with kind="image"
+        let png_file = root.join("capture.png");
+        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01];
+        std::fs::write(&png_file, png_bytes).expect("write png");
+        let img_att = read_local_attachment_file(png_file.to_string_lossy().to_string(), None)
+            .expect("read image attachment");
+        assert_eq!(img_att.kind, "image");
+        assert_eq!(img_att.mime_type, "image/png");
+        assert!(img_att.content.starts_with("data:image/png;base64,"));
+
+        // 4. Oversized file is rejected cleanly
+        let big_file = root.join("big.log");
+        std::fs::write(&big_file, vec![b'a'; 2048]).expect("write big file");
+        let big_err =
+            read_local_attachment_file(big_file.to_string_lossy().to_string(), Some(1024))
+                .expect_err("oversized file must be rejected");
+        assert!(big_err.starts_with("FILE_TOO_LARGE:"));
+
+        // 5. Binary PDF / NUL file is rejected cleanly
+        let pdf_file = root.join("invoice.pdf");
+        std::fs::write(&pdf_file, b"%PDF-1.7\n\x00binary").expect("write pdf");
+        let pdf_err = read_local_attachment_file(pdf_file.to_string_lossy().to_string(), None)
+            .expect_err("binary pdf must be rejected");
+        assert!(pdf_err.starts_with("UNSUPPORTED_BINARY_FILE:"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

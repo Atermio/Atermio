@@ -16,6 +16,7 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_CHANNEL_PORT: number;
     SPICE_MSG_MAIN_CHANNELS_LIST: number;
     SPICE_MSG_MAIN_MULTI_MEDIA_TIME: number;
+    SPICE_MSG_DISPLAY_RESET: number;
     SPICE_MSG_DISPLAY_COPY_BITS: number;
     SPICE_MSG_DISPLAY_INVAL_LIST: number;
     SPICE_MSG_DISPLAY_INVAL_ALL_PIXMAPS: number;
@@ -27,6 +28,7 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_MSG_DISPLAY_SURFACE_DESTROY: number;
     SPICE_MSG_DISPLAY_STREAM_DATA: number;
     SPICE_MSG_DISPLAY_STREAM_DATA_SIZED: number;
+    SPICE_MSGC_DISPLAY_INIT: number;
     SPICE_MSGC_DISPLAY_STREAM_REPORT: number;
     SPICE_SURFACE_FMT_32_xRGB: number;
     SPICE_SURFACE_FMT_32_ARGB: number;
@@ -39,10 +41,12 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_IMAGE_TYPE_BITMAP: number;
     SPICE_IMAGE_TYPE_QUIC: number;
     SPICE_IMAGE_TYPE_LZ_RGB: number;
+    SPICE_IMAGE_TYPE_GLZ_RGB: number;
     SPICE_IMAGE_TYPE_FROM_CACHE: number;
     SPICE_IMAGE_TYPE_SURFACE: number;
     SPICE_IMAGE_TYPE_JPEG: number;
     SPICE_IMAGE_TYPE_FROM_CACHE_LOSSLESS: number;
+    SPICE_IMAGE_TYPE_ZLIB_GLZ_RGB: number;
     SPICE_IMAGE_TYPE_JPEG_ALPHA: number;
     SPICE_IMAGE_FLAGS_CACHE_ME: number;
     SPICE_BITMAP_FLAGS_TOP_DOWN: number;
@@ -50,6 +54,12 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_BITMAP_FMT_24BIT: number;
     SPICE_BITMAP_FMT_32BIT: number;
     SPICE_BITMAP_FMT_RGBA: number;
+    LZ_IMAGE_TYPE_PLT1_LE: number;
+    LZ_IMAGE_TYPE_PLT1_BE: number;
+    LZ_IMAGE_TYPE_PLT4_LE: number;
+    LZ_IMAGE_TYPE_PLT4_BE: number;
+    LZ_IMAGE_TYPE_PLT8: number;
+    LZ_IMAGE_TYPE_RGB16: number;
     LZ_IMAGE_TYPE_RGB24: number;
     LZ_IMAGE_TYPE_RGB32: number;
     LZ_IMAGE_TYPE_RGBA: number;
@@ -159,14 +169,38 @@ declare module '@spice-project/spice-html5/src/spicetype.js' {
     alpha: SpiceLzData;
   }
 
+  export interface SpicePalette {
+    unique: number;
+    num_ents: number;
+    ents: number[];
+  }
+
+  export interface SpiceGlzData {
+    data_size: number;
+    data: ArrayBuffer;
+  }
+
+  export interface SpiceZlibGlzData {
+    glz_data_size: number;
+    data_size: number;
+    data: ArrayBuffer;
+  }
+
   export class SpiceImage {
     descriptor: SpiceImageDescriptor;
     surface_id?: number;
     bitmap?: SpiceBitmapData;
     quic?: SpiceQuicData;
     lz_rgb?: SpiceLzData;
+    glz_rgb?: SpiceGlzData;
+    zlib_glz_rgb?: SpiceZlibGlzData;
     jpeg?: SpiceJpegData;
     jpeg_alpha?: SpiceJpegAlphaData;
+    from_dv(
+      dv: import('@spice-project/spice-html5/src/spicedataview.js').SpiceDataView,
+      at: number,
+      mb: ArrayBuffer
+    ): number;
   }
 
   export interface SpiceCursorHeader {

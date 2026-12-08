@@ -48,6 +48,7 @@ export interface PortablePreferences {
   dynamicInteractiveCommands?: string[];
   pinnedSnippetIds?: string[];
   pinnedBarCollapsed?: boolean;
+  pinnedBarRows?: number;
   snippetCategories?: unknown;
   snippetTitleOverrides?: Record<string, string>;
   sidebarWidth?: number;
@@ -204,6 +205,7 @@ export function collectPortablePreferences(): PortablePreferences {
       : undefined,
     pinnedSnippetIds: Array.isArray(pinnedSnippetIds) ? pinnedSnippetIds : undefined,
     pinnedBarCollapsed: readBoolPref('aiterminal_pinned_bar_collapsed'),
+    pinnedBarRows: readNumberPref('aiterminal_pinned_bar_rows'),
     snippetCategories: readJsonPref('aiterminal_snippet_categories'),
     snippetTitleOverrides: isPlainObject(snippetTitleOverrides) ? snippetTitleOverrides : undefined,
     sidebarWidth: readNumberPref('aiterminal_sidebar_width'),
@@ -427,6 +429,10 @@ export function applyPortablePreferences(
   }
   if (typeof prefs.pinnedBarCollapsed === 'boolean') {
     safeSet('aiterminal_pinned_bar_collapsed', prefs.pinnedBarCollapsed ? 'true' : 'false');
+  }
+  if (typeof prefs.pinnedBarRows === 'number' && Number.isFinite(prefs.pinnedBarRows)) {
+    const clampedRows = Math.min(6, Math.max(1, Math.round(prefs.pinnedBarRows)));
+    safeSet('aiterminal_pinned_bar_rows', String(clampedRows));
   }
   if (prefs.snippetCategories !== undefined) {
     safeSet('aiterminal_snippet_categories', JSON.stringify(prefs.snippetCategories));

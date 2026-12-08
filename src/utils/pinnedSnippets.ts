@@ -4,9 +4,14 @@ import { reportNonFatalError } from './errorHandling';
 export const STORAGE_KEY_CUSTOM_SNIPPETS = 'aiterminal_snippets';
 export const STORAGE_KEY_PINNED_SNIPPET_IDS = 'aiterminal_pinned_snippet_ids';
 export const STORAGE_KEY_PINNED_BAR_COLLAPSED = 'aiterminal_pinned_bar_collapsed';
+export const STORAGE_KEY_PINNED_BAR_ROWS = 'aiterminal_pinned_bar_rows';
 export const STORAGE_KEY_SNIPPET_TITLE_OVERRIDES = 'aiterminal_snippet_title_overrides';
 export const PINNED_SNIPPETS_UPDATED_EVENT = 'aiterminal_pinned_snippets_updated';
 export const OPEN_SNIPPETS_MODAL_EVENT = 'aiterminal_open_snippets_modal';
+
+export const MIN_PINNED_BAR_ROWS = 1;
+export const MAX_PINNED_BAR_ROWS = 6;
+export const PINNED_BAR_ROW_OPTIONS = [1, 2, 3, 4, 5, 6] as const;
 
 export const DEFAULT_SNIPPETS: Snippet[] = [
   {
@@ -339,4 +344,31 @@ export function setPinnedBarCollapsed(collapsed: boolean): void {
     reportNonFatalError('pinnedSnippets', nonFatalErr);
   }
   notifyPinnedSnippetsUpdated();
+}
+
+export function clampPinnedBarRows(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return MIN_PINNED_BAR_ROWS;
+  return Math.min(MAX_PINNED_BAR_ROWS, Math.max(MIN_PINNED_BAR_ROWS, Math.round(num)));
+}
+
+export function getPinnedBarRows(): number {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PINNED_BAR_ROWS);
+    if (raw === null || raw === '') return MIN_PINNED_BAR_ROWS;
+    return clampPinnedBarRows(raw);
+  } catch {
+    return MIN_PINNED_BAR_ROWS;
+  }
+}
+
+export function setPinnedBarRows(rows: number): number {
+  const clamped = clampPinnedBarRows(rows);
+  try {
+    localStorage.setItem(STORAGE_KEY_PINNED_BAR_ROWS, String(clamped));
+  } catch (nonFatalErr) {
+    reportNonFatalError('pinnedSnippets', nonFatalErr);
+  }
+  notifyPinnedSnippetsUpdated();
+  return clamped;
 }

@@ -30,6 +30,7 @@ import {
   Pin,
   PinOff,
   Pencil,
+  Rows3,
 } from 'lucide-react';
 import { useI18n, type I18nKey } from '../utils/i18n';
 import {
@@ -37,6 +38,9 @@ import {
   getAllSnippets,
   localizeSnippet,
   getPinnedSnippetIds,
+  getPinnedBarRows,
+  setPinnedBarRows,
+  PINNED_BAR_ROW_OPTIONS,
   togglePinnedSnippet,
   unpinSnippet,
   renameSnippet,
@@ -131,6 +135,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => getPinnedSnippetIds());
+  const [pinnedBarRows, setPinnedBarRowsState] = useState<number>(() => getPinnedBarRows());
   const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
   const [editingTitleValue, setEditingTitleValue] = useState('');
   const [, setTitleSyncTick] = useState(0);
@@ -166,6 +171,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     setGhostPacks(getGhostCommandPacks());
     setSharedHistoryCount(getSharedGhostHistory(false).length + getSharedGhostHistory(true).length);
     setPinnedIds(getPinnedSnippetIds());
+    setPinnedBarRowsState(getPinnedBarRows());
     setEditingTitleId(null);
   }, [isOpen]);
 
@@ -173,6 +179,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     const syncPinned = () => {
       setSnippets(getAllSnippets());
       setPinnedIds(getPinnedSnippetIds());
+      setPinnedBarRowsState(getPinnedBarRows());
       setTitleSyncTick((n) => n + 1);
     };
     window.addEventListener(PINNED_SNIPPETS_UPDATED_EVENT, syncPinned);
@@ -932,16 +939,41 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
             </div>
           ) : (
           <div className="flex-1 overflow-y-auto p-5 bg-slate-900/60 flex flex-col space-y-3.5">
-            {/* Top: Search bar */}
-            <div className="relative flex-shrink-0">
-              <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
-              <input
-                type="text"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder={t('snippets_search_placeholder')}
-                className="w-full bg-[#080d1a] border border-slate-700/80 rounded-lg pl-9 pr-4 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition-colors"
-              />
+            {/* Top: Search bar + Pinned bar custom row count */}
+            <div className="flex items-center gap-2.5 flex-shrink-0">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder={t('snippets_search_placeholder')}
+                  className="w-full bg-[#080d1a] border border-slate-700/80 rounded-lg pl-9 pr-4 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition-colors"
+                />
+              </div>
+              <div
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#080d1a] border border-slate-700/80 text-[11px] text-slate-300 flex-shrink-0 select-none"
+                title={t('pinned_bar_rows_tip')}
+              >
+                <Rows3 className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+                <span className="text-slate-400 whitespace-nowrap">{t('pinned_bar_rows_label')}</span>
+                <div className="flex items-center gap-0.5">
+                  {PINNED_BAR_ROW_OPTIONS.map((count) => (
+                    <button
+                      key={count}
+                      type="button"
+                      onClick={() => setPinnedBarRowsState(setPinnedBarRows(count))}
+                      className={`w-5 h-5 rounded text-[10px] font-mono transition-colors cursor-pointer ${
+                        pinnedBarRows === count
+                          ? 'bg-indigo-600 text-white font-semibold'
+                          : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                      }`}
+                    >
+                      {count}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             {/* Add snippet collapsible panel */}

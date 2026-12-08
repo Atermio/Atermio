@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
+import { Paperclip, AlertCircle } from 'lucide-react';
 import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, RemoteSessionPayload } from '../types';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
@@ -74,6 +75,8 @@ import { useLegacyChunkStreamListener } from '../hooks/useLegacyChunkStreamListe
 import { useStreamCompletion } from '../hooks/useStreamCompletion';
 import { useStreamInputKeyDown } from '../hooks/useStreamInputKeyDown';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+import { subscribeNativeDropZone } from '../utils/dragDropZones';
+import { extractClipboardFiles, type AttachmentLoadSummary } from '../utils/aiAttachmentLoader';
 
 interface AgentStreamViewProps {
   session: Session;
@@ -188,8 +191,32 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     skillsPopoverRef,
     skillsBtnRef,
     attachFileInputRef,
-    addFileAsAttachment,
+    addFilesAsAttachments,
+    addLocalPathsAsAttachments,
   } = useStreamSkillsAndAttachments(session.id, isAiThinking);
+  const [isDragOverTerminalAi, setIsDragOverTerminalAi] = useState<boolean>(false);
+  const terminalHtmlDragCounterRef = useRef<number>(0);
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
+  const attachmentNoticeTimerRef = useRef<number | null>(null);
+
+  const showAttachmentNotice = useCallback((msg: string) => {
+    setAttachmentNotice(msg);
+    if (attachmentNoticeTimerRef.current !== null) {
+      window.clearTimeout(attachmentNoticeTimerRef.current);
+    }
+    attachmentNoticeTimerRef.current = window.setTimeout(() => {
+      setAttachmentNotice(null);
+      attachmentNoticeTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (attachmentNoticeTimerRef.current !== null) {
+        window.clearTimeout(attachmentNoticeTimerRef.current);
+      }
+    };
+  }, []);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
   const isExecutingRef = useRef<boolean>(isExecuting);
   isExecutingRef.current = isExecuting;
@@ -4745,6 +4772,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     // Advance prompt line on empty Enter key press (and send wakeup CR on Serial / Telnet consoles)
     if (!raw) {
+      if (pendingAttachments.length > 0 && aiConfig.enabled) {
+        await handleSubmit(t('ai_attachment_default_prompt'), true);
+        return;
+      }
       setInput('');
       if (inputRef.current) {
         inputRef.current.style.height = 'auto';
@@ -4835,7 +4866,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           activeSubshellRef.current?.command || '',
           activeSubshellRef.current?.prompt || ''
         );
-    const isExplicitAi = /^[@\/]ai(?:\s|$)/i.test(raw) || /^\?\s+/i.test(raw) || Boolean(matchedSkill) || (isAgentActive && pendingAttachments.length > 0);
+    const isExplicitAi = /^[@\/]ai(?:\s|$)/i.test(raw) || /^\?\s+/i.test(raw) || Boolean(matchedSkill) || pendingAttachments.length > 0;
     const isNaturalQuestion = isAgentActive && isAiIntent(raw, session.type, isSwitch, activeSubCliKind);
     const isAi =
       forceAi ||
@@ -5870,6 +5901,57 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [session.type, currentCwd, unifiedNestingDepth, replSession, isExecuting, isActive]);
 
+  const applyAttachmentSummaryFeedback = useCallback(
+    (summary: AttachmentLoadSummary) => {
+      if (summary.attachments.length > 0) {
+        if (!isAgentActive && aiConfig.enabled) {
+          onToggleAgent?.();
+        }
+        scrollToBottom(true);
+        scheduleInputFocus(20, true);
+      }
+      if (summary.skippedTooLarge > 0) {
+        showAttachmentNotice(t('ai_attachment_too_large'));
+      } else if (summary.skippedDirectories > 0) {
+        showAttachmentNotice(t('ai_attach_directory_unsupported'));
+      } else if (summary.skippedBinary > 0) {
+        showAttachmentNotice(t('ai_attach_unsupported_binary'));
+      } else if (summary.failed > 0 && summary.attachments.length === 0) {
+        showAttachmentNotice(t('ai_attach_read_failed'));
+      }
+    },
+    [isAgentActive, aiConfig.enabled, onToggleAgent, scrollToBottom, scheduleInputFocus, showAttachmentNotice, t]
+  );
+
+  const handleAttachBrowserFiles = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
+      void addFilesAsAttachments(files).then(applyAttachmentSummaryFeedback);
+    },
+    [addFilesAsAttachments, applyAttachmentSummaryFeedback]
+  );
+
+  const handleDropLocalPathsRef = useRef<(paths: string[]) => void>(() => {});
+  handleDropLocalPathsRef.current = (paths: string[]) => {
+    if (paths.length === 0) return;
+    void addLocalPathsAsAttachments(paths).then(applyAttachmentSummaryFeedback);
+  };
+
+  // Subscribe this terminal pane to the zone-aware Tauri v2 OS file drop coordinator
+  useEffect(() => {
+    if (!isViewSelected) {
+      setIsDragOverTerminalAi(false);
+      return;
+    }
+    return subscribeNativeDropZone('terminal-ai', session.id, {
+      onHoverChange: (active) => setIsDragOverTerminalAi(active),
+      onDropPaths: (paths) => {
+        setIsDragOverTerminalAi(false);
+        handleDropLocalPathsRef.current(paths);
+      },
+    });
+  }, [isViewSelected, session.id]);
+
   // Unified command line input component (reused in both default stream mode and interactive sessions)
   const renderCommandLineInput = () => (
     <StreamCommandInputBar
@@ -5939,7 +6021,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setSelectedCandidateIndex(-1);
       }}
       onKeyDown={handleKeyDown}
-      onPasteImage={addFileAsAttachment}
+      onPasteFiles={handleAttachBrowserFiles}
       onSwitchReplToCanvas={() => switchReplView('canvas')}
       onApplyTypoFix={(correctedInput) => {
         setInput(correctedInput);
@@ -5988,6 +6070,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   return (
     <div
+      data-drop-zone="terminal-ai"
+      data-drop-zone-id={session.id}
+      data-drop-active={isViewSelected ? 'true' : 'false'}
+      data-drop-priority="10"
       className="flex-1 min-h-0 flex flex-col overflow-hidden font-mono select-text relative"
       style={{
         backgroundColor: theme.terminal.background,
@@ -5995,7 +6081,60 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }}
       onClick={handleContainerClick}
       onContextMenu={handleContextMenu}
+      onPaste={(e) => {
+        if (e.defaultPrevented || isInputDisabled) return;
+        const pastedFiles = extractClipboardFiles(e.clipboardData);
+        if (pastedFiles.length > 0) {
+          e.preventDefault();
+          handleAttachBrowserFiles(pastedFiles);
+        }
+      }}
+      onDragEnter={(e) => {
+        if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
+          e.preventDefault();
+          terminalHtmlDragCounterRef.current += 1;
+          setIsDragOverTerminalAi(true);
+        }
+      }}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          if (!isDragOverTerminalAi) setIsDragOverTerminalAi(true);
+        }
+      }}
+      onDragLeave={() => {
+        terminalHtmlDragCounterRef.current = Math.max(0, terminalHtmlDragCounterRef.current - 1);
+        if (terminalHtmlDragCounterRef.current === 0) {
+          setIsDragOverTerminalAi(false);
+        }
+      }}
+      onDrop={(e) => {
+        terminalHtmlDragCounterRef.current = 0;
+        setIsDragOverTerminalAi(false);
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          handleAttachBrowserFiles(Array.from(e.dataTransfer.files));
+        }
+      }}
     >
+      {/* Visual drop overlay for attaching files/images to AI prompt */}
+      {isDragOverTerminalAi && (
+        <div className="pointer-events-none absolute inset-0 z-40 border-2 border-dashed border-sky-400/90 bg-sky-500/10 backdrop-blur-[1px] flex items-center justify-center animate-fade-in">
+          <div className="px-4 py-2.5 rounded-xl bg-slate-900/95 border border-sky-400/50 text-sky-200 font-sans font-medium text-xs shadow-2xl flex items-center gap-2 whitespace-nowrap">
+            <Paperclip className="w-4 h-4 text-sky-400 shrink-0" />
+            <span>{t('terminal_drag_attach_ai')}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Brief attachment notice pill (oversized / binary / folder feedback) */}
+      {attachmentNotice && (
+        <div className="pointer-events-none absolute bottom-12 right-4 z-40 px-3 py-1.5 rounded-lg bg-slate-900/95 border border-amber-500/50 text-amber-200 font-sans text-xs shadow-xl flex items-center gap-1.5 animate-fade-in">
+          <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>{attachmentNotice}</span>
+        </div>
+      )}
       {/* Terminal main scroll viewport */}
       <div
         ref={scrollContainerRef}
@@ -6251,7 +6390,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         onClearHistory={handleClearHistory}
         attachFileInputRef={attachFileInputRef}
         pendingAttachmentCount={pendingAttachments.length}
-        onAttachFiles={(files) => files.forEach((f) => addFileAsAttachment(f))}
+        onAttachFiles={(files) => handleAttachBrowserFiles(files)}
         kbEnabled={kbEnabled}
         onToggleKb={() => {
           const cur = getKbConfig();

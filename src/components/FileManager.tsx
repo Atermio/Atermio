@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useId } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
-import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { subscribeNativeDropZone } from '../utils/dragDropZones';
 import { Z_LAYER } from '../utils/zIndex';
 import {
   Folder,
@@ -1142,6 +1142,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const startUploadTaskRef = useRef<(localFile: RemoteFileInfo, customRemoteDest?: string) => Promise<void>>(
     async () => {}
   );
+  const pendingRevealRemoteUploadRef = useRef<{ remotePath: string; fileName: string; ts: number } | null>(null);
 
   useEffect(() => {
     let disposed = false;
@@ -1198,6 +1199,15 @@ export const FileManager: React.FC<FileManagerProps> = ({
 
       // Auto-refresh immediately when transfer completes or cancels (so cleaned .ait_part disappears)
       if (payload.status === 'completed' || payload.status === 'cancelled') {
+        if (payload.status === 'completed' && payload.direction === 'upload' && payload.remote_path) {
+          const normalized = payload.remote_path.replace(/\\/g, '/');
+          const fileName = normalized.split('/').pop() || '';
+          pendingRevealRemoteUploadRef.current = {
+            remotePath: normalized,
+            fileName,
+            ts: Date.now(),
+          };
+        }
         remoteDirCache.clear();
         localDirCache.clear();
         loadRemoteDirectoryRef.current(currentPathRef.current, true);
@@ -1217,60 +1227,38 @@ export const FileManager: React.FC<FileManagerProps> = ({
     };
   }, []);
 
-  // Listen for OS native file drag-and-drop into Tauri window via Tauri v2 onDragDropEvent
+  // Listen for OS native file drag-and-drop scoped strictly to this File Manager's remote pane
+  const fileManagerDropId = useId();
   useEffect(() => {
     if (!isOpen) return;
-    let disposed = false;
-    let unlisten: UnlistenFn | null = null;
-    try {
-      const webview = getCurrentWebview();
-      webview.onDragDropEvent((event) => {
-        if (disposed) return;
-        const payload = event.payload;
-        if (payload.type === 'over' || payload.type === 'enter') {
-          setIsDragOverRemote(true);
-        } else if (payload.type === 'leave') {
-          setIsDragOverRemote(false);
+    return subscribeNativeDropZone('file-manager-remote', fileManagerDropId, {
+      onHoverChange: (active) => {
+        setIsDragOverRemote(active);
+        if (!active) {
           setIsDragOverLocal(false);
-        } else if (payload.type === 'drop') {
-          setIsDragOverRemote(false);
-          setIsDragOverLocal(false);
-          const paths: string[] = payload.paths || [];
-          if (paths.length > 0) {
-            paths.forEach((p) => {
-              const fileName = p.replace(/\\/g, '/').split('/').pop() || 'uploaded_file';
-              startUploadTaskRef.current({
-                name: fileName,
-                path: p,
-                is_dir: false,
-                is_symlink: false,
-                size: 0,
-                modified: 0,
-                permissions: '-rw-r--r--',
-                owner: 'local',
-                group: 'local',
-              });
-            });
-          }
         }
-      }).then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      }).catch((e) => {
-        console.warn('onDragDropEvent registration failed:', e);
-      });
-    } catch (e) {
-      console.warn('getCurrentWebview failed:', e);
-    }
-
-    return () => {
-      disposed = true;
-      if (unlisten) unlisten();
-    };
-  }, [isOpen]);
+      },
+      onDropPaths: (paths) => {
+        setIsDragOverRemote(false);
+        setIsDragOverLocal(false);
+        if (paths.length === 0) return;
+        paths.forEach((p) => {
+          const fileName = p.replace(/\\/g, '/').split('/').pop() || 'uploaded_file';
+          startUploadTaskRef.current({
+            name: fileName,
+            path: p,
+            is_dir: false,
+            is_symlink: false,
+            size: 0,
+            modified: 0,
+            permissions: '-rw-r--r--',
+            owner: 'local',
+            group: 'local',
+          });
+        });
+      },
+    });
+  }, [isOpen, fileManagerDropId]);
 
   // Remote Breadcrumbs: supports POSIX '/' roots and network switch storage roots (e.g. 'flash:/', 'slot1#flash:/')
   const breadcrumbSegments = useMemo(() => buildRemoteBreadcrumbs(currentPath), [currentPath]);
@@ -2117,6 +2105,30 @@ export const FileManager: React.FC<FileManagerProps> = ({
       activeDragContextRef.current = null;
     }
   };
+
+  // Auto-select and scroll newly uploaded remote file into view after post-upload refresh
+  useEffect(() => {
+    const pending = pendingRevealRemoteUploadRef.current;
+    if (!pending) return;
+    if (Date.now() - pending.ts > 15000) {
+      pendingRevealRemoteUploadRef.current = null;
+      return;
+    }
+    const idx = filteredRemoteFiles.findIndex(
+      (f) => f.path === pending.remotePath || (pending.fileName !== '' && f.name === pending.fileName)
+    );
+    if (idx < 0) return;
+    pendingRevealRemoteUploadRef.current = null;
+    const match = filteredRemoteFiles[idx];
+    setSelectedRemoteFiles([match]);
+    setLastClickedRemoteIdx(idx);
+    requestAnimationFrame(() => {
+      document.getElementById(`remote-file-row-${idx}`)?.scrollIntoView({
+        block: 'nearest',
+        behavior: 'smooth',
+      });
+    });
+  }, [filteredRemoteFiles]);
 
   // Synchronize keyboard focused index with first selected file
   useEffect(() => {
@@ -3003,6 +3015,9 @@ export const FileManager: React.FC<FileManagerProps> = ({
         {/* RIGHT PANE: Remote Server Files */}
         <div
           data-pane="remote"
+          data-drop-zone="file-manager-remote"
+          data-drop-zone-id={fileManagerDropId}
+          data-drop-priority={effectiveFullscreen ? '40' : '20'}
           className={`flex-1 min-w-0 flex flex-col relative transition-all ${
             activePointerDrag?.targetPane === 'remote' ? 'ring-2 ring-indigo-500/80 bg-indigo-950/20' : isDragOverRemote ? 'ring-2 ring-indigo-500/80 bg-indigo-950/20' : ''
           }`}
@@ -3643,6 +3658,30 @@ export const FileManager: React.FC<FileManagerProps> = ({
         </div>
       </div>
 
+      {/* Transfer Queue Drawer (in-flow above status bar so bottom file rows are never occluded) */}
+      {isTransferDrawerOpen && (
+        <FileManagerTransferDrawer
+          transfers={transfers}
+          onClearFinished={() => {
+            const erroredToClean = transfers.filter((item) => item.status === 'error');
+            erroredToClean.forEach((item) => cleanupPartialTaskData(item));
+            updateGlobalTransfers((prev) =>
+              prev.filter(
+                (item) =>
+                  item.status === 'transferring' ||
+                  item.status === 'pending' ||
+                  item.status === 'paused'
+              )
+            );
+          }}
+          onClose={() => setIsTransferDrawerOpen(false)}
+          onPauseTask={handlePauseTask}
+          onResumeOrRetryTask={handleResumeOrRetryTask}
+          onCancelTask={handleCancelTask}
+          onRemoveTask={handleRemoveTask}
+        />
+      )}
+
       {/* Bottom Status Bar */}
       <div className="h-6 px-3 border-t border-slate-800/80 bg-slate-950/70 flex items-center justify-between text-[11px] text-slate-400 font-mono flex-shrink-0 select-none">
         <div className="flex items-center gap-3 truncate min-w-0">
@@ -3688,30 +3727,6 @@ export const FileManager: React.FC<FileManagerProps> = ({
           onStartUploadTask={startUploadTask}
           onSendTerminalCommand={onSendTerminalCommand}
           onShowToast={showToast}
-        />
-      )}
-
-      {/* Transfer Queue Drawer */}
-      {isTransferDrawerOpen && (
-        <FileManagerTransferDrawer
-          transfers={transfers}
-          onClearFinished={() => {
-            const erroredToClean = transfers.filter((item) => item.status === 'error');
-            erroredToClean.forEach((item) => cleanupPartialTaskData(item));
-            updateGlobalTransfers((prev) =>
-              prev.filter(
-                (item) =>
-                  item.status === 'transferring' ||
-                  item.status === 'pending' ||
-                  item.status === 'paused'
-              )
-            );
-          }}
-          onClose={() => setIsTransferDrawerOpen(false)}
-          onPauseTask={handlePauseTask}
-          onResumeOrRetryTask={handleResumeOrRetryTask}
-          onCancelTask={handleCancelTask}
-          onRemoveTask={handleRemoveTask}
         />
       )}
 

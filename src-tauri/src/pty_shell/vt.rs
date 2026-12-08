@@ -1115,10 +1115,15 @@ impl VtGrid {
                 let mode = nums.first().copied().unwrap_or(0);
                 let blank = self.erase_cell();
                 let cur_row = self.cursor_row;
+                let start_col = if self.pending_wrap {
+                    self.cols
+                } else {
+                    self.cursor_col
+                };
                 let row = &mut self.screen[cur_row];
                 match mode {
                     0 => {
-                        for c in self.cursor_col..self.cols {
+                        for c in start_col..self.cols {
                             row.cells[c] = blank.clone();
                         }
                     }
@@ -1134,14 +1139,18 @@ impl VtGrid {
                     }
                     _ => {}
                 }
-                self.pending_wrap = false;
                 self.fix_wide_boundaries(cur_row);
             }
             'J' => {
                 let mode = nums.first().copied().unwrap_or(0);
+                let start_col = if self.pending_wrap {
+                    self.cols
+                } else {
+                    self.cursor_col
+                };
                 match mode {
                     0 => {
-                        for c in self.cursor_col..self.cols {
+                        for c in start_col..self.cols {
                             self.screen[self.cursor_row].cells[c] = VtCell::blank();
                         }
                         for r in (self.cursor_row + 1)..self.rows {
@@ -1184,10 +1193,10 @@ impl VtGrid {
                         }
                         self.cursor_row = 0;
                         self.cursor_col = 0;
+                        self.pending_wrap = false;
                     }
                     _ => {}
                 }
-                self.pending_wrap = false;
             }
             'X' => {
                 let n = p0(1);

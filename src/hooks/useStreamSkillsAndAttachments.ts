@@ -4,6 +4,11 @@ import type { AgentToolStepSummary, AiAttachment, AiSkill } from '../types';
 import { getSavedAiSkills, isAiToolsEnabled } from '../utils/aiSkills';
 import { getKbConfig } from '../utils/aiEcosystem';
 import { ignoreNonFatal } from '../utils/errorHandling';
+import {
+  loadBrowserFilesAsAiAttachments,
+  loadLocalPathsAsAiAttachments,
+  type AttachmentLoadSummary,
+} from '../utils/aiAttachmentLoader';
 
 export interface LiveAgentToolStep extends AgentToolStepSummary {
   step_id: string;
@@ -122,32 +127,27 @@ export function useStreamSkillsAndAttachments(sessionId: string, isAiThinking: b
     };
   }, [isAiThinking, sessionId]);
 
-  const addFileAsAttachment = useCallback((file: File) => {
-    if (file.size > 4 * 1024 * 1024) {
-      return;
+  const addFilesAsAttachments = useCallback(async (files: File[]): Promise<AttachmentLoadSummary> => {
+    const summary = await loadBrowserFilesAsAiAttachments(files);
+    if (summary.attachments.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...summary.attachments]);
     }
-    const isImg = file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const content = String(reader.result || '');
-      if (!content) return;
-      setPendingAttachments((prev) => [
-        ...prev,
-        {
-          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          name: file.name || (isImg ? 'clipboard_image.png' : 'attachment.txt'),
-          kind: isImg ? 'image' : 'text',
-          content,
-          sizeBytes: file.size,
-          mimeType: file.type || undefined,
-        },
-      ]);
-    };
-    if (isImg) {
-      reader.readAsDataURL(file);
-    } else {
-      reader.readAsText(file);
+    return summary;
+  }, []);
+
+  const addFileAsAttachment = useCallback(
+    (file: File) => {
+      void addFilesAsAttachments([file]);
+    },
+    [addFilesAsAttachments]
+  );
+
+  const addLocalPathsAsAttachments = useCallback(async (paths: string[]): Promise<AttachmentLoadSummary> => {
+    const summary = await loadLocalPathsAsAiAttachments(paths);
+    if (summary.attachments.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...summary.attachments]);
     }
+    return summary;
   }, []);
 
   return {
@@ -165,5 +165,7 @@ export function useStreamSkillsAndAttachments(sessionId: string, isAiThinking: b
     skillsBtnRef,
     attachFileInputRef,
     addFileAsAttachment,
+    addFilesAsAttachments,
+    addLocalPathsAsAttachments,
   };
 }

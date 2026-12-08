@@ -11,6 +11,7 @@ import {
   Pencil,
   Check,
   X,
+  Rows3,
 } from 'lucide-react';
 import { Snippet } from '../types';
 import { useI18n } from '../utils/i18n';
@@ -20,6 +21,9 @@ import {
   getPinnedSnippets,
   isPinnedBarCollapsed,
   setPinnedBarCollapsed,
+  getPinnedBarRows,
+  setPinnedBarRows,
+  PINNED_BAR_ROW_OPTIONS,
   unpinSnippet,
   renameSnippet,
   PINNED_SNIPPETS_UPDATED_EVENT,
@@ -67,6 +71,9 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
   const [internalCollapsed, setInternalCollapsed] = useState<boolean>(() =>
     propCollapsed !== undefined ? propCollapsed : isPinnedBarCollapsed()
   );
+  const [pinnedRows, setPinnedRows] = useState<number>(() => getPinnedBarRows());
+  const [rowsMenuPos, setRowsMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const rowsBtnRef = useRef<HTMLButtonElement>(null);
   const [, setTitleSyncTick] = useState(0);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -81,6 +88,7 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
     const sync = () => {
       if (propSnippets === undefined) setInternalSnippets(getPinnedSnippets());
       if (propCollapsed === undefined) setInternalCollapsed(isPinnedBarCollapsed());
+      setPinnedRows(getPinnedBarRows());
       setTitleSyncTick((n) => n + 1);
     };
     window.addEventListener(PINNED_SNIPPETS_UPDATED_EVENT, sync);
@@ -101,14 +109,32 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
   }, []);
 
   useEffect(() => {
-    if (snippets.length === 0 || collapsed) return;
+    if (snippets.length === 0 || collapsed || pinnedRows > 1) {
+      setCanScrollLeft(false);
+      setCanScrollRight(false);
+      return;
+    }
     const el = stripRef.current;
     if (!el) return;
     updateScrollState();
     const ro = new ResizeObserver(() => updateScrollState());
     ro.observe(el);
     return () => ro.disconnect();
-  }, [snippets, collapsed, renamingId, updateScrollState]);
+  }, [snippets, collapsed, pinnedRows, renamingId, updateScrollState]);
+
+  useEffect(() => {
+    if (!rowsMenuPos) return;
+    const close = () => setRowsMenuPos(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRowsMenuPos(null);
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', close);
+    };
+  }, [rowsMenuPos]);
 
   useEffect(() => {
     if (!chipMenu) return;
@@ -192,6 +218,7 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
   };
 
   const handleWheelScroll = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (pinnedRows > 1) return;
     const el = stripRef.current;
     if (!el) return;
     if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && el.scrollWidth > el.clientWidth) {
@@ -199,6 +226,23 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
       updateScrollState();
     }
   };
+
+  const handleToggleRowsMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (rowsMenuPos) {
+      setRowsMenuPos(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuW = 132;
+    const menuH = 196;
+    const x = Math.min(Math.max(8, rect.right - menuW), window.innerWidth - menuW - 8);
+    const y = Math.max(8, rect.top - menuH - 6);
+    setRowsMenuPos({ x, y });
+  };
+
+  const isMultiRow = pinnedRows > 1;
+  const multiRowMaxHeightPx = pinnedRows * 22 - 4;
 
   const scrollByDelta = (delta: number) => {
     const el = stripRef.current;
@@ -209,7 +253,11 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
   return (
     <>
       <div
-        className="h-6 border-t px-2.5 flex items-center gap-1.5 select-none flex-shrink-0"
+        data-testid="pinned-snippets-bar"
+        data-pinned-rows={pinnedRows}
+        className={`${
+          isMultiRow ? 'py-1 items-start' : 'h-6 items-center'
+        } border-t px-2.5 flex gap-1.5 select-none flex-shrink-0`}
         style={{
           backgroundColor: theme.id === 'default' ? 'rgba(9, 14, 26, 0.92)' : theme.ui.sidebarBg,
           borderColor: theme.ui.borderColor,
@@ -221,6 +269,8 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           type="button"
           onClick={handleOpenSnippets}
           className={`p-0.5 rounded transition-colors flex-shrink-0 cursor-pointer ${
+            isMultiRow ? 'mt-[1px]' : ''
+          } ${
             theme.isLight
               ? 'text-indigo-600/80 hover:text-indigo-800 hover:bg-indigo-100/80'
               : 'text-indigo-400/75 hover:text-indigo-300 hover:bg-indigo-950/70'
@@ -231,8 +281,8 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           <Pin className="w-2.5 h-2.5" />
         </button>
 
-        {/* Left overflow scroll chevron */}
-        {canScrollLeft && (
+        {/* Left overflow scroll chevron (single-row mode only) */}
+        {!isMultiRow && canScrollLeft && (
           <button
             type="button"
             onClick={() => scrollByDelta(-140)}
@@ -247,12 +297,18 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           </button>
         )}
 
-        {/* Single-row horizontal scrollable chips (no hover close button to prevent misclicks) */}
+        {/* Single-row horizontal scroll OR customizable multi-row flex-wrap chips */}
         <div
           ref={stripRef}
+          data-testid="pinned-snippets-strip"
           onWheel={handleWheelScroll}
           onScroll={updateScrollState}
-          className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto overflow-y-hidden no-scrollbar pr-1"
+          style={isMultiRow ? { maxHeight: `${multiRowMaxHeightPx}px` } : undefined}
+          className={
+            isMultiRow
+              ? 'flex-1 min-w-0 flex flex-wrap items-start content-start gap-1 overflow-y-auto overflow-x-hidden custom-scrollbar pr-1'
+              : 'flex-1 min-w-0 flex items-center gap-1 overflow-x-auto overflow-y-hidden no-scrollbar pr-1'
+          }
         >
           {snippets.map((item, idx) => {
             const loc = localizeSnippet(item, lang);
@@ -358,8 +414,8 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           })}
         </div>
 
-        {/* Right overflow scroll chevron (cleanly separated from chips) */}
-        {canScrollRight && (
+        {/* Right overflow scroll chevron (single-row mode only) */}
+        {!isMultiRow && canScrollRight && (
           <button
             type="button"
             onClick={() => scrollByDelta(140)}
@@ -374,12 +430,32 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           </button>
         )}
 
-        {/* Right-side compact controls: Add/Manage + Collapse */}
+        {/* Right-side compact controls: Row count selector + Add/Manage + Collapse */}
         <div
           className={`flex items-center gap-0.5 pl-1 border-l flex-shrink-0 ${
             theme.isLight ? 'border-slate-200' : 'border-slate-800/80'
           }`}
         >
+          <button
+            ref={rowsBtnRef}
+            type="button"
+            data-testid="pinned-bar-rows-btn"
+            onClick={handleToggleRowsMenu}
+            className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[10px] font-mono leading-none transition-colors cursor-pointer ${
+              rowsMenuPos || isMultiRow
+                ? theme.isLight
+                  ? 'text-indigo-700 bg-indigo-100/80 hover:bg-indigo-200/70'
+                  : 'text-indigo-300 bg-indigo-500/15 hover:bg-indigo-500/25'
+                : theme.isLight
+                ? 'text-slate-500 hover:text-indigo-700 hover:bg-slate-200/70'
+                : 'text-slate-400 hover:text-indigo-300 hover:bg-slate-800/80'
+            }`}
+            title={t('pinned_bar_rows_tip')}
+            aria-label={t('pinned_bar_rows_tip')}
+          >
+            <Rows3 className="w-2.5 h-2.5" />
+            <span>{pinnedRows}</span>
+          </button>
           <button
             type="button"
             onClick={handleOpenSnippets}
@@ -406,6 +482,61 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Customizable row count popover (z-50 to prevent click penetration into terminal) */}
+      {rowsMenuPos && (
+        <div
+          className="fixed inset-0 z-50"
+          onClick={() => setRowsMenuPos(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setRowsMenuPos(null);
+          }}
+        >
+          <div
+            data-industrial-menu="true"
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-32 rounded-xl border shadow-2xl py-1 text-xs backdrop-blur-md select-none"
+            style={{
+              left: `${rowsMenuPos.x}px`,
+              top: `${rowsMenuPos.y}px`,
+              backgroundColor: theme.id === 'default' ? 'rgba(12,18,32,0.97)' : theme.ui.cardBg,
+              borderColor: theme.ui.borderColor,
+              color: theme.ui.textColor,
+            }}
+          >
+            <div className="px-2.5 py-1 text-[10px] font-semibold text-slate-400 border-b border-slate-800/70 mb-0.5">
+              {t('pinned_bar_rows_label')}
+            </div>
+            {PINNED_BAR_ROW_OPTIONS.map((count) => {
+              const active = pinnedRows === count;
+              return (
+                <button
+                  key={count}
+                  type="button"
+                  data-testid={`pinned-bar-rows-option-${count}`}
+                  onClick={() => {
+                    setPinnedRows(setPinnedBarRows(count));
+                    setRowsMenuPos(null);
+                  }}
+                  className={`w-full px-2.5 py-1 flex items-center justify-between text-left transition-colors cursor-pointer ${
+                    active
+                      ? theme.isLight
+                        ? 'bg-indigo-50 text-indigo-700 font-semibold'
+                        : 'bg-indigo-600/25 text-indigo-200 font-semibold'
+                      : theme.isLight
+                      ? 'text-slate-700 hover:bg-slate-100'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }`}
+                >
+                  <span>{t('pinned_bar_rows_value', { count: String(count) })}</span>
+                  {active && <Check className="w-3 h-3 text-indigo-400" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Right-click context menu for pinned snippet chip */}
       {chipMenu && (

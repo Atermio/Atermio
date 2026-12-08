@@ -49,6 +49,11 @@ describe('FileManagerTransferDrawer', () => {
     expect(screen.getByText('(0)')).toBeTruthy();
     expect(screen.getByText(t('none'))).toBeTruthy();
 
+    // Drawer must remain in-flow (`relative`, not `absolute`) so it never occludes bottom file rows
+    const drawerEl = screen.getByTestId('file-manager-transfer-drawer');
+    expect(drawerEl.className).toContain('relative');
+    expect(drawerEl.className).not.toContain('absolute');
+
     fireEvent.click(screen.getByTitle(t('clear_finished_records')));
     expect(onClearFinished).toHaveBeenCalledTimes(1);
   });

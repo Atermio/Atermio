@@ -2608,6 +2608,7 @@ pub fn run() {
             file_manager::local_ops::get_desktop_dir,
             file_manager::local_ops::open_path_in_os,
             file_manager::local_ops::read_local_file_bytes,
+            file_manager::local_ops::read_local_attachment_file,
             git_info::get_local_git_status,
             save_zmodem_file,
             ssh_config::get_default_ssh_config_path,

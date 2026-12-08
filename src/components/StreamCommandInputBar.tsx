@@ -12,6 +12,7 @@ import { replDialectLabel } from '../utils/unifiedPty';
 import { useI18n } from '../utils/i18n';
 import { StreamPromptHelperBanners } from './StreamPromptHelperBanners';
 import { ignoreNonFatal } from '../utils/errorHandling';
+import { extractClipboardFiles } from '../utils/aiAttachmentLoader';
 
 interface ActiveReplInfo {
   dialect: string;
@@ -68,7 +69,7 @@ interface StreamCommandInputBarProps {
   onPasswordChange: (value: string) => void;
   onTextChange: (value: string) => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
-  onPasteImage: (file: File) => void;
+  onPasteFiles: (files: File[]) => void;
   onSwitchReplToCanvas: () => void;
   onApplyTypoFix: (correctedInput: string) => void;
   onAcceptShellOffer: () => void;
@@ -124,7 +125,7 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
   onPasswordChange,
   onTextChange,
   onKeyDown,
-  onPasteImage,
+  onPasteFiles,
   onSwitchReplToCanvas,
   onApplyTypoFix,
   onAcceptShellOffer,
@@ -459,18 +460,11 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                 onCompositionStart={onCompositionStart}
                 onCompositionEnd={onCompositionEnd}
                 onPaste={(e) => {
-                  if (!isAgentActive || isInputDisabled) return;
-                  const items = e.clipboardData?.items;
-                  if (!items) return;
-                  for (let i = 0; i < items.length; i++) {
-                    if (items[i].type.startsWith('image/')) {
-                      const imgFile = items[i].getAsFile();
-                      if (imgFile) {
-                        e.preventDefault();
-                        onPasteImage(imgFile);
-                        return;
-                      }
-                    }
+                  if (isInputDisabled) return;
+                  const pastedFiles = extractClipboardFiles(e.clipboardData);
+                  if (pastedFiles.length > 0) {
+                    e.preventDefault();
+                    onPasteFiles(pastedFiles);
                   }
                 }}
                 onChange={(e) => {

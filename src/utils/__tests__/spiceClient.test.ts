@@ -13,6 +13,11 @@ import type { SpiceInputMainLike } from '../spiceClient';
 import { Constants } from '@spice-project/spice-html5/src/enums.js';
 import { SpiceDataView } from '@spice-project/spice-html5/src/spicedataview.js';
 import type { SpiceMiniData } from '@spice-project/spice-html5/src/spicemsg.js';
+import {
+  SpiceGlzDecoderWindow,
+  decodeSpiceGlzToWeb,
+  parseSpiceGlzHeader,
+} from '../spiceGlzDecoder';
 
 class MockWebSocket {
   static OPEN = 1;
@@ -369,22 +374,24 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     new DataView(authOk).setUint32(0, 0, true); // SPICE_LINK_ERR_OK
     conn.display!.process_inbound(authOk);
 
-    // Expect Display sent: [0] LinkHdr, [1] SPICE_MSGC_DISPLAY_INIT (101), [2] PREFERRED_COMPRESSION (103, AUTO_LZ=3)
+    // Expect Display sent: [0] LinkHdr, [1] SPICE_MSGC_DISPLAY_INIT (101), [2] PREFERRED_COMPRESSION (103, AUTO_GLZ=2)
     expect(dispWs.sent).toHaveLength(3);
     const initDv = new DataView(dispWs.sent[1]);
     expect(initDv.getUint16(0, true)).toBe(101);
-    // Verify patched SpiceDataView.setUint64 wrote exact 10 MiB pixmap_cache_size (lo=10MiB, hi=0 — not upstream's 45 PB bug!)
+    // Verify SPICE_MSGC_DISPLAY_INIT enables 20M-pixel pixmap cache + GLZ dictionary (id=1, 4M pixels = 16 MiB)
     expect(initDv.getUint8(6)).toBe(1); // pixmap_cache_id
-    expect(initDv.getUint32(7, true)).toBe(10 * 1024 * 1024);
+    expect(initDv.getUint32(7, true)).toBe(20 * 1024 * 1024);
     expect(initDv.getUint32(11, true)).toBe(0);
+    expect(initDv.getUint8(15)).toBe(1); // glz_dictionary_id
+    expect(initDv.getUint32(16, true)).toBe(4 * 1024 * 1024); // glz_dictionary_window_size
     const prefDv = new DataView(dispWs.sent[2]);
     expect(prefDv.getUint16(0, true)).toBe(103);
     expect(prefDv.getUint32(2, true)).toBe(1);
-    expect(prefDv.getUint8(6)).toBe(3); // SPICE_IMAGE_COMPRESSION_AUTO_LZ
+    expect(prefDv.getUint8(6)).toBe(2); // SPICE_IMAGE_COMPRESSION_AUTO_GLZ
 
-    expect(session.getDiagnostics().preferredCompression).toBe('AUTO_LZ');
+    expect(session.getDiagnostics().preferredCompression).toBe('AUTO_GLZ');
 
-    // Live mid-session toggle to lossless LZ (6) and back to AUTO_LZ (3)
+    // Live mid-session toggle to lossless LZ (6) and back to AUTO_GLZ (2)
     expect(session.setPreferredCompression('lz')).toBe(true);
     expect(dispWs.sent).toHaveLength(4);
     expect(new DataView(dispWs.sent[3]).getUint8(6)).toBe(6);
@@ -392,8 +399,8 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
 
     expect(session.setPreferredCompression('auto')).toBe(true);
     expect(dispWs.sent).toHaveLength(5);
-    expect(new DataView(dispWs.sent[4]).getUint8(6)).toBe(3);
-    expect(session.getDiagnostics().preferredCompression).toBe('AUTO_LZ');
+    expect(new DataView(dispWs.sent[4]).getUint8(6)).toBe(2);
+    expect(session.getDiagnostics().preferredCompression).toBe('AUTO_GLZ');
 
     // Cursor visibility protection: visible=1 + FLAGS_NONE must keep cursor 'default' (NOT 'none')
     const curVisibleNone = new ArrayBuffer(7);
@@ -980,6 +987,204 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
     } finally {
       session.stop();
       vi.useRealTimers();
+    }
+  });
+
+  it('decodes cross-frame SPICE GLZ_RGB (including bottom-up unflipped refs, RGBA->RGB32 alpha safety, window eviction, and DRAW_COPY dispatch)', () => {
+    const fakeCtx = {
+      createImageData: (w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      }),
+    } as unknown as CanvasRenderingContext2D;
+
+    const buildGlzPacket = (opts: {
+      lzType: number;
+      topDown: boolean;
+      width: number;
+      height: number;
+      imageId: number;
+      winHeadDist: number;
+      body: number[];
+    }): ArrayBuffer => {
+      const total = 33 + opts.body.length;
+      const out = new Uint8Array(total);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, 0x20205a4c, false); // "  ZL" big-endian magic
+      dv.setUint32(4, 0x00010001, false); // version 1.1
+      dv.setUint8(8, (opts.topDown ? 0x10 : 0x00) | (opts.lzType & 0x0f));
+      dv.setUint32(9, opts.width, false);
+      dv.setUint32(13, opts.height, false);
+      dv.setUint32(17, opts.width * 4, false);
+      dv.setUint32(21, Math.floor(opts.imageId / 0x100000000), false);
+      dv.setUint32(25, opts.imageId >>> 0, false);
+      dv.setUint32(29, opts.winHeadDist, false);
+      out.set(opts.body, 33);
+      return out.buffer;
+    };
+
+    const win = new SpiceGlzDecoderWindow();
+
+    // Frame 1 (id=10, bottom-up 2x2 RGBA):
+    // Wire-order pixels:
+    //   wire[0]=(R=10,G=20,B=30,A=100), wire[1]=(R=40,G=50,B=60,A=150)
+    //   wire[2]=(R=70,G=80,B=90,A=0),   wire[3]=(R=11,G=22,B=33,A=255)
+    const frame1Buf = buildGlzPacket({
+      lzType: Constants.LZ_IMAGE_TYPE_RGBA,
+      topDown: false,
+      width: 2,
+      height: 2,
+      imageId: 10,
+      winHeadDist: 0,
+      body: [
+        3, // 4 literal RGB pixels [B,G,R]
+        30, 20, 10,
+        60, 50, 40,
+        90, 80, 70,
+        33, 22, 11,
+        3, // 4 literal alpha bytes
+        100, 150, 0, 255,
+      ],
+    });
+    const hdr1 = parseSpiceGlzHeader(new Uint8Array(frame1Buf));
+    expect(hdr1?.imageId).toBe(10);
+    expect(hdr1?.topDown).toBe(false);
+
+    const dec1 = decodeSpiceGlzToWeb(fakeCtx, win, frame1Buf);
+    expect(dec1).not.toBeNull();
+    expect(dec1!.hasAlpha).toBe(true);
+    // Visual output is vertically flipped because topDown=false
+    expect(Array.from(dec1!.imageData.data)).toEqual([
+      70, 80, 90, 0, 11, 22, 33, 255,
+      10, 20, 30, 100, 40, 50, 60, 150,
+    ]);
+    expect(win.size()).toBe(1);
+
+    // Frame 2 (id=11, top-down 2x1 RGB32):
+    // Cross-frame match copying 2 pixels from Frame 1 (imageDist=1) at UNFLIPPED wire pixelOfs=2:
+    //   ctrl = (len=2 << 5) | (pixelFlag=0 << 4) | (pixelOfsLo=2) = 0x42
+    //   code1 (pixelOfs>>4) = 0x00
+    //   code2 (imageFlag=0 << 6 | imageDist=1) = 0x01
+    // Note: wire[2] in Frame 1 had A=0, yet RGB32 output MUST force A=255!
+    const frame2Buf = buildGlzPacket({
+      lzType: Constants.LZ_IMAGE_TYPE_RGB32,
+      topDown: true,
+      width: 2,
+      height: 1,
+      imageId: 11,
+      winHeadDist: 1,
+      body: [0x42, 0x00, 0x01],
+    });
+    const dec2 = decodeSpiceGlzToWeb(fakeCtx, win, frame2Buf);
+    expect(dec2).not.toBeNull();
+    expect(dec2!.hasAlpha).toBe(false);
+    expect(Array.from(dec2!.imageData.data)).toEqual([
+      70, 80, 90, 255,
+      11, 22, 33, 255,
+    ]);
+    expect(win.size()).toBe(2);
+
+    // Frame 3 (id=12, winHeadDist=0) evicts Frames 10 & 11 (oldestAllowed = 12)
+    const frame3Buf = buildGlzPacket({
+      lzType: Constants.LZ_IMAGE_TYPE_RGB32,
+      topDown: true,
+      width: 1,
+      height: 1,
+      imageId: 12,
+      winHeadDist: 0,
+      body: [0, 5, 6, 7],
+    });
+    const dec3 = decodeSpiceGlzToWeb(fakeCtx, win, frame3Buf);
+    expect(dec3).not.toBeNull();
+    expect(Array.from(dec3!.imageData.data)).toEqual([7, 6, 5, 255]);
+    expect(win.size()).toBe(1);
+    expect(win.get(10)).toBeUndefined();
+    expect(win.get(11)).toBeUndefined();
+    expect(win.get(12)).toBeDefined();
+
+    // Verify end-to-end DRAW_COPY with SPICE_IMAGE_TYPE_GLZ_RGB (102) parses & records framesGlz / avgGlzKb
+    const screen = document.createElement('div');
+    screen.id = 'spice-screen-glz-e2e';
+    document.body.append(screen);
+    const session = new EmbeddedSpiceSession({
+      wsUrl: 'ws://127.0.0.1:40070',
+      screenId: screen.id,
+      password: '',
+      isViewOnly: () => false,
+    });
+    try {
+      const conn = (session as unknown as { conn: Record<string, unknown> }).conn as {
+        process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+        display?: {
+          surfaces?: Record<number, { canvas: HTMLCanvasElement & { context?: CanvasRenderingContext2D | null } }>;
+          process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+        };
+      };
+      const chanBuf = new ArrayBuffer(6);
+      const cdv = new DataView(chanBuf);
+      cdv.setUint32(0, 1, true);
+      cdv.setUint8(4, Constants.SPICE_CHANNEL_DISPLAY);
+      cdv.setUint8(5, 0);
+      conn.process_channel_message({ type: Constants.SPICE_MSG_MAIN_CHANNELS_LIST, data: chanBuf });
+
+      const surfBuf = new ArrayBuffer(20);
+      const sdv = new DataView(surfBuf);
+      sdv.setUint32(0, 0, true);
+      sdv.setUint32(4, 64, true);
+      sdv.setUint32(8, 64, true);
+      sdv.setUint32(12, Constants.SPICE_SURFACE_FMT_32_xRGB, true);
+      sdv.setUint32(16, Constants.SPICE_SURFACE_FLAGS_PRIMARY, true);
+      conn.display!.process_channel_message({
+        type: Constants.SPICE_MSG_DISPLAY_SURFACE_CREATE,
+        data: surfBuf,
+      });
+
+      const putImageDataSpy = vi.fn();
+      conn.display!.surfaces![0].canvas.context = {
+        createImageData: fakeCtx.createImageData,
+        putImageData: putImageDataSpy,
+        save: vi.fn(),
+        restore: vi.fn(),
+      } as unknown as CanvasRenderingContext2D;
+
+      const glzBytes = new Uint8Array(frame3Buf);
+      // Base(21B) + SpiceCopy(36B) = 57B; Descriptor(18B) + data_size(4B) + glzBytes
+      const drawMsg = new ArrayBuffer(57 + 18 + 4 + glzBytes.byteLength);
+      const ddv = new DataView(drawMsg);
+      ddv.setUint32(0, 0, true); // surface_id
+      ddv.setUint32(4, 0, true); // box.top
+      ddv.setUint32(8, 0, true); // box.left
+      ddv.setUint32(12, 1, true); // box.bottom
+      ddv.setUint32(16, 1, true); // box.right
+      ddv.setUint8(20, Constants.SPICE_CLIP_TYPE_NONE);
+      ddv.setUint32(21, 57, true); // src_bitmap offset
+      ddv.setUint32(25, 0, true);
+      ddv.setUint32(29, 0, true);
+      ddv.setUint32(33, 1, true);
+      ddv.setUint32(37, 1, true);
+      ddv.setUint16(41, 8, true);
+      // SpiceImageDescriptor at 57
+      ddv.setUint32(57, 12, true);
+      ddv.setUint32(61, 0, true);
+      ddv.setUint8(65, Constants.SPICE_IMAGE_TYPE_GLZ_RGB);
+      ddv.setUint8(66, 0);
+      ddv.setUint32(67, 1, true);
+      ddv.setUint32(71, 1, true);
+      ddv.setUint32(75, glzBytes.byteLength, true);
+      new Uint8Array(drawMsg, 79).set(glzBytes);
+
+      expect(
+        conn.display!.process_channel_message({
+          type: Constants.SPICE_MSG_DISPLAY_DRAW_COPY,
+          data: drawMsg,
+        })
+      ).toBe(true);
+      expect(putImageDataSpy).toHaveBeenCalledTimes(1);
+      expect(session.getDiagnostics().framesGlz).toBe(1);
+      expect(session.getDiagnostics().avgGlzKb).toBeGreaterThan(0);
+    } finally {
+      session.stop();
     }
   });
 });
