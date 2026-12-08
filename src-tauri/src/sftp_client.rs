@@ -1647,8 +1647,10 @@ pub struct LiveSftpChannel {
 
 impl LiveSftpChannel {
     pub fn connect(sess: &RemoteSessionConfig) -> Result<Self, SftpError> {
-        let host = sess.host.as_deref().unwrap_or("127.0.0.1");
-        let port = sess.port.unwrap_or(22);
+        let endpoint = crate::proxy_bridge::resolve_ssh_proxy_endpoint(sess)
+            .map_err(SftpError::AuthOrNetwork)?;
+        let host = endpoint.connect_host.as_str();
+        let port = endpoint.connect_port;
         let username = sess.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let target = match username {
             Some(u) => format!("{}@{}", u, host),
@@ -1674,11 +1676,16 @@ impl LiveSftpChannel {
             cmd.arg(arg);
         }
         cmd.args(["-T", "-s"]);
-        if let Some(jump) = sess.jump_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for extra in &endpoint.extra_ssh_args {
+            cmd.arg(extra);
+        }
+        if let Some(jump) = endpoint.effective_jump_host.as_deref() {
             cmd.args(["-J", jump]);
         }
-        if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
+        if !endpoint.uses_proxy_bridge {
+            if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
+            }
         }
 
         let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
@@ -1925,8 +1932,14 @@ fn session_fingerprint(sess: &RemoteSessionConfig) -> String {
         .filter(|p| !p.is_empty())
         .map(|p| format!("{:016x}", fnv1a_64(p)))
         .unwrap_or_default();
+    let proxy_pass_tag = sess
+        .proxy_password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("{:016x}", fnv1a_64(p)))
+        .unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         sess.host.as_deref().unwrap_or(""),
         sess.port.unwrap_or(22),
         sess.user.as_deref().unwrap_or(""),
@@ -1934,6 +1947,11 @@ fn session_fingerprint(sess: &RemoteSessionConfig) -> String {
         sess.managed_key_id.as_deref().unwrap_or(""),
         sess.jump_host.as_deref().unwrap_or(""),
         sess.proxy_command.as_deref().unwrap_or(""),
+        sess.proxy_type.as_deref().unwrap_or(""),
+        sess.proxy_host.as_deref().unwrap_or(""),
+        sess.proxy_port.unwrap_or(0),
+        sess.proxy_user.as_deref().unwrap_or(""),
+        proxy_pass_tag,
         pass_tag,
     )
 }
@@ -2629,5 +2647,16 @@ mod tests {
         sess.managed_key_id = Some("vault-key-01".to_string());
         let fp_with_key = session_fingerprint(&sess);
         assert_ne!(fp_with_pass, fp_with_key);
+
+        sess.proxy_type = Some("socks5".to_string());
+        sess.proxy_host = Some("127.0.0.1".to_string());
+        sess.proxy_port = Some(7890);
+        sess.proxy_password = Some("ProxySecret#42".to_string());
+        let fp_with_proxy = session_fingerprint(&sess);
+        assert_ne!(fp_with_key, fp_with_proxy);
+        assert!(
+            !fp_with_proxy.contains("ProxySecret#42"),
+            "fingerprint must never contain plaintext proxy passwords"
+        );
     }
 }

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import {
   SessionType,
   SessionEncoding,
+  SshProxyType,
   SessionGroup,
   SavedSession,
   SerialPortDetail,
@@ -128,6 +129,12 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [jumpHostPassword, setJumpHostPassword] = useState('');
   const [showJumpHostPassword, setShowJumpHostPassword] = useState(false);
   const [saveJumpHostPassword, setSaveJumpHostPassword] = useState(true);
+  const [proxyType, setProxyType] = useState<SshProxyType>('none');
+  const [proxyHost, setProxyHost] = useState('');
+  const [proxyPort, setProxyPort] = useState('1080');
+  const [proxyUser, setProxyUser] = useState('');
+  const [proxyPassword, setProxyPassword] = useState('');
+  const [showProxyPassword, setShowProxyPassword] = useState(false);
   const [proxyCommand, setProxyCommand] = useState('');
   const [remoteCommand, setRemoteCommand] = useState('');
   const [sshAlgorithms, setSshAlgorithms] = useState<'legacy' | 'standard' | 'all'>('legacy');
@@ -265,6 +272,22 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       );
       setJumpHostPassword(initialData.jumpHostPassword || '');
       setSaveJumpHostPassword(true);
+      const initProxyType: SshProxyType =
+        initialData.proxyType === 'socks5' || initialData.proxyType === 'http'
+          ? initialData.proxyType
+          : 'none';
+      setProxyType(initProxyType);
+      setProxyHost(initialData.proxyHost || '');
+      setProxyPort(
+        initialData.proxyPort
+          ? String(initialData.proxyPort)
+          : initProxyType === 'http'
+          ? '8080'
+          : '1080'
+      );
+      setProxyUser(initialData.proxyUser || '');
+      setProxyPassword(initialData.proxyPassword || '');
+      setShowProxyPassword(false);
       setProxyCommand(initialData.proxyCommand || '');
       setRemoteCommand(initialData.remoteCommand || '');
       setSshAlgorithms(initialData.sshAlgorithms || 'legacy');
@@ -315,6 +338,12 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setJumpHostAuthType('password');
       setJumpHostPassword('');
       setSaveJumpHostPassword(true);
+      setProxyType('none');
+      setProxyHost('');
+      setProxyPort('1080');
+      setProxyUser('');
+      setProxyPassword('');
+      setShowProxyPassword(false);
       setProxyCommand('');
       setRemoteCommand('');
       setSshAlgorithms('legacy');
@@ -374,7 +403,11 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   // Protocol-adaptive left navigation tabs with live "configured" badge status
   const navItems: SectionNavItem[] = useMemo(() => {
     const hasTunnelConfig = Boolean(
-      jumpHost.trim() || (type === 'ssh' && (proxyCommand.trim() || remoteCommand.trim()))
+      jumpHost.trim() ||
+        (type === 'ssh' &&
+          (proxyCommand.trim() ||
+            remoteCommand.trim() ||
+            (proxyType !== 'none' && proxyHost.trim())))
     );
     const hasTerminalConfig = Boolean(
       defaultMode !== 'agent' || encoding !== 'auto' || totpEntryId
@@ -505,6 +538,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   }, [
     type,
     jumpHost,
+    proxyType,
+    proxyHost,
     proxyCommand,
     remoteCommand,
     defaultMode,
@@ -681,8 +716,20 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setValidationError(t('session_validation_serial_required'));
       return;
     }
+    if (type === 'ssh' && proxyType !== 'none' && !proxyHost.trim()) {
+      setActiveSection('tunnel');
+      setValidationError(t('ssh_proxy_host_required'));
+      return;
+    }
 
     setValidationError(null);
+    const parsedProxyPort = parseInt(proxyPort, 10);
+    const resolvedProxyPort =
+      !Number.isNaN(parsedProxyPort) && parsedProxyPort > 0 && parsedProxyPort <= 65535
+        ? parsedProxyPort
+        : proxyType === 'http'
+        ? 8080
+        : 1080;
     const parsedPort = parseInt(port, 10);
     const resolvedPort =
       !Number.isNaN(parsedPort) && parsedPort > 0 && parsedPort <= 65535
@@ -742,6 +789,22 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             ? jumpHostPassword
             : undefined,
         proxyCommand: type === 'ssh' && proxyCommand.trim() ? proxyCommand.trim() : undefined,
+        proxyType:
+          type === 'ssh' && proxyType !== 'none' && proxyHost.trim() ? proxyType : undefined,
+        proxyHost:
+          type === 'ssh' && proxyType !== 'none' && proxyHost.trim() ? proxyHost.trim() : undefined,
+        proxyPort:
+          type === 'ssh' && proxyType !== 'none' && proxyHost.trim()
+            ? resolvedProxyPort
+            : undefined,
+        proxyUser:
+          type === 'ssh' && proxyType !== 'none' && proxyHost.trim() && proxyUser.trim()
+            ? proxyUser.trim()
+            : undefined,
+        proxyPassword:
+          type === 'ssh' && proxyType !== 'none' && proxyHost.trim() && proxyPassword
+            ? proxyPassword
+            : undefined,
         remoteCommand: type === 'ssh' && remoteCommand.trim() ? remoteCommand.trim() : undefined,
         sshConfigAlias: initialData?.sshConfigAlias,
         sshConfigManaged: initialData?.sshConfigManaged,
@@ -1564,6 +1627,29 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       onSaveJumpHostPasswordChange={setSaveJumpHostPassword}
                       keyPath={keyPath}
                       onKeyPathChange={setKeyPath}
+                      proxyType={proxyType}
+                      onProxyTypeChange={(next) => {
+                        setProxyType(next);
+                        if (validationError) setValidationError(null);
+                        if (next === 'socks5' && (!proxyPort.trim() || proxyPort === '8080')) {
+                          setProxyPort('1080');
+                        } else if (next === 'http' && (!proxyPort.trim() || proxyPort === '1080')) {
+                          setProxyPort('8080');
+                        }
+                      }}
+                      proxyHost={proxyHost}
+                      onProxyHostChange={(val) => {
+                        setProxyHost(val);
+                        if (validationError) setValidationError(null);
+                      }}
+                      proxyPort={proxyPort}
+                      onProxyPortChange={setProxyPort}
+                      proxyUser={proxyUser}
+                      onProxyUserChange={setProxyUser}
+                      proxyPassword={proxyPassword}
+                      onProxyPasswordChange={setProxyPassword}
+                      showProxyPassword={showProxyPassword}
+                      onToggleShowProxyPassword={() => setShowProxyPassword((v) => !v)}
                       proxyCommand={proxyCommand}
                       onProxyCommandChange={setProxyCommand}
                       remoteCommand={remoteCommand}

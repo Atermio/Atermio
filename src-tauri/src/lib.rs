@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod native_clipboard;
 pub mod native_dialog;
 pub mod privacy;
+pub mod proxy_bridge;
 pub mod pty;
 pub mod pty_shell;
 pub mod rdp_embed;
@@ -183,9 +184,10 @@ pub fn resolve_ssh_binary() -> String {
 pub fn build_ssh_pty_args_and_envs(
     sess: &remote::RemoteSessionConfig,
     remote_cmd: &str,
-) -> (String, Vec<String>, Vec<(String, String)>, Option<std::path::PathBuf>) {
-    let host = sess.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
-    let port = sess.port.unwrap_or(22);
+) -> Result<(String, Vec<String>, Vec<(String, String)>, Option<std::path::PathBuf>), String> {
+    let endpoint = proxy_bridge::resolve_ssh_proxy_endpoint(sess)?;
+    let host = endpoint.connect_host;
+    let port = endpoint.connect_port;
     let target = match sess.user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) => format!("{}@{}", u, host),
         None => host.clone(),
@@ -225,17 +227,22 @@ pub fn build_ssh_pty_args_and_envs(
         args.push("-o".into());
         args.push("PreferredAuthentications=password,keyboard-interactive".into());
     }
-    if let Some(j) = sess.jump_host.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
+    for extra in &endpoint.extra_ssh_args {
+        args.push(extra.clone());
+    }
+    if let Some(j) = endpoint.effective_jump_host.as_deref() {
         args.push("-J".into());
         args.push(j.to_string());
-    } else if let Some(pc) = sess
-        .proxy_command
-        .as_deref()
-        .map(str::trim)
-        .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
-    {
-        args.push("-o".into());
-        args.push(format!("ProxyCommand={}", pc));
+    } else if !endpoint.uses_proxy_bridge {
+        if let Some(pc) = sess
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
+        {
+            args.push("-o".into());
+            args.push(format!("ProxyCommand={}", pc));
+        }
     }
     if let Some(k) = sess.key_path.as_deref().filter(|k| !k.is_empty()) {
         args.push("-i".into());
@@ -285,7 +292,7 @@ pub fn build_ssh_pty_args_and_envs(
         args.push(remote_cmd.to_string());
     }
 
-    (resolve_ssh_binary(), args, envs, cleanup)
+    Ok((resolve_ssh_binary(), args, envs, cleanup))
 }
 
 
@@ -301,11 +308,12 @@ fn prewarm_interactive_session(
         if session.x11_forwarding == Some(true) {
             let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
         }
-        let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
+        if let Ok((prog, args, envs, cleanup)) = build_ssh_pty_args_and_envs(
             &session,
             "export PS1='' PS2='' PROMPT_COMMAND='' LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; stty -echo 2>/dev/null; if [ -x /bin/bash ]; then exec /bin/bash --norc --noprofile -s; elif command -v bash >/dev/null 2>&1; then exec bash --norc --noprofile -s; else exec sh -s; fi",
-        );
-        state.prewarm_ssh_pty(app, session.id, prog, args, envs, cleanup, session.encoding);
+        ) {
+            state.prewarm_ssh_pty(app, session.id, prog, args, envs, cleanup, session.encoding);
+        }
     }
 }
 
@@ -433,19 +441,20 @@ fn spawn_interactive_command(
             let state_prewarm = state.inner().clone();
             let sess_prewarm = sess.clone();
             std::thread::spawn(move || {
-                let (prog, args, envs, cleanup) = build_ssh_pty_args_and_envs(
+                if let Ok((prog, args, envs, cleanup)) = build_ssh_pty_args_and_envs(
                     &sess_prewarm,
                     "export PS1='' PS2='' PROMPT_COMMAND='' LINES=24 COLUMNS=80 TERM=xterm-256color VIMINIT='set t_RV= timeoutlen=100 ttimeoutlen=10'; stty -echo 2>/dev/null; if [ -x /bin/bash ]; then exec /bin/bash --norc --noprofile -s; elif command -v bash >/dev/null 2>&1; then exec bash --norc --noprofile -s; else exec sh -s; fi",
-                );
-                state_prewarm.prewarm_ssh_pty(
-                    app_prewarm,
-                    sess_prewarm.id,
-                    prog,
-                    args,
-                    envs,
-                    cleanup,
-                    sess_prewarm.encoding,
-                );
+                ) {
+                    state_prewarm.prewarm_ssh_pty(
+                        app_prewarm,
+                        sess_prewarm.id,
+                        prog,
+                        args,
+                        envs,
+                        cleanup,
+                        sess_prewarm.encoding,
+                    );
+                }
             });
             return Ok(());
         }
@@ -546,7 +555,7 @@ fn spawn_interactive_command(
                 }
             }
         }
-        let (program, args, envs, cleanup) = build_ssh_pty_args_and_envs(&resolved_sess, &remote_cmd);
+        let (program, args, envs, cleanup) = build_ssh_pty_args_and_envs(&resolved_sess, &remote_cmd)?;
         return state.spawn_program(
             app,
             id,
@@ -1038,6 +1047,7 @@ fn cleanup_all_runtime_processes(app: &tauri::AppHandle) {
     remote::close_all_ssh_sessions();
     sftp_client::close_all_channels();
     remote::stop_all_session_monitors();
+    proxy_bridge::shutdown_all_proxy_bridges();
     pty::cleanup_stale_auth_dirs();
 }
 
@@ -2030,6 +2040,10 @@ async fn check_host_port_reachable(
     port: u16,
     timeout_ms: Option<u64>,
     jump_host: Option<String>,
+    proxy_type: Option<String>,
+    proxy_host: Option<String>,
+    proxy_port: Option<u16>,
+    proxy_command: Option<String>,
     language: Option<String>,
 ) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || {
@@ -2038,6 +2052,10 @@ async fn check_host_port_reachable(
             port,
             timeout_ms,
             jump_host.as_deref(),
+            proxy_type.as_deref(),
+            proxy_host.as_deref(),
+            proxy_port,
+            proxy_command.as_deref(),
             language.as_deref(),
         )
     })

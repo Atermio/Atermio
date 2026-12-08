@@ -12,6 +12,7 @@ import { AppGlobalOverlays } from './components/AppGlobalOverlays';
 import type { PaneContextSnapshot } from './components/AiCopilotDrawer';
 import { ignoreNonFatal, reportNonFatalError } from './utils/errorHandling';
 import { Z_LAYER } from './utils/zIndex';
+import { buildSshProxyPayload } from './utils/sshProxy';
 
 // Lazy-load secondary modals & drawers on first open to cut cold-start bundle parsing time
 const SessionManagerModal = lazy(() =>
@@ -676,6 +677,8 @@ export function App() {
         passphrase: s.passphrase || null,
         jump_host: s.jumpHost || null,
         proxy_command: s.proxyCommand || null,
+        ...buildSshProxyPayload(s),
+        remote_command: s.remoteCommand || null,
         serial_port: s.serialPort || null,
         baud_rate: s.baudRate || null,
         data_bits: s.dataBits || null,

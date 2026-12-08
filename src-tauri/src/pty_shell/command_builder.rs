@@ -420,7 +420,7 @@ pub(super) fn build_wire_command(
 pub(super) fn build_unified_ssh_args_and_envs(
     app: &AppHandle,
     sess: &RemoteSessionConfig,
-) -> (String, Vec<String>, Vec<(String, String)>, Option<PathBuf>) {
+) -> Result<(String, Vec<String>, Vec<(String, String)>, Option<PathBuf>), String> {
     let mut resolved = sess.clone();
 
     // Resolve Vault managed SSH key if configured
@@ -454,8 +454,9 @@ pub(super) fn build_unified_ssh_args_and_envs(
                 .map(|c| c.code)
         });
 
-    let host = resolved.host.as_deref().unwrap_or("127.0.0.1").trim();
-    let port = resolved.port.unwrap_or(22);
+    let endpoint = crate::proxy_bridge::resolve_ssh_proxy_endpoint(&resolved)?;
+    let host = endpoint.connect_host.as_str();
+    let port = endpoint.connect_port;
     let user = resolved.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let target = match user {
         Some(u) => format!("{}@{}", u, host),
@@ -512,17 +513,22 @@ pub(super) fn build_unified_ssh_args_and_envs(
         args.push("PreferredAuthentications=password,keyboard-interactive".into());
     }
 
-    if let Some(j) = resolved.jump_host.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
+    for extra in &endpoint.extra_ssh_args {
+        args.push(extra.clone());
+    }
+    if let Some(j) = endpoint.effective_jump_host.as_deref() {
         args.push("-J".into());
         args.push(j.to_string());
-    } else if let Some(pc) = resolved
-        .proxy_command
-        .as_deref()
-        .map(str::trim)
-        .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
-    {
-        args.push("-o".into());
-        args.push(format!("ProxyCommand={}", pc));
+    } else if !endpoint.uses_proxy_bridge {
+        if let Some(pc) = resolved
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
+        {
+            args.push("-o".into());
+            args.push(format!("ProxyCommand={}", pc));
+        }
     }
 
     let resolved_x11_display = if resolved.x11_forwarding == Some(true) {
@@ -580,5 +586,5 @@ pub(super) fn build_unified_ssh_args_and_envs(
     }
 
     args.push(target);
-    (crate::resolve_ssh_binary(), args, envs, cleanup)
+    Ok((crate::resolve_ssh_binary(), args, envs, cleanup))
 }

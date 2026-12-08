@@ -64,6 +64,16 @@ pub struct RemoteSessionConfig {
     #[serde(default)]
     pub proxy_command: Option<String>,
     #[serde(default)]
+    pub proxy_type: Option<String>,
+    #[serde(default)]
+    pub proxy_host: Option<String>,
+    #[serde(default)]
+    pub proxy_port: Option<u16>,
+    #[serde(default)]
+    pub proxy_user: Option<String>,
+    #[serde(default)]
+    pub proxy_password: Option<String>,
+    #[serde(default)]
     pub managed_key_id: Option<String>,
     #[serde(default)]
     pub totp_entry_id: Option<String>,
@@ -110,6 +120,62 @@ pub fn spawn_ssh_child(
     command: &str,
     ssh_algorithms: Option<&str>,
 ) -> Result<(std::process::Child, Option<std::path::PathBuf>), String> {
+    spawn_ssh_child_impl(
+        host,
+        port,
+        user,
+        password,
+        key_path,
+        jump_host,
+        None,
+        &[],
+        command,
+        ssh_algorithms,
+    )
+}
+
+/// Spawns a non-interactive SSH child command honoring the full `RemoteSessionConfig`
+/// including built-in SOCKS5/HTTP proxy bridges, ProxyJump, and custom ProxyCommand.
+pub fn spawn_ssh_child_for_session(
+    sess: &RemoteSessionConfig,
+    command: &str,
+) -> Result<(std::process::Child, Option<std::path::PathBuf>), String> {
+    let endpoint = crate::proxy_bridge::resolve_ssh_proxy_endpoint(sess)?;
+    let proxy_cmd = if !endpoint.uses_proxy_bridge && endpoint.effective_jump_host.is_none() {
+        sess.proxy_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
+    } else {
+        None
+    };
+    spawn_ssh_child_impl(
+        &endpoint.connect_host,
+        endpoint.connect_port,
+        sess.user.as_deref(),
+        sess.password.as_deref(),
+        sess.key_path.as_deref(),
+        endpoint.effective_jump_host.as_deref(),
+        proxy_cmd,
+        &endpoint.extra_ssh_args,
+        command,
+        sess.ssh_algorithms.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_ssh_child_impl(
+    host: &str,
+    port: u16,
+    user: Option<&str>,
+    password: Option<&str>,
+    key_path: Option<&str>,
+    jump_host: Option<&str>,
+    proxy_command: Option<&str>,
+    extra_ssh_args: &[String],
+    command: &str,
+    ssh_algorithms: Option<&str>,
+) -> Result<(std::process::Child, Option<std::path::PathBuf>), String> {
     let username = user.unwrap_or("root");
     let target = format!("{}@{}", username, host);
 
@@ -135,6 +201,9 @@ pub fn spawn_ssh_child(
     for arg in algo_args {
         cmd.arg(arg);
     }
+    for extra in extra_ssh_args {
+        cmd.arg(extra);
+    }
 
     // Bastion proxy jump host support (ProxyJump)
     if let Some(jump) = jump_host {
@@ -142,6 +211,8 @@ pub fn spawn_ssh_child(
         if !trimmed_jump.is_empty() {
             cmd.args(&["-J", trimmed_jump]);
         }
+    } else if let Some(pc) = proxy_command.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-o", &format!("ProxyCommand={}", pc)]);
     }
 
     if let Some(key) = key_path {
@@ -373,18 +444,20 @@ fn kill_pid_tree(pid: u32) {
 }
 
 fn spawn_ssh_child_process(
-    host: &str,
-    port: u16,
-    user: Option<&str>,
-    password: Option<&str>,
-    key_path: Option<&str>,
-    jump_host: Option<&str>,
-    ssh_algorithms: Option<&str>,
-    x11_forwarding: bool,
-    x11_display: Option<&str>,
+    sess: &RemoteSessionConfig,
     use_pty: bool,
     remote_cmd: Option<&str>,
 ) -> Result<(std::process::Child, Option<std::path::PathBuf>), String> {
+    let endpoint = crate::proxy_bridge::resolve_ssh_proxy_endpoint(sess)?;
+    let host = endpoint.connect_host.as_str();
+    let port = endpoint.connect_port;
+    let user = sess.user.as_deref();
+    let password = sess.password.as_deref();
+    let key_path = sess.key_path.as_deref();
+    let ssh_algorithms = sess.ssh_algorithms.as_deref();
+    let x11_forwarding = sess.x11_forwarding.unwrap_or(false);
+    let x11_display = sess.x11_display.as_deref();
+
     let username = user.unwrap_or("root");
     let target = format!("{}@{}", username, host);
 
@@ -440,10 +513,19 @@ fn spawn_ssh_child_process(
         }
     }
 
-    if let Some(jump) = jump_host {
-        let trimmed_jump = jump.trim();
-        if !trimmed_jump.is_empty() {
-            cmd.args(&["-J", trimmed_jump]);
+    for extra in &endpoint.extra_ssh_args {
+        cmd.arg(extra);
+    }
+    if let Some(jump) = endpoint.effective_jump_host.as_deref() {
+        cmd.args(["-J", jump]);
+    } else if !endpoint.uses_proxy_bridge {
+        if let Some(pc) = sess
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
+        {
+            cmd.args(["-o", &format!("ProxyCommand={}", pc)]);
         }
     }
 
@@ -533,37 +615,22 @@ fn spawn_ssh_child_process(
 }
 
 /// Creates and handshakes a persistent SSH interactive shell pipe (supports Linux bash and Network Switch CLI)
-#[allow(clippy::too_many_arguments)]
 fn spawn_persistent_ssh_shell(
-    host: &str,
-    port: u16,
-    user: Option<&str>,
-    password: Option<&str>,
-    key_path: Option<&str>,
-    jump_host: Option<&str>,
+    sess: &RemoteSessionConfig,
     initial_cwd: Option<&str>,
-    ssh_algorithms: Option<&str>,
-    x11_forwarding: bool,
-    x11_display: Option<&str>,
     is_switch_hint: bool,
-    encoding: Option<&str>,
 ) -> Result<PersistentSshShell, String> {
-    let encoding_owned = encoding.map(|s| s.to_string());
+    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
+    let x11_forwarding = sess.x11_forwarding.unwrap_or(false);
+    let x11_display = sess.x11_display.as_deref();
+    let encoding_owned = sess.encoding.clone();
     if !is_switch_hint {
         // =========================================================================
         // Phase 1: Standard Linux / Unix Server connection (uses -T and bootstrap exec bash)
         // =========================================================================
         let bootstrap_cmd = "export TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1 ANSIBLE_FORCE_COLOR=1; export PYTHONUNBUFFERED=1; (exec bash --norc --noprofile -s 2>&1 || exec sh -s 2>&1)";
         let (mut child, temp_askpass_file) = spawn_ssh_child_process(
-            host,
-            port,
-            user,
-            password,
-            key_path,
-            jump_host,
-            ssh_algorithms,
-            x11_forwarding,
-            x11_display,
+            sess,
             false, // use -T: disables PTY echo completely for Linux AST execution
             Some(bootstrap_cmd),
         )?;
@@ -946,15 +1013,7 @@ fn spawn_persistent_ssh_shell(
     // Phase 2: Network Switch / Router Appliance mode (uses -tt, NO bootstrap exec, NO bash init)
     // =========================================================================
     let (mut switch_child, switch_askpass) = spawn_ssh_child_process(
-        host,
-        port,
-        user,
-        password,
-        key_path,
-        jump_host,
-        ssh_algorithms,
-        x11_forwarding,
-        x11_display,
+        sess,
         true, // use_pty = true (-tt)
         None, // interactive shell, no exec command
     )?;
@@ -1313,23 +1372,8 @@ pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
         }
     }
 
-    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
-    let port = sess.port.unwrap_or(22);
     let is_switch_hint = is_network_device_session(sess);
-    if let Ok(shell) = spawn_persistent_ssh_shell(
-        host,
-        port,
-        sess.user.as_deref(),
-        sess.password.as_deref(),
-        sess.key_path.as_deref(),
-        sess.jump_host.as_deref(),
-        None,
-        sess.ssh_algorithms.as_deref(),
-        sess.x11_forwarding.unwrap_or(false),
-        sess.x11_display.as_deref(),
-        is_switch_hint,
-        sess.encoding.as_deref(),
-    ) {
+    if let Ok(shell) = spawn_persistent_ssh_shell(sess, None, is_switch_hint) {
         let is_sw = shell.is_switch;
         {
             let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1346,22 +1390,8 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
     stop_session_monitor(&sess.id);
 
     let host = sess.host.as_deref().unwrap_or("127.0.0.1");
-    let port = sess.port.unwrap_or(22);
     let is_switch_hint = is_network_device_session(sess);
-    let new_shell = spawn_persistent_ssh_shell(
-        host,
-        port,
-        sess.user.as_deref(),
-        sess.password.as_deref(),
-        sess.key_path.as_deref(),
-        sess.jump_host.as_deref(),
-        cwd,
-        sess.ssh_algorithms.as_deref(),
-        sess.x11_forwarding.unwrap_or(false),
-        sess.x11_display.as_deref(),
-        is_switch_hint,
-        sess.encoding.as_deref(),
-    )?;
+    let new_shell = spawn_persistent_ssh_shell(sess, cwd, is_switch_hint)?;
 
     let detected_hn = new_shell.hostname.clone();
     let detected_os = new_shell.os_name.clone().unwrap_or_else(|| "Linux".to_string());
@@ -1421,8 +1451,6 @@ where
 {
     let start = Instant::now();
     let session_id = &sess.id;
-    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
-    let port = sess.port.unwrap_or(22);
 
     'attempt: for attempt in 0..2 {
         // 1. Get or create persistent SSH shell for session
@@ -1434,20 +1462,7 @@ where
             } else {
                 drop(guard);
                 let is_switch_hint = is_network_device_session(sess);
-                let new_shell = spawn_persistent_ssh_shell(
-                    host,
-                    port,
-                    sess.user.as_deref(),
-                    sess.password.as_deref(),
-                    sess.key_path.as_deref(),
-                    sess.jump_host.as_deref(),
-                    cwd,
-                    sess.ssh_algorithms.as_deref(),
-                    sess.x11_forwarding.unwrap_or(false),
-                    sess.x11_display.as_deref(),
-                    is_switch_hint,
-                    sess.encoding.as_deref(),
-                )?;
+                let new_shell = spawn_persistent_ssh_shell(sess, cwd, is_switch_hint)?;
                 let is_sw = new_shell.is_switch;
                 let arc = Arc::new(Mutex::new(new_shell));
                 let mut guard2 = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2345,8 +2360,6 @@ pub fn run_ssh_switch_utility_command(
     auto_confirm: bool,
 ) -> Result<String, String> {
     let session_id = &sess.id;
-    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
-    let port = sess.port.unwrap_or(22);
 
     let shell_arc = {
         let mut guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2355,20 +2368,7 @@ pub fn run_ssh_switch_utility_command(
             Arc::clone(existing)
         } else {
             drop(guard);
-            let new_shell = spawn_persistent_ssh_shell(
-                host,
-                port,
-                sess.user.as_deref(),
-                sess.password.as_deref(),
-                sess.key_path.as_deref(),
-                sess.jump_host.as_deref(),
-                None,
-                sess.ssh_algorithms.as_deref(),
-                sess.x11_forwarding.unwrap_or(false),
-                sess.x11_display.as_deref(),
-                true,
-                sess.encoding.as_deref(),
-            )?;
+            let new_shell = spawn_persistent_ssh_shell(sess, None, true)?;
             let is_sw = new_shell.is_switch;
             let arc = Arc::new(Mutex::new(new_shell));
             let mut guard2 = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());

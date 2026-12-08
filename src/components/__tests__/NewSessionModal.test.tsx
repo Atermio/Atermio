@@ -408,4 +408,72 @@ describe('NewSessionModal tabbed protocol configuration', () => {
       )
     ).toBeTruthy();
   });
+
+  it('configures built-in SSH SOCKS5 proxy and post-connect remoteCommand, validates required proxy host, and saves cleanly', () => {
+    const onSave = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <NewSessionModal
+        isOpen={true}
+        onClose={onClose}
+        onSave={onSave}
+        initialData={null}
+        groups={DEFAULT_GROUPS}
+        defaultGroupId="default"
+      />
+    );
+
+    // Select SSH and enter basic target credentials
+    fireEvent.click(screen.getByText('SSH Remote Host'));
+    fireEvent.change(screen.getByPlaceholderText('192.168.1.100 or example.com'), {
+      target: { value: '10.20.30.40' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('e.g. root or admin'), {
+      target: { value: 'deploy' },
+    });
+
+    // Switch to Tunnel & Proxy tab and enable SOCKS5 proxy
+    fireEvent.click(document.querySelector('[data-section-tab="tunnel"]')!);
+    fireEvent.click(document.querySelector('[data-ssh-proxy-type="socks5"]')!);
+
+    // Submitting without proxy host should trigger inline validation and not save
+    fireEvent.submit(document.querySelector('form')!);
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByText('Please enter the proxy server host address.')).toBeTruthy();
+
+    // Fill proxy host, port, credentials, and post-connect remoteCommand
+    fireEvent.change(screen.getByPlaceholderText('e.g. 127.0.0.1 or proxy.corp.local'), {
+      target: { value: '127.0.0.1' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('1080'), {
+      target: { value: '7890' },
+    });
+    const optionalInputs = screen.getAllByPlaceholderText('Optional');
+    fireEvent.change(optionalInputs[0], { target: { value: 'proxy-user' } });
+    fireEvent.change(optionalInputs[1], { target: { value: 'proxy-pass' } });
+
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        'e.g. cd /opt/app && ls -la, sudo -i, or tmux new-session -A -s main'
+      ),
+      { target: { value: 'cd /opt/service && ls -la' } }
+    );
+
+    // Switching to HTTP without editing port keeps custom 7890; switching back to SOCKS5 works cleanly
+    fireEvent.click(document.querySelector('[data-ssh-proxy-type="http"]')!);
+    expect((screen.getByPlaceholderText('8080') as HTMLInputElement).value).toBe('7890');
+    fireEvent.click(document.querySelector('[data-ssh-proxy-type="socks5"]')!);
+
+    fireEvent.submit(document.querySelector('form')!);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const payload = onSave.mock.calls[0][0];
+    expect(payload.proxyType).toBe('socks5');
+    expect(payload.proxyHost).toBe('127.0.0.1');
+    expect(payload.proxyPort).toBe(7890);
+    expect(payload.proxyUser).toBe('proxy-user');
+    expect(payload.proxyPassword).toBe('proxy-pass');
+    expect(payload.remoteCommand).toBe('cd /opt/service && ls -la');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

@@ -24,6 +24,7 @@ import {
   Session,
 } from '../types';
 import { useI18n } from '../utils/i18n';
+import { buildSshProxyPayload } from '../utils/sshProxy';
 import { Z_LAYER } from '../utils/zIndex';
 import { getApprovalMode, isAutoApprovedUnderRule } from '../utils/aiEcosystem';
 
@@ -106,6 +107,7 @@ export const DeployRunnerDrawer: React.FC<DeployRunnerDrawerProps> = ({
     totp_entry_id: s.totpEntryId || null,
     jump_host: s.jumpHost || null,
     proxy_command: s.proxyCommand || null,
+    ...buildSshProxyPayload(s),
     remote_command: s.remoteCommand || null,
     ssh_algorithms: s.sshAlgorithms || 'legacy',
     encoding: s.encoding || null,

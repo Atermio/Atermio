@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
 use super::decode_local_output;
 use super::{
-    kill_pid_tree, prewarm_persistent_ssh_shell, spawn_ssh_child, RemoteSessionConfig,
+    kill_pid_tree, prewarm_persistent_ssh_shell, spawn_ssh_child_for_session, RemoteSessionConfig,
     PERSISTENT_SSH_SHELLS,
 };
 
@@ -326,10 +326,6 @@ fn parse_metrics_block(
 pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<SystemMetrics, String> {
     let session_id = &sess.id;
     let host = sess.host.as_deref().unwrap_or("127.0.0.1");
-    let port = sess.port.unwrap_or(22);
-    let user = sess.user.as_deref();
-    let password = sess.password.as_deref();
-    let key_path = sess.key_path.as_deref();
 
     // 0. Check if this is an SSH network switch shell - never run Linux monitoring scripts on switch CLI
     {
@@ -391,7 +387,7 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
     // only real physical/business NIC network traffic is counted.
     let continuous_script = "bash -c 'echo \"===OS_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; uname -srm; cat /etc/os-release 2>/dev/null; grep -c processor /proc/cpuinfo 2>/dev/null; echo \"===OS_END===\"; while true; do echo \"===BLOCK_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; echo \"IP=$(ip route get 1.1.1.1 2>/dev/null | awk \"{for(i=1;i<=NF;i++)if(\\$i==\\\"src\\\"){print \\$(i+1);exit}}\" || hostname -I 2>/dev/null | awk \"{print \\$1}\")\"; cat /proc/uptime 2>/dev/null; awk -F: \"NR>2 {ifname=\\$1; gsub(/^[ \\t]+|[ \\t]+$/, \\\"\\\", ifname); split(\\$2, f, \\\" \\\"); if (ifname==\\\"lo\\\") next; all_rx+=f[1]; all_tx+=f[9]; if (ifname !~ /^(lo|docker[0-9]*|veth[0-9a-zA-Z]*|br-[0-9a-f]+|virbr[0-9]*|vnet[0-9]*|tun[0-9]*|tap[0-9]*|cni[0-9]*|flannel[0-9.]*|cali[0-9a-zA-Z]*|dummy[0-9]*|kube[0-9a-zA-Z-]*|wg[0-9]*|sit[0-9]*)/) {rx+=f[1]; tx+=f[9]; matched++}} END {if (matched > 0) print (rx?rx:0), (tx?tx:0); else print (all_rx?all_rx:0), (all_tx?all_tx:0)}\" /proc/net/dev 2>/dev/null; grep \"^cpu \" /proc/stat 2>/dev/null; cat /proc/meminfo 2>/dev/null | grep -E \"^(MemTotal|MemAvailable|MemFree|Buffers|Cached):\" 2>/dev/null; df -Pm 2>/dev/null | awk \"NR>1 && \\$1 !~ /^(tmpfs|devtmpfs|squashfs|overlay|efivarfs|none|udev|cgroup)/ && \\$6 !~ /^\\/(dev|proc|sys|run)/ {print \\\"DISK=\\\" \\$1 \\\"|\\\" \\$6 \\\"|\\\" \\$2 \\\"|\\\" \\$3}\"; echo \"===BLOCK_END===\"; sleep 1.5; done'";
 
-    let (mut child, temp_askpass) = spawn_ssh_child(host, port, user, password, key_path, sess.jump_host.as_deref(), continuous_script, sess.ssh_algorithms.as_deref())?;
+    let (mut child, temp_askpass) = spawn_ssh_child_for_session(sess, continuous_script)?;
     let child_pid = child.id();
     let stdout = child.stdout.take().ok_or("Failed to capture SSH output stream")?;
     let stderr = child.stderr.take();

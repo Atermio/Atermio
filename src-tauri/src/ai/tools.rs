@@ -975,7 +975,17 @@ impl AiEngine {
                 let host = args.get("host").and_then(|v| v.as_str()).unwrap_or("127.0.0.1");
                 let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
                 let start = std::time::Instant::now();
-                match crate::remote::check_host_port_reachable(host, port, Some(2500), None, Some("en-US")) {
+                match crate::remote::check_host_port_reachable(
+                    host,
+                    port,
+                    Some(2500),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("en-US"),
+                ) {
                     Ok(true) => format!(
                         "TCP {}:{} is OPEN (RTT: {} ms)",
                         host,

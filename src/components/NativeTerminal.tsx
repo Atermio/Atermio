@@ -7,6 +7,7 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { Session, TotpEntrySummary } from '../types';
 import { useTheme, getActiveTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
+import { buildSshProxyPayload } from '../utils/sshProxy';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
@@ -491,6 +492,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         passphrase: sess.passphrase || null,
         jump_host: sess.jumpHost || null,
         proxy_command: sess.proxyCommand || null,
+        ...buildSshProxyPayload(sess),
         remote_command: sess.remoteCommand || null,
         serial_port: sess.serialPort || null,
         baud_rate: sess.baudRate || null,

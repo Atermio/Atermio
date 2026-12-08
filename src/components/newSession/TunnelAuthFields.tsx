@@ -1,6 +1,6 @@
 import React from 'react';
-import { Eye, EyeOff, KeyRound } from 'lucide-react';
-import type { SavedSession, SessionType } from '../../types';
+import { Eye, EyeOff, Globe, KeyRound } from 'lucide-react';
+import type { SavedSession, SessionType, SshProxyType } from '../../types';
 import { useI18n } from '../../utils/i18n';
 
 interface TunnelAuthFieldsProps {
@@ -19,6 +19,18 @@ interface TunnelAuthFieldsProps {
   onSaveJumpHostPasswordChange: (val: boolean) => void;
   keyPath: string;
   onKeyPathChange: (val: string) => void;
+  proxyType: SshProxyType;
+  onProxyTypeChange: (val: SshProxyType) => void;
+  proxyHost: string;
+  onProxyHostChange: (val: string) => void;
+  proxyPort: string;
+  onProxyPortChange: (val: string) => void;
+  proxyUser: string;
+  onProxyUserChange: (val: string) => void;
+  proxyPassword: string;
+  onProxyPasswordChange: (val: string) => void;
+  showProxyPassword: boolean;
+  onToggleShowProxyPassword: () => void;
   proxyCommand: string;
   onProxyCommandChange: (val: string) => void;
   remoteCommand: string;
@@ -41,6 +53,18 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
   onSaveJumpHostPasswordChange,
   keyPath,
   onKeyPathChange,
+  proxyType,
+  onProxyTypeChange,
+  proxyHost,
+  onProxyHostChange,
+  proxyPort,
+  onProxyPortChange,
+  proxyUser,
+  onProxyUserChange,
+  proxyPassword,
+  onProxyPasswordChange,
+  showProxyPassword,
+  onToggleShowProxyPassword,
   proxyCommand,
   onProxyCommandChange,
   remoteCommand,
@@ -184,21 +208,125 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
         )}
       </div>
 
-      {/* SSH ProxyCommand & RemoteCommand */}
+      {/* Built-in SOCKS5 / HTTP Upstream Proxy (SSH only) */}
       {type === 'ssh' && (
         <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
-          <div>
-            <label className="text-xs font-medium text-slate-300 mb-1 block">
-              {t('proxy_command_label')}
-            </label>
-            <input
-              type="text"
-              value={proxyCommand}
-              onChange={(e) => onProxyCommandChange(e.target.value)}
-              placeholder={t('proxy_command_placeholder')}
-              className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-            />
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
+              <Globe className="w-3.5 h-3.5 text-sky-400" />
+              <span>{t('ssh_proxy_section')}</span>
+            </span>
+            <div className="inline-flex rounded-lg bg-slate-900 p-0.5 border border-slate-800 text-[11px]">
+              {(['none', 'socks5', 'http'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  data-ssh-proxy-type={mode}
+                  onClick={() => onProxyTypeChange(mode)}
+                  className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                    proxyType === mode
+                      ? 'bg-indigo-600/30 text-indigo-200 font-medium'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t(
+                    mode === 'none'
+                      ? 'ssh_proxy_type_none'
+                      : mode === 'socks5'
+                      ? 'ssh_proxy_type_socks5'
+                      : 'ssh_proxy_type_http'
+                  )}
+                </button>
+              ))}
+            </div>
           </div>
+
+          {proxyType !== 'none' ? (
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="col-span-2">
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                    {t('ssh_proxy_host')}
+                  </label>
+                  <input
+                    type="text"
+                    value={proxyHost}
+                    onChange={(e) => onProxyHostChange(e.target.value)}
+                    placeholder={t('ssh_proxy_host_placeholder')}
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div className="col-span-1">
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                    {t('ssh_proxy_port')}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={proxyPort}
+                    onChange={(e) => onProxyPortChange(e.target.value)}
+                    placeholder={proxyType === 'socks5' ? '1080' : '8080'}
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                    {t('ssh_proxy_user')}
+                  </label>
+                  <input
+                    type="text"
+                    value={proxyUser}
+                    onChange={(e) => onProxyUserChange(e.target.value)}
+                    placeholder={t('ssh_proxy_optional_placeholder')}
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                    {t('ssh_proxy_password')}
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showProxyPassword ? 'text' : 'password'}
+                      value={proxyPassword}
+                      onChange={(e) => onProxyPasswordChange(e.target.value)}
+                      placeholder={t('ssh_proxy_optional_placeholder')}
+                      className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500 pr-8"
+                    />
+                    <button
+                      type="button"
+                      onClick={onToggleShowProxyPassword}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 cursor-pointer"
+                    >
+                      {showProxyPassword ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                {t('ssh_proxy_hint_active')}
+              </p>
+            </div>
+          ) : (
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              {t('ssh_proxy_hint_idle')}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* SSH RemoteCommand & Custom ProxyCommand */}
+      {type === 'ssh' && (
+        <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
           <div>
             <label className="text-xs font-medium text-slate-300 mb-1 block">
               {t('remote_command_label')}
@@ -210,6 +338,28 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
               placeholder={t('remote_command_placeholder')}
               className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
             />
+            <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+              {t('remote_command_hint')}
+            </p>
+          </div>
+          <div>
+            <label className="text-xs font-medium text-slate-300 mb-1 block">
+              {t('proxy_command_label')}
+            </label>
+            <input
+              type="text"
+              value={proxyCommand}
+              onChange={(e) => onProxyCommandChange(e.target.value)}
+              placeholder={t('proxy_command_placeholder')}
+              className={`w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500 ${
+                proxyType !== 'none' ? 'opacity-60' : ''
+              }`}
+            />
+            {proxyType !== 'none' && (
+              <p className="text-[11px] text-amber-400/80 mt-1">
+                {t('ssh_proxy_overrides_command_hint')}
+              </p>
+            )}
           </div>
         </div>
       )}

@@ -181,8 +181,9 @@ pub fn spawn_sftp_ssh_cmd(
     command: &str,
     pipe_stdin: bool,
 ) -> Result<(std::process::Child, Option<PathBuf>), String> {
-    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
-    let port = sess.port.unwrap_or(22);
+    let endpoint = crate::proxy_bridge::resolve_ssh_proxy_endpoint(sess)?;
+    let host = endpoint.connect_host.as_str();
+    let port = endpoint.connect_port;
     let username = sess.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let target = match username {
         Some(u) => format!("{}@{}", u, host),
@@ -219,12 +220,16 @@ pub fn spawn_sftp_ssh_cmd(
     for a in algo_args {
         cmd.arg(a);
     }
-
-    if let Some(jump) = sess.jump_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    for extra in &endpoint.extra_ssh_args {
+        cmd.arg(extra);
+    }
+    if let Some(jump) = endpoint.effective_jump_host.as_deref() {
         cmd.args(["-J", jump]);
     }
-    if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
+    if !endpoint.uses_proxy_bridge {
+        if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
+        }
     }
     let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
     if let Some(key) = sess.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -400,8 +405,9 @@ fn resolve_sftp_binary() -> String {
 
 /// Runs a batch command via the native OpenSSH `sftp` client (supports switches with `sftp server enable`).
 fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeout_secs: u64) -> Result<String, String> {
-    let host = sess.host.as_deref().unwrap_or("127.0.0.1");
-    let port = sess.port.unwrap_or(22);
+    let endpoint = crate::proxy_bridge::resolve_ssh_proxy_endpoint(sess)?;
+    let host = endpoint.connect_host.as_str();
+    let port = endpoint.connect_port;
     let username = sess.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let target = match username {
         Some(u) => format!("{}@{}", u, host),
@@ -433,11 +439,16 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
     for a in remote::get_ssh_algorithm_args(sess.ssh_algorithms.as_deref()) {
         cmd.arg(a);
     }
-    if let Some(jump) = sess.jump_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    for extra in &endpoint.extra_ssh_args {
+        cmd.arg(extra);
+    }
+    if let Some(jump) = endpoint.effective_jump_host.as_deref() {
         cmd.args(["-J", jump]);
     }
-    if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
+    if !endpoint.uses_proxy_bridge {
+        if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
+        }
     }
     let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
     if let Some(key) = sess.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

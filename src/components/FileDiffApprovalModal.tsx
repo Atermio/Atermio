@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { Session } from '../types';
 import { useI18n } from '../utils/i18n';
+import { buildSshProxyPayload } from '../utils/sshProxy';
 
 interface DiffReadResult {
   exists: boolean;
@@ -56,6 +57,8 @@ function buildRemoteSessionPayload(session?: Session | null) {
     password: session.password || null,
     key_path: session.keyPath || null,
     jump_host: session.jumpHost || null,
+    proxy_command: session.proxyCommand || null,
+    ...buildSshProxyPayload(session),
     ssh_algorithms: session.sshAlgorithms || null,
   };
 }

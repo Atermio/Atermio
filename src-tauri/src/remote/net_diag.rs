@@ -101,16 +101,49 @@ pub fn check_host_port_reachable(
     port: u16,
     timeout_ms: Option<u64>,
     jump_host: Option<&str>,
+    proxy_type: Option<&str>,
+    proxy_host: Option<&str>,
+    proxy_port: Option<u16>,
+    proxy_command: Option<&str>,
     language: Option<&str>,
 ) -> Result<bool, String> {
     let is_zh = language.map(|l| l.starts_with("zh")).unwrap_or(false);
-    let target_host = if let Some(jh) = jump_host.filter(|s| !s.trim().is_empty()) {
-        let jh_clean = jh.trim();
-        if let Some((h, p)) = jh_clean.split_once(':') {
-            (h.to_string(), p.parse::<u16>().unwrap_or(22))
+
+    let normalized_proxy_type = proxy_type
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let active_proxy_host = proxy_host.map(str::trim).filter(|s| !s.is_empty());
+
+    let target_host = if matches!(
+        normalized_proxy_type.as_str(),
+        "socks5" | "socks5h" | "http" | "https" | "http-connect"
+    ) {
+        if let Some(ph) = active_proxy_host {
+            let default_port = if normalized_proxy_type.starts_with("socks5") {
+                1080
+            } else {
+                8080
+            };
+            (ph.to_string(), proxy_port.filter(|&p| p > 0).unwrap_or(default_port))
         } else {
-            (jh_clean.to_string(), 22)
+            return Err(if is_zh {
+                "已启用代理模式，但未填写代理服务器地址".to_string()
+            } else {
+                "Proxy is enabled, but no proxy host is configured".to_string()
+            });
         }
+    } else if proxy_command
+        .map(str::trim)
+        .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
+        .is_some()
+        && jump_host.map(str::trim).filter(|s| !s.is_empty()).is_none()
+    {
+        // Custom ProxyCommand handles transport externally; skip direct TCP probe to target host
+        return Ok(true);
+    } else if let Some(jh) = jump_host.filter(|s| !s.trim().is_empty()) {
+        let (_, hop_host, hop_port, _) = crate::proxy_bridge::parse_jump_first_hop(jh);
+        (hop_host, hop_port)
     } else {
         (host.to_string(), port)
     };

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Session } from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '../utils/i18n';
+import { buildSshProxyPayload } from '../utils/sshProxy';
 import { useTheme } from '../utils/theme';
 import {
   Cpu,
@@ -305,6 +306,8 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         password: effectivePass || null,
         key_path: curSession.keyPath || null,
         jump_host: curSession.jumpHost || null,
+        proxy_command: curSession.proxyCommand || null,
+        ...buildSshProxyPayload(curSession),
         serial_port: null,
         baud_rate: null,
         data_bits: null,

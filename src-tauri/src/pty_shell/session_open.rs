@@ -211,7 +211,7 @@ impl UnifiedPtyManager {
         let r = rows.max(12);
         let nonce = format!("{:x}", uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF);
 
-        let (program, args, envs, cleanup) = build_unified_ssh_args_and_envs(&app, &sess_cfg);
+        let (program, args, envs, cleanup) = build_unified_ssh_args_and_envs(&app, &sess_cfg)?;
         let sess = self.spawn_unified_pty(
             app.clone(),
             session_id.clone(),

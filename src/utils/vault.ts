@@ -193,6 +193,9 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
             if (typeof s.jumpHostPassword === 'string' && s.jumpHostPassword.startsWith('enc:v1:')) {
               legacyVals.push(s.jumpHostPassword);
             }
+            if (typeof s.proxyPassword === 'string' && s.proxyPassword.startsWith('enc:v1:')) {
+              legacyVals.push(s.proxyPassword);
+            }
           }
           if (legacyVals.length > 0) {
             const plains = await invoke<string[]>('vault_decrypt_batch', { values: legacyVals });
@@ -211,10 +214,12 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
                 const s = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
                 const pwd = typeof s.password === 'string' ? s.password : undefined;
                 const jumpPwd = typeof s.jumpHostPassword === 'string' ? s.jumpHostPassword : undefined;
+                const proxyPwd = typeof s.proxyPassword === 'string' ? s.proxyPassword : undefined;
                 return {
                   ...s,
                   password: (pwd && upgradeMap.get(pwd)) || s.password,
                   jumpHostPassword: (jumpPwd && upgradeMap.get(jumpPwd)) || s.jumpHostPassword,
+                  proxyPassword: (proxyPwd && upgradeMap.get(proxyPwd)) || s.proxyPassword,
                 };
               });
               localStorage.setItem('aiterminal_saved_sessions', JSON.stringify(upgraded));

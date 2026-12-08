@@ -1649,9 +1649,24 @@ export const zhCN = {
 
   // SSH 高级扩展字段
   remote_command_label: '连接后远程命令 (RemoteCommand)',
-  remote_command_placeholder: '例如: tmux new-session -A -s main（留空则进入默认登录 Shell）',
+  remote_command_placeholder: '例如: cd /opt/app && ls -la、sudo -i 或 tmux new-session -A -s main',
+  remote_command_hint: 'SSH 连接成功后自动执行（支持 Agent/Shell 与原生终端模式；留空则保持默认登录 Shell）。',
   proxy_command_label: '代理命令 (ProxyCommand)',
   proxy_command_placeholder: '例如: ssh -W %h:%p bastion（与 ProxyJump 二选一）',
+  ssh_proxy_section: '前置代理服务器 (SOCKS5 / HTTP)',
+  ssh_proxy_type_none: '直连',
+  ssh_proxy_type_socks5: 'SOCKS5',
+  ssh_proxy_type_http: 'HTTP',
+  ssh_proxy_host: '代理地址',
+  ssh_proxy_host_placeholder: '例如: 127.0.0.1 或 proxy.corp.local',
+  ssh_proxy_port: '代理端口',
+  ssh_proxy_user: '代理用户名',
+  ssh_proxy_password: '代理密码',
+  ssh_proxy_optional_placeholder: '选填',
+  ssh_proxy_hint_active: '内置纯 Rust 代理桥接（无需 nc/connect.exe，支持远端域名解析 socks5h、SFTP 及与跳板机串联）。如需将 SSH 作为动态 SOCKS5 出口（-D），请在「工具箱 → 端口转发与隧道」中开启。',
+  ssh_proxy_hint_idle: '支持直接通过 SOCKS5 / HTTP 代理连接 SSH 主机（跨平台零外部依赖）。如需开启 SSH 动态 SOCKS5 转发（-D），请前往「工具箱 → 端口转发与隧道」。',
+  ssh_proxy_host_required: '请填写代理服务器地址。',
+  ssh_proxy_overrides_command_hint: '当前已启用内置 SOCKS5/HTTP 代理，将优先于自定义 ProxyCommand 生效。',
 
   // 云存储与多端同步
   cloud_modal_title: '云存储与多端同步中心',

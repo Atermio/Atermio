@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { buildSshProxyPayload } from '../utils/sshProxy';
 import { useTauriEvent } from '../hooks/useTauriEvent';
 import {
   Bot,
@@ -151,6 +152,8 @@ function buildRemoteSessionPayload(session?: Session | null) {
     password: session.password || null,
     key_path: session.keyPath || null,
     jump_host: session.jumpHost || null,
+    proxy_command: session.proxyCommand || null,
+    ...buildSshProxyPayload(session),
     ssh_algorithms: session.sshAlgorithms || null,
     encoding: session.encoding || null,
     serial_port: session.serialPort || null,

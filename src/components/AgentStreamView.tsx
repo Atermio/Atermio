@@ -36,6 +36,7 @@ import { setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills
 import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
 import { useI18n, type I18nKey } from '../utils/i18n';
+import { buildSshProxyPayload } from '../utils/sshProxy';
 import {
   utf8ToBase64,
   cleanSubshellVtLines,
@@ -257,6 +258,27 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const unifiedAltScreenRef = useRef<boolean>(false);
   unifiedAltScreenRef.current = unifiedAltScreen.active;
   const lastCanvasEpochRef = useRef<number>(0);
+  const postConnectCmdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const postConnectSeqRef = useRef<number>(0);
+  const executeCommandRef = useRef<
+    (command: string, goal: string, isAiTriggered?: boolean) => Promise<void>
+  >(async () => {});
+  const schedulePostConnectRemoteCommand = useCallback((rawCmd?: string | null) => {
+    const trimmed = (rawCmd || '').trim();
+    if (!trimmed || trimmed.toLowerCase() === 'none') return;
+    postConnectSeqRef.current += 1;
+    const seq = postConnectSeqRef.current;
+    if (postConnectCmdTimerRef.current) {
+      clearTimeout(postConnectCmdTimerRef.current);
+    }
+    postConnectCmdTimerRef.current = setTimeout(() => {
+      postConnectCmdTimerRef.current = null;
+      if (postConnectSeqRef.current !== seq) return;
+      // Avoid injecting remoteCommand into an active bastion interactive login menu canvas
+      if (unifiedAltScreenRef.current) return;
+      void executeCommandRef.current(trimmed, trimmed, false);
+    }, 90);
+  }, []);
   // Smart REPL Blocks session (mysql / psql / sqlplus / redis-cli / python ...) layered on the running launcher
   const [replSession, setReplSession] = useState<{
     dialect: string;
@@ -638,6 +660,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         port,
         timeoutMs: 3000,
         jumpHost: curSess.jumpHost || null,
+        proxyType: curSess.proxyType && curSess.proxyType !== 'none' ? curSess.proxyType : null,
+        proxyHost: curSess.proxyHost?.trim() || null,
+        proxyPort: curSess.proxyPort || null,
+        proxyCommand: curSess.proxyCommand?.trim() || null,
         language: curLang,
       })
         .then((reachable) => {
@@ -741,6 +767,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     return () => {
       localCancelled = true;
+      postConnectSeqRef.current += 1;
+      if (postConnectCmdTimerRef.current) {
+        clearTimeout(postConnectCmdTimerRef.current);
+        postConnectCmdTimerRef.current = null;
+      }
       invoke('unified_pty_close', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
       setUnifiedActive(false);
       setUnifiedAltScreen({ active: false });
@@ -1904,6 +1935,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       ssh_algorithms: session.sshAlgorithms || 'legacy',
       encoding: session.encoding || null,
       proxy_command: session.proxyCommand || null,
+      ...buildSshProxyPayload(session),
+      remote_command: session.remoteCommand || null,
       managed_key_id: session.managedKeyId || null,
       totp_entry_id: session.totpEntryId || null,
       x11_forwarding: Boolean(session.x11Forwarding),
@@ -2041,6 +2074,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         encoding: session.encoding || null,
         device_type: isSwitch ? 'switch' : null,
         proxy_command: session.proxyCommand || null,
+        ...buildSshProxyPayload(session),
+        remote_command: session.remoteCommand || null,
         managed_key_id: session.managedKeyId || null,
         totp_entry_id: session.totpEntryId || null,
       x11_forwarding: Boolean(session.x11Forwarding),
@@ -2163,6 +2198,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
 
         setBlocks((prev) => [...prev, ...bannerBlocks]);
+        schedulePostConnectRemoteCommand(session.remoteCommand);
       } else if (session.type === 'telnet') {
         await handleConnectTelnetSession(userToUse, passToUse);
         return;
@@ -2354,6 +2390,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           port,
           timeoutMs: 3000,
           jumpHost: session.jumpHost || null,
+          proxyType: session.proxyType && session.proxyType !== 'none' ? session.proxyType : null,
+          proxyHost: session.proxyHost?.trim() || null,
+          proxyPort: session.proxyPort || null,
+          proxyCommand: session.proxyCommand?.trim() || null,
           language: lang,
         });
       }
@@ -2414,6 +2454,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         encoding: session.encoding || null,
         device_type: isSwitch ? 'switch' : null,
         proxy_command: session.proxyCommand || null,
+        ...buildSshProxyPayload(session),
+        remote_command: session.remoteCommand || null,
         managed_key_id: session.managedKeyId || null,
         totp_entry_id: session.totpEntryId || null,
       x11_forwarding: Boolean(session.x11Forwarding),
@@ -2534,7 +2576,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setBlocks((prev) => [...prev, ...bannerBlocks]);
         scrollToBottom(true);
         inputRef.current?.focus({ preventScroll: true });
-    setIsInputFocused(true);
+        setIsInputFocused(true);
+        schedulePostConnectRemoteCommand(session.remoteCommand);
       } else {
         await connectWithCredentials(effectiveUser, effectivePass);
       }
@@ -3024,6 +3067,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       ssh_algorithms: session.sshAlgorithms || 'legacy',
       encoding: session.encoding || null,
       proxy_command: session.proxyCommand || null,
+      ...buildSshProxyPayload(session),
+      remote_command: session.remoteCommand || null,
       managed_key_id: session.managedKeyId || null,
       totp_entry_id: session.totpEntryId || null,
       x11_forwarding: Boolean(session.x11Forwarding),
@@ -3221,6 +3266,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       ssh_algorithms: session.sshAlgorithms || 'legacy',
       encoding: session.encoding || null,
       proxy_command: session.proxyCommand || null,
+      ...buildSshProxyPayload(session),
+      remote_command: session.remoteCommand || null,
       managed_key_id: session.managedKeyId || null,
       totp_entry_id: session.totpEntryId || null,
       x11_forwarding: Boolean(session.x11Forwarding),
@@ -3898,6 +3945,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       });
     }
   };
+  executeCommandRef.current = executeCommand;
 
   // Submit input (supports custom text and force AI trigger)
   const handleSubmit = async (overrideText?: string, forceAi?: boolean) => {
@@ -5157,6 +5205,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 password: runtimePassword || session.password || null,
                 key_path: session.keyPath || null,
                 jump_host: session.jumpHost || null,
+                proxy_command: session.proxyCommand || null,
+                ...buildSshProxyPayload(session),
+                remote_command: session.remoteCommand || null,
                 serial_port: session.serialPort || null,
                 baud_rate: session.baudRate || null,
                 data_bits: session.dataBits || null,

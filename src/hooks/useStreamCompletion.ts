@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { Session, StreamBlock, TabCompletionResult } from '../types';
 import { cleanPagerLine, isPagerMarker } from '../utils/terminalColorizer';
 import { formatTerminalColumns } from '../utils/streamExecutionHelpers';
+import { buildSshProxyPayload } from '../utils/sshProxy';
 
 export interface UseStreamCompletionOptions {
   session: Session;
@@ -159,6 +160,8 @@ export function useStreamCompletion(opts: UseStreamCompletionOptions) {
             password: effectivePass || null,
             key_path: session.keyPath || null,
             jump_host: session.jumpHost || null,
+            proxy_command: session.proxyCommand || null,
+            ...buildSshProxyPayload(session),
             serial_port: session.serialPort || null,
             baud_rate: session.baudRate || null,
             data_bits: session.dataBits || null,

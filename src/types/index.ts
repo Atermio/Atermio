@@ -1,5 +1,6 @@
 export type SessionType = 'local' | 'ssh' | 'telnet' | 'serial' | 'rdp' | 'vnc' | 'spice' | 'x11';
 export type SessionEncoding = 'auto' | 'utf-8' | 'gb18030' | 'big5' | 'shift_jis' | 'euc-kr';
+export type SshProxyType = 'none' | 'socks5' | 'http';
 
 export interface SessionGroup {
   id: string;
@@ -41,7 +42,12 @@ export interface Session {
   jumpHostAuthType?: 'password' | 'key'; // Independent SSH tunnel auth mode for RDP / VNC / SPICE
   jumpHostPassword?: string; // Independent SSH tunnel password (encrypted at rest in sessionStorage)
   proxyCommand?: string; // OpenSSH ProxyCommand
-  remoteCommand?: string; // OpenSSH RemoteCommand executed on interactive connect
+  proxyType?: SshProxyType; // Built-in SOCKS5 / HTTP CONNECT upstream proxy for SSH
+  proxyHost?: string;
+  proxyPort?: number;
+  proxyUser?: string;
+  proxyPassword?: string; // Encrypted at rest via Vault in sessionStorage
+  remoteCommand?: string; // Post-connect command executed automatically after SSH establishes
   tags?: string[];
   sshConfigAlias?: string; // Source ~/.ssh/config alias when managed by SSH config sync
   sshConfigManaged?: boolean;
@@ -194,6 +200,11 @@ export interface RemoteSessionPayload {
   totp_entry_id?: string | null;
   jump_host?: string | null;
   proxy_command?: string | null;
+  proxy_type?: string | null;
+  proxy_host?: string | null;
+  proxy_port?: number | null;
+  proxy_user?: string | null;
+  proxy_password?: string | null;
   remote_command?: string | null;
   serial_port?: string | null;
   baud_rate?: number | null;

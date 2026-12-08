@@ -1647,9 +1647,24 @@ export const enUS: Record<I18nKey, string> = {
 
   // SSH Advanced Fields
   remote_command_label: 'Remote Command (RemoteCommand)',
-  remote_command_placeholder: 'e.g. tmux new-session -A -s main (leave empty for default login shell)',
+  remote_command_placeholder: 'e.g. cd /opt/app && ls -la, sudo -i, or tmux new-session -A -s main',
+  remote_command_hint: 'Runs automatically right after SSH connects (works in Agent/Shell and Native modes; leave empty for default login shell).',
   proxy_command_label: 'Proxy Command (ProxyCommand)',
   proxy_command_placeholder: 'e.g. ssh -W %h:%p bastion (alternative to ProxyJump)',
+  ssh_proxy_section: 'Upstream Proxy (SOCKS5 / HTTP)',
+  ssh_proxy_type_none: 'Direct',
+  ssh_proxy_type_socks5: 'SOCKS5',
+  ssh_proxy_type_http: 'HTTP',
+  ssh_proxy_host: 'Proxy Host',
+  ssh_proxy_host_placeholder: 'e.g. 127.0.0.1 or proxy.corp.local',
+  ssh_proxy_port: 'Proxy Port',
+  ssh_proxy_user: 'Proxy Username',
+  ssh_proxy_password: 'Proxy Password',
+  ssh_proxy_optional_placeholder: 'Optional',
+  ssh_proxy_hint_active: 'Built-in zero-dependency bridge (supports remote DNS socks5h, SFTP, and chaining with JumpHost). Need outbound SSH -D SOCKS5 forwarding? Open Toolbox → Port Forwarding.',
+  ssh_proxy_hint_idle: 'Connect to SSH hosts through a SOCKS5 or HTTP proxy without needing nc/connect.exe. For outbound dynamic SOCKS5 (-D), use Toolbox → Port Forwarding.',
+  ssh_proxy_host_required: 'Please enter the proxy server host address.',
+  ssh_proxy_overrides_command_hint: 'Built-in SOCKS5/HTTP proxy is active and takes precedence over custom ProxyCommand.',
 
   // Cloud Storage & Sync
   cloud_modal_title: 'Cloud Storage & Multi-Device Sync',

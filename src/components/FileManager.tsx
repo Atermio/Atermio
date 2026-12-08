@@ -43,6 +43,7 @@ import {
 import { openPath } from '@tauri-apps/plugin-opener';
 import { startDrag } from '@crabnebula/tauri-plugin-drag';
 import { useI18n } from '../utils/i18n';
+import { buildSshProxyPayload } from '../utils/sshProxy';
 import { useTheme } from '../utils/theme';
 import { Session } from '../types';
 import { RemoteFileInfo, RemoteDirectoryResult, FtpConfig, TransferTask } from '../types/fileManager';
@@ -822,6 +823,8 @@ export const FileManager: React.FC<FileManagerProps> = ({
           password: effectiveOverride.password || null,
           key_path: effectiveOverride.keyPath.trim() || null,
           jump_host: session?.jumpHost || null,
+          proxy_command: session?.proxyCommand || null,
+          ...buildSshProxyPayload(session),
           ssh_algorithms: session?.sshAlgorithms || 'legacy',
         };
       }
@@ -838,6 +841,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         jump_host: session.jumpHost || null,
         ssh_algorithms: session.sshAlgorithms || 'legacy',
         proxy_command: session.proxyCommand || null,
+        ...buildSshProxyPayload(session),
         managed_key_id: session.managedKeyId || null,
         totp_entry_id: session.totpEntryId || null,
       };

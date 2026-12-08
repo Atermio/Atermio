@@ -267,6 +267,7 @@ export function getSavedSessions(): SavedSession[] {
       ...s,
       password: s.password ? decryptSecret(s.password) : undefined,
       jumpHostPassword: s.jumpHostPassword ? decryptSecret(s.jumpHostPassword) : undefined,
+      proxyPassword: s.proxyPassword ? decryptSecret(s.proxyPassword) : undefined,
     }));
   }
   saveAllSessions(DEFAULT_SAVED_SESSIONS);
@@ -294,10 +295,16 @@ export function saveAllSessions(sessions: SavedSession[]): void {
         : prevRaw?.jumpHostPassword && prevRaw.jumpHostPassword.startsWith(ENC_V2_PREFIX)
         ? prevRaw.jumpHostPassword
         : undefined;
+      const nextProxyPwd = s.proxyPassword
+        ? encryptSecret(s.proxyPassword)
+        : prevRaw?.proxyPassword && prevRaw.proxyPassword.startsWith(ENC_V2_PREFIX)
+        ? prevRaw.proxyPassword
+        : undefined;
       return {
         ...s,
         password: nextPwd,
         jumpHostPassword: nextJumpPwd,
+        proxyPassword: nextProxyPwd,
       };
     });
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(secured));
@@ -319,6 +326,7 @@ export function addSavedSession(session: Omit<SavedSession, 'id' | 'savedAt'>): 
     ...newSession,
     password: newSession.password ? encryptSecret(newSession.password) : undefined,
     jumpHostPassword: newSession.jumpHostPassword ? encryptSecret(newSession.jumpHostPassword) : undefined,
+    proxyPassword: newSession.proxyPassword ? encryptSecret(newSession.proxyPassword) : undefined,
   };
   try {
     localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify([...base, securedNew]));
@@ -344,10 +352,16 @@ export function updateSavedSession(session: SavedSession): void {
       : !isVaultHydrated() && prevRaw.jumpHostPassword?.startsWith(ENC_V2_PREFIX)
       ? prevRaw.jumpHostPassword
       : undefined;
+    const nextProxyPwd = session.proxyPassword
+      ? encryptSecret(session.proxyPassword)
+      : !isVaultHydrated() && prevRaw.proxyPassword?.startsWith(ENC_V2_PREFIX)
+      ? prevRaw.proxyPassword
+      : undefined;
     rawSessions[idx] = {
       ...session,
       password: nextPwd,
       jumpHostPassword: nextJumpPwd,
+      proxyPassword: nextProxyPwd,
       savedAt: Date.now(),
     };
     try {
