@@ -18,6 +18,12 @@ import {
   decodeSpiceGlzToWeb,
   parseSpiceGlzHeader,
 } from '../spiceGlzDecoder';
+import {
+  decodeSpiceCursorToRgba,
+  encodeRgbaToPngBytes,
+  encodeSpiceCursorToCss,
+  readUint64CacheKey,
+} from '../spiceCursor';
 
 class MockWebSocket {
   static OPEN = 1;
@@ -1188,6 +1194,312 @@ describe('spiceClient helpers & EmbeddedSpiceSession', () => {
       expect(putImageDataSpy).toHaveBeenCalledTimes(1);
       expect(session.getDiagnostics().framesGlz).toBe(1);
       expect(session.getDiagnostics().avgGlzKb).toBeGreaterThan(0);
+    } finally {
+      session.stop();
+    }
+  });
+
+  it('decodes ALPHA (BGRA->RGBA + premultiplied + QXL 64x64 tight crop), MONO, COLOR32, COLOR24, COLOR16, and COLOR4 cursors into RFC-valid PNG data URLs', async () => {
+    // 1. QXL 64x64 padded ALPHA cursor with visible 3x2 glyph at (10..12, 5..6) and hotspot (11, 5)
+    const alpha64 = new Uint8Array(64 * 64 * 4);
+    const putBgra = (x: number, y: number, b: number, g: number, r: number, a: number) => {
+      const off = (y * 64 + x) * 4;
+      alpha64[off] = b;
+      alpha64[off + 1] = g;
+      alpha64[off + 2] = r;
+      alpha64[off + 3] = a;
+    };
+    // Premultiplied red (R=128, G=0, B=0, A=128 -> unpremultiplies to R=255, G=0, B=0, A=128)
+    putBgra(10, 5, 0, 0, 128, 128);
+    // Opaque blue (BGRA = 255, 0, 0, 255 -> RGBA = 0, 0, 255, 255)
+    putBgra(12, 6, 255, 0, 0, 255);
+
+    const decodedAlpha = decodeSpiceCursorToRgba({
+      flags: 0,
+      header: {
+        unique: 42,
+        type: Constants.SPICE_CURSOR_TYPE_ALPHA,
+        width: 64,
+        height: 64,
+        hot_spot_x: 11,
+        hot_spot_y: 5,
+      },
+      data: alpha64.buffer,
+    });
+    expect(decodedAlpha).not.toBeNull();
+    expect(decodedAlpha!.isBlank).toBe(false);
+    expect(decodedAlpha!.width).toBe(3);
+    expect(decodedAlpha!.height).toBe(2);
+    expect(decodedAlpha!.hotX).toBe(1);
+    expect(decodedAlpha!.hotY).toBe(0);
+    // Top-left (10, 5) -> unpremultiplied red (255, 0, 0, 128)
+    expect(Array.from(decodedAlpha!.rgba.slice(0, 4))).toEqual([255, 0, 0, 128]);
+    // Bottom-right (12, 6) -> opaque blue (0, 0, 255, 255)
+    expect(Array.from(decodedAlpha!.rgba.slice(5 * 4, 6 * 4))).toEqual([0, 0, 255, 255]);
+
+    // Verify RFC 2083 / RFC 1951 PNG output via standard zlib DecompressionStream('deflate')
+    const pngBytes = encodeRgbaToPngBytes(decodedAlpha!.width, decodedAlpha!.height, decodedAlpha!.rgba);
+    expect(Array.from(pngBytes.slice(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const pngDv = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
+    // IHDR chunk width/height
+    expect(pngDv.getUint32(16, false)).toBe(3);
+    expect(pngDv.getUint32(20, false)).toBe(2);
+    // IDAT chunk starts at offset 8 + 25 = 33
+    const idatLen = pngDv.getUint32(33, false);
+    expect(String.fromCharCode(...pngBytes.slice(37, 41))).toBe('IDAT');
+    const idatPayload = pngBytes.slice(41, 41 + idatLen);
+    // Verify valid final stored DEFLATE header (0x01) + little-endian LEN/NLEN
+    expect(idatPayload[0]).toBe(0x78);
+    expect(idatPayload[1]).toBe(0x01);
+    expect(idatPayload[2]).toBe(0x01);
+    if (typeof DecompressionStream === 'function') {
+      const ds = new DecompressionStream('deflate');
+      const writer = ds.writable.getWriter();
+      writer.write(idatPayload);
+      writer.close();
+      const inflated = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+      // 2 rows * (1 filter byte + 3*4 RGBA bytes) = 26 bytes
+      expect(inflated.length).toBe(26);
+      expect(inflated[0]).toBe(0); // row 0 filter None
+      expect(Array.from(inflated.slice(1, 5))).toEqual([255, 0, 0, 128]);
+      expect(inflated[13]).toBe(0); // row 1 filter None
+      expect(Array.from(inflated.slice(22, 26))).toEqual([0, 0, 255, 255]);
+    }
+
+    const css = encodeSpiceCursorToCss({
+      flags: 0,
+      header: {
+        unique: 42,
+        type: Constants.SPICE_CURSOR_TYPE_ALPHA,
+        width: 64,
+        height: 64,
+        hot_spot_x: 11,
+        hot_spot_y: 5,
+      },
+      data: alpha64.buffer,
+    });
+    expect(css).toMatch(/^url\("data:image\/png;base64,[A-Za-z0-9+/=]+"\) 1 0, default$/);
+
+    // 2. Defensive BGRX recovery: ALPHA cursor with non-zero RGB but zero alpha must stay visible
+    const bgrxMistagged = new Uint8Array([0, 255, 0, 0]);
+    const recovered = decodeSpiceCursorToRgba({
+      flags: 0,
+      header: { unique: 43, type: Constants.SPICE_CURSOR_TYPE_ALPHA, width: 1, height: 1, hot_spot_x: 0, hot_spot_y: 0 },
+      data: bgrxMistagged.buffer,
+    });
+    expect(recovered!.isBlank).toBe(false);
+    expect(Array.from(recovered!.rgba)).toEqual([0, 255, 0, 255]);
+
+    // 3. SPICE_CURSOR_TYPE_MONO (4x1):
+    // pixel 0: AND=0, XOR=0 (black); pixel 1: AND=0, XOR=1 (white);
+    // pixel 2: AND=1, XOR=1 (XOR black); pixel 3: AND=1, XOR=0 (adjacent transparent -> white edge highlight)
+    const monoBuf = new Uint8Array([0b00110000, 0b01100000]);
+    const decodedMono = decodeSpiceCursorToRgba({
+      flags: 0,
+      header: { unique: 44, type: Constants.SPICE_CURSOR_TYPE_MONO, width: 4, height: 1, hot_spot_x: 0, hot_spot_y: 0 },
+      data: monoBuf.buffer,
+    });
+    expect(decodedMono!.width).toBe(4);
+    expect(Array.from(decodedMono!.rgba)).toEqual([
+      0, 0, 0, 255,
+      255, 255, 255, 255,
+      0, 0, 0, 255,
+      255, 255, 255, 255,
+    ]);
+
+    // 4. SPICE_CURSOR_TYPE_COLOR32 (2x1): pixel 0 opaque green (mask=0), pixel 1 transparent (mask=1)
+    const col32 = new Uint8Array([0, 200, 10, 0, 0, 0, 0, 0, 0b01000000]);
+    const decodedCol32 = decodeSpiceCursorToRgba({
+      flags: 0,
+      header: { unique: 45, type: Constants.SPICE_CURSOR_TYPE_COLOR32, width: 2, height: 1, hot_spot_x: 0, hot_spot_y: 0 },
+      data: col32.buffer,
+    });
+    expect(decodedCol32!.width).toBe(1);
+    expect(Array.from(decodedCol32!.rgba)).toEqual([10, 200, 0, 255]);
+
+    // 5. SPICE_CURSOR_TYPE_COLOR16 (1x1 pure red RGB555=0x7c00, mask=0)
+    const col16 = new Uint8Array([0x00, 0x7c, 0x00]);
+    const decodedCol16 = decodeSpiceCursorToRgba({
+      flags: 0,
+      header: { unique: 46, type: Constants.SPICE_CURSOR_TYPE_COLOR16, width: 1, height: 1, hot_spot_x: 0, hot_spot_y: 0 },
+      data: col16.buffer,
+    });
+    expect(Array.from(decodedCol16!.rgba)).toEqual([255, 0, 0, 255]);
+
+    // 6. SPICE_CURSOR_TYPE_COLOR4 (2x1 with 16-entry BGRX palette + mask)
+    const col4 = new Uint8Array(1 + 64 + 1);
+    col4[0] = 0x10; // pixel 0 = idx 1, pixel 1 = idx 0
+    const col4Dv = new DataView(col4.buffer);
+    col4Dv.setUint32(1 + 1 * 4, 0x00112233, true); // idx 1: R=0x11, G=0x22, B=0x33
+    col4[65] = 0b01000000; // pixel 0 visible, pixel 1 masked transparent
+    const decodedCol4 = decodeSpiceCursorToRgba({
+      flags: 0,
+      header: { unique: 47, type: Constants.SPICE_CURSOR_TYPE_COLOR4, width: 2, height: 1, hot_spot_x: 0, hot_spot_y: 0 },
+      data: col4.buffer,
+    });
+    expect(decodedCol4!.width).toBe(1);
+    expect(Array.from(decodedCol4!.rgba)).toEqual([0x11, 0x22, 0x33, 255]);
+
+    // 7. Lossless 64-bit cache key avoids JS 53-bit number collisions
+    const idBufA = new ArrayBuffer(8);
+    new DataView(idBufA).setUint32(0, 1, true);
+    new DataView(idBufA).setUint32(4, 0xffff8880, true);
+    const idBufB = new ArrayBuffer(8);
+    new DataView(idBufB).setUint32(0, 2, true);
+    new DataView(idBufB).setUint32(4, 0xffff8880, true);
+    expect(readUint64CacheKey(idBufA, 0)).not.toBe(readUint64CacheKey(idBufB, 0));
+  });
+
+  it('handles full SPICE cursor state machine (INIT cache, HIDE->MOVE unhide, HIDE->SET same unique, client-mode visible=0 shape, INVAL_ONE/ALL/RESET, View-Only sync)', () => {
+    const screen = document.createElement('div');
+    screen.id = 'spice-screen-cursor-fsm';
+    document.body.append(screen);
+
+    let viewOnlyFlag = false;
+    const session = new EmbeddedSpiceSession({
+      wsUrl: 'ws://127.0.0.1:40014',
+      screenId: screen.id,
+      password: '',
+      isViewOnly: () => viewOnlyFlag,
+    });
+
+    const buildAlphaCursorSet = (
+      idLo: number,
+      idHi: number,
+      flags: number,
+      visible: number,
+      rgbaColor?: [number, number, number, number]
+    ): ArrayBuffer => {
+      const hasData = rgbaColor !== undefined && (flags & Constants.SPICE_CURSOR_FLAGS_FROM_CACHE) === 0;
+      const buf = new ArrayBuffer(7 + 17 + (hasData ? 4 : 0));
+      const dv = new DataView(buf);
+      dv.setUint16(0, 10, true); // x
+      dv.setUint16(2, 20, true); // y
+      dv.setUint8(4, visible);
+      dv.setUint16(5, flags, true);
+      dv.setUint32(7, idLo, true);
+      dv.setUint32(11, idHi, true);
+      dv.setUint8(15, Constants.SPICE_CURSOR_TYPE_ALPHA);
+      dv.setUint16(16, 1, true); // width
+      dv.setUint16(18, 1, true); // height
+      dv.setUint16(20, 0, true); // hot_spot_x
+      dv.setUint16(22, 0, true); // hot_spot_y
+      if (hasData && rgbaColor) {
+        // SPICE wire order is BGRA
+        dv.setUint8(24, rgbaColor[2]);
+        dv.setUint8(25, rgbaColor[1]);
+        dv.setUint8(26, rgbaColor[0]);
+        dv.setUint8(27, rgbaColor[3]);
+      }
+      return buf;
+    };
+
+    try {
+      const conn = (session as unknown as { conn: Record<string, unknown> }).conn as {
+        mouse_mode?: number;
+        process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+        cursor?: {
+          process_channel_message: (msg: { type: number; data: ArrayBuffer }) => boolean;
+        };
+      };
+
+      // Register Cursor channel and switch to CLIENT mouse mode
+      const chanBuf = new ArrayBuffer(6);
+      const cdv = new DataView(chanBuf);
+      cdv.setUint32(0, 1, true);
+      cdv.setUint8(4, Constants.SPICE_CHANNEL_CURSOR);
+      cdv.setUint8(5, 0);
+      conn.process_channel_message({ type: Constants.SPICE_MSG_MAIN_CHANNELS_LIST, data: chanBuf });
+      conn.mouse_mode = Constants.SPICE_MOUSE_MODE_CLIENT;
+
+      // 1. SPICE_MSG_CURSOR_INIT caches and applies the initial left_ptr cursor (64-bit ID > 2^53)
+      const initBuf = new ArrayBuffer(11 + 17 + 4);
+      const idv = new DataView(initBuf);
+      idv.setUint16(0, 0, true); // x
+      idv.setUint16(2, 0, true); // y
+      idv.setUint16(4, 0, true); // trail_length
+      idv.setUint16(6, 0, true); // trail_frequency
+      idv.setUint8(8, 1); // visible
+      idv.setUint16(9, Constants.SPICE_CURSOR_FLAGS_CACHE_ME, true);
+      idv.setUint32(11, 1, true); // unique lo
+      idv.setUint32(15, 0xffff8880, true); // unique hi
+      idv.setUint8(19, Constants.SPICE_CURSOR_TYPE_ALPHA);
+      idv.setUint16(20, 1, true);
+      idv.setUint16(22, 1, true);
+      idv.setUint16(24, 0, true);
+      idv.setUint16(26, 0, true);
+      idv.setUint8(28, 255); // B
+      idv.setUint8(29, 255); // G
+      idv.setUint8(30, 255); // R
+      idv.setUint8(31, 255); // A
+
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_INIT, data: initBuf });
+      const leftPtrCss = screen.style.cursor;
+      expect(leftPtrCss).toMatch(/^url\("data:image\/png;base64,/);
+
+      // 2. SPICE_MSG_CURSOR_SET with a new hand2 cursor (even if visible=0 in CLIENT mode) caches and shows it
+      const handSet = buildAlphaCursorSet(
+        2,
+        0xffff8880,
+        Constants.SPICE_CURSOR_FLAGS_CACHE_ME,
+        0,
+        [255, 0, 0, 255]
+      );
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_SET, data: handSet });
+      const handCss = screen.style.cursor;
+      expect(handCss).toMatch(/^url\("data:image\/png;base64,/);
+      expect(handCss).not.toBe(leftPtrCss);
+
+      // 3. SPICE_MSG_CURSOR_HIDE hides cursor, then SPICE_MSG_CURSOR_MOVE (`cursor_show`) immediately restores hand2
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_HIDE, data: new ArrayBuffer(0) });
+      expect(screen.style.cursor).toBe('none');
+
+      const moveBuf = new ArrayBuffer(4);
+      new DataView(moveBuf).setUint16(0, 50, true);
+      new DataView(moveBuf).setUint16(2, 60, true);
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_MOVE, data: moveBuf });
+      expect(screen.style.cursor).toBe(handCss);
+
+      // 4. SPICE_MSG_CURSOR_HIDE followed by FROM_CACHE referencing the SAME hand2 unique ID restores it cleanly
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_HIDE, data: new ArrayBuffer(0) });
+      expect(screen.style.cursor).toBe('none');
+      const handFromCache = buildAlphaCursorSet(2, 0xffff8880, Constants.SPICE_CURSOR_FLAGS_FROM_CACHE, 1);
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_SET, data: handFromCache });
+      expect(screen.style.cursor).toBe(handCss);
+
+      // 5. FROM_CACHE referencing the initial CURSOR_INIT cursor (ID lo=1, hi=0xffff8880) hits without collision
+      const leftFromCache = buildAlphaCursorSet(1, 0xffff8880, Constants.SPICE_CURSOR_FLAGS_FROM_CACHE, 1);
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_SET, data: leftFromCache });
+      expect(screen.style.cursor).toBe(leftPtrCss);
+
+      // 6. View-Only mode forces 'default' without losing the active guest cursor when toggled back off
+      viewOnlyFlag = true;
+      session.syncCursorForViewOnly();
+      expect(screen.style.cursor).toBe('default');
+      viewOnlyFlag = false;
+      session.syncCursorForViewOnly();
+      expect(screen.style.cursor).toBe(leftPtrCss);
+
+      // 7. SPICE_MSG_CURSOR_INVAL_ONE evicts only ID lo=2 (keeping ID lo=1 cached)
+      const invalOneBuf = new ArrayBuffer(8);
+      new DataView(invalOneBuf).setUint32(0, 2, true);
+      new DataView(invalOneBuf).setUint32(4, 0xffff8880, true);
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_INVAL_ONE, data: invalOneBuf });
+
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_SET, data: handFromCache });
+      expect(screen.style.cursor).toBe('default'); // evicted -> safe 'default' fallback
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_SET, data: leftFromCache });
+      expect(screen.style.cursor).toBe(leftPtrCss); // still cached!
+
+      // 8. SPICE_MSG_CURSOR_INVAL_ALL clears remaining cache, and SPICE_MSG_CURSOR_RESET resets to 'default'
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_INVAL_ALL, data: new ArrayBuffer(0) });
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_SET, data: leftFromCache });
+      expect(screen.style.cursor).toBe('default');
+
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_HIDE, data: new ArrayBuffer(0) });
+      expect(screen.style.cursor).toBe('none');
+      conn.cursor!.process_channel_message({ type: Constants.SPICE_MSG_CURSOR_RESET, data: new ArrayBuffer(0) });
+      expect(screen.style.cursor).toBe('default');
     } finally {
       session.stop();
     }

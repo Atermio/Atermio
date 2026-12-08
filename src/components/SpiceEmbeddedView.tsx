@@ -96,6 +96,9 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   const [viewOnly, setViewOnly] = useState<boolean>(false);
   const viewOnlyRef = useRef<boolean>(false);
   viewOnlyRef.current = viewOnly;
+  useEffect(() => {
+    spiceRef.current?.syncCursorForViewOnly();
+  }, [viewOnly]);
   const [compressionMode, setCompressionMode] = useState<SpiceCompressionMode>('auto');
   const compressionModeRef = useRef<SpiceCompressionMode>('auto');
   compressionModeRef.current = compressionMode;
@@ -1074,7 +1077,6 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
                       height: `${surfaceSize.h}px`,
                       transform: `scale(${canvasScale})`,
                       transformOrigin: 'top left',
-                      cursor: viewOnly ? 'default' : undefined,
                       imageRendering: scaleMode === 'actual' ? 'pixelated' : undefined,
                       touchAction: 'none',
                     }

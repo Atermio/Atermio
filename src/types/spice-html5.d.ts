@@ -81,11 +81,24 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_MSGC_INPUTS_MOUSE_POSITION: number;
     SPICE_MSGC_INPUTS_MOUSE_PRESS: number;
     SPICE_MSGC_INPUTS_MOUSE_RELEASE: number;
+    SPICE_MSG_CURSOR_INIT: number;
+    SPICE_MSG_CURSOR_RESET: number;
     SPICE_MSG_CURSOR_SET: number;
+    SPICE_MSG_CURSOR_MOVE: number;
+    SPICE_MSG_CURSOR_HIDE: number;
+    SPICE_MSG_CURSOR_TRAIL: number;
+    SPICE_MSG_CURSOR_INVAL_ONE: number;
+    SPICE_MSG_CURSOR_INVAL_ALL: number;
     SPICE_CURSOR_FLAGS_NONE: number;
     SPICE_CURSOR_FLAGS_CACHE_ME: number;
     SPICE_CURSOR_FLAGS_FROM_CACHE: number;
     SPICE_CURSOR_TYPE_ALPHA: number;
+    SPICE_CURSOR_TYPE_MONO: number;
+    SPICE_CURSOR_TYPE_COLOR4: number;
+    SPICE_CURSOR_TYPE_COLOR8: number;
+    SPICE_CURSOR_TYPE_COLOR16: number;
+    SPICE_CURSOR_TYPE_COLOR24: number;
+    SPICE_CURSOR_TYPE_COLOR32: number;
     [key: string]: number;
   };
 }
@@ -375,7 +388,17 @@ declare module '@spice-project/spice-html5/src/spicemsg.js' {
     constructor(sc?: { buttons_state?: number }, e?: MouseEvent);
   }
 
+  export class SpiceMsgCursorInit {
+    position: SpicePoint;
+    trail_length: number;
+    trail_frequency: number;
+    visible: number;
+    cursor: import('@spice-project/spice-html5/src/spicetype.js').SpiceCursor;
+    constructor(data: ArrayBuffer);
+  }
+
   export class SpiceMsgCursorSet {
+    position: SpicePoint;
     visible: number;
     cursor: import('@spice-project/spice-html5/src/spicetype.js').SpiceCursor;
     constructor(data: ArrayBuffer);

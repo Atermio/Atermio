@@ -18,6 +18,7 @@ import type {
   SpiceLzData,
 } from '@spice-project/spice-html5/src/spicetype.js';
 import { decodeSpiceGlzToWeb, SpiceGlzDecoderWindow } from './spiceGlzDecoder';
+import { encodeSpiceCursorToCss, readUint64CacheKey } from './spiceCursor';
 import type {
   SpiceConn,
   SpiceConnOptions,
@@ -237,6 +238,10 @@ interface PatchedDisplayConnInternal extends SpiceDisplayConnType {
   __aitSetCompression?: (mode: SpiceCompressionMode) => boolean;
 }
 
+interface PatchedCursorConnInternal extends SpiceCursorConnType {
+  __aitSyncViewOnlyCursor?: () => void;
+}
+
 interface EmbeddedMainConnInternal extends SpiceMainConnType {
   __aitOpts: EmbeddedSpiceOptions;
   __aitPrimaryCanvas: HTMLCanvasElement | null;
@@ -246,6 +251,7 @@ interface EmbeddedMainConnInternal extends SpiceMainConnType {
   __aitDiag: InternalSpiceDiagnostics;
   __aitCompressionMode: SpiceCompressionMode;
   display?: PatchedDisplayConnInternal;
+  cursor?: PatchedCursorConnInternal;
 }
 
 /**
@@ -2832,19 +2838,114 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
 }
 
 /**
- * Creates a null-safe SpiceCursorConn that guards unmounted DOM nodes, honors view-only mode,
- * keeps the pointer visible when `visible !== 0` with `SPICE_CURSOR_FLAGS_NONE`, and
- * deduplicates repeated cursor IDs to avoid forced `getComputedStyle` layout reflows.
+ * Creates a standards-compliant SpiceCursorConn that replaces upstream `spice-html5`'s broken
+ * `png.js` / `SpiceSimulateCursor` pipeline and matches `spice-gtk`'s full cursor state machine:
+ * - Decodes ALPHA (BGRA -> RGBA + premultiplied alpha), MONO, COLOR32/24/16/4 via `spiceCursor.ts`
+ *   with tight transparent-border cropping and RFC-valid Base64 PNG data URLs
+ * - Handles all 8 SPICE cursor messages (`INIT`, `RESET`, `SET`, `MOVE`, `HIDE`, `TRAIL`,
+ *   `INVAL_ONE`, `INVAL_ALL`) including restoring hidden cursors on `SPICE_MSG_CURSOR_MOVE`
+ * - Uses lossless 64-bit string cache keys (`hi:lo`) and never caches `'auto'` or calls `alert()`
+ * - Keeps protocol cache state in sync while honoring View-Only mode toggles cleanly
  */
-function createPatchedCursorConn(connOpts: SpiceConnOptions): SpiceCursorConnType {
-  const cursor = Object.create(SpiceCursorConn.prototype) as SpiceCursorConnType;
+function createPatchedCursorConn(connOpts: SpiceConnOptions): PatchedCursorConnInternal {
+  const cursor = Object.create(SpiceCursorConn.prototype) as PatchedCursorConnInternal;
   const origProcess = SpiceCursorConn.prototype.process_channel_message;
-  const origSetCursor = SpiceCursorConn.prototype.set_cursor;
   const origSendMsg = SpiceCursorConn.prototype.send_msg;
   const origProcessInbound = SpiceCursorConn.prototype.process_inbound;
 
-  let lastAppliedUnique: number | null = null;
-  const cachedCursorCss = new Map<number, string>();
+  const MAX_CURSOR_CACHE_ENTRIES = 128;
+  const cachedCursorCss = new Map<string, string>();
+  let activeCursorCss = 'default';
+  let activeCursorKey: string | null = null;
+  let isHidden = false;
+  let lastAppliedCss: string | null = null;
+  let lastAppliedKey: string | null = null;
+
+  const cachePut = (key: string, css: string): void => {
+    if (cachedCursorCss.has(key)) {
+      cachedCursorCss.delete(key);
+    } else if (cachedCursorCss.size >= MAX_CURSOR_CACHE_ENTRIES) {
+      const oldestKey = cachedCursorCss.keys().next().value;
+      if (oldestKey !== undefined) {
+        cachedCursorCss.delete(oldestKey);
+      }
+    }
+    cachedCursorCss.set(key, css);
+  };
+
+  const syncDomCursor = (screen: HTMLElement, parent: EmbeddedMainConnInternal): void => {
+    if (parent.__aitOpts.isViewOnly()) {
+      if (screen.style.cursor !== 'default') {
+        screen.style.cursor = 'default';
+      }
+      lastAppliedCss = 'default';
+      lastAppliedKey = null;
+      return;
+    }
+
+    const targetCss = isHidden ? 'none' : activeCursorCss || 'default';
+    const targetKey = isHidden ? null : activeCursorKey;
+    if (
+      targetKey !== null &&
+      lastAppliedKey === targetKey &&
+      lastAppliedCss === targetCss &&
+      screen.style.cursor === targetCss
+    ) {
+      return;
+    }
+    if (screen.style.cursor !== targetCss) {
+      screen.style.cursor = targetCss;
+    }
+    lastAppliedCss = targetCss;
+    lastAppliedKey = targetKey;
+  };
+
+  const resolveCursorShape = (
+    cursorObj: SpiceCursor | undefined,
+    cacheKey: string | null
+  ): { css: string; key: string | null; hasShape: boolean } => {
+    if (!cursorObj || !cursorObj.header || (cursorObj.flags & Constants.SPICE_CURSOR_FLAGS_NONE) !== 0) {
+      return { css: 'default', key: null, hasShape: false };
+    }
+
+    const effectiveKey =
+      cacheKey ??
+      (typeof cursorObj.header.unique === 'number' && cursorObj.header.unique !== 0
+        ? String(cursorObj.header.unique)
+        : null);
+
+    if ((cursorObj.flags & Constants.SPICE_CURSOR_FLAGS_FROM_CACHE) !== 0) {
+      if (effectiveKey) {
+        const cached = cachedCursorCss.get(effectiveKey);
+        if (cached) {
+          cachePut(effectiveKey, cached);
+          return { css: cached, key: effectiveKey, hasShape: true };
+        }
+      }
+      return { css: 'default', key: null, hasShape: true };
+    }
+
+    if (!cursorObj.data || cursorObj.data.byteLength === 0) {
+      return { css: 'default', key: null, hasShape: true };
+    }
+
+    const rendered = encodeSpiceCursorToCss(cursorObj);
+    if (!rendered) {
+      return { css: 'default', key: null, hasShape: true };
+    }
+
+    if (effectiveKey) {
+      cachePut(effectiveKey, rendered);
+    }
+    return { css: rendered, key: effectiveKey, hasShape: true };
+  };
+
+  cursor.__aitSyncViewOnlyCursor = function (this: PatchedCursorConnInternal): void {
+    const parent = this.parent as EmbeddedMainConnInternal | undefined;
+    const screen = parent?.screen_id ? document.getElementById(parent.screen_id) : null;
+    if (!parent || !screen) return;
+    syncDomCursor(screen, parent);
+  };
 
   cursor.send_msg = function (this: SpiceCursorConnType, msg: unknown): void {
     if (this.state === 'closing' || !this.ws || this.ws.readyState !== WS_READY_STATE_OPEN) {
@@ -2880,44 +2981,109 @@ function createPatchedCursorConn(connOpts: SpiceConnOptions): SpiceCursorConnTyp
     if (!parent || !screen) {
       return true;
     }
-    if (parent.__aitOpts.isViewOnly()) {
-      screen.style.cursor = 'default';
-      lastAppliedUnique = null;
-      return true;
+
+    switch (msg.type) {
+      case Constants.SPICE_MSG_CURSOR_INIT: {
+        const cursorInit = new Messages.SpiceMsgCursorInit(msg.data);
+        if (
+          parent.inputs &&
+          parent.inputs.mouse_mode === Constants.SPICE_MOUSE_MODE_SERVER &&
+          cursorInit.position
+        ) {
+          parent.inputs.mousex = cursorInit.position.x;
+          parent.inputs.mousey = cursorInit.position.y;
+        }
+        cachedCursorCss.clear();
+        lastAppliedCss = null;
+        lastAppliedKey = null;
+
+        // SpiceMsgCursorInit layout: position(4) + trail_length(2) + trail_frequency(2) + visible(1) + flags(2) = 11
+        const cacheKey = readUint64CacheKey(msg.data, 11);
+        const resolved = resolveCursorShape(cursorInit.cursor, cacheKey);
+        activeCursorCss = resolved.css;
+        activeCursorKey = resolved.key;
+        isHidden = cursorInit.visible === 0;
+        syncDomCursor(screen, parent);
+        return true;
+      }
+
+      case Constants.SPICE_MSG_CURSOR_RESET: {
+        cachedCursorCss.clear();
+        activeCursorCss = 'default';
+        activeCursorKey = null;
+        isHidden = false;
+        lastAppliedCss = null;
+        lastAppliedKey = null;
+        syncDomCursor(screen, parent);
+        return true;
+      }
+
+      case Constants.SPICE_MSG_CURSOR_SET: {
+        const cursorSet = new Messages.SpiceMsgCursorSet(msg.data);
+        // SpiceMsgCursorSet layout: position(4) + visible(1) + flags(2) = 7
+        const cacheKey = readUint64CacheKey(msg.data, 7);
+        const resolved = resolveCursorShape(cursorSet.cursor, cacheKey);
+        activeCursorCss = resolved.css;
+        activeCursorKey = resolved.key;
+
+        if (!resolved.hasShape) {
+          // No cursor bitmap attached: keep visible default pointer when visible !== 0, hide when visible === 0
+          isHidden = cursorSet.visible === 0;
+        } else if (parent.mouse_mode === Constants.SPICE_MOUSE_MODE_SERVER) {
+          // In server mouse mode, honor hidden state until a subsequent SPICE_MSG_CURSOR_MOVE unhides it
+          isHidden = cursorSet.visible === 0;
+        } else {
+          // Match spice-gtk (`channel-cursor.c` + `spice-widget.c`): in client mouse mode a
+          // valid cursor shape always unhides immediately so transient visible=0 updates never hide the pointer
+          isHidden = false;
+        }
+
+        syncDomCursor(screen, parent);
+        return true;
+      }
+
+      case Constants.SPICE_MSG_CURSOR_MOVE: {
+        // Match spice-server `cursor_show = !cursor_visible` & spice-gtk `cursor_move`:
+        // SPICE_MSG_CURSOR_MOVE unhides the previously hidden cursor shape
+        if (isHidden) {
+          isHidden = false;
+          syncDomCursor(screen, parent);
+        }
+        return true;
+      }
+
+      case Constants.SPICE_MSG_CURSOR_HIDE: {
+        isHidden = true;
+        lastAppliedCss = null;
+        lastAppliedKey = null;
+        syncDomCursor(screen, parent);
+        return true;
+      }
+
+      case Constants.SPICE_MSG_CURSOR_TRAIL: {
+        return true;
+      }
+
+      case Constants.SPICE_MSG_CURSOR_INVAL_ONE: {
+        const invalKey = readUint64CacheKey(msg.data, 0);
+        if (invalKey) {
+          cachedCursorCss.delete(invalKey);
+          if (lastAppliedKey === invalKey) {
+            lastAppliedKey = null;
+          }
+        }
+        return true;
+      }
+
+      case Constants.SPICE_MSG_CURSOR_INVAL_ALL: {
+        cachedCursorCss.clear();
+        lastAppliedKey = null;
+        return true;
+      }
+
+      default:
+        return origProcess.call(this, msg);
     }
-    if (msg.type === Constants.SPICE_MSG_CURSOR_SET) {
-      const cursorSet = new Messages.SpiceMsgCursorSet(msg.data);
-      if (cursorSet.visible === 0) {
-        screen.style.cursor = 'none';
-        lastAppliedUnique = null;
-        return true;
-      }
-      if (!cursorSet.cursor.header || (cursorSet.cursor.flags & Constants.SPICE_CURSOR_FLAGS_NONE)) {
-        // Keep visible default pointer rather than hiding it when no custom bitmap is attached
-        screen.style.cursor = 'default';
-        lastAppliedUnique = null;
-        return true;
-      }
-      if (cursorSet.cursor.flags & Constants.SPICE_CURSOR_FLAGS_FROM_CACHE) {
-        const cached = cachedCursorCss.get(cursorSet.cursor.header.unique);
-        screen.style.cursor = cached || 'default';
-        lastAppliedUnique = cached ? cursorSet.cursor.header.unique : null;
-        return true;
-      }
-      if (cursorSet.cursor.header.type !== Constants.SPICE_CURSOR_TYPE_ALPHA) {
-        screen.style.cursor = 'default';
-        lastAppliedUnique = null;
-        return true;
-      }
-      if (!cursorSet.cursor.data || cursorSet.cursor.data.byteLength === 0) {
-        screen.style.cursor = 'default';
-        lastAppliedUnique = null;
-        return true;
-      }
-      this.set_cursor(cursorSet.cursor);
-      return true;
-    }
-    return origProcess.call(this, msg);
   };
 
   cursor.set_cursor = function (this: SpiceCursorConnType, cursorData: unknown) {
@@ -2926,38 +3092,11 @@ function createPatchedCursorConn(connOpts: SpiceConnOptions): SpiceCursorConnTyp
     if (!parent || !screen) {
       return;
     }
-    if (parent.__aitOpts.isViewOnly()) {
-      screen.style.cursor = 'default';
-      lastAppliedUnique = null;
-      return;
-    }
-
-    const typed = cursorData as SpiceCursor | undefined;
-    const unique = typed?.header?.unique;
-    if (typeof unique === 'number' && unique !== 0) {
-      if (lastAppliedUnique === unique) {
-        return;
-      }
-      const cached = cachedCursorCss.get(unique);
-      if (cached) {
-        screen.style.cursor = cached;
-        lastAppliedUnique = unique;
-        return;
-      }
-    }
-
-    origSetCursor.call(this, cursorData);
-
-    if (typeof unique === 'number' && unique !== 0 && screen.style.cursor && screen.style.cursor !== 'auto') {
-      if (cachedCursorCss.size >= 64) {
-        const oldestKey = cachedCursorCss.keys().next().value;
-        if (oldestKey !== undefined) {
-          cachedCursorCss.delete(oldestKey);
-        }
-      }
-      cachedCursorCss.set(unique, screen.style.cursor);
-      lastAppliedUnique = unique;
-    }
+    const resolved = resolveCursorShape(cursorData as SpiceCursor | undefined, null);
+    activeCursorCss = resolved.css;
+    activeCursorKey = resolved.key;
+    isHidden = false;
+    syncDomCursor(screen, parent);
   };
 
   SpiceCursorConn.apply(cursor, [connOpts]);
@@ -3299,6 +3438,10 @@ export class EmbeddedSpiceSession {
     if (!this.conn) return false;
     this.conn.__aitCompressionMode = mode;
     return this.conn.display?.__aitSetCompression?.(mode) ?? false;
+  }
+
+  public syncCursorForViewOnly(): void {
+    this.conn?.cursor?.__aitSyncViewOnlyCursor?.();
   }
 
   public focusCanvas(): void {
