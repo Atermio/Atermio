@@ -9,6 +9,7 @@ pub mod graphical;
 pub mod hub;
 pub mod kb;
 pub mod mcp;
+pub mod native_dialog;
 pub mod privacy;
 pub mod pty;
 pub mod pty_shell;

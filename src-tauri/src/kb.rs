@@ -1485,70 +1485,14 @@ pub async fn search_kb(
 }
 
 #[tauri::command]
-pub fn pick_kb_chm_file() -> Result<Option<String>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let ps_cmd = r#"
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Windows.Forms
-$f = New-Object System.Windows.Forms.OpenFileDialog
-$f.Title = "Select CHM Manual"
-$f.Filter = "CHM Manuals (*.chm)|*.chm|All Files (*.*)|*.*"
-$f.Multiselect = $false
-$app = New-Object System.Windows.Forms.Form
-$app.TopMost = $true
-if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {
-    Write-Output $f.FileName
-}
-"#;
-        let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-STA", "-Command", ps_cmd]);
-        cmd.creation_flags(0x08000000);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Failed opening CHM file picker: {}", e))?;
-        let text = decode_document_bytes(&output.stdout);
-        let trimmed = text.trim();
-        return Ok(if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        });
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let script = r#"POSIX path of (choose file with prompt "Select CHM Manual" of type {"chm"})"#;
-        let output = std::process::Command::new("osascript")
-            .args(["-e", script])
-            .output()
-            .map_err(|e| format!("Failed opening CHM file picker: {}", e))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return Ok(if trimmed.is_empty() { None } else { Some(trimmed) });
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Ok(output) = std::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--title=Select CHM Manual",
-                "--file-filter=CHM Manuals | *.chm *.CHM",
-            ])
-            .output()
-        {
-            if output.status.success() {
-                let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                return Ok(if trimmed.is_empty() { None } else { Some(trimmed) });
-            }
-            return Ok(None);
-        }
-        Ok(None)
-    }
+pub async fn pick_kb_chm_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let owner = crate::native_dialog::owner_hwnd_from_app(&app);
+    crate::native_dialog::pick_open_file(
+        owner,
+        "Select CHM Manual",
+        Some("CHM Manuals (*.chm)|*.chm|All Files (*.*)|*.*".to_string()),
+    )
+    .await
 }
 
 #[tauri::command]

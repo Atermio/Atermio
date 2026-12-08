@@ -2042,139 +2042,20 @@ pub fn resolve_third_party_import_apply(
 }
 
 #[tauri::command]
-pub fn pick_import_paths(
+pub async fn pick_import_paths(
+    app: tauri::AppHandle,
     mode: String,
     title: Option<String>,
     filter: Option<String>,
 ) -> Result<Vec<String>, String> {
     let dialog_title = title.unwrap_or_else(|| "Select Import Source".to_string());
-    let is_folder = mode.eq_ignore_ascii_case("folder");
-    let allow_multi = mode.eq_ignore_ascii_case("files");
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let safe_title = dialog_title.replace('"', "'");
-        let safe_filter = filter
-            .unwrap_or_else(|| "All Files (*.*)|*.*".to_string())
-            .replace('"', "'");
-
-        let ps_script = if is_folder {
-            format!(
-                r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$f = New-Object System.Windows.Forms.FolderBrowserDialog
-$f.Description = "{}"
-$f.ShowNewFolderButton = $false
-$app = New-Object System.Windows.Forms.Form
-$app.TopMost = $true
-if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {{
-    Write-Output $f.SelectedPath
-}}
-"#,
-                safe_title
-            )
-        } else {
-            format!(
-                r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$f = New-Object System.Windows.Forms.OpenFileDialog
-$f.Title = "{}"
-$f.Filter = "{}"
-$f.Multiselect = ${}
-$app = New-Object System.Windows.Forms.Form
-$app.TopMost = $true
-if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {{
-    foreach ($p in $f.FileNames) {{ Write-Output $p }}
-}}
-"#,
-                safe_title,
-                safe_filter,
-                if allow_multi { "true" } else { "false" }
-            )
-        };
-
-        let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-STA", "-Command", &ps_script]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Failed to open file dialog: {}", e))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let paths: Vec<String> = stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && Path::new(l).exists())
-            .map(|l| l.replace('\\', "/"))
-            .collect();
-        return Ok(paths);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let script = if is_folder {
-            format!(
-                r#"POSIX path of (choose folder with prompt "{}")"#,
-                dialog_title.replace('"', "'")
-            )
-        } else if allow_multi {
-            format!(
-                r#"set chosen to choose file with prompt "{}" with multiple selections allowed
-set out to ""
-repeat with f in chosen
-  set out to out & (POSIX path of f) & linefeed
-end repeat
-return out"#,
-                dialog_title.replace('"', "'")
-            )
-        } else {
-            format!(
-                r#"POSIX path of (choose file with prompt "{}")"#,
-                dialog_title.replace('"', "'")
-            )
-        };
-        let output = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| format!("Failed to open macOS dialog: {}", e))?;
-        if !output.status.success() {
-            return Ok(Vec::new());
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Ok(stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && Path::new(l).exists())
-            .map(str::to_string)
-            .collect());
-    }
-
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let mut args = vec!["--file-selection", "--title", &dialog_title];
-        if is_folder {
-            args.push("--directory");
-        } else if allow_multi {
-            args.push("--multiple");
-            args.push("--separator=\n");
-        }
-        let output = std::process::Command::new("zenity").args(&args).output();
-        if let Ok(out) = output {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                return Ok(stdout
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && Path::new(l).exists())
-                    .map(str::to_string)
-                    .collect());
-            }
-        }
-        Ok(Vec::new())
+    let owner = crate::native_dialog::owner_hwnd_from_app(&app);
+    if mode.eq_ignore_ascii_case("folder") {
+        let picked = crate::native_dialog::pick_folder(owner, dialog_title).await?;
+        Ok(picked.into_iter().collect())
+    } else {
+        let allow_multi = mode.eq_ignore_ascii_case("files");
+        crate::native_dialog::pick_open_files(owner, dialog_title, filter, allow_multi).await
     }
 }
 

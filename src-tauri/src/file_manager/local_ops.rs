@@ -14,214 +14,37 @@ use super::{
 };
 
 #[tauri::command]
-pub fn pick_local_file_to_upload() -> Result<Option<String>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let ps_cmd = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$f = New-Object System.Windows.Forms.OpenFileDialog
-$f.Title = "Select File to Upload"
-$f.Filter = "All Files (*.*)|*.*"
-$f.Multiselect = $false
-$app = New-Object System.Windows.Forms.Form
-$app.TopMost = $true
-if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {
-    Write-Output $f.FileName
-}
-"#;
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", ps_cmd])
-            .output()
-            .map_err(|e| format!("Failed to open file dialog: {}", e))?;
-        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !res.is_empty() && Path::new(&res).is_file() {
-            return Ok(Some(res));
-        }
-        return Ok(None);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(None)
-    }
+pub async fn pick_local_file_to_upload(app: AppHandle) -> Result<Option<String>, String> {
+    let owner = crate::native_dialog::owner_hwnd_from_app(&app);
+    crate::native_dialog::pick_open_file(
+        owner,
+        "Select File to Upload",
+        Some("All Files (*.*)|*.*".to_string()),
+    )
+    .await
 }
 
 #[tauri::command]
-pub fn pick_local_folder_to_upload() -> Result<Option<String>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let ps_cmd = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$f = New-Object System.Windows.Forms.FolderBrowserDialog
-$f.Description = "Select Folder to Upload"
-$f.ShowNewFolderButton = $false
-$app = New-Object System.Windows.Forms.Form
-$app.TopMost = $true
-if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {
-    Write-Output $f.SelectedPath
-}
-"#;
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", ps_cmd])
-            .output()
-            .map_err(|e| format!("Failed to open folder dialog: {}", e))?;
-        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !res.is_empty() && Path::new(&res).is_dir() {
-            return Ok(Some(res));
-        }
-        return Ok(None);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(None)
-    }
+pub async fn pick_local_folder_to_upload(app: AppHandle) -> Result<Option<String>, String> {
+    let owner = crate::native_dialog::owner_hwnd_from_app(&app);
+    crate::native_dialog::pick_folder(owner, "Select Folder to Upload").await
 }
 
 #[tauri::command]
-pub fn pick_local_save_path(
+pub async fn pick_local_save_path(
+    app: AppHandle,
     default_name: Option<String>,
     is_dir: Option<bool>,
     title: Option<String>,
     filter: Option<String>,
 ) -> Result<Option<String>, String> {
-    let is_directory = is_dir.unwrap_or(false);
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let safe_title = title
-            .unwrap_or_else(|| {
-                if is_directory {
-                    "Select Destination Folder".to_string()
-                } else {
-                    "Save File As".to_string()
-                }
-            })
-            .replace('"', "'");
-
-        let ps_cmd = if is_directory {
-            format!(
-                r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$f = New-Object System.Windows.Forms.FolderBrowserDialog
-$f.Description = "{}"
-$f.ShowNewFolderButton = $true
-$app = New-Object System.Windows.Forms.Form
-$app.TopMost = $true
-if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {{
-    Write-Output $f.SelectedPath
-}}
-"#,
-                safe_title
-            )
-        } else {
-            let default_file = default_name
-                .unwrap_or_else(|| "downloaded_file".into())
-                .replace('"', "'");
-            let safe_filter = filter
-                .unwrap_or_else(|| "All Files (*.*)|*.*".into())
-                .replace('"', "'");
-            format!(
-                r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$f = New-Object System.Windows.Forms.SaveFileDialog
-$f.Title = "{}"
-$f.FileName = "{}"
-$f.Filter = "{}"
-$f.OverwritePrompt = $true
-$f.RestoreDirectory = $true
-$app = New-Object System.Windows.Forms.Form
-$app.TopMost = $true
-if ($f.ShowDialog($app) -eq [System.Windows.Forms.DialogResult]::OK) {{
-    Write-Output $f.FileName
-}}
-"#,
-                safe_title, default_file, safe_filter
-            )
-        };
-
-        let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-STA", "-Command", &ps_cmd]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Failed to open save file dialog: {}", e))?;
-        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !res.is_empty() {
-            return Ok(Some(res.replace('\\', "/")));
-        }
-        return Ok(None);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let dialog_title = title.unwrap_or_else(|| {
-            if is_directory {
-                "Select Destination Folder".to_string()
-            } else {
-                "Save File As".to_string()
-            }
-        });
-        let script = if is_directory {
-            format!(
-                r#"POSIX path of (choose folder with prompt "{}")"#,
-                dialog_title.replace('"', "'")
-            )
-        } else {
-            let default_file = default_name.unwrap_or_else(|| "downloaded_file".into());
-            format!(
-                r#"POSIX path of (choose file name with prompt "{}" default name "{}")"#,
-                dialog_title.replace('"', "'"),
-                default_file.replace('"', "'")
-            )
-        };
-        let output = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| format!("Failed to open macOS save dialog: {}", e))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !stdout.is_empty() {
-            return Ok(Some(stdout));
-        }
-        return Ok(None);
-    }
-
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let dialog_title = title.unwrap_or_else(|| {
-            if is_directory {
-                "Select Destination Folder".to_string()
-            } else {
-                "Save File As".to_string()
-            }
-        });
-        let mut args = vec!["--file-selection", "--title", &dialog_title];
-        if is_directory {
-            args.push("--directory");
-        } else {
-            args.push("--save");
-            args.push("--confirm-overwrite");
-            if let Some(ref def_name) = default_name {
-                args.push("--filename");
-                args.push(def_name);
-            }
-        }
-        let output = std::process::Command::new("zenity").args(&args).output();
-        if let Ok(out) = output {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !stdout.is_empty() {
-                    return Ok(Some(stdout));
-                }
-            }
-        }
-        Ok(None)
+    let owner = crate::native_dialog::owner_hwnd_from_app(&app);
+    if is_dir.unwrap_or(false) {
+        let dialog_title = title.unwrap_or_else(|| "Select Destination Folder".to_string());
+        crate::native_dialog::pick_folder(owner, dialog_title).await
+    } else {
+        let dialog_title = title.unwrap_or_else(|| "Save File As".to_string());
+        crate::native_dialog::pick_save_file(owner, dialog_title, default_name, filter).await
     }
 }
 
@@ -241,18 +64,20 @@ pub fn save_local_text_file(path: String, content: String) -> Result<String, Str
 
 #[tauri::command]
 pub async fn save_base64_image_with_dialog(
+    app: AppHandle,
     default_name: String,
     data_url: String,
     title: Option<String>,
 ) -> Result<Option<String>, String> {
+    let owner = crate::native_dialog::owner_hwnd_from_app(&app);
     tokio::task::spawn_blocking(move || {
         use base64::Engine;
         let dialog_title = title.unwrap_or_else(|| "Save Screenshot".to_string());
-        let chosen = pick_local_save_path(
-            Some(default_name),
-            Some(false),
-            Some(dialog_title),
-            Some("PNG Image (*.png)|*.png|All Files (*.*)|*.*".to_string()),
+        let chosen = crate::native_dialog::pick_save_file_blocking(
+            owner,
+            &dialog_title,
+            Some(&default_name),
+            Some("PNG Image (*.png)|*.png|All Files (*.*)|*.*"),
         )?;
         let Some(mut target_path) = chosen else {
             return Ok(None);

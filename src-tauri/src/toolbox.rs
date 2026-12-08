@@ -397,56 +397,7 @@ pub fn list_local_interfaces() -> Vec<LocalInterfaceInfo> {
 }
 
 pub fn pick_directory_dialog(title: &str) -> Result<Option<String>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let escaped = title.replace('"', "");
-        let ps_cmd = format!(
-            "Add-Type -AssemblyName System.Windows.Forms\n$d = New-Object System.Windows.Forms.FolderBrowserDialog\n$d.Description = \"{}\"\nif ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}\n",
-            escaped
-        );
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Failed to open directory picker: {}", e))?;
-        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !res.is_empty() && Path::new(&res).is_dir() {
-            return Ok(Some(res));
-        }
-        return Ok(None);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!("POSIX path of (choose folder with prompt \"{}\")", title.replace('"', ""));
-        let output = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| format!("Failed to open directory picker: {}", e))?;
-        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !res.is_empty() && Path::new(&res).is_dir() {
-            return Ok(Some(res));
-        }
-        return Ok(None);
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let output = std::process::Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title", title])
-            .output()
-            .or_else(|_| {
-                std::process::Command::new("kdialog")
-                    .args(["--getexistingdirectory", ".", "--title", title])
-                    .output()
-            })
-            .map_err(|e| format!("Failed to open directory picker: {}", e))?;
-        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !res.is_empty() && Path::new(&res).is_dir() {
-            return Ok(Some(res));
-        }
-        Ok(None)
-    }
+    crate::native_dialog::pick_folder_blocking(0, title)
 }
 
 // ============================================================================
@@ -3064,8 +3015,16 @@ pub fn toolbox_get_default_dir() -> String {
 }
 
 #[tauri::command]
-pub fn toolbox_pick_directory(title: Option<String>) -> Result<Option<String>, String> {
-    pick_directory_dialog(title.as_deref().unwrap_or("Select Server Root Directory"))
+pub async fn toolbox_pick_directory(
+    app: AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    let owner = crate::native_dialog::owner_hwnd_from_app(&app);
+    crate::native_dialog::pick_folder(
+        owner,
+        title.unwrap_or_else(|| "Select Server Root Directory".to_string()),
+    )
+    .await
 }
 
 #[tauri::command]

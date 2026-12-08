@@ -521,107 +521,20 @@ pub fn open_log_folder(path: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn pick_directory_blocking(description: &str) -> Result<Option<String>, String> {
-    let safe_desc = description
-        .chars()
-        .filter(|c| !matches!(c, '"' | '\'' | '`' | '$' | '\r' | '\n'))
-        .collect::<String>();
-    let prompt = if safe_desc.trim().is_empty() {
-        "Select Directory".to_string()
-    } else {
-        safe_desc
-    };
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let ps_cmd = format!(
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-Add-Type -AssemblyName System.Windows.Forms; \
-$d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-$d.Description = '{}'; \
-$d.ShowNewFolderButton = $true; \
-if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-    [Console]::Out.Write($d.SelectedPath) \
-}}",
-            prompt
-        );
-        let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-STA", "-Command", &ps_cmd]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Failed to open directory picker: {}", e))?;
-        let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !res.is_empty() && Path::new(&res).is_dir() {
-            return Ok(Some(res));
-        }
-        return Ok(None);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!("POSIX path of (choose folder with prompt \"{}\")", prompt);
-        let output = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| format!("Failed to open macOS directory picker: {}", e))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let res = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        if !res.is_empty() && Path::new(&res).is_dir() {
-            return Ok(Some(res));
-        }
-        return Ok(None);
-    }
-
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        if let Ok(output) = std::process::Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title", &prompt])
-            .output()
-        {
-            if output.status.success() {
-                let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !res.is_empty() && Path::new(&res).is_dir() {
-                    return Ok(Some(res));
-                }
-            }
-            return Ok(None);
-        }
-        if let Ok(output) = std::process::Command::new("kdialog")
-            .args(["--getexistingdirectory", ".", "--title", &prompt])
-            .output()
-        {
-            if output.status.success() {
-                let res = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !res.is_empty() && Path::new(&res).is_dir() {
-                    return Ok(Some(res));
-                }
-            }
-        }
-        Ok(None)
-    }
-}
-
 #[tauri::command]
-pub async fn pick_directory(title: Option<String>) -> Result<Option<String>, String> {
+pub async fn pick_directory(
+    app: tauri::AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
     let prompt = title.unwrap_or_else(|| "Select AITerminal Directory".to_string());
-    tokio::task::spawn_blocking(move || pick_directory_blocking(&prompt))
-        .await
-        .map_err(|e| format!("Directory picker task failed: {}", e))?
+    let owner = crate::native_dialog::owner_hwnd_from_app(&app);
+    crate::native_dialog::pick_folder(owner, prompt).await
 }
 
 #[tauri::command]
-pub async fn pick_log_directory() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(|| pick_directory_blocking("Select AITerminal Session Log Directory"))
-        .await
-        .map_err(|e| format!("Directory picker task failed: {}", e))?
+pub async fn pick_log_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let owner = crate::native_dialog::owner_hwnd_from_app(&app);
+    crate::native_dialog::pick_folder(owner, "Select AITerminal Session Log Directory").await
 }
 
 #[cfg(test)]
