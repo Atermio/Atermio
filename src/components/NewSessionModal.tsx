@@ -1,5 +1,13 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { SessionType, SessionEncoding, SessionGroup, SavedSession, SerialPortDetail, TotpEntrySummary, ManagedSshKeySummary } from '../types';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import {
+  SessionType,
+  SessionEncoding,
+  SessionGroup,
+  SavedSession,
+  SerialPortDetail,
+  TotpEntrySummary,
+  ManagedSshKeySummary,
+} from '../types';
 import { listManagedSshKeys, listTotpEntries } from '../utils/vault';
 import { useI18n } from '../utils/i18n';
 import {
@@ -21,11 +29,23 @@ import {
   Layers,
   AppWindow,
   ArrowLeft,
-  ChevronRight,
+  Sliders,
+  Waypoints,
+  ShieldCheck,
+  AlertCircle,
+  CheckCircle2,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { getGroupFullPath } from '../utils/sessionStorage';
 import { ignoreNonFatal } from '../utils/errorHandling';
+import { ProtocolGalleryStep } from './newSession/ProtocolGalleryStep';
+import { TunnelAuthFields } from './newSession/TunnelAuthFields';
+import { TerminalExtrasFields } from './newSession/TerminalExtrasFields';
+import type {
+  ProtocolCardMeta,
+  SectionNavItem,
+  SessionConfigSection,
+} from './newSession/types';
 
 interface NewSessionModalProps {
   isOpen: boolean;
@@ -83,6 +103,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 }) => {
   const { t } = useI18n();
   const [step, setStep] = useState<'select' | 'configure'>(initialData ? 'configure' : 'select');
+  const [activeSection, setActiveSection] = useState<SessionConfigSection>('basic');
+  const [validationError, setValidationError] = useState<string | null>(null);
+
   const [type, setType] = useState<SessionType>('local');
   const [name, setName] = useState(t('local_terminal_label'));
   const [groupId, setGroupId] = useState(defaultGroupId || 'default');
@@ -122,7 +145,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
   // Cross-Platform RDP, VNC & SPICE parameters
   const [rdpDisplayMode, setRdpDisplayMode] = useState<'embedded' | 'external' | 'web'>('embedded');
-  const [rdpResolution, setRdpResolution] = useState<'smart' | '1920x1080' | '1600x900' | '1366x768' | 'fullscreen'>('smart');
+  const [rdpResolution, setRdpResolution] = useState<
+    'smart' | '1920x1080' | '1600x900' | '1366x768' | 'fullscreen'
+  >('smart');
   const [rdpClipboard, setRdpClipboard] = useState<boolean>(true);
   const [rdpAudio, setRdpAudio] = useState<0 | 1 | 2>(0);
   const [rdpDrives, setRdpDrives] = useState<boolean>(false);
@@ -130,9 +155,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [vncViewOnly, setVncViewOnly] = useState<boolean>(false);
   const [vncScaling, setVncScaling] = useState<'fit' | 'actual'>('fit');
 
-  const [spiceDisplayMode, setSpiceDisplayMode] = useState<'embedded' | 'external' | 'web'>('embedded');
+  const [spiceDisplayMode, setSpiceDisplayMode] = useState<'embedded' | 'external' | 'web'>(
+    'embedded'
+  );
   const [spiceScaling, setSpiceScaling] = useState<'fit' | 'actual'>('fit');
-  const [spiceShowAdvanced, setSpiceShowAdvanced] = useState<boolean>(false);
   const [spiceTlsPort, setSpiceTlsPort] = useState<string>('');
   const [spiceProxy, setSpiceProxy] = useState<string>('');
   const [spiceHostSubject, setSpiceHostSubject] = useState<string>('');
@@ -142,11 +168,14 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [x11Forwarding, setX11Forwarding] = useState<boolean>(false);
   const [x11Mode, setX11Mode] = useState<'embedded' | 'external'>('embedded');
   const vvInputRef = useRef<HTMLInputElement>(null);
+  const hostInputRef = useRef<HTMLInputElement>(null);
+  const userInputRef = useRef<HTMLInputElement>(null);
 
   const [isCustomName, setIsCustomName] = useState(false);
 
   const isGraphicalType =
     type === 'rdp' || type === 'vnc' || type === 'spice' || type === 'x11';
+  const isNetworkType = type !== 'local' && type !== 'serial' && type !== 'x11';
 
   const getPrefix = (proto: SessionType): string => {
     switch (proto) {
@@ -210,6 +239,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   };
 
   useEffect(() => {
+    setValidationError(null);
+    setActiveSection('basic');
     if (initialData) {
       setStep('configure');
       setType(initialData.type);
@@ -226,7 +257,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setTotpAutoFill(Boolean(initialData.totpAutoFill));
       setJumpHost(initialData.jumpHost || '');
       setJumpHostAuthType(
-        initialData.jumpHostAuthType || (initialData.keyPath && !initialData.jumpHostPassword ? 'key' : 'password')
+        initialData.jumpHostAuthType ||
+          (initialData.keyPath && !initialData.jumpHostPassword ? 'key' : 'password')
       );
       setJumpHostPassword(initialData.jumpHostPassword || '');
       setSaveJumpHostPassword(true);
@@ -241,16 +273,20 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setStopBits(initialData.stopBits || 1);
       setParity(initialData.parity || 'none');
       setFlowControl(initialData.flowControl || 'none');
-      setRdpDisplayMode(initialData.rdpDisplayMode || (initialData.webGatewayUrl ? 'web' : 'embedded'));
+      setRdpDisplayMode(
+        initialData.rdpDisplayMode || (initialData.webGatewayUrl ? 'web' : 'embedded')
+      );
       setRdpResolution(initialData.rdpResolution || 'smart');
       setRdpClipboard(initialData.rdpClipboard ?? true);
       setRdpAudio(initialData.rdpAudio ?? 0);
       setRdpDrives(initialData.rdpDrives ?? false);
       setVncViewOnly(initialData.vncViewOnly ?? false);
       setVncScaling(initialData.vncScaling || 'fit');
-      setSpiceDisplayMode(initialData.spiceDisplayMode || (initialData.webGatewayUrl && initialData.type === 'spice' ? 'web' : 'embedded'));
+      setSpiceDisplayMode(
+        initialData.spiceDisplayMode ||
+          (initialData.webGatewayUrl && initialData.type === 'spice' ? 'web' : 'embedded')
+      );
       setSpiceScaling(initialData.spiceScaling || 'fit');
-      setSpiceShowAdvanced(Boolean(initialData.spiceTlsPort || initialData.spiceProxy || initialData.spiceUsbRedirect));
       setSpiceTlsPort(initialData.spiceTlsPort ? String(initialData.spiceTlsPort) : '');
       setSpiceProxy(initialData.spiceProxy || '');
       setSpiceHostSubject(initialData.spiceHostSubject || '');
@@ -296,7 +332,6 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setVncScaling('fit');
       setSpiceDisplayMode('embedded');
       setSpiceScaling('fit');
-      setSpiceShowAdvanced(false);
       setSpiceTlsPort('');
       setSpiceProxy('');
       setSpiceHostSubject('');
@@ -317,6 +352,169 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     listManagedSshKeys().then(setAvailableManagedKeys).catch(ignoreNonFatal('NewSessionModal'));
   }, [isOpen]);
 
+  // Protocol-adaptive left navigation tabs with live "configured" badge status
+  const navItems: SectionNavItem[] = useMemo(() => {
+    const hasTunnelConfig = Boolean(
+      jumpHost.trim() || (type === 'ssh' && (proxyCommand.trim() || remoteCommand.trim()))
+    );
+    const hasTerminalConfig = Boolean(
+      defaultMode !== 'agent' || encoding !== 'auto' || totpEntryId
+    );
+    const hasRdpDisplayConfig = Boolean(
+      rdpResolution !== 'smart' || rdpAudio !== 0 || !rdpClipboard || rdpDrives
+    );
+    const hasSshAdvancedConfig = Boolean(sshAlgorithms !== 'legacy' || x11Forwarding);
+    const hasSpiceAdvancedConfig = Boolean(
+      spiceTlsPort.trim() || spiceProxy.trim() || spiceHostSubject.trim() || spiceUsbRedirect
+    );
+    const hasSerialAdvancedConfig = Boolean(
+      dataBits !== 8 ||
+        stopBits !== 1 ||
+        parity !== 'none' ||
+        flowControl !== 'none' ||
+        hasTerminalConfig
+    );
+
+    const basicItem: SectionNavItem = {
+      id: 'basic',
+      label: t('session_tab_basic'),
+      desc: t('session_tab_basic_desc'),
+      icon: Server,
+      hasCustomConfig: false,
+    };
+
+    switch (type) {
+      case 'ssh':
+        return [
+          basicItem,
+          {
+            id: 'tunnel',
+            label: t('session_tab_tunnel'),
+            desc: t('session_tab_tunnel_desc'),
+            icon: Waypoints,
+            hasCustomConfig: hasTunnelConfig,
+          },
+          {
+            id: 'terminal',
+            label: t('session_tab_terminal'),
+            desc: t('session_tab_terminal_desc'),
+            icon: ShieldCheck,
+            hasCustomConfig: hasTerminalConfig,
+          },
+          {
+            id: 'advanced',
+            label: t('session_tab_advanced'),
+            desc: t('session_tab_advanced_desc'),
+            icon: Sliders,
+            hasCustomConfig: hasSshAdvancedConfig,
+          },
+        ];
+      case 'spice':
+        return [
+          basicItem,
+          {
+            id: 'tunnel',
+            label: t('session_tab_tunnel'),
+            desc: t('session_tab_tunnel_desc'),
+            icon: Waypoints,
+            hasCustomConfig: hasTunnelConfig,
+          },
+          {
+            id: 'advanced',
+            label: t('session_tab_advanced'),
+            desc: t('session_tab_advanced_desc'),
+            icon: Sliders,
+            hasCustomConfig: hasSpiceAdvancedConfig,
+          },
+        ];
+      case 'rdp':
+        return [
+          basicItem,
+          {
+            id: 'display',
+            label: t('session_tab_display'),
+            desc: t('session_tab_display_desc'),
+            icon: Monitor,
+            hasCustomConfig: hasRdpDisplayConfig,
+          },
+          {
+            id: 'tunnel',
+            label: t('session_tab_tunnel'),
+            desc: t('session_tab_tunnel_desc'),
+            icon: Waypoints,
+            hasCustomConfig: hasTunnelConfig,
+          },
+        ];
+      case 'vnc':
+        return [
+          basicItem,
+          {
+            id: 'tunnel',
+            label: t('session_tab_tunnel'),
+            desc: t('session_tab_tunnel_desc'),
+            icon: Waypoints,
+            hasCustomConfig: hasTunnelConfig,
+          },
+        ];
+      case 'telnet':
+        return [
+          basicItem,
+          {
+            id: 'terminal',
+            label: t('session_tab_terminal'),
+            desc: t('session_tab_terminal_desc'),
+            icon: ShieldCheck,
+            hasCustomConfig: hasTerminalConfig,
+          },
+        ];
+      case 'serial':
+        return [
+          basicItem,
+          {
+            id: 'advanced',
+            label: t('session_tab_advanced'),
+            desc: t('session_tab_advanced_desc'),
+            icon: Sliders,
+            hasCustomConfig: hasSerialAdvancedConfig,
+          },
+        ];
+      case 'local':
+      case 'x11':
+      default:
+        return [basicItem];
+    }
+  }, [
+    type,
+    jumpHost,
+    proxyCommand,
+    remoteCommand,
+    defaultMode,
+    encoding,
+    totpEntryId,
+    rdpResolution,
+    rdpAudio,
+    rdpClipboard,
+    rdpDrives,
+    sshAlgorithms,
+    x11Forwarding,
+    spiceTlsPort,
+    spiceProxy,
+    spiceHostSubject,
+    spiceUsbRedirect,
+    dataBits,
+    stopBits,
+    parity,
+    flowControl,
+    t,
+  ]);
+
+  // Keep activeSection valid whenever protocol switches dynamically (e.g. port auto-detect)
+  useEffect(() => {
+    if (!navItems.some((n) => n.id === activeSection)) {
+      setActiveSection('basic');
+    }
+  }, [navItems, activeSection]);
+
   if (!isOpen) return null;
 
   const getPortProtocolPrefix = (portNum: number): string => {
@@ -327,6 +525,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     setType(newType);
     setPort(String(getDefaultPort(newType)));
     setDefaultMode('agent');
+    setActiveSection('basic');
+    setValidationError(null);
 
     if (newType === 'serial') {
       refreshPorts();
@@ -357,7 +557,6 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   };
 
   const handlePortChange = (rawValue: string) => {
-    // Allow clearing completely without forcing 0; accept digits only
     const cleaned = rawValue.replace(/[^\d]/g, '');
     setPort(cleaned);
     if (!cleaned) return;
@@ -390,6 +589,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
   const handleHostChange = (newHost: string) => {
     setHost(newHost);
+    if (validationError) setValidationError(null);
     if (!isCustomName && type !== 'local' && type !== 'serial') {
       setName(`${getPrefix(type)}${newHost}`);
     }
@@ -397,6 +597,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
   const handleSerialPortChange = (newPort: string) => {
     setSerialPort(newPort);
+    if (validationError) setValidationError(null);
     if (!isCustomName && type === 'serial') {
       setName(`Serial: ${newPort}`);
     }
@@ -443,18 +644,39 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent, openImmediately: boolean = false) => {
     e.preventDefault();
+
+    if (isNetworkType && !host.trim()) {
+      setActiveSection('basic');
+      setValidationError(t('session_validation_host_required'));
+      setTimeout(() => hostInputRef.current?.focus(), 20);
+      return;
+    }
+    if ((type === 'ssh' || type === 'telnet') && !user.trim()) {
+      setActiveSection('basic');
+      setValidationError(t('session_validation_user_required'));
+      setTimeout(() => userInputRef.current?.focus(), 20);
+      return;
+    }
+    if (type === 'serial' && !serialPort.trim()) {
+      setActiveSection('basic');
+      setValidationError(t('session_validation_serial_required'));
+      return;
+    }
+
+    setValidationError(null);
     const parsedPort = parseInt(port, 10);
     const resolvedPort =
       !Number.isNaN(parsedPort) && parsedPort > 0 && parsedPort <= 65535
         ? parsedPort
         : getDefaultPort(type);
+
     onSave(
       {
         name: name.trim() || t('sessions'),
         type,
         groupId,
-        host: type !== 'local' && type !== 'serial' && type !== 'x11' ? host : undefined,
-        port: type !== 'local' && type !== 'serial' && type !== 'x11' ? resolvedPort : undefined,
+        host: isNetworkType ? host.trim() : undefined,
+        port: isNetworkType ? resolvedPort : undefined,
         user:
           type !== 'local' &&
           type !== 'serial' &&
@@ -467,21 +689,30 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         authType: type === 'ssh' ? authType : undefined,
         keyPath:
           (type === 'ssh' && authType === 'key') ||
-          (isGraphicalType && type !== 'x11' && jumpHost.trim() && jumpHostAuthType === 'key' && keyPath.trim())
+          (isGraphicalType &&
+            type !== 'x11' &&
+            jumpHost.trim() &&
+            jumpHostAuthType === 'key' &&
+            keyPath.trim())
             ? keyPath.trim()
             : undefined,
-        managedKeyId: type === 'ssh' && authType === 'key' && managedKeyId ? managedKeyId : undefined,
-        totpEntryId: (type === 'ssh' || type === 'telnet' || type === 'serial') && totpEntryId ? totpEntryId : undefined,
-        totpAutoFill: (type === 'ssh' || type === 'telnet' || type === 'serial') && totpEntryId ? totpAutoFill : undefined,
+        managedKeyId:
+          type === 'ssh' && authType === 'key' && managedKeyId ? managedKeyId : undefined,
+        totpEntryId:
+          (type === 'ssh' || type === 'telnet' || type === 'serial') && totpEntryId
+            ? totpEntryId
+            : undefined,
+        totpAutoFill:
+          (type === 'ssh' || type === 'telnet' || type === 'serial') && totpEntryId
+            ? totpAutoFill
+            : undefined,
         bastionExpectSteps: initialData?.bastionExpectSteps,
         jumpHost:
           (type === 'ssh' || (isGraphicalType && type !== 'x11')) && jumpHost.trim()
             ? jumpHost.trim()
             : undefined,
         jumpHostAuthType:
-          isGraphicalType && type !== 'x11' && jumpHost.trim()
-            ? jumpHostAuthType
-            : undefined,
+          isGraphicalType && type !== 'x11' && jumpHost.trim() ? jumpHostAuthType : undefined,
         jumpHostPassword:
           isGraphicalType &&
           type !== 'x11' &&
@@ -502,9 +733,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         tags: initialData?.tags,
         sshAlgorithms: type === 'ssh' ? sshAlgorithms : undefined,
         encoding:
-          type === 'ssh' || type === 'telnet' || type === 'serial'
-            ? encoding
-            : undefined,
+          type === 'ssh' || type === 'telnet' || type === 'serial' ? encoding : undefined,
         defaultMode: !isGraphicalType ? defaultMode : undefined,
         serialPort: type === 'serial' ? serialPort : undefined,
         baudRate: type === 'serial' ? Number(baudRate) : undefined,
@@ -523,7 +752,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         spiceScaling: type === 'spice' ? spiceScaling : undefined,
         spiceTlsPort: type === 'spice' && spiceTlsPort ? Number(spiceTlsPort) : undefined,
         spiceProxy: type === 'spice' && spiceProxy ? spiceProxy.trim() : undefined,
-        spiceHostSubject: type === 'spice' && spiceHostSubject ? spiceHostSubject.trim() : undefined,
+        spiceHostSubject:
+          type === 'spice' && spiceHostSubject ? spiceHostSubject.trim() : undefined,
         spiceUsbRedirect: type === 'spice' ? spiceUsbRedirect : undefined,
         spiceRawVv: type === 'spice' && spiceRawVv ? spiceRawVv : undefined,
         webGatewayUrl:
@@ -538,15 +768,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     onClose();
   };
 
-  const protocolCards: {
-    group: 'terminal' | 'graphical';
-    type: SessionType;
-    label: string;
-    desc: string;
-    badge: string;
-    icon: React.ComponentType<{ className?: string }>;
-    accent: string;
-  }[] = [
+  const protocolCards: ProtocolCardMeta[] = [
     {
       group: 'terminal',
       type: 'ssh',
@@ -624,339 +846,161 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const activeProtocolMeta =
     protocolCards.find((p) => p.type === type) || protocolCards[0];
   const ActiveProtocolIcon = activeProtocolMeta.icon;
+  const activeNavMeta =
+    navItems.find((n) => n.id === activeSection) || navItems[0];
+
+  const serialParityChar = parity === 'none' ? 'N' : parity === 'even' ? 'E' : 'O';
+  const serialFlowLabel =
+    flowControl === 'none'
+      ? t('flow_none')
+      : flowControl === 'software'
+      ? t('flow_software')
+      : t('flow_hardware');
+  const serialFramingSummary = `${dataBits}-${serialParityChar}-${stopBits} · ${serialFlowLabel}`;
+
+  const supportsTunnelTab = type === 'ssh' || type === 'spice' || type === 'rdp' || type === 'vnc';
+  const supportsTerminalTab = type === 'ssh' || type === 'telnet';
+  const supportsDisplayTab = type === 'rdp';
+  const supportsAdvancedTab = type === 'ssh' || type === 'spice' || type === 'serial';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4 animate-in fade-in">
-      <div className="bg-[#0b101d] border border-slate-800/90 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden text-slate-100 flex flex-col max-h-[90vh]">
-        {/* Header */}
+      <div
+        className={`bg-[#0b101d] border border-slate-800/90 rounded-2xl shadow-2xl w-full overflow-hidden text-slate-100 flex flex-col max-h-[90vh] ${
+          step === 'select' ? 'max-w-2xl' : 'max-w-3xl h-[590px]'
+        }`}
+      >
+        {/* Pinned Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800 bg-[#0d1322] shrink-0">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30 shrink-0">
               {initialData ? <Save className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
             </div>
-            <div>
-              <h3 className="font-semibold text-sm text-slate-100">
+            <div className="min-w-0">
+              <h3 className="font-semibold text-sm text-slate-100 truncate">
                 {initialData
                   ? t('edit_session_title')
                   : step === 'select'
                   ? t('new_session_select_proto_title')
                   : t('new_session_title')}
               </h3>
-              <p className="text-[11px] text-slate-400">
-                {step === 'select' ? t('new_session_select_proto_subtitle') : t('new_session_subtitle')}
+              <p className="text-[11px] text-slate-400 truncate">
+                {step === 'select'
+                  ? t('new_session_select_proto_subtitle')
+                  : t('new_session_subtitle')}
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="text-slate-400 hover:text-slate-200 p-1.5 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+            className="text-slate-400 hover:text-slate-200 p-1.5 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Step 1: Large Protocol Card Gallery */}
+        {/* Step 1: Protocol Card Gallery */}
         {step === 'select' ? (
-          <div className="p-5 space-y-5 overflow-y-auto flex-1 custom-scrollbar">
-            {(['terminal', 'graphical'] as const).map((groupKey) => {
-              const items = protocolCards.filter((c) => c.group === groupKey);
-              return (
-                <div key={groupKey} className="space-y-2.5">
-                  <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    <span>
-                      {groupKey === 'terminal' ? t('proto_group_terminal') : t('proto_group_graphical')}
-                    </span>
-                    <div className="flex-1 h-px bg-slate-800/80" />
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {items.map((item) => {
-                      const Icon = item.icon;
-                      return (
-                        <button
-                          key={item.type}
-                          type="button"
-                          onClick={() => {
-                            handleTypeSelect(item.type);
-                            setStep('configure');
-                          }}
-                          className="group p-3.5 rounded-xl border border-slate-800/90 bg-slate-900/55 hover:bg-slate-800/75 hover:border-indigo-500/60 transition-all text-left flex items-center gap-3.5 cursor-pointer shadow-xs hover:shadow-md hover:shadow-indigo-950/30"
-                        >
-                          <div
-                            className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 transition-transform group-hover:scale-105 ${item.accent}`}
-                          >
-                            <Icon className="w-5 h-5" />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                              <span className="text-xs font-semibold text-slate-100 group-hover:text-white">
-                                {item.label}
-                              </span>
-                              <span className="px-1.5 py-0.2 rounded bg-slate-950/90 border border-slate-800 font-mono text-[10px] text-slate-400 shrink-0">
-                                {item.badge}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-slate-400 mt-0.5 line-clamp-1">
-                              {item.desc}
-                            </p>
-                          </div>
-                          <ChevronRight className="w-4 h-4 text-slate-600 group-hover:text-indigo-400 group-hover:translate-x-0.5 transition-all shrink-0" />
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-
-            <div className="pt-3 border-t border-slate-800 flex justify-end">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:bg-slate-800 transition-colors cursor-pointer"
-              >
-                {t('cancel')}
-              </button>
-            </div>
-          </div>
+          <ProtocolGalleryStep
+            protocolCards={protocolCards}
+            onSelectProtocol={(proto) => {
+              handleTypeSelect(proto);
+              setStep('configure');
+            }}
+            onCancel={onClose}
+          />
         ) : (
-        <form onSubmit={(e) => handleSubmit(e, true)} className="p-5 space-y-4 overflow-y-auto flex-1 custom-scrollbar">
-          {/* Selected Protocol Header Banner with 1-Click Switch Back */}
-          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-slate-900/75 border border-slate-800/90">
-            <div className="flex items-center gap-3 min-w-0">
-              <div
-                className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${activeProtocolMeta.accent}`}
+          /* Step 2: Modern Two-Column Tabbed Configuration Workspace */
+          <form
+            noValidate
+            onSubmit={(e) => handleSubmit(e, true)}
+            className="flex flex-col flex-1 min-h-0 overflow-hidden"
+          >
+            <div className="flex flex-1 min-h-0 overflow-hidden">
+              {/* Left Column: Selected Protocol Card + Category Navigation */}
+              <aside
+                data-session-nav="true"
+                className="w-52 bg-[#070b14] border-r border-slate-800/80 p-3 flex flex-col gap-3 overflow-y-auto shrink-0 select-none"
               >
-                <ActiveProtocolIcon className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-slate-100">
-                    {activeProtocolMeta.label}
-                  </span>
-                  <span className="px-1.5 py-0.2 rounded bg-slate-950 border border-slate-800 font-mono text-[10px] text-slate-400">
-                    {activeProtocolMeta.badge}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 truncate">{activeProtocolMeta.desc}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setStep('select')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition-colors cursor-pointer shrink-0"
-            >
-              <ArrowLeft className="w-3.5 h-3.5 text-indigo-400" />
-              <span>{t('change_protocol')}</span>
-            </button>
-          </div>
-
-          {/* Group and Name */}
-          <div className="grid grid-cols-3 gap-3">
-            <div className="col-span-1">
-              <label className="text-xs font-medium text-slate-300 mb-1 block">{t('session_group')}</label>
-              <select
-                value={groupId}
-                onChange={(e) => setGroupId(e.target.value)}
-                className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-              >
-                {groups.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    📁 {getGroupFullPath(g.id, groups)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="col-span-2">
-              <div className="flex items-center justify-between mb-1">
-                <label className="text-xs font-medium text-slate-300 block">{t('session_name')}</label>
-                {!isCustomName && (
-                  <span className="text-[10px] text-indigo-400 font-mono">
-                    {t('dynamic_sync')}: {getPrefix(type)}&lt;{t('address_placeholder')}&gt;
-                  </span>
-                )}
-              </div>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => handleNameChange(e.target.value)}
-                required
-                placeholder={t('session_name_placeholder')}
-                className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
-          </div>
-
-          {/* Serial UART Communication Form */}
-          {type === 'serial' && (
-            <div className="space-y-3 p-3.5 bg-slate-950/60 border border-slate-800/80 rounded-xl">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-rose-300 flex items-center gap-1.5">
-                  <Cpu className="w-3.5 h-3.5" />
-                  {t('serial_config_title')}
-                </span>
-                <button
-                  type="button"
-                  onClick={refreshPorts}
-                  disabled={isRefreshingPorts}
-                  className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer"
-                  title={t('rescan_serial_ports')}
-                >
-                  <RefreshCw className={`w-3 h-3 ${isRefreshingPorts ? 'animate-spin' : ''}`} />
-                  <span>{t('refresh_ports')}</span>
-                </button>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                    {t('serial_port')}
-                  </label>
-                  {availablePorts.length > 0 ? (
-                    <select
-                      value={serialPort}
-                      onChange={(e) => handleSerialPortChange(e.target.value)}
-                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                {/* Compact Active Protocol Summary + 1-Click Switch */}
+                <div className="p-2.5 rounded-xl bg-slate-900/75 border border-slate-800/90 space-y-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div
+                      className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${activeProtocolMeta.accent}`}
                     >
-                      {availablePorts.map((p) => (
-                        <option key={p.port_name} value={p.port_name}>
-                          {p.port_name} — {p.description}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      value={serialPort}
-                      onChange={(e) => handleSerialPortChange(e.target.value)}
-                      required
-                      placeholder={t('serial_port_placeholder')}
-                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                    />
-                  )}
+                      <ActiveProtocolIcon className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-slate-100 truncate">
+                        {activeProtocolMeta.label}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400">
+                        {activeProtocolMeta.badge}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setStep('select')}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700/90 border border-slate-700/80 text-[11px] font-medium text-slate-200 transition-colors cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3 h-3 text-indigo-400" />
+                    <span>{t('change_protocol')}</span>
+                  </button>
                 </div>
 
-                <div>
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">{t('baud_rate')}</label>
-                  <select
-                    value={baudRate}
-                    onChange={(e) => setBaudRate(Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                  >
-                    <option value={9600}>9600 ({t('baud_9600_desc')})</option>
-                    <option value={115200}>115200 ({t('baud_115200_desc')})</option>
-                    <option value={1200}>1200</option>
-                    <option value={2400}>2400</option>
-                    <option value={4800}>4800</option>
-                    <option value={19200}>19200</option>
-                    <option value={38400}>38400</option>
-                    <option value={57600}>57600</option>
-                    <option value={230400}>230400</option>
-                    <option value={460800}>460800</option>
-                    <option value={921600}>921600</option>
-                  </select>
-                </div>
-              </div>
+                {/* Category Tab List */}
+                <nav className="space-y-1 flex-1">
+                  {navItems.map((item) => {
+                    const TabIcon = item.icon;
+                    const isActive = activeSection === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-section-tab={item.id}
+                        onClick={() => setActiveSection(item.id)}
+                        className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
+                          isActive
+                            ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                            : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <TabIcon className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{item.label}</span>
+                        </span>
+                        {item.hasCustomConfig && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0"
+                            title={t('session_tab_configured')}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </nav>
+              </aside>
 
-              <div className="grid grid-cols-4 gap-2">
-                <div>
-                  <label className="text-[11px] text-slate-400 mb-1 block">{t('data_bits_label')}</label>
-                  <select
-                    value={dataBits}
-                    onChange={(e) => setDataBits(Number(e.target.value))}
-                    className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
-                  >
-                    <option value={8}>8</option>
-                    <option value={7}>7</option>
-                    <option value={6}>6</option>
-                    <option value={5}>5</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400 mb-1 block">{t('stop_bits_label')}</label>
-                  <select
-                    value={stopBits}
-                    onChange={(e) => setStopBits(Number(e.target.value))}
-                    className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
-                  >
-                    <option value={1}>1</option>
-                    <option value={2}>2</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400 mb-1 block">{t('parity_label')}</label>
-                  <select
-                    value={parity}
-                    onChange={(e) => setParity(e.target.value as 'none' | 'even' | 'odd')}
-                    className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
-                  >
-                    <option value="none">{t('parity_none')}</option>
-                    <option value="even">{t('parity_even')}</option>
-                    <option value="odd">{t('parity_odd')}</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400 mb-1 block">{t('flow_control_label')}</label>
-                  <select
-                    value={flowControl}
-                    onChange={(e) => setFlowControl(e.target.value as 'none' | 'software' | 'hardware')}
-                    className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
-                  >
-                    <option value="none">{t('flow_none')}</option>
-                    <option value="software">{t('flow_software')}</option>
-                    <option value="hardware">{t('flow_hardware')}</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                  {t('default_mode_label')}
-                </label>
-                <select
-                  value={defaultMode}
-                  onChange={(e) => setDefaultMode(e.target.value as 'agent' | 'shell' | 'native')}
-                  className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
-                >
-                  <option value="agent">{t('mode_agent_desc')}</option>
-                  <option value="shell">{t('mode_shell_desc')}</option>
-                  <option value="native">{t('mode_native_desc')}</option>
-                </select>
-              </div>
-            </div>
-          )}
-
-          {/* X11 Display Server Configuration Form */}
-          {type === 'x11' && (
-            <div className="space-y-3 p-3.5 bg-slate-950/60 border border-slate-800/80 rounded-xl">
-              <div className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
-                <AppWindow className="w-3.5 h-3.5" />
-                <span>{t('proto_x11')} (:0 · TCP 6000)</span>
-              </div>
-              <div>
-                <select
-                  value={x11Mode}
-                  onChange={(e) => setX11Mode(e.target.value as 'embedded' | 'external')}
-                  className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="embedded">{t('x11_mode_embedded')}</option>
-                  <option value="external">{t('x11_mode_external')}</option>
-                </select>
-              </div>
-              <p className="text-[11px] text-slate-400 leading-relaxed">{t('x11_forwarding_desc')}</p>
-            </div>
-          )}
-
-          {/* SSH / Telnet / RDP / VNC / SPICE Network Form */}
-          {type !== 'local' && type !== 'serial' && type !== 'x11' && (
-            <div className="space-y-3 p-3.5 bg-slate-950/60 border border-slate-800/80 rounded-xl">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5">
-                  <Server className="w-3.5 h-3.5" />
-                  {t('auth_method')}
-                </span>
-                <div className="flex items-center gap-2">
-                  {type === 'spice' && (
-                    <>
+              {/* Right Column: Scrollable Detail Panel */}
+              <div className="flex-1 min-w-0 overflow-y-auto p-5 custom-scrollbar space-y-4">
+                {/* Section Header */}
+                <div className="pb-2.5 border-b border-slate-800/80 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <h4 className="text-xs font-semibold text-slate-100">{activeNavMeta.label}</h4>
+                    <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                      {activeNavMeta.desc}
+                    </p>
+                  </div>
+                  {activeSection === 'basic' && type === 'spice' && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      {spiceRawVv && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] text-emerald-300">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>{t('session_spice_vv_loaded')}</span>
+                        </span>
+                      )}
                       <input
                         ref={vvInputRef}
                         type="file"
@@ -967,694 +1011,863 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       <button
                         type="button"
                         onClick={() => vvInputRef.current?.click()}
-                        className="flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-[11px] text-indigo-300 cursor-pointer"
+                        className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-[11px] font-medium text-indigo-300 cursor-pointer"
                       >
                         <Upload className="w-3 h-3" />
                         <span>{t('spice_import_vv')}</span>
                       </button>
-                    </>
+                    </div>
                   )}
-                  {savedSessions.length > 0 && (
-                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                      <span className="text-slate-500">{t('reuse_credentials')}</span>
+                </div>
+
+                {/* Inline Validation Banner */}
+                {validationError && (
+                  <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-rose-950/40 border border-rose-500/40 text-xs text-rose-300">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{validationError}</span>
+                  </div>
+                )}
+
+                {/* ================= SECTION: BASIC ================= */}
+                <div className={activeSection === 'basic' ? 'space-y-4' : 'hidden'}>
+                  {/* Group & Session Name */}
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="col-span-1">
+                      <label className="text-xs font-medium text-slate-300 mb-1 block">
+                        {t('session_group')}
+                      </label>
                       <select
-                        onChange={(e) => {
-                          const target = savedSessions.find((s) => s.id === e.target.value);
-                          if (target) {
-                            if (target.user) setUser(target.user);
-                            if (target.password) setPassword(target.password);
-                            if (target.authType) setAuthType(target.authType);
-                            if (target.keyPath) setKeyPath(target.keyPath);
-                            if (target.jumpHost) setJumpHost(target.jumpHost);
-                          }
-                        }}
-                        defaultValue=""
-                        className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-[11px] text-indigo-300 focus:outline-none cursor-pointer"
+                        value={groupId}
+                        onChange={(e) => setGroupId(e.target.value)}
+                        className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                       >
-                        <option value="" disabled>
-                          {t('select_credentials')}
-                        </option>
-                        {savedSessions.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.name} ({s.user || t('account_not_set')})
+                        {groups.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {getGroupFullPath(g.id, groups)}
                           </option>
                         ))}
                       </select>
                     </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Host and Port */}
-              <div className="grid grid-cols-3 gap-2.5">
-                <div className="col-span-2">
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">{t('host_ip')}</label>
-                  <input
-                    type="text"
-                    value={host}
-                    onChange={(e) => handleHostChange(e.target.value)}
-                    required
-                    placeholder={t('host_placeholder')}
-                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">{t('port')}</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={port}
-                    onChange={(e) => handlePortChange(e.target.value)}
-                    placeholder={String(getDefaultPort(type))}
-                    required
-                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              </div>
-
-              {/* Username (SSH / Telnet / RDP) */}
-              {type !== 'vnc' && type !== 'spice' && (
-                <div>
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                    {t('username')}
-                    {(type === 'ssh' || type === 'telnet') && <span className="text-rose-400 ml-1">*</span>}
-                  </label>
-                  <input
-                    type="text"
-                    value={user}
-                    onChange={(e) => setUser(e.target.value)}
-                    required={type === 'ssh' || type === 'telnet'}
-                    placeholder={t('username_placeholder')}
-                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              )}
-
-              {/* SSH Auth Type Toggle */}
-              {type === 'ssh' && (
-                <div className="flex items-center gap-4 text-xs pt-1">
-                  <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="authType"
-                      checked={authType === 'password'}
-                      onChange={() => setAuthType('password')}
-                      className="text-indigo-600 focus:ring-0"
-                    />
-                    <Lock className="w-3 h-3 text-slate-400" />
-                    <span>{t('auth_password')}</span>
-                  </label>
-                  <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="authType"
-                      checked={authType === 'key'}
-                      onChange={() => setAuthType('key')}
-                      className="text-indigo-600 focus:ring-0"
-                    />
-                    <KeyRound className="w-3 h-3 text-slate-400" />
-                    <span>{t('auth_key')}</span>
-                  </label>
-                </div>
-              )}
-
-              {/* Password Input */}
-              {(type !== 'ssh' || authType === 'password') && (
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-medium text-slate-400">{t('password_label')}</label>
-                    <label className="flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer">
+                    <div className="col-span-2">
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-xs font-medium text-slate-300 block">
+                          {t('session_name')}
+                        </label>
+                        {!isCustomName && (
+                          <span className="text-[10px] text-indigo-400 font-mono truncate ml-2">
+                            {t('dynamic_sync')}: {getPrefix(type)}&lt;{t('address_placeholder')}&gt;
+                          </span>
+                        )}
+                      </div>
                       <input
-                        type="checkbox"
-                        checked={savePassword}
-                        onChange={(e) => setSavePassword(e.target.checked)}
-                        className="rounded text-indigo-600 focus:ring-0"
+                        type="text"
+                        value={name}
+                        onChange={(e) => handleNameChange(e.target.value)}
+                        placeholder={t('session_name_placeholder')}
+                        className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                       />
-                      <span>{t('save_password')}</span>
-                    </label>
-                  </div>
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder={t('password_placeholder')}
-                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500 pr-8"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
-                    >
-                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Private Key Input */}
-              {type === 'ssh' && authType === 'key' && (
-                <div>
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                    {t('private_key_path')}
-                  </label>
-                  <input
-                    type="text"
-                    value={keyPath}
-                    onChange={(e) => setKeyPath(e.target.value)}
-                    placeholder={t('private_key_placeholder')}
-                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              )}
-
-              {/* RDP Specific Options (All RDP config consolidated into Session Editor) */}
-              {type === 'rdp' && (
-                <div className="space-y-2.5 pt-1">
-                  <div>
-                    <label className="text-[11px] text-slate-400 mb-1 block">{t('rdp_display_mode_label')}</label>
-                    <select
-                      value={rdpDisplayMode}
-                      onChange={(e) => setRdpDisplayMode(e.target.value as 'embedded' | 'external' | 'web')}
-                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                    >
-                      <option value="embedded">{t('rdp_mode_embedded')}</option>
-                      <option value="external">{t('rdp_mode_external')}</option>
-                      <option value="web">{t('rdp_mode_web')}</option>
-                    </select>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="text-[11px] text-slate-400 mb-1 block">{t('rdp_resolution_label')}</label>
-                      <select
-                        value={rdpResolution}
-                        onChange={(e) => setRdpResolution(e.target.value as 'smart' | '1920x1080' | '1600x900' | '1366x768' | 'fullscreen')}
-                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
-                      >
-                        <option value="smart">{t('rdp_res_smart')}</option>
-                        <option value="1920x1080">1920 × 1080</option>
-                        <option value="1600x900">1600 × 900</option>
-                        <option value="1366x768">1366 × 768</option>
-                        <option value="fullscreen">{t('rdp_res_fullscreen')}</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="text-[11px] text-slate-400 mb-1 block">{t('rdp_audio_label')}</label>
-                      <select
-                        value={rdpAudio}
-                        onChange={(e) => setRdpAudio(Number(e.target.value) as 0 | 1 | 2)}
-                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
-                      >
-                        <option value={0}>{t('rdp_audio_local')}</option>
-                        <option value={1}>{t('rdp_audio_remote')}</option>
-                        <option value={2}>{t('rdp_audio_mute')}</option>
-                      </select>
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800 text-xs text-slate-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={rdpClipboard}
-                        onChange={(e) => setRdpClipboard(e.target.checked)}
-                        className="rounded text-indigo-600"
-                      />
-                      <span className="truncate">{t('rdp_clipboard_label')}</span>
-                    </label>
-                    <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800 text-xs text-slate-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={rdpDrives}
-                        onChange={(e) => setRdpDrives(e.target.checked)}
-                        className="rounded text-indigo-600"
-                      />
-                      <span className="truncate">{t('rdp_drives_label')}</span>
-                    </label>
-                  </div>
-                </div>
-              )}
 
-              {/* VNC Specific Options */}
-              {type === 'vnc' && (
-                <div className="flex items-center justify-between gap-3 pt-1">
-                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={vncViewOnly}
-                      onChange={(e) => setVncViewOnly(e.target.checked)}
-                      className="rounded text-indigo-600"
-                    />
-                    <span>{t('vnc_view_only')}</span>
-                  </label>
-                  <select
-                    value={vncScaling}
-                    onChange={(e) => setVncScaling(e.target.value as 'fit' | 'actual')}
-                    className="px-2.5 py-1 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
-                  >
-                    <option value="fit">{t('vnc_scale_fit')}</option>
-                    <option value="actual">{t('vnc_scale_actual')}</option>
-                  </select>
-                </div>
-              )}
-
-              {/* SPICE Specific Options (Consolidated into Session Editor — double-click connects immediately) */}
-              {type === 'spice' && (
-                <div className="space-y-2.5 pt-1">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_display_mode_label')}</label>
-                      <select
-                        value={spiceDisplayMode}
-                        onChange={(e) => setSpiceDisplayMode(e.target.value as 'embedded' | 'external' | 'web')}
-                        className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                      >
-                        <option value="embedded">{t('spice_mode_embedded')}</option>
-                        <option value="external">{t('spice_mode_external')}</option>
-                        <option value="web">{t('spice_mode_web')}</option>
-                      </select>
-                    </div>
-                    {spiceDisplayMode === 'embedded' && (
+                  {/* LOCAL Terminal Basic Panel */}
+                  {type === 'local' && (
+                    <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
+                      <p className="text-xs text-slate-400 leading-relaxed">
+                        {t('session_local_desc')}
+                      </p>
                       <div>
-                        <label className="text-[11px] text-slate-400 mb-1 block">{t('vnc_scale_fit')}</label>
+                        <label className="text-xs font-medium text-slate-300 mb-1 block">
+                          {t('default_mode_label')}
+                        </label>
                         <select
-                          value={spiceScaling}
-                          onChange={(e) => setSpiceScaling(e.target.value as 'fit' | 'actual')}
-                          className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                          value={defaultMode}
+                          onChange={(e) =>
+                            setDefaultMode(e.target.value as 'agent' | 'shell' | 'native')
+                          }
+                          className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                         >
-                          <option value="fit">{t('vnc_scale_fit')}</option>
-                          <option value="actual">{t('vnc_scale_actual')}</option>
+                          <option value="agent">{t('mode_agent_desc')}</option>
+                          <option value="shell">{t('mode_shell_desc')}</option>
+                          <option value="native">{t('mode_native_desc')}</option>
                         </select>
                       </div>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setSpiceShowAdvanced((v) => !v)}
-                    className="text-[11px] text-indigo-300/90 hover:text-indigo-200 transition-colors cursor-pointer"
-                  >
-                    {spiceShowAdvanced ? '▾ ' : '▸ '}
-                    {t('spice_advanced_options')}
-                  </button>
-
-                  {spiceShowAdvanced && (
-                    <div className="space-y-2.5 p-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80">
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <div>
-                          <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_tls_port_label')}</label>
-                          <input
-                            type="number"
-                            value={spiceTlsPort}
-                            onChange={(e) => setSpiceTlsPort(e.target.value)}
-                            placeholder="5901"
-                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[11px] text-slate-400 mb-1 block">{t('spice_proxy_label')}</label>
-                          <input
-                            type="text"
-                            value={spiceProxy}
-                            onChange={(e) => setSpiceProxy(e.target.value)}
-                            placeholder={t('spice_proxy_placeholder')}
-                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200"
-                          />
-                        </div>
-                      </div>
-                      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={spiceUsbRedirect}
-                          onChange={(e) => setSpiceUsbRedirect(e.target.checked)}
-                          className="rounded text-indigo-600"
-                        />
-                        <span>{t('spice_usb_redirect')}</span>
-                      </label>
                     </div>
                   )}
-                </div>
-              )}
 
-              {/* Optional Hybrid In-Tab Web Console URL for RDP / SPICE (Web mode only) */}
-              {((type === 'rdp' && rdpDisplayMode === 'web') || (type === 'spice' && spiceDisplayMode === 'web')) && (
-                <div>
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                    {t('web_gateway_url_label')}
-                  </label>
-                  <input
-                    type="text"
-                    value={webGatewayUrl}
-                    onChange={(e) => setWebGatewayUrl(e.target.value)}
-                    placeholder={t('web_gateway_url_placeholder')}
-                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              )}
+                  {/* X11 Display Server Basic Panel */}
+                  {type === 'x11' && (
+                    <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
+                      <div className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
+                        <AppWindow className="w-3.5 h-3.5" />
+                        <span>{t('proto_x11')} (:0 · TCP 6000)</span>
+                      </div>
+                      <select
+                        value={x11Mode}
+                        onChange={(e) => setX11Mode(e.target.value as 'embedded' | 'external')}
+                        className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                      >
+                        <option value="embedded">{t('x11_mode_embedded')}</option>
+                        <option value="external">{t('x11_mode_external')}</option>
+                      </select>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        {t('x11_forwarding_desc')}
+                      </p>
+                    </div>
+                  )}
 
-              {/* Jump Host (SSH ProxyJump or Local Port Tunnel for RDP/VNC/SPICE) */}
-              {(type === 'ssh' || isGraphicalType) && (
-                <div className="space-y-2.5">
-                  <div>
-                    <div className="flex items-center justify-between gap-2 flex-wrap mb-1">
-                      <label className="text-[11px] font-medium text-slate-400">{t('jump_host')}</label>
-                      {isGraphicalType && savedSessions.some((s) => s.type === 'ssh' && s.host) ? (
-                        <div className="flex items-center gap-1.5 text-[11px]">
-                          <span className="text-slate-500">{t('tunnel_reuse_ssh')}</span>
-                          <select
-                            defaultValue=""
-                            onChange={(e) => {
-                              const sshSess = savedSessions.find((s) => s.id === e.target.value);
-                              if (!sshSess || !sshSess.host) return;
-                              const u = (sshSess.user || 'root').trim();
-                              const p = sshSess.port || 22;
-                              setJumpHost(`${u}@${sshSess.host}:${p}`);
-                              if (sshSess.authType === 'key') {
-                                setJumpHostAuthType('key');
-                                setKeyPath(sshSess.keyPath || '');
-                                setJumpHostPassword('');
-                              } else {
-                                setJumpHostAuthType('password');
-                                setJumpHostPassword(sshSess.password || '');
-                                setSaveJumpHostPassword(Boolean(sshSess.password));
-                              }
-                            }}
-                            className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-[11px] text-indigo-300 focus:outline-none cursor-pointer"
-                          >
-                            <option value="" disabled>
-                              {t('tunnel_select_ssh')}
-                            </option>
-                            {savedSessions
-                              .filter((s) => s.type === 'ssh' && s.host)
-                              .map((s) => (
-                                <option key={s.id} value={s.id}>
-                                  {s.name} ({s.user || 'root'}@{s.host}:{s.port || 22})
+                  {/* SERIAL Basic Panel */}
+                  {type === 'serial' && (
+                    <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-violet-300 flex items-center gap-1.5">
+                          <Cpu className="w-3.5 h-3.5" />
+                          <span>{t('serial_config_title')}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={refreshPorts}
+                          disabled={isRefreshingPorts}
+                          className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer"
+                          title={t('rescan_serial_ports')}
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${isRefreshingPorts ? 'animate-spin' : ''}`}
+                          />
+                          <span>{t('refresh_ports')}</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                            {t('serial_port')}
+                          </label>
+                          {availablePorts.length > 0 ? (
+                            <select
+                              value={serialPort}
+                              onChange={(e) => handleSerialPortChange(e.target.value)}
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                            >
+                              {availablePorts.map((p) => (
+                                <option key={p.port_name} value={p.port_name}>
+                                  {p.port_name} — {p.description}
                                 </option>
                               ))}
-                          </select>
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              value={serialPort}
+                              onChange={(e) => handleSerialPortChange(e.target.value)}
+                              placeholder={t('serial_port_placeholder')}
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                            />
+                          )}
                         </div>
-                      ) : (
-                        <span className="text-[10px] text-indigo-400 font-mono">
-                          {isGraphicalType ? t('graphical_Bastion_hint') : t('jump_host_tip')}
-                        </span>
-                      )}
-                    </div>
-                    <input
-                      type="text"
-                      value={jumpHost}
-                      onChange={(e) => setJumpHost(e.target.value)}
-                      placeholder={t('jump_host_placeholder')}
-                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                    />
-                  </div>
 
-                  {/* Independent SSH Tunnel Authentication (VNC / RDP / SPICE only) */}
-                  {isGraphicalType && jumpHost.trim() && (
-                    <div className="p-3 rounded-xl bg-slate-900/75 border border-indigo-500/25 space-y-2.5">
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <span className="text-[11px] font-semibold text-indigo-300 flex items-center gap-1.5">
-                          <KeyRound className="w-3.5 h-3.5" />
-                          <span>{t('tunnel_auth_section')}</span>
-                        </span>
-                        <div className="flex items-center gap-3 text-[11px]">
-                          <label className="flex items-center gap-1 text-slate-300 cursor-pointer">
-                            <input
-                              type="radio"
-                              name="jumpHostAuthType"
-                              checked={jumpHostAuthType === 'password'}
-                              onChange={() => setJumpHostAuthType('password')}
-                              className="text-indigo-600 focus:ring-0"
-                            />
-                            <span>{t('auth_password')}</span>
+                        <div>
+                          <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                            {t('baud_rate')}
                           </label>
-                          <label className="flex items-center gap-1 text-slate-300 cursor-pointer">
-                            <input
-                              type="radio"
-                              name="jumpHostAuthType"
-                              checked={jumpHostAuthType === 'key'}
-                              onChange={() => setJumpHostAuthType('key')}
-                              className="text-indigo-600 focus:ring-0"
-                            />
-                            <span>{t('auth_key')}</span>
-                          </label>
+                          <select
+                            value={baudRate}
+                            onChange={(e) => setBaudRate(Number(e.target.value))}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value={9600}>9600 ({t('baud_9600_desc')})</option>
+                            <option value={115200}>115200 ({t('baud_115200_desc')})</option>
+                            <option value={1200}>1200</option>
+                            <option value={2400}>2400</option>
+                            <option value={4800}>4800</option>
+                            <option value={19200}>19200</option>
+                            <option value={38400}>38400</option>
+                            <option value={57600}>57600</option>
+                            <option value={230400}>230400</option>
+                            <option value={460800}>460800</option>
+                            <option value={921600}>921600</option>
+                          </select>
                         </div>
                       </div>
 
-                      {jumpHostAuthType === 'password' ? (
+                      <div className="pt-1 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                        <span className="font-mono text-slate-300">
+                          {t('session_serial_framing_summary', { summary: serialFramingSummary })}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveSection('advanced')}
+                          className="text-indigo-400 hover:text-indigo-300 font-medium cursor-pointer"
+                        >
+                          {t('session_tab_advanced')} →
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* NETWORK Protocols Basic Panel (SSH / Telnet / RDP / VNC / SPICE) */}
+                  {isNetworkType && (
+                    <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5">
+                          <Server className="w-3.5 h-3.5" />
+                          <span>{t('session_section_connection')}</span>
+                        </span>
+                        {savedSessions.length > 0 && (
+                          <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                            <span className="text-slate-500">{t('reuse_credentials')}</span>
+                            <select
+                              onChange={(e) => {
+                                const target = savedSessions.find((s) => s.id === e.target.value);
+                                if (!target) return;
+                                if (type !== 'vnc' && type !== 'spice' && target.user) {
+                                  setUser(target.user);
+                                }
+                                if (target.password) setPassword(target.password);
+                                if (type === 'ssh' && target.authType) {
+                                  setAuthType(target.authType);
+                                }
+                                if (type === 'ssh' && target.keyPath) {
+                                  setKeyPath(target.keyPath);
+                                }
+                                if (target.jumpHost) setJumpHost(target.jumpHost);
+                              }}
+                              defaultValue=""
+                              className="bg-slate-900 border border-slate-700 rounded-md px-2 py-0.5 text-[11px] text-indigo-300 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                            >
+                              <option value="" disabled>
+                                {t('select_credentials')}
+                              </option>
+                              {savedSessions.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name} ({s.user || t('account_not_set')})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Host & Port */}
+                      <div className="grid grid-cols-3 gap-2.5">
+                        <div className="col-span-2">
+                          <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                            {t('host_ip')}
+                            <span className="text-rose-400 ml-1">*</span>
+                          </label>
+                          <input
+                            ref={hostInputRef}
+                            type="text"
+                            value={host}
+                            onChange={(e) => handleHostChange(e.target.value)}
+                            placeholder={t('host_placeholder')}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                            {t('port')}
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={65535}
+                            value={port}
+                            onChange={(e) => handlePortChange(e.target.value)}
+                            placeholder={String(getDefaultPort(type))}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Username (SSH / Telnet / RDP) */}
+                      {type !== 'vnc' && type !== 'spice' && (
+                        <div>
+                          <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                            {t('username')}
+                            {(type === 'ssh' || type === 'telnet') && (
+                              <span className="text-rose-400 ml-1">*</span>
+                            )}
+                          </label>
+                          <input
+                            ref={userInputRef}
+                            type="text"
+                            value={user}
+                            onChange={(e) => {
+                              setUser(e.target.value);
+                              if (validationError) setValidationError(null);
+                            }}
+                            placeholder={t('username_placeholder')}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      )}
+
+                      {/* SSH Auth Method Segmented Toggle */}
+                      {type === 'ssh' && (
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <span className="text-[11px] font-medium text-slate-400">
+                            {t('auth_method')}
+                          </span>
+                          <div className="inline-flex rounded-lg bg-slate-900 p-0.5 border border-slate-800 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => setAuthType('password')}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[11px] transition-colors cursor-pointer ${
+                                authType === 'password'
+                                  ? 'bg-indigo-600/30 text-indigo-200 font-semibold'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              <Lock className="w-3 h-3" />
+                              <span>{t('auth_password')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAuthType('key')}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[11px] transition-colors cursor-pointer ${
+                                authType === 'key'
+                                  ? 'bg-indigo-600/30 text-indigo-200 font-semibold'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              <KeyRound className="w-3 h-3" />
+                              <span>{t('auth_key')}</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Password Input */}
+                      {(type !== 'ssh' || authType === 'password') && (
                         <div>
                           <div className="flex items-center justify-between mb-1">
-                            <label className="text-[11px] text-slate-400">{t('tunnel_password_label')}</label>
+                            <label className="text-[11px] font-medium text-slate-400">
+                              {t('password_label')}
+                            </label>
                             <label className="flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer">
                               <input
                                 type="checkbox"
-                                checked={saveJumpHostPassword}
-                                onChange={(e) => setSaveJumpHostPassword(e.target.checked)}
+                                checked={savePassword}
+                                onChange={(e) => setSavePassword(e.target.checked)}
                                 className="rounded text-indigo-600 focus:ring-0"
                               />
-                              <span>{t('tunnel_save_password')}</span>
+                              <span>{t('save_password')}</span>
                             </label>
                           </div>
                           <div className="relative">
                             <input
-                              type={showJumpHostPassword ? 'text' : 'password'}
-                              value={jumpHostPassword}
-                              onChange={(e) => setJumpHostPassword(e.target.value)}
-                              placeholder={t('tunnel_password_placeholder')}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500 pr-8"
+                              type={showPassword ? 'text' : 'password'}
+                              value={password}
+                              onChange={(e) => setPassword(e.target.value)}
+                              placeholder={t('password_placeholder')}
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500 pr-8"
                             />
                             <button
                               type="button"
-                              onClick={() => setShowJumpHostPassword((v) => !v)}
+                              onClick={() => setShowPassword(!showPassword)}
                               className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 cursor-pointer"
                             >
-                              {showJumpHostPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                              {showPassword ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
                             </button>
                           </div>
                         </div>
-                      ) : (
+                      )}
+
+                      {/* SSH Private Key + Vault Managed Key (colocated cleanly on Basic!) */}
+                      {type === 'ssh' && authType === 'key' && (
+                        <div className="space-y-2.5">
+                          <div>
+                            <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                              {t('private_key_path')}
+                            </label>
+                            <input
+                              type="text"
+                              value={keyPath}
+                              onChange={(e) => setKeyPath(e.target.value)}
+                              placeholder={t('private_key_placeholder')}
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                          {availableManagedKeys.length > 0 && (
+                            <div>
+                              <label className="text-[11px] text-slate-400 mb-1 block">
+                                {t('session_managed_ssh_key_label')}
+                              </label>
+                              <select
+                                value={managedKeyId}
+                                onChange={(e) => setManagedKeyId(e.target.value)}
+                                className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                              >
+                                <option value="">{t('session_managed_ssh_key_none')}</option>
+                                {availableManagedKeys.map((k) => (
+                                  <option key={k.id} value={k.id}>
+                                    {k.name} ({k.keyType} · {k.fingerprint.slice(0, 18)})
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Essential Display Mode Card on Basic for Graphical Protocols */}
+                  {(type === 'rdp' || type === 'spice' || type === 'vnc') && (
+                    <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
+                      <span className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
+                        <Monitor className="w-3.5 h-3.5" />
+                        <span>{t('session_section_display')}</span>
+                      </span>
+
+                      {type === 'rdp' && (
                         <div>
-                          <label className="text-[11px] text-slate-400 mb-1 block">{t('private_key_path')}</label>
+                          <label className="text-[11px] text-slate-400 mb-1 block">
+                            {t('rdp_display_mode_label')}
+                          </label>
+                          <select
+                            value={rdpDisplayMode}
+                            onChange={(e) =>
+                              setRdpDisplayMode(
+                                e.target.value as 'embedded' | 'external' | 'web'
+                              )
+                            }
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value="embedded">{t('rdp_mode_embedded')}</option>
+                            <option value="external">{t('rdp_mode_external')}</option>
+                            <option value="web">{t('rdp_mode_web')}</option>
+                          </select>
+                        </div>
+                      )}
+
+                      {type === 'spice' && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="text-[11px] text-slate-400 mb-1 block">
+                              {t('spice_display_mode_label')}
+                            </label>
+                            <select
+                              value={spiceDisplayMode}
+                              onChange={(e) =>
+                                setSpiceDisplayMode(
+                                  e.target.value as 'embedded' | 'external' | 'web'
+                                )
+                              }
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                            >
+                              <option value="embedded">{t('spice_mode_embedded')}</option>
+                              <option value="external">{t('spice_mode_external')}</option>
+                              <option value="web">{t('spice_mode_web')}</option>
+                            </select>
+                          </div>
+                          {spiceDisplayMode === 'embedded' && (
+                            <div>
+                              <label className="text-[11px] text-slate-400 mb-1 block">
+                                {t('vnc_scale_fit')}
+                              </label>
+                              <select
+                                value={spiceScaling}
+                                onChange={(e) =>
+                                  setSpiceScaling(e.target.value as 'fit' | 'actual')
+                                }
+                                className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                              >
+                                <option value="fit">{t('vnc_scale_fit')}</option>
+                                <option value="actual">{t('vnc_scale_actual')}</option>
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {type === 'vnc' && (
+                        <div className="flex items-center justify-between gap-3 flex-wrap">
+                          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={vncViewOnly}
+                              onChange={(e) => setVncViewOnly(e.target.checked)}
+                              className="rounded text-indigo-600"
+                            />
+                            <span>{t('vnc_view_only')}</span>
+                          </label>
+                          <select
+                            value={vncScaling}
+                            onChange={(e) => setVncScaling(e.target.value as 'fit' | 'actual')}
+                            className="px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value="fit">{t('vnc_scale_fit')}</option>
+                            <option value="actual">{t('vnc_scale_actual')}</option>
+                          </select>
+                        </div>
+                      )}
+
+                      {((type === 'rdp' && rdpDisplayMode === 'web') ||
+                        (type === 'spice' && spiceDisplayMode === 'web')) && (
+                        <div>
+                          <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                            {t('web_gateway_url_label')}
+                          </label>
                           <input
                             type="text"
-                            value={keyPath}
-                            onChange={(e) => setKeyPath(e.target.value)}
-                            placeholder={t('tunnel_key_placeholder')}
-                            className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                            value={webGatewayUrl}
+                            onChange={(e) => setWebGatewayUrl(e.target.value)}
+                            placeholder={t('web_gateway_url_placeholder')}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                           />
                         </div>
                       )}
                     </div>
                   )}
                 </div>
-              )}
 
-              {/* SSH ProxyCommand & RemoteCommand */}
-              {type === 'ssh' && (
-                <div className="grid grid-cols-1 gap-2.5">
-                  <div>
-                    <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                      {t('remote_command_label')}
-                    </label>
-                    <input
-                      type="text"
-                      value={remoteCommand}
-                      onChange={(e) => setRemoteCommand(e.target.value)}
-                      placeholder={t('remote_command_placeholder')}
-                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                {/* ================= SECTION: TUNNEL & PROXY ================= */}
+                {supportsTunnelTab && (
+                  <div className={activeSection === 'tunnel' ? 'space-y-4' : 'hidden'}>
+                    <TunnelAuthFields
+                      type={type}
+                      isGraphicalType={isGraphicalType}
+                      savedSessions={savedSessions}
+                      jumpHost={jumpHost}
+                      onJumpHostChange={setJumpHost}
+                      jumpHostAuthType={jumpHostAuthType}
+                      onJumpHostAuthTypeChange={setJumpHostAuthType}
+                      jumpHostPassword={jumpHostPassword}
+                      onJumpHostPasswordChange={setJumpHostPassword}
+                      showJumpHostPassword={showJumpHostPassword}
+                      onToggleShowJumpHostPassword={() => setShowJumpHostPassword((v) => !v)}
+                      saveJumpHostPassword={saveJumpHostPassword}
+                      onSaveJumpHostPasswordChange={setSaveJumpHostPassword}
+                      keyPath={keyPath}
+                      onKeyPathChange={setKeyPath}
+                      proxyCommand={proxyCommand}
+                      onProxyCommandChange={setProxyCommand}
+                      remoteCommand={remoteCommand}
+                      onRemoteCommandChange={setRemoteCommand}
                     />
                   </div>
-                  <div>
-                    <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                      {t('proxy_command_label')}
-                    </label>
-                    <input
-                      type="text"
-                      value={proxyCommand}
-                      onChange={(e) => setProxyCommand(e.target.value)}
-                      placeholder={t('proxy_command_placeholder')}
-                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                )}
+
+                {/* ================= SECTION: TERMINAL & 2FA (SSH / Telnet) ================= */}
+                {supportsTerminalTab && (
+                  <div className={activeSection === 'terminal' ? 'space-y-4' : 'hidden'}>
+                    <TerminalExtrasFields
+                      defaultMode={defaultMode}
+                      onDefaultModeChange={setDefaultMode}
+                      encoding={encoding}
+                      onEncodingChange={setEncoding}
+                      totpEntryId={totpEntryId}
+                      onTotpEntryIdChange={setTotpEntryId}
+                      totpAutoFill={totpAutoFill}
+                      onTotpAutoFillChange={setTotpAutoFill}
+                      availableTotps={availableTotps}
                     />
                   </div>
-                </div>
-              )}
+                )}
 
-              {/* SSH Algorithm Compatibility & X11 Forwarding */}
-              {type === 'ssh' && (
-                <div className="space-y-2.5">
-                  <div>
-                    <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                      {t('ssh_algorithms_label')}
-                    </label>
-                    <select
-                      value={sshAlgorithms}
-                      onChange={(e) => setSshAlgorithms(e.target.value as 'legacy' | 'standard' | 'all')}
-                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                    >
-                      <option value="legacy">{t('ssh_algo_legacy')}</option>
-                      <option value="standard">{t('ssh_algo_standard')}</option>
-                      <option value="all">{t('ssh_algo_all')}</option>
-                    </select>
-                  </div>
-
-                  <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 hover:border-fuchsia-500/40 cursor-pointer transition-colors">
-                    <input
-                      type="checkbox"
-                      checked={x11Forwarding}
-                      onChange={(e) => setX11Forwarding(e.target.checked)}
-                      className="mt-0.5 rounded text-indigo-600 focus:ring-0"
-                    />
-                    <div className="space-y-0.5">
-                      <div className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
-                        <AppWindow className="w-3.5 h-3.5 text-fuchsia-400" />
-                        <span>{t('x11_forwarding_label')}</span>
+                {/* ================= SECTION: DISPLAY & DEVICES (RDP) ================= */}
+                {supportsDisplayTab && (
+                  <div className={activeSection === 'display' ? 'space-y-4' : 'hidden'}>
+                    <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="text-xs font-medium text-slate-300 mb-1 block">
+                            {t('rdp_resolution_label')}
+                          </label>
+                          <select
+                            value={rdpResolution}
+                            onChange={(e) =>
+                              setRdpResolution(
+                                e.target.value as
+                                  | 'smart'
+                                  | '1920x1080'
+                                  | '1600x900'
+                                  | '1366x768'
+                                  | 'fullscreen'
+                              )
+                            }
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value="smart">{t('rdp_res_smart')}</option>
+                            <option value="1920x1080">1920 × 1080</option>
+                            <option value="1600x900">1600 × 900</option>
+                            <option value="1366x768">1366 × 768</option>
+                            <option value="fullscreen">{t('rdp_res_fullscreen')}</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-xs font-medium text-slate-300 mb-1 block">
+                            {t('rdp_audio_label')}
+                          </label>
+                          <select
+                            value={rdpAudio}
+                            onChange={(e) =>
+                              setRdpAudio(Number(e.target.value) as 0 | 1 | 2)
+                            }
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value={0}>{t('rdp_audio_local')}</option>
+                            <option value={1}>{t('rdp_audio_remote')}</option>
+                            <option value={2}>{t('rdp_audio_mute')}</option>
+                          </select>
+                        </div>
                       </div>
-                      <p className="text-[10px] text-slate-400 leading-relaxed">
-                        {t('x11_forwarding_desc')}
-                      </p>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                        <label className="flex items-center gap-2.5 px-3 py-2 rounded-lg bg-slate-900/80 border border-slate-800 hover:border-indigo-500/40 text-xs text-slate-300 cursor-pointer transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={rdpClipboard}
+                            onChange={(e) => setRdpClipboard(e.target.checked)}
+                            className="rounded text-indigo-600"
+                          />
+                          <span className="truncate">{t('rdp_clipboard_label')}</span>
+                        </label>
+                        <label className="flex items-center gap-2.5 px-3 py-2 rounded-lg bg-slate-900/80 border border-slate-800 hover:border-indigo-500/40 text-xs text-slate-300 cursor-pointer transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={rdpDrives}
+                            onChange={(e) => setRdpDrives(e.target.checked)}
+                            className="rounded text-indigo-600"
+                          />
+                          <span className="truncate">{t('rdp_drives_label')}</span>
+                        </label>
+                      </div>
                     </div>
-                  </label>
-                </div>
-              )}
+                  </div>
+                )}
 
-              {/* Default Terminal Mode */}
-              {!isGraphicalType && (
-                <div>
-                  <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                    {t('default_mode_label')}
-                  </label>
-                  <select
-                    value={defaultMode}
-                    onChange={(e) => setDefaultMode(e.target.value as 'agent' | 'shell' | 'native')}
-                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                  >
-                    <option value="agent">{t('mode_agent_desc')}</option>
-                    <option value="shell">{t('mode_shell_desc')}</option>
-                    <option value="native">{t('mode_native_desc')}</option>
-                  </select>
-                </div>
-              )}
-            </div>
-          )}
+                {/* ================= SECTION: ADVANCED (SSH / SPICE / Serial) ================= */}
+                {supportsAdvancedTab && (
+                  <div className={activeSection === 'advanced' ? 'space-y-4' : 'hidden'}>
+                    {/* SSH Advanced */}
+                    {type === 'ssh' && (
+                      <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3.5">
+                        <div>
+                          <label className="text-xs font-medium text-slate-300 mb-1 block">
+                            {t('ssh_algorithms_label')}
+                          </label>
+                          <select
+                            value={sshAlgorithms}
+                            onChange={(e) =>
+                              setSshAlgorithms(e.target.value as 'legacy' | 'standard' | 'all')
+                            }
+                            className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value="legacy">{t('ssh_algo_legacy')}</option>
+                            <option value="standard">{t('ssh_algo_standard')}</option>
+                            <option value="all">{t('ssh_algo_all')}</option>
+                          </select>
+                        </div>
 
-          {/* Per-Session Character Encoding (SSH / Telnet / Serial) */}
-          {(type === 'ssh' || type === 'telnet' || type === 'serial') && (
-            <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800/80">
-              <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                {t('session_encoding_label')}
-              </label>
-              <select
-                value={encoding}
-                onChange={(e) => setEncoding(e.target.value as SessionEncoding)}
-                className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-              >
-                <option value="auto">{t('session_encoding_auto')}</option>
-                <option value="utf-8">{t('session_encoding_utf8')}</option>
-                <option value="gb18030">{t('session_encoding_gb18030')}</option>
-                <option value="big5">{t('session_encoding_big5')}</option>
-                <option value="shift_jis">{t('session_encoding_shift_jis')}</option>
-                <option value="euc-kr">{t('session_encoding_euc_kr')}</option>
-              </select>
-            </div>
-          )}
+                        <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-900/80 border border-slate-800 hover:border-fuchsia-500/40 cursor-pointer transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={x11Forwarding}
+                            onChange={(e) => setX11Forwarding(e.target.checked)}
+                            className="mt-0.5 rounded text-indigo-600 focus:ring-0"
+                          />
+                          <div className="space-y-0.5">
+                            <div className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
+                              <AppWindow className="w-3.5 h-3.5 text-fuchsia-400" />
+                              <span>{t('x11_forwarding_label')}</span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 leading-relaxed">
+                              {t('x11_forwarding_desc')}
+                            </p>
+                          </div>
+                        </label>
+                      </div>
+                    )}
 
-          {/* Cross-Platform Vault Managed SSH Key & 2FA Authentication Binding (SSH / Telnet / Serial) */}
-          {(type === 'ssh' || type === 'telnet' || type === 'serial') && (
-            <div className="p-3 rounded-xl bg-slate-900/50 border border-slate-800/80 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-sky-300 flex items-center gap-1.5">
-                  <KeyRound className="w-3.5 h-3.5" />
-                  <span>{t('session_2fa_vault_section')}</span>
-                </span>
+                    {/* SPICE Advanced */}
+                    {type === 'spice' && (
+                      <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
+                        <div className="text-xs font-semibold text-fuchsia-300 flex items-center gap-1.5">
+                          <Sliders className="w-3.5 h-3.5" />
+                          <span>{t('session_spice_tls_section')}</span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[11px] text-slate-400 mb-1 block">
+                              {t('spice_tls_port_label')}
+                            </label>
+                            <input
+                              type="number"
+                              value={spiceTlsPort}
+                              onChange={(e) => setSpiceTlsPort(e.target.value)}
+                              placeholder="5901"
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] text-slate-400 mb-1 block">
+                              {t('spice_proxy_label')}
+                            </label>
+                            <input
+                              type="text"
+                              value={spiceProxy}
+                              onChange={(e) => setSpiceProxy(e.target.value)}
+                              placeholder={t('spice_proxy_placeholder')}
+                              className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="text-[11px] text-slate-400 mb-1 block">
+                            {t('spice_host_subject_label')}
+                          </label>
+                          <input
+                            type="text"
+                            value={spiceHostSubject}
+                            onChange={(e) => setSpiceHostSubject(e.target.value)}
+                            placeholder="CN=pve.example.com"
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                        <label className="flex items-center gap-2.5 px-3 py-2 rounded-lg bg-slate-900/80 border border-slate-800 hover:border-indigo-500/40 text-xs text-slate-300 cursor-pointer transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={spiceUsbRedirect}
+                            onChange={(e) => setSpiceUsbRedirect(e.target.checked)}
+                            className="rounded text-indigo-600"
+                          />
+                          <span>{t('spice_usb_redirect')}</span>
+                        </label>
+                      </div>
+                    )}
+
+                    {/* Serial Advanced (UART Framing + Terminal Mode / Encoding / 2FA) */}
+                    {type === 'serial' && (
+                      <>
+                        <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-2.5">
+                          <div className="text-xs font-semibold text-violet-300">
+                            {t('session_section_serial_framing')}
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                            <div>
+                              <label className="text-[11px] text-slate-400 mb-1 block">
+                                {t('data_bits_label')}
+                              </label>
+                              <select
+                                value={dataBits}
+                                onChange={(e) => setDataBits(Number(e.target.value))}
+                                className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200"
+                              >
+                                <option value={8}>8</option>
+                                <option value={7}>7</option>
+                                <option value={6}>6</option>
+                                <option value={5}>5</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="text-[11px] text-slate-400 mb-1 block">
+                                {t('stop_bits_label')}
+                              </label>
+                              <select
+                                value={stopBits}
+                                onChange={(e) => setStopBits(Number(e.target.value))}
+                                className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200"
+                              >
+                                <option value={1}>1</option>
+                                <option value={2}>2</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="text-[11px] text-slate-400 mb-1 block">
+                                {t('parity_label')}
+                              </label>
+                              <select
+                                value={parity}
+                                onChange={(e) =>
+                                  setParity(e.target.value as 'none' | 'even' | 'odd')
+                                }
+                                className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200"
+                              >
+                                <option value="none">{t('parity_none')}</option>
+                                <option value="even">{t('parity_even')}</option>
+                                <option value="odd">{t('parity_odd')}</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="text-[11px] text-slate-400 mb-1 block">
+                                {t('flow_control_label')}
+                              </label>
+                              <select
+                                value={flowControl}
+                                onChange={(e) =>
+                                  setFlowControl(
+                                    e.target.value as 'none' | 'software' | 'hardware'
+                                  )
+                                }
+                                className="w-full px-2 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200"
+                              >
+                                <option value="none">{t('flow_none')}</option>
+                                <option value="software">{t('flow_software')}</option>
+                                <option value="hardware">{t('flow_hardware')}</option>
+                              </select>
+                            </div>
+                          </div>
+                        </div>
+
+                        <TerminalExtrasFields
+                          defaultMode={defaultMode}
+                          onDefaultModeChange={setDefaultMode}
+                          encoding={encoding}
+                          onEncodingChange={setEncoding}
+                          totpEntryId={totpEntryId}
+                          onTotpEntryIdChange={setTotpEntryId}
+                          totpAutoFill={totpAutoFill}
+                          onTotpAutoFillChange={setTotpAutoFill}
+                          availableTotps={availableTotps}
+                        />
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
+            </div>
 
-              {type === 'ssh' && authType === 'key' && availableManagedKeys.length > 0 && (
-                <div>
-                  <label className="text-[11px] text-slate-400 mb-1 block">
-                    {t('session_managed_ssh_key_label')}
-                  </label>
-                  <select
-                    value={managedKeyId}
-                    onChange={(e) => setManagedKeyId(e.target.value)}
-                    className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  >
-                    <option value="">{t('session_managed_ssh_key_none')}</option>
-                    {availableManagedKeys.map((k) => (
-                      <option key={k.id} value={k.id}>
-                        {k.name} ({k.keyType} · {k.fingerprint.slice(0, 18)})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
-                <div>
-                  <label className="text-[11px] text-slate-400 mb-1 block">
-                    {t('session_2fa_token_label')}
-                  </label>
-                  <select
-                    value={totpEntryId}
-                    onChange={(e) => setTotpEntryId(e.target.value)}
-                    className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  >
-                    <option value="">{t('session_2fa_token_none')}</option>
-                    {availableTotps.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <label
-                  className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer ${
-                    totpEntryId
-                      ? 'bg-slate-950 border-slate-700/80 text-slate-200'
-                      : 'bg-slate-950/40 border-slate-800/60 text-slate-500 cursor-not-allowed'
-                  }`}
+            {/* Pinned Footer — Action Buttons Always Accessible Without Scrolling */}
+            <div className="px-5 py-3 border-t border-slate-800 bg-[#0d1322] flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-3.5 py-2 rounded-lg text-xs font-medium text-slate-400 hover:bg-slate-800 hover:text-slate-200 transition-colors cursor-pointer shrink-0"
                 >
-                  <input
-                    type="checkbox"
-                    disabled={!totpEntryId}
-                    checked={totpAutoFill}
-                    onChange={(e) => setTotpAutoFill(e.target.checked)}
-                    className="rounded text-indigo-600 focus:ring-0"
-                  />
-                  <span className="truncate">{t('session_2fa_autofill_label')}</span>
-                </label>
+                  {t('cancel')}
+                </button>
+                {navItems.length > 1 && (
+                  <span className="hidden sm:inline text-[11px] text-slate-500 truncate">
+                    {t('session_advanced_hint')}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={(e) => handleSubmit(e, false)}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 transition-colors cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{t('save_session')}</span>
+                </button>
+                <button
+                  type="submit"
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 transition-colors shadow-md shadow-indigo-600/30 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>{t('save_and_connect')} ↵</span>
+                </button>
               </div>
             </div>
-          )}
-
-          {/* Action Buttons */}
-          <div className="pt-3 border-t border-slate-800 flex items-center justify-between">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              {t('cancel')}
-            </button>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={(e) => handleSubmit(e, false)}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 transition-colors cursor-pointer"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>{t('save_session')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={(e) => handleSubmit(e, true)}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 transition-colors shadow-md shadow-indigo-600/30 cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                <span>{t('save_and_connect')} ↵</span>
-              </button>
-            </div>
-          </div>
-        </form>
+          </form>
         )}
       </div>
     </div>
