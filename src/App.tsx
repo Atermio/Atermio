@@ -3879,6 +3879,7 @@ export function App() {
         groups={groups}
         defaultGroupId={modalDefaultGroupId}
         savedSessions={savedSessions}
+        onOpenTotpVault={() => setIsTotpVaultOpen(true)}
       />
       </ErrorBoundary>
       )}

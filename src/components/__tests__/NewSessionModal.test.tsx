@@ -1,13 +1,20 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { NewSessionModal } from '../NewSessionModal';
 import { setLanguage } from '../../utils/i18n';
-import type { SavedSession, SessionGroup } from '../../types';
+import type { SavedSession, SessionGroup, TotpEntrySummary, VaultStatus } from '../../types';
+
+const vaultMocks = vi.hoisted(() => ({
+  fetchVaultStatus: vi.fn<() => Promise<VaultStatus>>(),
+  listManagedSshKeys: vi.fn(),
+  listTotpEntries: vi.fn<() => Promise<TotpEntrySummary[]>>(),
+}));
 
 vi.mock('../../utils/vault', () => ({
-  listManagedSshKeys: vi.fn().mockResolvedValue([]),
-  listTotpEntries: vi.fn().mockResolvedValue([]),
+  fetchVaultStatus: vaultMocks.fetchVaultStatus,
+  listManagedSshKeys: vaultMocks.listManagedSshKeys,
+  listTotpEntries: vaultMocks.listTotpEntries,
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -16,9 +23,35 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 const DEFAULT_GROUPS: SessionGroup[] = [{ id: 'default', name: 'Default', isDefault: true }];
 
+const UNLOCKED_VAULT_STATUS: VaultStatus = {
+  mode: 'os_keyring',
+  unlocked: true,
+  keyringAvailable: true,
+  autoLockMinutes: 0,
+  managedKeysCount: 0,
+};
+
+const SAMPLE_TOTP_ENTRY: TotpEntrySummary = {
+  id: 'totp-prod-1',
+  label: 'Prod Bastion (ops)',
+  issuer: 'Bastion',
+  account: 'ops',
+  group: '',
+  kind: 'totp',
+  algorithm: 'SHA1',
+  digits: 6,
+  period: 30,
+  counter: 0,
+  createdAt: 1700000000,
+  updatedAt: 1700000000,
+};
+
 describe('NewSessionModal tabbed protocol configuration', () => {
   beforeEach(() => {
     setLanguage('en-US');
+    vaultMocks.fetchVaultStatus.mockReset().mockResolvedValue(UNLOCKED_VAULT_STATUS);
+    vaultMocks.listManagedSshKeys.mockReset().mockResolvedValue([]);
+    vaultMocks.listTotpEntries.mockReset().mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -249,5 +282,130 @@ describe('NewSessionModal tabbed protocol configuration', () => {
         defaultGroupId="default"
       />
     );
+  });
+
+  it('explains empty 2FA vault state, opens 2FA Vault, refreshes on update, and guards autofill until bound', async () => {
+    const onSave = vi.fn();
+    const onClose = vi.fn();
+    const onOpenTotpVault = vi.fn();
+    const initial: SavedSession = {
+      id: 'sess-2fa',
+      name: 'Bastion SSH',
+      type: 'ssh',
+      groupId: 'default',
+      host: '10.0.2.55',
+      port: 22,
+      user: 'ops',
+      authType: 'password',
+      savedAt: Date.now(),
+    };
+
+    render(
+      <NewSessionModal
+        isOpen={true}
+        onClose={onClose}
+        onSave={onSave}
+        onOpenTotpVault={onOpenTotpVault}
+        initialData={initial}
+        groups={DEFAULT_GROUPS}
+        defaultGroupId="default"
+      />
+    );
+
+    // Switch to Terminal & 2FA tab
+    fireEvent.click(document.querySelector('[data-section-tab="terminal"]')!);
+
+    // Empty vault shows guidance + Manage 2FA Vault button + disabled autofill explanation
+    expect(
+      await screen.findByText(
+        'No 2FA tokens saved yet. Add one in the 2FA Vault to bind it to this session.'
+      )
+    ).toBeTruthy();
+    expect(
+      screen.getByText('Select a bound 2FA token above to enable automatic code filling.')
+    ).toBeTruthy();
+
+    const autofillCheckbox = screen
+      .getByText('Auto-fill 2FA on prompt (waits for next cycle if <3s left)')
+      .closest('label')!
+      .querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(autofillCheckbox.disabled).toBe(true);
+
+    // Clicking "Manage 2FA Vault" invokes callback
+    fireEvent.click(screen.getByText('Manage 2FA Vault'));
+    expect(onOpenTotpVault).toHaveBeenCalledTimes(1);
+
+    // Simulate user adding a token in TotpVaultModal and broadcasting live refresh event
+    vaultMocks.listTotpEntries.mockResolvedValue([SAMPLE_TOTP_ENTRY]);
+    window.dispatchEvent(new CustomEvent('aiterminal_totp_updated'));
+
+    await waitFor(() => {
+      expect(screen.getByText('Prod Bastion (ops)')).toBeTruthy();
+    });
+
+    // Bind the newly available 2FA token -> enables autofill checkbox
+    const totpSelect = screen.getByText('Prod Bastion (ops)').closest('select') as HTMLSelectElement;
+    fireEvent.change(totpSelect, { target: { value: 'totp-prod-1' } });
+    expect(autofillCheckbox.disabled).toBe(false);
+
+    fireEvent.click(autofillCheckbox);
+    expect(autofillCheckbox.checked).toBe(true);
+
+    // Unbinding automatically clears autofill and disables checkbox again
+    fireEvent.change(totpSelect, { target: { value: '' } });
+    expect(autofillCheckbox.disabled).toBe(true);
+    expect(autofillCheckbox.checked).toBe(false);
+
+    // Re-bind, enable autofill, and save
+    fireEvent.change(totpSelect, { target: { value: 'totp-prod-1' } });
+    fireEvent.click(autofillCheckbox);
+    fireEvent.submit(document.querySelector('form')!);
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const saved = onSave.mock.calls[0][0];
+    expect(saved.totpEntryId).toBe('totp-prod-1');
+    expect(saved.totpAutoFill).toBe(true);
+  });
+
+  it('displays locked vault guidance when credential vault is locked', async () => {
+    vaultMocks.fetchVaultStatus.mockResolvedValue({
+      mode: 'master_password',
+      unlocked: false,
+      keyringAvailable: true,
+      autoLockMinutes: 15,
+      managedKeysCount: 0,
+    });
+
+    const initial: SavedSession = {
+      id: 'sess-locked',
+      name: 'Locked Host',
+      type: 'ssh',
+      groupId: 'default',
+      host: '10.0.2.60',
+      port: 22,
+      user: 'ops',
+      authType: 'password',
+      savedAt: Date.now(),
+    };
+
+    render(
+      <NewSessionModal
+        isOpen={true}
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+        onOpenTotpVault={vi.fn()}
+        initialData={initial}
+        groups={DEFAULT_GROUPS}
+        defaultGroupId="default"
+      />
+    );
+
+    fireEvent.click(document.querySelector('[data-section-tab="terminal"]')!);
+
+    expect(
+      await screen.findByText(
+        'Credential Vault is locked. Unlock it in the 2FA Vault to add tokens or generate auto-fill codes.'
+      )
+    ).toBeTruthy();
   });
 });

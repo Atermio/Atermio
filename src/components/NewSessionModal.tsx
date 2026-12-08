@@ -8,7 +8,7 @@ import {
   TotpEntrySummary,
   ManagedSshKeySummary,
 } from '../types';
-import { listManagedSshKeys, listTotpEntries } from '../utils/vault';
+import { fetchVaultStatus, listManagedSshKeys, listTotpEntries } from '../utils/vault';
 import { useI18n } from '../utils/i18n';
 import {
   X,
@@ -55,6 +55,7 @@ interface NewSessionModalProps {
   groups: SessionGroup[];
   defaultGroupId?: string;
   savedSessions?: SavedSession[];
+  onOpenTotpVault?: () => void;
 }
 
 const COMMON_PORT_PROTOCOLS: Record<number, string> = {
@@ -100,6 +101,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   groups,
   defaultGroupId,
   savedSessions = [],
+  onOpenTotpVault,
 }) => {
   const { t } = useI18n();
   const [step, setStep] = useState<'select' | 'configure'>(initialData ? 'configure' : 'select');
@@ -120,6 +122,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [totpAutoFill, setTotpAutoFill] = useState(false);
   const [availableTotps, setAvailableTotps] = useState<TotpEntrySummary[]>([]);
   const [availableManagedKeys, setAvailableManagedKeys] = useState<ManagedSshKeySummary[]>([]);
+  const [vaultLocked, setVaultLocked] = useState<boolean>(false);
   const [jumpHost, setJumpHost] = useState('');
   const [jumpHostAuthType, setJumpHostAuthType] = useState<'password' | 'key'>('password');
   const [jumpHostPassword, setJumpHostPassword] = useState('');
@@ -346,11 +349,27 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     }
   }, [initialData, isOpen, defaultGroupId]);
 
-  useEffect(() => {
-    if (!isOpen) return;
+  const loadVaultCredentials = useCallback(() => {
+    fetchVaultStatus()
+      .then((status) => {
+        setVaultLocked(!status.unlocked);
+      })
+      .catch(ignoreNonFatal('NewSessionModal'));
     listTotpEntries().then(setAvailableTotps).catch(ignoreNonFatal('NewSessionModal'));
     listManagedSshKeys().then(setAvailableManagedKeys).catch(ignoreNonFatal('NewSessionModal'));
-  }, [isOpen]);
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    loadVaultCredentials();
+    const onRefresh = () => loadVaultCredentials();
+    window.addEventListener('aiterminal_totp_updated', onRefresh);
+    window.addEventListener('aiterminal_vault_changed', onRefresh);
+    return () => {
+      window.removeEventListener('aiterminal_totp_updated', onRefresh);
+      window.removeEventListener('aiterminal_vault_changed', onRefresh);
+    };
+  }, [isOpen, loadVaultCredentials]);
 
   // Protocol-adaptive left navigation tabs with live "configured" badge status
   const navItems: SectionNavItem[] = useMemo(() => {
@@ -1566,6 +1585,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       totpAutoFill={totpAutoFill}
                       onTotpAutoFillChange={setTotpAutoFill}
                       availableTotps={availableTotps}
+                      vaultLocked={vaultLocked}
+                      onOpenTotpVault={onOpenTotpVault}
                     />
                   </div>
                 )}
@@ -1825,6 +1846,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                           totpAutoFill={totpAutoFill}
                           onTotpAutoFillChange={setTotpAutoFill}
                           availableTotps={availableTotps}
+                          vaultLocked={vaultLocked}
+                          onOpenTotpVault={onOpenTotpVault}
                         />
                       </>
                     )}
