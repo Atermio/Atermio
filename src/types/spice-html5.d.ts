@@ -16,6 +16,9 @@ declare module '@spice-project/spice-html5/src/enums.js' {
     SPICE_CHANNEL_PORT: number;
     SPICE_MSG_MAIN_CHANNELS_LIST: number;
     SPICE_MSG_MAIN_MULTI_MEDIA_TIME: number;
+    SPICE_MSG_MAIN_AGENT_DATA: number;
+    SPICE_MSG_MAIN_AGENT_DISCONNECTED: number;
+    VD_AGENT_FILE_XFER_STATUS: number;
     SPICE_MSG_DISPLAY_RESET: number;
     SPICE_MSG_DISPLAY_COPY_BITS: number;
     SPICE_MSG_DISPLAY_INVAL_LIST: number;
@@ -413,6 +416,20 @@ declare module '@spice-project/spice-html5/src/spicemsg.js' {
     code: number;
     constructor(e?: KeyboardEvent);
   }
+
+  export class VDAgentAnnounceCapabilities {
+    request: number;
+    caps: number;
+    constructor(request: number | ArrayBuffer, caps?: number);
+    buffer_size(): number;
+    to_buffer(a: ArrayBuffer, at?: number): void;
+  }
+
+  export class VDAgentFileXferStatusMessage {
+    id: number;
+    result: number;
+    constructor(data: ArrayBuffer);
+  }
 }
 
 declare module '@spice-project/spice-html5/src/spicedataview.js' {
@@ -546,6 +563,9 @@ declare module '@spice-project/spice-html5/src/spiceconn.js' {
     handle_mouse_mode(current: number, supported: number): void;
     stop(msg?: string): void;
     resize_window(flags: number, width: number, height: number, depth: number, x: number, y: number): void;
+    announce_agent_capabilities(request: number): void;
+    send_agent_message(type: number, message: { buffer_size(): number; to_buffer(a: ArrayBuffer, at?: number): void }): void;
+    handle_file_xfer_status(status: unknown): void;
     process_channel_message(msg: { type: number; data: ArrayBuffer }): boolean;
   }
 

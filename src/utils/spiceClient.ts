@@ -19,6 +19,12 @@ import type {
 } from '@spice-project/spice-html5/src/spicetype.js';
 import { decodeSpiceGlzToWeb, SpiceGlzDecoderWindow } from './spiceGlzDecoder';
 import { encodeSpiceCursorToCss, readUint64CacheKey } from './spiceCursor';
+import {
+  buildClientAgentCapabilitiesMask,
+  createRawAgentPayload,
+  SpiceClipboardController,
+  VDAgentMessageAssembler,
+} from './spiceClipboard';
 import type {
   SpiceConn,
   SpiceConnOptions,
@@ -80,6 +86,8 @@ export interface SpiceDiagnosticsSnapshot {
   lastWarning: string | null;
   inputsError: string | null;
   cursorError: string | null;
+  agentConnected: boolean;
+  clipboardSupported: boolean;
 }
 
 interface InternalSpiceDiagnostics {
@@ -214,6 +222,10 @@ export interface EmbeddedSpiceOptions {
   isViewOnly: () => boolean;
   onConnected?: () => void;
   onAgentReady?: () => void;
+  onAgentStateChange?: (connected: boolean, clipboardReady: boolean) => void;
+  onRemoteClipboardText?: (text: string) => void;
+  onBeforePasteShortcut?: () => Promise<void> | void;
+  onCanvasFocusOrRightClick?: () => void;
   onSurfaceResize?: (width: number, height: number, canvas: HTMLCanvasElement) => void;
   onError?: (message: string, kind: 'auth' | 'tls' | 'network' | 'protocol') => void;
 }
@@ -229,6 +241,7 @@ type SurfaceCanvas = HTMLCanvasElement & {
     windowMouseup: (e: MouseEvent) => void;
     keydown: (e: KeyboardEvent) => void;
     keyup: (e: KeyboardEvent) => void;
+    focus: () => void;
     wheel: (e: WheelEvent) => void;
     mouseout: (e: MouseEvent) => void;
   };
@@ -250,6 +263,8 @@ interface EmbeddedMainConnInternal extends SpiceMainConnType {
   __aitCursorRetryTimer?: ReturnType<typeof setTimeout> | null;
   __aitDiag: InternalSpiceDiagnostics;
   __aitCompressionMode: SpiceCompressionMode;
+  __aitAgentAssembler?: VDAgentMessageAssembler;
+  __aitClipboard?: SpiceClipboardController;
   display?: PatchedDisplayConnInternal;
   cursor?: PatchedCursorConnInternal;
 }
@@ -1906,9 +1921,45 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     const mouseCtrl = new SpiceMouseInputController(canvas, () => parent, allowInput);
     parent.__aitMouseController = mouseCtrl;
 
+    let keyChain: Promise<void> = Promise.resolve();
+    let pendingPasteCount = 0;
+
+    const resolveEffectiveKeyEvent = (e: KeyboardEvent): KeyboardEvent | null => {
+      if (isSupportedSpiceKeyCode(e.keyCode) && !e.isComposing) {
+        return e;
+      }
+      // Recover Ctrl/Alt/Meta shortcuts (e.g. Ctrl+C / Ctrl+V) when Windows Chinese IME reports keyCode=229
+      if ((e.ctrlKey || e.altKey || e.metaKey) && e.code) {
+        let fallbackCode = 0;
+        if (e.code.startsWith('Key') && e.code.length === 4) {
+          const c = e.code.charCodeAt(3);
+          if (c >= 65 && c <= 90) fallbackCode = c;
+        } else if (e.code.startsWith('Digit') && e.code.length === 6) {
+          const c = e.code.charCodeAt(5);
+          if (c >= 48 && c <= 57) fallbackCode = c;
+        }
+        if (fallbackCode > 0 && isSupportedSpiceKeyCode(fallbackCode)) {
+          return {
+            keyCode: fallbackCode,
+            shiftKey: e.shiftKey,
+            ctrlKey: e.ctrlKey,
+            altKey: e.altKey,
+            metaKey: e.metaKey,
+            preventDefault: () => e.preventDefault(),
+          } as unknown as KeyboardEvent;
+        }
+      }
+      return null;
+    };
+
     const handlers: NonNullable<SurfaceCanvas['__aitHandlers']> = {
       mousemove: (e: MouseEvent) => mouseCtrl.handleMouseMove(e),
-      mousedown: (e: MouseEvent) => mouseCtrl.handleMouseDown(e),
+      mousedown: (e: MouseEvent) => {
+        if (e.button === 2 || e.button === 1) {
+          parent.__aitOpts.onCanvasFocusOrRightClick?.();
+        }
+        mouseCtrl.handleMouseDown(e);
+      },
       contextmenu: (e: MouseEvent) => {
         e.preventDefault();
         Inputs.handle_contextmenu.call(canvas, e);
@@ -1917,16 +1968,90 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
       windowMouseup: (e: MouseEvent) => mouseCtrl.handleWindowMouseUp(e),
       keydown: (e: KeyboardEvent) => {
         if (!allowInput()) return;
-        if (e.isComposing || !isSupportedSpiceKeyCode(e.keyCode)) return;
-        Inputs.handle_keydown.call(canvas, e);
+        const effective = resolveEffectiveKeyEvent(e);
+        if (!effective) return;
+
+        const isPasteShortcut =
+          (e.ctrlKey && !e.altKey && (e.code === 'KeyV' || effective.keyCode === 86)) ||
+          (e.shiftKey && !e.ctrlKey && !e.altKey && (e.key === 'Insert' || effective.keyCode === 45));
+
+        if (isPasteShortcut && parent.__aitOpts.onBeforePasteShortcut) {
+          e.preventDefault();
+          const snapshot = {
+            keyCode: effective.keyCode,
+            shiftKey: effective.shiftKey,
+            ctrlKey: effective.ctrlKey,
+            altKey: effective.altKey,
+            metaKey: effective.metaKey,
+            preventDefault: () => {},
+          } as unknown as KeyboardEvent;
+          pendingPasteCount++;
+          keyChain = keyChain.then(async () => {
+            try {
+              await parent.__aitOpts.onBeforePasteShortcut?.();
+            } catch {
+              // Ignore clipboard sync error and still deliver keydown
+            } finally {
+              pendingPasteCount = Math.max(0, pendingPasteCount - 1);
+            }
+            if (!allowInput()) return;
+            Inputs.handle_keydown.call(canvas, snapshot);
+            if (parent.inputs?.state === 'ready') {
+              parent.__aitDiag.keyTx++;
+            }
+          });
+          return;
+        }
+
+        if (pendingPasteCount > 0) {
+          e.preventDefault();
+          const snapshot = {
+            keyCode: effective.keyCode,
+            shiftKey: effective.shiftKey,
+            ctrlKey: effective.ctrlKey,
+            altKey: effective.altKey,
+            metaKey: effective.metaKey,
+            preventDefault: () => {},
+          } as unknown as KeyboardEvent;
+          keyChain = keyChain.then(() => {
+            if (!allowInput()) return;
+            Inputs.handle_keydown.call(canvas, snapshot);
+            if (parent.inputs?.state === 'ready') {
+              parent.__aitDiag.keyTx++;
+            }
+          });
+          return;
+        }
+
+        Inputs.handle_keydown.call(canvas, effective);
         if (parent.inputs?.state === 'ready') {
           parent.__aitDiag.keyTx++;
         }
       },
       keyup: (e: KeyboardEvent) => {
         if (!allowInput()) return;
-        if (e.isComposing || !isSupportedSpiceKeyCode(e.keyCode)) return;
-        Inputs.handle_keyup.call(canvas, e);
+        const effective = resolveEffectiveKeyEvent(e);
+        if (!effective) return;
+        if (pendingPasteCount > 0) {
+          e.preventDefault();
+          const snapshot = {
+            keyCode: effective.keyCode,
+            shiftKey: effective.shiftKey,
+            ctrlKey: effective.ctrlKey,
+            altKey: effective.altKey,
+            metaKey: effective.metaKey,
+            preventDefault: () => {},
+          } as unknown as KeyboardEvent;
+          keyChain = keyChain.then(() => {
+            if (!allowInput()) return;
+            Inputs.handle_keyup.call(canvas, snapshot);
+          });
+          return;
+        }
+        Inputs.handle_keyup.call(canvas, effective);
+      },
+      focus: () => {
+        parent.__aitOpts.onCanvasFocusOrRightClick?.();
       },
       wheel: (e: WheelEvent) => mouseCtrl.handleWheel(e),
       mouseout: () => {
@@ -1945,6 +2070,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     window.addEventListener('mouseup', handlers.windowMouseup);
     canvas.addEventListener('keydown', handlers.keydown);
     canvas.addEventListener('keyup', handlers.keyup);
+    canvas.addEventListener('focus', handlers.focus);
     canvas.addEventListener('wheel', handlers.wheel, { passive: false });
     canvas.addEventListener('mouseout', handlers.mouseout);
   };
@@ -1966,6 +2092,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     window.removeEventListener('mouseup', handlers.windowMouseup);
     canvas.removeEventListener('keydown', handlers.keydown);
     canvas.removeEventListener('keyup', handlers.keyup);
+    canvas.removeEventListener('focus', handlers.focus);
     canvas.removeEventListener('wheel', handlers.wheel);
     canvas.removeEventListener('mouseout', handlers.mouseout);
     canvas.__aitHandlers = undefined;
@@ -3144,6 +3271,42 @@ export class EmbeddedSpiceSession {
     mainConn.__aitCursorRetryTimer = null;
     mainConn.__aitDiag = createInitialDiagnostics();
     mainConn.__aitCompressionMode = opts.compressionMode ?? 'auto';
+    mainConn.__aitAgentAssembler = new VDAgentMessageAssembler();
+    mainConn.__aitClipboard = new SpiceClipboardController({
+      sendAgentMessage: (agentType, payload) => {
+        if (mainConn.__aitStopped || !mainConn.agent_connected || mainConn.state === 'closing') {
+          return;
+        }
+        mainConn.send_agent_message(agentType, createRawAgentPayload(payload));
+      },
+      sendCapabilitiesReply: () => {
+        if (mainConn.__aitStopped || !mainConn.agent_connected || mainConn.state === 'closing') {
+          return;
+        }
+        mainConn.announce_agent_capabilities(0);
+      },
+      onRemoteClipboardText: (text) => {
+        if (!this.disposed) {
+          opts.onRemoteClipboardText?.(text);
+        }
+      },
+      onCapabilitiesUpdated: () => {
+        if (!this.disposed) {
+          opts.onAgentStateChange?.(
+            Boolean(mainConn.agent_connected),
+            Boolean(mainConn.__aitClipboard?.hasClipboardCapability())
+          );
+        }
+      },
+    });
+
+    mainConn.announce_agent_capabilities = function (this: EmbeddedMainConnInternal, request: number): void {
+      const caps = new Messages.VDAgentAnnounceCapabilities(
+        request,
+        buildClientAgentCapabilitiesMask()
+      );
+      this.send_agent_message(Constants.VD_AGENT_ANNOUNCE_CAPABILITIES, caps);
+    };
 
     const origProcess = SpiceMainConn.prototype.process_channel_message;
     const origHandleMouseMode = SpiceMainConn.prototype.handle_mouse_mode;
@@ -3258,6 +3421,35 @@ export class EmbeddedSpiceSession {
         return true;
       }
 
+      if (msg.type === Constants.SPICE_MSG_MAIN_AGENT_DATA) {
+        const assembler = this.__aitAgentAssembler;
+        const clipboard = this.__aitClipboard;
+        if (assembler && clipboard && msg.data) {
+          const assembledList = assembler.pushChunk(msg.data);
+          for (const assembled of assembledList) {
+            if (clipboard.handleAgentMessage(assembled)) {
+              continue;
+            }
+            if (assembled.type === Constants.VD_AGENT_FILE_XFER_STATUS) {
+              const copy = new Uint8Array(assembled.payload.byteLength);
+              copy.set(assembled.payload);
+              this.handle_file_xfer_status(new Messages.VDAgentFileXferStatusMessage(copy.buffer));
+            }
+          }
+          return true;
+        }
+      }
+
+      if (msg.type === Constants.SPICE_MSG_MAIN_AGENT_DISCONNECTED) {
+        this.__aitAgentAssembler?.reset();
+        this.__aitClipboard?.reset();
+        const handled = origProcess.call(this, msg);
+        if (!this.__aitStopped) {
+          opts.onAgentStateChange?.(false, false);
+        }
+        return handled;
+      }
+
       return origProcess.call(this, msg);
     };
 
@@ -3324,6 +3516,8 @@ export class EmbeddedSpiceSession {
         this.extra_channels = undefined;
       }
 
+      this.__aitAgentAssembler?.reset();
+      this.__aitClipboard?.reset();
       this.__aitPrimaryCanvas = null;
       try {
         this.cleanup();
@@ -3345,6 +3539,10 @@ export class EmbeddedSpiceSession {
         onagent: () => {
           if (!this.disposed) {
             opts.onAgentReady?.();
+            opts.onAgentStateChange?.(
+              true,
+              Boolean(mainConn.__aitClipboard?.hasClipboardCapability())
+            );
           }
         },
         onerror: (err: unknown) => {
@@ -3427,11 +3625,24 @@ export class EmbeddedSpiceSession {
       lastWarning: d?.lastWarning ?? null,
       inputsError: d?.inputsError ?? null,
       cursorError: d?.cursorError ?? null,
+      agentConnected: Boolean(conn?.agent_connected),
+      clipboardSupported: Boolean(conn?.__aitClipboard?.hasClipboardCapability()),
     };
   }
 
   public isAgentConnected(): boolean {
     return Boolean(this.conn?.agent_connected);
+  }
+
+  public hasClipboardSupport(): boolean {
+    return Boolean(this.conn?.agent_connected && this.conn?.__aitClipboard?.hasClipboardCapability());
+  }
+
+  public syncHostClipboard(text: string): boolean {
+    if (!this.conn || !this.conn.agent_connected || this.conn.state !== 'ready') {
+      return false;
+    }
+    return this.conn.__aitClipboard?.setHostClipboardText(text) ?? false;
   }
 
   public setPreferredCompression(mode: SpiceCompressionMode): boolean {

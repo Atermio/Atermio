@@ -1160,6 +1160,13 @@ export const enUS: Record<I18nKey, string> = {
   spice_diag_payload_ui: 'Payload & UI',
   spice_diag_last_pos: 'Mapped Coords',
   spice_diag_warning: 'Last Warning',
+  spice_diag_agent_clipboard: 'Agent & Clipboard',
+  spice_diag_agent_ready: 'vdagent ready (UTF-8)',
+  spice_diag_agent_connected_no_clip: 'vdagent connected (no clipboard)',
+  spice_diag_agent_offline: 'vdagent offline',
+  spice_clipboard_synced: 'Clipboard synced to remote guest',
+  spice_clipboard_received: 'Remote clipboard copied',
+  spice_clipboard_no_agent: 'Guest spice-vdagent not detected — install and start spice-vdagent inside the VM for clipboard sync',
 
   graphical_probe_status: 'Protocol Link Probe',
   graphical_probing: 'Probing remote endpoint and latency...',

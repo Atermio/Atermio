@@ -1162,6 +1162,13 @@ export const zhCN = {
   spice_diag_payload_ui: '帧体积与主线程',
   spice_diag_last_pos: '映射坐标',
   spice_diag_warning: '最近告警',
+  spice_diag_agent_clipboard: '代理与剪贴板',
+  spice_diag_agent_ready: 'vdagent 就绪 (UTF-8)',
+  spice_diag_agent_connected_no_clip: 'vdagent 已连接 (未启用剪贴板)',
+  spice_diag_agent_offline: '未检测到 vdagent',
+  spice_clipboard_synced: '剪贴板已同步至远端虚拟机',
+  spice_clipboard_received: '已接收远端剪贴板',
+  spice_clipboard_no_agent: '未检测到远端 spice-vdagent 服务，请在虚拟机内安装并启动 spice-vdagent 以启用剪贴板同步',
 
   graphical_probe_status: '链路握手探测',
   graphical_probing: '正在探测远端协议与延迟...',

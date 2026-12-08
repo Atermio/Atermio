@@ -29,6 +29,8 @@ vi.mock('../../utils/spiceClient', () => ({
     stop = mockStop;
     sendCtrlAltDel = mockSendCad;
     isAgentConnected = () => false;
+    hasClipboardSupport = () => false;
+    syncHostClipboard = () => false;
     resizeGuest = () => false;
     capturePngDataUrl = () => null;
     focusCanvas = () => {};

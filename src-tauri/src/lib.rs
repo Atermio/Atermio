@@ -9,6 +9,7 @@ pub mod graphical;
 pub mod hub;
 pub mod kb;
 pub mod mcp;
+pub mod native_clipboard;
 pub mod native_dialog;
 pub mod privacy;
 pub mod pty;
@@ -2555,6 +2556,8 @@ pub fn run() {
             graphical::vnc_request_refresh,
             graphical::vnc_set_desktop_size,
             graphical::vnc_pull_frame,
+            native_clipboard::read_system_clipboard_text,
+            native_clipboard::write_system_clipboard_text,
             graphical::disconnect_vnc_session,
             graphical::launch_external_vnc_session,
             graphical::probe_rdp_endpoint,

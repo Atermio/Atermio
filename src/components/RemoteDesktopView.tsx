@@ -35,6 +35,7 @@ import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 import { exportTextFileWithDialog } from '../utils/exportTextFile';
 import { requestCopilotAsk } from '../utils/copilotBridge';
+import { readHostClipboardText, writeHostClipboardText } from '../utils/systemClipboard';
 
 const SpiceEmbeddedView = lazy(() =>
   import('./SpiceEmbeddedView').then((m) => ({ default: m.SpiceEmbeddedView }))
@@ -166,6 +167,22 @@ function domKeyToX11Keysym(e: React.KeyboardEvent): number | null {
       return 0x01000000 | cp;
     }
   }
+
+  // Fallback when Windows/macOS IME reports e.key === 'Process' during Ctrl/Alt/Meta shortcuts
+  if ((e.ctrlKey || e.altKey || e.metaKey) && e.code) {
+    if (e.code.startsWith('Key') && e.code.length === 4) {
+      const ch = e.code.charCodeAt(3);
+      if (ch >= 65 && ch <= 90) {
+        return e.shiftKey ? ch : ch + 32;
+      }
+    }
+    if (e.code.startsWith('Digit') && e.code.length === 6) {
+      const ch = e.code.charCodeAt(5);
+      if (ch >= 48 && ch <= 57) {
+        return ch;
+      }
+    }
+  }
   return null;
 }
 
@@ -182,6 +199,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = (props) => {
         <SpiceEmbeddedView
           session={props.session}
           aiConfig={props.aiConfig}
+          isActive={props.isActive}
           isSplitMode={props.isSplitMode}
           onUpdateSessionStatus={props.onUpdateSessionStatus}
           onOpenCopilot={props.onOpenCopilot}
@@ -242,6 +260,8 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
   vncViewportSizeRef.current = vncViewportSize;
   const [vncViewOnly, setVncViewOnly] = useState<boolean>(Boolean(session.vncViewOnly));
   const [clipboardBanner, setClipboardBanner] = useState<string | null>(null);
+  const lastSyncedVncClipRef = useRef<string>('');
+  const vncKeyChainRef = useRef<Promise<void>>(Promise.resolve());
   const [rdpCapturing, setRdpCapturing] = useState<boolean>(false);
   const [rdpSaveDialogOpen, setRdpSaveDialogOpen] = useState<boolean>(false);
   const [rdpToast, setRdpToast] = useState<string | null>(null);
@@ -714,7 +734,8 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
         }),
         listen<string>(`vnc-clipboard-${session.id}`, (ev) => {
           if (disposed || !ev.payload) return;
-          navigator.clipboard?.writeText(ev.payload).catch(ignoreNonFatal('RemoteDesktopView'));
+          lastSyncedVncClipRef.current = ev.payload;
+          writeHostClipboardText(ev.payload).catch(ignoreNonFatal('RemoteDesktopView'));
         }),
         listen<string>(`vnc-closed-${session.id}`, (ev) => {
           if (disposed) return;
@@ -1262,10 +1283,67 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
     return () => window.removeEventListener('mouseup', onWinMouseUp);
   }, [session.id, session.type, vncConnected, vncViewOnly, mapPointerCoords]);
 
+  const syncHostClipboardToVnc = useCallback(
+    async (force: boolean): Promise<boolean> => {
+      if (!vncConnected || vncViewOnly) return false;
+      try {
+        const text = await readHostClipboardText();
+        if (!text) return false;
+        if (!force && text === lastSyncedVncClipRef.current) {
+          return false;
+        }
+        lastSyncedVncClipRef.current = text;
+        await invoke('vnc_client_cut_text', { sessionId: session.id, text });
+        if (force) {
+          setClipboardBanner(t('vnc_clipboard_sent'));
+          setTimeout(() => setClipboardBanner(null), 2000);
+        }
+        return true;
+      } catch (nonFatalErr) {
+        if (force) {
+          reportNonFatalError('RemoteDesktopView', nonFatalErr);
+        }
+        return false;
+      }
+    },
+    [session.id, t, vncConnected, vncViewOnly]
+  );
+
+  // Automatically keep remote VNC clipboard synced whenever the host clipboard may have changed
+  useEffect(() => {
+    if (session.type !== 'vnc' || hybridMode !== 'native' || !vncConnected || vncViewOnly) return;
+    if (isActive) {
+      void syncHostClipboardToVnc(false);
+    }
+    const onWindowFocus = () => {
+      if (isActive) {
+        void syncHostClipboardToVnc(false);
+      }
+    };
+    const onLocalCopyOrCut = () => {
+      // Allow browser/OS copy to settle before reading host clipboard
+      setTimeout(() => {
+        void syncHostClipboardToVnc(false);
+      }, 30);
+    };
+    window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('copy', onLocalCopyOrCut);
+    document.addEventListener('cut', onLocalCopyOrCut);
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('copy', onLocalCopyOrCut);
+      document.removeEventListener('cut', onLocalCopyOrCut);
+    };
+  }, [session.type, hybridMode, vncConnected, vncViewOnly, isActive, syncHostClipboardToVnc]);
+
   const handleVncMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     canvasRef.current?.focus();
     if (!vncConnected || vncViewOnly) return;
+    if (e.button === 2 || e.button === 1) {
+      // Right-click (context menu Paste) or middle-click (X11 paste): push latest host clipboard first
+      void syncHostClipboardToVnc(false);
+    }
     flushPendingPointerMove();
     const coords = mapPointerCoords(e);
     if (!coords) return;
@@ -1338,13 +1416,27 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }).catch(ignoreNonFatal('RemoteDesktopView'));
   };
 
+  const enqueueVncKeyEvent = (down: boolean, keysym: number, syncBefore = false) => {
+    vncKeyChainRef.current = vncKeyChainRef.current.then(async () => {
+      if (syncBefore) {
+        await syncHostClipboardToVnc(false);
+      }
+      await invoke('vnc_key_event', { sessionId: session.id, down, keysym }).catch(
+        ignoreNonFatal('RemoteDesktopView')
+      );
+    });
+  };
+
   const handleVncKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (!vncConnected || vncViewOnly) return;
     e.preventDefault();
     e.stopPropagation();
     const sym = domKeyToX11Keysym(e);
     if (sym !== null) {
-      invoke('vnc_key_event', { sessionId: session.id, down: true, keysym: sym }).catch(ignoreNonFatal('RemoteDesktopView'));
+      const isPasteShortcut =
+        (e.ctrlKey && !e.altKey && (e.code === 'KeyV' || e.key.toLowerCase() === 'v')) ||
+        (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === 'Insert');
+      enqueueVncKeyEvent(true, sym, isPasteShortcut);
     }
   };
 
@@ -1354,7 +1446,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
     e.stopPropagation();
     const sym = domKeyToX11Keysym(e);
     if (sym !== null) {
-      invoke('vnc_key_event', { sessionId: session.id, down: false, keysym: sym }).catch(ignoreNonFatal('RemoteDesktopView'));
+      enqueueVncKeyEvent(false, sym, false);
     }
   };
 
@@ -1370,16 +1462,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
   };
 
   const handleSyncClipboardToRemote = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        await invoke('vnc_client_cut_text', { sessionId: session.id, text });
-        setClipboardBanner(t('vnc_clipboard_sent'));
-        setTimeout(() => setClipboardBanner(null), 2000);
-      }
-    } catch (nonFatalErr) {
-      reportNonFatalError('RemoteDesktopView', nonFatalErr);
-    }
+    await syncHostClipboardToVnc(true);
   };
 
   const handleSaveScreenshot = async () => {
@@ -1957,6 +2040,9 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
                 ref={canvasRef}
                 tabIndex={0}
                 style={canvasStyle}
+                onFocus={() => {
+                  void syncHostClipboardToVnc(false);
+                }}
                 onContextMenu={(e) => e.preventDefault()}
                 onMouseDown={handleVncMouseDown}
                 onMouseUp={handleVncMouseUp}

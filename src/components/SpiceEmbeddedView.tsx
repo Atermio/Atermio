@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Bot,
   Camera,
+  Clipboard,
   Download,
   ExternalLink,
   Eye,
@@ -31,6 +32,7 @@ import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 import { exportTextFileWithDialog } from '../utils/exportTextFile';
 import { requestCopilotAsk } from '../utils/copilotBridge';
+import { readHostClipboardText, writeHostClipboardText } from '../utils/systemClipboard';
 import {
   EmbeddedSpiceSession,
   SpiceCompressionMode,
@@ -40,6 +42,7 @@ import {
 interface SpiceEmbeddedViewProps {
   session: Session;
   aiConfig: AiConfig;
+  isActive?: boolean;
   isSplitMode?: boolean;
   onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
   onOpenCopilot?: () => void;
@@ -71,6 +74,7 @@ function isTunnelAuthFailure(msg: string): boolean {
 export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   session,
   aiConfig,
+  isActive = true,
   isSplitMode = false,
   onUpdateSessionStatus,
   onOpenCopilot,
@@ -94,6 +98,9 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   const [spiceState, setSpiceState] = useState<'idle' | 'connecting' | 'connected' | 'disconnected'>('idle');
   const [viaTunnel, setViaTunnel] = useState<boolean>(false);
   const [agentReady, setAgentReady] = useState<boolean>(false);
+  const [clipboardReady, setClipboardReady] = useState<boolean>(false);
+  const lastSyncedSpiceClipRef = useRef<string>('');
+  const syncHostClipboardToSpiceRef = useRef<(force: boolean) => Promise<boolean>>(async () => false);
   const [scaleMode, setScaleMode] = useState<'fit' | 'actual'>(session.spiceScaling || 'fit');
   const [viewOnly, setViewOnly] = useState<boolean>(false);
   const viewOnlyRef = useRef<boolean>(false);
@@ -234,6 +241,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
       setTunnelNeedsPassword(false);
       setTunnelAuthError(null);
       setAgentReady(false);
+      setClipboardReady(false);
       setSurfaceSize({ w: 0, h: 0 });
       setAiAdvice(null);
       onStatusRef.current?.('connecting');
@@ -287,6 +295,33 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
             if (connectSeqRef.current !== seq) return;
             setAgentReady(true);
           },
+          onAgentStateChange: (connected, clipReady) => {
+            if (connectSeqRef.current !== seq) return;
+            setAgentReady(connected);
+            setClipboardReady(connected && clipReady);
+            if (connected && clipReady && !viewOnlyRef.current) {
+              void syncHostClipboardToSpiceRef.current(false);
+            }
+          },
+          onRemoteClipboardText: (remoteText) => {
+            if (connectSeqRef.current !== seq || !remoteText) return;
+            lastSyncedSpiceClipRef.current = remoteText;
+            writeHostClipboardText(remoteText)
+              .then((ok) => {
+                if (ok && connectSeqRef.current === seq) {
+                  showToast(t('spice_clipboard_received'));
+                }
+              })
+              .catch(ignoreNonFatal('SpiceEmbeddedView'));
+          },
+          onBeforePasteShortcut: async () => {
+            if (connectSeqRef.current !== seq || viewOnlyRef.current) return;
+            await syncHostClipboardToSpiceRef.current(false);
+          },
+          onCanvasFocusOrRightClick: () => {
+            if (connectSeqRef.current !== seq || viewOnlyRef.current) return;
+            void syncHostClipboardToSpiceRef.current(false);
+          },
           onSurfaceResize: (width, height) => {
             if (connectSeqRef.current !== seq) return;
             setSurfaceSize({ w: width, h: height });
@@ -302,6 +337,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
             invoke('stop_ws_tcp_bridge', { sessionId: session.id }).catch(ignoreNonFatal('SpiceEmbeddedView'));
             setSpiceState('disconnected');
             setAgentReady(false);
+            setClipboardReady(false);
             setSpiceError(msg);
             setSpiceErrorKind(kind);
             if (kind === 'auth') {
@@ -342,13 +378,77 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
       targetHost,
       targetPort,
       screenId,
+      showToast,
+      t,
     ]
   );
+
+  const syncHostClipboardToSpice = useCallback(
+    async (force: boolean): Promise<boolean> => {
+      const client = spiceRef.current;
+      if (!client || viewOnlyRef.current) return false;
+      if (!client.isAgentConnected() || !client.hasClipboardSupport()) {
+        if (force) {
+          showToast(t('spice_clipboard_no_agent'));
+        }
+        return false;
+      }
+      try {
+        const text = await readHostClipboardText();
+        if (!text) return false;
+        if (!force && text === lastSyncedSpiceClipRef.current) {
+          return false;
+        }
+        lastSyncedSpiceClipRef.current = text;
+        const ok = client.syncHostClipboard(text);
+        if (ok && force) {
+          showToast(t('spice_clipboard_synced'));
+        }
+        return ok;
+      } catch (err: unknown) {
+        if (force) {
+          reportNonFatalError('SpiceEmbeddedView', err);
+        }
+        return false;
+      }
+    },
+    [showToast, t]
+  );
+  syncHostClipboardToSpiceRef.current = syncHostClipboardToSpice;
+
+  // Automatically sync host clipboard to SPICE guest on focus, tab switch, or local copy/cut
+  useEffect(() => {
+    if (runtimeMode !== 'embedded' || spiceState !== 'connected' || !clipboardReady || viewOnly) {
+      return;
+    }
+    if (isActive) {
+      void syncHostClipboardToSpice(false);
+    }
+    const onWindowFocus = () => {
+      if (isActive) {
+        void syncHostClipboardToSpice(false);
+      }
+    };
+    const onLocalCopyOrCut = () => {
+      setTimeout(() => {
+        void syncHostClipboardToSpice(false);
+      }, 30);
+    };
+    window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('copy', onLocalCopyOrCut);
+    document.addEventListener('cut', onLocalCopyOrCut);
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('copy', onLocalCopyOrCut);
+      document.removeEventListener('cut', onLocalCopyOrCut);
+    };
+  }, [runtimeMode, spiceState, clipboardReady, viewOnly, isActive, syncHostClipboardToSpice]);
 
   const handleDisconnectEmbedded = useCallback(async () => {
     await stopEmbeddedInternal();
     setSpiceState('disconnected');
     setAgentReady(false);
+    setClipboardReady(false);
     setSurfaceSize({ w: 0, h: 0 });
     onStatusRef.current?.('disconnected');
   }, [stopEmbeddedInternal]);
@@ -975,6 +1075,22 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
 
               <button
                 type="button"
+                onClick={() => {
+                  void syncHostClipboardToSpice(true);
+                }}
+                disabled={!isConnectedNow || viewOnly}
+                className={`inline-flex items-center justify-center h-6 w-6 rounded border text-[11px] leading-none cursor-pointer disabled:opacity-40 transition-colors shrink-0 ${
+                  clipboardReady
+                    ? 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-sky-300'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-400'
+                }`}
+                title={clipboardReady ? t('vnc_clipboard_sync') : t('spice_clipboard_no_agent')}
+              >
+                <Clipboard className="w-3.5 h-3.5 shrink-0" />
+              </button>
+
+              <button
+                type="button"
                 onClick={handleSaveScreenshot}
                 disabled={!hasVisibleSurface}
                 className="inline-flex items-center justify-center h-6 w-6 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 text-[11px] leading-none cursor-pointer transition-colors shrink-0"
@@ -1194,6 +1310,23 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
                   ? `GLZ ${diagSnapshot.avgGlzKb.toFixed(1)}KB · `
                   : ''}
                 LZ {diagSnapshot.avgLzKb.toFixed(1)}KB · JPG {diagSnapshot.avgJpgKb.toFixed(1)}KB · VID:{diagSnapshot.framesMjpeg} · UI {Math.round(uiMaxGapMs)}ms
+              </span>
+
+              <span className="text-slate-400">{t('spice_diag_agent_clipboard')}</span>
+              <span
+                className={`text-right font-semibold ${
+                  diagSnapshot.agentConnected && diagSnapshot.clipboardSupported
+                    ? 'text-emerald-300'
+                    : diagSnapshot.agentConnected
+                    ? 'text-amber-300'
+                    : 'text-slate-400'
+                }`}
+              >
+                {diagSnapshot.agentConnected && diagSnapshot.clipboardSupported
+                  ? t('spice_diag_agent_ready')
+                  : diagSnapshot.agentConnected
+                  ? t('spice_diag_agent_connected_no_clip')
+                  : t('spice_diag_agent_offline')}
               </span>
             </div>
 

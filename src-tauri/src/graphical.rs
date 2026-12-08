@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use flate2::{Decompress, FlushDecompress};
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1089,10 +1091,145 @@ fn fill_opaque_alpha_fast(raw: &mut [u8]) {
     }
 }
 
+// ============================================================================
+// RFB Extended Clipboard (Pseudo-Encoding -1063131698 / 0xC0A1E5CE)
+// ============================================================================
+
+const RFB_EXT_CLIP_PSEUDO_ENCODING: i32 = -1063131698; // 0xC0A1E5CE
+const RFB_EXT_CLIP_FORMAT_TEXT: u32 = 1 << 0;
+const RFB_EXT_CLIP_FORMAT_MASK: u32 = 0x0000_FFFF;
+const RFB_EXT_CLIP_ACTION_CAPS: u32 = 1 << 24;
+const RFB_EXT_CLIP_ACTION_REQUEST: u32 = 1 << 25;
+const RFB_EXT_CLIP_ACTION_PEEK: u32 = 1 << 26;
+const RFB_EXT_CLIP_ACTION_NOTIFY: u32 = 1 << 27;
+const RFB_EXT_CLIP_ACTION_PROVIDE: u32 = 1 << 28;
+const RFB_EXT_CLIP_ACTION_MASK: u32 = 0xFF00_0000;
+const RFB_EXT_CLIP_MAX_UNSOLICITED_TEXT: u32 = 1024 * 1024; // 1 MiB
+const RFB_EXT_CLIP_MAX_INFLATE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap
+
+#[derive(Debug, Clone, Default)]
+struct VncExtClipState {
+    enabled: bool,
+    server_actions: u32,
+    server_formats: u32,
+    server_max_unsolicited_text: u32,
+    last_client_text: String,
+}
+
+fn build_vnc_ext_clip_packet(flags: u32, body: &[u8]) -> Vec<u8> {
+    let payload_len = 4usize.saturating_add(body.len());
+    let neg_len = -(payload_len as i32);
+    let mut pkt = Vec::with_capacity(8 + payload_len);
+    pkt.extend_from_slice(&[6, 0, 0, 0]);
+    pkt.extend_from_slice(&neg_len.to_be_bytes());
+    pkt.extend_from_slice(&flags.to_be_bytes());
+    pkt.extend_from_slice(body);
+    pkt
+}
+
+fn build_vnc_ext_clip_caps_packet() -> Vec<u8> {
+    let flags = RFB_EXT_CLIP_ACTION_CAPS
+        | RFB_EXT_CLIP_ACTION_REQUEST
+        | RFB_EXT_CLIP_ACTION_PEEK
+        | RFB_EXT_CLIP_ACTION_NOTIFY
+        | RFB_EXT_CLIP_ACTION_PROVIDE
+        | RFB_EXT_CLIP_FORMAT_TEXT;
+    build_vnc_ext_clip_packet(flags, &RFB_EXT_CLIP_MAX_UNSOLICITED_TEXT.to_be_bytes())
+}
+
+fn build_vnc_ext_clip_provide_text_packet(text: &str) -> Result<Vec<u8>, String> {
+    let normalized = crate::native_clipboard::normalize_line_endings_lf(text);
+    let utf8 = normalized.as_bytes();
+    let item_len = utf8
+        .len()
+        .checked_add(1)
+        .filter(|&n| n <= RFB_EXT_CLIP_MAX_INFLATE_BYTES)
+        .ok_or_else(|| "VNC clipboard text exceeds safety limit".to_string())?;
+
+    let mut raw = Vec::with_capacity(4 + item_len);
+    raw.extend_from_slice(&(item_len as u32).to_be_bytes());
+    raw.extend_from_slice(utf8);
+    raw.push(0u8); // RFB Extended Clipboard FORMAT_TEXT is NUL-terminated UTF-8
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw)
+        .map_err(|e| format!("Failed compressing VNC clipboard payload: {}", e))?;
+    let zbytes = enc
+        .finish()
+        .map_err(|e| format!("Failed finalizing VNC clipboard zlib stream: {}", e))?;
+
+    Ok(build_vnc_ext_clip_packet(
+        RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_TEXT,
+        &zbytes,
+    ))
+}
+
+fn parse_vnc_ext_clip_caps(flags: u32, body: &[u8]) -> (u32, u32, u32) {
+    let server_actions = flags & RFB_EXT_CLIP_ACTION_MASK;
+    let server_formats = flags & RFB_EXT_CLIP_FORMAT_MASK;
+    let max_text = if (server_formats & RFB_EXT_CLIP_FORMAT_TEXT) != 0 && body.len() >= 4 {
+        // FORMAT_TEXT is bit 0, so its unsolicited size word always appears first in `body`.
+        u32::from_be_bytes([body[0], body[1], body[2], body[3]])
+    } else {
+        0
+    };
+    (server_actions, server_formats, max_text)
+}
+
+fn parse_vnc_ext_clip_provide_text(flags: u32, body: &[u8]) -> Option<String> {
+    if (flags & RFB_EXT_CLIP_FORMAT_TEXT) == 0 || body.is_empty() {
+        return None;
+    }
+    let mut dec = ZlibDecoder::new(body).take((RFB_EXT_CLIP_MAX_INFLATE_BYTES as u64) + 1);
+    let mut inflated = Vec::new();
+    if dec.read_to_end(&mut inflated).is_err() {
+        return None;
+    }
+    if inflated.len() > RFB_EXT_CLIP_MAX_INFLATE_BYTES || inflated.len() < 4 {
+        return None;
+    }
+    let item_len = u32::from_be_bytes([inflated[0], inflated[1], inflated[2], inflated[3]]) as usize;
+    // Strict bounds check against remaining bytes after the 4-byte length field
+    if item_len > inflated.len() - 4 {
+        return None;
+    }
+    let mut slice = &inflated[4..4 + item_len];
+    while let Some(&0) = slice.last() {
+        slice = &slice[..slice.len() - 1];
+    }
+    let text = String::from_utf8_lossy(slice);
+    Some(crate::native_clipboard::normalize_line_endings_lf(&text))
+}
+
+fn encode_legacy_vnc_cut_text(text: &str) -> Vec<u8> {
+    let normalized = crate::native_clipboard::normalize_line_endings_lf(text);
+    // RFC 6143 §7.5.6 specifies ISO-8859-1 (Latin-1) with LF line endings for legacy ClientCutText.
+    // Encode exact 1-byte Latin-1 when all codepoints fit; fall back to UTF-8 for Unicode-tolerant servers.
+    let bytes: Vec<u8> = if normalized.chars().all(|c| (c as u32) <= 0xFF) {
+        normalized.chars().map(|c| c as u8).collect()
+    } else {
+        normalized.into_bytes()
+    };
+    let mut pkt = Vec::with_capacity(8 + bytes.len());
+    pkt.extend_from_slice(&[6, 0, 0, 0]);
+    pkt.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    pkt.extend_from_slice(&bytes);
+    pkt
+}
+
+fn decode_legacy_vnc_cut_text(bytes: &[u8]) -> String {
+    let decoded = match std::str::from_utf8(bytes) {
+        Ok(valid_utf8) => valid_utf8.to_string(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    };
+    crate::native_clipboard::normalize_line_endings_lf(&decoded)
+}
+
 enum VncClientCmd {
     Pointer { button_mask: u8, x: u16, y: u16 },
     Key { down: bool, keysym: u32 },
     CutText { text: String },
+    ExtClipPacket(Vec<u8>),
     SetDesktopSize { width: u16, height: u16 },
     EnableContinuousUpdates { enable: bool, width: u16, height: u16 },
     FenceReply { flags: u32, payload: Vec<u8> },
@@ -1622,7 +1759,23 @@ impl GraphicalSessionManager {
         //   -312  = Fence pseudo-encoding (congestion control & frame pacing sync with TigerVNC)
         //   -254  = CompressionLevel 2 (optimal bandwidth vs CPU balance for Tight/ZRLE)
         //   -26   = JPEG Quality 6 (high visual fidelity for wallpaper while keeping text 100% lossless via Tight Palette/Fill)
-        let encodings: [i32; 13] = [1, 7, 16, 6, 0, -239, -223, -224, -308, -313, -312, -254, -26];
+        //   -1063131698 = Extended Clipboard (0xC0A1E5CE: native UTF-8 bidirectional clipboard for TigerVNC/QEMU/RealVNC/WayVNC)
+        let encodings: [i32; 14] = [
+            1,
+            7,
+            16,
+            6,
+            0,
+            -239,
+            -223,
+            -224,
+            -308,
+            -313,
+            -312,
+            -254,
+            -26,
+            RFB_EXT_CLIP_PSEUDO_ENCODING,
+        ];
         let mut enc_msg = Vec::with_capacity(4 + encodings.len() * 4);
         enc_msg.push(2u8); // SetEncodings
         enc_msg.push(0u8); // padding
@@ -1677,6 +1830,7 @@ impl GraphicalSessionManager {
             let mut cur_h = fb_height;
             let cur_size_shared = Arc::new(Mutex::new((fb_width, fb_height)));
             let ext_screen_shared = Arc::new(Mutex::new((false, 0u32, 0u32)));
+            let ext_clip_shared = Arc::new(Mutex::new(VncExtClipState::default()));
             let continuous_active = Arc::new(AtomicBool::new(false));
             let next_frame_notify = Arc::new(tokio::sync::Notify::new());
             let b64 = base64::engine::general_purpose::STANDARD;
@@ -1684,6 +1838,7 @@ impl GraphicalSessionManager {
             let alive_writer = Arc::clone(&alive_task);
             let cur_size_writer = Arc::clone(&cur_size_shared);
             let ext_screen_writer = Arc::clone(&ext_screen_shared);
+            let ext_clip_writer = Arc::clone(&ext_clip_shared);
             let continuous_writer = Arc::clone(&continuous_active);
             let next_frame_writer = Arc::clone(&next_frame_notify);
             let writer_handle = tokio::spawn(async move {
@@ -1770,11 +1925,41 @@ impl GraphicalSessionManager {
                         }
                         Some(VncClientCmd::CutText { text }) => {
                             if view_only { continue; }
-                            let bytes = text.as_bytes();
-                            let mut pkt = Vec::with_capacity(8 + bytes.len());
-                            pkt.extend_from_slice(&[6, 0, 0, 0]);
-                            pkt.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-                            pkt.extend_from_slice(bytes);
+                            let normalized = crate::native_clipboard::normalize_line_endings_lf(&text);
+                            let (ext_enabled, srv_actions, srv_formats, srv_max_unsolicited) = {
+                                let mut clip = ext_clip_writer.lock().unwrap_or_else(|e| e.into_inner());
+                                clip.last_client_text = normalized.clone();
+                                (
+                                    clip.enabled,
+                                    clip.server_actions,
+                                    clip.server_formats,
+                                    clip.server_max_unsolicited_text,
+                                )
+                            };
+                            let pkt = if ext_enabled && (srv_formats & RFB_EXT_CLIP_FORMAT_TEXT) != 0 {
+                                let len_with_nul = normalized.len().saturating_add(1);
+                                if (srv_actions & RFB_EXT_CLIP_ACTION_PROVIDE) != 0
+                                    && srv_max_unsolicited > 0
+                                    && len_with_nul <= srv_max_unsolicited as usize
+                                {
+                                    match build_vnc_ext_clip_provide_text_packet(&normalized) {
+                                        Ok(p) => p,
+                                        Err(_) => continue,
+                                    }
+                                } else if (srv_actions & RFB_EXT_CLIP_ACTION_NOTIFY) != 0 {
+                                    build_vnc_ext_clip_packet(
+                                        RFB_EXT_CLIP_ACTION_NOTIFY | RFB_EXT_CLIP_FORMAT_TEXT,
+                                        &[],
+                                    )
+                                } else {
+                                    encode_legacy_vnc_cut_text(&normalized)
+                                }
+                            } else {
+                                encode_legacy_vnc_cut_text(&normalized)
+                            };
+                            if wr.write_all(&pkt).await.is_err() { break; }
+                        }
+                        Some(VncClientCmd::ExtClipPacket(pkt)) => {
                             if wr.write_all(&pkt).await.is_err() { break; }
                         }
                         Some(VncClientCmd::SetDesktopSize { width, height }) => {
@@ -2344,36 +2529,146 @@ impl GraphicalSessionManager {
                         // Bell - ignore
                     }
                     3 => {
-                        // ServerCutText: always drain full `total_len` from TCP stream so large clipboards never desync!
+                        // ServerCutText: negative length => RFB Extended Clipboard (UTF-8), positive => legacy RFC 6143.
+                        // Always drain the exact wire payload length so large clipboards never desync the TCP stream.
                         let mut pad = [0u8; 3];
                         if rd.read_exact(&mut pad).await.is_err() {
                             break;
                         }
-                        let total_len = match rd.read_u32().await {
-                            Ok(l) => l as usize,
+                        let raw_len = match rd.read_i32().await {
+                            Ok(l) => l,
                             Err(_) => break,
                         };
-                        let keep_len = total_len.min(256 * 1024);
-                        let mut text_buf = vec![0u8; keep_len];
-                        if keep_len > 0 && rd.read_exact(&mut text_buf).await.is_err() {
-                            break;
-                        }
-                        let mut remaining = total_len.saturating_sub(keep_len);
-                        let mut discard = [0u8; 8192];
-                        let mut drain_err = false;
-                        while remaining > 0 {
-                            let step = remaining.min(discard.len());
-                            if rd.read_exact(&mut discard[..step]).await.is_err() {
-                                drain_err = true;
+                        if raw_len < 0 {
+                            let payload_len = (raw_len as i64).unsigned_abs() as usize;
+                            let keep_len = payload_len.min(RFB_EXT_CLIP_MAX_INFLATE_BYTES);
+                            let mut payload = vec![0u8; keep_len];
+                            if keep_len > 0 && rd.read_exact(&mut payload).await.is_err() {
                                 break;
                             }
-                            remaining -= step;
+                            let mut remaining = payload_len.saturating_sub(keep_len);
+                            let mut discard = [0u8; 8192];
+                            let mut drain_err = false;
+                            while remaining > 0 {
+                                let step = remaining.min(discard.len());
+                                if rd.read_exact(&mut discard[..step]).await.is_err() {
+                                    drain_err = true;
+                                    break;
+                                }
+                                remaining -= step;
+                            }
+                            if drain_err {
+                                break;
+                            }
+                            if payload_len == keep_len && payload.len() >= 4 {
+                                let flags = u32::from_be_bytes([
+                                    payload[0],
+                                    payload[1],
+                                    payload[2],
+                                    payload[3],
+                                ]);
+                                let body = &payload[4..];
+                                let action = flags & RFB_EXT_CLIP_ACTION_MASK;
+
+                                if (action & RFB_EXT_CLIP_ACTION_CAPS) != 0 {
+                                    let (srv_actions, srv_formats, max_text) =
+                                        parse_vnc_ext_clip_caps(flags, body);
+                                    {
+                                        let mut clip =
+                                            ext_clip_shared.lock().unwrap_or_else(|e| e.into_inner());
+                                        clip.enabled = true;
+                                        clip.server_actions = srv_actions;
+                                        clip.server_formats = srv_formats;
+                                        clip.server_max_unsolicited_text = max_text;
+                                    }
+                                    let _ = cmd_tx_reader.send(VncClientCmd::ExtClipPacket(
+                                        build_vnc_ext_clip_caps_packet(),
+                                    ));
+                                } else if (action & RFB_EXT_CLIP_ACTION_PROVIDE) != 0 {
+                                    if let Some(text) = parse_vnc_ext_clip_provide_text(flags, body) {
+                                        if !text.is_empty() {
+                                            let _ = app.emit(&clip_event, text);
+                                        }
+                                    }
+                                } else if (action & RFB_EXT_CLIP_ACTION_NOTIFY) != 0 {
+                                    if (flags & RFB_EXT_CLIP_FORMAT_TEXT) != 0 {
+                                        let _ = cmd_tx_reader.send(VncClientCmd::ExtClipPacket(
+                                            build_vnc_ext_clip_packet(
+                                                RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_TEXT,
+                                                &[],
+                                            ),
+                                        ));
+                                    }
+                                } else if (action & RFB_EXT_CLIP_ACTION_REQUEST) != 0 {
+                                    if !view_only {
+                                        let cached = {
+                                            let clip = ext_clip_shared
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            clip.last_client_text.clone()
+                                        };
+                                        if (flags & RFB_EXT_CLIP_FORMAT_TEXT) != 0 && !cached.is_empty()
+                                        {
+                                            if let Ok(pkt) =
+                                                build_vnc_ext_clip_provide_text_packet(&cached)
+                                            {
+                                                let _ = cmd_tx_reader
+                                                    .send(VncClientCmd::ExtClipPacket(pkt));
+                                            }
+                                        } else {
+                                            let _ = cmd_tx_reader.send(VncClientCmd::ExtClipPacket(
+                                                build_vnc_ext_clip_packet(
+                                                    RFB_EXT_CLIP_ACTION_PROVIDE,
+                                                    &[],
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                } else if (action & RFB_EXT_CLIP_ACTION_PEEK) != 0 {
+                                    if !view_only {
+                                        let has_text = {
+                                            let clip = ext_clip_shared
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            !clip.last_client_text.is_empty()
+                                        };
+                                        let reply_flags = if has_text {
+                                            RFB_EXT_CLIP_ACTION_NOTIFY | RFB_EXT_CLIP_FORMAT_TEXT
+                                        } else {
+                                            RFB_EXT_CLIP_ACTION_NOTIFY
+                                        };
+                                        let _ = cmd_tx_reader.send(VncClientCmd::ExtClipPacket(
+                                            build_vnc_ext_clip_packet(reply_flags, &[]),
+                                        ));
+                                    }
+                                }
+                            }
+                        } else {
+                            let total_len = raw_len as usize;
+                            let keep_len = total_len.min(512 * 1024);
+                            let mut text_buf = vec![0u8; keep_len];
+                            if keep_len > 0 && rd.read_exact(&mut text_buf).await.is_err() {
+                                break;
+                            }
+                            let mut remaining = total_len.saturating_sub(keep_len);
+                            let mut discard = [0u8; 8192];
+                            let mut drain_err = false;
+                            while remaining > 0 {
+                                let step = remaining.min(discard.len());
+                                if rd.read_exact(&mut discard[..step]).await.is_err() {
+                                    drain_err = true;
+                                    break;
+                                }
+                                remaining -= step;
+                            }
+                            if drain_err {
+                                break;
+                            }
+                            let text = decode_legacy_vnc_cut_text(&text_buf);
+                            if !text.is_empty() {
+                                let _ = app.emit(&clip_event, text);
+                            }
                         }
-                        if drain_err {
-                            break;
-                        }
-                        let text = String::from_utf8_lossy(&text_buf).to_string();
-                        let _ = app.emit(&clip_event, text);
                     }
                     150 => {
                         // EndOfContinuousUpdates: server advertises ContinuousUpdates support; enable immediately!
@@ -4339,5 +4634,60 @@ mod tests {
             .expect("relay must exit promptly on shutdown signal")
             .unwrap();
         assert!(relay_res.is_ok());
+    }
+
+    #[test]
+    fn test_vnc_extended_clipboard_utf8_cjk_roundtrip_and_bounds_safety() {
+        let caps_pkt = build_vnc_ext_clip_caps_packet();
+        assert_eq!(caps_pkt[0], 6);
+        let caps_len = i32::from_be_bytes([caps_pkt[4], caps_pkt[5], caps_pkt[6], caps_pkt[7]]);
+        assert_eq!(caps_len, -8);
+        let caps_flags = u32::from_be_bytes([caps_pkt[8], caps_pkt[9], caps_pkt[10], caps_pkt[11]]);
+        let (actions, formats, max_text) = parse_vnc_ext_clip_caps(caps_flags, &caps_pkt[12..]);
+        assert_ne!(actions & RFB_EXT_CLIP_ACTION_PROVIDE, 0);
+        assert_ne!(formats & RFB_EXT_CLIP_FORMAT_TEXT, 0);
+        assert_eq!(max_text, RFB_EXT_CLIP_MAX_UNSOLICITED_TEXT);
+
+        // Full UTF-8 CJK + emoji + CRLF normalization roundtrip
+        let sample = "中文剪贴板测试 🚀\r\n第二行 12345 — \"quoted\"";
+        let provide_pkt = build_vnc_ext_clip_provide_text_packet(sample).unwrap();
+        assert_eq!(provide_pkt[0], 6);
+        let neg_len = i32::from_be_bytes([
+            provide_pkt[4],
+            provide_pkt[5],
+            provide_pkt[6],
+            provide_pkt[7],
+        ]);
+        assert!(neg_len < 0);
+        assert_eq!(neg_len.unsigned_abs() as usize, provide_pkt.len() - 8);
+        let provide_flags = u32::from_be_bytes([
+            provide_pkt[8],
+            provide_pkt[9],
+            provide_pkt[10],
+            provide_pkt[11],
+        ]);
+        let decoded = parse_vnc_ext_clip_provide_text(provide_flags, &provide_pkt[12..]).unwrap();
+        assert_eq!(decoded, "中文剪贴板测试 🚀\n第二行 12345 — \"quoted\"");
+
+        // Malformed inflated item_len exceeding remaining payload must be rejected safely (CVE-2026-8343)
+        let mut bad_raw = Vec::new();
+        bad_raw.extend_from_slice(&9999u32.to_be_bytes());
+        bad_raw.extend_from_slice(b"hi\0");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&bad_raw).unwrap();
+        let bad_z = enc.finish().unwrap();
+        assert_eq!(
+            parse_vnc_ext_clip_provide_text(
+                RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_TEXT,
+                &bad_z,
+            ),
+            None
+        );
+
+        // Legacy Latin-1 decoding never produces U+FFFD replacement glyphs for 0x80..0xFF bytes
+        let latin1_bytes = [0x63u8, 0x61, 0x66, 0xE9, b'\r', b'\n']; // "café\r\n" in ISO-8859-1
+        assert_eq!(decode_legacy_vnc_cut_text(&latin1_bytes), "café\n");
+        let legacy_pkt = encode_legacy_vnc_cut_text("café\r\n");
+        assert_eq!(&legacy_pkt[8..], &[0x63, 0x61, 0x66, 0xE9, b'\n']);
     }
 }
