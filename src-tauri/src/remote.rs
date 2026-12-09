@@ -389,6 +389,52 @@ fn resolve_effective_x11_display(x11_forwarding: bool, x11_display: Option<&str>
 /// Returns whether the persistent SSH session is connected to a network switch CLI (non-blocking)
 static SSH_SWITCH_SESSION_IDS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 static RECONNECTING_SSH_SESSIONS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+/// Tracks active SSH sessions whose server required or used 2FA/TOTP so background probes
+/// (metrics, history, completion, shell prewarm) never spawn duplicate `ssh:notty` connections
+/// that collide with single-use TOTP windows (`DISALLOW_REUSE`) or trip `PerSourcePenalties`.
+static SSH_2FA_SESSION_IDS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+pub fn mark_ssh_2fa_session(session_id: &str, active: bool) {
+    let mut guard = SSH_2FA_SESSION_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if active {
+        set.insert(session_id.to_string());
+    } else {
+        set.remove(session_id);
+    }
+}
+
+pub fn is_ssh_session_2fa(session_id: &str) -> bool {
+    let guard = SSH_2FA_SESSION_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|s| s.contains(session_id)).unwrap_or(false)
+}
+
+pub fn session_config_uses_2fa(sess: &RemoteSessionConfig) -> bool {
+    sess.totp_entry_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        || sess
+            .one_time_otp
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+        || is_ssh_session_2fa(&sess.id)
+}
+
+fn has_alive_persistent_ssh_shell(session_id: &str) -> bool {
+    let guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(shell_arc) = guard.as_ref().and_then(|map| map.get(session_id)) else {
+        return false;
+    };
+    match shell_arc.try_lock() {
+        Ok(shell) => shell.alive,
+        Err(std::sync::TryLockError::WouldBlock) => true,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().alive,
+    }
+}
 
 fn mark_ssh_switch_session(session_id: &str, is_switch: bool) {
     let mut guard = SSH_SWITCH_SESSION_IDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1378,6 +1424,9 @@ pub fn close_all_ssh_sessions() {
 
 /// Pre-warms persistent SSH command channel in background
 pub fn prewarm_persistent_ssh_shell(sess: &RemoteSessionConfig) {
+    if session_config_uses_2fa(sess) {
+        return;
+    }
     let session_id = sess.id.clone();
     {
         let guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2523,6 +2572,9 @@ pub fn run_ssh_quick_probe(
     if is_ssh_session_switch(&sess.id) {
         return Err("Session is a network switch; quick Linux probes are prohibited".to_string());
     }
+    if session_config_uses_2fa(sess) && !has_alive_persistent_ssh_shell(&sess.id) {
+        return Err("Secondary SSH probe skipped for 2FA-protected session".to_string());
+    }
     let probe_id = format!(
         "probe_{}",
         std::time::SystemTime::now()
@@ -2546,7 +2598,7 @@ pub fn get_session_command_history(sess: Option<&RemoteSessionConfig>) -> Vec<St
                     .map(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()).is_switch)
                     .unwrap_or(false)
             };
-            if is_switch {
+            if is_switch || (session_config_uses_2fa(s) && !has_alive_persistent_ssh_shell(&s.id)) {
                 return Vec::new();
             }
             let hist_cmd = "cat \"${HISTFILE:-$HOME/.bash_history}\" ~/.zsh_history 2>/dev/null | sed 's/^: [0-9]*:[0-9]*;//' | grep -v '^#[0-9]\\{9,\\}$' | tail -n 500";
@@ -2965,6 +3017,66 @@ wait; unset KEY"#;
             "[BL3F-JG10-10.0.0.27-vlan303]",
             "description 废弃"
         ));
+    }
+
+    #[test]
+    fn ssh_2fa_sessions_skip_secondary_probes_and_metrics_spawns() {
+        let mut sess = RemoteSessionConfig {
+            id: "ut-ssh-2fa-guard-1".to_string(),
+            name: "Rocky 2FA".to_string(),
+            session_type: "ssh".to_string(),
+            host: Some("10.0.2.200".to_string()),
+            port: Some(22),
+            user: Some("root".to_string()),
+            password: None,
+            key_path: None,
+            jump_host: None,
+            proxy_command: None,
+            proxy_type: None,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_user: None,
+            proxy_password: None,
+            serial_port: None,
+            baud_rate: None,
+            data_bits: None,
+            stop_bits: None,
+            parity: None,
+            flow_control: None,
+            ssh_algorithms: None,
+            device_type: None,
+            remote_command: None,
+            x11_forwarding: None,
+            x11_display: None,
+            managed_key_id: None,
+            totp_entry_id: None,
+            totp_auto_fill: None,
+            one_time_otp: None,
+            encoding: None,
+        };
+        mark_ssh_2fa_session(&sess.id, false);
+        assert!(!session_config_uses_2fa(&sess));
+
+        // 1. Runtime-tracked 2FA flag (e.g., server prompted Verification code interactively)
+        mark_ssh_2fa_session(&sess.id, true);
+        assert!(session_config_uses_2fa(&sess));
+        let probe_err = run_ssh_quick_probe(&sess, "echo ok", None)
+            .expect_err("2FA session must skip spawning secondary quick probe");
+        assert!(probe_err.contains("2FA"));
+        let metrics_err = get_or_create_session_metrics(&sess)
+            .expect_err("2FA session must skip spawning secondary metrics ssh");
+        assert!(metrics_err.contains("SSH_2FA_METRICS_DISABLED"));
+        assert!(get_session_command_history(Some(&sess)).is_empty());
+
+        // 2. Clearing runtime flag still honors explicit totp_entry_id / one_time_otp
+        mark_ssh_2fa_session(&sess.id, false);
+        sess.totp_entry_id = Some("totp-entry-1".to_string());
+        assert!(session_config_uses_2fa(&sess));
+        assert!(get_or_create_session_metrics(&sess).is_err());
+
+        sess.totp_entry_id = None;
+        sess.one_time_otp = Some("123456".to_string());
+        assert!(session_config_uses_2fa(&sess));
     }
 }
 

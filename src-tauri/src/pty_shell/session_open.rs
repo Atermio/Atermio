@@ -393,6 +393,7 @@ impl UnifiedPtyManager {
                     {
                         let otp_prompt = last_non_empty.to_string();
                         drop(rt);
+                        remote::mark_ssh_2fa_session(&session_id, true);
                         self.close_session(&session_id);
                         return Err(format!("SSH_2FA_REQUIRED::{}", otp_prompt));
                     }
@@ -418,6 +419,26 @@ impl UnifiedPtyManager {
                             // same-PTY `NativeCanvas` (NEVER type the POSIX bootstrap into a menu
                             // with `*)Exit`!). The user can interact with the menu natively and
                             // optionally click "Enable Smart Blocks" once at a POSIX shell prompt.
+                            if sess_cfg
+                                .one_time_otp
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .is_some()
+                                || sess_cfg
+                                    .totp_entry_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .is_some()
+                                || askpass_dir_for_otp
+                                    .as_deref()
+                                    .and_then(remote::read_askpass_trace_summary)
+                                    .map(|tr| tr.contains("otp:"))
+                                    .unwrap_or(false)
+                            {
+                                remote::mark_ssh_2fa_session(&session_id, true);
+                            }
                             let host_str = sess_cfg.host.clone().unwrap_or_default();
                             let user_str = sess_cfg.user.clone().unwrap_or_default();
                             return Ok(Self::promote_locked_ssh_to_native_canvas(
@@ -473,6 +494,7 @@ impl UnifiedPtyManager {
                 .and_then(remote::read_askpass_otp_requested_prompt)
             {
                 drop(rt);
+                remote::mark_ssh_2fa_session(&session_id, true);
                 self.close_session(&session_id);
                 return Err(format!("SSH_2FA_REQUIRED::{}", otp_prompt));
             }
@@ -497,6 +519,17 @@ impl UnifiedPtyManager {
             } else {
                 None
             };
+            let used_2fa = has_2fa_attempt
+                || sess_cfg
+                    .totp_entry_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some()
+                || askpass_trace
+                    .as_deref()
+                    .map(|tr| tr.contains("otp:"))
+                    .unwrap_or(false);
 
             if let Some(err) = rt.boot_error.clone() {
                 drop(rt);
@@ -508,12 +541,18 @@ impl UnifiedPtyManager {
             }
 
             if let Some(info) = rt.ready_info.clone() {
+                if used_2fa {
+                    remote::mark_ssh_2fa_session(&session_id, true);
+                }
                 return Ok(info);
             }
 
             // Final rescue before deadline fallback: if the remote shell stayed alive and emitted
             // native `OSC 133` prompt markers, keep it in Smart Block Stream instead of downgrading.
             if rt.alive && rt.saw_native_osc133_prompt {
+                if used_2fa {
+                    remote::mark_ssh_2fa_session(&session_id, true);
+                }
                 let kind = looks_like_non_posix_bootstrap_error(&rt.pre_ready_plain)
                     .or_else(|| detect_explicit_osc133_shell_banner(&rt.pre_ready_plain))
                     .unwrap_or(ShellKind::OscNative);
@@ -550,6 +589,9 @@ impl UnifiedPtyManager {
             // Otherwise keep the authenticated SSH PTY alive in transparent `NativeCanvas` mode so
             // exotic non-POSIX shells never lose their session or get misclassified as switches.
             if !should_fallback_to_switch_on_handshake_timeout(&rt.pre_ready_plain) {
+                if used_2fa {
+                    remote::mark_ssh_2fa_session(&session_id, true);
+                }
                 let os_label = detect_non_posix_raw_shell(&rt.pre_ready_plain, injected)
                     .unwrap_or("Non-POSIX Shell (Native)");
                 let host_str = sess_cfg.host.clone().unwrap_or_default();

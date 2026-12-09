@@ -327,6 +327,13 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
     let session_id = &sess.id;
     let host = sess.host.as_deref().unwrap_or("127.0.0.1");
 
+    // Skip spawning a secondary SSH heartbeat connection on 2FA-protected hosts: opening a
+    // second concurrent SSH login within the same 30s TOTP window collides with `DISALLOW_REUSE`,
+    // burns `pam_google_authenticator` rate limits, and trips OpenSSH `PerSourcePenalties`.
+    if super::session_config_uses_2fa(sess) {
+        return Err("SSH_2FA_METRICS_DISABLED: Background SSH metrics polling is disabled for 2FA sessions.".to_string());
+    }
+
     // 0. Check if this is an SSH network switch shell - never run Linux monitoring scripts on switch CLI
     {
         let guard = PERSISTENT_SSH_SHELLS.lock().unwrap_or_else(|e| e.into_inner());

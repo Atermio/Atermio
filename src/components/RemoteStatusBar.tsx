@@ -256,6 +256,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
   const onHostnameRef = useRef(onHostnameDetected);
   const onDisconnectedRef = useRef(onSessionDisconnected);
   const hadConnectedOnceRef = useRef<boolean>(false);
+  const [metricsDisabledFor2fa, setMetricsDisabledFor2fa] = useState<boolean>(Boolean(session.totpEntryId));
 
   useEffect(() => {
     sessionRef.current = session;
@@ -272,7 +273,8 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     setCpuHistory([]);
     setFetchError(null);
     hadConnectedOnceRef.current = false;
-  }, [session.id, session.connectNonce]);
+    setMetricsDisabledFor2fa(Boolean(session.totpEntryId));
+  }, [session.id, session.connectNonce, session.totpEntryId]);
 
   const fetchMetrics = useCallback(async () => {
     const curSession = sessionRef.current;
@@ -314,6 +316,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         stop_bits: null,
         parity: null,
         ssh_algorithms: curSession.sshAlgorithms || 'legacy',
+        totp_entry_id: curSession.totpEntryId || null,
         x11_forwarding: Boolean(curSession.x11Forwarding),
         x11_display: curSession.x11Display || null,
       } : null;
@@ -338,6 +341,11 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       }
     } catch (err) {
       const errStr = String(err);
+      if (errStr.includes('SSH_2FA_METRICS_DISABLED')) {
+        setMetricsDisabledFor2fa(true);
+        setFetchError(null);
+        return;
+      }
       if (errStr.includes('正在连接远程主机') || errStr.includes('Connecting')) {
         return;
       }
@@ -354,8 +362,15 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
   }, []);
 
   useEffect(() => {
-    // Disable background system metrics polling for network switches (telnet / switch SSH) and serial connections
-    if (session.type === 'telnet' || session.type === 'serial' || metrics?.os_name === 'Network Switch CLI') {
+    // Disable background system metrics polling for network switches (telnet / switch SSH),
+    // serial connections, and 2FA-protected SSH hosts (where secondary SSH logins collide with TOTP).
+    if (
+      session.type === 'telnet' ||
+      session.type === 'serial' ||
+      metrics?.os_name === 'Network Switch CLI' ||
+      Boolean(session.totpEntryId) ||
+      metricsDisabledFor2fa
+    ) {
       return;
     }
     setFetchError(null);
@@ -363,10 +378,16 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     // 2.0s polling interval with EMA smoothing
     const interval = setInterval(fetchMetrics, 2000);
     return () => clearInterval(interval);
-  }, [session.id, session.type, session.host, session.connectNonce, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics, metrics?.os_name]);
+  }, [session.id, session.type, session.host, session.connectNonce, session.totpEntryId, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics, metrics?.os_name, metricsDisabledFor2fa]);
 
-  // Completely disable bottom status bar for switch (telnet / switch SSH) and serial environments
-  if (session.type === 'telnet' || session.type === 'serial' || metrics?.os_name === 'Network Switch CLI') {
+  // Completely disable bottom status bar for switch (telnet / switch SSH), serial, and 2FA SSH hosts
+  if (
+    session.type === 'telnet' ||
+    session.type === 'serial' ||
+    metrics?.os_name === 'Network Switch CLI' ||
+    Boolean(session.totpEntryId) ||
+    metricsDisabledFor2fa
+  ) {
     return null;
   }
 

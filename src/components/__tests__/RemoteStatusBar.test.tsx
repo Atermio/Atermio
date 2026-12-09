@@ -90,4 +90,34 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
     expect(screen.getByText('磁盘与分区挂载详情')).toBeTruthy();
     expect(screen.getByText('共 2 个分区')).toBeTruthy();
   });
+
+  it('skips secondary SSH metrics polling on 2FA-bound SSH sessions', () => {
+    const onDisconnected = vi.fn();
+    const { container } = render(
+      <RemoteStatusBar
+        session={{ ...SSH_SESSION, totpEntryId: 'totp-1', totpAutoFill: true }}
+        onSessionDisconnected={onDisconnected}
+      />
+    );
+    expect(container.firstChild).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(onDisconnected).not.toHaveBeenCalled();
+  });
+
+  it('silently disables itself without marking session disconnected when backend returns SSH_2FA_METRICS_DISABLED', async () => {
+    invokeMock.mockRejectedValueOnce(
+      'SSH_2FA_METRICS_DISABLED: Background SSH metrics polling is disabled for 2FA sessions.'
+    );
+    const onDisconnected = vi.fn();
+    const { container } = render(
+      <RemoteStatusBar session={SSH_SESSION} onSessionDisconnected={onDisconnected} />
+    );
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(container.firstChild).toBeNull();
+    });
+    expect(onDisconnected).not.toHaveBeenCalled();
+  });
 });

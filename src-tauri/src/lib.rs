@@ -1441,7 +1441,13 @@ fn check_telnet_alive(device_state: State<'_, DeviceSessionManager>, session_id:
 }
 
 #[tauri::command]
-fn check_ssh_alive(session_id: String) -> bool {
+fn check_ssh_alive(
+    unified_pty_state: State<'_, UnifiedPtyManager>,
+    session_id: String,
+) -> bool {
+    if unified_pty_state.has_session(&session_id) {
+        return true;
+    }
     remote::check_ssh_session_alive(&session_id)
 }
 
@@ -1452,6 +1458,7 @@ fn check_ssh_session_is_switch(session_id: String) -> bool {
 
 #[tauri::command]
 fn check_session_alive(
+    unified_pty_state: State<'_, UnifiedPtyManager>,
     device_state: State<'_, DeviceSessionManager>,
     serial_state: State<'_, RawSerialManager>,
     session_id: String,
@@ -1471,6 +1478,9 @@ fn check_session_alive(
         }
         false
     } else if session_type == "ssh" {
+        if unified_pty_state.has_session(&session_id) {
+            return true;
+        }
         remote::check_ssh_session_alive(&session_id)
     } else {
         true
@@ -2004,6 +2014,7 @@ async fn stop_session_monitor(
     session_id: String,
 ) -> Result<(), String> {
     remote::stop_session_monitor(&session_id);
+    remote::mark_ssh_2fa_session(&session_id, false);
     unified_pty_state.close_session(&session_id);
     pty_state.close_standby(&session_id);
     let _ = pty_state.close(&format!("native-pty-{}", session_id));

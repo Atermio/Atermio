@@ -979,6 +979,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
           activeProtocol === 'sftp' &&
           session?.type === 'ssh' &&
           session.connectionStatus === 'connected' &&
+          !session.totpEntryId &&
           isTransientConnectError &&
           !override?._retried
         ) {
@@ -1098,10 +1099,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const sessionKeyPath = session?.keyPath;
   const sessionManagedKeyId = session?.managedKeyId;
   const sessionProxyCommand = session?.proxyCommand;
+  const sessionTotpEntryId = session?.totpEntryId;
 
   useEffect(() => {
     if (!isOpen || protocol !== 'sftp' || !sessionId || sessionType !== 'ssh') return;
     if (sessionConnStatus !== 'connected') return;
+    // Skip automatic post-login SFTP burst on 2FA SSH hosts because the terminal just consumed
+    // the active 30-second TOTP window (reusing it immediately triggers `DISALLOW_REUSE` / penalties).
+    if (sessionTotpEntryId) return;
     const sig = `${sessionId}|${sessionConnStatus}|${sessionUser || ''}|${sessionHasPassword ? '1' : '0'}|${sessionKeyPath || ''}|${sessionManagedKeyId || ''}|${sessionProxyCommand || ''}`;
     if (prevConnSignatureRef.current !== sig) {
       prevConnSignatureRef.current = sig;
@@ -1127,6 +1132,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
     sessionKeyPath,
     sessionManagedKeyId,
     sessionProxyCommand,
+    sessionTotpEntryId,
     loadRemoteDirectory,
   ]);
 

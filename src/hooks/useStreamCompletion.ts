@@ -6,6 +6,7 @@ import { buildSshProxyPayload } from '../utils/sshProxy';
 
 export interface UseStreamCompletionOptions {
   session: Session;
+  isSwitch: boolean;
   input: string;
   currentCwd: string;
   runtimeUser: string;
@@ -38,12 +39,44 @@ export interface UseStreamCompletionOptions {
 }
 
 /**
+ * Computes the next input value and caret position after replacing `[replaceStart, replaceEnd]`
+ * with `candidate`. On network switch CLIs (Cisco/Huawei/H3C/Ruijie), unique Tab completions and
+ * committed popover picks automatically append a trailing space so the user can immediately type
+ * the next sub-command, matching native switch console behavior (skipping when the candidate ends
+ * with `/`, `:`, or whitespace, or when whitespace already follows the replacement range).
+ */
+export function buildCompletedInput(
+  input: string,
+  replaceStart: number,
+  replaceEnd: number,
+  candidate: string,
+  appendTrailingSpace: boolean
+): { nextInput: string; cursorPos: number; insertedLength: number } {
+  const before = input.slice(0, replaceStart);
+  const after = input.slice(replaceEnd);
+  const needsSpace =
+    appendTrailingSpace &&
+    candidate.length > 0 &&
+    !candidate.endsWith(' ') &&
+    !candidate.endsWith('/') &&
+    !candidate.endsWith(':') &&
+    !/^\s/.test(after);
+  const inserted = needsSpace ? `${candidate} ` : candidate;
+  return {
+    nextInput: before + inserted + after,
+    cursorPos: replaceStart + inserted.length,
+    insertedLength: inserted.length,
+  };
+}
+
+/**
  * Encapsulates native Tab completion (single-Tab common prefix / popover, double-Tab
  * multi-column listing, 2D arrow candidate navigation) and network switch `?` help probing.
  */
 export function useStreamCompletion(opts: UseStreamCompletionOptions) {
   const {
     session,
+    isSwitch,
     input,
     currentCwd,
     runtimeUser,
@@ -193,14 +226,19 @@ export function useStreamCompletion(opts: UseStreamCompletionOptions) {
 
       tabReplaceRangeRef.current = { start: res.replace_start, end: res.replace_end };
 
-      // 2.1 Single unique match: complete immediately
+      // 2.1 Single unique match: complete immediately (append trailing space on switch CLIs)
       if (res.candidates.length === 1) {
         const cand = res.candidates[0];
-        const nextInput = input.slice(0, res.replace_start) + cand + input.slice(res.replace_end);
-        setInput(nextInput);
-        const pos = res.replace_start + cand.length;
+        const completed = buildCompletedInput(
+          input,
+          res.replace_start,
+          res.replace_end,
+          cand,
+          isSwitch
+        );
+        setInput(completed.nextInput);
         setTimeout(() => {
-          inputRef.current?.setSelectionRange(pos, pos);
+          inputRef.current?.setSelectionRange(completed.cursorPos, completed.cursorPos);
         }, 0);
         lastTabCandidatesRef.current = [];
         lastTabTimeRef.current = 0;
@@ -292,6 +330,25 @@ export function useStreamCompletion(opts: UseStreamCompletionOptions) {
     } finally {
       isTabFetchingRef.current = false;
     }
+  };
+
+  // Commit an explicitly clicked Tab completion candidate and dismiss the popover
+  const commitTabCandidate = (cand: string) => {
+    const range = tabReplaceRangeRef.current;
+    const completed = buildCompletedInput(input, range.start, range.end, cand, isSwitch);
+    setInput(completed.nextInput);
+    tabReplaceRangeRef.current = {
+      start: range.start,
+      end: range.start + completed.insertedLength,
+    };
+    setActiveTabCandidates([]);
+    lastTabCandidatesRef.current = [];
+    setSelectedCandidateIndex(-1);
+    setTimeout(() => {
+      inputRef.current?.setSelectionRange(completed.cursorPos, completed.cursorPos);
+      inputRef.current?.focus({ preventScroll: true });
+      setIsInputFocused(true);
+    }, 0);
   };
 
   // Insert selected candidate into command input box
@@ -472,6 +529,7 @@ export function useStreamCompletion(opts: UseStreamCompletionOptions) {
   return {
     handleTabPress,
     applyCandidateSelection,
+    commitTabCandidate,
     findVerticalCandidateIndex,
     handleSwitchHelpPress,
   };

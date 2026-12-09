@@ -489,6 +489,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const unifiedPromptRef = useRef<string>('');
   unifiedPromptRef.current = unifiedPrompt;
   const [isRemoteSwitch, setIsRemoteSwitch] = useState<boolean>(false);
+  const [sessionUsed2fa, setSessionUsed2fa] = useState<boolean>(Boolean(session.totpEntryId));
+  useEffect(() => {
+    setSessionUsed2fa(Boolean(session.totpEntryId));
+  }, [session.id, session.totpEntryId]);
   const [disconnectReason, setDisconnectReason] = useState<string | null>(null);
   const [isReconnecting, setIsReconnecting] = useState<boolean>(false);
   const [reconnectTrigger, setReconnectTrigger] = useState<number>(0);
@@ -2127,6 +2131,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       promptText: string,
       creds: { user: string; pass: string; isReconnect: boolean }
     ) => {
+      setSessionUsed2fa(true);
       pendingTotpCredsRef.current = creds;
       setSetupPromptLabel(promptText);
       setLoginPromptStage('need_totp');
@@ -2333,7 +2338,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setTotpChallenge(null);
         setSetupPromptLabel('');
         setLoginPromptStage('idle');
-        loadNativeCommandHistory(remoteSession);
+        const used2faThisConnect = Boolean(session.totpEntryId || oneTimeOtp?.trim() || sessionUsed2fa);
+        if (used2faThisConnect) {
+          setSessionUsed2fa(true);
+        } else {
+          loadNativeCommandHistory(remoteSession);
+        }
 
         const targetStr = `${userToUse}@${session.host || '127.0.0.1'}:${session.port || 22}`;
         const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
@@ -2755,7 +2765,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setLoginPromptStage('idle');
         setReconnectTrigger((prev) => prev + 1);
         onUpdateSessionStatus?.('connected');
-        loadNativeCommandHistory(remoteSession);
+        const used2faThisReconnect = Boolean(session.totpEntryId || resolvedOtp || sessionUsed2fa);
+        if (used2faThisReconnect) {
+          setSessionUsed2fa(true);
+        } else {
+          loadNativeCommandHistory(remoteSession);
+        }
 
         const targetStr = `${effectiveUser || 'root'}@${session.host || '127.0.0.1'}:${session.port || 22}`;
         const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
@@ -5723,10 +5738,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const {
     handleTabPress,
     applyCandidateSelection,
+    commitTabCandidate,
     findVerticalCandidateIndex,
     handleSwitchHelpPress,
   } = useStreamCompletion({
     session,
+    isSwitch,
     input,
     currentCwd,
     runtimeUser,
@@ -6589,21 +6606,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             lastTabCandidatesRef.current = [];
             setSelectedCandidateIndex(-1);
           }}
-          onSelectTabCandidate={(cand) => {
-            const range = tabReplaceRangeRef.current;
-            const nextInput = input.slice(0, range.start) + cand + input.slice(range.end);
-            setInput(nextInput);
-            tabReplaceRangeRef.current = { start: range.start, end: range.start + cand.length };
-            setActiveTabCandidates([]);
-            lastTabCandidatesRef.current = [];
-            setSelectedCandidateIndex(-1);
-            setTimeout(() => {
-              const pos = range.start + cand.length;
-              inputRef.current?.setSelectionRange(pos, pos);
-              inputRef.current?.focus({ preventScroll: true });
-              setIsInputFocused(true);
-            }, 0);
-          }}
+          onSelectTabCandidate={commitTabCandidate}
         />
 
         <StreamPreInputBanners
@@ -6831,8 +6834,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       {/* Pinned quick-command bar (single-pane mode: sits right below terminal prompt, above status & control bars) */}
       {!isSplitMode && <PinnedSnippetsBar targetSessionId={session.id} />}
 
-      {/* Remote Linux / local system metrics status bar (MobaXterm style) - disabled for network switches (telnet/serial/switch SSH) and only active when authenticated & connected */}
-      {!isSwitch && session.connectionStatus === 'connected' && loginPromptStage === 'idle' && !disconnectReason && (
+      {/* Remote Linux / local system metrics status bar (MobaXterm style) - disabled for network switches (telnet/serial/switch SSH), 2FA SSH hosts (avoiding secondary-connection TOTP collisions), and only active when authenticated & connected */}
+      {!isSwitch && !sessionUsed2fa && session.connectionStatus === 'connected' && loginPromptStage === 'idle' && !disconnectReason && (
         <RemoteStatusBar
           session={session}
           onUpdateSessionStatus={onUpdateSessionStatus}
