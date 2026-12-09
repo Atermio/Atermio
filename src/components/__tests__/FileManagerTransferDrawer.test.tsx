@@ -115,4 +115,30 @@ describe('FileManagerTransferDrawer', () => {
     fireEvent.click(screen.getByTitle(t('remove_record_only_tip')));
     expect(onRemoveTask).toHaveBeenCalledWith(doneTask);
   });
+
+  it('displays SCP protocol badge and fallback tooltip for legacy SCP transfers', () => {
+    const scpTask = makeTask({
+      taskId: 'scp-1',
+      remotePath: '/tmp/firmware.bin',
+      protocol: 'scp',
+      status: 'completed',
+      percentage: 100,
+    });
+
+    render(
+      <FileManagerTransferDrawer
+        transfers={[scpTask]}
+        onClearFinished={vi.fn()}
+        onClose={vi.fn()}
+        onPauseTask={vi.fn()}
+        onResumeOrRetryTask={vi.fn()}
+        onCancelTask={vi.fn()}
+        onRemoveTask={vi.fn()}
+      />
+    );
+
+    const badge = screen.getByTestId('transfer-protocol-scp');
+    expect(badge.textContent?.toLowerCase()).toBe('scp');
+    expect(badge.getAttribute('title')).toBe(t('transfer_protocol_scp_tip'));
+  });
 });

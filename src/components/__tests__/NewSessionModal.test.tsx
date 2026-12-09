@@ -17,8 +17,12 @@ vi.mock('../../utils/vault', () => ({
   listTotpEntries: vaultMocks.listTotpEntries,
 }));
 
-vi.mock('@tauri-apps/api/core', () => ({
+const coreMocks = vi.hoisted(() => ({
   invoke: vi.fn().mockResolvedValue([]),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: coreMocks.invoke,
 }));
 
 const DEFAULT_GROUPS: SessionGroup[] = [{ id: 'default', name: 'Default', isDefault: true }];
@@ -52,6 +56,7 @@ describe('NewSessionModal tabbed protocol configuration', () => {
     vaultMocks.fetchVaultStatus.mockReset().mockResolvedValue(UNLOCKED_VAULT_STATUS);
     vaultMocks.listManagedSshKeys.mockReset().mockResolvedValue([]);
     vaultMocks.listTotpEntries.mockReset().mockResolvedValue([]);
+    coreMocks.invoke.mockReset().mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -530,5 +535,77 @@ describe('NewSessionModal tabbed protocol configuration', () => {
     expect(payload.jumpHostPassword).toBe('bastion-secret-pass');
     expect(payload.jumpHostTotpEntryId).toBe(SAMPLE_TOTP_ENTRY.id);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('auto-selects preferred USB/Outgoing COM port and renders Bluetooth SPP direction & USB VID:PID metadata', async () => {
+    coreMocks.invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'list_serial_ports_detailed') {
+        return Promise.resolve([
+          {
+            port_name: 'COM5',
+            port_type: 'bluetooth',
+            description: 'Bluetooth SPP',
+            vid: null,
+            pid: null,
+            bluetooth_device: null,
+            bluetooth_direction: 'incoming',
+            bluetooth_address: null,
+          },
+          {
+            port_name: 'COM3',
+            port_type: 'usb',
+            description: 'FTDI FT232R USB UART',
+            vid: 0x0403,
+            pid: 0x6001,
+            manufacturer: 'FTDI',
+          },
+          {
+            port_name: 'COM7',
+            port_type: 'bluetooth',
+            description: 'Airconsole-4F2A · Bluetooth SPP',
+            vid: null,
+            pid: null,
+            bluetooth_device: 'Airconsole-4F2A',
+            bluetooth_direction: 'outgoing',
+            bluetooth_address: '68:59:32:4D:BB:7A',
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    render(
+      <NewSessionModal
+        isOpen={true}
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+        initialData={null}
+        groups={DEFAULT_GROUPS}
+        defaultGroupId="default"
+      />
+    );
+
+    fireEvent.click(screen.getByText('Serial Console'));
+
+    await waitFor(() => {
+      const sel = screen.getByTestId('serial-port-select') as HTMLSelectElement;
+      // Should auto-prefer USB UART (COM3) over Incoming Bluetooth (COM5)
+      expect(sel.value).toBe('COM3');
+    });
+
+    const badge = screen.getByTestId('serial-port-meta-badge');
+    expect(badge.textContent).toContain('USB UART');
+    expect(badge.textContent).toContain('0403:6001');
+
+    // Switch to Outgoing Bluetooth SPP port -> shows paired device name, MAC & Outgoing pill
+    fireEvent.change(screen.getByTestId('serial-port-select'), { target: { value: 'COM7' } });
+    expect(screen.getByTestId('serial-port-meta-badge').textContent).toContain('Airconsole-4F2A');
+    expect(screen.getByTestId('serial-port-meta-badge').textContent).toContain('Outgoing');
+    expect(screen.getByTestId('serial-port-meta-badge').textContent).toContain('68:59:32:4D:BB:7A');
+
+    // Switch to Incoming Bluetooth SPP port -> shows Incoming badge + guidance hint
+    fireEvent.change(screen.getByTestId('serial-port-select'), { target: { value: 'COM5' } });
+    expect(screen.getByTestId('serial-port-meta-badge').textContent).toContain('Incoming');
+    expect(screen.getByTestId('serial-port-meta-badge').textContent).toContain('choose an Outgoing port');
   });
 });

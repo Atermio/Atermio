@@ -17,6 +17,10 @@ export interface SerialPortDetail {
   description: string;
   vid?: number | null;
   pid?: number | null;
+  manufacturer?: string | null;
+  bluetooth_device?: string | null;
+  bluetooth_direction?: 'outgoing' | 'incoming' | string | null;
+  bluetooth_address?: string | null;
 }
 
 export interface Session {

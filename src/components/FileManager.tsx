@@ -1157,7 +1157,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       remote_path: string;
       local_path: string;
       direction: 'download' | 'upload';
-      protocol: 'sftp' | 'ftp';
+      protocol: 'sftp' | 'scp' | 'ftp';
       transferred_bytes: number;
       total_bytes: number;
       speed_bps: number;

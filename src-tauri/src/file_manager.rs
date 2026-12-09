@@ -14,6 +14,7 @@ pub mod ftp;
 pub mod local_ops;
 pub mod office_extract;
 pub mod parsers;
+pub mod scp;
 
 pub use ftp::SimpleFtpClient;
 pub use local_ops::{DiffApplyResult, DiffReadResult};
@@ -60,7 +61,7 @@ pub struct TransferProgressEvent {
     pub remote_path: String,
     pub local_path: String,
     pub direction: String, // "download" | "upload"
-    pub protocol: String,  // "sftp" | "ftp"
+    pub protocol: String,  // "sftp" | "scp" | "ftp"
     pub transferred_bytes: u64,
     pub total_bytes: u64,
     pub speed_bps: u64,
@@ -1764,6 +1765,23 @@ pub fn download_sftp_file(
         return res;
     }
 
+    // Legacy BSD/OpenSSH SCP (`scp -f`) fallback when SFTP v3 subsystem is unavailable
+    // (works on OpenWrt/Dropbear, BusyBox, minimal containers without Python, and scponly).
+    // When resuming an existing `.ait_part` file, skip SCP and use the byte-offset shell streamer.
+    let part_path_probe = format!("{}.ait_part", local_path);
+    if !(resume && Path::new(&part_path_probe).exists()) {
+        if let Some(res) = scp::try_download_file_via_scp(
+            &app,
+            &state,
+            &task_id,
+            &session,
+            &remote_path,
+            &local_path,
+        ) {
+            return res;
+        }
+    }
+
     let (cancel_flag, pause_flag) = state.register_task(&task_id);
     let session_id = session.id.clone();
     let part_path = format!("{}.ait_part", local_path);
@@ -2119,6 +2137,20 @@ pub fn upload_sftp_file(
         resume,
     ) {
         return res;
+    }
+
+    // Legacy BSD/OpenSSH SCP (`scp -t`) fallback when SFTP v3 subsystem is unavailable.
+    if !resume {
+        if let Some(res) = scp::try_upload_file_via_scp(
+            &app,
+            &state,
+            &task_id,
+            &session,
+            &local_path,
+            &remote_path,
+        ) {
+            return res;
+        }
     }
 
     let (cancel_flag, pause_flag) = state.register_task(&task_id);
@@ -3498,6 +3530,19 @@ pub fn upload_sftp_folder(
         return res;
     }
 
+    if !resume {
+        if let Some(res) = scp::try_upload_folder_via_scp(
+            &app,
+            &state,
+            &task_id,
+            &session,
+            &local_path,
+            &remote_path,
+        ) {
+            return res;
+        }
+    }
+
     let (cancel_flag, pause_flag) = state.register_task(&task_id);
     let session_id = session.id.clone();
     let root = Path::new(&local_path);
@@ -3763,6 +3808,19 @@ pub fn download_sftp_folder(
         resume,
     ) {
         return res;
+    }
+
+    if !resume {
+        if let Some(res) = scp::try_download_folder_via_scp(
+            &app,
+            &state,
+            &task_id,
+            &session,
+            &remote_path,
+            &local_path,
+        ) {
+            return res;
+        }
     }
 
     let (cancel_flag, pause_flag) = state.register_task(&task_id);

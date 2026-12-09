@@ -32,7 +32,7 @@ export interface TransferTask {
   remotePath: string;
   localPath: string;
   direction: 'download' | 'upload';
-  protocol: 'sftp' | 'ftp';
+  protocol: 'sftp' | 'scp' | 'ftp';
   transferredBytes: number;
   totalBytes: number;
   speedBps: number;

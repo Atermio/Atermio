@@ -2357,6 +2357,16 @@ export const zhCN = {
   tunnel_totp_none: '不启用（跳板机未开启 2FA）',
   tunnel_totp_hint: '仅当 SSH 跳板机本身开启了 2FA 双因素认证时选择；VNC/RDP/SPICE 协议本身无需配置。',
   tunnel_2fa_required_error: 'SSH 跳板机要求输入 2FA 双因素验证码。请编辑该会话 →「跳板与代理」绑定跳板机对应的 2FA 令牌（并确保密码库已解锁）。',
+  serial_type_usb: 'USB 串口',
+  serial_type_bluetooth: '蓝牙串口',
+  serial_type_pci: '板载串口',
+  serial_type_virtual: '虚拟串口',
+  serial_type_standard: '标准串口',
+  serial_bt_outgoing: '传出',
+  serial_bt_incoming: '传入',
+  serial_bt_incoming_hint: '当前为本地「传入」蓝牙端口。主动连接蓝牙串口设备请选择「传出」端口，并保持流控为 None。',
+  serial_bt_outgoing_hint: '蓝牙 SPP 传出端口 — 建议保持流控为 None 以获得最佳兼容性。',
+  transfer_protocol_scp_tip: '已自动通过传统 SCP 协议回退传输（远端未启用 SFTP 子系统）',
 } as const;
 
 export type I18nKey = keyof typeof zhCN;

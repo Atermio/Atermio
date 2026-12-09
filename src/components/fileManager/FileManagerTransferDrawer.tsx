@@ -90,6 +90,19 @@ export const FileManagerTransferDrawer: React.FC<FileManagerTransferDrawerProps>
                       {task.direction}
                     </span>
                     <span
+                      data-testid={`transfer-protocol-${task.protocol}`}
+                      title={task.protocol === 'scp' ? t('transfer_protocol_scp_tip') : undefined}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase whitespace-nowrap shrink-0 ${
+                        task.protocol === 'scp'
+                          ? 'bg-violet-500/20 text-violet-300 border border-violet-500/35'
+                          : task.protocol === 'ftp'
+                          ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                          : 'bg-slate-800 text-slate-400 border border-slate-700/60'
+                      }`}
+                    >
+                      {task.protocol}
+                    </span>
+                    <span
                       className="text-slate-200 truncate font-medium min-w-0 flex-1"
                       title={task.remotePath}
                     >
