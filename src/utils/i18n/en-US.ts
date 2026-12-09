@@ -2376,4 +2376,6 @@ export const enUS: Record<I18nKey, string> = {
   serial_bt_incoming_hint: 'Local Incoming Bluetooth port. To initiate a connection to a Bluetooth serial adapter, choose an Outgoing port and keep Flow Control set to None.',
   serial_bt_outgoing_hint: 'Bluetooth SPP outgoing port — keep Flow Control set to None for best compatibility.',
   transfer_protocol_scp_tip: 'Transferred via legacy SCP fallback (remote SFTP subsystem unavailable)',
+  pinned_bar_scroll_left: 'Scroll pinned commands left',
+  pinned_bar_scroll_right: 'Scroll pinned commands right',
 };

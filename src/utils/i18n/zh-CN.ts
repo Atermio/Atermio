@@ -2359,6 +2359,8 @@ export const zhCN = {
   pinned_bar_rows_label: '显示行数',
   pinned_bar_rows_value: '{count} 行',
   pinned_bar_rows_tip: '自定义常驻快捷命令栏显示行数（1~6 行）',
+  pinned_bar_scroll_left: '向左滚动快捷命令',
+  pinned_bar_scroll_right: '向右滚动快捷命令',
   ssh_2fa_prompt_title: '需要 2FA 双因素验证码',
   ssh_2fa_fill_and_login: '一键填入并登录',
   ssh_2fa_manual_hint: '请在下方输入手机验证器中的 6 位动态验证码并按回车',

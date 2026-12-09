@@ -75,6 +75,7 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
   const [rowsMenuPos, setRowsMenuPos] = useState<{ x: number; y: number } | null>(null);
   const rowsBtnRef = useRef<HTMLButtonElement>(null);
   const [, setTitleSyncTick] = useState(0);
+  const [hasHorizontalOverflow, setHasHorizontalOverflow] = useState(false);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
   const [chipMenu, setChipMenu] = useState<ChipMenuState | null>(null);
@@ -104,12 +105,15 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
   const updateScrollState = useCallback(() => {
     const el = stripRef.current;
     if (!el) return;
-    setCanScrollLeft(el.scrollLeft > 2);
-    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 2);
+    const overflowing = el.scrollWidth > el.clientWidth + 2;
+    setHasHorizontalOverflow(overflowing);
+    setCanScrollLeft(overflowing && el.scrollLeft > 2);
+    setCanScrollRight(overflowing && el.scrollLeft + el.clientWidth < el.scrollWidth - 2);
   }, []);
 
   useEffect(() => {
     if (snippets.length === 0 || collapsed || pinnedRows > 1) {
+      setHasHorizontalOverflow(false);
       setCanScrollLeft(false);
       setCanScrollRight(false);
       return;
@@ -281,20 +285,36 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           <Pin className="w-2.5 h-2.5" />
         </button>
 
-        {/* Left overflow scroll chevron (single-row mode only) */}
-        {!isMultiRow && canScrollLeft && (
-          <button
-            type="button"
-            onClick={() => scrollByDelta(-140)}
-            className={`p-0.5 rounded flex-shrink-0 transition-colors cursor-pointer ${
-              theme.isLight
-                ? 'text-slate-500 hover:text-slate-800 hover:bg-slate-200/70'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
+        {/* Fixed left scroll chevron slot (stays mounted while overflowing to prevent layout-shift misclicks on the leftmost command) */}
+        {!isMultiRow && hasHorizontalOverflow && (
+          <div
+            className={`flex items-center pr-1 border-r flex-shrink-0 ${
+              theme.isLight ? 'border-slate-200' : 'border-slate-800/80'
             }`}
-            aria-label="Scroll left"
           >
-            <ChevronLeft className="w-3 h-3" />
-          </button>
+            <button
+              type="button"
+              data-testid="pinned-bar-scroll-left"
+              disabled={!canScrollLeft}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (canScrollLeft) scrollByDelta(-140);
+              }}
+              className={`w-5 h-[18px] inline-flex items-center justify-center rounded border flex-shrink-0 transition-colors ${
+                canScrollLeft
+                  ? theme.isLight
+                    ? 'bg-slate-100/90 border-slate-200/90 text-slate-600 hover:text-slate-900 hover:bg-slate-200/80 cursor-pointer'
+                    : 'bg-slate-900/90 border-slate-700/80 text-slate-300 hover:text-white hover:bg-slate-800 hover:border-slate-600 cursor-pointer'
+                  : theme.isLight
+                  ? 'bg-slate-100/40 border-slate-200/50 text-slate-300 cursor-default'
+                  : 'bg-slate-900/40 border-slate-800/60 text-slate-600 cursor-default'
+              }`}
+              title={t('pinned_bar_scroll_left')}
+              aria-label={t('pinned_bar_scroll_left')}
+            >
+              <ChevronLeft className="w-3 h-3" />
+            </button>
+          </div>
         )}
 
         {/* Single-row horizontal scroll OR customizable multi-row flex-wrap chips */}
@@ -307,7 +327,7 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           className={
             isMultiRow
               ? 'flex-1 min-w-0 flex flex-wrap items-start content-start gap-1 overflow-y-auto overflow-x-hidden custom-scrollbar pr-1'
-              : 'flex-1 min-w-0 flex items-center gap-1 overflow-x-auto overflow-y-hidden no-scrollbar pr-1'
+              : 'flex-1 min-w-0 flex items-center gap-1 overflow-x-auto overflow-y-hidden no-scrollbar px-1'
           }
         >
           {snippets.map((item, idx) => {
@@ -414,20 +434,36 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
           })}
         </div>
 
-        {/* Right overflow scroll chevron (single-row mode only) */}
-        {!isMultiRow && canScrollRight && (
-          <button
-            type="button"
-            onClick={() => scrollByDelta(140)}
-            className={`p-0.5 rounded flex-shrink-0 transition-colors cursor-pointer ${
-              theme.isLight
-                ? 'text-slate-500 hover:text-slate-800 hover:bg-slate-200/70'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
+        {/* Fixed right scroll chevron slot (stays mounted while overflowing to prevent layout-shift misclicks on the rightmost command) */}
+        {!isMultiRow && hasHorizontalOverflow && (
+          <div
+            className={`flex items-center pl-1 border-l flex-shrink-0 ${
+              theme.isLight ? 'border-slate-200' : 'border-slate-800/80'
             }`}
-            aria-label="Scroll right"
           >
-            <ChevronRight className="w-3 h-3" />
-          </button>
+            <button
+              type="button"
+              data-testid="pinned-bar-scroll-right"
+              disabled={!canScrollRight}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (canScrollRight) scrollByDelta(140);
+              }}
+              className={`w-5 h-[18px] inline-flex items-center justify-center rounded border flex-shrink-0 transition-colors ${
+                canScrollRight
+                  ? theme.isLight
+                    ? 'bg-slate-100/90 border-slate-200/90 text-slate-600 hover:text-slate-900 hover:bg-slate-200/80 cursor-pointer'
+                    : 'bg-slate-900/90 border-slate-700/80 text-slate-300 hover:text-white hover:bg-slate-800 hover:border-slate-600 cursor-pointer'
+                  : theme.isLight
+                  ? 'bg-slate-100/40 border-slate-200/50 text-slate-300 cursor-default'
+                  : 'bg-slate-900/40 border-slate-800/60 text-slate-600 cursor-default'
+              }`}
+              title={t('pinned_bar_scroll_right')}
+              aria-label={t('pinned_bar_scroll_right')}
+            >
+              <ChevronRight className="w-3 h-3" />
+            </button>
+          </div>
         )}
 
         {/* Right-side compact controls: Row count selector + Add/Manage + Collapse */}
