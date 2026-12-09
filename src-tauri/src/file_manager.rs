@@ -2493,7 +2493,16 @@ pub fn upload_sftp_file(
 // Tauri Command Handlers
 // ---------------------------------------------------------------------------
 
-fn resolve_sftp_session_with_vault(app: &AppHandle, sess: &RemoteSessionConfig) -> RemoteSessionConfig {
+/// Resolves Vault-managed SSH keys and rollover-safe 2FA codes for SFTP/SCP operations.
+/// MUST be invoked inside `tokio::task::spawn_blocking` because waiting for a fresh TOTP window
+/// (when the active 30s window was just consumed by the SSH terminal) sleeps off the async runtime.
+/// When `reuse_pooled_channel` is `true` and `SFTP_POOL` already has an alive channel for this
+/// session, skips TOTP generation/cooldown entirely for zero-latency directory navigation.
+fn resolve_sftp_session_with_vault(
+    app: &AppHandle,
+    sess: &RemoteSessionConfig,
+    reuse_pooled_channel: bool,
+) -> RemoteSessionConfig {
     let mut resolved = sess.clone();
     if resolved.key_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
         if let Some(mk_id) = resolved
@@ -2515,6 +2524,9 @@ fn resolve_sftp_session_with_vault(app: &AppHandle, sess: &RemoteSessionConfig) 
             }
         }
     }
+    if reuse_pooled_channel && sftp_client::has_alive_pooled_channel(&resolved) {
+        return resolved;
+    }
     if resolved
         .one_time_otp
         .as_deref()
@@ -2530,7 +2542,27 @@ fn resolve_sftp_session_with_vault(app: &AppHandle, sess: &RemoteSessionConfig) 
             .map(|s| s.to_string())
         {
             if let Some(vm) = app.try_state::<crate::vault::VaultManager>() {
-                if let Ok(live) = crate::totp::generate_code_for_entry(&vm, &tid, 4) {
+                let target_key = crate::totp::build_totp_target_key(
+                    resolved.host.as_deref(),
+                    resolved.port,
+                    resolved.user.as_deref(),
+                );
+                let sid_for_event = resolved.id.clone();
+                if let Ok(live) = crate::totp::generate_fresh_code_for_target(
+                    &vm,
+                    &tid,
+                    &target_key,
+                    4,
+                    |secs| {
+                        let _ = app.emit(
+                            "sftp-totp-wait",
+                            serde_json::json!({
+                                "sessionId": sid_for_event,
+                                "remainingSeconds": secs,
+                            }),
+                        );
+                    },
+                ) {
                     resolved.one_time_otp = Some(live.code);
                 }
             }
@@ -2561,10 +2593,12 @@ pub async fn list_remote_directory(
         .map_err(|e| format!("FTP task failure: {}", e))?
     } else {
         let sess = session.ok_or("SSH Session configuration required for SFTP protocol")?;
-        let resolved_sess = resolve_sftp_session_with_vault(&app, &sess);
-        tokio::task::spawn_blocking(move || list_sftp_directory(&resolved_sess, &path, is_forced))
-            .await
-            .map_err(|e| format!("SFTP task failure: {}", e))?
+        tokio::task::spawn_blocking(move || {
+            let resolved_sess = resolve_sftp_session_with_vault(&app, &sess, true);
+            list_sftp_directory(&resolved_sess, &path, is_forced)
+        })
+        .await
+        .map_err(|e| format!("SFTP task failure: {}", e))?
     }
 }
 
@@ -2575,10 +2609,13 @@ pub async fn read_remote_file(
     path: String,
     max_bytes: Option<u64>,
 ) -> Result<FileContentResult, String> {
-    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
-    tokio::task::spawn_blocking(move || read_sftp_file(&sess, &path, max_bytes))
-        .await
-        .map_err(|e| format!("SFTP read task failed: {}", e))?
+    let raw_sess = session.ok_or("Session required")?;
+    tokio::task::spawn_blocking(move || {
+        let sess = resolve_sftp_session_with_vault(&app, &raw_sess, true);
+        read_sftp_file(&sess, &path, max_bytes)
+    })
+    .await
+    .map_err(|e| format!("SFTP read task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -2588,10 +2625,13 @@ pub async fn write_remote_file(
     path: String,
     content: String,
 ) -> Result<(), String> {
-    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
-    tokio::task::spawn_blocking(move || write_sftp_file(&sess, &path, &content))
-        .await
-        .map_err(|e| format!("SFTP write task failed: {}", e))?
+    let raw_sess = session.ok_or("Session required")?;
+    tokio::task::spawn_blocking(move || {
+        let sess = resolve_sftp_session_with_vault(&app, &raw_sess, true);
+        write_sftp_file(&sess, &path, &content)
+    })
+    .await
+    .map_err(|e| format!("SFTP write task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -2613,10 +2653,13 @@ pub async fn create_remote_directory(
         .await
         .map_err(|e| format!("FTP mkdir task failed: {}", e))?
     } else {
-        let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
-        tokio::task::spawn_blocking(move || create_sftp_directory(&sess, &path))
-            .await
-            .map_err(|e| format!("SFTP mkdir task failed: {}", e))?
+        let raw_sess = session.ok_or("Session required")?;
+        tokio::task::spawn_blocking(move || {
+            let sess = resolve_sftp_session_with_vault(&app, &raw_sess, true);
+            create_sftp_directory(&sess, &path)
+        })
+        .await
+        .map_err(|e| format!("SFTP mkdir task failed: {}", e))?
     }
 }
 
@@ -2626,10 +2669,13 @@ pub async fn create_remote_file(
     session: Option<RemoteSessionConfig>,
     path: String,
 ) -> Result<(), String> {
-    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
-    tokio::task::spawn_blocking(move || create_sftp_file(&sess, &path))
-        .await
-        .map_err(|e| format!("SFTP touch task failed: {}", e))?
+    let raw_sess = session.ok_or("Session required")?;
+    tokio::task::spawn_blocking(move || {
+        let sess = resolve_sftp_session_with_vault(&app, &raw_sess, true);
+        create_sftp_file(&sess, &path)
+    })
+    .await
+    .map_err(|e| format!("SFTP touch task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -2652,10 +2698,13 @@ pub async fn delete_remote_item(
         .await
         .map_err(|e| format!("FTP delete task failed: {}", e))?
     } else {
-        let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
-        tokio::task::spawn_blocking(move || delete_sftp_item(&sess, &path, is_dir))
-            .await
-            .map_err(|e| format!("SFTP delete task failed: {}", e))?
+        let raw_sess = session.ok_or("Session required")?;
+        tokio::task::spawn_blocking(move || {
+            let sess = resolve_sftp_session_with_vault(&app, &raw_sess, true);
+            delete_sftp_item(&sess, &path, is_dir)
+        })
+        .await
+        .map_err(|e| format!("SFTP delete task failed: {}", e))?
     }
 }
 
@@ -2679,10 +2728,13 @@ pub async fn rename_remote_item(
         .await
         .map_err(|e| format!("FTP rename task failed: {}", e))?
     } else {
-        let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session required")?);
-        tokio::task::spawn_blocking(move || rename_sftp_item(&sess, &old_path, &new_path))
-            .await
-            .map_err(|e| format!("SFTP rename task failed: {}", e))?
+        let raw_sess = session.ok_or("Session required")?;
+        tokio::task::spawn_blocking(move || {
+            let sess = resolve_sftp_session_with_vault(&app, &raw_sess, true);
+            rename_sftp_item(&sess, &old_path, &new_path)
+        })
+        .await
+        .map_err(|e| format!("SFTP rename task failed: {}", e))?
     }
 }
 
@@ -4067,12 +4119,13 @@ pub async fn start_file_download(
     _protocol: Option<String>,
     is_dir: Option<bool>,
 ) -> Result<(), String> {
-    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session configuration required")?);
+    let raw_sess = session.ok_or("Session configuration required")?;
     let should_resume = resume.unwrap_or(true);
     let state_inner = state.inner().clone();
     let is_directory = is_dir.unwrap_or(false);
 
     tokio::task::spawn_blocking(move || {
+        let sess = resolve_sftp_session_with_vault(&app, &raw_sess, false);
         if is_directory {
             download_sftp_folder(
                 app,
@@ -4112,12 +4165,13 @@ pub async fn start_file_upload(
     _protocol: Option<String>,
     is_dir: Option<bool>,
 ) -> Result<(), String> {
-    let sess = resolve_sftp_session_with_vault(&app, &session.ok_or("Session configuration required")?);
+    let raw_sess = session.ok_or("Session configuration required")?;
     let should_resume = resume.unwrap_or(true);
     let state_inner = state.inner().clone();
     let is_directory = is_dir.unwrap_or_else(|| Path::new(&local_path).is_dir());
 
     tokio::task::spawn_blocking(move || {
+        let sess = resolve_sftp_session_with_vault(&app, &raw_sess, false);
         if is_directory {
             upload_sftp_folder(
                 app,
@@ -4168,12 +4222,12 @@ pub async fn cleanup_partial_transfer(
     if is_dir.unwrap_or(false) {
         return Ok(());
     }
-    let resolved_sess = session.map(|s| resolve_sftp_session_with_vault(&app, &s));
     tokio::task::spawn_blocking(move || {
         if direction == "download" {
             let _ = cleanup_local_partial_file(&local_path);
         } else if direction == "upload" {
-            if let Some(sess) = resolved_sess.filter(|s| s.session_type == "ssh") {
+            if let Some(raw_sess) = session.filter(|s| s.session_type == "ssh") {
+                let sess = resolve_sftp_session_with_vault(&app, &raw_sess, true);
                 let remote_part = format!("{}.ait_part", remote_path);
                 remove_remote_partial_file(&sess, &remote_part);
             }

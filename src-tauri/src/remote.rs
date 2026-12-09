@@ -3078,5 +3078,39 @@ wait; unset KEY"#;
         sess.one_time_otp = Some("123456".to_string());
         assert!(session_config_uses_2fa(&sess));
     }
+
+    #[test]
+    fn askpass_skips_redundant_password_fallback_after_2fa_kbd_interactive() {
+        let (_script, auth_dir) =
+            create_ssh_askpass_dir_with_otp("S3cr3tPass!", Some("123456"), "ut_fallback_guard")
+                .expect("create askpass dir");
+
+        // 1. PAM keyboard-interactive OTP + Password succeed normally
+        assert_eq!(
+            run_internal_askpass(&auth_dir, &["(root@10.0.2.200) Verification code: ".into()]),
+            0
+        );
+        assert_eq!(
+            run_internal_askpass(&auth_dir, &["(root@10.0.2.200) Password: ".into()]),
+            0
+        );
+
+        // 2. Fallback OpenSSH `password` method for the SAME host MUST be skipped (returns 1)
+        //    so failed 2FA attempts do not double-hit PAM and trigger RATE_LIMIT / faillock.
+        assert_eq!(
+            run_internal_askpass(&auth_dir, &["root@10.0.2.200's password: ".into()]),
+            1
+        );
+        let trace = read_askpass_trace_summary(&auth_dir).expect("trace summary present");
+        assert!(trace.contains("skip_fallback_pwd"));
+
+        // 3. A DIFFERENT host in a jump chain still receives its password normally
+        assert_eq!(
+            run_internal_askpass(&auth_dir, &["admin@10.0.0.1's password: ".into()]),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&auth_dir);
+    }
 }
 

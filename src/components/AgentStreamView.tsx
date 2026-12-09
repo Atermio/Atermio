@@ -2441,10 +2441,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         return;
       }
       const isAuthErr = /permission denied|authentication failed|password/i.test(errMsg);
-      if (isAuthErr && oneTimeOtp?.trim() && (session.authType === 'key' || isPasswordConfiguredRef.current)) {
+      const is2faAttemptErr = Boolean(
+        oneTimeOtp?.trim() || (session.totpAutoFill && session.totpEntryId) || errMsg.includes('[2FA trace:')
+      );
+      if (isAuthErr && is2faAttemptErr && (session.authType === 'key' || isPasswordConfiguredRef.current)) {
         authRetryCountRef.current += 1;
         if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
           const detailLine = errMsg && !errMsg.includes('SSH_2FA_REQUIRED') ? `\n${errMsg}` : '';
+          const traceIdx = errMsg.indexOf('[2FA trace:');
+          const traceText = traceIdx !== -1 ? errMsg.slice(traceIdx) : '';
+          const extraHint = traceText
+            ? traceText.includes('otp:')
+              ? `\n💡 ${t('ssh_2fa_reuse_or_code_hint')}`
+              : `\n💡 ${t('ssh_2fa_rate_limited_hint')}`
+            : '';
           setBlocks((prev) => [
             ...prev,
             {
@@ -2453,7 +2463,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
               timestamp: Date.now(),
               data: {
                 command: '',
-                output: `${t('permission_denied_retry')}${detailLine}`,
+                output: `${t('permission_denied_retry')}${detailLine}${extraHint}`,
                 status: 'error',
               },
             },
@@ -2834,10 +2844,20 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         return;
       }
       if (/permission denied|authentication failed/i.test(errMsg)) {
-        if (resolvedOtp && (session.authType === 'key' || isPasswordConfiguredRef.current)) {
+        const is2faReconnectErr = Boolean(
+          resolvedOtp || (session.totpAutoFill && session.totpEntryId) || errMsg.includes('[2FA trace:')
+        );
+        if (is2faReconnectErr && (session.authType === 'key' || isPasswordConfiguredRef.current)) {
           authRetryCountRef.current += 1;
           if (authRetryCountRef.current < MAX_AUTH_RETRIES) {
             const detailLine = errMsg && !errMsg.includes('SSH_2FA_REQUIRED') ? `\n${errMsg}` : '';
+            const traceIdx = errMsg.indexOf('[2FA trace:');
+            const traceText = traceIdx !== -1 ? errMsg.slice(traceIdx) : '';
+            const extraHint = traceText
+              ? traceText.includes('otp:')
+                ? `\n💡 ${t('ssh_2fa_reuse_or_code_hint')}`
+                : `\n💡 ${t('ssh_2fa_rate_limited_hint')}`
+              : '';
             setBlocks((prev) => [
               ...prev,
               {
@@ -2846,7 +2866,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 timestamp: Date.now(),
                 data: {
                   command: '',
-                  output: `${t('permission_denied_retry')}${detailLine}`,
+                  output: `${t('permission_denied_retry')}${detailLine}${extraHint}`,
                   status: 'error',
                 },
               },

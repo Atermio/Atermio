@@ -446,12 +446,20 @@ pub(super) fn build_unified_ssh_args_and_envs(
     // 2. Bound Vault 2FA token auto-generates ONLY when `totp_auto_fill` is explicitly enabled;
     //    otherwise leave `otp_code = None` so `run_internal_askpass` signals `SSH_2FA_REQUIRED`
     //    and lets the user confirm with one click or enter a code from their authenticator app.
+    let totp_target_key = crate::totp::build_totp_target_key(
+        resolved.host.as_deref(),
+        resolved.port,
+        resolved.user.as_deref(),
+    );
     let otp_code: Option<String> = resolved
         .one_time_otp
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(|code| {
+            crate::totp::record_totp_step_consumed(&totp_target_key, 30, code);
+            code.to_string()
+        })
         .or_else(|| {
             if resolved.totp_auto_fill != Some(true) {
                 return None;
@@ -462,7 +470,7 @@ pub(super) fn build_unified_ssh_args_and_envs(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?;
             let vm = app.try_state::<crate::vault::VaultManager>()?;
-            crate::totp::generate_code_for_entry(&vm, tid, 4)
+            crate::totp::generate_fresh_code_for_target(&vm, tid, &totp_target_key, 4, |_| {})
                 .ok()
                 .map(|c| c.code)
         });

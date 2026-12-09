@@ -16,6 +16,7 @@ use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::State;
 use url::Url;
@@ -798,6 +799,155 @@ pub fn parse_google_migration_uri(uri_str: &str) -> Result<Vec<ParsedOtpDraft>, 
 }
 
 // ============================================================================
+// Per-Target TOTP Time-Step Consumption Ledger (Anti-`DISALLOW_REUSE` Guard)
+// ============================================================================
+
+/// Tracks the most recent TOTP time-step (`unix_secs / period`) already submitted to each
+/// `(user@host:port)` target so secondary channels (e.g. SFTP opening right after SSH login)
+/// or rapid reconnects wait cleanly for the next fresh TOTP window instead of sending a burned
+/// code that triggers `pam_google_authenticator`'s `DISALLOW_REUSE` and `RATE_LIMIT 3 30`.
+static LAST_CONSUMED_TOTP_STEP: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
+
+pub fn build_totp_target_key(host: Option<&str>, port: Option<u16>, user: Option<&str>) -> String {
+    let h = host.unwrap_or("").trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return String::new();
+    }
+    let u = user.unwrap_or("").trim().to_ascii_lowercase();
+    let p = port.unwrap_or(22);
+    format!("{}@{}:{}", u, h, p)
+}
+
+pub fn record_totp_step_consumed(target_key: &str, period: u64, code: &str) {
+    let key = target_key.trim();
+    let clean_code = code.trim();
+    if key.is_empty() || clean_code.is_empty() {
+        return;
+    }
+    let step = current_unix_secs() / period.max(1);
+    let mut guard = LAST_CONSUMED_TOTP_STEP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(key.to_string(), (step, clean_code.to_string()));
+}
+
+/// Returns how many seconds remain before a strictly newer TOTP step begins for `target_key`
+/// (`0` if the current step has not yet been consumed for this target).
+pub fn totp_target_cooldown_remaining_secs(target_key: &str, period: u64) -> u64 {
+    let key = target_key.trim();
+    if key.is_empty() {
+        return 0;
+    }
+    let p = period.max(1);
+    let now = current_unix_secs();
+    let cur_step = now / p;
+    let guard = LAST_CONSUMED_TOTP_STEP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some((last_step, _)) = guard.as_ref().and_then(|m| m.get(key)) else {
+        return 0;
+    };
+    if *last_step >= cur_step {
+        let next_step_start = (last_step + 1).saturating_mul(p);
+        next_step_start.saturating_sub(now).max(1)
+    } else {
+        0
+    }
+}
+
+/// Generates a TOTP/HOTP code guaranteed not to collide with a time-step already consumed on
+/// `target_key`. When the active 30-second window was already used (for example by the SSH PTY
+/// login a few seconds earlier), invokes `on_wait(remaining_secs)` once per second until the
+/// next fresh TOTP window begins (+600ms clock-skew margin), then clears via `on_wait(0)`.
+pub fn generate_fresh_code_for_target<F>(
+    vault: &VaultManager,
+    id: &str,
+    target_key: &str,
+    wait_if_expiring_under_secs: u64,
+    mut on_wait: F,
+) -> Result<TotpLiveCode, String>
+where
+    F: FnMut(u64),
+{
+    let entries = load_totp_entries_raw(vault);
+    let entry = entries
+        .into_iter()
+        .find(|e| e.id == id)
+        .ok_or_else(|| format!("2FA entry '{}' not found", id))?;
+
+    let secret_b32 = vault.decrypt_secret(&entry.encrypted_secret)?;
+    let secret_bytes = base32_decode(&secret_b32)?;
+
+    match entry.kind {
+        OtpKind::Hotp => {
+            let code = compute_hotp_raw(&secret_bytes, entry.counter, &entry.algorithm, entry.digits)?;
+            Ok(TotpLiveCode {
+                id: entry.id,
+                code,
+                remaining_seconds: 0,
+                period: 0,
+            })
+        }
+        OtpKind::Totp => {
+            let period = entry.period.max(1);
+            let now = current_unix_secs();
+            let cur_step = now / period;
+            let remaining = period - (now % period);
+            let last_used_step = if target_key.trim().is_empty() {
+                None
+            } else {
+                let guard = LAST_CONSUMED_TOTP_STEP
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().and_then(|m| m.get(target_key.trim()).map(|(s, _)| *s))
+            };
+
+            let (min_step, rolled_past_used) = if let Some(ls) = last_used_step.filter(|&ls| ls >= cur_step) {
+                (Some(ls + 1), true)
+            } else if wait_if_expiring_under_secs > 0
+                && remaining <= wait_if_expiring_under_secs
+                && remaining < period
+            {
+                (Some(cur_step + 1), false)
+            } else {
+                (None, false)
+            };
+
+            if let Some(target_step) = min_step {
+                let mut last_reported = u64::MAX;
+                loop {
+                    let t_now = current_unix_secs();
+                    if t_now / period >= target_step {
+                        break;
+                    }
+                    let secs_left = target_step.saturating_mul(period).saturating_sub(t_now).max(1);
+                    if secs_left != last_reported {
+                        last_reported = secs_left;
+                        on_wait(secs_left);
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                // Brief margin after boundary so remote host clocks with small NTP drift also roll over.
+                std::thread::sleep(Duration::from_millis(if rolled_past_used { 650 } else { 200 }));
+                on_wait(0);
+            }
+
+            let final_now = current_unix_secs();
+            let (code, rem) =
+                compute_totp_at(&secret_bytes, final_now, period, &entry.algorithm, entry.digits)?;
+            record_totp_step_consumed(target_key, period, &code);
+            Ok(TotpLiveCode {
+                id: entry.id,
+                code,
+                remaining_seconds: rem,
+                period,
+            })
+        }
+    }
+}
+
+// ============================================================================
 // Vault-backed Operations & Tauri Commands
 // ============================================================================
 
@@ -1279,5 +1429,23 @@ Enter code from app (-1 to skip):\n";
         assert_eq!(deduped[0].issuer, "ks");
         assert_eq!(deduped[0].account, "root@ks");
         assert_eq!(deduped[0].secret, "JBSWY3DPEHPK3PXP");
+    }
+
+    #[test]
+    fn totp_target_cooldown_tracks_consumed_step_and_normalizes_key() {
+        let key = build_totp_target_key(Some(" 10.0.2.200 "), Some(22), Some(" ROOT "));
+        assert_eq!(key, "root@10.0.2.200:22");
+        assert_eq!(build_totp_target_key(None, Some(22), Some("root")), "");
+
+        let unique_key = build_totp_target_key(Some("ut-cooldown.local"), Some(2222), Some("ops"));
+        assert_eq!(totp_target_cooldown_remaining_secs(&unique_key, 30), 0);
+
+        record_totp_step_consumed(&unique_key, 30, "654321");
+        let remaining = totp_target_cooldown_remaining_secs(&unique_key, 30);
+        assert!(
+            remaining >= 1 && remaining <= 30,
+            "expected cooldown remaining in 1..=30s, got {}",
+            remaining
+        );
     }
 }

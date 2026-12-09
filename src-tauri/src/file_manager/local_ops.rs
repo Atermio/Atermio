@@ -568,19 +568,21 @@ pub async fn read_file_for_diff(
         return Err("File path cannot be empty".to_string());
     }
     if let Some(raw_sess) = session.filter(|s| s.session_type == "ssh") {
-        let sess = resolve_sftp_session_with_vault(&app, &raw_sess);
         let p = trimmed.clone();
-        return tokio::task::spawn_blocking(move || match read_sftp_file(&sess, &p, Some(2 * 1024 * 1024)) {
-            Ok(res) => Ok(DiffReadResult {
-                exists: true,
-                content: res.content,
-                resolved_path: p,
-            }),
-            Err(_) => Ok(DiffReadResult {
-                exists: false,
-                content: String::new(),
-                resolved_path: p,
-            }),
+        return tokio::task::spawn_blocking(move || {
+            let sess = resolve_sftp_session_with_vault(&app, &raw_sess, true);
+            match read_sftp_file(&sess, &p, Some(2 * 1024 * 1024)) {
+                Ok(res) => Ok(DiffReadResult {
+                    exists: true,
+                    content: res.content,
+                    resolved_path: p,
+                }),
+                Err(_) => Ok(DiffReadResult {
+                    exists: false,
+                    content: String::new(),
+                    resolved_path: p,
+                }),
+            }
         })
         .await
         .map_err(|e| format!("Remote diff read task error: {}", e))?;
@@ -656,9 +658,9 @@ pub async fn apply_file_with_backup(
         .unwrap_or(0);
 
     if let Some(raw_sess) = session.filter(|s| s.session_type == "ssh") {
-        let sess = resolve_sftp_session_with_vault(&app, &raw_sess);
         let p = trimmed.clone();
         return tokio::task::spawn_blocking(move || {
+            let sess = resolve_sftp_session_with_vault(&app, &raw_sess, true);
             let mut backup_created = None;
             if do_backup {
                 let bak = format!("{}.bak_{}", p, ts);

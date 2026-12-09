@@ -1691,7 +1691,14 @@ impl LiveSftpChannel {
         let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
         if let Some(key) = sess.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let expanded_key = crate::vault::expand_portable_key_path(key);
-            cmd.args(["-i", &expanded_key, "-o", "IdentitiesOnly=yes"]);
+            cmd.args([
+                "-i",
+                &expanded_key,
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "PreferredAuthentications=publickey,keyboard-interactive,password",
+            ]);
         } else if has_pass {
             cmd.args([
                 "-o",
@@ -2001,6 +2008,35 @@ pub fn mark_subsystem_unavailable(session_id: &str) {
         .insert(session_id.to_string());
 }
 
+/// Returns `true` when `SFTP_POOL` already holds a live, matching channel for `sess`.
+/// Callers use this to avoid waiting for a fresh TOTP time-step when an authenticated persistent
+/// SFTP channel is already open and reusable.
+pub fn has_alive_pooled_channel(sess: &RemoteSessionConfig) -> bool {
+    let fp = session_fingerprint(sess);
+    let slot_arc = {
+        let guard = SFTP_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = guard.as_ref().and_then(|map| map.get(&sess.id)) else {
+            return false;
+        };
+        if slot.fingerprint != fp {
+            return false;
+        }
+        Arc::clone(&slot.channel)
+    };
+    match slot_arc.try_lock() {
+        Ok(mut ch_guard) => {
+            if let Some(ref mut ch) = *ch_guard {
+                ch.last_used.elapsed() <= SFTP_POOL_IDLE_TTL
+                    && ch.child.try_wait().ok().flatten().is_none()
+            } else {
+                false
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => true,
+        Err(std::sync::TryLockError::Poisoned(_)) => false,
+    }
+}
+
 pub fn close_session_channel(session_id: &str) {
     {
         let mut guard = SFTP_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2099,9 +2135,10 @@ where
                 Ok(ch) => {
                     *ch_guard = Some(ch);
                 }
-                Err(e) if e.is_transport() && attempt < 2 => {
+                Err(e) if e.is_transport() && attempt < 2 && !remote::session_config_uses_2fa(sess) => {
                     // Transient sshd MaxStartups / TCP reset burst right after SSH login:
                     // back off briefly and retry connect cleanly before surfacing an error.
+                    // Never blindly retry on 2FA hosts with the same consumed TOTP code.
                     std::thread::sleep(Duration::from_millis(if attempt == 0 { 300 } else { 700 }));
                     continue;
                 }

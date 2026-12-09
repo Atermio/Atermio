@@ -314,6 +314,62 @@ pub fn read_askpass_trace_summary(auth_dir: &std::path::Path) -> Option<String> 
     }
 }
 
+/// Extracts the normalized `user@host` target prefix from OpenSSH prompts like
+/// `(root@10.0.2.200) Verification code:` or `root@10.0.2.200's password:`.
+fn extract_ssh_prompt_target(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim();
+    if let Some(rest) = trimmed.strip_prefix('(') {
+        if let Some(close_idx) = rest.find(')') {
+            let inside = rest[..close_idx].trim();
+            if inside.contains('@') && !inside.contains(' ') {
+                return Some(inside.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(pos) = trimmed.find("'s ") {
+        let before = trimmed[..pos].trim();
+        if before.contains('@') && !before.contains(' ') {
+            return Some(before.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Returns `true` when OpenSSH is prompting for the legacy `password` auth method
+/// (`user@host's password:`), distinct from PAM `keyboard-interactive` (`(user@host) Password:`)
+/// and SSH private key passphrases (`Enter passphrase for key ...:`).
+fn is_ssh_password_method_fallback_prompt(prompt: &str) -> bool {
+    let lower = prompt.trim().to_ascii_lowercase();
+    lower.contains("'s password:") || lower.ends_with("'s password")
+}
+
+/// Returns `true` when `askpass_trace.txt` already recorded an `otp:` or `pwd:` reply for the
+/// same `user@host` target during this single SSH process (used to stop OpenSSH from trying a
+/// doomed fallback `password` auth method after PAM `keyboard-interactive` already ran with 2FA,
+/// which otherwise doubles PAM failure counts and trips `RATE_LIMIT 3 30` / `pam_faillock`).
+fn trace_already_answered_kbd_interactive(auth_dir: &std::path::Path, prompt_target: Option<&str>) -> bool {
+    let Ok(raw) = std::fs::read_to_string(auth_dir.join("askpass_trace.txt")) else {
+        return false;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let rest = if let Some(r) = trimmed.strip_prefix("otp:") {
+            r.trim()
+        } else if let Some(r) = trimmed.strip_prefix("pwd:") {
+            r.trim()
+        } else {
+            continue;
+        };
+        let trace_target = extract_ssh_prompt_target(rest);
+        match (prompt_target, trace_target.as_deref()) {
+            (Some(pt), Some(tt)) if pt == tt => return true,
+            (Some(_), None) | (None, _) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Native, shell-free SSH_ASKPASS handler invoked directly by OpenSSH via `AITERMINAL_ASKPASS_DIR`.
 /// Evaluates prompt arguments purely in Rust (immune to CVE-2024-24576 `cmd.exe` injection) and
 /// writes the matching secret (`otp.txt` for 2FA/OTP prompts, else `pwd.txt`) directly to stdout.
@@ -334,6 +390,12 @@ pub fn run_internal_askpass(auth_dir: &std::path::Path, prompt_args: &[String]) 
             };
             append_askpass_trace(auth_dir, "need_otp", recorded);
             let _ = std::fs::write(auth_dir.join("otp_requested.txt"), recorded.as_bytes());
+            return 1;
+        }
+    } else if otp_file.is_file() && is_ssh_password_method_fallback_prompt(&joined_prompt) {
+        let prompt_target = extract_ssh_prompt_target(&joined_prompt);
+        if trace_already_answered_kbd_interactive(auth_dir, prompt_target.as_deref()) {
+            append_askpass_trace(auth_dir, "skip_fallback_pwd", &joined_prompt);
             return 1;
         }
     }

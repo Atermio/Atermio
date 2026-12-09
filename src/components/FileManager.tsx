@@ -39,6 +39,7 @@ import {
   FolderUp,
   SlidersHorizontal,
   Palette,
+  Clock,
 } from 'lucide-react';
 import { openPath } from '@tauri-apps/plugin-opener';
 import { startDrag } from '@crabnebula/tauri-plugin-drag';
@@ -228,9 +229,15 @@ export const FileManager: React.FC<FileManagerProps> = ({
   }, [session?.id]);
 
   const openFtpModal = useCallback(() => {
+    setFtpConfig((prev) => ({
+      ...prev,
+      host: prev.host || session?.host || '',
+      user: prev.user || session?.user || '',
+      password: prev.password || session?.password || '',
+    }));
     setFtpPortInput(String(ftpConfig.port || 21));
     setIsFtpModalOpen(true);
-  }, [ftpConfig.port]);
+  }, [ftpConfig.port, session?.host, session?.user, session?.password]);
 
   const openSftpModal = useCallback(() => {
     const base = sftpConfig || {
@@ -555,6 +562,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const [isEditingPath, setIsEditingPath] = useState(false);
   const [files, setFiles] = useState<RemoteFileInfo[]>([]);
   const [loading, setLoading] = useState(false);
+  const [sftpTotpWaitSecs, setSftpTotpWaitSecs] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRemoteFiles, setSelectedRemoteFiles] = useState<RemoteFileInfo[]>([]);
@@ -1000,6 +1008,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         if (reqId === remoteLoadReqIdRef.current) {
           activeRemoteLoadingRef.current = null;
           setLoading(false);
+          setSftpTotpWaitSecs(null);
         }
       }
     },
@@ -1145,6 +1154,33 @@ export const FileManager: React.FC<FileManagerProps> = ({
       loadRemoteDirectory(terminalCwd, false, { silentOnAccessError: true });
     }
   }, [isOpen, followTerminalDir, terminalCwd, loadRemoteDirectory]);
+
+  // Listen for SFTP 2FA rollover cooldown events so the user sees a clear countdown
+  // when waiting for the next 30-second TOTP window after SSH login.
+  useEffect(() => {
+    setSftpTotpWaitSecs(null);
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+    listen<{ sessionId?: string; remainingSeconds?: number }>('sftp-totp-wait', (event) => {
+      if (disposed) return;
+      const sid = event.payload?.sessionId;
+      if (sid && session?.id && sid !== session.id) return;
+      const rem = Number(event.payload?.remainingSeconds ?? 0);
+      setSftpTotpWaitSecs(rem > 0 ? rem : null);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(ignoreNonFatal('FileManager'));
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [session?.id]);
 
   // Listen for transfer progress events
   const scheduleNextTransfersRef = useRef(scheduleNextTransfers);
@@ -3454,25 +3490,45 @@ export const FileManager: React.FC<FileManagerProps> = ({
             className="flex-1 min-h-0 overflow-auto font-mono text-xs select-none relative focus:outline-none"
           >
             {loading && (
-              <div className="absolute inset-0 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center z-10">
-                <RefreshCw className="w-5 h-5 animate-spin text-indigo-400" />
+              <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-[2px] flex items-center justify-center z-10 p-4">
+                {sftpTotpWaitSecs && sftpTotpWaitSecs > 0 ? (
+                  <div className="w-full max-w-[300px] rounded-xl bg-[#0c1220]/95 border border-indigo-500/35 shadow-2xl p-3.5 flex flex-col gap-2 text-center">
+                    <div className="flex items-center justify-center gap-2 text-indigo-300 font-medium text-xs">
+                      <Clock className="w-4 h-4 animate-pulse text-sky-400 flex-shrink-0" />
+                      <span>{t('sftp_2fa_wait_title')}</span>
+                    </div>
+                    <div className="inline-flex items-center justify-center self-center px-2.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-sky-300 font-mono text-xs font-semibold">
+                      {sftpTotpWaitSecs} {t('sftp_2fa_countdown_suffix')}
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      {t('sftp_2fa_wait_desc')}
+                    </p>
+                  </div>
+                ) : (
+                  <RefreshCw className="w-5 h-5 animate-spin text-indigo-400" />
+                )}
               </div>
             )}
 
             {errorMessage && (
-              <div className="p-3 m-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 flex flex-col gap-2 text-xs">
-                <div className="flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-400" />
-                  <span className="whitespace-pre-wrap">{errorMessage}</span>
+              <div className="m-2.5 p-3.5 rounded-xl bg-[#0c1220]/95 border border-rose-500/30 shadow-lg flex flex-col gap-3 text-xs">
+                <div className="flex items-start gap-2.5">
+                  <div className="w-7 h-7 rounded-lg bg-rose-500/15 border border-rose-500/25 flex items-center justify-center flex-shrink-0 mt-0.5">
+                    <AlertCircle className="w-4 h-4 text-rose-400" />
+                  </div>
+                  <span className="whitespace-pre-wrap break-words text-rose-200/95 leading-relaxed min-w-0">
+                    {errorMessage}
+                  </span>
                 </div>
-                <div className="flex items-center flex-wrap gap-2">
+
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={handleRemoteRefresh}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer"
                   >
-                    <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-                    <span>{t('refresh')}</span>
+                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                    <span className="truncate">{t('refresh')}</span>
                   </button>
                   <button
                     type="button"
@@ -3483,24 +3539,63 @@ export const FileManager: React.FC<FileManagerProps> = ({
                         openSftpModal();
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium transition-colors cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-lg bg-slate-800/90 hover:bg-slate-700/90 border border-slate-700/80 text-slate-200 font-medium transition-colors cursor-pointer"
                   >
-                    <SlidersHorizontal className="w-3 h-3 text-cyan-400" />
-                    <span>{t('edit_connection_params')}</span>
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
+                    <span className="truncate">{t('edit_connection_params')}</span>
                   </button>
-                  {(!session || session.type !== 'ssh') && protocol === 'sftp' && (
+                </div>
+
+                {protocol === 'sftp' && (
+                  ftpConfig.host.trim() ? (
+                    <div className="flex items-center gap-1.5 pt-2 border-t border-slate-800/80">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetFtp: FtpConfig = {
+                            host: ftpConfig.host.trim(),
+                            port: ftpConfig.port || 21,
+                            user: ftpConfig.user || session?.user || '',
+                            password: ftpConfig.password || session?.password || '',
+                          };
+                          setFtpConfig(targetFtp);
+                          setProtocol('ftp');
+                          setErrorMessage(null);
+                          loadRemoteDirectory('/', true, { protocol: 'ftp', ftpConfig: targetFtp });
+                        }}
+                        title={`${ftpConfig.host.trim()}:${ftpConfig.port || 21}`}
+                        className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-200 hover:text-white font-medium transition-colors cursor-pointer"
+                      >
+                        <ArrowLeftRight className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
+                        <span className="truncate">{t('quick_switch_connect_ftp')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProtocol('ftp');
+                          openFtpModal();
+                        }}
+                        title={t('ftp_settings')}
+                        aria-label={t('ftp_settings')}
+                        className="w-8 h-8 flex-shrink-0 inline-flex items-center justify-center rounded-lg bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700/80 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                      >
+                        <HardDrive className="w-3.5 h-3.5 text-sky-400" />
+                      </button>
+                    </div>
+                  ) : (
                     <button
                       type="button"
                       onClick={() => {
                         setProtocol('ftp');
                         openFtpModal();
                       }}
-                      className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors cursor-pointer"
+                      className="w-full inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-200 hover:text-white font-medium transition-colors cursor-pointer"
                     >
-                      {t('switch_to_ftp')}
+                      <HardDrive className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
+                      <span>{t('switch_to_ftp')}</span>
                     </button>
-                  )}
-                </div>
+                  )
+                )}
               </div>
             )}
 
@@ -4080,6 +4175,12 @@ export const FileManager: React.FC<FileManagerProps> = ({
           ftpPortInput={ftpPortInput}
           onChangeFtpConfig={setFtpConfig}
           onChangeFtpPortInput={setFtpPortInput}
+          onSwitchProtocol={(nextProto) => {
+            if (nextProto === 'sftp') {
+              setIsFtpModalOpen(false);
+              openSftpModal();
+            }
+          }}
           onClose={() => setIsFtpModalOpen(false)}
           onConnect={(nextFtp) => {
             setFtpConfig(nextFtp);
@@ -4096,6 +4197,12 @@ export const FileManager: React.FC<FileManagerProps> = ({
           sftpDraft={sftpDraft}
           canResetToSessionDefaults={Boolean(session?.type === 'ssh' && sftpConfig)}
           onChangeSftpDraft={setSftpDraft}
+          onSwitchProtocol={(nextProto) => {
+            if (nextProto === 'ftp') {
+              setIsSftpModalOpen(false);
+              openFtpModal();
+            }
+          }}
           onResetToDefaults={() => {
             setSftpConfig(null);
             setProtocol('sftp');
