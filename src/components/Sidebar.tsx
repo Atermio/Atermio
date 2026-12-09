@@ -762,7 +762,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         ? theme.isLight
                           ? 'bg-[#eaf2fb] text-[#1f2328] font-medium border border-[#b6d4f5] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#0969da] before:rounded-r'
                           : 'bg-[#26262c] text-[#fafafa] font-medium border border-[#3a3a44] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#3b82f6] before:rounded-r'
-                        : 'bg-indigo-950/70 text-slate-100 font-medium border border-indigo-500/70 shadow-xs shadow-indigo-950/60 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-1 before:bg-indigo-400 before:rounded-r'
+                        : 'bg-indigo-500/10 text-slate-100 font-medium border border-indigo-400/32 shadow-xs shadow-black/20 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-indigo-400 before:rounded-r'
                       : isOpen
                       ? theme.isLight
                         ? 'text-slate-800 bg-white hover:bg-slate-100 hover:text-slate-900 border border-slate-200'
@@ -813,7 +813,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               ? theme.isLight
                                 ? 'text-slate-600'
                                 : 'text-zinc-400'
-                              : 'text-indigo-300/80'
+                              : 'text-indigo-200/75'
                             : 'text-slate-500'
                         }`}
                       >
@@ -859,7 +859,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                   ? theme.isLight
                                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                     : 'bg-emerald-500/12 text-emerald-400 border-emerald-500/25'
-                                  : 'bg-indigo-500/25 text-indigo-300 border-indigo-500/40'
+                                  : 'bg-indigo-500/12 text-indigo-200 border-indigo-400/30'
                               }`}
                             >
                               {t('session_connected')}
@@ -1715,7 +1715,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           backgroundColor: isDragging ? undefined : theme.ui.topbarBg,
         }}
         className={`w-1.5 h-full flex-shrink-0 cursor-col-resize z-30 flex items-center justify-center transition-colors group select-none ${
-          isDragging ? 'bg-indigo-500/80 shadow-[0_0_8px_rgba(99,102,241,0.6)]' : 'hover:bg-indigo-500/35'
+          isDragging ? 'bg-indigo-500/75 shadow-[0_0_8px_rgba(96,165,250,0.45)]' : 'hover:bg-indigo-500/30'
         }`}
         title={t('sidebar_drag_tip')}
       >

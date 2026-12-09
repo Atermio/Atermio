@@ -2105,14 +2105,14 @@ export function App() {
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'session' ? null : 'session')}
-              className={`px-2 py-1 rounded text-xs whitespace-nowrap transition-colors cursor-pointer ${
+              className={`px-2 py-1 rounded text-xs whitespace-nowrap border transition-colors cursor-pointer ${
                 openMenu === 'session'
                   ? industrial
                     ? theme.isLight
-                      ? 'bg-slate-200/90 text-slate-900 font-medium'
-                      : 'bg-zinc-800 text-zinc-100 font-medium'
-                    : 'bg-indigo-600/25 text-indigo-200 font-medium'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
+                      ? 'bg-slate-200/90 border-transparent text-slate-900 font-medium'
+                      : 'bg-zinc-800 border-transparent text-zinc-100 font-medium'
+                    : 'bg-indigo-500/14 border-indigo-400/35 text-indigo-100 font-medium'
+                  : 'border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
               }`}
             >
               <span>{t('menu_session')}</span>
@@ -2279,14 +2279,14 @@ export function App() {
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'view' ? null : 'view')}
-              className={`px-2.5 py-1 rounded text-xs transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded text-xs border transition-colors cursor-pointer ${
                 openMenu === 'view'
                   ? industrial
                     ? theme.isLight
-                      ? 'bg-slate-200/90 text-slate-900 font-medium'
-                      : 'bg-zinc-800 text-zinc-100 font-medium'
-                    : 'bg-indigo-600/25 text-indigo-200 font-medium'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
+                      ? 'bg-slate-200/90 border-transparent text-slate-900 font-medium'
+                      : 'bg-zinc-800 border-transparent text-zinc-100 font-medium'
+                    : 'bg-indigo-500/14 border-indigo-400/35 text-indigo-100 font-medium'
+                  : 'border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
               }`}
             >
               <span>{t('menu_view')}</span>
@@ -2325,7 +2325,7 @@ export function App() {
                         }}
                         className={`flex flex-col items-center py-1.5 px-1 rounded border text-[10px] transition-colors cursor-pointer ${
                           isCur
-                            ? 'bg-indigo-600/30 border-indigo-500 text-indigo-200 font-medium'
+                            ? 'bg-indigo-500/14 border-indigo-400/40 text-indigo-100 font-medium'
                             : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                         }`}
                         title={item.label}
@@ -2396,7 +2396,7 @@ export function App() {
                       }}
                       className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
                         isCurrent
-                          ? 'bg-indigo-600/20 text-indigo-200 font-medium'
+                          ? 'bg-indigo-500/12 text-indigo-100 font-medium'
                           : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
                       }`}
                     >
@@ -2440,14 +2440,14 @@ export function App() {
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'settings' ? null : 'settings')}
-              className={`px-2.5 py-1 rounded text-xs transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded text-xs border transition-colors cursor-pointer ${
                 openMenu === 'settings'
                   ? industrial
                     ? theme.isLight
-                      ? 'bg-slate-200/90 text-slate-900 font-medium'
-                      : 'bg-zinc-800 text-zinc-100 font-medium'
-                    : 'bg-indigo-600/25 text-indigo-200 font-medium'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
+                      ? 'bg-slate-200/90 border-transparent text-slate-900 font-medium'
+                      : 'bg-zinc-800 border-transparent text-zinc-100 font-medium'
+                    : 'bg-indigo-500/14 border-indigo-400/35 text-indigo-100 font-medium'
+                  : 'border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
               }`}
             >
               <span>{t('menu_settings_menu')}</span>
@@ -2532,14 +2532,14 @@ export function App() {
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'help' ? null : 'help')}
-              className={`px-2.5 py-1 rounded text-xs transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded text-xs border transition-colors cursor-pointer ${
                 openMenu === 'help'
                   ? industrial
                     ? theme.isLight
-                      ? 'bg-slate-200/90 text-slate-900 font-medium'
-                      : 'bg-zinc-800 text-zinc-100 font-medium'
-                    : 'bg-indigo-600/25 text-indigo-200 font-medium'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
+                      ? 'bg-slate-200/90 border-transparent text-slate-900 font-medium'
+                      : 'bg-zinc-800 border-transparent text-zinc-100 font-medium'
+                    : 'bg-indigo-500/14 border-indigo-400/35 text-indigo-100 font-medium'
+                  : 'border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
               }`}
             >
               <span>{t('menu_help')}</span>
@@ -2719,7 +2719,7 @@ export function App() {
                     ? theme.isLight
                       ? 'bg-[#e8f1fb] text-[#0969da] border-[#9ec5f8] font-medium'
                       : 'bg-blue-500/15 text-blue-300 border-blue-500/45 font-medium'
-                    : 'bg-indigo-600/20 text-indigo-300 border-indigo-500/50 hover:bg-indigo-600/30 shadow-xs'
+                    : 'bg-indigo-500/14 text-indigo-200 border-indigo-400/35 hover:bg-indigo-500/20 shadow-xs'
                   : industrial
                   ? theme.isLight
                     ? 'bg-white text-slate-700 border-[#d0d7de] hover:bg-[#f3f4f6] hover:text-slate-900'
@@ -2972,7 +2972,7 @@ export function App() {
                 }}
                 className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-xs transition-colors cursor-pointer ${
                   tabListPopover
-                    ? 'bg-indigo-600/25 text-indigo-300 border border-indigo-500/40'
+                    ? 'bg-indigo-500/14 text-indigo-200 border border-indigo-400/35'
                     : theme.isLight
                     ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/80 border border-transparent'
                     : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 border border-transparent'
@@ -3269,7 +3269,7 @@ export function App() {
                                   ? theme.isLight
                                     ? 'bg-[#eaf2fb] border border-[#b6d4f5] text-[#1f2328] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#0969da] before:rounded-r'
                                     : 'bg-[#26262c] border border-[#3a3a44] text-[#fafafa] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#3b82f6] before:rounded-r'
-                                  : 'bg-indigo-600/25 border border-indigo-500/45 text-white'
+                                  : 'bg-indigo-500/12 border border-indigo-400/32 text-white'
                                 : 'border border-transparent hover:bg-slate-800/80 text-slate-300'
                             }`}
                           >
@@ -3383,7 +3383,7 @@ export function App() {
                       ? 'w-full h-full flex flex-col overflow-hidden'
                       : `min-w-0 min-h-0 flex flex-col overflow-hidden rounded-md border transition-colors ${
                           isFocused
-                            ? 'border-indigo-500/80 shadow-[0_0_0_1px_rgba(99,102,241,0.3)]'
+                            ? 'border-indigo-400/65 shadow-[0_0_0_1px_rgba(96,165,250,0.24)]'
                             : 'border-slate-800/90'
                         }`
                   }

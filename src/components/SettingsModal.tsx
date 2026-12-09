@@ -1053,7 +1053,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('provider')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'provider'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
@@ -1066,7 +1066,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('ai_features')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'ai_features'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
@@ -1079,7 +1079,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('skills_tools')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'skills_tools'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
@@ -1092,7 +1092,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('kb')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'kb'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
@@ -1105,7 +1105,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('mcp')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'mcp'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
@@ -1118,7 +1118,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('terminal')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'terminal'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
@@ -1131,7 +1131,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('logs')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'logs'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
@@ -1144,7 +1144,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('appearance')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'appearance'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
@@ -1157,7 +1157,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('backup')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'backup'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
@@ -1170,7 +1170,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('updater')}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all text-left cursor-pointer ${
                 activeTab === 'updater'
-                  ? 'bg-indigo-600/20 text-indigo-300 font-semibold border border-indigo-500/40 shadow-xs'
+                  ? 'bg-indigo-500/12 text-indigo-200 font-semibold border border-indigo-400/32 shadow-xs'
                   : 'border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
