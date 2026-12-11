@@ -115,6 +115,12 @@ import {
   isProviderProfileConfigured,
 } from '../utils/aiProviders';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+import {
+  AI_CONTEXT_LIMITS,
+  AI_TERMINAL_CONTEXT_PRESETS,
+  resolveTerminalContextBudget,
+} from '../utils/aiContextBudget';
+import type { AiTerminalContextPreset } from '../types';
 
 interface SettingsModalProps {
   config: AiConfig;
@@ -336,6 +342,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         agentMode: config.agentMode ?? true,
         maxAgentSteps: config.maxAgentSteps || 8,
         toolsEnabled: config.toolsEnabled ?? isAiToolsEnabled(),
+        terminalContextPreset: config.terminalContextPreset || 'standard',
+        terminalContextMaxBlocks: config.terminalContextMaxBlocks,
+        terminalContextMaxCharsPerBlock: config.terminalContextMaxCharsPerBlock,
+        terminalContextTotalMaxChars: config.terminalContextTotalMaxChars,
       });
       setMaxAgentStepsInput(String(config.maxAgentSteps || 8));
       setSkills(getSavedAiSkills());
@@ -1488,6 +1498,193 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Terminal Context Window Depth */}
+              {(() => {
+                const effectiveBudget = resolveTerminalContextBudget(formData);
+                const presetOptions: Array<{
+                  id: AiTerminalContextPreset;
+                  labelKey: 'ai_context_preset_compact' | 'ai_context_preset_standard' | 'ai_context_preset_extended' | 'ai_context_preset_deep' | 'ai_context_preset_custom';
+                  badge?: string;
+                }> = [
+                  { id: 'compact', labelKey: 'ai_context_preset_compact', badge: '6K' },
+                  { id: 'standard', labelKey: 'ai_context_preset_standard', badge: '14K' },
+                  { id: 'extended', labelKey: 'ai_context_preset_extended', badge: '32K' },
+                  { id: 'deep', labelKey: 'ai_context_preset_deep', badge: '80K' },
+                  { id: 'custom', labelKey: 'ai_context_preset_custom' },
+                ];
+                return (
+                  <div className="p-3.5 rounded-lg border border-slate-800 bg-slate-950/40 space-y-2.5">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <Sliders className="w-4 h-4 text-sky-400" />
+                        <span className="text-xs font-semibold text-slate-200">
+                          {t('ai_context_budget_title')}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        {t('ai_context_budget_desc')}
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                      {presetOptions.map((opt) => {
+                        const isSelected = effectiveBudget.preset === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              if (opt.id === 'custom') {
+                                const current = resolveTerminalContextBudget(formData);
+                                setFormData({
+                                  ...formData,
+                                  terminalContextPreset: 'custom',
+                                  terminalContextMaxBlocks: current.maxBlocks,
+                                  terminalContextMaxCharsPerBlock: current.maxCharsPerBlock,
+                                  terminalContextTotalMaxChars: current.totalMaxChars,
+                                });
+                              } else {
+                                const spec = AI_TERMINAL_CONTEXT_PRESETS[opt.id];
+                                setFormData({
+                                  ...formData,
+                                  terminalContextPreset: opt.id,
+                                  terminalContextMaxBlocks: spec.maxBlocks,
+                                  terminalContextMaxCharsPerBlock: spec.maxCharsPerBlock,
+                                  terminalContextTotalMaxChars: spec.totalMaxChars,
+                                });
+                              }
+                            }}
+                            className={`px-2 py-2 rounded-lg border text-[11px] font-medium transition-colors flex flex-col items-center justify-center gap-0.5 text-center min-w-0 cursor-pointer ${
+                              isSelected
+                                ? 'bg-indigo-500/20 border-indigo-400/60 text-indigo-200'
+                                : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                            }`}
+                          >
+                            <span className="whitespace-nowrap leading-tight">{t(opt.labelKey)}</span>
+                            <span className="text-[10px] font-mono opacity-75 leading-none">
+                              {opt.badge || '···'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {effectiveBudget.preset === 'custom' && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 border-t border-slate-800/80">
+                        <label className="space-y-1">
+                          <span className="block text-[10px] text-slate-400">
+                            {t('ai_context_blocks_label')} ({AI_CONTEXT_LIMITS.minBlocks}-{AI_CONTEXT_LIMITS.maxBlocks})
+                          </span>
+                          <input
+                            type="number"
+                            min={AI_CONTEXT_LIMITS.minBlocks}
+                            max={AI_CONTEXT_LIMITS.maxBlocks}
+                            value={formData.terminalContextMaxBlocks ?? effectiveBudget.maxBlocks}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setFormData({
+                                ...formData,
+                                terminalContextPreset: 'custom',
+                                terminalContextMaxBlocks: Number.isNaN(parsed)
+                                  ? undefined
+                                  : parsed,
+                              });
+                            }}
+                            onBlur={() => {
+                              const clamped = resolveTerminalContextBudget(formData).maxBlocks;
+                              setFormData({
+                                ...formData,
+                                terminalContextPreset: 'custom',
+                                terminalContextMaxBlocks: clamped,
+                              });
+                            }}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-md text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="block text-[10px] text-slate-400">
+                            {t('ai_context_per_block_label')} ({AI_CONTEXT_LIMITS.minCharsPerBlock}-{AI_CONTEXT_LIMITS.maxCharsPerBlock})
+                          </span>
+                          <input
+                            type="number"
+                            min={AI_CONTEXT_LIMITS.minCharsPerBlock}
+                            max={AI_CONTEXT_LIMITS.maxCharsPerBlock}
+                            step={200}
+                            value={
+                              formData.terminalContextMaxCharsPerBlock ??
+                              effectiveBudget.maxCharsPerBlock
+                            }
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setFormData({
+                                ...formData,
+                                terminalContextPreset: 'custom',
+                                terminalContextMaxCharsPerBlock: Number.isNaN(parsed)
+                                  ? undefined
+                                  : parsed,
+                              });
+                            }}
+                            onBlur={() => {
+                              const clamped = resolveTerminalContextBudget(formData).maxCharsPerBlock;
+                              setFormData({
+                                ...formData,
+                                terminalContextPreset: 'custom',
+                                terminalContextMaxCharsPerBlock: clamped,
+                              });
+                            }}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-md text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="block text-[10px] text-slate-400">
+                            {t('ai_context_total_chars_label')} ({AI_CONTEXT_LIMITS.minTotalChars}-{AI_CONTEXT_LIMITS.maxTotalChars})
+                          </span>
+                          <input
+                            type="number"
+                            min={AI_CONTEXT_LIMITS.minTotalChars}
+                            max={AI_CONTEXT_LIMITS.maxTotalChars}
+                            step={2000}
+                            value={
+                              formData.terminalContextTotalMaxChars ?? effectiveBudget.totalMaxChars
+                            }
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setFormData({
+                                ...formData,
+                                terminalContextPreset: 'custom',
+                                terminalContextTotalMaxChars: Number.isNaN(parsed)
+                                  ? undefined
+                                  : parsed,
+                              });
+                            }}
+                            onBlur={() => {
+                              const clamped = resolveTerminalContextBudget(formData).totalMaxChars;
+                              setFormData({
+                                ...formData,
+                                terminalContextPreset: 'custom',
+                                terminalContextTotalMaxChars: clamped,
+                              });
+                            }}
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-md text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                          />
+                        </label>
+                      </div>
+                    )}
+
+                    <div className="text-[11px] text-slate-400 bg-slate-900/60 border border-slate-800/80 rounded-md px-2.5 py-1.5 space-y-0.5">
+                      <div className="text-slate-300 font-mono text-[10px]">
+                        {t('ai_context_summary_line')
+                          .replace('{blocks}', String(effectiveBudget.maxBlocks))
+                          .replace('{perBlock}', effectiveBudget.maxCharsPerBlock.toLocaleString())
+                          .replace('{total}', effectiveBudget.totalMaxChars.toLocaleString())
+                          .replace('{lines}', String(effectiveBudget.bufferLines))}
+                      </div>
+                      <div className="text-[10px] text-slate-500">{t('ai_context_token_tip')}</div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Custom System Prompt (Collapsible) */}
               <div className="border border-slate-800 rounded-lg p-3 bg-slate-950/40">

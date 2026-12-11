@@ -33,10 +33,11 @@ describe('TerminalFlowBlock DOM interactions', () => {
       />
     );
 
-    // Colorized raw rows and execution time badge are rendered
+    // Colorized raw rows and non-copyable CSS pseudo-element execution time badge are rendered
     expect(screen.getByText('/dev/sda1')).toBeTruthy();
     expect(screen.getByText('/dev/sdb1')).toBeTruthy();
-    expect(screen.getByText('18ms')).toBeTruthy();
+    expect(screen.getByLabelText('18ms')).toBeTruthy();
+    expect(screen.queryByText('18ms')).toBeNull();
 
     // Clicking AI Analyze in toolbar invokes parent callback with stable blockId
     const rawAiBtn = screen.getByTitle(/AI/i);
@@ -51,7 +52,8 @@ describe('TerminalFlowBlock DOM interactions', () => {
 
     // Toggle back to Raw view
     fireEvent.click(screen.getByRole('button', { name: /Raw/i }));
-    expect(screen.getByText('18ms')).toBeTruthy();
+    expect(screen.getByLabelText('18ms')).toBeTruthy();
+    expect(screen.queryByText('18ms')).toBeNull();
     expect(localStorage.getItem('aiterminal_structured_card_prefs')).toContain('"df":"raw"');
   });
 

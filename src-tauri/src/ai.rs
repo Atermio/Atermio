@@ -593,12 +593,13 @@ Important guidelines:
             let mut dummy_edits: Vec<ProposedFileEdit> = Vec::new();
             let mut endpoint_failed = false;
             let mut stream_enabled = app.is_some() && request_id.is_some();
+            let mut non_stream_empty_retried = false;
             let sess_id_for_ev = session_context
                 .as_ref()
                 .map(|s| s.id.clone())
                 .unwrap_or_default();
 
-            for round in 0..5 {
+            for round in 0..6 {
                 if round > 0 && stream_enabled {
                     if let (Some(app_handle), Some(req_id)) = (app.as_ref(), request_id.as_deref()) {
                         let _ = app_handle.emit(
@@ -727,11 +728,15 @@ Important guidelines:
                     }
                 };
 
+                if let Some(upstream_err) = http_client::extract_upstream_error_message(&resp_json) {
+                    return Err(format!("Upstream LLM API error: {}", upstream_err));
+                }
+
                 let choice_msg = &resp_json["choices"][0]["message"];
 
                 // Handle OpenAI function/tool calls if returned by the model
                 if let Some(tool_calls) = choice_msg.get("tool_calls").and_then(|tc| tc.as_array()) {
-                    if !tool_calls.is_empty() && active_tools {
+                    if !tool_calls.is_empty() && active_tools && round < 5 {
                         messages.push(choice_msg.clone());
                         for tc in tool_calls {
                             let tc_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_1");
@@ -810,20 +815,40 @@ Important guidelines:
                     }
                 }
 
-                let content_opt = choice_msg["content"].as_str().filter(|s| !s.trim().is_empty());
-                let reasoning_opt = choice_msg["reasoning_content"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty());
-
-                let raw_content = match content_opt.or(reasoning_opt) {
+                let raw_content_owned = match Self::extract_choice_message_text(choice_msg) {
                     Some(c) => c,
                     None => {
-                        return Err(
-                            "LLM returned empty content (no content or reasoning_content in choices[0].message)"
-                                .to_string(),
-                        );
+                        // Automatic single non-streaming fallback when SSE stream yields empty content
+                        // (e.g., proxy buffered/corrupted SSE or reasoning-only stream mismatch)
+                        if stream_enabled && !non_stream_empty_retried {
+                            stream_enabled = false;
+                            non_stream_empty_retried = true;
+                            if let (Some(app_handle), Some(req_id)) = (app.as_ref(), request_id.as_deref()) {
+                                let _ = app_handle.emit(
+                                    "ai-chat-stream-delta",
+                                    serde_json::json!({
+                                        "request_id": req_id,
+                                        "delta": "",
+                                        "reset": true
+                                    }),
+                                );
+                            }
+                            continue;
+                        }
+                        // If model spent the final round emitting tool_calls without text, force one final text-only round
+                        if active_tools
+                            && choice_msg
+                                .get("tool_calls")
+                                .and_then(|tc| tc.as_array())
+                                .is_some_and(|a| !a.is_empty())
+                        {
+                            active_tools = false;
+                            continue;
+                        }
+                        return Err(Self::describe_empty_choice(&resp_json));
                     }
                 };
+                let raw_content = raw_content_owned.as_str();
 
                 let (command, explanation) = Self::extract_command_and_explanation(raw_content, prompt);
                 let (risk_level, risk_reason) = if let Some(d) = repl_dialect {
@@ -1273,6 +1298,97 @@ Important guidelines:
         RiskLevel::Safe
     }
 
+    /// Extracts non-empty assistant text from `choices[0].message`, supporting string `content`,
+    /// structured content part arrays (`[{"type":"text","text":"..."}]`), `reasoning_content`,
+    /// `reasoning`, `thinking`, and `refusal`.
+    fn extract_choice_message_text(choice_msg: &serde_json::Value) -> Option<String> {
+        let extract_val = |v: &serde_json::Value| -> Option<String> {
+            if let Some(s) = v.as_str() {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            } else if let Some(arr) = v.as_array() {
+                let mut joined = String::new();
+                for part in arr {
+                    if let Some(t) = part
+                        .get("text")
+                        .or_else(|| part.get("thinking"))
+                        .or_else(|| part.get("content"))
+                        .and_then(|x| x.as_str())
+                    {
+                        joined.push_str(t);
+                    } else if let Some(s) = part.as_str() {
+                        joined.push_str(s);
+                    }
+                }
+                if !joined.trim().is_empty() {
+                    return Some(joined);
+                }
+            }
+            None
+        };
+
+        for key in ["content", "reasoning_content", "reasoning", "thinking", "refusal"] {
+            if let Some(val) = choice_msg.get(key) {
+                if let Some(text) = extract_val(val) {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+
+    fn describe_empty_choice(resp_json: &serde_json::Value) -> String {
+        if let Some(upstream_err) = http_client::extract_upstream_error_message(resp_json) {
+            return format!("Upstream API error: {}", upstream_err);
+        }
+        let choices = resp_json.get("choices").and_then(|c| c.as_array());
+        if choices.map(|a| a.is_empty()).unwrap_or(true) {
+            return "LLM returned empty choices array (no message in response)".to_string();
+        }
+        let choice0 = &resp_json["choices"][0];
+        let finish_reason = choice0
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let tc_count = choice0
+            .get("message")
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(|t| t.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if tc_count > 0 {
+            format!(
+                "LLM returned empty content (finish_reason={}, tool_calls={})",
+                finish_reason, tc_count
+            )
+        } else {
+            format!(
+                "LLM returned empty content (no content or reasoning_content in choices[0].message, finish_reason={})",
+                finish_reason
+            )
+        }
+    }
+
+    /// Truncate terminal context to `max_chars` preserving the MOST RECENT (tail) characters.
+    fn truncate_context_tail(text: &str, max_chars: usize) -> String {
+        let limit = max_chars.clamp(2_000, 120_000);
+        let char_count = text.chars().count();
+        if char_count <= limit {
+            return text.to_string();
+        }
+        let prefix = "...[earlier terminal context omitted]...\n";
+        let prefix_chars = prefix.chars().count();
+        let keep = limit.saturating_sub(prefix_chars).max(200);
+        let skip = char_count.saturating_sub(keep);
+        let start_byte = text
+            .char_indices()
+            .nth(skip)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        format!("{}{}", prefix, &text[start_byte..])
+    }
+
     /// Multi-turn conversational AI Copilot engine supporting active/multi-pane context,
     /// multimodal screenshots/files, Local DevOps Knowledge Base, MCP tools, and Diff staging
     #[allow(clippy::too_many_arguments)]
@@ -1295,6 +1411,7 @@ Important guidelines:
         kb_enabled: Option<bool>,
         mcp_servers: Option<Vec<crate::mcp::McpServerConfig>>,
         privacy_masking: Option<bool>,
+        context_max_chars: Option<usize>,
     ) -> Result<AiChatResponse, String> {
         let req_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let (cancel_flag, cancel_notify, _cancel_guard) = register_copilot_cancel(&req_id);
@@ -1504,6 +1621,10 @@ Important guidelines:
             block
         };
 
+        let effective_context_max_chars = context_max_chars.unwrap_or(14_000).clamp(2_000, 120_000);
+        let bounded_terminal_context =
+            Self::truncate_context_tail(terminal_context, effective_context_max_chars);
+
         let system_prompt = if !tools_on && terminal_context.trim().is_empty() && trimmed_custom_prompt.is_some() {
             let custom_prompt = trimmed_custom_prompt.unwrap_or_default();
             // Pure offline analysis / document generation mode (e.g. session replay postmortem or SKILL distillation)
@@ -1536,7 +1657,7 @@ Live Terminal / Session Context:
 ```{}"#,
                     shell_name,
                     custom_block,
-                    terminal_context.chars().take(14_000).collect::<String>(),
+                    bounded_terminal_context,
                     format!("{}{}", live_pty_context_block, kb_context_block)
                 )
             } else {
@@ -1552,10 +1673,11 @@ Live Terminal / Session Context:
 当前实时终端 / 多窗格上下文快照：
 ```
 {}
-```{}"#,
+```{}
+"#,
                     shell_name,
                     custom_block,
-                    terminal_context.chars().take(14_000).collect::<String>(),
+                    bounded_terminal_context,
                     format!("{}{}", live_pty_context_block, kb_context_block)
                 )
             }
@@ -1575,10 +1697,11 @@ Capabilities & Operating Rules:
 Live Terminal / Session Context:
 ```
 {}
-```{}"#,
+```{}
+"#,
                 shell_name,
                 custom_block,
-                terminal_context.chars().take(14_000).collect::<String>(),
+                bounded_terminal_context,
                 format!("{}{}", live_pty_context_block, kb_context_block)
             )
         } else {
@@ -1601,7 +1724,7 @@ Live Terminal / Session Context:
 "#,
                 shell_name,
                 custom_block,
-                terminal_context.chars().take(14_000).collect::<String>(),
+                bounded_terminal_context,
                 format!("{}{}", live_pty_context_block, kb_context_block)
             )
         };
@@ -2351,21 +2474,38 @@ Live Terminal / Session Context:
                     }
                 }
 
-                let content_opt = choice_msg["content"].as_str().filter(|s| !s.trim().is_empty());
-                let reasoning_opt = choice_msg["reasoning_content"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty());
-                let reply = sanitizer.restore(
-                    content_opt
-                        .or(reasoning_opt)
-                        .unwrap_or(if proposed_edits.is_empty() {
-                            ""
-                        } else if is_en {
-                            "I have staged the configuration file changes below for your Side-by-Side Diff review."
-                        } else {
-                            "已为您准备好配置文件修改方案，请点击下方卡片进行双栏 Diff 对比审阅并确认落盘。"
-                        }),
-                );
+                if let Some(upstream_err) = http_client::extract_upstream_error_message(&resp_json) {
+                    return Err(format!("Upstream LLM API error: {}", upstream_err));
+                }
+
+                let extracted_opt = Self::extract_choice_message_text(choice_msg);
+                if extracted_opt.is_none() && proposed_edits.is_empty() && stream_enabled {
+                    // Retry once in non-streaming mode when SSE returns an empty assistant message
+                    stream_enabled = false;
+                    if let Some(app_handle) = app.as_ref() {
+                        let _ = app_handle.emit(
+                            "ai-chat-stream-delta",
+                            serde_json::json!({
+                                "request_id": req_id.as_str(),
+                                "delta": "",
+                                "reset": true
+                            }),
+                        );
+                    }
+                    continue;
+                }
+                let fallback_reply = if proposed_edits.is_empty() {
+                    String::new()
+                } else if is_en {
+                    "I have staged the configuration file changes below for your Side-by-Side Diff review.".to_string()
+                } else {
+                    "已为您准备好配置文件修改方案，请点击下方卡片进行双栏 Diff 对比审阅并确认落盘。".to_string()
+                };
+                let reply_raw = extracted_opt.unwrap_or(fallback_reply);
+                if reply_raw.trim().is_empty() && proposed_edits.is_empty() {
+                    return Err(Self::describe_empty_choice(&resp_json));
+                }
+                let reply = sanitizer.restore(&reply_raw);
 
                 let suggested_commands = Self::extract_suggested_commands_from_markdown(&reply);
                 let restored_edits: Vec<ProposedFileEdit> = proposed_edits
@@ -2431,6 +2571,7 @@ Live Terminal / Session Context:
         environment: Option<String>,
         language: Option<String>,
         dialect: Option<String>,
+        max_output_lines: Option<usize>,
     ) -> Result<ExecutionReview, String> {
         let endpoint = base_url.clone().unwrap_or_default();
         let is_local_ollama = Self::is_local_keyless_endpoint(&endpoint);
@@ -2468,6 +2609,7 @@ Live Terminal / Session Context:
             environment.as_deref(),
             language.as_deref(),
             dialect.as_deref(),
+            max_output_lines,
         )
         .await
         {
@@ -2509,6 +2651,7 @@ Live Terminal / Session Context:
         environment: Option<&str>,
         language: Option<&str>,
         dialect: Option<&str>,
+        max_output_lines: Option<usize>,
     ) -> Result<ExecutionReview, String> {
         let model_name = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let candidate_urls = Self::get_candidate_chat_urls(base_url);
@@ -2675,16 +2818,19 @@ Example when goal is NOT met (Genuine error requiring next step):
             )
         };
 
+        let effective_max_lines = max_output_lines.unwrap_or(90).clamp(40, 500);
         let output_lines: Vec<&str> = output.lines().collect();
-        let trimmed_output = if output_lines.len() > 90 {
-            let mut sample = output_lines[..50].join("\n");
+        let trimmed_output = if output_lines.len() > effective_max_lines {
+            let head_keep = (effective_max_lines * 55 / 100).max(20);
+            let tail_keep = effective_max_lines.saturating_sub(head_keep).max(15);
+            let mut sample = output_lines[..head_keep].join("\n");
             let omit_marker = if is_en {
                 "\n... [intermediate output omitted] ...\n"
             } else {
                 "\n... [中间输出已省略] ...\n"
             };
             sample.push_str(omit_marker);
-            sample.push_str(&output_lines[output_lines.len() - 30..].join("\n"));
+            sample.push_str(&output_lines[output_lines.len() - tail_keep..].join("\n"));
             sample
         } else {
             output.to_string()
@@ -2733,7 +2879,8 @@ Example when goal is NOT met (Genuine error requiring next step):
             );
             body_map.insert("stream".to_string(), serde_json::Value::Bool(false));
 
-            let req_result = if app.is_some() && request_id.is_some() {
+            let used_stream = app.is_some() && request_id.is_some();
+            let req_result = if used_stream {
                 let first = Self::send_compat_chat_request_streaming(
                     &client,
                     url,
@@ -2748,12 +2895,12 @@ Example when goal is NOT met (Genuine error requiring next step):
                         if st == reqwest::StatusCode::BAD_REQUEST
                             || st == reqwest::StatusCode::UNPROCESSABLE_ENTITY =>
                     {
-                        Self::send_compat_chat_request(&client, url, api_key, body_map).await
+                        Self::send_compat_chat_request(&client, url, api_key, body_map.clone()).await
                     }
                     other => other,
                 }
             } else {
-                Self::send_compat_chat_request(&client, url, api_key, body_map).await
+                Self::send_compat_chat_request(&client, url, api_key, body_map.clone()).await
             };
 
             let (status, text) = match req_result {
@@ -2823,17 +2970,33 @@ Example when goal is NOT met (Genuine error requiring next step):
                 }
             };
 
-            let choice_msg = &resp_json["choices"][0]["message"];
-            let content_opt = choice_msg["content"].as_str().filter(|s| !s.trim().is_empty());
-            let reasoning_opt = choice_msg["reasoning_content"].as_str().filter(|s| !s.trim().is_empty());
+            let mut choice_msg = resp_json["choices"][0]["message"].clone();
+            let mut extracted = Self::extract_choice_message_text(&choice_msg);
 
-            let raw_content = match content_opt.or(reasoning_opt) {
+            // If streaming returned empty content, automatically retry once in non-streaming mode
+            if extracted.is_none() && used_stream {
+                if let Ok((fb_status, fb_text)) =
+                    Self::send_compat_chat_request(&client, url, api_key, body_map).await
+                {
+                    if fb_status.is_success() {
+                        if let Ok(fb_json) = serde_json::from_str::<serde_json::Value>(
+                            fb_text.trim_start_matches('\u{feff}').trim(),
+                        ) {
+                            choice_msg = fb_json["choices"][0]["message"].clone();
+                            extracted = Self::extract_choice_message_text(&choice_msg);
+                        }
+                    }
+                }
+            }
+
+            let raw_content_owned = match extracted {
                 Some(c) => c,
                 None => {
-                    last_error = "No message content in response".to_string();
+                    last_error = Self::describe_empty_choice(&resp_json);
                     continue;
                 }
             };
+            let raw_content = raw_content_owned.as_str();
 
             return Self::extract_review_json_with_dialect(
                 raw_content,

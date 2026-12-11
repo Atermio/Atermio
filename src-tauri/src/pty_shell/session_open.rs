@@ -231,7 +231,17 @@ impl UnifiedPtyManager {
 
         // Phase A: wait briefly for initial SSH handshake & remote prompt/banner (detecting auth
         // errors, switch prompts, native OSC 133 non-POSIX shells, or interactive login menus).
-        let handshake_deadline = Instant::now() + Duration::from_secs(12);
+        // JumpServer KoKo (`JMS-*`) and ProxyJump/ProxyCommand sessions need extra handshake budget
+        // while the bastion dials the downstream target host.
+        let is_ephemeral_jms_token = sess_cfg
+            .user
+            .as_deref()
+            .map(|u| u.trim().to_ascii_uppercase().starts_with("JMS-"))
+            .unwrap_or(false);
+        let has_hop_gateway = is_ephemeral_jms_token
+            || sess_cfg.jump_host.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            || sess_cfg.proxy_command.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let handshake_deadline = Instant::now() + Duration::from_secs(if has_hop_gateway { 20 } else { 12 });
         let mut injected = false;
         let mut injected_at: Option<Instant> = None;
         let mut last_len = 0usize;
@@ -399,7 +409,15 @@ impl UnifiedPtyManager {
                     }
                     let is_strict_shell = looks_like_strict_posix_prompt(last_non_empty);
                     let is_login_menu = !is_strict_shell
-                        && looks_like_interactive_login_menu(&rt.pre_ready_plain);
+                        && !last_non_empty.is_empty()
+                        && (rt.pre_ready_saw_tui
+                            || rt.vt.in_alt_screen
+                            || looks_like_interactive_login_menu(&rt.pre_ready_plain));
+                    // Bastion gateway dial-out banner (e.g. JumpServer KoKo `Connecting to 10.0.2.200(root)@10.0.2.200 3.4`):
+                    // never inject POSIX bootstrap prematurely while KoKo is still connecting to the downstream asset.
+                    let is_bastion_connecting = !is_strict_shell
+                        && (last_non_empty.to_ascii_lowercase().starts_with("connecting to ")
+                            || last_non_empty.starts_with("正在连接"));
                     // Fast settle (120ms) when a genuine POSIX shell prompt is already visible;
                     // 180ms when an interactive login menu is visible; 1500ms when only `Last login:`
                     // or MOTD arrived so slow `.profile` scripts finish printing before we decide.
@@ -410,9 +428,10 @@ impl UnifiedPtyManager {
                     } else {
                         Duration::from_millis(1500)
                     };
-                    let settled = quiet_since
-                        .map(|t| t.elapsed() >= required_quiet)
-                        .unwrap_or(false);
+                    let settled = !is_bastion_connecting
+                        && quiet_since
+                            .map(|t| t.elapsed() >= required_quiet)
+                            .unwrap_or(false);
                     if settled {
                         if is_login_menu {
                             // Keep the live SSH PTY open and hand control directly to the user in
@@ -473,6 +492,22 @@ impl UnifiedPtyManager {
             }
 
             if rt.detected_switch {
+                // Ephemeral one-time JumpServer tokens (`JMS-*`) cannot be reconnected on a second
+                // SSH session: keep the already-authenticated live PTY open inside NativeCanvas!
+                if is_ephemeral_jms_token && rt.alive {
+                    let host_str = sess_cfg.host.clone().unwrap_or_default();
+                    let user_str = sess_cfg.user.clone().unwrap_or_default();
+                    return Ok(Self::promote_locked_ssh_to_native_canvas(
+                        &app,
+                        rt,
+                        &session_id,
+                        host_str,
+                        user_str,
+                        "Network Switch CLI",
+                        false,
+                        false,
+                    ));
+                }
                 drop(rt);
                 self.close_session(&session_id);
                 return Ok(UnifiedSessionInfo {
@@ -588,7 +623,7 @@ impl UnifiedPtyManager {
             // Network Switch engine when the banner/prompt genuinely looks like a network appliance.
             // Otherwise keep the authenticated SSH PTY alive in transparent `NativeCanvas` mode so
             // exotic non-POSIX shells never lose their session or get misclassified as switches.
-            if !should_fallback_to_switch_on_handshake_timeout(&rt.pre_ready_plain) {
+            if is_ephemeral_jms_token || !should_fallback_to_switch_on_handshake_timeout(&rt.pre_ready_plain) {
                 if used_2fa {
                     remote::mark_ssh_2fa_session(&session_id, true);
                 }
@@ -640,19 +675,32 @@ impl UnifiedPtyManager {
         allow_hook_inject: bool,
         auto_hook_after_menu: bool,
     ) -> UnifiedSessionInfo {
-        let nonces = rt.all_nonces();
-        let lines = rt.vt.extract_logical_lines_since(0);
-        let (clean, _) = build_clean_output(&lines, &nonces, false);
-        let mut seed = clean.replace('\n', "\r\n");
-        let cur_plain = rt.vt.current_cursor_line_plain();
-        let trailing_spaces = cur_plain
-            .len()
-            .saturating_sub(cur_plain.trim_end_matches(' ').len());
-        if trailing_spaces > 0 && !cur_plain.trim().is_empty() {
-            for _ in 0..trailing_spaces {
-                seed.push(' ');
+        let is_tui_screen = rt.pre_ready_saw_tui
+            || rt.vt.in_alt_screen
+            || rt.vt.mode_app_cursor
+            || rt.vt.mode_mouse_tracking
+            || rt.vt.has_inverse_video_bar();
+        let seed = if is_tui_screen {
+            // Preserve exact 2D cursor-addressed viewport, reverse-video highlight bars,
+            // DECCKM (`?1h`) arrow-key mode, cursor visibility, and exact cursor coordinate
+            // so curses/bastion menus (e.g. DAS-Security `[GateShell]`) redraw strictly in place.
+            rt.vt.render_viewport_ansi()
+        } else {
+            let nonces = rt.all_nonces();
+            let lines = rt.vt.extract_logical_lines_since(0);
+            let (clean, _) = build_clean_output(&lines, &nonces, false);
+            let mut linear_seed = clean.replace('\n', "\r\n");
+            let cur_plain = rt.vt.current_cursor_line_plain();
+            let trailing_spaces = cur_plain
+                .len()
+                .saturating_sub(cur_plain.trim_end_matches(' ').len());
+            if trailing_spaces > 0 && !cur_plain.trim().is_empty() {
+                for _ in 0..trailing_spaces {
+                    linear_seed.push(' ');
+                }
             }
-        }
+            linear_seed
+        };
         rt.hostname = host_str.clone();
         rt.user = user_str.clone();
         rt.os_name = os_label.to_string();
@@ -667,7 +715,10 @@ impl UnifiedPtyManager {
         rt.auto_hook_after_menu = auto_hook_after_menu;
         rt.login_menu_submitted = false;
         rt.active_cmd.used_interactive_canvas = true;
-        rt.active_cmd.promoted_repl = true;
+        rt.active_cmd.promoted_repl = !is_tui_screen;
+        rt.active_cmd.promoted_primary_tui = is_tui_screen;
+        rt.active_cmd.promoted_fullscreen_tui = is_tui_screen;
+        rt.active_cmd.fullscreen_tui_drew_frame = is_tui_screen;
         rt.alt_screen_buf = seed.clone();
         rt.alt_screen_seq = if seed.is_empty() { 0 } else { 1 };
         let info = UnifiedSessionInfo {
@@ -695,7 +746,7 @@ impl UnifiedPtyManager {
                 active: true,
                 mode: "native".to_string(),
                 allow_hook_inject,
-                is_fullscreen_tui: false,
+                is_fullscreen_tui: is_tui_screen,
                 canvas_epoch: epoch,
                 initial_data: if seed.is_empty() { None } else { Some(seed) },
             }],

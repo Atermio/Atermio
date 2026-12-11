@@ -23,6 +23,16 @@ export interface SerialPortDetail {
   bluetooth_address?: string | null;
 }
 
+export interface JumpServerSessionMeta {
+  configId: string;
+  assetId: string;
+  assetName: string;
+  account: string;
+  accountLabel?: string;
+  orgId?: string;
+  protocols?: string[];
+}
+
 export interface Session {
   id: string;
   savedId?: string; // Associated saved persistent session ID
@@ -43,8 +53,9 @@ export interface Session {
   totpAutoFill?: boolean; // Auto-inject TOTP on detected 2FA prompts (default false = one-click confirm bar)
   bastionExpectSteps?: BastionExpectStep[]; // Optional menu-driven bastion auto-navigation steps
   jumpHost?: string; // Bastion / Jump host (ProxyJump or SSH Local Tunnel)
-  jumpHostAuthType?: 'password' | 'key'; // Independent SSH tunnel auth mode for RDP / VNC / SPICE
-  jumpHostPassword?: string; // Independent SSH tunnel password (encrypted at rest in sessionStorage)
+  jumpHostAuthType?: 'password' | 'key'; // Independent SSH jump/tunnel auth mode (SSH / RDP / VNC / SPICE)
+  jumpHostPassword?: string; // Independent SSH jump/tunnel password (encrypted at rest in sessionStorage)
+  jumpHostKeyPath?: string; // Independent SSH jump host private key path (kept separate from target SSH keyPath)
   proxyCommand?: string; // OpenSSH ProxyCommand
   proxyType?: SshProxyType; // Built-in SOCKS5 / HTTP CONNECT upstream proxy for SSH
   proxyHost?: string;
@@ -60,6 +71,9 @@ export interface Session {
   sshAlgorithms?: 'legacy' | 'standard' | 'all';
   encoding?: SessionEncoding;
   defaultMode?: 'native' | 'shell' | 'agent';
+  sftpOnly?: boolean; // Standalone SFTP file-manager-only tab (spawns zero SSH shell PTY)
+  sftpInitialPath?: string; // Optional starting remote path from `sftp://host/path` or `aiterminal://`
+  jumpServerMeta?: JumpServerSessionMeta; // JumpServer API provenance for minting dedicated persistent SFTP tokens
   // Serial Console parameters
   serialPort?: string;
   baudRate?: number;
@@ -205,6 +219,10 @@ export interface RemoteSessionPayload {
   totp_auto_fill?: boolean | null;
   one_time_otp?: string | null;
   jump_host?: string | null;
+  jump_host_auth_type?: string | null;
+  jump_host_password?: string | null;
+  jump_host_key_path?: string | null;
+  jump_host_totp_entry_id?: string | null;
   proxy_command?: string | null;
   proxy_type?: string | null;
   proxy_host?: string | null;
@@ -327,6 +345,8 @@ export interface AiChatResponse {
   proposed_file_edits: ProposedFileEdit[];
 }
 
+export type AiTerminalContextPreset = 'compact' | 'standard' | 'extended' | 'deep' | 'custom';
+
 export interface AiConfig {
   enabled: boolean;
   providerId?: string; // Selected provider channel preset ID (e.g. 'deepseek', 'qwen', 'openai', 'custom')
@@ -338,6 +358,10 @@ export interface AiConfig {
   agentMode?: boolean; // Agent automation mode toggle (default false)
   maxAgentSteps?: number; // Max steps for Agent automation (default 5)
   toolsEnabled?: boolean; // Enable autonomous read-only Agent diagnostic tools (default true)
+  terminalContextPreset?: AiTerminalContextPreset; // Terminal context window budget sent to LLM
+  terminalContextMaxBlocks?: number; // Recent command/prompt blocks included when preset is 'custom'
+  terminalContextMaxCharsPerBlock?: number; // Max characters kept per command output block
+  terminalContextTotalMaxChars?: number; // Total max terminal context characters sent to LLM
 }
 
 export interface ExecutionReview {
@@ -629,9 +653,7 @@ export interface CloudSyncScope {
   hubSources?: boolean;
 }
 
-export interface CloudSyncConfig {
-  enabled: boolean;
-  backendType: CloudBackendType;
+export interface CloudSyncProviderProfile {
   endpoint: string;
   namespace: string;
   authType: 'none' | 'basic' | 'bearer';
@@ -647,15 +669,22 @@ export interface CloudSyncConfig {
   gitBranch: string;
   gistId: string;
   customHeadersText: string;
+  lastSyncedAt?: number;
+  lastRemoteEtag?: string;
+  lastSyncedRevision?: string;
+  lastSyncDirection?: 'push' | 'pull' | 'merge' | 'noop';
+}
+
+export interface CloudSyncConfig extends CloudSyncProviderProfile {
+  enabled: boolean;
+  backendType: CloudBackendType;
   syncPassword: string;
   encryptSnapshot: boolean;
   autoSyncIntervalMinutes: number;
   scope: CloudSyncScope;
   deviceId: string;
-  lastSyncedAt?: number;
-  lastRemoteEtag?: string;
-  lastSyncedRevision?: string;
-  lastSyncDirection?: 'push' | 'pull' | 'merge' | 'noop';
+  /** Per-provider isolated configurations & sync cursors so switching backends never leaks fields. */
+  profiles?: Partial<Record<CloudBackendType, CloudSyncProviderProfile>>;
 }
 
 export interface CloudRemoteMetadata {
@@ -861,6 +890,7 @@ export interface BastionExpectStep {
 }
 
 export interface ExternalLaunchRequest {
+  launchId?: string;
   source: string;
   protocol: string;
   name: string;
@@ -871,7 +901,9 @@ export interface ExternalLaunchRequest {
   keyPath?: string | null;
   jumpHost?: string | null;
   remoteCommand?: string | null;
+  initialPath?: string | null;
   rawHint: string;
+  jumpServerMeta?: JumpServerSessionMeta;
 }
 
 export interface ProtocolRegistrationStatus {
@@ -905,6 +937,8 @@ export interface JumpServerAccountOption {
   id: string;
   name: string;
   username: string;
+  alias?: string;
+  hasSecret?: boolean;
 }
 
 export interface JumpServerAsset {
@@ -915,6 +949,7 @@ export interface JumpServerAsset {
   protocols: string[];
   accounts: JumpServerAccountOption[];
   comment: string;
+  orgId?: string;
 }
 
 export interface JumpServerTestResult {

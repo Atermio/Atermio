@@ -40,6 +40,7 @@ import {
   pushSnapshotToCloud,
   resolveCloudSyncConflict,
   saveCloudSyncConfig,
+  switchCloudSyncBackend,
   testCloudSyncConnection,
 } from '../utils/cloudSync';
 
@@ -91,6 +92,22 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     setHistory(getCloudSyncHistory());
     setStatusMsg(null);
     setConflict(null);
+
+    const handleBackgroundUpdated = () => {
+      setHistory(getCloudSyncHistory());
+      const fresh = getCloudSyncConfig();
+      setConfig((prev) => ({
+        ...prev,
+        lastSyncedAt: fresh.lastSyncedAt,
+        lastRemoteEtag: fresh.lastRemoteEtag,
+        lastSyncedRevision: fresh.lastSyncedRevision,
+        lastSyncDirection: fresh.lastSyncDirection,
+      }));
+    };
+    window.addEventListener('aiterminal_cloud_sync_updated', handleBackgroundUpdated);
+    return () => {
+      window.removeEventListener('aiterminal_cloud_sync_updated', handleBackgroundUpdated);
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -101,7 +118,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
 
   const handleSelectBackend = (backend: CloudBackendType) => {
     setActiveTab(backend);
-    setConfig((prev) => ({ ...prev, backendType: backend }));
+    setConfig((prev) => switchCloudSyncBackend(prev, backend));
     setStatusMsg(null);
     setConflict(null);
   };
@@ -388,12 +405,15 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
 
                 {/* Backend-specific Form */}
                 <div className="p-4 rounded-xl bg-[#080d18] border border-slate-800/80 space-y-3 text-xs">
-                  {/* Show/Hide secrets toggle */}
-                  <div className="flex items-center justify-end">
+                  {/* Show/Hide secrets toggle + isolation notice */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] text-slate-500">
+                      {t('cloud_sync_isolated_hint')}
+                    </span>
                     <button
                       type="button"
                       onClick={() => setShowSecrets((s) => !s)}
-                      className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
+                      className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
                     >
                       {showSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                     </button>
@@ -901,6 +921,30 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                         placeholder={t('cloud_sync_password_placeholder')}
                         className="w-full bg-[#060a14] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                       />
+                    </div>
+                  )}
+
+                  {config.autoSyncIntervalMinutes > 0 && (
+                    <div className="pt-2 border-t border-slate-800/70 space-y-1">
+                      {config.encryptSnapshot && config.syncPassword.trim().length < 6 ? (
+                        <div className="flex items-start gap-1.5 text-[11px] text-amber-300">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+                          <span>{t('cloud_auto_sync_pwd_required_hint')}</span>
+                        </div>
+                      ) : (
+                        <div className="flex items-start gap-1.5 text-[11px] text-emerald-300">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-400" />
+                          <span>
+                            {t('cloud_auto_sync_active_badge').replace(
+                              '{minutes}',
+                              String(config.autoSyncIntervalMinutes)
+                            )}
+                          </span>
+                        </div>
+                      )}
+                      <p className="text-[10px] text-slate-400 leading-relaxed pl-5">
+                        {t('cloud_auto_sync_conflict_note')}
+                      </p>
                     </div>
                   )}
                 </div>

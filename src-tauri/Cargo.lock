@@ -84,6 +84,8 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
+ "webview2-com",
+ "windows-core 0.62.2",
  "zip",
  "zune-jpeg",
 ]

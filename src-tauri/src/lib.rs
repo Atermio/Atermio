@@ -26,6 +26,7 @@ pub mod ssh_config;
 pub mod storage_prefs;
 pub mod toolbox;
 pub mod totp;
+pub mod updater;
 pub mod vault;
 pub mod x11;
 
@@ -199,6 +200,14 @@ pub fn build_ssh_pty_args_and_envs(
         ("CLICOLOR".to_string(), "1".to_string()),
     ];
 
+    let has_jump_host = endpoint.effective_jump_host.is_some();
+    let has_proxy_command = !endpoint.uses_proxy_bridge
+        && sess
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"));
+
     let mut args: Vec<String> = vec![
         "-tt".into(),
         "-p".into(),
@@ -206,7 +215,7 @@ pub fn build_ssh_pty_args_and_envs(
     ];
     args.extend(remote::build_common_ssh_transport_args(
         &remote::SshTransportOptions {
-            connect_timeout_secs: 10,
+            connect_timeout_secs: if has_jump_host || has_proxy_command { 30 } else { 10 },
             server_alive_interval_secs: 15,
             server_alive_count_max: None,
             num_password_prompts: 3,
@@ -220,7 +229,7 @@ pub fn build_ssh_pty_args_and_envs(
             algorithms: sess.ssh_algorithms.as_deref(),
         },
     ));
-    if sess.key_path.is_some() {
+    if sess.key_path.is_some() || has_jump_host {
         args.push("-o".into());
         args.push("PreferredAuthentications=publickey,keyboard-interactive,password".into());
     } else if sess.password.is_some() {
@@ -230,20 +239,11 @@ pub fn build_ssh_pty_args_and_envs(
     for extra in &endpoint.extra_ssh_args {
         args.push(extra.clone());
     }
-    if let Some(j) = endpoint.effective_jump_host.as_deref() {
-        args.push("-J".into());
-        args.push(j.to_string());
-    } else if !endpoint.uses_proxy_bridge {
-        if let Some(pc) = sess
-            .proxy_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
-        {
-            args.push("-o".into());
-            args.push(format!("ProxyCommand={}", pc));
-        }
-    }
+    args.extend(remote::build_proxy_jump_or_command_args(
+        sess,
+        endpoint.effective_jump_host.as_deref(),
+        endpoint.uses_proxy_bridge,
+    ));
     if let Some(k) = sess.key_path.as_deref().filter(|k| !k.is_empty()) {
         args.push("-i".into());
         args.push(vault::expand_portable_key_path(k));
@@ -277,33 +277,72 @@ pub fn build_ssh_pty_args_and_envs(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let jump_pass = sess
+        .jump_host_password
+        .as_deref()
+        .filter(|p| !p.is_empty());
+    let jump_otp = sess
+        .jump_host_one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jump_uses_key = sess
+        .jump_host_auth_type
+        .as_deref()
+        .map(|m| m.eq_ignore_ascii_case("key"))
+        .unwrap_or(false)
+        || sess
+            .jump_host_key_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+    // When a jump host is configured WITHOUT a saved jump-host password or key auth,
+    // defer to OpenSSH's native interactive PTY prompts so the operator is prompted right
+    // inside the terminal for the jump host password (instead of SSH_ASKPASS_REQUIRE=prefer
+    // suppressing the TTY prompt and failing or feeding the wrong password).
+    let defer_jump_to_interactive_pty =
+        has_jump_host && jump_pass.is_none() && !jump_uses_key;
+
     // When user bound a 2FA token with auto-fill OFF in NativeTerminal, let OpenSSH prompt
     // interactively on the PTY so NativeTerminal's built-in 2FA confirmation bar handles it.
     let defer_native_totp_to_pty =
-        otp_code.is_none() && sess.totp_entry_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() && sess.totp_auto_fill != Some(true);
-    if !defer_native_totp_to_pty {
-        if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
-            if let Some((script_path, auth_dir)) =
-                remote::create_ssh_askpass_dir_with_otp(pass, otp_code, "pty")
-            {
+        otp_code.is_none()
+            && sess
+                .totp_entry_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+            && sess.totp_auto_fill != Some(true);
+
+    let target_pass = sess.password.as_deref().filter(|p| !p.is_empty());
+    if !defer_native_totp_to_pty && !defer_jump_to_interactive_pty {
+        if target_pass.is_some() || otp_code.is_some() || jump_pass.is_some() || jump_otp.is_some() {
+            let jump_cfg = endpoint.effective_jump_host.as_deref().map(|jh| {
+                remote::AskpassJumpConfig {
+                    host: jh,
+                    password: jump_pass,
+                    otp: jump_otp,
+                }
+            });
+            if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir_with_jump(
+                target_pass.unwrap_or(""),
+                otp_code,
+                jump_cfg,
+                "pty",
+            ) {
                 envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
                 envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
                 envs.push((
                     "SSH_ASKPASS_REQUIRE".into(),
-                    if otp_code.is_some() { "force" } else { "prefer" }.into(),
+                    if otp_code.is_some() || jump_otp.is_some() {
+                        "force"
+                    } else {
+                        "prefer"
+                    }
+                    .into(),
                 ));
-                if resolved_x11_display.is_none() {
-                    envs.push(("DISPLAY".into(), "1".into()));
-                }
-                cleanup = Some(auth_dir);
-            }
-        } else if otp_code.is_some() {
-            if let Some((script_path, auth_dir)) =
-                remote::create_ssh_askpass_dir_with_otp("", otp_code, "pty_otp")
-            {
-                envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
-                envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
-                envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
                 if resolved_x11_display.is_none() {
                     envs.push(("DISPLAY".into(), "1".into()));
                 }
@@ -333,6 +372,15 @@ fn prewarm_interactive_session(
     session: remote::RemoteSessionConfig,
 ) {
     if session.session_type == "ssh" {
+        // Never prewarm ephemeral one-time JumpServer token sessions (`JMS-...`)
+        if session
+            .user
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| u.to_ascii_uppercase().starts_with("JMS-"))
+        {
+            return;
+        }
         if session.x11_forwarding == Some(true) {
             let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
         }
@@ -428,7 +476,10 @@ fn spawn_interactive_command(
         );
     }
 
-    if let Some(sess) = session.filter(|s| s.session_type == "ssh") {
+    if let Some(mut sess) = session.filter(|s| s.session_type == "ssh") {
+        if sess.jump_host_one_time_otp.is_none() {
+            sess.jump_host_one_time_otp = remote::resolve_jump_host_otp(Some(&app), &sess);
+        }
         if sess.x11_forwarding == Some(true) {
             let _ = x11::ensure_x11_display_for_ssh(&app, x11_state.inner());
         }
@@ -779,6 +830,7 @@ async fn ask_ai_chat(
     kb_enabled: Option<bool>,
     mcp_servers: Option<Vec<mcp::McpServerConfig>>,
     privacy_masking: Option<bool>,
+    context_max_chars: Option<usize>,
 ) -> Result<AiChatResponse, String> {
     AiEngine::chat_copilot(
         Some(app),
@@ -799,6 +851,7 @@ async fn ask_ai_chat(
         kb_enabled,
         mcp_servers,
         privacy_masking,
+        context_max_chars,
     )
     .await
 }
@@ -842,6 +895,7 @@ async fn review_command_execution(
     environment: Option<String>,
     language: Option<String>,
     dialect: Option<String>,
+    max_output_lines: Option<usize>,
 ) -> Result<ExecutionReview, String> {
     AiEngine::review_execution(
         Some(app),
@@ -857,6 +911,7 @@ async fn review_command_execution(
         environment,
         language,
         dialect,
+        max_output_lines,
     )
     .await
 }
@@ -2241,22 +2296,26 @@ pub fn run() {
         remote::prewarm_persistent_local_shell(None);
     });
 
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_drag::init());
+    let builder = tauri::Builder::default();
 
+    // Register single-instance FIRST so secondary invocations (e.g., from external bastion launchers)
+    // immediately forward argv to the primary instance and never race with other plugin initialization.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
         use tauri::Manager;
-        if let Some(bastion_state) = app.try_state::<bastion::BastionState>() {
-            bastion_state.handle_incoming_argv(app, &argv, true);
-        }
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.unminimize();
             let _ = w.show();
             let _ = w.set_focus();
         }
+        if let Some(bastion_state) = app.try_state::<bastion::BastionState>() {
+            bastion_state.handle_incoming_argv(app, &argv, true);
+        }
     }));
+
+    let builder = builder
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_drag::init());
 
     builder
         .on_window_event(|window, event| {
@@ -2345,7 +2404,9 @@ pub fn run() {
                 }
                 if let Some(bastion_state) = app.try_state::<bastion::BastionState>() {
                     let startup_args: Vec<String> = std::env::args().collect();
-                    bastion_state.handle_incoming_argv(app.handle(), &startup_args, false);
+                    // Both enqueue AND emit so cold-start launches succeed regardless of whether
+                    // the WebView mounted before or after `.setup()`.
+                    bastion_state.handle_incoming_argv(app.handle(), &startup_args, true);
                 }
 
                 // Restore persisted main window size, position, and close-to-tray preference
@@ -2403,6 +2464,85 @@ pub fn run() {
                 use tauri::Manager;
                 for window in app.webview_windows().values() {
                     let _ = window.set_icon(icon.clone());
+                }
+            }
+
+            // Disable native Windows WebView2 DevTools & browser accelerator keys immediately.
+            // Because `SetAreBrowserAcceleratorKeysEnabled(false)` in WebView2 only takes effect
+            // after the next navigation, we ALSO hook `ICoreWebView2Controller::add_AcceleratorKeyPressed`
+            // so `Ctrl+Shift+I`, `Ctrl+Shift+J`, `F12`, `F7`, and hardware browser nav keys are
+            // blocked instantaneously on initial startup (including in `tauri dev`), while still
+            // letting `Ctrl+Shift+C`, `Ctrl+R`, `Ctrl+S`, `Ctrl+F`, `F3`, etc. reach JS handlers.
+            #[cfg(windows)]
+            {
+                use tauri::Manager;
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.with_webview(|webview| unsafe {
+                        use webview2_com::AcceleratorKeyPressedEventHandler;
+                        use webview2_com::Microsoft::Web::WebView2::Win32::{
+                            COREWEBVIEW2_KEY_EVENT_KIND,
+                            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+                            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                            ICoreWebView2Settings3,
+                        };
+                        use windows_core::Interface;
+
+                        unsafe extern "system" {
+                            fn GetKeyState(n_virt_key: i32) -> i16;
+                        }
+
+                        let controller = webview.controller();
+                        if let Ok(core) = controller.CoreWebView2() {
+                            if let Ok(settings) = core.Settings() {
+                                let _ = settings.SetAreDevToolsEnabled(false);
+                                let _ = settings.SetIsZoomControlEnabled(false);
+                                let _ = settings.SetIsStatusBarEnabled(false);
+                                if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                                    let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                                }
+                            }
+                        }
+
+                        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(
+                            |_sender, args| {
+                                if let Some(args) = args {
+                                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
+                                    if args.KeyEventKind(&mut kind).is_ok()
+                                        && (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                                            || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
+                                    {
+                                        let mut vk: u32 = 0;
+                                        if args.VirtualKey(&mut vk).is_ok() {
+                                            const VK_SHIFT: i32 = 0x10;
+                                            const VK_CONTROL: i32 = 0x11;
+                                            const VK_MENU: i32 = 0x12;
+                                            let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+                                            let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+                                            let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+
+                                            let block_native_accel = matches!(
+                                                vk,
+                                                // F12 (DevTools), F7 (Caret Browsing)
+                                                0x7B | 0x76
+                                                // Browser Back/Forward/Refresh/Stop/Search/Favorites/Home
+                                                | 0xA6..=0xAC
+                                            ) || (ctrl
+                                                && shift
+                                                && !alt
+                                                && matches!(vk, 0x49 | 0x4A)); // Ctrl+Shift+I / Ctrl+Shift+J
+
+                                            if block_native_accel {
+                                                let _ = args.SetHandled(true);
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            },
+                        ));
+                        let mut token: i64 = 0;
+                        let _ = controller.add_AcceleratorKeyPressed(&handler, &mut token);
+                    });
                 }
             }
 
@@ -2784,7 +2924,9 @@ pub fn run() {
             hub::hub_fetch_registry_sources,
             hub::hub_fetch_command_pack_urls,
             hub::hub_verify_sha256,
-            hub::hub_probe_remote_host
+            hub::hub_probe_remote_host,
+            updater::fetch_update_manifest,
+            updater::download_update_installer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

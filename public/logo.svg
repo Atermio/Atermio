@@ -1,29 +1,65 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">AITerminal</title>
-  <desc id="desc">A terminal prompt connected to an intelligent network</desc>
+  <desc id="desc">AITerminal geometric A monogram integrated with a terminal prompt chevron</desc>
   <defs>
-    <linearGradient id="surface" x1="72" y1="48" x2="440" y2="464" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#172554"/>
-      <stop offset="0.52" stop-color="#111827"/>
-      <stop offset="1" stop-color="#07111F"/>
+    <linearGradient id="bg" x1="88" y1="56" x2="432" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="38%" stop-color="#111A2E"/>
+      <stop offset="100%" stop-color="#070B14"/>
     </linearGradient>
-    <linearGradient id="signal" x1="120" y1="134" x2="390" y2="382" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#67E8F9"/>
-      <stop offset="0.5" stop-color="#38BDF8"/>
-      <stop offset="1" stop-color="#818CF8"/>
+    <linearGradient id="rim" x1="64" y1="48" x2="448" y2="464" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94A3B8" stop-opacity="0.72"/>
+      <stop offset="32%" stop-color="#475569" stop-opacity="0.38"/>
+      <stop offset="72%" stop-color="#1E293B" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#64748B" stop-opacity="0.55"/>
     </linearGradient>
-    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#020617" flood-opacity="0.5"/>
+    <linearGradient id="apex" x1="204" y1="116" x2="278" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#93C5FD"/>
+    </linearGradient>
+    <linearGradient id="rightLeg" x1="264" y1="116" x2="404" y2="396" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="38%" stop-color="#38BDF8"/>
+      <stop offset="76%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="chevron" x1="124" y1="208" x2="246" y2="396" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5F3FC"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="crossbar" x1="202" y1="304" x2="344" y2="352" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="58%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <filter id="glow" x="-16%" y="-16%" width="132%" height="132%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#020617" flood-opacity="0.65"/>
     </filter>
   </defs>
-  <rect x="32" y="32" width="448" height="448" rx="108" fill="url(#surface)" filter="url(#shadow)"/>
-  <rect x="44" y="44" width="424" height="424" rx="96" fill="none" stroke="#334155" stroke-width="3"/>
-  <path d="M150 174L230 256L150 338" fill="none" stroke="url(#signal)" stroke-width="38" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M252 340H344" fill="none" stroke="#E2E8F0" stroke-width="36" stroke-linecap="round"/>
-  <path d="M302 157L355 126L406 158V220L355 251L302 220V157Z" fill="#0F172A" stroke="url(#signal)" stroke-width="15" stroke-linejoin="round"/>
-  <circle cx="355" cy="188" r="20" fill="#67E8F9"/>
-  <path d="M355 126V99M406 158L429 145M406 220L429 233" stroke="#818CF8" stroke-width="14" stroke-linecap="round"/>
-  <circle cx="355" cy="91" r="12" fill="#A5B4FC"/>
-  <circle cx="438" cy="140" r="12" fill="#A5B4FC"/>
-  <circle cx="438" cy="238" r="12" fill="#A5B4FC"/>
+
+  <!-- Metallic obsidian squircle badge -->
+  <rect x="24" y="24" width="464" height="464" rx="116" fill="url(#bg)"/>
+  <rect x="27" y="27" width="458" height="458" rx="113" fill="none" stroke="url(#rim)" stroke-width="6"/>
+
+  <!-- Geometric faceted 'A' + '>' terminal chevron monogram -->
+  <g filter="url(#glow)">
+    <!-- Upper-left apex facet -->
+    <polygon points="228,116 284,116 238,218 198,178" fill="url(#apex)"/>
+    <!-- Subtle inner shadow bevel on apex -->
+    <polygon points="284,116 258,176 238,218 250,152" fill="#0EA5E9" opacity="0.28"/>
+
+    <!-- Right diagonal pillar + integrated crossbar -->
+    <polygon points="284,116 416,396 356,396 330,340 204,340 238,302 312,302 256,180" fill="url(#rightLeg)"/>
+    <!-- Crossbar bright cyan specular facet -->
+    <polygon points="238,302 312,302 330,340 204,340" fill="url(#crossbar)"/>
+    <!-- Right leg metallic fold highlight -->
+    <polygon points="284,116 336,226 300,264 256,180" fill="#E0F2FE" opacity="0.24"/>
+
+    <!-- Lower-left '>' prompt chevron forming the left leg -->
+    <polygon points="188,200 252,264 196,320 158,396 96,396 156,312 208,264 174,230" fill="url(#chevron)"/>
+    <!-- Dark glass facet along left outer slope -->
+    <polygon points="174,230 208,264 128,354 174,230" fill="#1E293B" opacity="0.72"/>
+  </g>
 </svg>

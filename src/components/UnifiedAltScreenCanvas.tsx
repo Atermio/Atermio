@@ -16,6 +16,8 @@ import {
 import { UI_TIMINGS } from '../utils/timings';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
 import { TerminalContextMenu } from './TerminalContextMenu';
+import { TerminalSearchBar } from './TerminalSearchBar';
+import { useXtermSearch } from '../hooks/useXtermSearch';
 import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 interface UnifiedAltScreenCanvasProps {
@@ -71,6 +73,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
   const { theme } = useTheme();
   const { t } = useI18n();
+  const xtermSearch = useXtermSearch({ termRef, isActive });
 
   const pasteToTerminal = (text: string) => {
     const term = termRef.current;
@@ -282,6 +285,25 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       if (ev.type !== 'keydown') return true;
       if (ev.isComposing || ev.keyCode === 229) return true;
       const key = ev.key.toLowerCase();
+      // Let app-level hotkeys bubble without leaking ESC+i or Ctrl+Shift+A to the remote PTY
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && (key === 'i' || ev.code === 'KeyI')) {
+        return false;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && !ev.altKey && (key === 'a' || ev.code === 'KeyA')) {
+        return false;
+      }
+      // Let built-in Ctrl/Cmd+F terminal search bar handle Find instead of sending ^F to PTY
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && (key === 'f' || ev.code === 'KeyF')) {
+        return false;
+      }
+      // Block browser DevTools chords (Ctrl+Shift+I/J, Cmd+Opt+I/J) without leaking stray Tab/LF to PTY
+      if (
+        (ev.ctrlKey && ev.shiftKey && !ev.altKey && (key === 'i' || ev.code === 'KeyI' || key === 'j' || ev.code === 'KeyJ')) ||
+        (ev.metaKey && ev.altKey && !ev.ctrlKey && (key === 'i' || ev.code === 'KeyI' || key === 'j' || ev.code === 'KeyJ'))
+      ) {
+        ev.preventDefault();
+        return false;
+      }
       if ((ev.ctrlKey || ev.metaKey) && key === 'c' && term.hasSelection()) {
         navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('UnifiedAltScreenCanvas'));
         term.clearSelection();
@@ -645,13 +667,30 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       </div>
       {/* Outer padding wrapper (`px-4` matches Block Stream's `px-4` so cols and left margin align 1:1); inner hostRef MUST have zero padding so @xterm/addon-fit never over-counts rows and clips the bottom line */}
       <div
-        className="flex-1 min-h-0 w-full px-4 py-1 overflow-hidden"
+        className="relative flex-1 min-h-0 w-full px-4 py-1 overflow-hidden"
         onClick={(e) => {
           e.stopPropagation();
           if (contextMenu) setContextMenu(null);
           termRef.current?.focus();
         }}
       >
+        <TerminalSearchBar
+          isOpen={xtermSearch.isOpen}
+          query={xtermSearch.query}
+          onQueryChange={xtermSearch.setQuery}
+          caseSensitive={xtermSearch.caseSensitive}
+          onToggleCaseSensitive={xtermSearch.toggleCaseSensitive}
+          useRegex={xtermSearch.useRegex}
+          onToggleUseRegex={xtermSearch.toggleUseRegex}
+          matchCount={xtermSearch.matchCount}
+          currentIndex={xtermSearch.currentIndex}
+          truncated={xtermSearch.truncated}
+          regexError={xtermSearch.regexError}
+          focusTrigger={xtermSearch.focusTrigger}
+          onPrev={xtermSearch.goPrev}
+          onNext={xtermSearch.goNext}
+          onClose={xtermSearch.closeSearch}
+        />
         <div ref={hostRef} className="w-full h-full overflow-hidden" />
       </div>
       {contextMenu && (

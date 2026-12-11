@@ -5,6 +5,7 @@ import {
   CloudRemoteMetadata,
   CloudSyncConfig,
   CloudSyncHistoryEntry,
+  CloudSyncProviderProfile,
   CloudSyncScope,
   CloudSyncTestResult,
   HubRegistrySource,
@@ -97,13 +98,32 @@ export function getOrCreateDeviceId(): string {
   }
 }
 
-export function getDefaultCloudSyncConfig(): CloudSyncConfig {
+const ALL_CLOUD_BACKENDS: CloudBackendType[] = [
+  'webdav',
+  's3',
+  'git',
+  'github_gist',
+  'dropbox',
+  'onedrive',
+  'google_drive',
+  'http_json',
+];
+
+function isValidCloudBackendType(val: unknown): val is CloudBackendType {
+  return typeof val === 'string' && (ALL_CLOUD_BACKENDS as string[]).includes(val);
+}
+
+export function getDefaultProviderProfile(backend: CloudBackendType): CloudSyncProviderProfile {
+  const defaultAuthType: CloudSyncProviderProfile['authType'] =
+    backend === 'webdav'
+      ? 'basic'
+      : backend === 's3' || backend === 'http_json'
+      ? 'none'
+      : 'bearer';
   return {
-    enabled: false,
-    backendType: 'webdav',
     endpoint: '',
     namespace: 'default',
-    authType: 'basic',
+    authType: defaultAuthType,
     username: '',
     password: '',
     token: '',
@@ -116,6 +136,114 @@ export function getDefaultCloudSyncConfig(): CloudSyncConfig {
     gitBranch: 'main',
     gistId: '',
     customHeadersText: '',
+    lastSyncedAt: undefined,
+    lastRemoteEtag: undefined,
+    lastSyncedRevision: undefined,
+    lastSyncDirection: undefined,
+  };
+}
+
+function extractProviderProfile(
+  src: Partial<CloudSyncProviderProfile>,
+  backend: CloudBackendType
+): CloudSyncProviderProfile {
+  const base = getDefaultProviderProfile(backend);
+  return {
+    endpoint: typeof src.endpoint === 'string' ? src.endpoint : base.endpoint,
+    namespace: typeof src.namespace === 'string' ? src.namespace : base.namespace,
+    authType:
+      src.authType === 'none' || src.authType === 'basic' || src.authType === 'bearer'
+        ? src.authType
+        : base.authType,
+    username: typeof src.username === 'string' ? src.username : base.username,
+    password: typeof src.password === 'string' ? src.password : base.password,
+    token: typeof src.token === 'string' ? src.token : base.token,
+    s3Bucket: typeof src.s3Bucket === 'string' ? src.s3Bucket : base.s3Bucket,
+    s3Region: typeof src.s3Region === 'string' ? src.s3Region : base.s3Region,
+    s3AccessKeyId: typeof src.s3AccessKeyId === 'string' ? src.s3AccessKeyId : base.s3AccessKeyId,
+    s3SecretAccessKey:
+      typeof src.s3SecretAccessKey === 'string' ? src.s3SecretAccessKey : base.s3SecretAccessKey,
+    s3SessionToken:
+      typeof src.s3SessionToken === 'string' ? src.s3SessionToken : base.s3SessionToken,
+    gitRepository: typeof src.gitRepository === 'string' ? src.gitRepository : base.gitRepository,
+    gitBranch: typeof src.gitBranch === 'string' ? src.gitBranch : base.gitBranch,
+    gistId: typeof src.gistId === 'string' ? src.gistId : base.gistId,
+    customHeadersText:
+      typeof src.customHeadersText === 'string' ? src.customHeadersText : base.customHeadersText,
+    lastSyncedAt: typeof src.lastSyncedAt === 'number' ? src.lastSyncedAt : undefined,
+    lastRemoteEtag: typeof src.lastRemoteEtag === 'string' ? src.lastRemoteEtag : undefined,
+    lastSyncedRevision:
+      typeof src.lastSyncedRevision === 'string' ? src.lastSyncedRevision : undefined,
+    lastSyncDirection:
+      src.lastSyncDirection === 'push' ||
+      src.lastSyncDirection === 'pull' ||
+      src.lastSyncDirection === 'merge' ||
+      src.lastSyncDirection === 'noop'
+        ? src.lastSyncDirection
+        : undefined,
+  };
+}
+
+function decryptProviderProfile(
+  raw: Partial<CloudSyncProviderProfile>,
+  backend: CloudBackendType
+): CloudSyncProviderProfile {
+  const p = extractProviderProfile(raw, backend);
+  return {
+    ...p,
+    password: p.password ? decryptSecret(p.password) : '',
+    token: p.token ? decryptSecret(p.token) : '',
+    s3SecretAccessKey: p.s3SecretAccessKey ? decryptSecret(p.s3SecretAccessKey) : '',
+    s3SessionToken: p.s3SessionToken ? decryptSecret(p.s3SessionToken) : '',
+  };
+}
+
+function encryptProviderProfile(
+  profile: CloudSyncProviderProfile,
+  backend: CloudBackendType
+): CloudSyncProviderProfile {
+  const p = extractProviderProfile(profile, backend);
+  return {
+    ...p,
+    password: p.password ? encryptSecret(p.password) : '',
+    token: p.token ? encryptSecret(p.token) : '',
+    s3SecretAccessKey: p.s3SecretAccessKey ? encryptSecret(p.s3SecretAccessKey) : '',
+    s3SessionToken: p.s3SessionToken ? encryptSecret(p.s3SessionToken) : '',
+  };
+}
+
+/**
+ * Switches the active cloud backend while saving the outgoing provider's fields & sync cursor
+ * into `config.profiles[prevBackend]` and hydrating the incoming provider from its isolated profile.
+ */
+export function switchCloudSyncBackend(
+  config: CloudSyncConfig,
+  nextBackend: CloudBackendType
+): CloudSyncConfig {
+  if (config.backendType === nextBackend) return config;
+  const currentProfile = extractProviderProfile(config, config.backendType);
+  const nextProfiles: Partial<Record<CloudBackendType, CloudSyncProviderProfile>> = {
+    ...(config.profiles || {}),
+    [config.backendType]: currentProfile,
+  };
+  const targetProfile = nextProfiles[nextBackend]
+    ? extractProviderProfile(nextProfiles[nextBackend]!, nextBackend)
+    : getDefaultProviderProfile(nextBackend);
+  nextProfiles[nextBackend] = targetProfile;
+  return {
+    ...config,
+    backendType: nextBackend,
+    ...targetProfile,
+    profiles: nextProfiles,
+  };
+}
+
+export function getDefaultCloudSyncConfig(): CloudSyncConfig {
+  const webdavProfile = getDefaultProviderProfile('webdav');
+  return {
+    enabled: false,
+    backendType: 'webdav',
+    ...webdavProfile,
     syncPassword: '',
     encryptSnapshot: true,
     autoSyncIntervalMinutes: 0,
@@ -132,6 +260,9 @@ export function getDefaultCloudSyncConfig(): CloudSyncConfig {
       hubSources: true,
     },
     deviceId: getOrCreateDeviceId(),
+    profiles: {
+      webdav: webdavProfile,
+    },
   };
 }
 
@@ -141,18 +272,45 @@ export function getCloudSyncConfig(): CloudSyncConfig {
     const raw = localStorage.getItem(STORAGE_KEY_CLOUD_SYNC);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw);
+    const activeBackend: CloudBackendType = isValidCloudBackendType(parsed?.backendType)
+      ? parsed.backendType
+      : defaults.backendType;
+
+    const decryptedProfiles: Partial<Record<CloudBackendType, CloudSyncProviderProfile>> = {};
+    if (parsed?.profiles && typeof parsed.profiles === 'object' && !Array.isArray(parsed.profiles)) {
+      for (const [k, v] of Object.entries(parsed.profiles)) {
+        if (isValidCloudBackendType(k) && v && typeof v === 'object') {
+          decryptedProfiles[k] = decryptProviderProfile(
+            v as Partial<CloudSyncProviderProfile>,
+            k
+          );
+        }
+      }
+    }
+
+    // Legacy flat migration or hydration of active backend
+    const activeProfile =
+      decryptedProfiles[activeBackend] ||
+      decryptProviderProfile(parsed as Partial<CloudSyncProviderProfile>, activeBackend);
+    decryptedProfiles[activeBackend] = activeProfile;
+
     return {
       ...defaults,
-      ...parsed,
-      scope: { ...defaults.scope, ...(parsed.scope || {}) },
-      password: parsed.password ? decryptSecret(parsed.password) : '',
-      token: parsed.token ? decryptSecret(parsed.token) : '',
-      s3SecretAccessKey: parsed.s3SecretAccessKey
-        ? decryptSecret(parsed.s3SecretAccessKey)
-        : '',
-      s3SessionToken: parsed.s3SessionToken ? decryptSecret(parsed.s3SessionToken) : '',
+      enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : defaults.enabled,
+      backendType: activeBackend,
+      ...activeProfile,
       syncPassword: parsed.syncPassword ? decryptSecret(parsed.syncPassword) : '',
+      encryptSnapshot:
+        typeof parsed.encryptSnapshot === 'boolean'
+          ? parsed.encryptSnapshot
+          : defaults.encryptSnapshot,
+      autoSyncIntervalMinutes:
+        typeof parsed.autoSyncIntervalMinutes === 'number'
+          ? parsed.autoSyncIntervalMinutes
+          : defaults.autoSyncIntervalMinutes,
+      scope: { ...defaults.scope, ...(parsed.scope || {}) },
       deviceId: parsed.deviceId || defaults.deviceId,
+      profiles: decryptedProfiles,
     };
   } catch {
     return defaults;
@@ -161,15 +319,23 @@ export function getCloudSyncConfig(): CloudSyncConfig {
 
 export function saveCloudSyncConfig(config: CloudSyncConfig): void {
   try {
-    const secured = {
+    const activeProfile = extractProviderProfile(config, config.backendType);
+    const mergedProfiles: Partial<Record<CloudBackendType, CloudSyncProviderProfile>> = {
+      ...(config.profiles || {}),
+      [config.backendType]: activeProfile,
+    };
+    const encryptedProfiles: Partial<Record<CloudBackendType, CloudSyncProviderProfile>> = {};
+    for (const [k, v] of Object.entries(mergedProfiles)) {
+      if (isValidCloudBackendType(k) && v) {
+        encryptedProfiles[k] = encryptProviderProfile(v, k);
+      }
+    }
+    const encryptedActive = encryptedProfiles[config.backendType]!;
+    const secured: CloudSyncConfig = {
       ...config,
-      password: config.password ? encryptSecret(config.password) : '',
-      token: config.token ? encryptSecret(config.token) : '',
-      s3SecretAccessKey: config.s3SecretAccessKey
-        ? encryptSecret(config.s3SecretAccessKey)
-        : '',
-      s3SessionToken: config.s3SessionToken ? encryptSecret(config.s3SessionToken) : '',
+      ...encryptedActive,
       syncPassword: config.syncPassword ? encryptSecret(config.syncPassword) : '',
+      profiles: encryptedProfiles,
     };
     localStorage.setItem(STORAGE_KEY_CLOUD_SYNC, JSON.stringify(secured));
   } catch (err) {
@@ -218,23 +384,39 @@ function parseCustomHeaders(text: string): Record<string, string> {
 }
 
 export function toBackendPayloadConfig(config: CloudSyncConfig) {
+  const b = config.backendType;
+  const usesEndpoint = b === 'webdav' || b === 's3' || b === 'git' || b === 'http_json';
+  const usesBasicOrBearer = b === 'webdav' || b === 'http_json';
+  const usesToken =
+    b === 'git' ||
+    b === 'github_gist' ||
+    b === 'dropbox' ||
+    b === 'onedrive' ||
+    b === 'google_drive' ||
+    (usesBasicOrBearer && config.authType === 'bearer');
+  const usesBasicCreds = usesBasicOrBearer && config.authType === 'basic';
+  const usesS3 = b === 's3';
+  const usesGit = b === 'git';
+  const usesGist = b === 'github_gist';
+  const usesCustomHeaders = b === 'webdav' || b === 'http_json';
+
   return {
-    backendType: config.backendType,
-    endpoint: config.endpoint.trim(),
+    backendType: b,
+    endpoint: usesEndpoint ? config.endpoint.trim() : '',
     namespace: config.namespace.trim() || 'default',
-    authType: config.authType,
-    username: config.username.trim(),
-    password: config.password,
-    token: config.token.trim(),
-    s3Bucket: config.s3Bucket.trim(),
-    s3Region: config.s3Region.trim() || 'us-east-1',
-    s3AccessKeyId: config.s3AccessKeyId.trim(),
-    s3SecretAccessKey: config.s3SecretAccessKey.trim(),
-    s3SessionToken: config.s3SessionToken.trim(),
-    gitRepository: config.gitRepository.trim(),
-    gitBranch: config.gitBranch.trim() || 'main',
-    gistId: config.gistId.trim(),
-    customHeaders: parseCustomHeaders(config.customHeadersText),
+    authType: usesBasicOrBearer ? config.authType : usesToken ? 'bearer' : 'none',
+    username: usesBasicCreds ? config.username.trim() : '',
+    password: usesBasicCreds ? config.password : '',
+    token: usesToken ? config.token.trim() : '',
+    s3Bucket: usesS3 ? config.s3Bucket.trim() : '',
+    s3Region: usesS3 ? config.s3Region.trim() || 'us-east-1' : '',
+    s3AccessKeyId: usesS3 ? config.s3AccessKeyId.trim() : '',
+    s3SecretAccessKey: usesS3 ? config.s3SecretAccessKey.trim() : '',
+    s3SessionToken: usesS3 ? config.s3SessionToken.trim() : '',
+    gitRepository: usesGit ? config.gitRepository.trim() : '',
+    gitBranch: usesGit ? config.gitBranch.trim() || 'main' : '',
+    gistId: usesGist ? config.gistId.trim() : '',
+    customHeaders: usesCustomHeaders ? parseCustomHeaders(config.customHeadersText) : {},
   };
 }
 

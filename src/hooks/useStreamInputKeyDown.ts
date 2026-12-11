@@ -710,8 +710,15 @@ export function useStreamInputKeyDown(
         extendSelectionToEnd(scrollContainerRef.current, e.ctrlKey);
         return;
       }
-    } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'i' || e.key === 'I')) {
+    } else if (
+      e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      (e.key === 'i' || e.key === 'I' || e.code === 'KeyI')
+    ) {
       e.preventDefault();
+      e.stopPropagation();
       onToggleAgent?.();
     }
   };

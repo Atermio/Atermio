@@ -242,9 +242,57 @@ struct Active {
     last_wake_at: u64,
     saw_data: bool,
     echo_done: bool,
+    echo_matched: usize,
+    echo_pending: Vec<String>,
     lines: Vec<String>,
     truncated: bool,
     pages: u32,
+}
+
+/// Strips an optional leading switch prompt (`<SW>`, `[SW-view]`, `Switch(config)#`, `Router>`)
+/// from a trimmed command echo line.
+fn strip_echo_prompt_prefix(trimmed: &str) -> &str {
+    if trimmed.starts_with('<') {
+        if let Some(i) = trimmed.find('>') {
+            let inner = &trimmed[1..i];
+            if !inner.is_empty() && !inner.contains(' ') {
+                return trimmed[i + 1..].trim();
+            }
+        }
+    } else if trimmed.starts_with('[') {
+        if let Some(i) = trimmed.find(']') {
+            let inner = &trimmed[1..i];
+            if !inner.is_empty() && !inner.contains(' ') {
+                return trimmed[i + 1..].trim();
+            }
+        }
+    } else {
+        for delim in ['#', '>'] {
+            if let Some(i) = trimmed.find(delim) {
+                let prefix = &trimmed[..i];
+                if !prefix.is_empty() && !prefix.contains(' ') {
+                    return trimmed[i + 1..].trim();
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+/// Consumes `chunk` as a prefix of `remaining`, tolerating wrap-boundary ASCII whitespace.
+fn consume_echo_chunk(remaining: &str, chunk: &str) -> Option<usize> {
+    if chunk.is_empty() || remaining.is_empty() {
+        return None;
+    }
+    if remaining.starts_with(chunk) {
+        return Some(chunk.len());
+    }
+    let rem_trimmed = remaining.trim_start();
+    let ws = remaining.len() - rem_trimmed.len();
+    if ws > 0 && rem_trimmed.starts_with(chunk) {
+        return Some(ws + chunk.len());
+    }
+    None
 }
 
 /// Detects unsolicited console syslog / trap lines emitted asynchronously by Cisco IOS, Ruijie RGOS,
@@ -557,6 +605,8 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
                 last_wake_at: 0,
                 saw_data: false,
                 echo_done: false,
+                echo_matched: 0,
+                echo_pending: Vec::new(),
                 lines: Vec::new(),
                 truncated: false,
                 pages: 0,
@@ -566,7 +616,20 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
     }
 
     fn finish_active(&mut self, outcome: Outcome) -> Flow {
-        let Some(a) = self.active.take() else { return Ok(()) };
+        let Some(mut a) = self.active.take() else { return Ok(()) };
+        if !a.echo_pending.is_empty() {
+            let pending = std::mem::take(&mut a.echo_pending);
+            for l in &pending {
+                if a.lines.len() < self.cfg.max_capture_lines {
+                    a.lines.push(l.clone());
+                } else {
+                    a.truncated = true;
+                }
+            }
+            if !a.internal {
+                self.emit(Event::Output(pending))?;
+            }
+        }
         let end_prompt = self.last_state.as_ref().and_then(|s| s.prompt()).map(str::to_string);
         if a.internal {
             let head: Vec<_> = a.lines.iter().take(3).cloned().collect();
@@ -629,10 +692,60 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
         if let Some(a) = self.active.as_mut() {
             if matches!(a.step, Step::Waiting | Step::Awaiting) {
                 if !a.echo_done {
-                    a.echo_done = true;
-                    // the device echoes "<prompt><line>": not part of the output
-                    if lines[0].trim_end().ends_with(a.line.trim()) {
-                        lines.remove(0);
+                    let cmd = a.line.trim().to_string();
+                    if cmd.is_empty() {
+                        a.echo_done = true;
+                    } else {
+                        let mut emitted: Vec<String> = Vec::with_capacity(lines.len());
+                        for l in lines {
+                            if a.echo_done {
+                                emitted.push(l);
+                                continue;
+                            }
+                            let trimmed = l.trim();
+                            if a.echo_matched == 0 {
+                                let body = strip_echo_prompt_prefix(trimmed);
+                                let single_match = l.trim_end().ends_with(&cmd)
+                                    || body == cmd
+                                    || body
+                                        .strip_prefix('$')
+                                        .is_some_and(|t| t.trim_end().len() >= 12 && cmd.ends_with(t.trim_end()));
+                                if single_match {
+                                    a.echo_done = true;
+                                    continue;
+                                }
+                                if let Some(consumed) = consume_echo_chunk(&cmd, body) {
+                                    if consumed < cmd.len() {
+                                        a.echo_matched = consumed;
+                                        a.echo_pending.push(l);
+                                        continue;
+                                    }
+                                    a.echo_done = true;
+                                    continue;
+                                }
+                                a.echo_done = true;
+                                emitted.push(l);
+                            } else {
+                                let remaining = &cmd[a.echo_matched..];
+                                if let Some(consumed) = consume_echo_chunk(remaining, trimmed) {
+                                    a.echo_matched += consumed;
+                                    if cmd[a.echo_matched..].trim().is_empty() {
+                                        a.echo_pending.clear();
+                                        a.echo_done = true;
+                                        continue;
+                                    }
+                                    if a.echo_pending.len() < 11 {
+                                        a.echo_pending.push(l);
+                                        continue;
+                                    }
+                                }
+                                emitted.append(&mut a.echo_pending);
+                                a.echo_matched = 0;
+                                a.echo_done = true;
+                                emitted.push(l);
+                            }
+                        }
+                        lines = emitted;
                     }
                 }
                 for l in &lines {
@@ -877,11 +990,12 @@ impl<T: Transport, C: CommandSource, E: EventSink> DeviceSession<T, C, E> {
     async fn eval_waiting(&mut self, st: ScreenState) -> Flow {
         let now = self.t.now_ms();
         // A bare prompt only means "done" after the device reacted: data arrived since the
-        // send AND the command's echo line was committed. Otherwise the prompt on screen is
+        // send AND the command's echo line was committed (or a tentative echo prefix was buffered
+        // and the device already returned to its prompt). Otherwise the prompt on screen is
         // the OLD one (slow device, stray BEL, keepalive).
         let (id, auto_page, reacted) = {
             let a = self.active.as_ref().expect("active");
-            (a.id, a.opts.auto_page, a.saw_data && a.echo_done)
+            (a.id, a.opts.auto_page, a.saw_data && (a.echo_done || !a.echo_pending.is_empty()))
         };
         match st {
             ScreenState::Pager if auto_page => {

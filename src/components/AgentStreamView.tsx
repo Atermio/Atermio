@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMe
 import { Paperclip, AlertCircle, ShieldCheck, Lock, X } from 'lucide-react';
 import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, RemoteSessionPayload, TotpEntrySummary } from '../types';
 import { TerminalContextMenu } from './TerminalContextMenu';
+import { TerminalSearchBar } from './TerminalSearchBar';
 import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
 import {
   suggestCommandFix,
@@ -36,10 +37,15 @@ import { setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills
 import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
 import { useI18n, type I18nKey } from '../utils/i18n';
-import { buildSshProxyPayload } from '../utils/sshProxy';
+import { buildJumpHostAuthPayload, buildSshProxyPayload } from '../utils/sshProxy';
 import { fetchVaultStatus, listTotpEntries, generateSingleTotpCode } from '../utils/vault';
 import { openTerminalExternalUrl } from '../utils/xtermLinks';
 import { formatAiPlanLog, formatAiReviewLog } from '../utils/aiLogFormatter';
+import {
+  resolveTerminalContextBudget,
+  truncateBlockOutput,
+  truncateTerminalContextTail,
+} from '../utils/aiContextBudget';
 import {
   utf8ToBase64,
   cleanSubshellVtLines,
@@ -71,6 +77,7 @@ import { useTerminalMetrics } from '../hooks/useTerminalMetrics';
 import { useStreamAutocomplete } from '../hooks/useStreamAutocomplete';
 import { useSwitchPager } from '../hooks/useSwitchPager';
 import { useBlockDisplayState } from '../hooks/useBlockDisplayState';
+import { useStreamBlockSearch } from '../hooks/useStreamBlockSearch';
 import { useCopilotMirrorListener } from '../hooks/useCopilotMirrorListener';
 import { useSessionLivelinessMonitor } from '../hooks/useSessionLivelinessMonitor';
 import { useDeviceEventListeners } from '../hooks/useDeviceEventListeners';
@@ -1966,6 +1973,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       ssh_algorithms: session.sshAlgorithms || 'legacy',
       encoding: session.encoding || null,
       proxy_command: session.proxyCommand || null,
+      ...buildJumpHostAuthPayload(session),
       ...buildSshProxyPayload(session),
       remote_command: session.remoteCommand || null,
       managed_key_id: session.managedKeyId || null,
@@ -2249,7 +2257,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         encoding: session.encoding || null,
         device_type: isSwitch ? 'switch' : null,
         proxy_command: session.proxyCommand || null,
-        ...buildSshProxyPayload(session),
+        ...buildJumpHostAuthPayload(session),
+      ...buildSshProxyPayload(session),
         remote_command: session.remoteCommand || null,
         managed_key_id: session.managedKeyId || null,
         totp_entry_id: session.totpEntryId || null,
@@ -2689,7 +2698,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         encoding: session.encoding || null,
         device_type: isSwitch ? 'switch' : null,
         proxy_command: session.proxyCommand || null,
-        ...buildSshProxyPayload(session),
+        ...buildJumpHostAuthPayload(session),
+      ...buildSshProxyPayload(session),
         remote_command: session.remoteCommand || null,
         managed_key_id: session.managedKeyId || null,
         totp_entry_id: session.totpEntryId || null,
@@ -3051,6 +3061,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   // Assemble comprehensive recent terminal context (device prompt, CWD, recent commands & output errors) for LLM
   const buildTerminalContextForAi = useCallback((): string => {
+    const budget = resolveTerminalContextBudget(aiConfig);
     const parts: string[] = [];
 
     const effectivePrompt = activeSubshellRef.current?.prompt || remoteHostname;
@@ -3075,11 +3086,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       } catch (nonFatalErr) { reportNonFatalError('AgentStreamView', nonFatalErr); }
     }
 
-    // Collect recent command history and outputs (last 16 interactions)
+    // Collect recent command history and outputs according to configured AI context budget
     const recentHistory: string[] = [];
     const relevantBlocks = blocks
       .filter((b) => b.type === 'command_output' || b.type === 'user_prompt')
-      .slice(-16);
+      .slice(-budget.maxBlocks);
 
     let pendingPrompt = '';
     let pendingPrefix = '';
@@ -3092,10 +3103,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       } else if (b.type === 'command_output') {
         const cmd = b.data.command || pendingPrompt;
         const rawOut = (b.data.output || '').trim();
-        const maxLen = 1200;
-        const displayOut = rawOut.length > maxLen
-          ? `${rawOut.slice(0, 600)}\n...[output truncated]...\n${rawOut.slice(-500)}`
-          : rawOut;
+        const displayOut = truncateBlockOutput(rawOut, budget.maxCharsPerBlock);
         if (cmd || displayOut) {
           recentHistory.push(`${pendingPrefix || '$'} ${cmd}\n${displayOut || '(no output)'}`);
         }
@@ -3108,8 +3116,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       parts.push(`[${t('ai_ctx_recent')}]:\n${recentHistory.join('\n\n')}`);
     }
 
-    return parts.join('\n\n');
-  }, [remoteHostname, currentCwd, blocks, replSession, t]);
+    return truncateTerminalContextTail(parts.join('\n\n'), budget.totalMaxChars);
+  }, [aiConfig, remoteHostname, currentCwd, blocks, replSession, t]);
 
   // Publish live terminal context snapshot for the AI Copilot Drawer & multi-pane diffing (debounced to avoid 60fps parent re-renders)
   useEffect(() => {
@@ -3215,6 +3223,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       );
 
+      const reviewBudget = resolveTerminalContextBudget(aiConfig);
       const rawRev: ExecutionReview = await invoke('review_command_execution', {
         requestId: reviewReqId,
         goal: goalToSend,
@@ -3228,6 +3237,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         environment: getEnvironmentDescription(),
         language: lang,
         dialect: dialect || replSessionRef.current?.dialect || null,
+        maxOutputLines: reviewBudget.reviewMaxLines,
       });
 
       if (reviewToken !== aiOperationTokenRef.current) return;
@@ -3368,6 +3378,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       ssh_algorithms: session.sshAlgorithms || 'legacy',
       encoding: session.encoding || null,
       proxy_command: session.proxyCommand || null,
+      ...buildJumpHostAuthPayload(session),
       ...buildSshProxyPayload(session),
       remote_command: session.remoteCommand || null,
       managed_key_id: session.managedKeyId || null,
@@ -3567,6 +3578,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       ssh_algorithms: session.sshAlgorithms || 'legacy',
       encoding: session.encoding || null,
       proxy_command: session.proxyCommand || null,
+      ...buildJumpHostAuthPayload(session),
       ...buildSshProxyPayload(session),
       remote_command: session.remoteCommand || null,
       managed_key_id: session.managedKeyId || null,
@@ -5548,7 +5560,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
                 key_path: session.keyPath || null,
                 jump_host: session.jumpHost || null,
                 proxy_command: session.proxyCommand || null,
-                ...buildSshProxyPayload(session),
+                ...buildJumpHostAuthPayload(session),
+      ...buildSshProxyPayload(session),
                 remote_command: session.remoteCommand || null,
                 serial_port: session.serialPort || null,
                 baud_rate: session.baudRate || null,
@@ -6174,6 +6187,22 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     syncLastScrollTop,
   });
 
+  const handleReturnFocusFromSearch = useCallback(() => {
+    scheduleInputFocus(10, true);
+  }, [scheduleInputFocus]);
+
+  const streamSearch = useStreamBlockSearch({
+    blocks,
+    isActive: isActive && !unifiedAltScreen.active && !activeInteractiveSession,
+    showAiProcess,
+    visibleStartIdx: visibleBlockWindow.startIdx,
+    collapsedOutputBlocks,
+    expandVisibleBlocks,
+    onExpandCollapsedBlock: toggleBlockCollapse,
+    scrollContainerRef,
+    onReturnFocus: handleReturnFocusFromSearch,
+  });
+
   const handleFillCardCommand = useCallback((cmd: string) => {
     setInput(cmd);
     setTimeout(() => {
@@ -6533,6 +6562,27 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           <span>{attachmentNotice}</span>
         </div>
       )}
+      {/* Built-in Smart/Modern Block Stream search bar (Ctrl+F / F3 / Shift+F3) */}
+      {!activeInteractiveSession && !unifiedAltScreen.active && (
+        <TerminalSearchBar
+          isOpen={streamSearch.isOpen}
+          query={streamSearch.query}
+          onQueryChange={streamSearch.setQuery}
+          caseSensitive={streamSearch.caseSensitive}
+          onToggleCaseSensitive={streamSearch.toggleCaseSensitive}
+          useRegex={streamSearch.useRegex}
+          onToggleUseRegex={streamSearch.toggleUseRegex}
+          matchCount={streamSearch.matchCount}
+          currentIndex={streamSearch.currentIndex}
+          truncated={streamSearch.truncated}
+          regexError={streamSearch.regexError}
+          focusTrigger={streamSearch.focusTrigger}
+          onPrev={streamSearch.goPrev}
+          onNext={streamSearch.goNext}
+          onClose={streamSearch.closeSearch}
+        />
+      )}
+
       {/* Terminal main scroll viewport */}
       <div
         ref={scrollContainerRef}
@@ -6592,6 +6642,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           onFocusInputWithCursor={() => {
             scheduleInputFocus(10, true);
           }}
+          searchHighlight={streamSearch.highlight}
         />
         {/* Display thinking badge, real-time AI tool trace, streaming plan & review previews */}
         <AiThinkingPreview

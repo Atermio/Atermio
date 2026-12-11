@@ -44,6 +44,16 @@ pub struct RemoteSessionConfig {
     pub password: Option<String>,
     pub key_path: Option<String>,
     pub jump_host: Option<String>,
+    #[serde(default)]
+    pub jump_host_auth_type: Option<String>,
+    #[serde(default)]
+    pub jump_host_password: Option<String>,
+    #[serde(default)]
+    pub jump_host_key_path: Option<String>,
+    #[serde(default)]
+    pub jump_host_totp_entry_id: Option<String>,
+    #[serde(default)]
+    pub jump_host_one_time_otp: Option<String>,
     pub serial_port: Option<String>,
     pub baud_rate: Option<u32>,
     pub data_bits: Option<u8>,
@@ -516,11 +526,21 @@ fn spawn_ssh_child_process(
     for arg in get_ssh_host_key_args() {
         cmd.arg(arg);
     }
+    let has_jump_or_proxy = endpoint.effective_jump_host.is_some()
+        || sess
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"));
     cmd.args([
         "-o",
         "LogLevel=ERROR",
         "-o",
-        "ConnectTimeout=5",
+        if has_jump_or_proxy {
+            "ConnectTimeout=30"
+        } else {
+            "ConnectTimeout=5"
+        },
         "-o",
         "ServerAliveInterval=15",
         "-o",
@@ -552,7 +572,10 @@ fn spawn_ssh_child_process(
         cmd.arg(arg);
     }
 
-    if key_path.is_none() || key_path.map(|k| k.is_empty()).unwrap_or(true) {
+    // Only suppress pubkey auth when NOT using ProxyJump, so key-based jump hosts still work
+    if endpoint.effective_jump_host.is_none()
+        && (key_path.is_none() || key_path.map(|k| k.is_empty()).unwrap_or(true))
+    {
         if password.is_some() {
             cmd.args(&[
                 "-o",
@@ -566,17 +589,12 @@ fn spawn_ssh_child_process(
     for extra in &endpoint.extra_ssh_args {
         cmd.arg(extra);
     }
-    if let Some(jump) = endpoint.effective_jump_host.as_deref() {
-        cmd.args(["-J", jump]);
-    } else if !endpoint.uses_proxy_bridge {
-        if let Some(pc) = sess
-            .proxy_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
-        {
-            cmd.args(["-o", &format!("ProxyCommand={}", pc)]);
-        }
+    for pj_arg in build_proxy_jump_or_command_args(
+        sess,
+        endpoint.effective_jump_host.as_deref(),
+        endpoint.uses_proxy_bridge,
+    ) {
+        cmd.arg(pj_arg);
     }
 
     if let Some(key) = key_path {
@@ -617,22 +635,28 @@ fn spawn_ssh_child_process(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(pass) = password.filter(|p| !p.is_empty()) {
-        if let Some((script_path, auth_dir)) =
-            create_ssh_askpass_dir_with_otp(pass, otp_code, "shell")
-        {
-            cmd.env("SSH_ASKPASS", &script_path);
-            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
-            cmd.env("SSH_ASKPASS_REQUIRE", "force");
-            if resolved_x11_display.is_none() {
-                cmd.env("DISPLAY", "1");
-            }
-            temp_askpass_file = Some(auth_dir);
-        }
-    } else if otp_code.is_some() {
-        if let Some((script_path, auth_dir)) =
-            create_ssh_askpass_dir_with_otp("", otp_code, "shell_otp")
-        {
+    let jump_pass = sess
+        .jump_host_password
+        .as_deref()
+        .filter(|p| !p.is_empty());
+    let jump_otp = sess
+        .jump_host_one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jump_cfg = endpoint.effective_jump_host.as_deref().map(|jh| AskpassJumpConfig {
+        host: jh,
+        password: jump_pass,
+        otp: jump_otp,
+    });
+    let target_pass = password.filter(|p| !p.is_empty());
+    if target_pass.is_some() || otp_code.is_some() || jump_pass.is_some() || jump_otp.is_some() {
+        if let Some((script_path, auth_dir)) = create_ssh_askpass_dir_with_jump(
+            target_pass.unwrap_or(""),
+            otp_code,
+            jump_cfg,
+            "shell",
+        ) {
             cmd.env("SSH_ASKPASS", &script_path);
             cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -1100,31 +1124,69 @@ fn spawn_persistent_ssh_shell(
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
         let mut just_flushed_prompt = false;
+        let mut cr_consumed_line = false;
+        let mut suppress_next_blank_lf = false;
         while let Ok(1) = reader.read(&mut byte) {
             let b = byte[0];
+            if b == 0x00 {
+                // Ignore NUL padding bytes frequently emitted after CR on switch SSH/Telnet streams
+                continue;
+            }
             if just_flushed_prompt {
                 just_flushed_prompt = false;
                 if b == b' ' {
                     continue;
                 }
             }
-            if b == b'\n' || b == b'\r' {
+            if b == b'\r' {
                 if !buf.is_empty() {
                     let l = crate::pty::decode_bytes_with_encoding(&buf, phase2_encoding.as_deref());
                     buf.clear();
                     // H3C/Huawei/Cisco switches erase `---- More ----` with `\r                \r`
                     // (or backspace-space-backspace runs). Never emit pure-erasure CR chunks as blank lines.
-                    if b == b'\r' && apply_backspaces(&l).trim().is_empty() {
+                    if apply_backspaces(&l).trim().is_empty() {
+                        cr_consumed_line = true;
+                        suppress_next_blank_lf = true;
                         continue;
                     }
+                    cr_consumed_line = true;
+                    suppress_next_blank_lf = false;
                     if sw_tx_out.send(l).is_err() {
                         break;
                     }
                 }
+                // Empty `buf` on CR: keep `cr_consumed_line` intact so `\r\r\n` does not duplicate
+                // while `\r\n\r\n` lets the second `\n` emit a genuine blank line.
+            } else if b == b'\n' {
+                if !buf.is_empty() {
+                    let l = crate::pty::decode_bytes_with_encoding(&buf, phase2_encoding.as_deref());
+                    buf.clear();
+                    cr_consumed_line = false;
+                    suppress_next_blank_lf = false;
+                    if sw_tx_out.send(l).is_err() {
+                        break;
+                    }
+                } else if cr_consumed_line {
+                    // Closes the preceding `\r\n` or `\r\r\n` line ending
+                    cr_consumed_line = false;
+                } else if suppress_next_blank_lf {
+                    // Suppress trailing newline right after an inline-flushed prompt or pager erase
+                    suppress_next_blank_lf = false;
+                } else {
+                    // Genuine blank line (e.g. between H3C `dis acl all` sections)
+                    if sw_tx_out.send(String::new()).is_err() {
+                        break;
+                    }
+                }
             } else {
+                cr_consumed_line = false;
+                suppress_next_blank_lf = false;
                 buf.push(b);
                 let curr_str = crate::pty::decode_bytes_with_encoding(&buf, phase2_encoding.as_deref());
-                let trimmed = curr_str.trim();
+                // Strip ANSI escapes / backspaces before checking prompt/pager boundaries so
+                // leading escape codes before `<SZNS_10D#25F_7506E_Core>` never split mid-prompt at `#`.
+                let clean_curr = apply_backspaces(&curr_str);
+                let trimmed = clean_curr.trim();
                 let is_pager = b == b'-' && (trimmed == "---- More ----" || trimmed == "--More--" || (trimmed.starts_with("---- More") && trimmed.ends_with("----")));
                 let is_prompt = (b == b'>' || b == b']' || b == b'#') && is_telnet_prompt(trimmed);
                 let is_delimiter = b == b':' || b == b')' || b == b']' || b == b'?';
@@ -1134,6 +1196,7 @@ fn spawn_persistent_ssh_shell(
                     let l = curr_str;
                     buf.clear();
                     just_flushed_prompt = is_interactive;
+                    suppress_next_blank_lf = true;
                     if sw_tx_out.send(l).is_err() {
                         break;
                     }
@@ -1649,6 +1712,7 @@ where
             let max_idle = Duration::from_secs(60);
             let mut has_seen_command_echo = false;
             let mut has_seen_any_output = false;
+            let mut echo_tracker = SwitchEchoTracker::new(trimmed_cmd);
             let mut auto_page = auto_page_default;
             let mut after_pager_erase = false;
             let mut disconnected_eof = false;
@@ -1743,6 +1807,18 @@ where
 
                         // Paging for switch
                         if trimmed == "---- More ----" || trimmed == "--More--" || (trimmed.starts_with("---- More") && trimmed.ends_with("----")) {
+                            if echo_tracker.has_pending() {
+                                for pending in echo_tracker.flush_pending() {
+                                    let pf = clean_telnet_pager_markers(&pending);
+                                    if !has_seen_any_output && pf.trim().is_empty() {
+                                        continue;
+                                    }
+                                    has_seen_any_output = true;
+                                    full_output.push_str(&pending);
+                                    full_output.push('\n');
+                                    on_chunk(&pf);
+                                }
+                            }
                             after_pager_erase = true;
                             if auto_page {
                                 let _ = shell.stdin.write_all(b" ").and_then(|_| shell.stdin.flush());
@@ -1753,12 +1829,32 @@ where
                             }
                         }
 
-                        // Filter out command echo (including switches that strip/alter non-ASCII CJK characters)
-                        let is_echo = !has_seen_any_output && is_switch_command_echo(trimmed, trimmed_cmd);
-                        if is_echo {
-                            has_seen_command_echo = true;
-                            deferred_same_prompt = None;
-                            continue;
+                        // Filter out command echo (single-line, 80-col wrapped across multiple lines,
+                        // Cisco '$' scrolled, or CJK-stripped echo)
+                        if !has_seen_any_output && !echo_tracker.is_done() {
+                            match echo_tracker.feed(&clean_line) {
+                                EchoFeedResult::ConsumedSingle | EchoFeedResult::ConsumedWrapped => {
+                                    has_seen_command_echo = true;
+                                    deferred_same_prompt = None;
+                                    continue;
+                                }
+                                EchoFeedResult::Buffered => {
+                                    deferred_same_prompt = None;
+                                    continue;
+                                }
+                                EchoFeedResult::NotEcho { flushed } => {
+                                    for pending in flushed {
+                                        let pf = clean_telnet_pager_markers(&pending);
+                                        if !has_seen_any_output && pf.trim().is_empty() {
+                                            continue;
+                                        }
+                                        has_seen_any_output = true;
+                                        full_output.push_str(&pending);
+                                        full_output.push('\n');
+                                        on_chunk(&pf);
+                                    }
+                                }
+                            }
                         }
 
                         // Check if command is finished by matching prompt
@@ -1786,7 +1882,6 @@ where
                         }
 
                         deferred_same_prompt = None;
-                        has_seen_any_output = true;
                         let line_final = clean_telnet_pager_markers(&clean_line);
                         let line_final_trim = line_final.trim();
                         if after_pager_erase {
@@ -1795,6 +1890,11 @@ where
                             }
                             after_pager_erase = false;
                         }
+                        if !has_seen_any_output && line_final_trim.is_empty() {
+                            // Ignore leading blank lines before real command output starts
+                            continue;
+                        }
+                        has_seen_any_output = true;
 
                         // If the previous line was an inline interactive prompt (`login:`, `Username:`, `[Y/N]:`)
                         // and the switch just echoed back the user's answer (e.g. `admin` or `y`),
@@ -1847,10 +1947,34 @@ where
                             }
                         }
                         if last_activity.elapsed() > max_idle {
+                            if echo_tracker.has_pending() {
+                                for pending in echo_tracker.flush_pending() {
+                                    let pf = clean_telnet_pager_markers(&pending);
+                                    if !has_seen_any_output && pf.trim().is_empty() {
+                                        continue;
+                                    }
+                                    has_seen_any_output = true;
+                                    full_output.push_str(&pending);
+                                    full_output.push('\n');
+                                    on_chunk(&pf);
+                                }
+                            }
                             break;
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        if echo_tracker.has_pending() {
+                            for pending in echo_tracker.flush_pending() {
+                                let pf = clean_telnet_pager_markers(&pending);
+                                if !has_seen_any_output && pf.trim().is_empty() {
+                                    continue;
+                                }
+                                has_seen_any_output = true;
+                                full_output.push_str(&pending);
+                                full_output.push('\n');
+                                on_chunk(&pf);
+                            }
+                        }
                         shell.alive = false;
                         disconnected_eof = true;
                         break;
@@ -2482,11 +2606,18 @@ pub fn run_ssh_switch_utility_command(
     let mut full_output = String::new();
     let mut has_seen_echo = false;
     let mut has_seen_output = false;
+    let mut echo_tracker = SwitchEchoTracker::new(&effective_cmd);
     let mut confirmed = false;
     let mut deferred_same_prompt: Option<String> = None;
 
     loop {
         if start_time.elapsed() > max_wait || last_activity.elapsed() > Duration::from_secs(8) {
+            if echo_tracker.has_pending() {
+                for pending in echo_tracker.flush_pending() {
+                    full_output.push_str(&pending);
+                    full_output.push('\n');
+                }
+            }
             break;
         }
         match shell.line_rx.recv_timeout(Duration::from_millis(40)) {
@@ -2499,6 +2630,13 @@ pub fn run_ssh_switch_utility_command(
                     || trimmed == "--More--"
                     || (trimmed.starts_with("---- More") && trimmed.ends_with("----"))
                 {
+                    if echo_tracker.has_pending() {
+                        for pending in echo_tracker.flush_pending() {
+                            has_seen_output = true;
+                            full_output.push_str(&pending);
+                            full_output.push('\n');
+                        }
+                    }
                     let _ = shell.stdin.write_all(b" ").and_then(|_| shell.stdin.flush());
                     continue;
                 }
@@ -2509,11 +2647,25 @@ pub fn run_ssh_switch_utility_command(
                     continue;
                 }
 
-                let is_echo = !has_seen_output && is_switch_command_echo(trimmed, &effective_cmd);
-                if is_echo {
-                    has_seen_echo = true;
-                    deferred_same_prompt = None;
-                    continue;
+                if !has_seen_output && !echo_tracker.is_done() {
+                    match echo_tracker.feed(&clean_line) {
+                        EchoFeedResult::ConsumedSingle | EchoFeedResult::ConsumedWrapped => {
+                            has_seen_echo = true;
+                            deferred_same_prompt = None;
+                            continue;
+                        }
+                        EchoFeedResult::Buffered => {
+                            deferred_same_prompt = None;
+                            continue;
+                        }
+                        EchoFeedResult::NotEcho { flushed } => {
+                            for pending in flushed {
+                                has_seen_output = true;
+                                full_output.push_str(&pending);
+                                full_output.push('\n');
+                            }
+                        }
+                    }
                 }
 
                 if is_telnet_prompt(trimmed) {
@@ -2933,14 +3085,27 @@ wait; unset KEY"#;
         // Huawei VRP 16-space port continuation must also stay intact
         let huawei_cont = "                GE0/0/4(D)      GE0/0/5(D)";
         assert_eq!(clean_telnet_pager_markers(huawei_cont), huawei_cont);
+
+        // H3C `dis acl all` blank lines separating ACL blocks MUST be preserved
+        let raw_acl = "<SZNS_10D#25F_7506E_Core>dis acl all\r\nBasic ACL 2000, named -none-, 1 rule,\r\n rule 0 permit source 10.0.1.0 0.0.0.255\r\n\r\nBasic ACL 2001, named -none-, 1 rule,\r\n rule 0 deny\r\n<SZNS_10D#25F_7506E_Core>";
+        let cleaned_acl = clean_switch_final_output(raw_acl, "dis acl all");
+        assert_eq!(
+            cleaned_acl,
+            "Basic ACL 2000, named -none-, 1 rule,\n rule 0 permit source 10.0.1.0 0.0.0.255\n\nBasic ACL 2001, named -none-, 1 rule,\n rule 0 deny"
+        );
     }
 
     #[test]
     fn test_is_telnet_prompt_handles_hash_inside_angle_or_square_sysname() {
-        // Unclosed `<SZNS_10D#` must NEVER match mid-prompt while streaming `<SZNS_10D#1-10.0.0.1>`
+        // Unclosed `<SZNS_10D#` (with or without leading ANSI/NUL sequences) must NEVER match mid-prompt
         assert!(!is_telnet_prompt("<SZNS_10D#"));
+        assert!(!is_telnet_prompt("\x1b[0m<SZNS_10D#"));
+        assert!(!is_telnet_prompt("\x1b[?25h<SZNS_10D#"));
+        assert!(!is_telnet_prompt("\x00<SZNS_10D#"));
         assert!(!is_telnet_prompt("[SZNS_10D#"));
         assert!(!is_telnet_prompt("[SZNS_10D#1-Vlan10"));
+        assert!(is_telnet_prompt("<SZNS_10D#25F_7506E_Core>"));
+        assert!(is_telnet_prompt("\x1b[0m<SZNS_10D#25F_7506E_Core>"));
         assert!(is_telnet_prompt("<SZNS_10D#1-10.0.0.1>"));
         assert!(is_telnet_prompt("<CORE-10.0.0.2>"));
         assert!(is_telnet_prompt("<SW1>"));
@@ -3020,6 +3185,79 @@ wait; unset KEY"#;
     }
 
     #[test]
+    fn test_switch_echo_tracker_strips_80_col_wrapped_and_scrolled_echoes() {
+        let cmd = "rule per tcp source 10.29.13.229 0 destination 172.0.3.24 0 destination-port range 1433 143";
+
+        // 1. Exact H3C Comware 80-col wrapped echo with 43 cursor-forward spaces on line 1
+        let mut tracker = SwitchEchoTracker::new(cmd);
+        let line1 = apply_backspaces("\r\x1b[43Crule per tcp source 10.29.13.229 0 de");
+        let line2 = "stination 172.0.3.24 0 destination-port range 1433 143";
+        assert_eq!(tracker.feed(&line1), EchoFeedResult::Buffered);
+        assert_eq!(tracker.feed(line2), EchoFeedResult::ConsumedWrapped);
+        assert!(tracker.is_done());
+
+        // Final output cleaner must also strip the wrapped echo cleanly to empty string
+        let raw_silent = "\r\x1b[43Crule per tcp source 10.29.13.229 0 de\r\nstination 172.0.3.24 0 destination-port range 1433 143\r\n[SZNS_10D#25F_7506E_Core-acl-ipv4-adv-3201]";
+        assert_eq!(clean_switch_final_output(raw_silent, cmd), "");
+
+        // 2. Wrapped echo followed by real error caret + message must preserve caret alignment & error
+        let raw_err = "[SZNS_10D#25F_7506E_Core-acl-ipv4-adv-3201] rule per tcp source 10.29.13.229 0 de\r\nstination 172.0.3.24 0 destination-port range 1433 143\r\n                                                  ^\r\n % Wrong parameter found at '^' position.\r\n[SZNS_10D#25F_7506E_Core-acl-ipv4-adv-3201]";
+        assert_eq!(
+            clean_switch_final_output(raw_err, cmd),
+            "                                                  ^\n % Wrong parameter found at '^' position."
+        );
+
+        // 3. Wrap landing right on a whitespace boundary across 3 lines
+        let cmd_ws = "rule 5 permit tcp source 10.29.13.229 0 destination 172.0.3.24 0 destination-port range 1433 1434 logging counting";
+        let mut t_ws = SwitchEchoTracker::new(cmd_ws);
+        assert_eq!(
+            t_ws.feed("                                           rule 5 permit tcp source 10.29.13.229 0 "),
+            EchoFeedResult::Buffered
+        );
+        assert_eq!(
+            t_ws.feed("destination 172.0.3.24 0 destination-port range 1433 1434"),
+            EchoFeedResult::Buffered
+        );
+        assert_eq!(
+            t_ws.feed("logging counting"),
+            EchoFeedResult::ConsumedWrapped
+        );
+
+        // 4. Bare prompt arriving before wrapped echo must NOT disarm the tracker
+        let mut t_prompt = SwitchEchoTracker::new(cmd);
+        assert_eq!(
+            t_prompt.feed("[SZNS_10D#25F_7506E_Core-acl-ipv4-adv-3201]"),
+            EchoFeedResult::NotEcho { flushed: vec![] }
+        );
+        assert!(!t_prompt.is_done());
+        assert_eq!(
+            t_prompt.feed("                                           rule per tcp source 10.29.13.229 0 de"),
+            EchoFeedResult::Buffered
+        );
+        assert_eq!(
+            t_prompt.feed("stination 172.0.3.24 0 destination-port range 1433 143"),
+            EchoFeedResult::ConsumedWrapped
+        );
+
+        // 5. Partial prefix followed by unrelated output MUST flush the buffered line intact (no data loss)
+        let mut t_false = SwitchEchoTracker::new("display interface GigabitEthernet1/0/1");
+        assert_eq!(t_false.feed("display"), EchoFeedResult::Buffered);
+        assert_eq!(
+            t_false.feed("Some unrelated output line"),
+            EchoFeedResult::NotEcho {
+                flushed: vec!["display".to_string()]
+            }
+        );
+        assert!(t_false.is_done());
+
+        // 6. Cisco IOS 80-col horizontal scroll `$` echo
+        assert!(is_switch_command_echo(
+            "Switch(config-if)#$destination 172.0.3.24 0 destination-port range 1433 143",
+            cmd
+        ));
+    }
+
+    #[test]
     fn ssh_2fa_sessions_skip_secondary_probes_and_metrics_spawns() {
         let mut sess = RemoteSessionConfig {
             id: "ut-ssh-2fa-guard-1".to_string(),
@@ -3053,6 +3291,7 @@ wait; unset KEY"#;
             totp_auto_fill: None,
             one_time_otp: None,
             encoding: None,
+            ..Default::default()
         };
         mark_ssh_2fa_session(&sess.id, false);
         assert!(!session_config_uses_2fa(&sess));

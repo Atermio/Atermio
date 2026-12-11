@@ -4,7 +4,7 @@
 use super::{
     apply_backspaces, clean_switch_final_output, clean_telnet_pager_markers, format_network_error,
     is_interactive_prompt_text, is_telnet_prompt, probe_switch_help_streaming, CommandOutputResult,
-    RemoteSessionConfig, PERSISTENT_SSH_SHELLS,
+    EchoFeedResult, RemoteSessionConfig, SwitchEchoTracker, PERSISTENT_SSH_SHELLS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -807,6 +807,12 @@ where
 
         let line_start_len = full_output.len();
         let trimmed_line = current_line.trim();
+        let mut echo_tracker = SwitchEchoTracker::new(if cmd_idx == 0 || effective_lines.len() == 1 {
+            trimmed_line
+        } else {
+            ""
+        });
+        let mut has_seen_line_output = false;
 
         loop {
             // 1. Check if user cancelled execution / pressed Ctrl+C
@@ -937,14 +943,33 @@ where
                         if is_help_query && (t.starts_with('%') || (is_prompt_line && t != "<cr>" && !t.contains("  "))) {
                             continue;
                         }
-                        let is_echo = (cmd_idx == 0 || effective_lines.len() == 1)
-                            && (t == trimmed_line || (t.ends_with(trimmed_line) && (t.starts_with('<') || t.starts_with('['))));
-                        if !t.is_empty()
-                            && !is_telnet_prompt(t)
-                            && !is_echo
+                        if !has_seen_line_output && !echo_tracker.is_done() {
+                            match echo_tracker.feed(&line_final) {
+                                EchoFeedResult::ConsumedSingle
+                                | EchoFeedResult::ConsumedWrapped
+                                | EchoFeedResult::Buffered => {
+                                    continue;
+                                }
+                                EchoFeedResult::NotEcho { flushed } => {
+                                    for pending in flushed {
+                                        let pt = pending.trim();
+                                        if !pt.is_empty() && !is_telnet_prompt(pt) {
+                                            has_seen_line_output = true;
+                                            on_chunk(&pending);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if t.is_empty() {
+                            if full_output.len() > line_start_len && !raw_line.trim().contains("---- More") {
+                                on_chunk("");
+                            }
+                        } else if !is_telnet_prompt(t)
                             && t != "^C"
                             && !t.starts_with("^C")
                         {
+                            has_seen_line_output = true;
                             on_chunk(&line_final);
                         }
                     }
@@ -1008,9 +1033,26 @@ where
                                     let line_trimmed_cr = line_clean.trim_end_matches('\r');
                                     let line_final = clean_telnet_pager_markers(line_trimmed_cr);
                                     let t = line_final.trim();
-                                    let is_echo_extra = (cmd_idx == 0 || effective_lines.len() == 1)
-                                        && (t == trimmed_line || (t.ends_with(trimmed_line) && (t.starts_with('<') || t.starts_with('['))));
-                                    if !t.is_empty() && !is_telnet_prompt(t) && !is_echo_extra {
+                                    if !has_seen_line_output && !echo_tracker.is_done() {
+                                        match echo_tracker.feed(&line_final) {
+                                            EchoFeedResult::ConsumedSingle
+                                            | EchoFeedResult::ConsumedWrapped
+                                            | EchoFeedResult::Buffered => {
+                                                continue;
+                                            }
+                                            EchoFeedResult::NotEcho { flushed } => {
+                                                for pending in flushed {
+                                                    let pt = pending.trim();
+                                                    if !pt.is_empty() && !is_telnet_prompt(pt) {
+                                                        has_seen_line_output = true;
+                                                        on_chunk(&pending);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !t.is_empty() && !is_telnet_prompt(t) {
+                                        has_seen_line_output = true;
                                         on_chunk(&line_final);
                                     }
                                 }

@@ -24,6 +24,8 @@ interface TunnelAuthFieldsProps {
   onOpenTotpVault?: () => void;
   keyPath: string;
   onKeyPathChange: (val: string) => void;
+  jumpHostKeyPath?: string;
+  onJumpHostKeyPathChange?: (val: string) => void;
   proxyType: SshProxyType;
   onProxyTypeChange: (val: SshProxyType) => void;
   proxyHost: string;
@@ -63,6 +65,8 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
   onOpenTotpVault,
   keyPath,
   onKeyPathChange,
+  jumpHostKeyPath = '',
+  onJumpHostKeyPathChange,
   proxyType,
   onProxyTypeChange,
   proxyHost,
@@ -82,53 +86,59 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
 }) => {
   const { t } = useI18n();
   const reusableSshHosts = savedSessions.filter((s) => s.type === 'ssh' && s.host);
+  const effectiveJumpKeyPath = type === 'ssh' ? jumpHostKeyPath : keyPath;
+  const setEffectiveJumpKeyPath =
+    type === 'ssh' && onJumpHostKeyPathChange ? onJumpHostKeyPathChange : onKeyPathChange;
 
   return (
     <div className="space-y-4">
-      <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3">
-        <div>
-          <div className="flex items-center justify-between gap-2 flex-wrap mb-1.5">
+      <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-3 overflow-hidden">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <label className="text-xs font-medium text-slate-300">{t('jump_host')}</label>
-            {isGraphicalType && reusableSshHosts.length > 0 ? (
-              <div className="flex items-center gap-1.5 text-[11px]">
-                <span className="text-slate-500">{t('tunnel_reuse_ssh')}</span>
-                <select
-                  defaultValue=""
-                  onChange={(e) => {
-                    const sshSess = reusableSshHosts.find((s) => s.id === e.target.value);
-                    if (!sshSess || !sshSess.host) return;
-                    const u = (sshSess.user || 'root').trim();
-                    const p = sshSess.port || 22;
-                    onJumpHostChange(`${u}@${sshSess.host}:${p}`);
-                    if (sshSess.authType === 'key') {
-                      onJumpHostAuthTypeChange('key');
-                      onKeyPathChange(sshSess.keyPath || '');
-                      onJumpHostPasswordChange('');
-                    } else {
-                      onJumpHostAuthTypeChange('password');
-                      onJumpHostPasswordChange(sshSess.password || '');
-                      onSaveJumpHostPasswordChange(Boolean(sshSess.password));
-                    }
-                    onJumpHostTotpEntryIdChange(sshSess.totpEntryId || '');
-                  }}
-                  className="bg-slate-900 border border-slate-700 rounded-md px-2 py-0.5 text-[11px] text-indigo-300 focus:outline-none focus:border-indigo-500 cursor-pointer"
-                >
-                  <option value="" disabled>
-                    {t('tunnel_select_ssh')}
-                  </option>
-                  {reusableSshHosts.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({s.user || 'root'}@{s.host}:{s.port || 22})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : (
+            {!((isGraphicalType || type === 'ssh') && reusableSshHosts.length > 0) && (
               <span className="text-[10px] text-indigo-400 font-mono">
                 {isGraphicalType ? t('graphical_Bastion_hint') : t('jump_host_tip')}
               </span>
             )}
           </div>
+          {(isGraphicalType || type === 'ssh') && reusableSshHosts.length > 0 && (
+            <div className="flex items-center gap-2 min-w-0 text-[11px]">
+              <span className="text-slate-400 whitespace-nowrap shrink-0">
+                {t('tunnel_reuse_ssh')}
+              </span>
+              <select
+                defaultValue=""
+                onChange={(e) => {
+                  const sshSess = reusableSshHosts.find((s) => s.id === e.target.value);
+                  if (!sshSess || !sshSess.host) return;
+                  const u = (sshSess.user || 'root').trim();
+                  const p = sshSess.port || 22;
+                  onJumpHostChange(`${u}@${sshSess.host}:${p}`);
+                  if (sshSess.authType === 'key') {
+                    onJumpHostAuthTypeChange('key');
+                    setEffectiveJumpKeyPath(sshSess.keyPath || '');
+                    onJumpHostPasswordChange('');
+                  } else {
+                    onJumpHostAuthTypeChange('password');
+                    onJumpHostPasswordChange(sshSess.password || '');
+                    onSaveJumpHostPasswordChange(Boolean(sshSess.password));
+                  }
+                  onJumpHostTotpEntryIdChange(sshSess.totpEntryId || '');
+                }}
+                className="flex-1 min-w-0 max-w-full bg-slate-900 border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-[11px] text-indigo-300 focus:outline-none focus:border-indigo-500 cursor-pointer truncate"
+              >
+                <option value="" disabled>
+                  {t('tunnel_select_ssh')}
+                </option>
+                {reusableSshHosts.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.user || 'root'}@{s.host}:{s.port || 22})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <input
             type="text"
             value={jumpHost}
@@ -136,10 +146,15 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
             placeholder={t('jump_host_placeholder')}
             className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
           />
+          {type === 'ssh' && jumpHost.trim() && (
+            <p className="text-[10px] text-slate-400 mt-1.5 leading-relaxed">
+              {t('jump_host_ssh_hint')}
+            </p>
+          )}
         </div>
 
-        {/* Independent SSH Tunnel Authentication (VNC / RDP / SPICE only) */}
-        {isGraphicalType && jumpHost.trim() && (
+        {/* Independent SSH Jump / Tunnel Authentication (SSH ProxyJump & VNC / RDP / SPICE) */}
+        {(isGraphicalType || type === 'ssh') && jumpHost.trim() && (
           <div className="p-3 rounded-xl bg-slate-900/75 border border-indigo-500/25 space-y-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <span className="text-[11px] font-semibold text-indigo-300 flex items-center gap-1.5">
@@ -205,11 +220,13 @@ export const TunnelAuthFields: React.FC<TunnelAuthFieldsProps> = ({
               </div>
             ) : (
               <div>
-                <label className="text-[11px] text-slate-400 mb-1 block">{t('private_key_path')}</label>
+                <label className="text-[11px] text-slate-400 mb-1 block">
+                  {type === 'ssh' ? t('jump_host_key_path_label') : t('private_key_path')}
+                </label>
                 <input
                   type="text"
-                  value={keyPath}
-                  onChange={(e) => onKeyPathChange(e.target.value)}
+                  value={effectiveJumpKeyPath}
+                  onChange={(e) => setEffectiveJumpKeyPath(e.target.value)}
                   placeholder={t('tunnel_key_placeholder')}
                   className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />

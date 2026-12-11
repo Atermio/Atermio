@@ -159,7 +159,7 @@ export function applyThirdPartyImportSessions(
       password: password || (overwriteIdx !== null ? sessions[overwriteIdx].password : undefined),
       authType,
       keyPath: draft.keyPath || undefined,
-      defaultMode: 'native',
+      defaultMode: 'agent',
       sshAlgorithms: 'legacy',
       tags: Array.from(new Set(['imported', ...(draft.tags || [])])),
       savedAt: Date.now(),

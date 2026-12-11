@@ -12,7 +12,7 @@ import { AppGlobalOverlays } from './components/AppGlobalOverlays';
 import type { PaneContextSnapshot } from './components/AiCopilotDrawer';
 import { ignoreNonFatal, reportNonFatalError } from './utils/errorHandling';
 import { Z_LAYER } from './utils/zIndex';
-import { buildSshProxyPayload } from './utils/sshProxy';
+import { buildJumpHostAuthPayload, buildSshProxyPayload } from './utils/sshProxy';
 
 // Lazy-load secondary modals & drawers on first open to cut cold-start bundle parsing time
 const SessionManagerModal = lazy(() =>
@@ -115,6 +115,7 @@ import {
   addGroup,
   renameGroup,
   updateGroupColor,
+  moveGroup,
   deleteGroup,
   toggleGroupCollapse,
   addSavedSession,
@@ -262,69 +263,6 @@ export function App() {
     };
   }, []);
 
-  // Open an external bastion launch request (SecureCRT CLI / Xshell / PuTTY / jms:// / aiterminal:// / JumpServer API)
-  const handleExternalBastionLaunch = useCallback((req: ExternalLaunchRequest) => {
-    const proto: Session['type'] =
-      req.protocol === 'telnet'
-        ? 'telnet'
-        : req.protocol === 'rdp'
-        ? 'rdp'
-        : req.protocol === 'vnc'
-        ? 'vnc'
-        : 'ssh';
-    const newId = `bastion-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const newSess: Session = {
-      id: newId,
-      name: req.name || `Bastion · ${req.host}`,
-      type: proto,
-      groupId: 'default',
-      host: req.host,
-      port: req.port || (proto === 'telnet' ? 23 : 22),
-      user: req.user || undefined,
-      password: req.password || undefined,
-      authType: req.keyPath ? 'key' : 'password',
-      keyPath: req.keyPath || undefined,
-      jumpHost: req.jumpHost || undefined,
-      remoteCommand: req.remoteCommand || undefined,
-      defaultMode: proto === 'ssh' || proto === 'telnet' ? 'native' : undefined,
-      active: true,
-      connectionStatus: 'connecting',
-      connectNonce: Date.now(),
-    };
-    setActiveSessions((prev) => [
-      ...prev.map((s) => ({ ...s, active: false })),
-      newSess,
-    ]);
-    setActiveSessionId(newId);
-  }, []);
-
-  // Listen for cold-start and single-instance external bastion launch requests
-  useEffect(() => {
-    let disposed = false;
-    invoke<ExternalLaunchRequest[]>('bastion_take_pending_launches')
-      .then((list) => {
-        if (disposed) return;
-        for (const req of list || []) {
-          handleExternalBastionLaunch(req);
-        }
-      })
-      .catch(ignoreNonFatal('App'));
-
-    return () => {
-      disposed = true;
-    };
-  }, [handleExternalBastionLaunch]);
-
-  useTauriEvent<ExternalLaunchRequest>(
-    'bastion-external-launch',
-    (payload) => {
-      if (payload) {
-        handleExternalBastionLaunch(payload);
-      }
-    },
-    { scope: 'App' }
-  );
-
   // Hydrate & continuously mirror sessions.json + preferences.json, and keep native tray language synced
   useStorageMirrors({
     themeId: theme.id,
@@ -470,13 +408,19 @@ export function App() {
     setIsFileManagerFullscreen(false);
   }, []);
 
-  // Non-SSH sessions (Local, RDP, VNC, SPICE, Telnet, Serial, X11) must never default to showing SFTP/FTP
-  const currentActiveSessionType = activeSessions.find((s) => s.id === activeSessionId)?.type;
+  // Non-SSH sessions (Local, RDP, VNC, SPICE, Telnet, Serial, X11) and standalone SFTP tabs
+  // (which already render a full-viewport dual-pane SFTP workspace) must not open a duplicate sidebar FileManager.
+  const currentActiveSessionObj = activeSessions.find((s) => s.id === activeSessionId);
+  const currentActiveSessionType = currentActiveSessionObj?.type;
+  const currentActiveIsSftpOnly = Boolean(currentActiveSessionObj?.sftpOnly);
   useEffect(() => {
-    if (currentActiveSessionType && currentActiveSessionType !== 'ssh' && isFileManagerOpenRef.current) {
+    if (
+      isFileManagerOpenRef.current &&
+      ((currentActiveSessionType && currentActiveSessionType !== 'ssh') || currentActiveIsSftpOnly)
+    ) {
       fallbackFileManagerToSessionTree();
     }
-  }, [activeSessionId, currentActiveSessionType, fallbackFileManagerToSessionTree]);
+  }, [activeSessionId, currentActiveSessionType, currentActiveIsSftpOnly, fallbackFileManagerToSessionTree]);
 
   const [isUnifiedCommandOpen, setIsUnifiedCommandOpen] = useState<boolean>(false);
   const [isSplitDropdownOpen, setIsSplitDropdownOpen] = useState<boolean>(false);
@@ -676,6 +620,7 @@ export function App() {
         totp_entry_id: s.totpEntryId || null,
         passphrase: s.passphrase || null,
         jump_host: s.jumpHost || null,
+        ...buildJumpHostAuthPayload(s),
         proxy_command: s.proxyCommand || null,
         ...buildSshProxyPayload(s),
         remote_command: s.remoteCommand || null,
@@ -863,6 +808,105 @@ export function App() {
     }
     setActiveSessionId(sessionId);
   };
+
+  const focusOrAssignSessionRef = useRef(handleFocusOrAssignSession);
+  focusOrAssignSessionRef.current = handleFocusOrAssignSession;
+  const handledBastionLaunchIdsRef = useRef<Set<string>>(new Set());
+
+  // Open an external bastion launch request (SecureCRT CLI / Xshell / PuTTY / jms:// / aiterminal:// / JumpServer API)
+  const handleExternalBastionLaunch = useCallback((req: ExternalLaunchRequest) => {
+    const launchId = req.launchId?.trim();
+    if (launchId) {
+      if (handledBastionLaunchIdsRef.current.has(launchId)) {
+        return;
+      }
+      handledBastionLaunchIdsRef.current.add(launchId);
+      if (handledBastionLaunchIdsRef.current.size > 200) {
+        const first = handledBastionLaunchIdsRef.current.values().next().value;
+        if (first) handledBastionLaunchIdsRef.current.delete(first);
+      }
+    }
+    const isSftpOnly = req.protocol === 'sftp';
+    const proto: Session['type'] =
+      req.protocol === 'telnet'
+        ? 'telnet'
+        : req.protocol === 'rdp'
+        ? 'rdp'
+        : req.protocol === 'vnc'
+        ? 'vnc'
+        : 'ssh';
+    const defaultPort =
+      proto === 'rdp' ? 3389 : proto === 'vnc' ? 5900 : proto === 'telnet' ? 23 : 22;
+    const newId = `bastion-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newSess: Session = {
+      id: newId,
+      name: req.name || (isSftpOnly ? `SFTP · ${req.host}` : `Bastion · ${req.host}`),
+      type: proto,
+      groupId: 'default',
+      host: req.host,
+      port: req.port || defaultPort,
+      user: req.user || undefined,
+      password: req.password || undefined,
+      authType: req.keyPath ? 'key' : 'password',
+      keyPath: req.keyPath || undefined,
+      jumpHost: req.jumpHost || undefined,
+      remoteCommand: isSftpOnly ? undefined : (req.remoteCommand || undefined),
+      sftpOnly: isSftpOnly || undefined,
+      sftpInitialPath: isSftpOnly ? (req.initialPath || undefined) : undefined,
+      jumpServerMeta: req.jumpServerMeta,
+      // Default SSH and Telnet bastion sessions to Smart Terminal (`agent`) workbench
+      defaultMode: !isSftpOnly && (proto === 'ssh' || proto === 'telnet') ? 'agent' : undefined,
+      active: true,
+      connectionStatus: isSftpOnly ? 'connected' : 'connecting',
+      connectNonce: Date.now(),
+    };
+    setActiveSessions((prev) => [
+      ...prev.map((s) => ({ ...s, active: false })),
+      newSess,
+    ]);
+    focusOrAssignSessionRef.current(newId);
+  }, []);
+
+  // Listen for cold-start and single-instance external bastion launch requests
+  useEffect(() => {
+    let disposed = false;
+    invoke<ExternalLaunchRequest[]>('bastion_take_pending_launches')
+      .then((list) => {
+        if (disposed) return;
+        for (const req of list || []) {
+          handleExternalBastionLaunch(req);
+        }
+      })
+      .catch(ignoreNonFatal('App'));
+
+    return () => {
+      disposed = true;
+    };
+  }, [handleExternalBastionLaunch]);
+
+  useTauriEvent<ExternalLaunchRequest>(
+    'bastion-external-launch',
+    (payload) => {
+      if (payload) {
+        handleExternalBastionLaunch(payload);
+      }
+    },
+    { scope: 'App' }
+  );
+
+  // Automatically scroll the top session tab bar so newly opened or focused tabs stay visible
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const container = tabBarScrollRef.current;
+      if (!container) return;
+      const tabEl = container.querySelector(
+        `[data-tab-id="${CSS.escape(activeSessionId)}"]`
+      ) as HTMLElement | null;
+      tabEl?.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeSessionId, activeSessions.length]);
 
   // List of session IDs currently visible in split viewport
   const visibleSessionIds = useMemo(() => {
@@ -1957,6 +2001,12 @@ export function App() {
     setGroups(getSavedGroups());
   };
 
+  const handleMoveGroup = (groupId: string, targetParentId: string | null) => {
+    if (moveGroup(groupId, targetParentId)) {
+      setGroups(getSavedGroups());
+    }
+  };
+
   const handleTrackAndFocusTab = (sessionId: string) => {
     handleFocusOrAssignSession(sessionId);
     setTabListPopover(null);
@@ -2083,7 +2133,7 @@ export function App() {
       <div
         data-rdp-obscure={openMenu || isSplitDropdownOpen ? 'true' : undefined}
         onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
-        className={`relative h-8 border-b flex items-center justify-between px-3 select-none flex-shrink-0 ${
+        className={`relative h-8 border-b flex items-center justify-between pl-1.5 pr-3 select-none flex-shrink-0 ${
           openMenu || isSplitDropdownOpen ? 'z-50' : 'z-40'
         }`}
         style={{
@@ -2092,14 +2142,7 @@ export function App() {
           color: theme.ui.textColor,
         }}
       >
-        <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap" ref={menuContainerRef}>
-          <div className="flex items-center gap-1.5 font-semibold text-xs tracking-wide pr-2 shrink-0">
-            <img src="/icon.png" className="w-4 h-4 object-contain rounded" alt="AITerminal" />
-            <span className="font-bold text-slate-100">AITerminal</span>
-          </div>
-
-          <div className="h-3 w-px bg-slate-800/80 mr-1" />
-
+        <div className="flex items-center gap-1 shrink-0 whitespace-nowrap" ref={menuContainerRef}>
           {/* 1. Session (S) */}
           <div className="relative">
             <button
@@ -2916,6 +2959,7 @@ export function App() {
           onAddGroup={handleAddGroup}
           onRenameGroup={handleRenameGroup}
           onUpdateGroupColor={handleUpdateGroupColor}
+          onMoveGroup={handleMoveGroup}
           onDeleteGroup={handleDeleteGroup}
           onToggleGroupCollapse={handleToggleGroupCollapse}
           onOpenSettings={() => setIsSettingsOpen(true)}
@@ -2989,6 +3033,12 @@ export function App() {
 
             <div
               ref={tabBarScrollRef}
+              onWheel={(e) => {
+                const el = tabBarScrollRef.current;
+                if (e.deltaY !== 0 && el && el.scrollWidth > el.clientWidth) {
+                  el.scrollLeft += e.deltaY;
+                }
+              }}
               className="flex-1 min-w-0 h-full flex items-center px-2 gap-1 overflow-x-auto"
             >
             {activeSessions.map((session) => {
@@ -3854,6 +3904,7 @@ export function App() {
         onAddGroup={handleAddGroup}
         onRenameGroup={handleRenameGroup}
         onUpdateGroupColor={handleUpdateGroupColor}
+        onMoveGroup={handleMoveGroup}
         onDeleteGroup={handleDeleteGroup}
         onOpenImport={() => setIsImportOpen(true)}
         onOpenCloudSync={() => setIsCloudSyncOpen(true)}

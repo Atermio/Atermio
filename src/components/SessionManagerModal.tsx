@@ -37,7 +37,7 @@ import {
 import { SavedSession, Session, SessionGroup, SessionType } from '../types';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
-import { getGroupFullPath } from '../utils/sessionStorage';
+import { canMoveGroup, getGroupFullPath } from '../utils/sessionStorage';
 import { reportNonFatalError } from '../utils/errorHandling';
 
 const GROUP_COLOR_PRESETS = [
@@ -80,6 +80,7 @@ interface SessionManagerModalProps {
   onAddGroup: (name: string, parentId?: string | null) => void;
   onRenameGroup: (id: string, newName: string) => void;
   onUpdateGroupColor?: (id: string, color?: string) => void;
+  onMoveGroup?: (groupId: string, targetParentId: string | null) => void;
   onDeleteGroup: (id: string) => void;
   onOpenImport?: () => void;
   onOpenCloudSync?: () => void;
@@ -169,6 +170,7 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
   onAddGroup,
   onRenameGroup,
   onUpdateGroupColor,
+  onMoveGroup,
   onDeleteGroup,
   onOpenImport,
   onOpenCloudSync,
@@ -208,6 +210,11 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
     x: number;
     y: number;
   } | null>(null);
+  const [moveGroupPopover, setMoveGroupPopover] = useState<{
+    groupId: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [movingSingleSessionId, setMovingSingleSessionId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -227,6 +234,7 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
     setSelectedIds(new Set());
     setConfirmBatchDelete(false);
     setColorPickerPopover(null);
+    setMoveGroupPopover(null);
     setMovingSingleSessionId(null);
     const timer = window.setTimeout(() => {
       searchInputRef.current?.focus();
@@ -727,6 +735,25 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
               )}
               {!group.isDefault && (
                 <>
+                  {onMoveGroup && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        setColorPickerPopover(null);
+                        setMoveGroupPopover((prev) =>
+                          prev?.groupId === group.id
+                            ? null
+                            : { groupId: group.id, x: rect.left, y: rect.bottom + 6 }
+                        );
+                      }}
+                      className="p-1 text-slate-400 hover:text-sky-300 rounded cursor-pointer"
+                      title={t('move_group_to')}
+                    >
+                      <FolderInput className="w-3 h-3" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={(e) => {
@@ -1764,6 +1791,74 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
               />
             </label>
           </div>,
+          document.body
+        );
+      })()}
+
+      {/* Portaled Move Group Popover */}
+      {moveGroupPopover && onMoveGroup && (() => {
+        const sourceGroup = groups.find((g) => g.id === moveGroupPopover.groupId);
+        if (!sourceGroup || sourceGroup.isDefault) return null;
+        const left = Math.min(moveGroupPopover.x, Math.max(8, window.innerWidth - 250));
+        const top = Math.min(moveGroupPopover.y, Math.max(8, window.innerHeight - 240));
+        const validTargets = groups.filter((g) => canMoveGroup(sourceGroup.id, g.id, groups));
+        const canMoveToRoot = canMoveGroup(sourceGroup.id, null, groups);
+        return createPortal(
+          <>
+            <div
+              className={`fixed inset-0 ${Z_LAYER.MODAL}`}
+              onClick={() => setMoveGroupPopover(null)}
+            />
+            <div
+              style={{ top, left }}
+              onClick={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              className={`fixed ${Z_LAYER.POPOVER} w-56 p-2 bg-slate-900 border border-slate-700/80 rounded-xl shadow-2xl space-y-1 text-xs text-slate-200`}
+            >
+              <div className="px-2 py-1 text-[11px] font-medium text-slate-300 border-b border-slate-800 flex items-center gap-1.5">
+                <FolderInput className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span className="truncate">{t('move_group_to')}</span>
+              </div>
+              <div className="max-h-48 overflow-y-auto space-y-0.5 pt-0.5">
+                {canMoveToRoot && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onMoveGroup(sourceGroup.id, null);
+                      setMoveGroupPopover(null);
+                    }}
+                    className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-lg hover:bg-indigo-600/25 hover:text-indigo-200 text-left text-xs text-slate-300 cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span className="truncate">{t('move_group_to_root')}</span>
+                  </button>
+                )}
+                {validTargets.map((target) => (
+                  <button
+                    key={target.id}
+                    type="button"
+                    onClick={() => {
+                      onMoveGroup(sourceGroup.id, target.id);
+                      setExpandedGroupIds((prev) => ({ ...prev, [target.id]: true }));
+                      setMoveGroupPopover(null);
+                    }}
+                    className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-lg hover:bg-indigo-600/25 hover:text-indigo-200 text-left text-xs text-slate-300 cursor-pointer"
+                    title={getGroupFullPath(target.id, groups)}
+                  >
+                    <Folder
+                      className={`w-3.5 h-3.5 shrink-0 ${target.color ? '' : 'text-indigo-400/80'}`}
+                      style={target.color ? { color: target.color } : undefined}
+                    />
+                    <span className="truncate">
+                      {target.id === 'default'
+                        ? getGroupDisplayName(target)
+                        : getGroupFullPath(target.id, groups)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>,
           document.body
         );
       })()}

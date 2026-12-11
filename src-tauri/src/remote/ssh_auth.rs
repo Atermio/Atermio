@@ -370,15 +370,229 @@ fn trace_already_answered_kbd_interactive(auth_dir: &std::path::Path, prompt_tar
     false
 }
 
+/// Extracts the host/IP component from a jump host specification such as
+/// `admin@10.0.1.43:2222`, `10.0.1.43:2222`, `[::1]:2222`, or `bastion.corp`.
+/// For comma-separated multi-hop jump chains, extracts the first hop's host.
+pub fn extract_jump_host_name(jump_spec: &str) -> Option<String> {
+    let first_hop = jump_spec.split(',').next()?.trim();
+    if first_hop.is_empty() {
+        return None;
+    }
+    let host_port = match first_hop.rsplit_once('@') {
+        Some((_, hp)) => hp.trim(),
+        None => first_hop,
+    };
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("").trim()
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split(':').next().unwrap_or("").trim()
+    } else {
+        host_port
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Returns `true` if OpenSSH's prompt text belongs to `jump_host` (normalized lowercase host/IP)
+/// rather than the final target host.
+pub fn prompt_matches_jump_host(prompt: &str, jump_host: &str) -> bool {
+    let jh = jump_host.trim().to_ascii_lowercase();
+    if jh.is_empty() {
+        return false;
+    }
+    if let Some(target) = extract_ssh_prompt_target(prompt) {
+        if let Some((_, host_part)) = target.rsplit_once('@') {
+            let clean_host = host_part.trim_matches(|c| c == '[' || c == ']');
+            return clean_host == jh;
+        }
+    }
+    let lower = prompt.to_ascii_lowercase();
+    lower.contains(&format!("@{}", jh)) || lower.contains(&format!("@{}'", jh))
+}
+
+/// Optional jump-host / bastion credentials provisioned alongside target credentials inside an askpass dir.
+pub struct AskpassJumpConfig<'a> {
+    pub host: &'a str,
+    pub password: Option<&'a str>,
+    pub otp: Option<&'a str>,
+}
+
+/// Builds OpenSSH `-J` or `-o ProxyCommand=...` arguments for a session, supporting a dedicated
+/// jump-host private key (`jump_host_key_path`) cleanly via `ProxyCommand` when configured.
+pub fn build_proxy_jump_or_command_args(
+    sess: &crate::remote::RemoteSessionConfig,
+    effective_jump_host: Option<&str>,
+    uses_proxy_bridge: bool,
+) -> Vec<String> {
+    if let Some(jump) = effective_jump_host.map(str::trim).filter(|s| !s.is_empty()) {
+        let jump_key = sess
+            .jump_host_key_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let jump_uses_key = sess
+            .jump_host_auth_type
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case("key"))
+            .unwrap_or(false)
+            || jump_key.is_some();
+
+        // OpenSSH's `-J` cannot pass a jump-only `-i <key>` without applying it to the target hop too;
+        // for a single-hop jump with a dedicated key path, emit an explicit ProxyCommand instead.
+        if jump_uses_key && jump_key.is_some() && !jump.contains(',') {
+            let key_expanded = crate::vault::expand_portable_key_path(jump_key.unwrap());
+            let (hop_user, hop_host, hop_port) = parse_single_jump_hop(jump);
+            if !hop_host.is_empty() {
+                let ssh_bin = crate::resolve_ssh_binary();
+                let target_spec = match hop_user {
+                    Some(u) => format!("{}@{}", u, hop_host),
+                    None => hop_host,
+                };
+                let hk_policy = get_global_ssh_host_key_policy();
+                let pc = format!(
+                    "\"{}\" -i \"{}\" -o IdentitiesOnly=yes -o StrictHostKeyChecking={} -p {} -W %h:%p {}",
+                    ssh_bin, key_expanded, hk_policy, hop_port, target_spec
+                );
+                return vec!["-o".to_string(), format!("ProxyCommand={}", pc)];
+            }
+        }
+        return vec!["-J".to_string(), jump.to_string()];
+    }
+
+    if !uses_proxy_bridge {
+        if let Some(pc) = sess
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
+        {
+            return vec!["-o".to_string(), format!("ProxyCommand={}", pc)];
+        }
+    }
+    Vec::new()
+}
+
+fn parse_single_jump_hop(spec: &str) -> (Option<String>, String, u16) {
+    let trimmed = spec.trim();
+    let (user, host_port) = match trimmed.rsplit_once('@') {
+        Some((u, hp)) if !u.trim().is_empty() => (Some(u.trim().to_string()), hp.trim()),
+        Some((_, hp)) => (None, hp.trim()),
+        None => (None, trimmed),
+    };
+    if let Some(rest) = host_port.strip_prefix('[') {
+        if let Some((ip, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(22);
+            return (user, ip.trim().to_string(), port);
+        }
+    }
+    if host_port.matches(':').count() == 1 {
+        if let Some((h, p)) = host_port.rsplit_once(':') {
+            if let Ok(port_num) = p.parse::<u16>() {
+                if port_num > 0 {
+                    return (user, h.trim().to_string(), port_num);
+                }
+            }
+        }
+    }
+    (user, host_port.to_string(), 22)
+}
+
+/// Resolves an optional live TOTP code for the jump host when `jump_host_totp_entry_id` is configured.
+pub fn resolve_jump_host_otp(
+    app: Option<&tauri::AppHandle>,
+    sess: &crate::remote::RemoteSessionConfig,
+) -> Option<String> {
+    if let Some(explicit) = sess
+        .jump_host_one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_string());
+    }
+    let tid = sess
+        .jump_host_totp_entry_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let app_handle = app?;
+    use tauri::Manager;
+    let vm = app_handle.try_state::<crate::vault::VaultManager>()?;
+    let jump_key = format!(
+        "jump:{}",
+        sess.jump_host.as_deref().unwrap_or("").trim().to_ascii_lowercase()
+    );
+    crate::totp::generate_fresh_code_for_target(&vm, tid, &jump_key, 4, |_| {})
+        .ok()
+        .map(|c| c.code)
+}
+
 /// Native, shell-free SSH_ASKPASS handler invoked directly by OpenSSH via `AITERMINAL_ASKPASS_DIR`.
 /// Evaluates prompt arguments purely in Rust (immune to CVE-2024-24576 `cmd.exe` injection) and
-/// writes the matching secret (`otp.txt` for 2FA/OTP prompts, else `pwd.txt`) directly to stdout.
-/// Never falls back to `pwd.txt` when an OTP prompt arrives without `otp.txt`; instead records
-/// `otp_requested.txt` and exits non-zero so the caller can display an interactive 2FA challenge.
+/// writes the matching secret (`jump_otp.txt` / `jump_pwd.txt` for ProxyJump hop, or `otp.txt` /
+/// `pwd.txt` for target hop) directly to stdout. Never leaks target passwords to a jump host, and
+/// never falls back to a password when an OTP prompt arrives without an OTP file.
 pub fn run_internal_askpass(auth_dir: &std::path::Path, prompt_args: &[String]) -> i32 {
     use std::io::Write as _;
     let joined_prompt = prompt_args.join(" ");
     let is_otp_prompt = is_ssh_otp_prompt(&joined_prompt);
+
+    // Host-aware ProxyJump routing: if `jump_host.txt` exists and OpenSSH is prompting for the
+    // jump host, serve `jump_otp.txt` / `jump_pwd.txt` and NEVER fall back to target `pwd.txt`.
+    let jump_host_file = auth_dir.join("jump_host.txt");
+    if let Ok(jh_raw) = std::fs::read_to_string(&jump_host_file) {
+        let jh = jh_raw.trim();
+        if !jh.is_empty() && prompt_matches_jump_host(&joined_prompt, jh) {
+            if is_otp_prompt {
+                let jump_otp_file = auth_dir.join("jump_otp.txt");
+                match std::fs::read(&jump_otp_file) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        append_askpass_trace(auth_dir, "jump_otp", &joined_prompt);
+                        let mut out = std::io::stdout().lock();
+                        return if out.write_all(&bytes).is_ok()
+                            && out.write_all(b"\n").is_ok()
+                            && out.flush().is_ok()
+                        {
+                            0
+                        } else {
+                            1
+                        };
+                    }
+                    _ => {
+                        append_askpass_trace(auth_dir, "need_jump_otp", &joined_prompt);
+                        let _ = std::fs::write(
+                            auth_dir.join("otp_requested.txt"),
+                            joined_prompt.trim().as_bytes(),
+                        );
+                        return 1;
+                    }
+                }
+            }
+            let jump_pwd_file = auth_dir.join("jump_pwd.txt");
+            match std::fs::read(&jump_pwd_file) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    append_askpass_trace(auth_dir, "jump_pwd", &joined_prompt);
+                    let mut out = std::io::stdout().lock();
+                    return if out.write_all(&bytes).is_ok()
+                        && out.write_all(b"\n").is_ok()
+                        && out.flush().is_ok()
+                    {
+                        0
+                    } else {
+                        1
+                    };
+                }
+                _ => {
+                    append_askpass_trace(auth_dir, "missing_jump_pwd", &joined_prompt);
+                    return 1;
+                }
+            }
+        }
+    }
+
     let otp_file = auth_dir.join("otp.txt");
     if is_otp_prompt {
         if !otp_file.is_file() {
@@ -436,13 +650,12 @@ pub fn run_internal_askpass(auth_dir: &std::path::Path, prompt_args: &[String]) 
     }
 }
 
-/// Creates an askpass script and temporary password file in an isolated directory.
-/// When `otp_code` is provided, the askpass script inspects OpenSSH's prompt argument
-/// and returns the OTP code for 2FA/MFA/Verification/OTP challenges while returning
-/// the regular password for standard password prompts.
-pub fn create_ssh_askpass_dir_with_otp(
+/// Creates an askpass script and temporary secret files in an isolated directory,
+/// supporting target password/OTP plus optional ProxyJump host-aware password/OTP.
+pub fn create_ssh_askpass_dir_with_jump(
     pass: &str,
     otp_code: Option<&str>,
+    jump: Option<AskpassJumpConfig<'_>>,
     tag: &str,
 ) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let temp_dir = std::env::temp_dir();
@@ -460,27 +673,51 @@ pub fn create_ssh_askpass_dir_with_otp(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o700));
     }
-    let pwd_file = auth_dir.join("pwd.txt");
-    if std::fs::write(&pwd_file, pass.as_bytes()).is_err() {
-        let _ = std::fs::remove_dir_all(&auth_dir);
-        return None;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&pwd_file, std::fs::Permissions::from_mode(0o600));
-    }
-    let has_otp = otp_code.map(|c| !c.trim().is_empty()).unwrap_or(false);
-    if let Some(code) = otp_code.filter(|c| !c.trim().is_empty()) {
-        let otp_file = auth_dir.join("otp.txt");
-        if std::fs::write(&otp_file, code.trim().as_bytes()).is_err() {
-            let _ = std::fs::remove_dir_all(&auth_dir);
-            return None;
+    let write_secret_file = |name: &str, data: &[u8]| -> bool {
+        let p = auth_dir.join(name);
+        if std::fs::write(&p, data).is_err() {
+            return false;
         }
         #[cfg(not(target_os = "windows"))]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&otp_file, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
+        true
+    };
+
+    if !write_secret_file("pwd.txt", pass.as_bytes()) {
+        let _ = std::fs::remove_dir_all(&auth_dir);
+        return None;
+    }
+    let has_otp = otp_code.map(|c| !c.trim().is_empty()).unwrap_or(false);
+    if let Some(code) = otp_code.filter(|c| !c.trim().is_empty()) {
+        if !write_secret_file("otp.txt", code.trim().as_bytes()) {
+            let _ = std::fs::remove_dir_all(&auth_dir);
+            return None;
+        }
+    }
+
+    let mut jump_host_clean: Option<String> = None;
+    if let Some(jcfg) = jump {
+        if let Some(jh) = extract_jump_host_name(jcfg.host) {
+            if !write_secret_file("jump_host.txt", jh.as_bytes()) {
+                let _ = std::fs::remove_dir_all(&auth_dir);
+                return None;
+            }
+            if let Some(jp) = jcfg.password.filter(|s| !s.is_empty()) {
+                if !write_secret_file("jump_pwd.txt", jp.as_bytes()) {
+                    let _ = std::fs::remove_dir_all(&auth_dir);
+                    return None;
+                }
+            }
+            if let Some(jo) = jcfg.otp.map(str::trim).filter(|s| !s.is_empty()) {
+                if !write_secret_file("jump_otp.txt", jo.as_bytes()) {
+                    let _ = std::fs::remove_dir_all(&auth_dir);
+                    return None;
+                }
+            }
+            jump_host_clean = Some(jh);
         }
     }
 
@@ -495,6 +732,7 @@ pub fn create_ssh_askpass_dir_with_otp(
                 .map(|n| n.eq_ignore_ascii_case("aiterminal.exe"))
                 .unwrap_or(false);
             if is_main_app {
+                let _ = (&has_otp, &jump_host_clean);
                 return Some((exe_path, auth_dir));
             }
         }
@@ -503,40 +741,39 @@ pub fn create_ssh_askpass_dir_with_otp(
             let _ = std::fs::remove_dir_all(&auth_dir);
             return None;
         }
-        let _ = has_otp;
+        let _ = (&has_otp, &jump_host_clean);
         return Some((script_path, auth_dir));
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let (script_name, script_content) = if has_otp {
-            (
-                "askpass.sh",
-                concat!(
-                    "#!/bin/sh\n",
-                    "PROMPT=$(printf '%s' \"$*\" | tr '[:upper:]' '[:lower:]')\n",
-                    "case \"$PROMPT\" in\n",
-                    "  *verification*|*otp*|*mfa*|*2fa*|*authenticator*|*one-time*|*\"one time\"*|*token*|*passcode*|*验证码*|*动态口令*|*二次验证*|*双因素*) cat \"$(dirname \"$0\")/otp.txt\" ;;\n",
-                    "  *) cat \"$(dirname \"$0\")/pwd.txt\" ;;\n",
-                    "esac\n"
-                ),
+        let otp_pattern = "*verification*|*otp*|*mfa*|*2fa*|*authenticator*|*one-time*|*\"one time\"*|*token*|*passcode*|*验证码*|*动态口令*|*二次验证*|*双因素*";
+        let jump_branch = if let Some(ref jh) = jump_host_clean {
+            format!(
+                "case \"$PROMPT\" in\n  *@{jh}*)\n    case \"$PROMPT\" in\n      {otp_pat}) [ -f \"$(dirname \"$0\")/jump_otp.txt\" ] && cat \"$(dirname \"$0\")/jump_otp.txt\" && exit 0; exit 1 ;;\n      *) [ -f \"$(dirname \"$0\")/jump_pwd.txt\" ] && cat \"$(dirname \"$0\")/jump_pwd.txt\" && exit 0; exit 1 ;;\n    esac\n    ;;\nesac\n",
+                jh = jh.replace('\'', ""),
+                otp_pat = otp_pattern
             )
         } else {
-            (
-                "askpass.sh",
-                concat!(
-                    "#!/bin/sh\n",
-                    "PROMPT=$(printf '%s' \"$*\" | tr '[:upper:]' '[:lower:]')\n",
-                    "case \"$PROMPT\" in\n",
-                    "  *verification*|*otp*|*mfa*|*2fa*|*authenticator*|*one-time*|*\"one time\"*|*token*|*passcode*|*验证码*|*动态口令*|*二次验证*|*双因素*) printf '%s' \"$*\" > \"$(dirname \"$0\")/otp_requested.txt\"; exit 1 ;;\n",
-                    "  *) cat \"$(dirname \"$0\")/pwd.txt\" ;;\n",
-                    "esac\n"
-                ),
+            String::new()
+        };
+        let target_branch = if has_otp {
+            format!(
+                "case \"$PROMPT\" in\n  {otp_pat}) cat \"$(dirname \"$0\")/otp.txt\" ;;\n  *) cat \"$(dirname \"$0\")/pwd.txt\" ;;\nesac\n",
+                otp_pat = otp_pattern
+            )
+        } else {
+            format!(
+                "case \"$PROMPT\" in\n  {otp_pat}) printf '%s' \"$*\" > \"$(dirname \"$0\")/otp_requested.txt\"; exit 1 ;;\n  *) cat \"$(dirname \"$0\")/pwd.txt\" ;;\nesac\n",
+                otp_pat = otp_pattern
             )
         };
-
-        let script_path = auth_dir.join(script_name);
-        if std::fs::write(&script_path, script_content).is_err() {
+        let script_content = format!(
+            "#!/bin/sh\nPROMPT=$(printf '%s' \"$*\" | tr '[:upper:]' '[:lower:]')\n{}{}",
+            jump_branch, target_branch
+        );
+        let script_path = auth_dir.join("askpass.sh");
+        if !write_secret_file("askpass.sh", script_content.as_bytes()) {
             let _ = std::fs::remove_dir_all(&auth_dir);
             return None;
         }
@@ -547,6 +784,66 @@ pub fn create_ssh_askpass_dir_with_otp(
 }
 
 /// Creates an askpass script and temporary password file in an isolated directory.
+/// When `otp_code` is provided, the askpass script inspects OpenSSH's prompt argument
+/// and returns the OTP code for 2FA/MFA/Verification/OTP challenges while returning
+/// the regular password for standard password prompts.
+pub fn create_ssh_askpass_dir_with_otp(
+    pass: &str,
+    otp_code: Option<&str>,
+    tag: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    create_ssh_askpass_dir_with_jump(pass, otp_code, None, tag)
+}
+
+/// Creates an askpass script and temporary password file in an isolated directory.
 pub fn create_ssh_askpass_dir(pass: &str, tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     create_ssh_askpass_dir_with_otp(pass, None, tag)
+}
+
+#[cfg(test)]
+mod jump_askpass_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_jump_host_and_matches_prompts_without_cross_host_leak() {
+        assert_eq!(
+            extract_jump_host_name("admin@10.0.1.43:2222").as_deref(),
+            Some("10.0.1.43")
+        );
+        assert_eq!(
+            extract_jump_host_name("ops@[::1]:2200,bastion2").as_deref(),
+            Some("::1")
+        );
+        assert!(prompt_matches_jump_host(
+            "admin@10.0.1.43's password:",
+            "10.0.1.43"
+        ));
+        assert!(prompt_matches_jump_host(
+            "(admin@10.0.1.43) Verification code:",
+            "10.0.1.43"
+        ));
+        assert!(!prompt_matches_jump_host(
+            "root@10.0.2.200's password:",
+            "10.0.1.43"
+        ));
+    }
+
+    #[test]
+    fn builds_proxy_command_for_dedicated_jump_key_and_j_flag_otherwise() {
+        let mut sess = crate::remote::RemoteSessionConfig::default();
+        sess.jump_host = Some("ops@10.0.1.43:2222".to_string());
+
+        let args_default = build_proxy_jump_or_command_args(&sess, sess.jump_host.as_deref(), false);
+        assert_eq!(args_default, vec!["-J", "ops@10.0.1.43:2222"]);
+
+        sess.jump_host_auth_type = Some("key".to_string());
+        sess.jump_host_key_path = Some("/tmp/jump_id_ed25519".to_string());
+        let args_key = build_proxy_jump_or_command_args(&sess, sess.jump_host.as_deref(), false);
+        assert_eq!(args_key.len(), 2);
+        assert_eq!(args_key[0], "-o");
+        assert!(args_key[1].starts_with("ProxyCommand="));
+        assert!(args_key[1].contains("/tmp/jump_id_ed25519"));
+        assert!(args_key[1].contains("-p 2222"));
+        assert!(args_key[1].contains("ops@10.0.1.43"));
+    }
 }

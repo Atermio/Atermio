@@ -182,6 +182,68 @@ pub fn parse_ssh_config_from_path(path: &Path) -> Result<SshConfigParseResult, S
         });
     }
 
+    // If the user enters a directory (e.g. ~/.ssh or ~/.ssh/config.d), resolve dir/config
+    // when present, or scan regular config files inside that folder.
+    let target_files: Vec<PathBuf> = if path.is_dir() {
+        let direct_config = path.join("config");
+        if direct_config.is_file() {
+            vec![direct_config]
+        } else {
+            let mut entries: Vec<PathBuf> = fs::read_dir(path)
+                .map_err(|e| {
+                    format!(
+                        "Failed to read SSH config directory '{}': {}",
+                        display_path, e
+                    )
+                })?
+                .filter_map(|e| e.ok().map(|ent| ent.path()))
+                .filter(|p| {
+                    if !p.is_file() {
+                        return false;
+                    }
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    // Skip SSH keys, known_hosts, authorized_keys, and backup files
+                    if matches!(
+                        ext.as_str(),
+                        "pub" | "pem" | "key" | "ppk" | "bak" | "old" | "log"
+                    ) || fname.starts_with("id_")
+                        || fname.starts_with("known_hosts")
+                        || fname.starts_with("authorized_keys")
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            entries.sort();
+            entries
+        }
+    } else {
+        vec![path.to_path_buf()]
+    };
+
+    if target_files.is_empty() {
+        return Ok(SshConfigParseResult {
+            config_path: display_path,
+            exists: true,
+            included_files: Vec::new(),
+            hosts: Vec::new(),
+            warnings: vec![format!(
+                "No SSH config files found inside directory '{}'",
+                normalize_display_path(path)
+            )],
+        });
+    }
+
     let mut blocks = vec![SshConfigBlock {
         condition: BlockCondition::Global,
         options: SshBlockOptions::default(),
@@ -192,14 +254,16 @@ pub fn parse_ssh_config_from_path(path: &Path) -> Result<SshConfigParseResult, S
     let mut warnings = Vec::new();
     let mut current_block = 0usize;
 
-    parse_file_into(
-        path,
-        &mut active_files,
-        &mut included_files,
-        &mut warnings,
-        &mut blocks,
-        &mut current_block,
-    )?;
+    for target_file in &target_files {
+        parse_file_into(
+            target_file,
+            &mut active_files,
+            &mut included_files,
+            &mut warnings,
+            &mut blocks,
+            &mut current_block,
+        )?;
+    }
 
     let local_user = current_os_username();
     let mut hosts = Vec::new();
@@ -1173,9 +1237,9 @@ pub fn get_default_ssh_config_path() -> String {
 #[tauri::command]
 pub fn parse_ssh_config_hosts(custom_path: Option<String>) -> Result<SshConfigParseResult, String> {
     let path = custom_path
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
         .filter(|s| !s.is_empty())
-        .map(|s| PathBuf::from(expand_tilde_path(&s)))
+        .map(|s| crate::session_import::resolve_user_input_path(&s))
         .unwrap_or_else(default_ssh_config_path_buf);
     parse_ssh_config_from_path(&path)
 }
@@ -1198,9 +1262,9 @@ pub fn set_ssh_config_watch(
     custom_path: Option<String>,
 ) -> Result<SshConfigWatchStatus, String> {
     let target_path = custom_path
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
         .filter(|s| !s.is_empty())
-        .map(|s| PathBuf::from(expand_tilde_path(&s)))
+        .map(|s| crate::session_import::resolve_user_input_path(&s))
         .unwrap_or_else(default_ssh_config_path_buf);
 
     let new_stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(!enabled));

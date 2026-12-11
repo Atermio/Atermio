@@ -221,6 +221,7 @@ fn build_auth_headers(cfg: &CloudSyncBackendConfig) -> Result<HeaderMap, String>
                 )?;
             }
         }
+        "none" => {}
         _ => {
             if !cfg.username.trim().is_empty() || !cfg.password.is_empty() {
                 let encoded = BASE64.encode(format!("{}:{}", cfg.username, cfg.password));
@@ -2274,5 +2275,21 @@ mod tests {
                 input
             );
         }
+    }
+
+    #[test]
+    fn build_auth_headers_omits_authorization_when_auth_type_is_none() {
+        let cfg = CloudSyncBackendConfig {
+            backend_type: Some(CloudBackendType::HttpJson),
+            endpoint: "https://example.local/sync".to_string(),
+            namespace: "default".to_string(),
+            auth_type: "none".to_string(),
+            username: "stale_user".to_string(),
+            password: "stale_password".to_string(),
+            token: "stale_token".to_string(),
+            ..Default::default()
+        };
+        let headers = build_auth_headers(&cfg).unwrap();
+        assert!(!headers.contains_key(AUTHORIZATION));
     }
 }

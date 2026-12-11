@@ -416,16 +416,22 @@ pub fn looks_like_interactive_login_menu(text: &str) -> bool {
         return true;
     }
 
-    // 2. Numbered option list combined with menu/selection keywords
+    // 2. Numbered option list combined with menu/selection keywords (including bastion asset TUIs
+    // such as DAS-Security `[GateShell]` showing `001:` / `002:` lists and `Sorting:` footers)
     let lower = text.to_ascii_lowercase();
+    if lower.contains("[gateshell]") {
+        return true;
+    }
     let has_numbered_choices = (text.contains("(1)") && text.contains("(2)"))
         || (text.contains("[1]") && text.contains("[2]"))
         || (text.contains("1)") && text.contains("2)"))
-        || (text.contains("1.") && text.contains("2."));
+        || (text.contains("1.") && text.contains("2."))
+        || (text.contains("001:") && text.contains("002:"));
     let has_menu_keyword = lower.contains("select")
         || lower.contains("choose")
         || lower.contains("choice")
         || lower.contains("menu")
+        || lower.contains("sorting:")
         || lower.contains("exit")
         || lower.contains("quit")
         || text.contains("选择")

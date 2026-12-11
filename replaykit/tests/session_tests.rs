@@ -801,5 +801,27 @@ fn nested_telnet_prompts_for_login_and_completes_on_new_switch_prompt() {
     assert!(o.replay.finish().is_clean());
 }
 
+#[test]
+fn h3c_long_command_80col_wrapped_echo_is_stripped_cleanly() {
+    let cmd = "rule per tcp source 10.29.13.229 0 destination 172.0.3.24 0 destination-port range 1433 143";
+    let fx = fixture(
+        r#"
+ {"t":0,"dir":"rx","text":"[SZNS_10D#25F_7506E_Core-acl-ipv4-adv-3201]"},
+ {"t":100,"dir":"tx","text":"rule per tcp source 10.29.13.229 0 destination 172.0.3.24 0 destination-port range 1433 143\r"},
+ {"t":110,"dir":"rx","text":"rule per tcp source 10.29.13.229 0 de\r\nstination 172.0.3.24 0 destination-port range 1433 143\r\n[SZNS_10D#25F_7506E_Core-acl-ipv4-adv-3201]"}"#,
+    );
+    let mut cfg = SessionConfig::new(VendorProfile::h3c());
+    cfg.cols = 80;
+    cfg.quiet_ms = 30;
+    cfg.flush_ms = 20;
+    let o = run(&fx, ChunkSpec::Recorded, strict(), cfg, vec![(100, run_cmd(1, cmd))], vec![]);
+    let (out, end_prompt, outcome) = done(&o.events, 1);
+    assert_eq!(outcome, replaykit::session::Outcome::Completed);
+    assert_eq!(end_prompt.as_deref(), Some("[SZNS_10D#25F_7506E_Core-acl-ipv4-adv-3201]"));
+    assert!(out.is_empty(), "wrapped 80-col command echo must be stripped completely, got: {out:?}");
+    assert!(o.replay.finish().is_clean());
+}
+
+
 
 

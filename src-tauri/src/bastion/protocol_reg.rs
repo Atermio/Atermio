@@ -21,7 +21,21 @@ pub fn current_exe_path_string() -> String {
 }
 
 pub fn is_valid_scheme(scheme: &str) -> bool {
-    matches!(scheme, "aiterminal" | "jms" | "ssh" | "telnet")
+    matches!(
+        scheme,
+        "aiterminal" | "jms" | "jms2" | "ssh" | "sftp" | "telnet" | "rdp" | "vnc"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn decode_windows_cmd_output(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let (decoded, _, _) = encoding_rs::GBK.decode(bytes);
+            decoded.into_owned()
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -38,7 +52,7 @@ pub fn query_scheme_status(scheme: &str) -> ProtocolRegistrationStatus {
     let exe = current_exe_path_string().to_lowercase();
     if let Ok(out) = output {
         if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
+            let text = decode_windows_cmd_output(&out.stdout);
             for line in text.lines() {
                 if let Some(idx) = line.find("REG_SZ") {
                     let cmd = line[idx + 6..].trim().to_string();
@@ -94,7 +108,7 @@ pub fn register_scheme(scheme: &str) -> Result<ProtocolRegistrationStatus, Strin
         if !out.status.success() {
             return Err(format!(
                 "Registry registration failed: {}",
-                String::from_utf8_lossy(&out.stderr)
+                decode_windows_cmd_output(&out.stderr)
             ));
         }
     }
@@ -155,7 +169,7 @@ pub fn register_scheme(scheme: &str) -> Result<ProtocolRegistrationStatus, Strin
     let exe = current_exe_path_string();
     let desktop_path = apps_dir.join("aiterminal.desktop");
     let desktop_content = format!(
-        "[Desktop Entry]\nType=Application\nName=AITerminal\nExec=\"{}\" %u\nTerminal=false\nMimeType=x-scheme-handler/aiterminal;x-scheme-handler/jms;x-scheme-handler/ssh;x-scheme-handler/telnet;\n",
+        "[Desktop Entry]\nType=Application\nName=AITerminal\nExec=\"{}\" %u\nTerminal=false\nMimeType=x-scheme-handler/aiterminal;x-scheme-handler/jms;x-scheme-handler/jms2;x-scheme-handler/ssh;x-scheme-handler/sftp;x-scheme-handler/telnet;x-scheme-handler/rdp;x-scheme-handler/vnc;\n",
         exe
     );
     std::fs::write(&desktop_path, desktop_content).map_err(|e| e.to_string())?;

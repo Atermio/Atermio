@@ -116,6 +116,11 @@ export function mergeStreamOutputChunks(
     }
 
     if (!strippedLine) {
+      // Preserve explicit blank lines (e.g. between H3C `dis acl all` ACL sections) during live streaming,
+      // while ignoring lines that only contained ANSI codes or pager markers stripped to empty.
+      if (payloadLine.trim() === '' && !isCrUpdate && !isLivePromptChunk && out.length > 0) {
+        out = out.endsWith('\n') ? `${out}\n` : `${out}\n\n`;
+      }
       lastWasCr = isCrUpdate;
       continue;
     }

@@ -13,6 +13,12 @@ import { AiConfig, AiSuggestion, RemoteSessionPayload } from '../types';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+import { TerminalSearchBar } from './TerminalSearchBar';
+import { useXtermSearch } from '../hooks/useXtermSearch';
+import {
+  resolveTerminalContextBudget,
+  truncateTerminalContextTail,
+} from '../utils/aiContextBudget';
 
 interface InteractiveTerminalProps {
   /** PTY session ID */
@@ -77,6 +83,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const xtermSearch = useXtermSearch({ termRef, isActive });
   const isUserScrolledUpRef = useRef(false);
   const pendingPtyChunksRef = useRef<string[]>([]);
   const performScrollRef = useRef<(deltaY: number, lineCount?: number) => void>(() => {});
@@ -133,13 +140,14 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
 
   const publishInteractiveSnapshot = () => {
     if (!parentSessionId || !termRef.current) return;
-    const text = getBufferContext(100);
+    const budget = resolveTerminalContextBudget(aiConfig);
+    const text = getBufferContext(budget.bufferLines);
     if (!text.trim()) return;
     window.dispatchEvent(
       new CustomEvent('aiterminal-pane-snapshot', {
         detail: {
           sessionId: parentSessionId,
-          recentText: text.slice(-12000),
+          recentText: truncateTerminalContextTail(text, budget.totalMaxChars),
         },
       })
     );
@@ -156,7 +164,11 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     try {
       const kbCfg = getKbConfig();
       const mcpServers = getSavedMcpServers().filter((s) => s.enabled);
-      const bufferCtx = getBufferContext(80);
+      const budget = resolveTerminalContextBudget(aiConfig);
+      const bufferCtx = truncateTerminalContextTail(
+        getBufferContext(budget.bufferLines),
+        budget.totalMaxChars
+      );
       const envDesc =
         environmentLabel ||
         `Interactive Sub-CLI (${command}${detectedPromptRef.current ? ` · prompt: ${detectedPromptRef.current}` : ''})`;
@@ -197,9 +209,18 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     termRef.current?.focus();
   };
 
+  const aiConfigRef = useRef(aiConfig);
+  aiConfigRef.current = aiConfig;
+
   useEffect(() => {
     if (onRegisterBufferReader) {
-      onRegisterBufferReader(() => getBufferContext(60));
+      onRegisterBufferReader(() => {
+        const budget = resolveTerminalContextBudget(aiConfigRef.current);
+        return truncateTerminalContextTail(
+          getBufferContext(budget.bufferLines),
+          budget.totalMaxChars
+        );
+      });
     }
   }, [onRegisterBufferReader]);
 
@@ -322,10 +343,20 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     };
     performScrollRef.current = performScroll;
 
-    // Key shortcuts: Ctrl+C copy/interrupt, Ctrl+V paste
+    // Key shortcuts: Ctrl+F search, Ctrl+C copy/interrupt, Ctrl+V paste
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== 'keydown') return true;
       const key = ev.key.toLowerCase();
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && (key === 'f' || ev.code === 'KeyF')) {
+        return false;
+      }
+      if (
+        (ev.ctrlKey && ev.shiftKey && !ev.altKey && (key === 'i' || ev.code === 'KeyI' || key === 'j' || ev.code === 'KeyJ')) ||
+        (ev.metaKey && ev.altKey && !ev.ctrlKey && (key === 'i' || ev.code === 'KeyI' || key === 'j' || ev.code === 'KeyJ'))
+      ) {
+        ev.preventDefault();
+        return false;
+      }
       if ((ev.ctrlKey || ev.metaKey) && key === 'c' && term.hasSelection()) {
         navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('InteractiveTerminal'));
         term.clearSelection();
@@ -672,10 +703,10 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
               setAiBarOpen(true);
               setTimeout(() => aiInputRef.current?.focus(), 30);
             }}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0c1220]/90 hover:bg-indigo-600/25 border border-indigo-500/40 text-indigo-300 hover:text-white text-[11px] font-medium shadow-lg backdrop-blur-md transition-all cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0c1220]/90 hover:bg-indigo-600/25 border border-indigo-500/40 text-indigo-300 hover:text-white text-[11px] font-medium shadow-lg backdrop-blur-md transition-all cursor-pointer shrink-0 whitespace-nowrap"
             title={t('subcli_ai_placeholder')}
           >
-            <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+            <Sparkles className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             <span>{t('subcli_ai_btn')}</span>
           </button>
         ) : (
@@ -824,6 +855,25 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
           </div>
         </div>
       )}
+
+      {/* Built-in xterm.js buffer search bar (Ctrl+F / F3 / Shift+F3) */}
+      <TerminalSearchBar
+        isOpen={xtermSearch.isOpen}
+        query={xtermSearch.query}
+        onQueryChange={xtermSearch.setQuery}
+        caseSensitive={xtermSearch.caseSensitive}
+        onToggleCaseSensitive={xtermSearch.toggleCaseSensitive}
+        useRegex={xtermSearch.useRegex}
+        onToggleUseRegex={xtermSearch.toggleUseRegex}
+        matchCount={xtermSearch.matchCount}
+        currentIndex={xtermSearch.currentIndex}
+        truncated={xtermSearch.truncated}
+        regexError={xtermSearch.regexError}
+        focusTrigger={xtermSearch.focusTrigger}
+        onPrev={xtermSearch.goPrev}
+        onNext={xtermSearch.goNext}
+        onClose={xtermSearch.closeSearch}
+      />
     </div>
   );
 };

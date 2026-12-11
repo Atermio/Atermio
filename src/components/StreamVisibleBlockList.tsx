@@ -5,6 +5,11 @@ import type { CommandFixSuggestion } from '../utils/commandCorrector';
 import { BLOCK_WINDOW_STEP } from '../utils/blockWindow';
 import { useVirtualBlockWindow } from '../hooks/useVirtualBlockWindow';
 import { highlightReplStatement, highlightShellCommand } from '../utils/codeHighlighter';
+import {
+  buildTerminalSearchRegex,
+  highlightReactNodeWithSearch,
+} from '../utils/terminalSearch';
+import type { StreamSearchHighlight } from '../hooks/useStreamBlockSearch';
 import { stripTrailingDuplicatePromptLine } from '../utils/streamHelpers';
 import { isCommandNotFoundOutput } from '../utils/streamExecutionHelpers';
 import { useI18n } from '../utils/i18n';
@@ -68,6 +73,7 @@ export interface StreamVisibleBlockListProps {
   setInput: React.Dispatch<React.SetStateAction<string>>;
   setAgentStep: React.Dispatch<React.SetStateAction<number>>;
   onFocusInputWithCursor: (text?: string) => void;
+  searchHighlight?: StreamSearchHighlight | null;
 }
 
 /**
@@ -120,9 +126,17 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
   setInput,
   setAgentStep,
   onFocusInputWithCursor,
+  searchHighlight = null,
 }) => {
   const { t } = useI18n();
   const { lastReviewIndex, lastApprovalIndex, lastPromptIndex } = lastBlockIndices;
+  const searchPromptRegex = React.useMemo(() => {
+    if (!searchHighlight?.query) return null;
+    return buildTerminalSearchRegex(searchHighlight.query, {
+      caseSensitive: searchHighlight.caseSensitive,
+      useRegex: searchHighlight.useRegex,
+    }).regex;
+  }, [searchHighlight?.query, searchHighlight?.caseSensitive, searchHighlight?.useRegex]);
   const visibleSlice =
     visibleBlockWindow.startIdx > 0 ? blocks.slice(visibleBlockWindow.startIdx) : blocks;
   const { range: virtualRange, getBlockRef } = useVirtualBlockWindow(
@@ -209,27 +223,39 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
 
           const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
           const displayPrefix = prefixText ? `${prefixText} ` : '';
+          const hasBlockMatch = Boolean(searchHighlight?.blockMatchCounts[block.id]);
+          const isActiveSearchBlock = searchHighlight?.activeBlockId === block.id;
+          const basePromptNode = block.data.isAiIntent
+            ? block.data.promptText
+            : block.data.replStatement
+            ? highlightReplStatement(
+                block.data.promptText || '',
+                block.data.replDialect,
+                `repl-${block.id}`
+              )
+            : highlightShellCommand(block.data.promptText || '');
+          const promptNode =
+            hasBlockMatch && searchPromptRegex
+              ? highlightReactNodeWithSearch(
+                  basePromptNode,
+                  searchPromptRegex,
+                  isActiveSearchBlock ? searchHighlight?.activeOccurrenceInBlock ?? null : null
+                )
+              : basePromptNode;
 
           return (
             <div
               key={block.id}
+              data-search-block-id={block.id}
               ref={bindHeightRef}
               className={`relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all ${
                 block.data.replStatement ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
+              } ${
+                isActiveSearchBlock ? 'ring-1 ring-amber-400/50 bg-amber-500/[0.05] rounded-md px-1 -mx-1' : ''
               }`}
             >
               <span className="text-emerald-400 font-semibold">{displayPrefix}</span>
-              <span className="text-slate-100 font-medium">
-                {block.data.isAiIntent
-                  ? block.data.promptText
-                  : block.data.replStatement
-                  ? highlightReplStatement(
-                      block.data.promptText || '',
-                      block.data.replDialect,
-                      `repl-${block.id}`
-                    )
-                  : highlightShellCommand(block.data.promptText || '')}
-              </span>
+              <span className="text-slate-100 font-medium">{promptNode}</span>
               {block.data.replOrigin && block.data.replOrigin !== 'user' && (
                 <span className="ml-2 inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 text-[10px] font-sans align-middle select-none">
                   <Bot className="w-2.5 h-2.5" />
@@ -249,8 +275,16 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
               ? block.data.status
               : 'pending';
           const blockGoal = block.data.goal || '';
+          const isActiveSearchBlock = searchHighlight?.activeBlockId === block.id;
           return (
-            <div key={block.id} ref={bindHeightRef} className="w-full my-1">
+            <div
+              key={block.id}
+              data-search-block-id={block.id}
+              ref={bindHeightRef}
+              className={`w-full my-1 ${
+                isActiveSearchBlock ? 'ring-1 ring-amber-400/60 rounded-xl' : ''
+              }`}
+            >
               <AiApprovalBlock
                 id={block.id}
                 suggestion={block.data.suggestion}
@@ -329,14 +363,25 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
             return null;
           }
           const replMeta = block.data.replMeta;
+          const hasBlockMatch = Boolean(searchHighlight?.blockMatchCounts[block.id]);
+          const isActiveSearchBlock = searchHighlight?.activeBlockId === block.id;
+          const blockSearchQuery = hasBlockMatch ? searchHighlight?.query : undefined;
+          const blockSearchCase = hasBlockMatch ? searchHighlight?.caseSensitive : undefined;
+          const blockSearchRegex = hasBlockMatch ? searchHighlight?.useRegex : undefined;
+          const blockSearchActiveOcc = isActiveSearchBlock
+            ? searchHighlight?.activeOccurrenceInBlock ?? null
+            : null;
           return (
             <div
               key={block.id}
+              data-search-block-id={block.id}
               ref={bindHeightRef}
               className={`py-0.5 select-text ${
                 block.data.replStatement || block.data.replArchive
                   ? 'ml-3 pl-3 border-l-2 border-indigo-500/35'
                   : ''
+              } ${
+                isActiveSearchBlock ? 'ring-1 ring-amber-400/50 bg-amber-500/[0.04] rounded-md px-1 -mx-1' : ''
               }`}
             >
               <StreamCommandPrefixBadges
@@ -360,6 +405,10 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
                       status="running"
                       isSwitch={isSwitch}
                       promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
+                      searchQuery={blockSearchQuery}
+                      searchCaseSensitive={blockSearchCase}
+                      searchUseRegex={blockSearchRegex}
+                      searchActiveOccurrence={blockSearchActiveOcc}
                     />
                   ) : null}
                   {showRunningBadge ? (
@@ -399,6 +448,10 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
                     onAnalyzeBlockById={isAgentActive ? handleAnalyzeBlockById : undefined}
                     onRunCommand={handleRunCardCommand}
                     onFillCommand={handleFillCardCommand}
+                    searchQuery={blockSearchQuery}
+                    searchCaseSensitive={blockSearchCase}
+                    searchUseRegex={blockSearchRegex}
+                    searchActiveOccurrence={blockSearchActiveOcc}
                   />
                   <StreamCommandPostFixCards
                     command={block.data.command || ''}
@@ -457,8 +510,16 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
           // Never auto-execute stale leftover review commands
           const isLatestActiveReview = idx === lastReviewIndex && lastReviewIndex > lastPromptIndex;
           const reviewGoal = block.data.goal || '';
+          const isActiveSearchBlock = searchHighlight?.activeBlockId === block.id;
           return (
-            <div key={block.id} ref={bindHeightRef} className="w-full my-1">
+            <div
+              key={block.id}
+              data-search-block-id={block.id}
+              ref={bindHeightRef}
+              className={`w-full my-1 ${
+                isActiveSearchBlock ? 'ring-1 ring-amber-400/60 rounded-xl' : ''
+              }`}
+            >
               <AiReviewBlock
                 id={block.id}
                 review={block.data.review}

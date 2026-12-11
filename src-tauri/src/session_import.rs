@@ -183,11 +183,11 @@ fn collect_import(
         collect_xterminal(paths, selected_ids, &mut drafts, &mut errors, &mut secrets);
     } else {
         for raw_path in paths {
-            let p = Path::new(raw_path);
-            match parse_source_path(source, p) {
+            let p = resolve_user_input_path(raw_path);
+            match parse_source_path(source, &p) {
                 Ok(mut parsed) => drafts.append(&mut parsed),
                 Err(msg) => errors.push(ImportErrorInfo {
-                    source_path: normalize_path_str(p),
+                    source_path: normalize_path_str(&p),
                     message: msg,
                 }),
             }
@@ -222,36 +222,180 @@ fn parse_source_path(
     match source {
         ImportSource::SecureCrt => parse_securecrt_path(path),
         ImportSource::Xshell => parse_xshell_path(path),
-        ImportSource::Termius => {
-            if path.is_dir() {
-                return Err("Termius import expects a JSON export file".to_string());
-            }
-            parse_termius_file(path)
-        }
-        ImportSource::MobaXterm => {
-            if path.is_dir() {
-                return Err("MobaXterm import expects a .mxtsessions or .ini file".to_string());
-            }
-            parse_mobaxterm_file(path)
-        }
-        ImportSource::WindTerm => {
-            if path.is_dir() {
-                return Err("WindTerm import expects a user.sessions or JSON file".to_string());
-            }
-            parse_windterm_file(path)
-        }
-        ImportSource::Electerm => {
-            if path.is_dir() {
-                return Err("Electerm import expects a bookmarks.json file".to_string());
-            }
-            parse_electerm_file(path)
-        }
+        ImportSource::Termius => parse_termius_path(path),
+        ImportSource::MobaXterm => parse_mobaxterm_path(path),
+        ImportSource::WindTerm => parse_windterm_path(path),
+        ImportSource::Electerm => parse_electerm_path(path),
         ImportSource::FinalShell => parse_finalshell_path(path),
         ImportSource::XTerminal => Err("XTerminal import requires raw JSON content".to_string()),
     }
 }
 
+fn parse_termius_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, String> {
+    if !path.is_dir() {
+        return parse_termius_file(path);
+    }
+    let mut drafts = Vec::new();
+    visit_files(path, &mut |file| {
+        if file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            if let Ok(mut parsed) = parse_termius_file(file) {
+                drafts.append(&mut parsed);
+            }
+        }
+        Ok(())
+    })?;
+    if drafts.is_empty() {
+        return Err("No Termius JSON session files found in folder".to_string());
+    }
+    Ok(drafts)
+}
+
+fn parse_mobaxterm_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, String> {
+    if !path.is_dir() {
+        return parse_mobaxterm_file(path);
+    }
+    let mut drafts = Vec::new();
+    visit_files(path, &mut |file| {
+        let is_candidate = file.extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("mxtsessions") || e.eq_ignore_ascii_case("ini")
+        });
+        if is_candidate {
+            if let Ok(mut parsed) = parse_mobaxterm_file(file) {
+                drafts.append(&mut parsed);
+            }
+        }
+        Ok(())
+    })?;
+    if drafts.is_empty() {
+        return Err("No MobaXterm (.mxtsessions / .ini) session files found in folder".to_string());
+    }
+    Ok(drafts)
+}
+
+fn parse_windterm_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, String> {
+    if !path.is_dir() {
+        return parse_windterm_file(path);
+    }
+    let mut drafts = Vec::new();
+    visit_files(path, &mut |file| {
+        let is_candidate = file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sessions") || e.eq_ignore_ascii_case("json"))
+            || file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("user.sessions"));
+        if is_candidate {
+            if let Ok(mut parsed) = parse_windterm_file(file) {
+                drafts.append(&mut parsed);
+            }
+        }
+        Ok(())
+    })?;
+    if drafts.is_empty() {
+        return Err("No WindTerm (.sessions / .json) session files found in folder".to_string());
+    }
+    Ok(drafts)
+}
+
+fn parse_electerm_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, String> {
+    if !path.is_dir() {
+        return parse_electerm_file(path);
+    }
+    let mut drafts = Vec::new();
+    visit_files(path, &mut |file| {
+        if file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            if let Ok(mut parsed) = parse_electerm_file(file) {
+                drafts.append(&mut parsed);
+            }
+        }
+        Ok(())
+    })?;
+    if drafts.is_empty() {
+        return Err("No Electerm bookmarks JSON files found in folder".to_string());
+    }
+    Ok(drafts)
+}
+
 // ==================== Text & Path Helpers ====================
+
+fn current_home_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        if !p.trim().is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+        let combined = format!("{}{}", drive, path);
+        if !combined.trim().is_empty() {
+            return Some(PathBuf::from(combined));
+        }
+    }
+    None
+}
+
+fn expand_env_vars_in_path(raw: &str) -> String {
+    let mut result = raw.to_string();
+
+    // Expand Windows %VAR% references
+    let mut search_from = 0usize;
+    while let Some(rel_start) = result[search_from..].find('%') {
+        let start = search_from + rel_start;
+        let after = start + 1;
+        if let Some(rel_end) = result[after..].find('%') {
+            let end = after + rel_end;
+            let var_name = &result[after..end];
+            if !var_name.is_empty()
+                && var_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                if let Ok(val) = std::env::var(var_name) {
+                    result.replace_range(start..=end, &val);
+                    search_from = start + val.len();
+                    continue;
+                }
+            }
+            search_from = end + 1;
+        } else {
+            break;
+        }
+    }
+
+    // Expand $HOME / ${HOME}
+    if result.contains("$HOME") || result.contains("${HOME}") {
+        if let Some(home) = current_home_dir() {
+            let home_str = home.to_string_lossy().to_string();
+            result = result
+                .replace("${HOME}", &home_str)
+                .replace("$HOME", &home_str);
+        }
+    }
+
+    result
+}
+
+pub(crate) fn resolve_user_input_path(raw: &str) -> PathBuf {
+    let cleaned = unquote(raw);
+    let expanded = expand_env_vars_in_path(&cleaned);
+    let trimmed = expanded.trim();
+    if trimmed == "~" {
+        if let Some(home) = current_home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = current_home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
 
 fn normalize_path_str(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
@@ -261,6 +405,21 @@ fn decode_text(bytes: &[u8]) -> String {
     if let Some((enc, bom_len)) = Encoding::for_bom(bytes) {
         let (decoded, _, _) = enc.decode(&bytes[bom_len..]);
         return decoded.into_owned();
+    }
+    // Detect BOM-less UTF-16LE / UTF-16BE (common in Windows Xshell/SecureCRT exports)
+    if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+        let sample_len = bytes.len().min(512);
+        let pairs = sample_len / 2;
+        let odd_nuls = (0..pairs).filter(|&i| bytes[i * 2 + 1] == 0).count();
+        let even_nuls = (0..pairs).filter(|&i| bytes[i * 2] == 0).count();
+        if odd_nuls * 3 >= pairs && even_nuls * 10 < pairs {
+            let (decoded, _, _) = encoding_rs::UTF_16LE.decode(bytes);
+            return decoded.into_owned();
+        }
+        if even_nuls * 3 >= pairs && odd_nuls * 10 < pairs {
+            let (decoded, _, _) = encoding_rs::UTF_16BE.decode(bytes);
+            return decoded.into_owned();
+        }
     }
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
@@ -277,19 +436,53 @@ fn read_text_file(path: &Path) -> Result<String, String> {
     Ok(decode_text(&bytes))
 }
 
+const MAX_SCAN_DEPTH: usize = 12;
+
 fn visit_files<F>(root: &Path, visit: &mut F) -> Result<(), String>
 where
     F: FnMut(&Path) -> Result<(), String>,
 {
-    let mut entries: Vec<PathBuf> = fs::read_dir(root)
-        .map_err(|e| format!("Failed to read directory '{}': {}", normalize_path_str(root), e))?
+    visit_files_inner(root, 0, visit)
+}
+
+fn visit_files_inner<F>(root: &Path, depth: usize, visit: &mut F) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<(), String>,
+{
+    if depth > MAX_SCAN_DEPTH {
+        return Ok(());
+    }
+    let read_dir = match fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(e) => {
+            // Root directory must be readable; unreadable nested subdirectories (e.g., Windows junctions)
+            // are skipped gracefully so scanning the rest of the tree succeeds.
+            if depth == 0 {
+                return Err(format!(
+                    "Failed to read directory '{}': {}",
+                    normalize_path_str(root),
+                    e
+                ));
+            }
+            return Ok(());
+        }
+    };
+    let mut entries: Vec<PathBuf> = read_dir
         .filter_map(|e| e.ok().map(|entry| entry.path()))
         .collect();
     entries.sort();
     for path in entries {
-        if path.is_dir() {
-            visit_files(&path, visit)?;
-        } else if path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            // Avoid infinite directory loops and broken Windows junctions
+            continue;
+        }
+        if ft.is_dir() {
+            visit_files_inner(&path, depth + 1, visit)?;
+        } else if ft.is_file() {
             visit(&path)?;
         }
     }
@@ -839,9 +1032,10 @@ fn securecrt_xml_frame_to_draft(
     ancestors: &[SecureCrtXmlFrame],
 ) -> Option<ImportedConnectionDraft> {
     let sessions_idx = ancestors.iter().position(|a| a.name == "Sessions")?;
-    let protocol = pick_field(&frame.fields, &["protocolname", "protocol"])?;
-    if !protocol.eq_ignore_ascii_case("ssh2") && !protocol.eq_ignore_ascii_case("ssh") {
-        return None;
+    if let Some(protocol) = pick_field(&frame.fields, &["protocolname", "protocol"]) {
+        if !protocol.eq_ignore_ascii_case("ssh2") && !protocol.eq_ignore_ascii_case("ssh") {
+            return None;
+        }
     }
     let host = pick_field(&frame.fields, &["hostname", "host"])?;
     let username = pick_field(&frame.fields, &["username", "user"])
@@ -921,11 +1115,18 @@ fn parse_xshell_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, String
                 if let Ok(d) = parse_xshell_file(file, Some(path)) {
                     drafts.push(d);
                 }
+            } else if file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("xts"))
+            {
+                if let Ok(mut archived) = parse_xshell_archive(file) {
+                    drafts.append(&mut archived);
+                }
             }
             Ok(())
         })?;
         if drafts.is_empty() {
-            return Err("No Xshell .xsh SSH sessions found in folder".to_string());
+            return Err("No Xshell .xsh or .xts SSH sessions found in folder".to_string());
         }
         return Ok(drafts);
     }
@@ -972,12 +1173,28 @@ fn parse_xshell_content(
     let mut fields = BTreeMap::new();
     let mut warnings = Vec::new();
     let mut unsupported_fields = Vec::new();
+    let mut current_section = String::new();
 
     for line in content.lines() {
-        let Some((key, value)) = parse_plain_kv(line) else {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            current_section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((key, value)) = parse_plain_kv(trimmed) else {
             continue;
         };
         let norm = normalize_key(&key);
+        let in_proxy_section = current_section.contains("proxy")
+            || current_section.contains("tunnel")
+            || current_section.contains("forwarding");
+        if in_proxy_section {
+            if !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("none") {
+                warnings.push("Proxy/jump setting was not imported".to_string());
+                unsupported_fields.push(format!("{}:{}", current_section, key));
+            }
+            continue;
+        }
         if looks_like_secret_key(&norm) {
             warnings.push("Password was not imported (encrypted)".to_string());
             unsupported_fields.push(key);
@@ -990,11 +1207,19 @@ fn parse_xshell_content(
             }
             continue;
         }
-        fields.insert(norm, value);
+        // Only insert if not already set from a primary [CONNECTION] section, or when in primary sections
+        let is_primary = current_section.is_empty()
+            || current_section == "connection"
+            || current_section.starts_with("connection:authentication")
+            || current_section == "sessioninfo";
+        if is_primary || !fields.contains_key(&norm) {
+            fields.insert(norm, value);
+        }
     }
 
     if let Some(protocol) = pick_field(&fields, &["protocol"]) {
-        if !protocol.eq_ignore_ascii_case("ssh") {
+        let p_low = protocol.trim().to_ascii_lowercase();
+        if !p_low.starts_with("ssh") {
             return Err(format!("Unsupported Xshell protocol: {}", protocol));
         }
     }
@@ -1577,21 +1802,22 @@ fn electerm_group_segments(
 
 #[derive(Deserialize)]
 struct FinalShellFolder {
-    id: String,
     #[serde(default)]
-    name: String,
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     parent_id: Option<String>,
     #[serde(default)]
-    delete_time: u64,
+    delete_time: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct FinalShellConnection {
     #[serde(default)]
-    name: String,
+    name: Option<String>,
     #[serde(default)]
-    host: String,
+    host: Option<String>,
     #[serde(default)]
     port: Option<serde_json::Value>,
     #[serde(default)]
@@ -1599,9 +1825,11 @@ struct FinalShellConnection {
     #[serde(default)]
     parent_id: Option<String>,
     #[serde(default)]
-    conection_type: Option<i64>,
+    conection_type: Option<serde_json::Value>,
     #[serde(default)]
-    delete_time: u64,
+    connection_type: Option<serde_json::Value>,
+    #[serde(default)]
+    delete_time: Option<u64>,
     #[serde(default)]
     password: Option<serde_json::Value>,
     #[serde(default)]
@@ -1612,21 +1840,31 @@ struct FinalShellConnection {
     port_forwarding_list: Option<serde_json::Value>,
 }
 
-fn parse_finalshell_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, String> {
-    if !path.is_dir() {
-        return Err("FinalShell import expects the FinalShell 'conn' folder".to_string());
+fn finalshell_type_code(val: Option<&serde_json::Value>) -> Option<i64> {
+    match val? {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
     }
-    let conn_root = if path.join("conn").is_dir() {
-        path.join("conn")
-    } else {
-        path.to_path_buf()
-    };
+}
 
+fn parse_finalshell_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, String> {
     let mut files = Vec::new();
-    visit_files(&conn_root, &mut |f| {
-        files.push(f.to_path_buf());
-        Ok(())
-    })?;
+    if path.is_file() {
+        files.push(path.to_path_buf());
+    } else if path.is_dir() {
+        let conn_root = if path.join("conn").is_dir() {
+            path.join("conn")
+        } else {
+            path.to_path_buf()
+        };
+        visit_files(&conn_root, &mut |f| {
+            files.push(f.to_path_buf());
+            Ok(())
+        })?;
+    } else {
+        return Err("FinalShell import expects the FinalShell 'conn' folder or a *_connect_config.json file".to_string());
+    }
 
     let mut folders = HashMap::new();
     for f in files.iter().filter(|p| {
@@ -1635,8 +1873,9 @@ fn parse_finalshell_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, St
     }) {
         if let Ok(text) = read_text_file(f) {
             if let Ok(folder) = serde_json::from_str::<FinalShellFolder>(&text) {
-                if folder.delete_time == 0 && !folder.id.trim().is_empty() {
-                    folders.insert(folder.id.clone(), folder);
+                let id = folder.id.as_deref().unwrap_or("").trim().to_string();
+                if folder.delete_time.unwrap_or(0) == 0 && !id.is_empty() {
+                    folders.insert(id, folder);
                 }
             }
         }
@@ -1646,7 +1885,7 @@ fn parse_finalshell_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, St
     for f in files.iter().filter(|p| {
         p.file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with("_connect_config.json"))
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with("_connect_config.json"))
     }) {
         let Ok(text) = read_text_file(f) else {
             continue;
@@ -1654,17 +1893,20 @@ fn parse_finalshell_path(path: &Path) -> Result<Vec<ImportedConnectionDraft>, St
         let Ok(conn) = serde_json::from_str::<FinalShellConnection>(&text) else {
             continue;
         };
-        if conn.delete_time != 0 || conn.conection_type != Some(100) {
+        let conn_type = finalshell_type_code(conn.conection_type.as_ref())
+            .or_else(|| finalshell_type_code(conn.connection_type.as_ref()));
+        if conn.delete_time.unwrap_or(0) != 0 || conn_type != Some(100) {
             continue;
         }
-        let host = conn.host.trim().to_string();
+        let host = conn.host.as_deref().unwrap_or("").trim().to_string();
         if host.is_empty() {
             continue;
         }
-        let name = if conn.name.trim().is_empty() {
+        let raw_name = conn.name.as_deref().unwrap_or("").trim();
+        let name = if raw_name.is_empty() {
             host.clone()
         } else {
-            conn.name.trim().to_string()
+            raw_name.to_string()
         };
         let username = conn
             .user_name
@@ -1747,8 +1989,8 @@ fn finalshell_group_segments(
     let mut current = parent_id;
     while visited.insert(current) {
         let folder = folders.get(current)?;
-        if !folder.name.trim().is_empty() {
-            segments.push(folder.name.trim().to_string());
+        if let Some(fname) = folder.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            segments.push(fname.to_string());
         }
         let Some(pid) = folder.parent_id.as_deref() else {
             break;
@@ -1798,12 +2040,68 @@ fn collect_xterminal(
     let mut key_files: Vec<PathBuf> = Vec::new();
     let mut records: Vec<XTerminalRecord> = Vec::new();
 
-    for path in paths {
-        let text = match read_xterminal_file(Path::new(path)) {
+    // Expand directories into candidate XTerminal text/key files
+    let mut expanded_files: Vec<PathBuf> = Vec::new();
+    for raw_path in paths {
+        let resolved = resolve_user_input_path(raw_path);
+        if !resolved.exists() {
+            errors.push(ImportErrorInfo {
+                source_path: normalize_path_str(&resolved),
+                message: format!("Path does not exist: {}", normalize_path_str(&resolved)),
+            });
+            continue;
+        }
+        if resolved.is_dir() {
+            let mut found_in_dir = Vec::new();
+            if let Err(msg) = visit_files(&resolved, &mut |f| {
+                if let Ok(meta) = f.metadata() {
+                    if meta.is_file() && meta.len() <= MAX_XTERMINAL_FILE_BYTES {
+                        let ext = f
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let fname = f
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if matches!(ext.as_str(), "txt" | "pem" | "key" | "ppk")
+                            || fname.starts_with("id_")
+                            || fname == "ssh"
+                            || fname.starts_with("ssh.")
+                        {
+                            found_in_dir.push(f.to_path_buf());
+                        }
+                    }
+                }
+                Ok(())
+            }) {
+                errors.push(ImportErrorInfo {
+                    source_path: normalize_path_str(&resolved),
+                    message: msg,
+                });
+            } else if found_in_dir.is_empty() {
+                errors.push(ImportErrorInfo {
+                    source_path: normalize_path_str(&resolved),
+                    message: "No XTerminal SSH export files (.txt / key files) found in folder"
+                        .to_string(),
+                });
+            } else {
+                expanded_files.append(&mut found_in_dir);
+            }
+        } else {
+            expanded_files.push(resolved);
+        }
+    }
+
+    for file_path in &expanded_files {
+        let path_str = normalize_path_str(file_path);
+        let text = match read_xterminal_file(file_path) {
             Ok(t) => t,
             Err(msg) => {
                 errors.push(ImportErrorInfo {
-                    source_path: path.clone(),
+                    source_path: path_str,
                     message: msg,
                 });
                 continue;
@@ -1812,7 +2110,7 @@ fn collect_xterminal(
         if text.lines().next().is_some_and(|l| {
             l.starts_with("-----BEGIN ") && l.ends_with("PRIVATE KEY-----")
         }) {
-            key_files.push(PathBuf::from(path));
+            key_files.push(file_path.clone());
             continue;
         }
         for (idx, raw_line) in text.lines().enumerate() {
@@ -1820,10 +2118,10 @@ fn collect_xterminal(
             if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                 continue;
             }
-            match parse_xterminal_record(path, idx + 1, line, selected_ids) {
+            match parse_xterminal_record(&path_str, idx + 1, line, selected_ids) {
                 Some(rec) => records.push(rec),
                 None => errors.push(ImportErrorInfo {
-                    source_path: path.clone(),
+                    source_path: path_str.clone(),
                     message: format!("Invalid or unsupported XTerminal SSH row {}", idx + 1),
                 }),
             }
@@ -2218,6 +2516,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved[0].password.as_deref(), Some("sec\"ret"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_directory_scanning_and_parser_fixes() {
+        let dir = std::env::temp_dir().join(format!(
+            "aiterminal_import_dir_fix_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. MobaXterm inside a directory + quoted path
+        let moba_dir = dir.join("moba_folder");
+        fs::create_dir_all(&moba_dir).unwrap();
+        fs::write(
+            moba_dir.join("prod.mxtsessions"),
+            "[Bookmarks]\nSubRep=\nImgNum=42\nWeb01=#109#0%10.10.0.5%22%ubuntu%%-1%-1%%%%%0%0%0%%%-1%0%0%0%%1080%%0%0%1#MobaFont%10%0%0%-1%15%236,236,236%30,30,30%180,180,192%0%-1%0%%xterm%-1%-1%_Std_Colors_0_%80%24%0%1%-1%<none>%%0#0#\n",
+        )
+        .unwrap();
+        let quoted_moba_dir = format!("\"{}\"", moba_dir.to_string_lossy());
+        let moba_prev = preview_import(
+            ImportSource::MobaXterm,
+            &[quoted_moba_dir],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(moba_prev.drafts.len(), 1);
+        assert_eq!(moba_prev.drafts[0].host, "10.10.0.5");
+
+        // 2. Xshell with [CONNECTION:PROXY], Protocol=SSH2, and BOM-less UTF-16LE
+        let xsh_dir = dir.join("xshell_folder");
+        fs::create_dir_all(&xsh_dir).unwrap();
+        let xsh_text = "[CONNECTION]\r\nProtocol=SSH2\r\nHost=10.20.30.40\r\nPort=2222\r\n[CONNECTION:AUTHENTICATION]\r\nUserName=ops\r\n[CONNECTION:PROXY]\r\nHost=192.168.99.99\r\nPort=1080\r\n";
+        let utf16_bytes: Vec<u8> = xsh_text
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        fs::write(xsh_dir.join("edge.xsh"), utf16_bytes).unwrap();
+        let xsh_prev = preview_import(
+            ImportSource::Xshell,
+            &[xsh_dir.to_string_lossy().to_string()],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(xsh_prev.drafts.len(), 1);
+        assert_eq!(xsh_prev.drafts[0].host, "10.20.30.40");
+        assert_eq!(xsh_prev.drafts[0].port, 2222);
+        assert_eq!(xsh_prev.drafts[0].username, "ops");
+
+        // 3. FinalShell with uppercase filename suffix, null fields, and string connection_type
+        let fs_dir = dir.join("fs_null_safe");
+        fs::create_dir_all(&fs_dir).unwrap();
+        fs::write(
+            fs_dir.join("Node_Connect_Config.JSON"),
+            r#"{"name":null,"host":"10.99.88.77","port":"2200","user_name":"admin","connection_type":"100","delete_time":null}"#,
+        )
+        .unwrap();
+        let fs_prev = preview_import(
+            ImportSource::FinalShell,
+            &[fs_dir.to_string_lossy().to_string()],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(fs_prev.drafts.len(), 1);
+        assert_eq!(fs_prev.drafts[0].host, "10.99.88.77");
+        assert_eq!(fs_prev.drafts[0].port, 2200);
 
         let _ = fs::remove_dir_all(&dir);
     }

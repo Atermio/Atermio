@@ -6,6 +6,10 @@ import {
   stripTerminalEscapes,
 } from '../utils/terminalColorizer';
 import {
+  buildTerminalSearchRegex,
+  highlightReactNodeWithSearch,
+} from '../utils/terminalSearch';
+import {
   parseStructuredCommandOutput,
   getStructuredCardPreference,
   setStructuredCardPreference,
@@ -43,6 +47,11 @@ interface TerminalFlowBlockProps {
    * horizontal scrolling, 'auto' (default) picks nowrap for tabular output.
    */
   wrapMode?: 'wrap' | 'nowrap' | 'auto';
+  /** Active terminal search highlighting (only passed for blocks that match the query) */
+  searchQuery?: string;
+  searchCaseSensitive?: boolean;
+  searchUseRegex?: boolean;
+  searchActiveOccurrence?: number | null;
 }
 
 export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
@@ -61,6 +70,10 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
   onRunCommand,
   onFillCommand,
   wrapMode = 'auto',
+  searchQuery,
+  searchCaseSensitive = false,
+  searchUseRegex = false,
+  searchActiveOccurrence = null,
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
@@ -155,7 +168,9 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
     [structuredKind]
   );
 
-  const isCardRendered = Boolean(!isCollapsed && viewAsCard && structuredData);
+  const isCardRendered = Boolean(
+    !isCollapsed && viewAsCard && structuredData && !searchQuery
+  );
 
   const renderedOutput = useMemo(
     () =>
@@ -173,6 +188,16 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
     [isCollapsed, isCardRendered, output, isSwitch, promptPrefix, command, theme, modernProgressBars, effectiveWrapMode]
   );
 
+  const displayRenderedOutput = useMemo(() => {
+    if (!renderedOutput || !searchQuery) return renderedOutput;
+    const { regex } = buildTerminalSearchRegex(searchQuery, {
+      caseSensitive: searchCaseSensitive,
+      useRegex: searchUseRegex,
+    });
+    if (!regex) return renderedOutput;
+    return highlightReactNodeWithSearch(renderedOutput, regex, searchActiveOccurrence);
+  }, [renderedOutput, searchQuery, searchCaseSensitive, searchUseRegex, searchActiveOccurrence]);
+
   const handleCopy = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
     try {
@@ -188,19 +213,21 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
 
   return (
     <div className={`group/flowblock relative my-0.5 w-full bg-transparent border-none ${className}`}>
-      {/* Floating top action bar — strictly hidden until hovered, and omitted in Card View so it never covers card header controls */}
+      {/* Floating top action bar — strictly hidden until hovered, non-selectable so dragging across output never copies duration or controls */}
       {!isCardRendered && (
         <div
-          className={`absolute top-0 right-2 z-10 flex items-center gap-1 opacity-0 pointer-events-none group-hover/flowblock:opacity-100 group-hover/flowblock:pointer-events-auto transition-opacity backdrop-blur-sm border rounded-md px-1.5 py-0.5 shadow-md ${
+          className={`absolute top-0 right-2 z-10 flex items-center gap-1 select-none opacity-0 pointer-events-none group-hover/flowblock:opacity-100 group-hover/flowblock:pointer-events-auto transition-opacity backdrop-blur-sm border rounded-md px-1.5 py-0.5 shadow-md ${
             theme.isLight
               ? 'bg-white/95 border-slate-300/90'
               : 'bg-slate-900/90 border-slate-800/80'
           }`}
         >
           {executionTimeMs !== undefined && executionTimeMs > 0 && (
-            <span className="text-[10px] text-slate-500 font-mono px-1 py-0.2">
-              {executionTimeMs}ms
-            </span>
+            <span
+              aria-label={`${executionTimeMs}ms`}
+              data-duration={`${executionTimeMs}ms`}
+              className="text-[10px] text-slate-500 font-mono px-1 py-0.2 select-none before:content-[attr(data-duration)]"
+            />
           )}
           {structuredData && !isCollapsed && (
             <button
@@ -306,7 +333,7 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
           />
         ) : (
           <div className="w-full select-text">
-            {renderedOutput}
+            {displayRenderedOutput}
           </div>
         )
       ) : (

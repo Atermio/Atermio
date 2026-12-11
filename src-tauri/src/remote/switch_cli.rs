@@ -63,7 +63,16 @@ pub fn is_interactive_prompt_text(s: &str) -> bool {
 }
 
 pub fn is_telnet_prompt(s: &str) -> bool {
-    let trimmed = s.trim_end();
+    // Strip ANSI escape sequences, NUL/BEL control padding, and CR/BS overwrites first so
+    // leading control sequences before `<SZNS_10D#...>` never bypass the `<...>` guard below.
+    let cleaned_owned;
+    let normalized = if s.bytes().any(|b| b == 0x1B || b == 0x08 || b == 0x7F || b == 0x00 || b == 0x07 || b == b'\r') {
+        cleaned_owned = apply_backspaces(s).replace(['\0', '\x07'], "");
+        cleaned_owned.as_str()
+    } else {
+        s
+    };
+    let trimmed = normalized.trim_end();
     if trimmed.is_empty() || trimmed.ends_with(':') {
         return false;
     }
@@ -104,9 +113,9 @@ pub fn is_telnet_prompt(s: &str) -> bool {
         }
 
         // 1. H3C Comware / Huawei VRP prompt: <hostname> or [hostname] or [hostname-view]
-        // Examples: <BL3F-JG10-10.0.0.27>, <SZNS_10D#1-10.0.0.1>, [BL3F-JG10-10.0.0.27-Vlan-interface300]
+        // Examples: <BL3F-JG10-10.0.0.27>, <SZNS_10D#25F_7506E_Core>, [BL3F-JG10-10.0.0.27-Vlan-interface300]
         // IMPORTANT: If a line starts with '<' (or non-Linux '['), it MUST be closed with '>' (or ']')
-        // so switch sysnames containing '#' (e.g. `<SZNS_10D#1>`) are never truncated mid-prompt!
+        // so switch sysnames containing '#' (e.g. `<SZNS_10D#25F_7506E_Core>`) are never truncated mid-prompt!
         if l.starts_with('<') {
             if !l.ends_with('>') {
                 return false;
@@ -129,8 +138,12 @@ pub fn is_telnet_prompt(s: &str) -> bool {
         }
 
         // 2. Cisco IOS / Arista EOS / Linux shell prompt: Hostname# or Hostname> or user@host:~$
-        // Must end with '#', '>', or '$' and have an alphanumeric hostname before it (no spaces before prompt char)
+        // Must end with '#', '>', or '$' and have an alphanumeric hostname before it (no spaces before prompt char).
+        // Reject any unclosed '<' or '[' (e.g. partial `<SZNS_10D#` or `[SZNS_10D#` fragments).
         if l.ends_with('#') || l.ends_with('>') || l.ends_with('$') {
+            if (l.contains('<') && !l.ends_with('>')) || (l.contains('[') && !l.contains(']')) {
+                return false;
+            }
             // Linux prompt: [root@ks ~]# or user@host:~$
             if l.starts_with('[') && (l.contains('@') || l.contains('~')) {
                 return true;
@@ -481,28 +494,10 @@ pub fn clean_switch_final_output(raw_output: &str, trimmed_cmd: &str) -> String 
         clean_lines.push(line_final);
     }
 
-    // Strip echoed command from start of stdout if present
+    // Strip echoed command (single-line or terminal-wrapped across multiple lines) from start of stdout
     let first_cmd = trimmed_cmd.lines().next().unwrap_or("").trim();
-    if let Some(first) = clean_lines.first() {
-        let ft = first.trim();
-        let is_echo = if ft == trimmed_cmd || (!first_cmd.is_empty() && ft == first_cmd) {
-            true
-        } else if ft.ends_with(trimmed_cmd) || (!first_cmd.is_empty() && ft.ends_with(first_cmd)) {
-            let cmd_to_strip = if ft.ends_with(trimmed_cmd) { trimmed_cmd } else { first_cmd };
-            let prefix = ft[..ft.len() - cmd_to_strip.len()].trim();
-            prefix.is_empty()
-                || prefix.starts_with('<')
-                || prefix.starts_with('[')
-                || prefix.ends_with('#')
-                || prefix.ends_with('>')
-                || prefix.ends_with('$')
-                || is_telnet_prompt(prefix)
-        } else {
-            false
-        };
-        if is_echo {
-            clean_lines.remove(0);
-        }
+    if !strip_leading_switch_command_echo(&mut clean_lines, trimmed_cmd) && !first_cmd.is_empty() && first_cmd != trimmed_cmd {
+        strip_leading_switch_command_echo(&mut clean_lines, first_cmd);
     }
 
     // Strip leading blank lines
@@ -527,7 +522,229 @@ pub fn clean_switch_final_output(raw_output: &str, trimmed_cmd: &str) -> String 
 }
 
 
-/// Returns whether a switch command is a view-exit / session-exit command (`quit`, `exit`, `logout`, etc.).
+/// Strips an optional leading switch prompt (`<SW>`, `[SW-view]`, `Switch(config)#`, `Router>`)
+/// from a trimmed echoed command line, returning the remaining command body.
+pub fn strip_leading_switch_prompt(trimmed: &str) -> &str {
+    if trimmed.starts_with('<') {
+        if let Some(i) = trimmed.find('>') {
+            let prompt_part = &trimmed[..=i];
+            if is_telnet_prompt(prompt_part) {
+                return trimmed[i + 1..].trim();
+            }
+        }
+    } else if trimmed.starts_with('[') {
+        if let Some(i) = trimmed.find(']') {
+            let prompt_part = &trimmed[..=i];
+            if is_telnet_prompt(prompt_part) {
+                return trimmed[i + 1..].trim();
+            }
+        }
+    } else {
+        // Cisco / Ruijie / Arista prompts like `Switch(config-if)#cmd` or `Router> cmd`
+        for delim in ['#', '>'] {
+            if let Some(i) = trimmed.find(delim) {
+                let prompt_part = &trimmed[..=i];
+                if is_telnet_prompt(prompt_part) {
+                    return trimmed[i + 1..].trim();
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+/// Attempts to consume `chunk` as a prefix of `remaining`, tolerating ASCII whitespace dropped
+/// by `.trim()` at an 80-column (or terminal-width) wrap boundary.
+fn consume_wrapped_echo_chunk(remaining: &str, chunk: &str) -> Option<usize> {
+    if chunk.is_empty() || remaining.is_empty() {
+        return None;
+    }
+    if remaining.starts_with(chunk) {
+        return Some(chunk.len());
+    }
+    let rem_trimmed = remaining.trim_start();
+    let ws_skipped = remaining.len() - rem_trimmed.len();
+    if ws_skipped > 0 && rem_trimmed.starts_with(chunk) {
+        return Some(ws_skipped + chunk.len());
+    }
+    None
+}
+
+/// Result of feeding a single received CLI line into [`SwitchEchoTracker`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum EchoFeedResult {
+    /// Complete single-line command echo matched and suppressed.
+    ConsumedSingle,
+    /// Partial prefix of a terminal-wrapped command echo buffered tentatively; do not emit yet.
+    Buffered,
+    /// Final continuation line completed the wrapped command echo; all buffered echo lines discarded.
+    ConsumedWrapped,
+    /// Line is not part of the command echo. Any previously buffered tentative lines are returned
+    /// in order so the caller can emit them before handling the current line.
+    NotEcho { flushed: Vec<String> },
+}
+
+/// Stateful command-echo filter for network switches (H3C Comware, Huawei VRP, Cisco IOS, Ruijie).
+///
+/// Handles both single-line command echoes and multi-line wrapped echoes (e.g., when
+/// `prompt_len + cmd_len > 80` causes Comware/VRP to emit cursor-positioned spaces + a wrapped
+/// command across 2+ lines). Tentative prefix lines are buffered and only discarded once the
+/// full command echo is verified; any mismatch flushes them intact so real output is never lost.
+pub struct SwitchEchoTracker {
+    cmd: String,
+    matched_bytes: usize,
+    buffered: Vec<String>,
+    done: bool,
+}
+
+impl SwitchEchoTracker {
+    const MAX_WRAPPED_LINES: usize = 12;
+
+    pub fn new(trimmed_cmd: &str) -> Self {
+        let cmd = trimmed_cmd.trim().to_string();
+        let done = cmd.is_empty();
+        Self {
+            cmd,
+            matched_bytes: 0,
+            buffered: Vec::new(),
+            done,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.buffered.is_empty()
+    }
+
+    /// Flushes any tentatively buffered lines (e.g. when a prompt, pager, or EOF interrupts
+    /// an incomplete prefix match) and marks echo tracking finished.
+    pub fn flush_pending(&mut self) -> Vec<String> {
+        self.done = true;
+        self.matched_bytes = 0;
+        std::mem::take(&mut self.buffered)
+    }
+
+    /// Feeds one `clean_line` (after `apply_backspaces`, before pager stripping) into the tracker.
+    pub fn feed(&mut self, clean_line: &str) -> EchoFeedResult {
+        if self.done {
+            return EchoFeedResult::NotEcho { flushed: Vec::new() };
+        }
+        let trimmed = clean_line.trim();
+        if trimmed.is_empty() {
+            if self.buffered.is_empty() {
+                return EchoFeedResult::NotEcho { flushed: Vec::new() };
+            }
+            return EchoFeedResult::NotEcho {
+                flushed: self.flush_pending(),
+            };
+        }
+
+        if self.matched_bytes == 0 {
+            if is_telnet_prompt(trimmed) {
+                // A bare prompt arriving before the command echo must not disarm the tracker.
+                return EchoFeedResult::NotEcho { flushed: Vec::new() };
+            }
+            if is_switch_command_echo(trimmed, &self.cmd) {
+                self.done = true;
+                return EchoFeedResult::ConsumedSingle;
+            }
+            let body = strip_leading_switch_prompt(trimmed);
+            if let Some(consumed) = consume_wrapped_echo_chunk(&self.cmd, body) {
+                if consumed < self.cmd.len() {
+                    self.matched_bytes = consumed;
+                    self.buffered.push(clean_line.to_string());
+                    return EchoFeedResult::Buffered;
+                }
+                self.done = true;
+                return EchoFeedResult::ConsumedSingle;
+            }
+            self.done = true;
+            return EchoFeedResult::NotEcho { flushed: Vec::new() };
+        }
+
+        // Continuation line of a wrapped echo
+        let remaining = &self.cmd[self.matched_bytes..];
+        if let Some(consumed) = consume_wrapped_echo_chunk(remaining, trimmed) {
+            self.matched_bytes += consumed;
+            if self.cmd[self.matched_bytes..].trim().is_empty() {
+                self.buffered.clear();
+                self.done = true;
+                return EchoFeedResult::ConsumedWrapped;
+            }
+            if self.buffered.len() + 1 < Self::MAX_WRAPPED_LINES {
+                self.buffered.push(clean_line.to_string());
+                return EchoFeedResult::Buffered;
+            }
+        } else if !self.cmd.is_ascii() {
+            // Wrapped command containing non-ASCII/CJK characters that the switch stripped or turned into '?'
+            let ascii_prefix = self
+                .cmd
+                .split(|c: char| !c.is_ascii())
+                .next()
+                .unwrap_or("")
+                .trim();
+            if ascii_prefix.len() >= 3 && self.matched_bytes < ascii_prefix.len() {
+                let rem_ascii = &ascii_prefix[self.matched_bytes..];
+                if let Some(consumed) = consume_wrapped_echo_chunk(rem_ascii, trimmed) {
+                    self.matched_bytes += consumed;
+                    if ascii_prefix[self.matched_bytes..].trim().is_empty() {
+                        self.buffered.clear();
+                        self.done = true;
+                        return EchoFeedResult::ConsumedWrapped;
+                    }
+                    if self.buffered.len() + 1 < Self::MAX_WRAPPED_LINES {
+                        self.buffered.push(clean_line.to_string());
+                        return EchoFeedResult::Buffered;
+                    }
+                } else {
+                    let rem_trim = rem_ascii.trim_start();
+                    if !rem_trim.is_empty() && trimmed.starts_with(rem_trim) {
+                        self.buffered.clear();
+                        self.done = true;
+                        return EchoFeedResult::ConsumedWrapped;
+                    }
+                }
+            }
+        }
+
+        EchoFeedResult::NotEcho {
+            flushed: self.flush_pending(),
+        }
+    }
+}
+
+/// Strips a single-line or multi-line wrapped echoed command from the beginning of `lines`.
+/// Returns `true` if one or more leading echo lines were removed.
+pub fn strip_leading_switch_command_echo(lines: &mut Vec<String>, trimmed_cmd: &str) -> bool {
+    let cmd = trimmed_cmd.trim();
+    if cmd.is_empty() || lines.is_empty() {
+        return false;
+    }
+    let mut tracker = SwitchEchoTracker::new(cmd);
+    let mut consumed_count = 0usize;
+    for line in lines.iter() {
+        match tracker.feed(line) {
+            EchoFeedResult::ConsumedSingle | EchoFeedResult::ConsumedWrapped => {
+                consumed_count += 1;
+                lines.drain(..consumed_count);
+                return true;
+            }
+            EchoFeedResult::Buffered => {
+                consumed_count += 1;
+            }
+            EchoFeedResult::NotEcho { .. } => {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Returns whether a single line is a switch command echo (including optional leading prompt,
+/// Cisco 80-col horizontal-scroll `$` echo, and CJK-stripped echo).
 pub fn is_switch_command_echo(line: &str, trimmed_cmd: &str) -> bool {
     let trimmed = line.trim();
     if trimmed_cmd.is_empty() || trimmed.is_empty() {
@@ -540,16 +757,17 @@ pub fn is_switch_command_echo(line: &str, trimmed_cmd: &str) -> bool {
     {
         return true;
     }
-    // Strip optional leading switch prompt (`<SW>cmd` or `[SW-vlan303]cmd`)
-    let body = if trimmed.starts_with('<') {
-        trimmed.find('>').map(|i| trimmed[i + 1..].trim()).unwrap_or(trimmed)
-    } else if trimmed.starts_with('[') {
-        trimmed.find(']').map(|i| trimmed[i + 1..].trim()).unwrap_or(trimmed)
-    } else {
-        trimmed
-    };
+    // Strip optional leading switch prompt (`<SW>cmd`, `[SW-vlan303]cmd`, `Switch(config)#cmd`)
+    let body = strip_leading_switch_prompt(trimmed);
     if body == trimmed_cmd {
         return true;
+    }
+    // Cisco IOS / Ruijie 80-col horizontal scroll indicator (`Router(config-if)#$<tail>`)
+    if let Some(scrolled_tail) = body.strip_prefix('$') {
+        let tail = scrolled_tail.trim_end();
+        if tail.len() >= 12 && trimmed_cmd.ends_with(tail) {
+            return true;
+        }
     }
     // H3C Comware / Huawei VRP / Cisco switches frequently strip, filter, or re-encode
     // non-ASCII characters (e.g. `description 废弃` echoed back as `description` or `description ??`).

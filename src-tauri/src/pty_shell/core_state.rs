@@ -350,6 +350,9 @@ pub(super) struct SessionRuntime {
     pub(super) last_marker_scan_row: usize,
     /// Rolling recent raw output buffer before READY (for welcome banner & switch detection)
     pub(super) pre_ready_plain: String,
+    /// True if genuine 2D / full-screen TUI signals (alt-screen, persistent hidden cursor,
+    /// DECCKM `?1h`, mouse/sync mode, or reverse-video selection bar) arrived before READY.
+    pub(super) pre_ready_saw_tui: bool,
     /// Rolling recent raw bytes since entering alt-screen or native canvas for zero-flicker xterm handoff
     pub(super) alt_screen_buf: String,
     /// Monotonically increasing sequence counter for `alt_screen_buf` chunks to prevent duplicate hydration in xterm.js
@@ -1057,6 +1060,7 @@ mod core_state_tests {
             active_cmd: ActiveCommandState::default(),
             last_marker_scan_row: 0,
             pre_ready_plain: String::new(),
+            pre_ready_saw_tui: false,
             alt_screen_buf: String::new(),
             alt_screen_seq: 0,
             canvas_epoch: 0,

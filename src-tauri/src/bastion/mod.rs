@@ -54,17 +54,34 @@ impl BastionState {
     }
 
     /// Processes CLI arguments from either cold-start or `tauri-plugin-single-instance`.
+    /// Always BOTH enqueues into `pending_launches` AND emits `bastion-external-launch`
+    /// (with a unique `launch_id` for frontend deduplication) so neither cold-start nor
+    /// warm-start single-instance races can drop a bastion session launch.
     pub fn handle_incoming_argv(&self, app: &AppHandle, argv: &[String], emit_live: bool) -> bool {
         // argv[0] is typically the executable path
         let slice = if argv.len() > 1 { &argv[1..] } else { argv };
-        if let Some(req) = parse_cli_args(slice) {
+        if slice.is_empty() {
+            return false;
+        }
+        if let Some(mut req) = parse_cli_args(slice) {
+            if req.launch_id.trim().is_empty() {
+                req.launch_id = uuid::Uuid::new_v4().to_string();
+            }
+            crate::log_debug(format!(
+                "[BASTION LAUNCH] Parsed external launch ({} -> {}://{}:{}, launch_id={})",
+                req.source, req.protocol, req.host, req.port, req.launch_id
+            ));
+            self.enqueue(req.clone());
             if emit_live {
                 let _ = app.emit("bastion-external-launch", &req);
-            } else {
-                self.enqueue(req);
             }
             return true;
         }
+        crate::log_debug(format!(
+            "[BASTION LAUNCH] Ignored unrecognized CLI args (count={}, first={:?})",
+            slice.len(),
+            slice.first().map(|s| s.chars().take(32).collect::<String>())
+        ));
         false
     }
 }
@@ -72,7 +89,7 @@ impl BastionState {
 #[tauri::command]
 pub fn bastion_get_launcher_info() -> BastionLauncherInfo {
     let exe = current_exe_path_string();
-    let protocols = ["aiterminal", "jms", "ssh", "telnet"]
+    let protocols = ["aiterminal", "jms", "jms2", "ssh", "sftp", "telnet", "rdp", "vnc"]
         .iter()
         .map(|s| query_scheme_status(s))
         .collect();
@@ -115,7 +132,7 @@ pub fn bastion_parse_external_input(input: String) -> Result<ExternalLaunchReque
     }
     let tokens = shell_split_simple(trimmed);
     parse_cli_args(&tokens)
-        .ok_or_else(|| "Unable to parse launch command or URI. Supported: SecureCRT /SSH2, Xshell -url, PuTTY -ssh, jms://, aiterminal://, ssh://".to_string())
+        .ok_or_else(|| "Unable to parse launch command or URI. Supported: SecureCRT /SSH2 /SFTP, Xshell -url, PuTTY -ssh -sftp, jms://, aiterminal://, ssh://, sftp://".to_string())
 }
 
 #[tauri::command]
@@ -140,8 +157,19 @@ pub async fn bastion_jumpserver_connect_token(
     asset_name: String,
     account: String,
     protocol: String,
+    org_id: Option<String>,
+    account_label: Option<String>,
 ) -> Result<ExternalLaunchRequest, String> {
-    jumpserver::create_connection_token(&config, &asset_id, &asset_name, &account, &protocol).await
+    jumpserver::create_connection_token(
+        &config,
+        &asset_id,
+        &asset_name,
+        &account,
+        &protocol,
+        org_id.as_deref(),
+        account_label.as_deref(),
+    )
+    .await
 }
 
 fn shell_split_simple(input: &str) -> Vec<String> {

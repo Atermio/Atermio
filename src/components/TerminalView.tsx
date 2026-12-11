@@ -2,7 +2,7 @@ import React, { useEffect, useState, useRef, useCallback, lazy, Suspense } from 
 import { invoke } from '@tauri-apps/api/core';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
-import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow, Circle, Square, Bookmark } from 'lucide-react';
+import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow, Circle, Square, Bookmark, FolderOpen } from 'lucide-react';
 import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 const NativeTerminal = lazy(() =>
@@ -90,6 +90,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
   // Terminal cwd & File Manager state
   const [terminalCwd, setTerminalCwd] = useState<string>('~');
+  const [sftpShowLocalFiles, setSftpShowLocalFiles] = useState<boolean>(true);
+  const [sftpFullscreen, setSftpFullscreen] = useState<boolean>(false);
   const hasAutoOpenedRef = useRef<number | null>(null);
   const handleStreamCwdChange = useCallback(
     (cwd: string) => {
@@ -176,9 +178,13 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
   const formatRecElapsed = (secs: number) => formatDurationHms(secs);
 
-  // Auto-open SFTP file manager ONLY for active SSH sessions (never on non-SSH sessions)
+  // Auto-open SFTP file manager for active SSH sessions once the terminal connection is established.
+  // Waiting for `connectionStatus === 'connected'` guarantees SFTP never races with initial SSH auth
+  // or steals a JumpServer token before the terminal authenticates; for JumpServer API sessions
+  // FileManager automatically mints a dedicated persistent SFTP token. Standalone `sftpOnly` tabs
+  // already render their own full-viewport dual-pane FileManager, so skip opening the sidebar drawer.
   useEffect(() => {
-    if (isActive && session.type === 'ssh' && session.connectionStatus === 'connected') {
+    if (isActive && session.type === 'ssh' && !session.sftpOnly && session.connectionStatus === 'connected') {
       const nonce = session.connectNonce || 1;
       if (hasAutoOpenedRef.current !== nonce) {
         hasAutoOpenedRef.current = nonce;
@@ -192,7 +198,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         }
       }
     }
-  }, [isActive, session.type, session.connectionStatus, session.connectNonce, onAutoOpenFileManager]);
+  }, [isActive, session.type, session.sftpOnly, session.connectionStatus, session.connectNonce, onAutoOpenFileManager]);
 
   const handleModeChange = async (mode: TerminalWorkbenchMode) => {
     const prevMode = activeMode;
@@ -221,7 +227,14 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     } catch (nonFatalErr) { reportNonFatalError('TerminalView', nonFatalErr); }
   };
 
-  // Global hotkey: Ctrl+Shift+I toggles Shell <-> Agent strictly on the active tab,
+  const isGraphicalSession =
+    session.type === 'rdp' ||
+    session.type === 'vnc' ||
+    session.type === 'spice' ||
+    session.type === 'x11';
+  const isSftpOnlySession = Boolean(session.sftpOnly);
+
+  // Global hotkey: Alt+I toggles Modern Terminal (Shell) <-> Agent strictly on the active tab,
   // delegating through `handleModeChange` so switching from Native activates `streamActivated`
   // and performs serial port handoff instead of rendering a blank viewport.
   const handleModeChangeRef = useRef(handleModeChange);
@@ -229,9 +242,16 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const activeModeRef = useRef(activeMode);
   activeModeRef.current = activeMode;
   useEffect(() => {
-    if (!isActive) return;
+    if (!isActive || isGraphicalSession || isSftpOnlySession) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'I' || e.key === 'i')) {
+      if (e.defaultPrevented) return;
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === 'I' || e.key === 'i' || e.code === 'KeyI')
+      ) {
         e.preventDefault();
         const next: TerminalWorkbenchMode = activeModeRef.current === 'agent' ? 'shell' : 'agent';
         void handleModeChangeRef.current(next);
@@ -239,13 +259,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isActive, session.id]);
-
-  const isGraphicalSession =
-    session.type === 'rdp' ||
-    session.type === 'vnc' ||
-    session.type === 'spice' ||
-    session.type === 'x11';
+  }, [isActive, isGraphicalSession, isSftpOnlySession, session.id]);
 
   return (
     <div
@@ -282,7 +296,15 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
         {/* Right Toolbar Controls */}
         <div className="flex items-center gap-2 shrink-0">
-          {isGraphicalSession ? (
+          {isSftpOnlySession ? (
+            <div
+              className={`${isSplitMode ? 'px-1.5' : 'px-2.5'} py-0.5 rounded-md bg-sky-500/15 border border-sky-500/30 text-sky-300 text-[11px] font-mono flex items-center gap-1.5`}
+              title={t('sftp_standalone_badge')}
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-sky-400" />
+              {!isSplitMode && <span>{t('sftp_standalone_badge')}</span>}
+            </div>
+          ) : isGraphicalSession ? (
             <div
               className={`${isSplitMode ? 'px-1.5' : 'px-2.5'} py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[11px] font-mono flex items-center gap-1.5`}
               title={session.type.toUpperCase()}
@@ -415,9 +437,23 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         </div>
       </div>
 
-      {/* Unified Terminal / Graphical Remote Desktop / X11 Display Viewport */}
+      {/* Unified Terminal / Graphical Remote Desktop / X11 / Standalone SFTP Viewport */}
       <div className="flex-1 min-h-0 relative overflow-hidden flex flex-col">
-        {session.type === 'x11' ? (
+        {isSftpOnlySession ? (
+          <Suspense fallback={null}>
+            <FileManager
+              session={session}
+              terminalCwd={session.sftpInitialPath || '~'}
+              isOpen={true}
+              onClose={onCloseSession || onCloseFileManager}
+              isFullscreen={sftpFullscreen}
+              onToggleFullscreen={() => setSftpFullscreen((prev) => !prev)}
+              layoutMode="tab"
+              showLocalFiles={sftpShowLocalFiles}
+              onToggleShowLocalFiles={() => setSftpShowLocalFiles((prev) => !prev)}
+            />
+          </Suspense>
+        ) : session.type === 'x11' ? (
           <Suspense fallback={null}>
             <X11ServerView
               session={session}
@@ -490,7 +526,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         )}
 
         {/* FTP/SFTP File Manager Panel in Dock Mode (When showLocalFiles is TRUE) */}
-        {isActive && isFileManagerOpen && showLocalFiles && (
+        {!isSftpOnlySession && isActive && isFileManagerOpen && showLocalFiles && (
           <Suspense fallback={null}>
             <FileManager
               session={session}

@@ -7,15 +7,18 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { Session, TotpEntrySummary } from '../types';
 import { useTheme, getActiveTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
-import { buildSshProxyPayload } from '../utils/sshProxy';
+import { buildJumpHostAuthPayload, buildSshProxyPayload } from '../utils/sshProxy';
 import { TerminalContextMenu } from './TerminalContextMenu';
+import { TerminalSearchBar } from './TerminalSearchBar';
 import { PinnedSnippetsBar } from './PinnedSnippetsBar';
+import { useXtermSearch } from '../hooks/useXtermSearch';
 import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
 import { detectTotpChallenge } from '../utils/totpDetector';
 import { generateSingleTotpCode, listTotpEntries } from '../utils/vault';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
 import { Upload, Download, X, KeyRound, Send } from 'lucide-react';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+import { getSavedTerminalContextBudget } from '../utils/aiContextBudget';
 
 interface NativeTerminalProps {
   session: Session;
@@ -66,6 +69,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   const isActiveRef = useRef<boolean>(isActive);
   isActiveRef.current = isActive;
   const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const xtermSearch = useXtermSearch({ termRef, isActive });
 
   // 2FA challenge detection & Bastion Expect state
   const outputTailRef = useRef<string>('');
@@ -119,9 +123,10 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   // Extract clean text snapshot from xterm active buffer and publish to AI Copilot & Inbound MCP Server
   const publishNativeSnapshot = useCallback(() => {
     if (!isActiveRef.current || !termRef.current) return;
+    const budget = getSavedTerminalContextBudget();
     const buf = termRef.current.buffer.active;
     const endLine = buf.baseY + buf.cursorY;
-    const startLine = Math.max(0, endLine - 120);
+    const startLine = Math.max(0, endLine - budget.bufferLines);
     const lines: string[] = [];
     for (let i = startLine; i <= endLine; i++) {
       const l = buf.getLine(i);
@@ -136,7 +141,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       new CustomEvent('aiterminal-pane-snapshot', {
         detail: {
           sessionId: sess.id,
-          recentText: text.slice(-12000),
+          recentText: text.slice(-budget.totalMaxChars),
         },
       })
     );
@@ -261,6 +266,25 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== 'keydown') return true;
       const key = ev.key.toLowerCase();
+      // Let app-level hotkeys bubble without leaking ESC+i or Ctrl+Shift+A to the remote PTY
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && (key === 'i' || ev.code === 'KeyI')) {
+        return false;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && !ev.altKey && (key === 'a' || ev.code === 'KeyA')) {
+        return false;
+      }
+      // Let built-in Ctrl/Cmd+F terminal search bar handle Find instead of sending ^F to PTY
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && (key === 'f' || ev.code === 'KeyF')) {
+        return false;
+      }
+      // Block browser DevTools chords (Ctrl+Shift+I/J, Cmd+Opt+I/J) without leaking stray Tab/LF to PTY
+      if (
+        (ev.ctrlKey && ev.shiftKey && !ev.altKey && (key === 'i' || ev.code === 'KeyI' || key === 'j' || ev.code === 'KeyJ')) ||
+        (ev.metaKey && ev.altKey && !ev.ctrlKey && (key === 'i' || ev.code === 'KeyI' || key === 'j' || ev.code === 'KeyJ'))
+      ) {
+        ev.preventDefault();
+        return false;
+      }
       // Ctrl+C or Cmd+C copy if text is selected
       if ((ev.ctrlKey || ev.metaKey) && key === 'c' && term.hasSelection()) {
         navigator.clipboard?.writeText(term.getSelection()).catch(ignoreNonFatal('NativeTerminal'));
@@ -372,6 +396,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       // 1. Listen for PTY output
       outputTailRef.current = '';
       expectStepIndexRef.current = 0;
+      let sshConnectedReported = sess.type !== 'ssh';
       const u1 = await listen<string>(`pty-data-${ptyId}`, (event) => {
         if (disposed) return;
         const raw = event.payload;
@@ -386,6 +411,30 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
           // Rolling tail buffer for 2FA challenge & Bastion Expect step matching
           outputTailRef.current = (outputTailRef.current + raw).slice(-600);
           const curSess = sessionRef.current;
+
+          // Mark SSH session `connected` only after real post-handshake PTY output arrives
+          // (never prematurely at spawn time while ssh.exe is still authenticating or prompting).
+          if (!sshConnectedReported) {
+            const plainChunk = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').trim();
+            if (plainChunk) {
+              const lowerChunk = plainChunk.toLowerCase();
+              const isAuthOrErrLine =
+                lowerChunk.includes('permission denied') ||
+                lowerChunk.includes('authentication failed') ||
+                lowerChunk.includes('connection timed out') ||
+                lowerChunk.includes('connection refused') ||
+                lowerChunk.includes('connection reset') ||
+                lowerChunk.includes('host key verification failed') ||
+                lowerChunk.includes('are you sure you want to continue connecting') ||
+                lowerChunk.endsWith('password:') ||
+                lowerChunk.includes('verification code:') ||
+                lowerChunk.includes('passphrase for key');
+              if (!isAuthOrErrLine) {
+                sshConnectedReported = true;
+                onUpdateSessionStatusRef.current?.('connected');
+              }
+            }
+          }
 
           // (A) Menu-driven Bastion Expect auto-navigation chain
           if (curSess.bastionExpectSteps && expectStepIndexRef.current < curSess.bastionExpectSteps.length) {
@@ -492,6 +541,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         totp_auto_fill: Boolean(sess.totpAutoFill),
         passphrase: sess.passphrase || null,
         jump_host: sess.jumpHost || null,
+        ...buildJumpHostAuthPayload(sess),
         proxy_command: sess.proxyCommand || null,
         ...buildSshProxyPayload(sess),
         remote_command: sess.remoteCommand || null,
@@ -517,7 +567,11 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         });
         isStartedRef.current = true;
         setIsConnected(true);
-        onUpdateSessionStatusRef.current?.('connected');
+        // For SSH sessions, defer `connected` status until actual post-auth PTY output arrives
+        // so secondary services (e.g. FileManager SFTP) never race ahead of ssh.exe authentication.
+        if (sess.type !== 'ssh') {
+          onUpdateSessionStatusRef.current?.('connected');
+        }
       } catch (err: unknown) {
         const msg = getErrorMessage(err);
         term.write(`\r\n\x1b[31m[Error launching native terminal: ${msg}]\x1b[0m\r\n`);
@@ -674,6 +728,25 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
           </div>
         </div>
       )}
+
+      {/* Built-in xterm.js buffer search bar (Ctrl+F / F3 / Shift+F3) */}
+      <TerminalSearchBar
+        isOpen={xtermSearch.isOpen}
+        query={xtermSearch.query}
+        onQueryChange={xtermSearch.setQuery}
+        caseSensitive={xtermSearch.caseSensitive}
+        onToggleCaseSensitive={xtermSearch.toggleCaseSensitive}
+        useRegex={xtermSearch.useRegex}
+        onToggleUseRegex={xtermSearch.toggleUseRegex}
+        matchCount={xtermSearch.matchCount}
+        currentIndex={xtermSearch.currentIndex}
+        truncated={xtermSearch.truncated}
+        regexError={xtermSearch.regexError}
+        focusTrigger={xtermSearch.focusTrigger}
+        onPrev={xtermSearch.goPrev}
+        onNext={xtermSearch.goNext}
+        onClose={xtermSearch.closeSearch}
+      />
 
       {/* Hardware UART Control Pill (Break / DTR / RTS) for Serial Console */}
       {session.type === 'serial' && isConnected && (

@@ -74,6 +74,7 @@ export const BastionModal: React.FC<BastionModalProps> = ({
   const [jmsSearch, setJmsSearch] = useState('');
   const [jmsBusy, setJmsBusy] = useState(false);
   const [selectedAccounts, setSelectedAccounts] = useState<Record<string, string>>({});
+  const [selectedProtocols, setSelectedProtocols] = useState<Record<string, string>>({});
 
   const loadLauncherInfo = useCallback(async () => {
     try {
@@ -200,13 +201,18 @@ export const BastionModal: React.FC<BastionModalProps> = ({
         search: jmsSearch.trim() || null,
       });
       setJmsAssets(list);
-      const defaults: Record<string, string> = {};
+      const accountDefaults: Record<string, string> = {};
+      const protocolDefaults: Record<string, string> = {};
       for (const a of list) {
         if (a.accounts.length > 0) {
-          defaults[a.id] = a.accounts[0].username;
+          accountDefaults[a.id] = a.accounts[0].alias || a.accounts[0].username;
+        }
+        if (a.protocols.length > 0) {
+          protocolDefaults[a.id] = a.protocols[0];
         }
       }
-      setSelectedAccounts((prev) => ({ ...defaults, ...prev }));
+      setSelectedAccounts((prev) => ({ ...accountDefaults, ...prev }));
+      setSelectedProtocols((prev) => ({ ...protocolDefaults, ...prev }));
     } catch (err: unknown) {
       setBanner({ type: 'err', msg: String(err) });
     } finally {
@@ -217,10 +223,19 @@ export const BastionModal: React.FC<BastionModalProps> = ({
   const handleConnectJmsAsset = async (asset: JumpServerAsset) => {
     if (!selectedJms) return;
     const account =
-      selectedAccounts[asset.id] || asset.accounts[0]?.username || 'root';
-    const protocol = asset.protocols.includes('ssh')
-      ? 'ssh'
-      : asset.protocols[0] || 'ssh';
+      selectedAccounts[asset.id] ||
+      asset.accounts[0]?.alias ||
+      asset.accounts[0]?.username ||
+      '';
+    const matchedAcc = asset.accounts.find(
+      (a) => (a.alias || a.username) === account || a.username === account
+    );
+    const accountLabel =
+      matchedAcc?.username || matchedAcc?.name || (account.length === 36 && account.includes('-') ? '' : account);
+    const protocol =
+      selectedProtocols[asset.id] ||
+      asset.protocols[0] ||
+      'ssh';
     setJmsBusy(true);
     setBanner(null);
     try {
@@ -230,8 +245,21 @@ export const BastionModal: React.FC<BastionModalProps> = ({
         assetName: asset.name,
         account,
         protocol,
+        orgId: asset.orgId || null,
+        accountLabel: accountLabel || null,
       });
-      onLaunchExternalRequest(req);
+      onLaunchExternalRequest({
+        ...req,
+        jumpServerMeta: {
+          configId: selectedJms.id,
+          assetId: asset.id,
+          assetName: asset.name,
+          account,
+          accountLabel: accountLabel || undefined,
+          orgId: asset.orgId || undefined,
+          protocols: asset.protocols,
+        },
+      });
       onClose();
     } catch (err: unknown) {
       setBanner({ type: 'err', msg: String(err) });
@@ -451,8 +479,10 @@ export const BastionModal: React.FC<BastionModalProps> = ({
                         )}
                       </div>
                       <p className="text-[11px] text-slate-400 mt-1">
-                        {p.scheme === 'jms'
+                        {p.scheme === 'jms' || p.scheme === 'jms2'
                           ? t('bastion_proto_jms_desc')
+                          : p.scheme === 'sftp'
+                          ? t('bastion_proto_sftp_desc')
                           : p.scheme === 'aiterminal'
                           ? t('bastion_proto_aiterminal_desc')
                           : t('bastion_proto_generic_desc')}
@@ -642,44 +672,94 @@ export const BastionModal: React.FC<BastionModalProps> = ({
                             key={asset.id}
                             className="p-3 rounded-xl border border-slate-800 bg-slate-900/50 hover:border-indigo-500/40 flex flex-wrap items-center justify-between gap-3"
                           >
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-white truncate">
-                                {asset.name}{' '}
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-semibold text-white truncate flex items-center gap-1.5 flex-wrap">
+                                <span className="truncate">{asset.name}</span>
                                 <span className="font-mono text-sky-400 font-normal">
                                   ({asset.address})
                                 </span>
+                                {asset.protocols.map((proto) => {
+                                  const pLow = proto.toLowerCase();
+                                  const badgeCls =
+                                    pLow === 'rdp'
+                                      ? 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                                      : pLow === 'telnet'
+                                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                      : pLow === 'vnc'
+                                      ? 'bg-purple-500/15 text-purple-300 border-purple-500/35'
+                                      : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35';
+                                  return (
+                                    <span
+                                      key={proto}
+                                      className={`px-1.5 py-0.2 rounded text-[10px] font-mono uppercase border ${badgeCls}`}
+                                    >
+                                      {proto}
+                                    </span>
+                                  );
+                                })}
                               </div>
-                              <div className="text-[11px] text-slate-400">
-                                {asset.platform} · {asset.protocols.join(', ')}
+                              <div className="text-[11px] text-slate-400 mt-0.5 truncate">
+                                {asset.platform}
                                 {asset.comment ? ` · ${asset.comment}` : ''}
+                                {asset.accounts.length === 0 ? ` · ${t('bastion_jms_no_account_hint')}` : ''}
                               </div>
                             </div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 shrink-0">
+                              {asset.protocols.length > 1 && (
+                                <select
+                                  value={selectedProtocols[asset.id] || asset.protocols[0]}
+                                  onChange={(e) =>
+                                    setSelectedProtocols((prev) => ({
+                                      ...prev,
+                                      [asset.id]: e.target.value,
+                                    }))
+                                  }
+                                  title={t('bastion_jms_protocol_label')}
+                                  className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono uppercase text-slate-200"
+                                >
+                                  {asset.protocols.map((proto) => (
+                                    <option key={proto} value={proto}>
+                                      {proto.toUpperCase()}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
                               {asset.accounts.length > 0 && (
                                 <select
-                                  value={selectedAccounts[asset.id] || asset.accounts[0].username}
+                                  value={
+                                    selectedAccounts[asset.id] ||
+                                    asset.accounts[0].alias ||
+                                    asset.accounts[0].username
+                                  }
                                   onChange={(e) =>
                                     setSelectedAccounts((prev) => ({
                                       ...prev,
                                       [asset.id]: e.target.value,
                                     }))
                                   }
-                                  className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-200"
+                                  className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-200 max-w-[180px]"
                                 >
-                                  {asset.accounts.map((acc) => (
-                                    <option key={acc.id} value={acc.username}>
-                                      {acc.username}
-                                    </option>
-                                  ))}
+                                  {asset.accounts.map((acc) => {
+                                    const val = acc.alias || acc.username;
+                                    const label =
+                                      acc.name && acc.name !== acc.username
+                                        ? `${acc.name} (${acc.username})`
+                                        : acc.username || val;
+                                    return (
+                                      <option key={`${acc.id}-${val}`} value={val}>
+                                        {label}
+                                      </option>
+                                    );
+                                  })}
                                 </select>
                               )}
                               <button
                                 type="button"
                                 disabled={jmsBusy}
                                 onClick={() => void handleConnectJmsAsset(asset)}
-                                className="px-3 py-1 rounded-lg bg-gradient-to-r from-indigo-500 to-sky-500 text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
+                                className="px-3 py-1 rounded-lg bg-gradient-to-r from-indigo-500 to-sky-500 hover:from-indigo-400 hover:to-sky-400 text-white text-xs font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                               >
-                                <ExternalLink className="w-3 h-3" />
+                                <ExternalLink className="w-3 h-3 shrink-0" />
                                 {t('bastion_connect_btn')}
                               </button>
                             </div>
@@ -722,7 +802,7 @@ export const BastionModal: React.FC<BastionModalProps> = ({
                               port: preset.defaultPort,
                               user: preset.defaultUser,
                               proxyCommand: preset.proxyCommandTemplate || undefined,
-                              defaultMode: 'native',
+                              defaultMode: 'agent',
                             });
                             onClose();
                           }}

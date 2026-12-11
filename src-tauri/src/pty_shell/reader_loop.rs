@@ -245,6 +245,7 @@ impl UnifiedPtyManager {
                 active_cmd: ActiveCommandState::default(),
                 last_marker_scan_row: 0,
                 pre_ready_plain: String::new(),
+                pre_ready_saw_tui: false,
                 alt_screen_buf: String::new(),
                 alt_screen_seq: 0,
                 canvas_epoch: 0,
@@ -458,6 +459,23 @@ impl UnifiedPtyManager {
                             };
                             let now_alt = rt.vt.in_alt_screen;
 
+                            // Record unmistakable 2D / full-screen TUI signals before SSH handshake
+                            // completes (e.g. DAS-Security `[GateShell]`, curses/dialog bastion
+                            // menus). Strictly exclude `hidden_cursor_clear_screen`,
+                            // `hidden_cursor_home_draw`, and transient `cursor_hidden` because
+                            // Windows ConPTY routinely emits `\x1b[?25l\x1b[2J\x1b[H...\x1b[?25h`
+                            // during normal `ssh.exe` startup and multi-line Linux MOTD/Last login banners!
+                            if rt.ready_info.is_none()
+                                && (now_alt
+                                    || rt.vt.mode_app_cursor
+                                    || rt.vt.mode_mouse_tracking
+                                    || feed_res.tui_signals.sync_output
+                                    || rt.vt.has_inverse_video_bar())
+                            {
+                                rt.pre_ready_saw_tui = true;
+                                sess_reader.notify.notify_all();
+                            }
+
                             // Consume standard native OSC 7 CWD notifications (`ESC ] 7 ; file://host/path BEL`)
                             // only when no nested launcher is mid-handshake so breadcrumb CWD, SFTP File Manager,
                             // and AI context stay live across unhooked/exotic shells (`fish`, `nushell`, Starship).
@@ -557,11 +575,37 @@ impl UnifiedPtyManager {
                                     let saw_fullscreen_frame = feed_res.tui_signals.hidden_cursor_clear_screen
                                         || feed_res.tui_signals.hidden_cursor_home_draw
                                         || slice_from_fullscreen_redraw(&cleaned_native).is_some();
+                                    let mut upgraded_login_tui_now = false;
                                     if rt.active_cmd.promoted_primary_tui && saw_fullscreen_frame {
                                         rt.active_cmd.promoted_fullscreen_tui = true;
                                         rt.active_cmd.fullscreen_tui_drew_frame = true;
+                                    } else if rt.root_hook_pending
+                                        && !was_alt
+                                        && !rt.vt.in_alt_screen
+                                        && !rt.active_cmd.promoted_primary_tui
+                                        && (saw_fullscreen_frame
+                                            || feed_res.tui_signals.app_cursor_keys
+                                            || feed_res.tui_signals.mouse_tracking
+                                            || feed_res.tui_signals.sync_output
+                                            || rt.vt.cursor_hidden
+                                            || rt.vt.has_inverse_video_bar()
+                                            || feed_res
+                                                .tui_signals
+                                                .min_repositioned_abs_row
+                                                .is_some_and(|r| r < rt.vt.abs_cursor_row()))
+                                    {
+                                        // A root SSH login-menu NativeCanvas transitioned into a 2D
+                                        // cursor-addressed TUI (e.g. bastion selector arrow-key repaint):
+                                        // disable ConPTY cursor relativization and snap xterm.js 1:1 to `rt.vt`.
+                                        rt.active_cmd.promoted_repl = false;
+                                        rt.active_cmd.promoted_primary_tui = true;
+                                        rt.active_cmd.promoted_fullscreen_tui = true;
+                                        rt.active_cmd.fullscreen_tui_drew_frame = true;
+                                        upgraded_login_tui_now = true;
                                     }
-                                    let out_chunk = {
+                                    let out_chunk = if upgraded_login_tui_now {
+                                        rt.vt.render_viewport_ansi()
+                                    } else {
                                         #[cfg(windows)]
                                         {
                                             if (rt.repl.is_some()
@@ -805,6 +849,9 @@ impl UnifiedPtyManager {
                                                     rt.shell_stack.push(new_frame);
                                                 }
                                                 rt.active_cmd.promoted_repl = false;
+                                                rt.active_cmd.promoted_primary_tui = false;
+                                                rt.active_cmd.promoted_fullscreen_tui = false;
+                                                rt.active_cmd.fullscreen_tui_drew_frame = false;
                                             } else {
                                                 rt.shell_stack.push(new_frame);
                                             }

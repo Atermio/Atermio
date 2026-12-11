@@ -198,6 +198,75 @@ export function toggleGroupCollapse(id: string): void {
   }
 }
 
+/**
+ * Collects the group ID itself together with all descendant subgroup IDs.
+ */
+export function getGroupDescendantIds(
+  groupId: string,
+  allGroups: SessionGroup[] = getSavedGroups()
+): Set<string> {
+  const result = new Set<string>([groupId]);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const g of allGroups) {
+      if (g.parentId && result.has(g.parentId) && !result.has(g.id)) {
+        result.add(g.id);
+        added = true;
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Checks whether `groupId` can safely be moved under `targetParentId` (`null` = top-level root)
+ * without violating default-group immutability, no-op moves, or creating parent-child cycles.
+ */
+export function canMoveGroup(
+  groupId: string,
+  targetParentId: string | null,
+  allGroups: SessionGroup[] = getSavedGroups()
+): boolean {
+  const group = allGroups.find((g) => g.id === groupId);
+  if (!group || group.isDefault || group.id === 'default') return false;
+
+  const normalizedTarget = targetParentId || null;
+  const currentParent = group.parentId || null;
+  if (normalizedTarget === currentParent) return false;
+
+  if (normalizedTarget !== null) {
+    if (!allGroups.some((g) => g.id === normalizedTarget)) return false;
+    const descendants = getGroupDescendantIds(groupId, allGroups);
+    if (descendants.has(normalizedTarget)) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Moves a session group (and its entire subtree) under another group or to top-level root (`null`).
+ * Automatically expands the destination parent group so the moved group remains visible.
+ */
+export function moveGroup(groupId: string, targetParentId: string | null): boolean {
+  const groups = getSavedGroups();
+  if (!canMoveGroup(groupId, targetParentId, groups)) return false;
+
+  const normalizedTarget = targetParentId || null;
+  const idx = groups.findIndex((g) => g.id === groupId);
+  if (idx === -1) return false;
+
+  groups[idx] = { ...groups[idx], parentId: normalizedTarget };
+  if (normalizedTarget) {
+    const parentIdx = groups.findIndex((g) => g.id === normalizedTarget);
+    if (parentIdx !== -1 && groups[parentIdx].collapsed) {
+      groups[parentIdx] = { ...groups[parentIdx], collapsed: false };
+    }
+  }
+  saveGroups(groups);
+  return true;
+}
+
 export function deleteGroup(id: string): void {
   const groups = getSavedGroups();
   // Recursively collect group and descendant IDs

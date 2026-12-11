@@ -10,6 +10,7 @@ import {
   Cpu,
   Plus,
   Folder,
+  FolderInput,
   FolderOpen,
   ChevronDown,
   ChevronRight,
@@ -31,6 +32,7 @@ import {
   Maximize2,
 } from 'lucide-react';
 import { reportNonFatalError } from '../utils/errorHandling';
+import { canMoveGroup, getGroupFullPath } from '../utils/sessionStorage';
 
 const GROUP_COLOR_PRESETS = [
   '#818cf8', // Indigo (default)
@@ -72,6 +74,7 @@ interface SidebarProps {
   onAddGroup: (name: string, parentId?: string | null) => void;
   onRenameGroup: (id: string, newName: string) => void;
   onUpdateGroupColor?: (id: string, color?: string) => void;
+  onMoveGroup?: (groupId: string, targetParentId: string | null) => void;
   onDeleteGroup: (id: string) => void;
   onToggleGroupCollapse: (id: string) => void;
 
@@ -111,6 +114,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onAddGroup,
   onRenameGroup,
   onUpdateGroupColor,
+  onMoveGroup,
   onDeleteGroup,
   onToggleGroupCollapse,
   onOpenSettings: _onOpenSettings,
@@ -198,8 +202,85 @@ export const Sidebar: React.FC<SidebarProps> = ({
     y: number;
   } | null>(null);
   const [draggedSavedSession, setDraggedSavedSession] = useState<SavedSession | null>(null);
+  const [draggedGroup, setDraggedGroup] = useState<SessionGroup | null>(null);
   const [dragCursorPos, setDragCursorPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [hoveredGroupId, setHoveredGroupId] = useState<string | null>(null);
+  const [hoveredGroupDropTarget, setHoveredGroupDropTarget] = useState<string | '__root__' | null>(null);
+  const [moveGroupMenuOpen, setMoveGroupMenuOpen] = useState(false);
+  const groupDragSuppressClickRef = useRef(false);
+
+  // Pointer-based group drag to nest under another group or promote back to root
+  const handleGroupPointerDown = (e: React.PointerEvent, group: SessionGroup) => {
+    if (e.button !== 0) return;
+    if (!onMoveGroup || group.isDefault || group.id === 'default' || editingGroupId === group.id) return;
+    if ((e.target as HTMLElement).closest('button, input')) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let isDraggingGroup = false;
+
+    const resolveDropTarget = (x: number, y: number): string | '__root__' | null => {
+      const el = document.elementFromPoint(x, y);
+      if (!el) return null;
+      if (el.closest('[data-group-drop-root="true"]') && canMoveGroup(group.id, null, groups)) {
+        return '__root__';
+      }
+      const groupEl = el.closest('[data-group-id]') as HTMLElement | null;
+      const targetGid = groupEl?.getAttribute('data-group-id') || null;
+      if (targetGid && canMoveGroup(group.id, targetGid, groups)) {
+        return targetGid;
+      }
+      return null;
+    };
+
+    const handlePointerMove = (moveEvt: PointerEvent) => {
+      const delta = Math.hypot(moveEvt.clientX - startX, moveEvt.clientY - startY);
+      if (!isDraggingGroup) {
+        if (delta > 5) {
+          isDraggingGroup = true;
+          setDraggedGroup(group);
+          setContextMenu(null);
+          setColorPickerPopover(null);
+          document.body.style.cursor = 'grabbing';
+          document.body.style.userSelect = 'none';
+        } else {
+          return;
+        }
+      }
+
+      setDragCursorPos({ x: moveEvt.clientX, y: moveEvt.clientY });
+      setHoveredGroupDropTarget(resolveDropTarget(moveEvt.clientX, moveEvt.clientY));
+    };
+
+    const handlePointerUp = (upEvt: PointerEvent) => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+
+      if (isDraggingGroup) {
+        groupDragSuppressClickRef.current = true;
+        window.setTimeout(() => {
+          groupDragSuppressClickRef.current = false;
+        }, 0);
+        const dropTarget = resolveDropTarget(upEvt.clientX, upEvt.clientY);
+        if (dropTarget === '__root__') {
+          onMoveGroup(group.id, null);
+        } else if (dropTarget) {
+          onMoveGroup(group.id, dropTarget);
+        }
+      }
+
+      setDraggedGroup(null);
+      setHoveredGroupDropTarget(null);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+  };
 
   // Pointer-based saved session drag into groups (100% reliable across WebView2)
   const handleSavedSessionPointerDown = (e: React.PointerEvent, session: SavedSession) => {
@@ -577,6 +658,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            setMoveGroupMenuOpen(false);
             setContextMenu({
               x: e.clientX,
               y: e.clientY,
@@ -584,10 +666,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
               group,
             });
           }}
+          onPointerDown={(e) => handleGroupPointerDown(e, group)}
           data-group-id={group.id}
           style={{ paddingLeft: `${6 + Math.min(depth, 3) * 5}px` }}
           className={`group relative flex items-center justify-between pr-2 py-1.5 transition-all cursor-pointer ${
-            hoveredGroupId === group.id
+            draggedGroup?.id === group.id ? 'opacity-50' : ''
+          } ${
+            hoveredGroupId === group.id || hoveredGroupDropTarget === group.id
               ? 'ring-2 ring-indigo-400 bg-indigo-500/30 !text-white shadow-md'
               : theme.isLight
               ? isRoot
@@ -612,9 +697,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           ) : (
             <div
-              onClick={() => onToggleGroupCollapse(group.id)}
+              onClick={() => {
+                if (groupDragSuppressClickRef.current) return;
+                onToggleGroupCollapse(group.id);
+              }}
               className="flex items-center gap-1.5 flex-1 min-w-0 cursor-pointer overflow-hidden"
-              title={getGroupDisplayName(group)}
+              title={`${getGroupDisplayName(group)}${!group.isDefault && onMoveGroup ? ` (${t('group_drag_tip')})` : ''}`}
             >
               {isCollapsed ? (
                 <ChevronRight className="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
@@ -1118,6 +1206,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   const isSelected = selectedIndex === idx;
                   const group = groups.find((g) => g.id === session.groupId);
                   const groupName = group ? getGroupDisplayName(group) : '';
+                  const isCurrentActive = checkIsSessionActive(session);
+                  const isOpen = checkIsSessionOpen(session);
+                  const matchingActive =
+                    (currentActiveSession && matchesSavedSession(currentActiveSession, session)
+                      ? currentActiveSession
+                      : activeSessions.find((s) => matchesSavedSession(s, session))) || undefined;
+                  const status = matchingActive?.connectionStatus || (isOpen ? 'connected' : null);
                   const detail = session.type === 'ssh' || session.type === 'telnet'
                     ? `${session.user ? session.user + '@' : ''}${session.host || ''}${session.port ? ':' + session.port : ''}`
                     : session.type === 'serial'
@@ -1132,42 +1227,134 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       data-search-idx={idx}
                       onClick={() => {
                         setSelectedIndex(idx);
-                        const matchingActive = activeSessions.find((s) => matchesSavedSession(s, session));
                         if (matchingActive) {
                           onSelectActiveSession(matchingActive.id);
                         }
                       }}
                       onDoubleClick={() => onOpenSavedSession(session)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSelectedIndex(idx);
+                        setContextMenu({
+                          x: e.clientX,
+                          y: e.clientY,
+                          type: 'session',
+                          session,
+                        });
+                      }}
                       className={`group relative w-full flex flex-col px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer ${
                         isSelected
                           ? industrial
                             ? theme.isLight
                               ? 'bg-[#eaf2fb] text-[#1f2328] font-medium border border-[#b6d4f5] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#0969da] before:rounded-r'
                               : 'bg-[#26262c] text-[#fafafa] font-medium border border-[#3a3a44] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-[#3b82f6] before:rounded-r'
-                            : 'bg-indigo-600/25 text-white font-medium border-l-2 border-indigo-400 ring-1 ring-indigo-500/30'
+                            : 'bg-indigo-500/12 text-slate-100 font-medium border border-indigo-400/35 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:bg-indigo-400 before:rounded-r'
                           : theme.isLight
-                          ? 'text-slate-700 hover:bg-slate-200/70 hover:text-slate-900'
-                          : 'text-slate-300 hover:bg-slate-800/80 hover:text-slate-100'
+                          ? 'text-slate-700 hover:bg-slate-200/70 hover:text-slate-900 border border-transparent'
+                          : 'text-slate-300 hover:bg-slate-800/80 hover:text-slate-100 border border-transparent'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-2 truncate flex-1">
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <div className="flex items-center gap-2 truncate flex-1 min-w-0">
                           {getIcon(session.type, 'w-3.5 h-3.5 flex-shrink-0')}
-                          <span className="truncate font-medium">{session.name}</span>
-                        </div>
-                        {groupName && (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800/80 text-slate-400 truncate max-w-[80px] flex-shrink-0 border border-slate-700/50">
-                            {groupName}
+                          <span className="truncate font-medium" title={session.name}>
+                            {getSessionDisplayName(session.name, session.type)}
                           </span>
-                        )}
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          {isOpen && (
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                                status === 'connecting'
+                                  ? 'bg-amber-400 animate-pulse'
+                                  : status === 'error'
+                                  ? 'bg-rose-400'
+                                  : isCurrentActive
+                                  ? 'bg-emerald-400'
+                                  : 'bg-slate-500'
+                              }`}
+                              title={isCurrentActive ? t('connected_active') : t('opened_in_background')}
+                            />
+                          )}
+                          {groupName && (
+                            <span
+                              className={`text-[10px] px-1.5 py-0.2 rounded truncate max-w-[80px] flex-shrink-0 border ${
+                                theme.isLight
+                                  ? 'bg-slate-100 text-slate-600 border-slate-300/80'
+                                  : 'bg-slate-800/80 text-slate-400 border-slate-700/50'
+                              }`}
+                            >
+                              {groupName}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center justify-between text-[11px] text-slate-400 mt-0.5 pl-5.5">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400 mt-0.5 pl-5.5 min-w-0">
                         <span className="truncate font-mono">{detail}</span>
                         {isSelected && (
-                          <span className="text-[10px] text-indigo-400 font-mono ml-1 flex-shrink-0 font-normal">
+                          <span className="text-[10px] text-indigo-400 font-mono ml-1 flex-shrink-0 font-normal group-hover:opacity-0 transition-opacity">
                             ↵
                           </span>
                         )}
+                      </div>
+
+                      {/* Floating Hover Actions: Connect / Edit / Delete */}
+                      <div
+                        className={`hidden group-hover:flex items-center gap-0.5 absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md px-1 py-0.5 shadow-md backdrop-blur-sm z-20 border ${
+                          theme.isLight
+                            ? 'bg-white/95 border-slate-300/80'
+                            : 'bg-slate-900/95 border-slate-700/60'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenSavedSession(session);
+                          }}
+                          className={`p-1 rounded cursor-pointer transition-colors ${
+                            theme.isLight
+                              ? 'text-slate-600 hover:text-emerald-600 hover:bg-slate-100'
+                              : 'text-slate-400 hover:text-emerald-400 hover:bg-slate-700/60'
+                          }`}
+                          title={t('open_and_connect')}
+                          aria-label={t('open_and_connect')}
+                        >
+                          <Play className="w-2.5 h-2.5 fill-current" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditSavedSession(session);
+                          }}
+                          className={`p-1 rounded cursor-pointer transition-colors ${
+                            theme.isLight
+                              ? 'text-slate-600 hover:text-blue-600 hover:bg-slate-100'
+                              : 'text-slate-400 hover:text-indigo-300 hover:bg-slate-700/60'
+                          }`}
+                          title={t('edit_session')}
+                          aria-label={t('edit_session')}
+                        >
+                          <Edit2 className="w-2.5 h-2.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteSavedSession(session.id);
+                          }}
+                          className={`p-1 rounded cursor-pointer transition-colors ${
+                            theme.isLight
+                              ? 'text-slate-600 hover:text-rose-600 hover:bg-slate-100'
+                              : 'text-slate-400 hover:text-rose-400 hover:bg-slate-700/60'
+                          }`}
+                          title={t('delete_session')}
+                          aria-label={t('delete_session')}
+                        >
+                          <Trash2 className="w-2.5 h-2.5" />
+                        </button>
                       </div>
                     </div>
                   );
@@ -1270,6 +1457,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
 
               <div className="space-y-1.5 mt-1.5">
+                {draggedGroup && canMoveGroup(draggedGroup.id, null, groups) && (
+                  <div
+                    data-group-drop-root="true"
+                    className={`px-2.5 py-2 rounded-lg border border-dashed text-[11px] font-medium flex items-center justify-center gap-1.5 transition-all select-none ${
+                      hoveredGroupDropTarget === '__root__'
+                        ? 'border-indigo-400 bg-indigo-500/25 text-indigo-100 ring-2 ring-indigo-400/60'
+                        : 'border-slate-600/80 bg-slate-900/70 text-slate-400'
+                    }`}
+                  >
+                    <FolderInput className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{t('group_drop_root_hint')}</span>
+                  </div>
+                )}
                 {rootGroups.map((group) => renderGroupNode(group, 0))}
               </div>
             </div>
@@ -1439,6 +1639,68 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       </div>
                     </div>
                   )}
+                  {!contextMenu.group.isDefault && onMoveGroup && (
+                    <div className="border-t border-slate-800/80 mt-1 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setMoveGroupMenuOpen((prev) => !prev)}
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left text-xs transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <FolderInput className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          <span className="truncate">{t('move_group_to')}</span>
+                        </span>
+                        <ChevronRight
+                          className={`w-3 h-3 text-slate-500 shrink-0 transition-transform ${
+                            moveGroupMenuOpen ? 'rotate-90' : ''
+                          }`}
+                        />
+                      </button>
+                      {moveGroupMenuOpen && (
+                        <div className="mt-1 ml-2 pl-2 border-l border-slate-800/90 space-y-0.5 max-h-40 overflow-y-auto">
+                          {canMoveGroup(contextMenu.group.id, null, groups) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onMoveGroup(contextMenu.group!.id, null);
+                                setMoveGroupMenuOpen(false);
+                                setContextMenu(null);
+                              }}
+                              className="w-full flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-indigo-600/25 hover:text-indigo-200 text-left text-[11px] text-slate-300 transition-colors cursor-pointer"
+                            >
+                              <FolderOpen className="w-3 h-3 text-sky-400 shrink-0" />
+                              <span className="truncate">{t('move_group_to_root')}</span>
+                            </button>
+                          )}
+                          {groups
+                            .filter((target) => canMoveGroup(contextMenu.group!.id, target.id, groups))
+                            .map((target) => (
+                              <button
+                                key={target.id}
+                                type="button"
+                                onClick={() => {
+                                  onMoveGroup(contextMenu.group!.id, target.id);
+                                  setMoveGroupMenuOpen(false);
+                                  setContextMenu(null);
+                                }}
+                                className="w-full flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-indigo-600/25 hover:text-indigo-200 text-left text-[11px] text-slate-300 transition-colors cursor-pointer"
+                                title={getGroupFullPath(target.id, groups)}
+                              >
+                                <Folder
+                                  className={`w-3 h-3 shrink-0 ${target.color ? '' : 'text-indigo-400/80'}`}
+                                  style={target.color ? { color: target.color } : undefined}
+                                />
+                                <span className="truncate">
+                                  {target.id === 'default'
+                                    ? getGroupDisplayName(target)
+                                    : getGroupFullPath(target.id, groups)}
+                                </span>
+                              </button>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {!contextMenu.group.isDefault && (
                     <>
                       <div className="h-px bg-slate-800 my-1" />
@@ -1446,6 +1708,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         type="button"
                         onClick={() => {
                           onDeleteGroup(contextMenu.group!.id);
+                          setMoveGroupMenuOpen(false);
                           setContextMenu(null);
                         }}
                         className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-rose-500/20 text-rose-300 text-left text-xs transition-colors cursor-pointer"
@@ -1664,6 +1927,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {hoveredGroupId && (
             <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-800/80 font-mono">
               &rarr; {groups.find((g) => g.id === hoveredGroupId)?.name ? getGroupDisplayName(groups.find((g) => g.id === hoveredGroupId)!) : hoveredGroupId}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Ghost indicator for dragging group into another group or root */}
+      {draggedGroup && (
+        <div
+          style={{ left: dragCursorPos.x + 12, top: dragCursorPos.y + 12 }}
+          className={`fixed ${Z_LAYER.POPOVER} pointer-events-none px-2.5 py-1.5 rounded-lg bg-indigo-600/95 text-white text-xs shadow-2xl flex items-center gap-1.5 border border-indigo-400 select-none animate-in fade-in backdrop-blur-sm`}
+        >
+          <FolderInput className="w-3.5 h-3.5 text-indigo-200" />
+          <span className="font-medium">{getGroupDisplayName(draggedGroup)}</span>
+          {hoveredGroupDropTarget && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-800/80 font-mono">
+              &rarr;{' '}
+              {hoveredGroupDropTarget === '__root__'
+                ? t('move_group_to_root')
+                : (() => {
+                    const target = groups.find((g) => g.id === hoveredGroupDropTarget);
+                    return target ? getGroupDisplayName(target) : hoveredGroupDropTarget;
+                  })()}
             </span>
           )}
         </div>

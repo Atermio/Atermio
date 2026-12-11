@@ -191,6 +191,14 @@ pub fn spawn_sftp_ssh_cmd(
         None => host.to_string(),
     };
 
+    let has_hop_gateway = endpoint.effective_jump_host.is_some()
+        || sess.proxy_command.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let connect_timeout_opt = if has_hop_gateway {
+        "ConnectTimeout=30"
+    } else {
+        "ConnectTimeout=10"
+    };
+
     let mut cmd = std::process::Command::new(crate::resolve_ssh_binary());
     let mut args = vec![
         "-p".to_string(),
@@ -201,9 +209,11 @@ pub fn spawn_sftp_ssh_cmd(
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-o".into(),
-        "ConnectTimeout=10".into(),
+        connect_timeout_opt.into(),
         "-o".into(),
         "CanonicalizeHostname=no".into(),
+        "-o".into(),
+        "CheckHostIP=no".into(),
         "-o".into(),
         "GSSAPIAuthentication=no".into(),
         "-o".into(),
@@ -224,19 +234,18 @@ pub fn spawn_sftp_ssh_cmd(
     for extra in &endpoint.extra_ssh_args {
         cmd.arg(extra);
     }
-    if let Some(jump) = endpoint.effective_jump_host.as_deref() {
-        cmd.args(["-J", jump]);
-    }
-    if !endpoint.uses_proxy_bridge {
-        if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
-        }
+    for pj_arg in remote::build_proxy_jump_or_command_args(
+        sess,
+        endpoint.effective_jump_host.as_deref(),
+        endpoint.uses_proxy_bridge,
+    ) {
+        cmd.arg(pj_arg);
     }
     let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
     if let Some(key) = sess.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let expanded_key = crate::vault::expand_portable_key_path(key);
         cmd.args(["-i", &expanded_key, "-o", "IdentitiesOnly=yes"]);
-    } else if has_pass {
+    } else if has_pass && endpoint.effective_jump_host.is_none() {
         // Match terminal SSH auth order so ~/.ssh keys or ssh-agent do not exhaust MaxAuthTries
         // before SSH_ASKPASS supplies the password (avoids spurious "Permission denied").
         cmd.args([
@@ -253,20 +262,30 @@ pub fn spawn_sftp_ssh_cmd(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
-        if let Some((script_path, auth_dir)) =
-            remote::create_ssh_askpass_dir_with_otp(pass, otp_code, "sftp")
-        {
-            cmd.env("SSH_ASKPASS", &script_path);
-            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
-            cmd.env("SSH_ASKPASS_REQUIRE", "force");
-            cmd.env("DISPLAY", "1");
-            temp_askpass = Some(auth_dir);
-        }
-    } else if otp_code.is_some() {
-        if let Some((script_path, auth_dir)) =
-            remote::create_ssh_askpass_dir_with_otp("", otp_code, "sftp_otp")
-        {
+    let jump_pass = sess
+        .jump_host_password
+        .as_deref()
+        .filter(|p| !p.is_empty());
+    let jump_otp = sess
+        .jump_host_one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_pass = sess.password.as_deref().filter(|p| !p.is_empty());
+    if target_pass.is_some() || otp_code.is_some() || jump_pass.is_some() || jump_otp.is_some() {
+        let jump_cfg = endpoint.effective_jump_host.as_deref().map(|jh| {
+            remote::AskpassJumpConfig {
+                host: jh,
+                password: jump_pass,
+                otp: jump_otp,
+            }
+        });
+        if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir_with_jump(
+            target_pass.unwrap_or(""),
+            otp_code,
+            jump_cfg,
+            "sftp",
+        ) {
             cmd.env("SSH_ASKPASS", &script_path);
             cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -460,19 +479,18 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
     for extra in &endpoint.extra_ssh_args {
         cmd.arg(extra);
     }
-    if let Some(jump) = endpoint.effective_jump_host.as_deref() {
-        cmd.args(["-J", jump]);
-    }
-    if !endpoint.uses_proxy_bridge {
-        if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
-        }
+    for pj_arg in remote::build_proxy_jump_or_command_args(
+        sess,
+        endpoint.effective_jump_host.as_deref(),
+        endpoint.uses_proxy_bridge,
+    ) {
+        cmd.arg(pj_arg);
     }
     let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
     if let Some(key) = sess.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let expanded_key = crate::vault::expand_portable_key_path(key);
         cmd.args(["-i", &expanded_key, "-o", "IdentitiesOnly=yes"]);
-    } else if has_pass {
+    } else if has_pass && endpoint.effective_jump_host.is_none() {
         cmd.args([
             "-o",
             "PubkeyAuthentication=no",
@@ -487,20 +505,30 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
-        if let Some((script_path, auth_dir)) =
-            remote::create_ssh_askpass_dir_with_otp(pass, otp_code, "sftp_native")
-        {
-            cmd.env("SSH_ASKPASS", &script_path);
-            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
-            cmd.env("SSH_ASKPASS_REQUIRE", "force");
-            cmd.env("DISPLAY", "1");
-            temp_askpass = Some(auth_dir);
-        }
-    } else if otp_code.is_some() {
-        if let Some((script_path, auth_dir)) =
-            remote::create_ssh_askpass_dir_with_otp("", otp_code, "sftp_native_otp")
-        {
+    let jump_pass = sess
+        .jump_host_password
+        .as_deref()
+        .filter(|p| !p.is_empty());
+    let jump_otp = sess
+        .jump_host_one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_pass = sess.password.as_deref().filter(|p| !p.is_empty());
+    if target_pass.is_some() || otp_code.is_some() || jump_pass.is_some() || jump_otp.is_some() {
+        let jump_cfg = endpoint.effective_jump_host.as_deref().map(|jh| {
+            remote::AskpassJumpConfig {
+                host: jh,
+                password: jump_pass,
+                otp: jump_otp,
+            }
+        });
+        if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir_with_jump(
+            target_pass.unwrap_or(""),
+            otp_code,
+            jump_cfg,
+            "sftp_native",
+        ) {
             cmd.env("SSH_ASKPASS", &script_path);
             cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -659,7 +687,12 @@ pub fn list_sftp_directory(sess: &RemoteSessionConfig, path: &str, force: bool) 
         Err(SftpError::AuthOrNetwork(msg)) => {
             return Err(msg);
         }
-        Err(SftpError::SubsystemUnavailable(_)) | Err(SftpError::Transport(_)) => {
+        Err(SftpError::Transport(msg)) => {
+            // `with_pooled_channel` already retried transient transport drops 3 times;
+            // do not compound a timeout/reset into another 60-90s of POSIX shell retries.
+            return Err(msg);
+        }
+        Err(SftpError::SubsystemUnavailable(_)) => {
             // Fall through cleanly to POSIX shell / switch CLI probe below
         }
     }

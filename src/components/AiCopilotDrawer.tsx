@@ -48,6 +48,10 @@ import {
   ProposedFileEdit,
 } from '../types';
 import { useI18n, type I18nKey } from '../utils/i18n';
+import {
+  resolveTerminalContextBudget,
+  truncateTerminalContextTail,
+} from '../utils/aiContextBudget';
 import { exportTextFileWithDialog } from '../utils/exportTextFile';
 import {
   COPILOT_ASK_EVENT,
@@ -1157,17 +1161,26 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   }, []);
 
   const buildTerminalContextText = useCallback((): string => {
+    const budget = resolveTerminalContextBudget(aiConfig);
     const readText = (snap: PaneContextSnapshot) =>
       getPaneRecentText ? getPaneRecentText(snap.sessionId) || snap.recentText : snap.recentText;
     if (contextScope === 'all_panes' && visiblePaneSnapshots.length > 1) {
-      return visiblePaneSnapshots
+      const perPaneBudget = Math.max(
+        2000,
+        Math.floor(budget.totalMaxChars / visiblePaneSnapshots.length)
+      );
+      const combined = visiblePaneSnapshots
         .map(
           (p, idx) =>
             `=== [Pane #${idx + 1}: ${p.sessionName} (${p.sessionType.toUpperCase()}${
               p.host ? ` @ ${p.host}` : ''
-            })] ===\n${readText(p) || '(No recent terminal output)'}`
+            })] ===\n${truncateTerminalContextTail(
+              readText(p) || '(No recent terminal output)',
+              perPaneBudget
+            )}`
         )
         .join('\n\n');
+      return truncateTerminalContextTail(combined, budget.totalMaxChars);
     }
     const activeSnap =
       visiblePaneSnapshots.find((p) => p.sessionId === activeSession?.id) ||
@@ -1177,10 +1190,11 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         ? `Session: ${activeSession.name} (${activeSession.type})`
         : 'Local Terminal';
     }
-    return `Session: ${activeSnap.sessionName} (${activeSnap.sessionType.toUpperCase()}${
+    const text = `Session: ${activeSnap.sessionName} (${activeSnap.sessionType.toUpperCase()}${
       activeSnap.host ? ` @ ${activeSnap.host}` : ''
     })\n${readText(activeSnap) || '(No recent terminal output)'}`;
-  }, [contextScope, visiblePaneSnapshots, activeSession, getPaneRecentText]);
+    return truncateTerminalContextTail(text, budget.totalMaxChars);
+  }, [aiConfig, contextScope, visiblePaneSnapshots, activeSession, getPaneRecentText]);
 
   const sendCopilotTurn = useCallback(
     async (overridePrompt?: string, extraAttachments?: AiAttachment[]) => {
@@ -1256,11 +1270,13 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           };
         });
 
+        const contextBudget = resolveTerminalContextBudget(aiConfig);
         const resp = await invoke<AiChatResponse>('ask_ai_chat', {
           requestId: reqId,
           approvalMode,
           history: apiHistory,
           terminalContext: safeCtx,
+          contextMaxChars: contextBudget.totalMaxChars,
           apiKey: aiConfig.apiKey || null,
           baseUrl: aiConfig.baseUrl || null,
           model: aiConfig.model || null,

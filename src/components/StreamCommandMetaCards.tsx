@@ -19,6 +19,13 @@ export interface StreamCommandPrefixBadgesProps {
   onAskAiAboutTuiSummary: (prompt: string) => void;
 }
 
+/** Collapse whitespace/newlines and truncate long multiline commands for compact inline display. */
+function formatCompactCommandPreview(command: string, maxChars = 72): string {
+  const normalized = command.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
 /**
  * Prefix badges & TUI exit summary cards rendered above a `command_output` block
  * (REPL header pill, canvas archive pill, async detached-job badge, and TUI exit card).
@@ -63,8 +70,8 @@ export const StreamCommandPrefixBadges: React.FC<StreamCommandPrefixBadgesProps>
       )}
       {tuiSummary && (
         <div className="my-0.5 inline-flex flex-col max-w-full rounded-md border border-slate-700/70 bg-slate-900/50 px-2.5 py-1.5 text-[11px] font-sans select-text">
-          <div className="flex items-center gap-2 text-slate-300">
-            <Terminal className="w-3.5 h-3.5 text-cyan-400" />
+          <div className="flex flex-wrap items-center gap-2 text-slate-300">
+            <Terminal className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             <span className="font-medium">
               {t('tui_summary_title').replace('{program}', tuiSummary.program || '')}
             </span>
@@ -81,9 +88,9 @@ export const StreamCommandPrefixBadges: React.FC<StreamCommandPrefixBadgesProps>
                     `@ai ${t('tui_summary_ask_ai_prompt').replace('{program}', tuiSummary.program || '')}\n${tuiSummary.lastFrame!.slice(-3000)}`
                   )
                 }
-                className="inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/60 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/60 hover:text-white transition-colors cursor-pointer shrink-0 whitespace-nowrap"
               >
-                <Sparkles className="w-3 h-3" />
+                <Sparkles className="w-3 h-3 shrink-0" />
                 <span>{t('tui_summary_ask_ai')}</span>
               </button>
             )}
@@ -246,9 +253,9 @@ export const StreamCommandPostFixCards: React.FC<StreamCommandPostFixCardsProps>
               onClick={() =>
                 onAskAiPrompt(`@ai ${t('repl_ai_fix_prompt')}\n${command}\n${replMeta.errorLine}`)
               }
-              className="inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/60 disabled:opacity-50 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/60 hover:text-white disabled:opacity-50 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
             >
-              <Sparkles className="w-3 h-3" />
+              <Sparkles className="w-3 h-3 shrink-0" />
               <span>{t('repl_ai_fix')}</span>
             </button>
           )}
@@ -306,7 +313,7 @@ export const StreamCommandPostFixCards: React.FC<StreamCommandPostFixCardsProps>
             type="button"
             disabled={applied || isExecuting}
             onClick={() => onRunQuickFix(quickFix)}
-            className={`px-2 py-0.5 rounded font-sans font-medium text-[11px] transition-colors flex items-center gap-1 cursor-pointer shadow-xs disabled:opacity-50 disabled:cursor-not-allowed ${
+            className={`px-2.5 py-1 rounded-md font-sans font-medium text-[11px] leading-none transition-colors inline-flex items-center gap-1 cursor-pointer shadow-xs disabled:opacity-50 disabled:cursor-not-allowed shrink-0 whitespace-nowrap ${
               quickFix.riskLevel === 'critical'
                 ? 'bg-rose-600 hover:bg-rose-500 text-white'
                 : quickFix.riskLevel === 'warning'
@@ -314,13 +321,13 @@ export const StreamCommandPostFixCards: React.FC<StreamCommandPostFixCardsProps>
                 : 'bg-emerald-600 hover:bg-emerald-500 text-white'
             }`}
           >
-            <Play className="w-3 h-3" />
+            <Play className="w-3 h-3 shrink-0" />
             <span>{applied ? t('fix_applied') : t('fix_run_now')}</span>
           </button>
           <button
             type="button"
             onClick={() => onFillQuickFix(quickFix.correctedCommand)}
-            className="px-2 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/80 font-sans text-[11px] transition-colors cursor-pointer"
+            className="px-2.5 py-1 rounded-md bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/80 font-sans text-[11px] leading-none transition-colors cursor-pointer shrink-0 whitespace-nowrap"
           >
             {t('fix_fill_input')}
           </button>
@@ -330,9 +337,9 @@ export const StreamCommandPostFixCards: React.FC<StreamCommandPostFixCardsProps>
               onClick={() =>
                 onAskAiPrompt(t('ask_ai_diagnose_command_error').replace('{cmd}', command))
               }
-              className="px-2 py-0.5 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white font-sans text-[11px] transition-colors flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1 rounded-md bg-gradient-to-r from-indigo-600/90 to-sky-600/90 hover:from-indigo-500 hover:to-sky-500 text-white border border-sky-400/25 font-sans font-medium text-[11px] leading-none transition-all inline-flex items-center gap-1.5 cursor-pointer shadow-xs shrink-0 whitespace-nowrap"
             >
-              <Sparkles className="w-3 h-3" />
+              <Sparkles className="w-3 h-3 shrink-0 text-sky-100" />
               <span>{t('fix_ask_ai_fallback')}</span>
             </button>
           )}
@@ -343,12 +350,17 @@ export const StreamCommandPostFixCards: React.FC<StreamCommandPostFixCardsProps>
       )}
 
       {aiEnabled && !quickFix && status === 'error' && exitCode !== 130 && Boolean(command.trim()) && Boolean(output.trim()) && (
-        <div className="mt-1.5 mb-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-950/40 border border-indigo-500/30 text-xs">
-          <Bot className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0 animate-pulse" />
-          <span className="text-slate-300">
+        <div className="mt-2 mb-1 inline-flex max-w-full flex-wrap sm:flex-nowrap items-center gap-2.5 pl-2.5 pr-2 py-1.5 rounded-xl bg-gradient-to-r from-[#0e172a]/95 via-[#101c33]/90 to-[#0e1b30]/95 border border-indigo-500/35 hover:border-indigo-400/50 shadow-sm shadow-black/30 text-xs font-sans transition-colors">
+          <div className="w-6 h-6 rounded-lg bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center shrink-0">
+            <Bot className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          </div>
+          <span
+            className="text-slate-200/95 min-w-0 flex-1 truncate leading-snug"
+            title={command}
+          >
             {(isCommandNotFound ? t('cmd_unrecognized_ask_ai') : t('cmd_error_ask_ai')).replace(
               '{cmd}',
-              command
+              formatCompactCommandPreview(command)
             )}
           </span>
           <button
@@ -356,9 +368,9 @@ export const StreamCommandPostFixCards: React.FC<StreamCommandPostFixCardsProps>
             onClick={() =>
               onAskAiPrompt(t('ask_ai_diagnose_command_error').replace('{cmd}', command))
             }
-            className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-[11px] transition-colors flex items-center gap-1 cursor-pointer shadow-xs"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-sky-500 hover:from-indigo-500 hover:to-sky-400 text-white font-medium text-[11px] leading-none border border-sky-300/25 shadow-sm shadow-indigo-950/60 transition-all active:scale-[0.98] cursor-pointer shrink-0 whitespace-nowrap"
           >
-            <Sparkles className="w-3 h-3" />
+            <Sparkles className="w-3.5 h-3.5 shrink-0 text-sky-100" />
             <span>{t('ask_ai_to_solve')}</span>
           </button>
         </div>

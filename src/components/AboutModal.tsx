@@ -54,11 +54,11 @@ export const AboutModal: React.FC<AboutModalProps> = ({
           </button>
 
           <div className="flex items-center gap-4">
-            <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-cyan-500 via-indigo-500 to-purple-600 p-[1.5px] shadow-lg shadow-indigo-500/20">
-              <div className="w-full h-full bg-[#080d18] rounded-2xl flex items-center justify-center">
-                <img src="/icon.png" className="w-10 h-10 object-contain rounded-xl" alt="AITerminal" />
-              </div>
-            </div>
+            <img
+              src="/icon.png"
+              className="w-14 h-14 object-contain drop-shadow-[0_8px_20px_rgba(56,189,248,0.22)] shrink-0"
+              alt="AITerminal"
+            />
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-xl font-bold text-slate-100 tracking-tight">AITerminal</h1>

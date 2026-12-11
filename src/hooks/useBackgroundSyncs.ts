@@ -85,18 +85,41 @@ export function useBackgroundSyncs({
     { scope: 'useBackgroundSyncs' }
   );
 
-  // Periodic background cloud sync scheduler
+  // Periodic + startup background cloud sync scheduler
   useEffect(() => {
     if (!cloudAutoSyncMinutes || cloudAutoSyncMinutes <= 0) return;
-    const intervalMs = Math.max(1, cloudAutoSyncMinutes) * 60 * 1000;
-    const timer = window.setInterval(() => {
+    let disposed = false;
+    let inFlight = false;
+
+    const runAutoSync = () => {
+      if (disposed || inFlight) return;
       const cfg = getCloudSyncConfig();
       if (!cfg.autoSyncIntervalMinutes || cfg.autoSyncIntervalMinutes <= 0) return;
       if (cfg.encryptSnapshot && (!cfg.syncPassword || cfg.syncPassword.trim().length < 6)) return;
-      performSmartCloudSync(cfg).catch((err) => {
-        console.warn('Scheduled cloud sync skipped:', err);
-      });
-    }, intervalMs);
-    return () => window.clearInterval(timer);
+      inFlight = true;
+      performSmartCloudSync(cfg)
+        .then(() => {
+          if (!disposed) {
+            window.dispatchEvent(new CustomEvent('aiterminal_cloud_sync_updated'));
+          }
+        })
+        .catch((err) => {
+          console.warn('Scheduled cloud sync skipped:', err);
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    // Run an initial check shortly after startup so multi-device changes arrive
+    // without waiting a full interval (delayed slightly so vault hydration settles first).
+    const startupTimer = window.setTimeout(runAutoSync, 8000);
+    const intervalMs = Math.max(1, cloudAutoSyncMinutes) * 60 * 1000;
+    const intervalTimer = window.setInterval(runAutoSync, intervalMs);
+    return () => {
+      disposed = true;
+      window.clearTimeout(startupTimer);
+      window.clearInterval(intervalTimer);
+    };
   }, [cloudAutoSyncMinutes]);
 }

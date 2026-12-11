@@ -44,9 +44,10 @@ import {
 import { openPath } from '@tauri-apps/plugin-opener';
 import { startDrag } from '@crabnebula/tauri-plugin-drag';
 import { useI18n } from '../utils/i18n';
-import { buildSshProxyPayload } from '../utils/sshProxy';
+import { buildJumpHostAuthPayload, buildSshProxyPayload } from '../utils/sshProxy';
 import { useTheme } from '../utils/theme';
-import { Session } from '../types';
+import { ExternalLaunchRequest, Session } from '../types';
+import { getSavedJumpServers } from '../utils/bastionStorage';
 import { RemoteFileInfo, RemoteDirectoryResult, FtpConfig, TransferTask } from '../types/fileManager';
 import {
   detectLanguageFromFilename,
@@ -83,7 +84,7 @@ interface FileManagerProps {
   onClose?: () => void;
   isFullscreen?: boolean;
   onToggleFullscreen?: () => void;
-  layoutMode?: 'sidebar' | 'dock';
+  layoutMode?: 'sidebar' | 'dock' | 'tab';
   showLocalFiles?: boolean;
   onToggleShowLocalFiles?: () => void;
 }
@@ -557,8 +558,9 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const localTableContainerRef = useRef<HTMLDivElement>(null);
 
   // Remote directory browsing state
-  const [currentPath, setCurrentPath] = useState<string>('~');
-  const [pathInput, setPathInput] = useState<string>('~');
+  const initialRemoteDir = session?.sftpInitialPath?.trim() || '~';
+  const [currentPath, setCurrentPath] = useState<string>(initialRemoteDir);
+  const [pathInput, setPathInput] = useState<string>(initialRemoteDir);
   const [isEditingPath, setIsEditingPath] = useState(false);
   const [files, setFiles] = useState<RemoteFileInfo[]>([]);
   const [loading, setLoading] = useState(false);
@@ -811,6 +813,74 @@ export const FileManager: React.FC<FileManagerProps> = ({
     });
   };
 
+  const jmsSftpCredsRef = useRef<
+    Record<string, { host: string; port: number; user: string; password: string }>
+  >({});
+  const jmsSftpMintingRef = useRef<
+    Record<string, Promise<{ host: string; port: number; user: string; password: string } | null>>
+  >({});
+
+  const ensureJumpServerSftpCreds = useCallback(
+    async (
+      targetSession: Session,
+      forceRefresh = false
+    ): Promise<{ host: string; port: number; user: string; password: string } | null> => {
+      const meta = targetSession.jumpServerMeta;
+      if (!meta) return null;
+      if (!forceRefresh && jmsSftpCredsRef.current[targetSession.id]) {
+        return jmsSftpCredsRef.current[targetSession.id];
+      }
+      if (forceRefresh) {
+        delete jmsSftpCredsRef.current[targetSession.id];
+      }
+      const inFlight = jmsSftpMintingRef.current[targetSession.id];
+      if (inFlight) {
+        return inFlight;
+      }
+
+      const task = (async () => {
+        const cfg = getSavedJumpServers().find((c) => c.id === meta.configId);
+        if (!cfg) return null;
+        const hasSftpProto = Boolean(
+          meta.protocols?.some((p) => p.trim().toLowerCase() === 'sftp')
+        );
+        const candidates = hasSftpProto ? ['sftp', 'ssh'] : ['ssh'];
+        for (const proto of candidates) {
+          try {
+            const req = await invoke<ExternalLaunchRequest>('bastion_jumpserver_connect_token', {
+              config: cfg,
+              assetId: meta.assetId,
+              assetName: meta.assetName,
+              account: meta.account,
+              protocol: proto,
+              orgId: meta.orgId || null,
+              accountLabel: meta.accountLabel || null,
+            });
+            if (req.host && req.user) {
+              const creds = {
+                host: req.host,
+                port: req.port || 2222,
+                user: req.user,
+                password: req.password || '',
+              };
+              jmsSftpCredsRef.current[targetSession.id] = creds;
+              return creds;
+            }
+          } catch (mintErr) {
+            reportNonFatalError('FileManager', mintErr);
+          }
+        }
+        return null;
+      })().finally(() => {
+        delete jmsSftpMintingRef.current[targetSession.id];
+      });
+
+      jmsSftpMintingRef.current[targetSession.id] = task;
+      return task;
+    },
+    []
+  );
+
   const buildBackendSession = useCallback(
     (overrideSftp?: {
       host: string;
@@ -831,12 +901,32 @@ export const FileManager: React.FC<FileManagerProps> = ({
           password: effectiveOverride.password || null,
           key_path: effectiveOverride.keyPath.trim() || null,
           jump_host: session?.jumpHost || null,
+          ...buildJumpHostAuthPayload(session),
           proxy_command: session?.proxyCommand || null,
           ...buildSshProxyPayload(session),
           ssh_algorithms: session?.sshAlgorithms || 'legacy',
         };
       }
       if (!session || session.type !== 'ssh') return null;
+      const dedicatedJmsCreds = jmsSftpCredsRef.current[session.id];
+      if (dedicatedJmsCreds) {
+        return {
+          id: `${session.id}-jms-sftp`,
+          name: session.name || session.id,
+          session_type: 'ssh',
+          host: dedicatedJmsCreds.host,
+          port: dedicatedJmsCreds.port,
+          user: dedicatedJmsCreds.user,
+          password: dedicatedJmsCreds.password || null,
+          key_path: null,
+          jump_host: null,
+          ssh_algorithms: session.sshAlgorithms || 'legacy',
+          proxy_command: null,
+          ...buildSshProxyPayload(session),
+          managed_key_id: null,
+          totp_entry_id: null,
+        };
+      }
       return {
         id: session.id,
         name: session.name || session.id,
@@ -847,6 +937,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         password: session.password || null,
         key_path: session.keyPath || null,
         jump_host: session.jumpHost || null,
+        ...buildJumpHostAuthPayload(session),
         ssh_algorithms: session.sshAlgorithms || 'legacy',
         proxy_command: session.proxyCommand || null,
         ...buildSshProxyPayload(session),
@@ -890,15 +981,19 @@ export const FileManager: React.FC<FileManagerProps> = ({
       }
       if (!session && activeProtocol !== 'ftp' && !sess) return;
 
-      // Defer automatic SFTP probing until the parent SSH session reaches `connected` state
-      // so we never fire premature unauthenticated probes on the initial mount tick or hit
-      // sshd MaxStartups rate limits before interactive credentials have been supplied.
+      // Defer SFTP probing until the parent SSH session reaches `connected` state so we never
+      // fire premature probes during initial TOFU/auth or steal a JumpServer token before the
+      // primary terminal authenticates.
+      const isJmsTokenSession =
+        activeProtocol === 'sftp' &&
+        !activeSftp &&
+        Boolean(session?.user?.trim().toUpperCase().startsWith('JMS-'));
       if (
-        !force &&
         activeProtocol === 'sftp' &&
         !activeSftp &&
         session?.type === 'ssh' &&
-        session.connectionStatus !== 'connected'
+        session.connectionStatus !== 'connected' &&
+        (!force || (isJmsTokenSession && !session.jumpServerMeta))
       ) {
         setLoading(session.connectionStatus === 'connecting');
         setErrorMessage(null);
@@ -935,8 +1030,22 @@ export const FileManager: React.FC<FileManagerProps> = ({
       setLoading(!cached);
       setErrorMessage(null);
       try {
+        let effectiveSess = sess;
+        if (
+          activeProtocol === 'sftp' &&
+          !activeSftp &&
+          session?.jumpServerMeta &&
+          (!session.sftpOnly || Boolean(override?._retried)) &&
+          !jmsSftpCredsRef.current[session.id]
+        ) {
+          const minted = await ensureJumpServerSftpCreds(session, Boolean(override?._retried));
+          if (reqId !== remoteLoadReqIdRef.current) return;
+          if (minted) {
+            effectiveSess = buildBackendSession(activeSftp);
+          }
+        }
         const res = await invoke<RemoteDirectoryResult>('list_remote_directory', {
-          session: sess,
+          session: effectiveSess,
           ftpConfig: activeProtocol === 'ftp' ? activeFtp : null,
           path: dirPath,
           protocol: activeProtocol,
@@ -953,6 +1062,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
         if (reqId !== remoteLoadReqIdRef.current) return;
         const msg = getErrorMessage(err);
         const lowerMsg = msg.toLowerCase();
+        const isAuthFailure =
+          lowerMsg.includes('permission denied') ||
+          lowerMsg.includes('authentication failed') ||
+          lowerMsg.includes('too many authentication failures');
         const isPermissionOrNotFound =
           lowerMsg.includes('permission denied') ||
           lowerMsg.includes('no such file') ||
@@ -969,7 +1082,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
           // the current SFTP directory instead of replacing the file list with an error box.
           return;
         }
-        if (dirPath !== '~' && isPermissionOrNotFound) {
+        if (dirPath !== '~' && isPermissionOrNotFound && !isJmsTokenSession) {
           // Auto fallback to home directory "~"
           activeRemoteLoadingRef.current = null;
           loadRemoteDirectory('~', true, override);
@@ -983,11 +1096,34 @@ export const FileManager: React.FC<FileManagerProps> = ({
           lowerMsg.includes('broken pipe') ||
           lowerMsg.includes('transport') ||
           lowerMsg.includes('eof');
+        // JumpServer API session: if a minted SFTP token expired or failed, clear cache and mint once
+        if (
+          activeProtocol === 'sftp' &&
+          !activeSftp &&
+          session?.jumpServerMeta &&
+          (isAuthFailure || isTransientConnectError)
+        ) {
+          delete jmsSftpCredsRef.current[session.id];
+          if (!override?._retried) {
+            activeRemoteLoadingRef.current = null;
+            void loadRemoteDirectoryRef.current(dirPath, true, {
+              ...override,
+              _retried: true,
+            });
+            return;
+          }
+        }
+        // External `jms://` single-use SSH token rejected SFTP reuse: surface an actionable explanation
+        if (isJmsTokenSession && !session?.jumpServerMeta && !session?.sftpOnly && isAuthFailure) {
+          setErrorMessage(t('sftp_jms_ephemeral_token_notice'));
+          return;
+        }
         if (
           activeProtocol === 'sftp' &&
           session?.type === 'ssh' &&
           session.connectionStatus === 'connected' &&
           !session.totpEntryId &&
+          !isJmsTokenSession &&
           isTransientConnectError &&
           !override?._retried
         ) {
@@ -1012,7 +1148,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         }
       }
     },
-    [session, buildBackendSession, protocol, ftpConfig, sftpConfig, t]
+    [session, buildBackendSession, ensureJumpServerSftpCreds, protocol, ftpConfig, sftpConfig, t]
   );
 
   // Load Local Directory (with in-memory cache)
@@ -1077,10 +1213,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
       }
 
       if (isOpen) {
-        loadRemoteDirectory(targetPath);
+        loadRemoteDirectoryRef.current(targetPath);
       }
     }
-  }, [session?.id, isOpen, loadRemoteDirectory]);
+  }, [session?.id, isOpen]);
 
   // Keep sessionPathsRef in sync with currentPath
   useEffect(() => {
@@ -1111,25 +1247,42 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const sessionTotpEntryId = session?.totpEntryId;
 
   useEffect(() => {
+    if (sessionConnStatus === 'error' || sessionConnStatus === 'disconnected') {
+      if (!activeRemoteLoadingRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [sessionConnStatus]);
+
+  useEffect(() => {
     if (!isOpen || protocol !== 'sftp' || !sessionId || sessionType !== 'ssh') return;
+    if (session?.sftpOnly) return;
     if (sessionConnStatus !== 'connected') return;
     // Skip automatic post-login SFTP burst on 2FA SSH hosts because the terminal just consumed
     // the active 30-second TOTP window (reusing it immediately triggers `DISALLOW_REUSE` / penalties).
     if (sessionTotpEntryId) return;
     const sig = `${sessionId}|${sessionConnStatus}|${sessionUser || ''}|${sessionHasPassword ? '1' : '0'}|${sessionKeyPath || ''}|${sessionManagedKeyId || ''}|${sessionProxyCommand || ''}`;
-    if (prevConnSignatureRef.current !== sig) {
+    if (prevConnSignatureRef.current === sig) return;
+    activeRemoteLoadingRef.current = null;
+    remoteDirCache.clear();
+    // Stagger initial post-connect SFTP listing slightly (220ms) so it does not collide
+    // head-on with the SSH PTY + RemoteStatusBar + completion prewarm handshake burst.
+    // Commit `prevConnSignatureRef` ONLY when the timer actually fires so session metadata updates
+    // arriving inside the 220ms stagger window never cancel the fetch while leaving `loading` stuck!
+    let fired = false;
+    setLoading(true);
+    setErrorMessage(null);
+    const timer = window.setTimeout(() => {
+      fired = true;
       prevConnSignatureRef.current = sig;
-      activeRemoteLoadingRef.current = null;
-      remoteDirCache.clear();
-      // Stagger initial post-connect SFTP listing slightly (220ms) so it does not collide
-      // head-on with the SSH PTY + RemoteStatusBar + completion prewarm handshake burst.
-      setLoading(true);
-      setErrorMessage(null);
-      const timer = window.setTimeout(() => {
-        loadRemoteDirectory(currentPathRef.current || '~', true);
-      }, 220);
-      return () => window.clearTimeout(timer);
-    }
+      void loadRemoteDirectoryRef.current(currentPathRef.current || '~', true);
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      if (!fired) {
+        setLoading(false);
+      }
+    };
   }, [
     isOpen,
     protocol,
@@ -1142,18 +1295,18 @@ export const FileManager: React.FC<FileManagerProps> = ({
     sessionManagedKeyId,
     sessionProxyCommand,
     sessionTotpEntryId,
-    loadRemoteDirectory,
+    session?.sftpOnly,
   ]);
 
-  // Follow terminal directory if enabled (skip overwriting switch storage paths like flash:/)
+  // Follow terminal directory if enabled (skip overwriting switch storage paths like flash:/ and standalone SFTP tabs)
   useEffect(() => {
-    if (!isOpen || !followTerminalDir || !terminalCwd || terminalCwd === '~') return;
+    if (!isOpen || !followTerminalDir || session?.sftpOnly || !terminalCwd || terminalCwd === '~') return;
     if (/^[a-zA-Z0-9#_-]+:/.test(currentPathRef.current || '')) return;
     if (terminalCwd !== lastFollowedCwdRef.current) {
       lastFollowedCwdRef.current = terminalCwd;
       loadRemoteDirectory(terminalCwd, false, { silentOnAccessError: true });
     }
-  }, [isOpen, followTerminalDir, terminalCwd, loadRemoteDirectory]);
+  }, [isOpen, followTerminalDir, session?.sftpOnly, terminalCwd, loadRemoteDirectory]);
 
   // Listen for SFTP 2FA rollover cooldown events so the user sees a clear countdown
   // when waiting for the next 30-second TOTP window after SSH login.
@@ -2629,7 +2782,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
 
         <div className="flex items-center gap-1 flex-shrink-0">
           {/* Requirement 1: Follow Server CWD Toggle placed to the LEFT of the sidebar mode button */}
-          {isDualPane && (
+          {isDualPane && !session?.sftpOnly && (
             <button
               type="button"
               onClick={toggleFollowCwd}

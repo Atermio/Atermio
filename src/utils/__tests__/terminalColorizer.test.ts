@@ -10,6 +10,7 @@ import {
   colorizeStreamPayload,
   renderTerminalColorizedOutput,
 } from '../terminalColorizer';
+import { mergeStreamOutputChunks } from '../streamChunkMerger';
 
 describe('terminalColorizer', () => {
   describe('stripTerminalEscapes', () => {
@@ -92,6 +93,53 @@ describe('terminalColorizer', () => {
       expect(html).toContain(`href="${escapedUrl}"`);
       expect(html).toContain(`data-terminal-link="${escapedUrl}"`);
       expect(html).toContain(`</a>.`);
+    });
+
+    it('does not draw table-header border-b underlines on switch config lines like port link-type trunk while preserving real table headers', () => {
+      const disCu = [
+        'interface Bridge-Aggregation1',
+        ' description H3C_5130_SERVER_A1',
+        ' port link-type trunk',
+        ' port trunk permit vlan all',
+        '#',
+      ].join('\n');
+      const disCuHtml = renderToStaticMarkup(
+        renderTerminalColorizedOutput(disCu, true, '<SZNS_10D#25F_7506E_Core>', 'dis cu') as React.ReactElement
+      );
+      expect(disCuHtml).not.toContain('border-b');
+      expect(disCuHtml).toContain('port link-type');
+
+      const intBrief = [
+        'Interface            Link Speed   Duplex Type PVID Description',
+        'GE1/0/1              UP   1G(a)   F(a)   T    1    uplink',
+      ].join('\n');
+      const intBriefHtml = renderToStaticMarkup(
+        renderTerminalColorizedOutput(intBrief, true, '<SZNS_10D#25F_7506E_Core>', 'dis int brief') as React.ReactElement
+      );
+      expect(intBriefHtml).toContain('border-b');
+    });
+
+    it('preserves explicit blank lines between switch ACL sections in mergeStreamOutputChunks', () => {
+      const merged = mergeStreamOutputChunks(
+        { output: '', lastWasCr: false, awaitingInlinePrompt: false },
+        [
+          'Basic ACL 2000, named -none-, 1 rule,',
+          ' rule 0 permit source 10.0.1.0 0.0.0.255',
+          '',
+          'Basic ACL 2001, named -none-, 1 rule,',
+          ' rule 0 deny',
+        ],
+        true
+      );
+      expect(merged.output).toBe(
+        [
+          'Basic ACL 2000, named -none-, 1 rule,',
+          ' rule 0 permit source 10.0.1.0 0.0.0.255',
+          '',
+          'Basic ACL 2001, named -none-, 1 rule,',
+          ' rule 0 deny',
+        ].join('\n')
+      );
     });
   });
 });

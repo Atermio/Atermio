@@ -490,6 +490,15 @@ pub(super) fn build_unified_ssh_args_and_envs(
         ("CLICOLOR".into(), "1".into()),
     ];
 
+    let has_jump_host = endpoint.effective_jump_host.is_some();
+    let has_proxy_command = !endpoint.uses_proxy_bridge
+        && resolved
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"));
+    let jump_otp_code = remote::resolve_jump_host_otp(Some(app), &resolved);
+
     let mut args: Vec<String> = vec![
         "-tt".into(),
         "-p".into(),
@@ -497,7 +506,7 @@ pub(super) fn build_unified_ssh_args_and_envs(
     ];
     args.extend(remote::build_common_ssh_transport_args(
         &remote::SshTransportOptions {
-            connect_timeout_secs: 10,
+            connect_timeout_secs: if has_jump_host || has_proxy_command { 30 } else { 10 },
             server_alive_interval_secs: 15,
             server_alive_count_max: None,
             num_password_prompts: 1,
@@ -521,7 +530,7 @@ pub(super) fn build_unified_ssh_args_and_envs(
         args.push("IdentitiesOnly=yes".into());
         args.push("-o".into());
         args.push("PreferredAuthentications=publickey,keyboard-interactive,password".into());
-    } else if has_pass {
+    } else if has_pass && !has_jump_host {
         args.push("-o".into());
         args.push("PubkeyAuthentication=no".into());
         args.push("-o".into());
@@ -531,20 +540,11 @@ pub(super) fn build_unified_ssh_args_and_envs(
     for extra in &endpoint.extra_ssh_args {
         args.push(extra.clone());
     }
-    if let Some(j) = endpoint.effective_jump_host.as_deref() {
-        args.push("-J".into());
-        args.push(j.to_string());
-    } else if !endpoint.uses_proxy_bridge {
-        if let Some(pc) = resolved
-            .proxy_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"))
-        {
-            args.push("-o".into());
-            args.push(format!("ProxyCommand={}", pc));
-        }
-    }
+    args.extend(remote::build_proxy_jump_or_command_args(
+        &resolved,
+        endpoint.effective_jump_host.as_deref(),
+        endpoint.uses_proxy_bridge,
+    ));
 
     let resolved_x11_display = if resolved.x11_forwarding == Some(true) {
         args.push("-Y".into());
@@ -570,22 +570,43 @@ pub(super) fn build_unified_ssh_args_and_envs(
     };
 
     let mut cleanup: Option<PathBuf> = None;
-    if let Some(pass) = resolved.password.as_deref().filter(|p| !p.is_empty()) {
-        if let Some((script_path, auth_dir)) =
-            remote::create_ssh_askpass_dir_with_otp(pass, otp_code.as_deref(), "upty")
-        {
-            envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
-            envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
-            envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
-            if resolved_x11_display.is_none() {
-                envs.push(("DISPLAY".into(), "1".into()));
+    let target_pass = resolved.password.as_deref().filter(|p| !p.is_empty());
+    let jump_pass = resolved
+        .jump_host_password
+        .as_deref()
+        .filter(|p| !p.is_empty());
+    let jump_uses_key = resolved
+        .jump_host_auth_type
+        .as_deref()
+        .map(|m| m.eq_ignore_ascii_case("key"))
+        .unwrap_or(false)
+        || resolved
+            .jump_host_key_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    let defer_jump_to_interactive_pty =
+        has_jump_host && jump_pass.is_none() && !jump_uses_key;
+
+    if !defer_jump_to_interactive_pty
+        && (target_pass.is_some()
+            || otp_code.is_some()
+            || jump_pass.is_some()
+            || jump_otp_code.is_some())
+    {
+        let jump_cfg = endpoint.effective_jump_host.as_deref().map(|jh| {
+            remote::AskpassJumpConfig {
+                host: jh,
+                password: jump_pass,
+                otp: jump_otp_code.as_deref(),
             }
-            cleanup = Some(auth_dir);
-        }
-    } else if otp_code.is_some() {
-        if let Some((script_path, auth_dir)) =
-            remote::create_ssh_askpass_dir_with_otp("", otp_code.as_deref(), "upty_otp")
-        {
+        });
+        if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir_with_jump(
+            target_pass.unwrap_or(""),
+            otp_code.as_deref(),
+            jump_cfg,
+            "upty",
+        ) {
             envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
             envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
             envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));

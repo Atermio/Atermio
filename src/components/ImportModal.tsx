@@ -102,8 +102,8 @@ const THIRD_PARTY_SOURCES: ClientSourceMeta[] = [
   {
     id: 'termius',
     label: 'Termius',
-    extLabel: '.json',
-    supportsFolder: false,
+    extLabel: '.json / dir',
+    supportsFolder: true,
     supportsFiles: true,
     multiFile: true,
     filter: 'Termius JSON (*.json)|*.json|All Files (*.*)|*.*',
@@ -112,8 +112,8 @@ const THIRD_PARTY_SOURCES: ClientSourceMeta[] = [
   {
     id: 'mobaxterm',
     label: 'MobaXterm',
-    extLabel: '.mxtsessions',
-    supportsFolder: false,
+    extLabel: '.mxtsessions / dir',
+    supportsFolder: true,
     supportsFiles: true,
     multiFile: true,
     filter: 'MobaXterm (*.mxtsessions;*.ini)|*.mxtsessions;*.ini|All Files (*.*)|*.*',
@@ -122,8 +122,8 @@ const THIRD_PARTY_SOURCES: ClientSourceMeta[] = [
   {
     id: 'windterm',
     label: 'WindTerm',
-    extLabel: 'user.sessions',
-    supportsFolder: false,
+    extLabel: 'user.sessions / dir',
+    supportsFolder: true,
     supportsFiles: true,
     multiFile: true,
     filter: 'WindTerm (*.sessions;*.json)|*.sessions;*.json|All Files (*.*)|*.*',
@@ -132,8 +132,8 @@ const THIRD_PARTY_SOURCES: ClientSourceMeta[] = [
   {
     id: 'electerm',
     label: 'Electerm',
-    extLabel: 'bookmarks.json',
-    supportsFolder: false,
+    extLabel: 'bookmarks.json / dir',
+    supportsFolder: true,
     supportsFiles: true,
     multiFile: true,
     filter: 'Electerm JSON (*.json)|*.json|All Files (*.*)|*.*',
@@ -142,18 +142,18 @@ const THIRD_PARTY_SOURCES: ClientSourceMeta[] = [
   {
     id: 'finalshell',
     label: 'FinalShell',
-    extLabel: 'conn/',
+    extLabel: 'conn/ / .json',
     supportsFolder: true,
-    supportsFiles: false,
-    multiFile: false,
-    filter: 'All Files (*.*)|*.*',
+    supportsFiles: true,
+    multiFile: true,
+    filter: 'FinalShell (*.json)|*.json|All Files (*.*)|*.*',
     hintKey: 'import_src_finalshell_hint',
   },
   {
     id: 'xterminal',
     label: 'XTerminal (SSH)',
-    extLabel: 'SSH.txt + keys',
-    supportsFolder: false,
+    extLabel: 'SSH.txt / dir',
+    supportsFolder: true,
     supportsFiles: true,
     multiFile: true,
     filter: 'XTerminal SSH (*.txt;*.pem;*.key;*.*)|*.txt;*.pem;*.key;*.*|All Files (*.*)|*.*',
@@ -497,7 +497,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         {/* Two-Column Body */}
         <div className="flex-1 flex min-h-0 overflow-hidden">
           {/* Left Navigation Sidebar */}
-          <div className="w-56 border-r border-slate-800/80 bg-[#080d18]/70 p-3 overflow-y-auto flex-shrink-0 space-y-4 custom-scrollbar select-none">
+          <div className="w-60 border-r border-slate-800/80 bg-[#080d18]/70 p-3 overflow-y-auto flex-shrink-0 space-y-4 custom-scrollbar select-none">
             {/* OpenSSH Config */}
             <div className="space-y-1">
               <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
@@ -506,7 +506,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               <button
                 type="button"
                 onClick={() => handleSelectTab('ssh_config')}
-                className={`w-full px-2.5 py-2 rounded-xl text-left text-xs flex items-center justify-between transition-all cursor-pointer border ${
+                title={t('import_ssh_config_nav')}
+                className={`w-full px-2.5 py-2 rounded-xl text-left text-xs flex items-center justify-between gap-2 transition-all cursor-pointer border ${
                   activeTab === 'ssh_config'
                     ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200 font-medium shadow-sm'
                     : 'border-transparent text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
@@ -534,19 +535,26 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     key={src.id}
                     type="button"
                     onClick={() => handleSelectTab(src.id)}
-                    className={`w-full px-2.5 py-2 rounded-xl text-left text-xs flex items-center justify-between gap-2 transition-all cursor-pointer border ${
+                    title={`${src.label} (${src.extLabel})`}
+                    className={`w-full px-2.5 py-2 rounded-xl text-left transition-all cursor-pointer border flex items-start gap-2.5 ${
                       isActive
-                        ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200 font-medium shadow-sm'
-                        : 'border-transparent text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                        ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200 shadow-sm'
+                        : 'border-transparent text-slate-300 hover:bg-slate-800/50 hover:text-slate-100'
                     }`}
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Terminal className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                      <span className="truncate">{src.label}</span>
+                    <Terminal
+                      className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                        isActive ? 'text-sky-400' : 'text-indigo-400/80'
+                      }`}
+                    />
+                    <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                      <span className="text-xs font-medium leading-tight truncate">
+                        {src.label}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-500 leading-tight truncate">
+                        {src.extLabel}
+                      </span>
                     </div>
-                    <span className="text-[10px] font-mono text-slate-500 shrink-0">
-                      {src.extLabel}
-                    </span>
                   </button>
                 );
               })}
@@ -964,7 +972,17 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                       ))}
                       <button
                         type="button"
-                        onClick={() => runPreviewScan(activeClientMeta.id, selectedPaths)}
+                        onClick={() => {
+                          const pending = manualPathInput.trim().replace(/^["']|["']$/g, '');
+                          const nextPaths = pending
+                            ? Array.from(new Set([...selectedPaths, pending]))
+                            : selectedPaths;
+                          if (pending) {
+                            setSelectedPaths(nextPaths);
+                            setManualPathInput('');
+                          }
+                          runPreviewScan(activeClientMeta.id, nextPaths);
+                        }}
                         disabled={previewLoading}
                         className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
                       >

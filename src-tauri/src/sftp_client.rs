@@ -1657,10 +1657,14 @@ impl LiveSftpChannel {
             None => host.to_string(),
         };
 
+        let has_hop_gateway = endpoint.effective_jump_host.is_some()
+            || sess.proxy_command.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let connect_timeout_secs = if has_hop_gateway { 30 } else { 10 };
+
         let mut cmd = Command::new(crate::resolve_ssh_binary());
         cmd.args(["-p", &port.to_string()]);
         for arg in remote::build_common_ssh_transport_args(&remote::SshTransportOptions {
-            connect_timeout_secs: 10,
+            connect_timeout_secs,
             server_alive_interval_secs: 30,
             server_alive_count_max: Some(3),
             num_password_prompts: 1,
@@ -1669,7 +1673,7 @@ impl LiveSftpChannel {
             low_delay_qos: false,
             disable_compression: false,
             canonicalize_hostname_no: true,
-            check_host_ip_no: false,
+            check_host_ip_no: true,
             tcp_keepalive: false,
             algorithms: sess.ssh_algorithms.as_deref(),
         }) {
@@ -1679,13 +1683,12 @@ impl LiveSftpChannel {
         for extra in &endpoint.extra_ssh_args {
             cmd.arg(extra);
         }
-        if let Some(jump) = endpoint.effective_jump_host.as_deref() {
-            cmd.args(["-J", jump]);
-        }
-        if !endpoint.uses_proxy_bridge {
-            if let Some(proxy) = sess.proxy_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                cmd.args(["-o", &format!("ProxyCommand={}", proxy)]);
-            }
+        for pj_arg in remote::build_proxy_jump_or_command_args(
+            sess,
+            endpoint.effective_jump_host.as_deref(),
+            endpoint.uses_proxy_bridge,
+        ) {
+            cmd.arg(pj_arg);
         }
 
         let has_pass = sess.password.as_deref().filter(|p| !p.is_empty()).is_some();
@@ -1699,7 +1702,7 @@ impl LiveSftpChannel {
                 "-o",
                 "PreferredAuthentications=publickey,keyboard-interactive,password",
             ]);
-        } else if has_pass {
+        } else if has_pass && endpoint.effective_jump_host.is_none() {
             cmd.args([
                 "-o",
                 "PubkeyAuthentication=no",
@@ -1714,20 +1717,30 @@ impl LiveSftpChannel {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(pass) = sess.password.as_deref().filter(|p| !p.is_empty()) {
-            if let Some((script_path, auth_dir)) =
-                remote::create_ssh_askpass_dir_with_otp(pass, otp_code, "sftp_v3")
-            {
-                cmd.env("SSH_ASKPASS", &script_path);
-                cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
-                cmd.env("SSH_ASKPASS_REQUIRE", "force");
-                cmd.env("DISPLAY", "1");
-                temp_askpass = Some(auth_dir);
-            }
-        } else if otp_code.is_some() {
-            if let Some((script_path, auth_dir)) =
-                remote::create_ssh_askpass_dir_with_otp("", otp_code, "sftp_v3_otp")
-            {
+        let jump_pass = sess
+            .jump_host_password
+            .as_deref()
+            .filter(|p| !p.is_empty());
+        let jump_otp = sess
+            .jump_host_one_time_otp
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_pass = sess.password.as_deref().filter(|p| !p.is_empty());
+        if target_pass.is_some() || otp_code.is_some() || jump_pass.is_some() || jump_otp.is_some() {
+            let jump_cfg = endpoint.effective_jump_host.as_deref().map(|jh| {
+                remote::AskpassJumpConfig {
+                    host: jh,
+                    password: jump_pass,
+                    otp: jump_otp,
+                }
+            });
+            if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir_with_jump(
+                target_pass.unwrap_or(""),
+                otp_code,
+                jump_cfg,
+                "sftp_v3",
+            ) {
                 cmd.env("SSH_ASKPASS", &script_path);
                 cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
                 cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -1789,12 +1802,14 @@ impl LiveSftpChannel {
             })
         });
 
-        // Guard handshake with a 15-second watchdog so stalled TCP/firewall hosts never block forever
+        // Guard handshake with a bounded watchdog so stalled TCP/firewall hosts never block forever
+        // (15s for direct hosts, 35s for ProxyJump / ProxyCommand multi-hop hosts).
         let child_pid = child.id();
         let handshake_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_clone = Arc::clone(&handshake_done);
+        let watchdog_ticks = if has_hop_gateway { 350 } else { 150 };
         std::thread::spawn(move || {
-            for _ in 0..150 {
+            for _ in 0..watchdog_ticks {
                 if done_clone.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
@@ -1962,14 +1977,22 @@ fn session_fingerprint(sess: &RemoteSessionConfig) -> String {
         .filter(|p| !p.is_empty())
         .map(|p| format!("{:016x}", fnv1a_64(p)))
         .unwrap_or_default();
+    let jump_pass_tag = sess
+        .jump_host_password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("{:016x}", fnv1a_64(p)))
+        .unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         sess.host.as_deref().unwrap_or(""),
         sess.port.unwrap_or(22),
         sess.user.as_deref().unwrap_or(""),
         sess.key_path.as_deref().unwrap_or(""),
         sess.managed_key_id.as_deref().unwrap_or(""),
         sess.jump_host.as_deref().unwrap_or(""),
+        sess.jump_host_key_path.as_deref().unwrap_or(""),
+        jump_pass_tag,
         sess.proxy_command.as_deref().unwrap_or(""),
         sess.proxy_type.as_deref().unwrap_or(""),
         sess.proxy_host.as_deref().unwrap_or(""),

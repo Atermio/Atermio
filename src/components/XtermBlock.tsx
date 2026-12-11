@@ -236,12 +236,14 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
 
   return (
     <div className={`group/xblock relative my-0.5 w-full bg-transparent border-none ${className}`}>
-      {/* Floating top action bar on hover */}
-      <div className="absolute top-0 right-2 z-10 flex items-center gap-1.5 opacity-0 group-hover/xblock:opacity-100 transition-opacity bg-slate-900/90 backdrop-blur-sm border border-slate-800/80 rounded-md px-1.5 py-0.5 shadow-md pointer-events-auto">
+      {/* Floating top action bar on hover — non-selectable so terminal selection never copies duration */}
+      <div className="absolute top-0 right-2 z-10 flex items-center gap-1.5 select-none opacity-0 group-hover/xblock:opacity-100 transition-opacity bg-slate-900/90 backdrop-blur-sm border border-slate-800/80 rounded-md px-1.5 py-0.5 shadow-md pointer-events-auto">
         {executionTimeMs !== undefined && executionTimeMs > 0 && (
-          <span className="text-[10px] text-slate-500 font-mono px-1 py-0.2">
-            {executionTimeMs}ms
-          </span>
+          <span
+            aria-label={`${executionTimeMs}ms`}
+            data-duration={`${executionTimeMs}ms`}
+            className="text-[10px] text-slate-500 font-mono px-1 py-0.2 select-none before:content-[attr(data-duration)]"
+          />
         )}
         <button
           type="button"

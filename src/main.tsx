@@ -4,6 +4,9 @@ import { invoke } from "@tauri-apps/api/core";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ignoreNonFatal } from './utils/errorHandling';
+import { installBrowserShortcutGuard } from './utils/browserShortcutGuard';
+
+installBrowserShortcutGuard();
 
 invoke('log_debug', { msg: '[FRONTEND STARTUP] React main.tsx executed successfully!' }).catch(ignoreNonFatal('main'));
 

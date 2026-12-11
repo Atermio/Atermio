@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "AITerminal - 本地 AI 智能运维终端",
+        "title": "AITerminal",
         "width": 1100,
         "height": 720,
         "minWidth": 800,
@@ -21,6 +21,7 @@
         "center": true,
         "theme": "Dark",
         "visible": false,
+        "devtools": false,
         "backgroundColor": [9, 13, 22, 255]
       }
     ],

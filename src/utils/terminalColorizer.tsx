@@ -1739,7 +1739,7 @@ function colorizeLineInner(rawLine: string, index: number, ctx: ColorizeContext)
     /^\s*(?:NAMESPACE\s+)?NAME\s+(?:READY|TYPE|STATUS|CLASS|DATA|AGE)\s+/i.test(line) ||
     /^\s*NAME\s+MAJ:MIN\s+RM\s+SIZE/i.test(line) ||
     /^\s*Image\s+Name\s+PID\s+Session/i.test(line) ||
-    /^\s*(?:Interface|Port|VLAN|Destination\/Mask)\s+(?:Link|Status|Protocol|Type|Proto|PHY|IP)/i.test(line)
+    /^\s*(?:Interface|Port|VLAN|Destination\/Mask)(?:[ \t]{2,}|[ \t]+)(?:Link|Status|Protocol|Type|Proto|PHY|IP(?:-Address)?)\b(?!-)(?:[ \t]{2,}|[ \t]+(?:Speed|Duplex|Type|Protocol|Status|Pre|Cost|Vlan|PVID|OK\?|Method|InUti|OutUti|Name|Mask|NextHop|Interface|Description)\b)/i.test(line)
   ) {
     return (
       <div

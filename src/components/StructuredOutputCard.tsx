@@ -533,9 +533,11 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
               </button>
             )}
             {executionTimeMs !== undefined && executionTimeMs > 0 && (
-              <span className="text-[10px] text-slate-500 font-mono px-1 tabular-nums">
-                {executionTimeMs}ms
-              </span>
+              <span
+                aria-label={`${executionTimeMs}ms`}
+                data-duration={`${executionTimeMs}ms`}
+                className="text-[10px] text-slate-500 font-mono px-1 tabular-nums select-none before:content-[attr(data-duration)]"
+              />
             )}
             {onAnalyzeBlock && (
               <button

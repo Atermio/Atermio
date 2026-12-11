@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Session } from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '../utils/i18n';
-import { buildSshProxyPayload } from '../utils/sshProxy';
+import { buildJumpHostAuthPayload, buildSshProxyPayload } from '../utils/sshProxy';
 import { useTheme } from '../utils/theme';
 import {
   Cpu,
@@ -286,6 +286,17 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     const effectiveUser = runtimeUserRef.current || curSession.user;
     const effectivePass = (curSession.password || '').trim() || (curSession.connectionStatus === 'connected' ? (runtimePasswordRef.current || '') : '');
 
+    // Defer secondary SSH metrics probing until the primary SSH terminal is connected so
+    // first-time TOFU host-key writes and sshd MaxStartups never collide with initial login.
+    if (curSession.type === 'ssh' && curSession.connectionStatus !== 'connected') {
+      return;
+    }
+
+    // Never open a secondary SSH metrics channel on ephemeral JumpServer tokens (`JMS-...`)
+    if (curSession.type === 'ssh' && Boolean(effectiveUser?.trim().toUpperCase().startsWith('JMS-'))) {
+      return;
+    }
+
     // If remote SSH lacks credentials, wait until interactive login completes before probing
     if (curSession.type === 'ssh' && (!effectiveUser || (curSession.authType !== 'key' && !effectivePass))) {
       return;
@@ -308,6 +319,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         password: effectivePass || null,
         key_path: curSession.keyPath || null,
         jump_host: curSession.jumpHost || null,
+        ...buildJumpHostAuthPayload(curSession),
         proxy_command: curSession.proxyCommand || null,
         ...buildSshProxyPayload(curSession),
         serial_port: null,
@@ -362,30 +374,47 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
   }, []);
 
   useEffect(() => {
+    const isEphemeralJmsToken =
+      session.type === 'ssh' &&
+      Boolean((runtimeUser || session.user)?.trim().toUpperCase().startsWith('JMS-'));
     // Disable background system metrics polling for network switches (telnet / switch SSH),
-    // serial connections, and 2FA-protected SSH hosts (where secondary SSH logins collide with TOTP).
+    // serial connections, 2FA-protected SSH hosts, and ephemeral JumpServer token sessions.
     if (
       session.type === 'telnet' ||
       session.type === 'serial' ||
       metrics?.os_name === 'Network Switch CLI' ||
       Boolean(session.totpEntryId) ||
+      isEphemeralJmsToken ||
       metricsDisabledFor2fa
     ) {
       return;
     }
+    if (session.type === 'ssh' && session.connectionStatus !== 'connected') {
+      return;
+    }
     setFetchError(null);
-    fetchMetrics();
-    // 2.0s polling interval with EMA smoothing
-    const interval = setInterval(fetchMetrics, 2000);
-    return () => clearInterval(interval);
-  }, [session.id, session.type, session.host, session.connectNonce, session.totpEntryId, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics, metrics?.os_name, metricsDisabledFor2fa]);
+    // Slightly stagger initial remote metrics probe (400ms) after SSH connects so SFTP and
+    // terminal bootstrap do not compete on first-time TOFU known_hosts or sshd MaxStartups.
+    const startDelay = session.type === 'ssh' ? 400 : 0;
+    let interval: ReturnType<typeof setInterval> | null = null;
+    const startTimer = setTimeout(() => {
+      fetchMetrics();
+      // 2.0s polling interval with EMA smoothing
+      interval = setInterval(fetchMetrics, 2000);
+    }, startDelay);
+    return () => {
+      clearTimeout(startTimer);
+      if (interval) clearInterval(interval);
+    };
+  }, [session.id, session.type, session.host, session.user, session.connectionStatus, session.connectNonce, session.totpEntryId, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics, metrics?.os_name, metricsDisabledFor2fa]);
 
-  // Completely disable bottom status bar for switch (telnet / switch SSH), serial, and 2FA SSH hosts
+  // Completely disable bottom status bar for switch (telnet / switch SSH), serial, 2FA, and ephemeral JumpServer SSH hosts
   if (
     session.type === 'telnet' ||
     session.type === 'serial' ||
     metrics?.os_name === 'Network Switch CLI' ||
     Boolean(session.totpEntryId) ||
+    (session.type === 'ssh' && Boolean((runtimeUser || session.user)?.trim().toUpperCase().startsWith('JMS-'))) ||
     metricsDisabledFor2fa
   ) {
     return null;

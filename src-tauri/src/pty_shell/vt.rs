@@ -1945,6 +1945,32 @@ impl VtGrid {
         out
     }
 
+    /// Returns true if any visible viewport row contains a wide reverse-video highlight bar
+    /// (>= 8 cells with SGR inverse attribute `7`), characteristic of full-screen curses /
+    /// bastion selector TUIs (e.g. DAS-Security `[GateShell]`, `dialog`, `whiptail`).
+    pub fn has_inverse_video_bar(&self) -> bool {
+        self.screen.iter().take(self.rows).any(|row| {
+            let mut inverse_cells = 0usize;
+            for cell in &row.cells {
+                if cell.width == 0 || cell.sgr.is_empty() {
+                    continue;
+                }
+                let s = cell.sgr.as_str();
+                if s.contains("[7m")
+                    || s.contains("[7;")
+                    || s.contains(";7m")
+                    || s.contains(";7;")
+                {
+                    inverse_cells += cell.width as usize;
+                    if inverse_cells >= 8 {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+    }
+
     /// Returns the plain text on the currently active cursor row (joining any preceding wrapped rows).
     pub fn active_cursor_line_plain(&self) -> String {
         let cur_abs = self.abs_cursor_row();

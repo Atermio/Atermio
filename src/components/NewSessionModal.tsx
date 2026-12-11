@@ -129,6 +129,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [jumpHost, setJumpHost] = useState('');
   const [jumpHostAuthType, setJumpHostAuthType] = useState<'password' | 'key'>('password');
   const [jumpHostPassword, setJumpHostPassword] = useState('');
+  const [jumpHostKeyPath, setJumpHostKeyPath] = useState('');
   const [jumpHostTotpEntryId, setJumpHostTotpEntryId] = useState('');
   const [showJumpHostPassword, setShowJumpHostPassword] = useState(false);
   const [saveJumpHostPassword, setSaveJumpHostPassword] = useState(true);
@@ -303,9 +304,12 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setJumpHost(initialData.jumpHost || '');
       setJumpHostAuthType(
         initialData.jumpHostAuthType ||
-          (initialData.keyPath && !initialData.jumpHostPassword ? 'key' : 'password')
+          (initialData.jumpHostKeyPath || (initialData.type !== 'ssh' && initialData.keyPath && !initialData.jumpHostPassword)
+            ? 'key'
+            : 'password')
       );
       setJumpHostPassword(initialData.jumpHostPassword || '');
+      setJumpHostKeyPath(initialData.jumpHostKeyPath || '');
       setJumpHostTotpEntryId(initialData.jumpHostTotpEntryId || '');
       setSaveJumpHostPassword(true);
       const initProxyType: SshProxyType =
@@ -373,6 +377,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setJumpHost('');
       setJumpHostAuthType('password');
       setJumpHostPassword('');
+      setJumpHostKeyPath('');
       setJumpHostTotpEntryId('');
       setSaveJumpHostPassword(true);
       setProxyType('none');
@@ -815,18 +820,28 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             ? jumpHost.trim()
             : undefined,
         jumpHostAuthType:
-          isGraphicalType && type !== 'x11' && jumpHost.trim() ? jumpHostAuthType : undefined,
+          (type === 'ssh' || (isGraphicalType && type !== 'x11')) && jumpHost.trim()
+            ? jumpHostAuthType
+            : undefined,
         jumpHostPassword:
-          isGraphicalType &&
-          type !== 'x11' &&
+          (type === 'ssh' || (isGraphicalType && type !== 'x11')) &&
           jumpHost.trim() &&
           jumpHostAuthType === 'password' &&
           saveJumpHostPassword &&
           jumpHostPassword
             ? jumpHostPassword
             : undefined,
+        jumpHostKeyPath:
+          type === 'ssh' &&
+          jumpHost.trim() &&
+          jumpHostAuthType === 'key' &&
+          jumpHostKeyPath.trim()
+            ? jumpHostKeyPath.trim()
+            : undefined,
         jumpHostTotpEntryId:
-          isGraphicalType && type !== 'x11' && jumpHost.trim() && jumpHostTotpEntryId
+          (type === 'ssh' || (isGraphicalType && type !== 'x11')) &&
+          jumpHost.trim() &&
+          jumpHostTotpEntryId
             ? jumpHostTotpEntryId
             : undefined,
         proxyCommand: type === 'ssh' && proxyCommand.trim() ? proxyCommand.trim() : undefined,
@@ -1766,6 +1781,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       onOpenTotpVault={onOpenTotpVault}
                       keyPath={keyPath}
                       onKeyPathChange={setKeyPath}
+                      jumpHostKeyPath={jumpHostKeyPath}
+                      onJumpHostKeyPathChange={setJumpHostKeyPath}
                       proxyType={proxyType}
                       onProxyTypeChange={(next) => {
                         setProxyType(next);

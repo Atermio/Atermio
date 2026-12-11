@@ -97,7 +97,7 @@ function buildSessionFromSshHost(
     proxyCommand: host.proxyCommand || undefined,
     remoteCommand: host.remoteCommand || undefined,
     x11Forwarding: host.forwardX11 || undefined,
-    defaultMode: 'native',
+    defaultMode: 'agent',
     sshAlgorithms: 'legacy',
     tags,
     sshConfigAlias: host.alias,

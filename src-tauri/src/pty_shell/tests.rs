@@ -1758,6 +1758,7 @@ fn make_test_runtime(kind: ShellKind, native_osc133: bool) -> SessionRuntime {
         active_cmd: ActiveCommandState::default(),
         last_marker_scan_row: 0,
         pre_ready_plain: String::new(),
+        pre_ready_saw_tui: false,
         alt_screen_buf: String::new(),
         alt_screen_seq: 0,
         canvas_epoch: 0,
@@ -2283,4 +2284,81 @@ fn conpty_decstbm_cursor_home_blink_never_promotes_streaming_command_to_tui() {
         r_resume.tui_signals.min_repositioned_abs_row.is_none(),
         "visible-cursor exit reposition must not bleed into next chunk's resume hint"
     );
+}
+
+#[test]
+fn gateshell_bastion_tui_menu_detection_and_viewport_snapshot() {
+    let menu_text = "\
+001: 10.0.1.13-Mail01       10.0.1.13:22    ssh     root    IT
+002: 10.0.1.14-Proxy        10.0.1.14:22    ssh     root    IT
+\" Sorting: Use \"ctrl+s\" to change sorting mode between NAME, IP and GROUP
+[GateShell]";
+    assert!(
+        looks_like_interactive_login_menu(menu_text),
+        "DAS-Security [GateShell] list must be recognized as an interactive login menu"
+    );
+
+    let mut vt = VtGrid::new(90, 8);
+    vt.feed(
+        "\x1b[?1h\x1b[2J\x1b[1;1H\
+         \x1b[7m001: 10.0.1.13-Mail01       10.0.1.13:22    ssh     root    IT\x1b[0m\r\n\
+         002: 10.0.1.14-Proxy        10.0.1.14:22    ssh     root    IT\r\n\
+         \" Sorting: Use \"ctrl+s\" to change sorting mode\r\n\
+         [GateShell]",
+    );
+    assert!(
+        vt.has_inverse_video_bar(),
+        "reverse-video selection bar must mark the bastion screen as a 2D TUI"
+    );
+    let snap = vt.render_viewport_ansi();
+    assert!(snap.contains("\x1b[?1h"), "viewport snapshot must preserve DECCKM app cursor mode");
+    assert!(snap.contains("\x1b[7m"), "viewport snapshot must preserve reverse-video highlight");
+    assert!(snap.contains("\x1b[1;1H"), "viewport snapshot must anchor rows via explicit CUP");
+
+    // Simulate pressing Down Arrow: GateShell unhighlights row 1 and highlights row 2 in place
+    vt.feed(
+        "\x1b[1;1H001: 10.0.1.13-Mail01       10.0.1.13:22    ssh     root    IT\x1b[K\
+         \x1b[2;1H\x1b[7m002: 10.0.1.14-Proxy        10.0.1.14:22    ssh     root    IT\x1b[0m\x1b[K",
+    );
+    let snap_after = vt.render_viewport_ansi();
+    assert_eq!(
+        snap_after.matches("001: 10.0.1.13-Mail01").count(),
+        1,
+        "row 001 must be updated in place rather than duplicated"
+    );
+    assert_eq!(
+        snap_after.matches("002: 10.0.1.14-Proxy").count(),
+        1,
+        "row 002 must be updated in place rather than duplicated"
+    );
+
+    // Regression guard: Windows ConPTY startup `\x1b[?25l\x1b[2J\x1b[H\x1b[?25h` followed by
+    // a normal Linux MOTD + Last login + `[root@ks ~]# ` prompt must NEVER trigger pre-ready TUI
+    // classification (`has_inverse_video_bar`, `mode_app_cursor`, `in_alt_screen`, or login menu).
+    let mut conpty_linux = VtGrid::new(100, 24);
+    let c1 = conpty_linux.feed("\x1b[?25l\x1b[2J\x1b[m\x1b[H\x1b[?25h");
+    assert!(c1.tui_signals.hidden_cursor_clear_screen);
+    assert!(!conpty_linux.in_alt_screen);
+    assert!(!conpty_linux.mode_app_cursor);
+    assert!(!conpty_linux.mode_mouse_tracking);
+    assert!(!conpty_linux.has_inverse_video_bar());
+
+    conpty_linux.feed(
+        "\x1b[?25l\x1b[1;1HActivate the web console with: systemctl enable --now cockpit.socket\r\n\r\n\
+         Last login: Fri Dec 11 10:11:08 2026 from 10.0.101.10\r\n\
+         [root@ks ~]# \x1b[?25h",
+    );
+    assert!(!conpty_linux.has_inverse_video_bar());
+    assert!(!conpty_linux.mode_app_cursor);
+    let plain = conpty_linux
+        .extract_logical_lines_since(0)
+        .iter()
+        .map(|l| l.plain.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !looks_like_interactive_login_menu(&plain),
+        "normal Linux MOTD + root prompt must stay in Smart Block Stream"
+    );
+    assert!(looks_like_strict_posix_prompt("[root@ks ~]#"));
 }

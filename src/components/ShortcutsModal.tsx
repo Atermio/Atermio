@@ -74,6 +74,11 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
     },
     {
       category: 'terminal',
+      keys: ['Ctrl', 'F'],
+      desc: t('desc_ctrl_f_terminal'),
+    },
+    {
+      category: 'terminal',
       keys: ['Alt', 'Enter'],
       desc: t('desc_alt_enter_route'),
     },
@@ -142,8 +147,13 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
     // Panes & Window Management
     {
       category: 'panes',
-      keys: ['Ctrl', 'Shift', 'I'],
+      keys: ['Alt', 'I'],
       desc: t('desc_toggle_ai_panel'),
+    },
+    {
+      category: 'panes',
+      keys: ['Ctrl', 'Shift', 'A'],
+      desc: t('desc_toggle_ai_copilot'),
     },
   ];
 
