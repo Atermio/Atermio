@@ -200,36 +200,51 @@ pub(super) fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
 }
 
 impl AiEngine {
-    /// Replaces characters inside single, double, or backtick quotes with spaces so quoted
-    /// CJK commit messages, log grep patterns, or JSON payloads never trigger false AI intent.
+    /// Replaces characters inside *paired* single, double, or backtick quotes with spaces so quoted
+    /// CJK commit messages, log grep patterns, or JSON payloads never trigger false AI intent,
+    /// while leaving English contractions (`what's`, `can't`, `don't`) completely intact.
     fn strip_quoted_literals(input: &str) -> String {
+        let chars: Vec<char> = input.chars().collect();
         let mut out = String::with_capacity(input.len());
-        let mut quote: Option<char> = None;
-        let mut escaped = false;
-        for ch in input.chars() {
-            if escaped {
-                escaped = false;
-                out.push(if quote.is_some() { ' ' } else { ch });
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                out.push(if quote.is_some() { ' ' } else { ch });
-                continue;
-            }
-            if let Some(q) = quote {
-                if ch == q {
-                    quote = None;
-                    out.push(ch);
-                } else {
-                    out.push(' ');
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch == '"' || ch == '\'' || ch == '`' {
+                // Never treat an English contraction apostrophe (`what's`, `don't`) as a string literal opener.
+                let is_apostrophe = ch == '\''
+                    && i > 0
+                    && i + 1 < chars.len()
+                    && chars[i - 1].is_ascii_alphabetic()
+                    && chars[i + 1].is_ascii_alphabetic();
+                if !is_apostrophe {
+                    // Only strip when a matching unescaped closing quote exists ahead.
+                    let mut j = i + 1;
+                    let mut esc = false;
+                    let mut close_idx = None;
+                    while j < chars.len() {
+                        if esc {
+                            esc = false;
+                        } else if chars[j] == '\\' {
+                            esc = true;
+                        } else if chars[j] == ch {
+                            close_idx = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if let Some(end) = close_idx {
+                        out.push(ch);
+                        for _ in (i + 1)..end {
+                            out.push(' ');
+                        }
+                        out.push(ch);
+                        i = end + 1;
+                        continue;
+                    }
                 }
-            } else if ch == '"' || ch == '\'' || ch == '`' {
-                quote = Some(ch);
-                out.push(ch);
-            } else {
-                out.push(ch);
             }
+            out.push(ch);
+            i += 1;
         }
         out
     }
@@ -252,10 +267,248 @@ impl AiEngine {
         )
     }
 
-    /// Terminal intent engine: differentiates standard Shell/Switch/REPL commands from conversational AI intent
-    /// 1. Explicit prefixes (@ai, /ai) always treated as AI intent
-    /// 2. Quoted literals are neutralized before NLP/script checks so `git commit -m "修复登录"` stays CLI
-    /// 3. Standard CLI commands, PowerShell Verb-Noun cmdlets, and switch configs execute directly
+    fn is_non_latin_script_char(c: char) -> bool {
+        matches!(
+            c,
+            '\u{4E00}'..='\u{9FFF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{3040}'..='\u{30FF}'
+                | '\u{AC00}'..='\u{D7AF}'
+                | '\u{0400}'..='\u{04FF}'
+                | '\u{0600}'..='\u{06FF}'
+                | '\u{0900}'..='\u{1FFF}'
+        )
+    }
+
+    fn is_international_script_char(c: char) -> bool {
+        Self::is_non_latin_script_char(c)
+            || matches!(c, '\u{0370}'..='\u{03FF}' | '\u{00C0}'..='\u{024F}')
+    }
+
+    fn strip_template_placeholders(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+                if let Some(rel_end) = s[i + 2..].find("}}") {
+                    i = i + 2 + rel_end + 2;
+                    continue;
+                }
+            }
+            if let Some(ch) = s[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Recognizes industrial / serial instrument commands (SCPI / IEEE 488.2, Hayes AT, CNC G-code).
+    fn is_instrument_command(trimmed: &str) -> bool {
+        // IEEE 488.2 common commands: *IDN?, *RST, *CLS
+        if let Some(rest) = trimmed.strip_prefix('*') {
+            let core = rest.strip_suffix('?').unwrap_or(rest);
+            if core.len() == 3 && core.chars().all(|c| c.is_ascii_uppercase()) {
+                return true;
+            }
+        }
+        // SCPI colon-delimited hierarchy: :MEAS:VOLT:DC?, SYST:ERR?, VOLT:LEV 5.0
+        let (raw_head, args) = trimmed
+            .split_once(char::is_whitespace)
+            .unwrap_or((trimmed, ""));
+        let head = raw_head.trim_end_matches([';', '?']);
+        if head.contains(':') {
+            let colon_led = head.starts_with(':');
+            let parts: Vec<&str> = head.trim_start_matches(':').split(':').collect();
+            if (colon_led || parts.len() >= 2)
+                && parts.iter().all(|p| {
+                    let clean = p.trim_end_matches(|c: char| c.is_ascii_digit());
+                    clean.len() >= 2
+                        && clean.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+                        && (colon_led || clean.chars().take(2).all(|c| c.is_ascii_uppercase()))
+                })
+                && !args.chars().any(Self::is_international_script_char)
+            {
+                return true;
+            }
+        }
+        // Hayes AT modem commands: AT, AT+CGMR, AT+COPS?, ATI, ATE0
+        if let Some(rest) = trimmed.strip_prefix("AT") {
+            if rest.is_empty() {
+                return true;
+            }
+            if rest.starts_with(['+', '&', '^', '$', '%', '#']) {
+                let name: String = rest[1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let after = &rest[1 + name.len()..];
+                if !name.is_empty() && (after.is_empty() || after.starts_with(['=', '?'])) {
+                    return true;
+                }
+            } else if rest.len() <= 3
+                && rest.starts_with(['E', 'I', 'Q', 'V', 'Z', 'H', 'D'])
+                && rest[1..].chars().all(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+        // CNC G-code: G00 X0 Y0 Z10, G01 X10 Y20 F500, M104 S200
+        let code = trimmed.split(';').next().unwrap_or("").trim();
+        let mut iter = code.split_whitespace().peekable();
+        if iter
+            .peek()
+            .is_some_and(|w| w.starts_with('N') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_digit()))
+        {
+            iter.next();
+        }
+        if let Some(first) = iter.next() {
+            let mut chars = first.chars();
+            if matches!(chars.next(), Some('G' | 'M' | 'T')) {
+                let digits: String = chars.take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() && digits.len() <= 4 {
+                    let tail = &first[1 + digits.len()..];
+                    let ok_param = |w: &str| {
+                        w.starts_with(|c: char| c.is_ascii_uppercase())
+                            && w[1..].chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-'))
+                    };
+                    let tail_ok = tail.is_empty()
+                        || (tail.starts_with('.') && tail[1..].chars().all(|c| c.is_ascii_digit()));
+                    if tail_ok && iter.all(ok_param) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn looks_like_code_or_stack_trace(trimmed: &str) -> bool {
+        if trimmed.starts_with("fn ")
+            || trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("let mut ")
+            || trimmed.starts_with("async function ")
+            || trimmed.starts_with("export default ")
+            || trimmed.starts_with("const [")
+            || (trimmed.starts_with("interface ") && trimmed.contains('{'))
+            || trimmed.starts_with("Traceback (most recent call last):")
+        {
+            return true;
+        }
+        if let Some((head, rest)) = trimmed.split_once(": ") {
+            if !rest.trim().is_empty()
+                && !head.contains(' ')
+                && (head.ends_with("Error") || head.ends_with("Exception"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_strict_subcommand_invalid(first: &str, second: &str) -> bool {
+        match first {
+            "git" => !matches!(
+                second,
+                "add" | "am" | "apply" | "archive" | "bisect" | "blame" | "branch" | "bundle"
+                    | "checkout" | "cherry-pick" | "clean" | "clone" | "commit" | "config"
+                    | "describe" | "diff" | "fetch" | "format-patch" | "fsck" | "gc" | "grep"
+                    | "help" | "init" | "log" | "ls-files" | "ls-remote" | "ls-tree" | "merge"
+                    | "mv" | "notes" | "pull" | "push" | "range-diff" | "rebase" | "reflog"
+                    | "remote" | "repack" | "replace" | "reset" | "restore" | "rev-list"
+                    | "rev-parse" | "revert" | "rm" | "shortlog" | "show" | "sparse-checkout"
+                    | "stash" | "status" | "submodule" | "switch" | "tag" | "version"
+                    | "whatchanged" | "worktree"
+            ),
+            "kubectl" => !matches!(
+                second,
+                "annotate" | "api-resources" | "api-versions" | "apply" | "attach" | "auth"
+                    | "autoscale" | "certificate" | "cluster-info" | "completion" | "config"
+                    | "cordon" | "cp" | "create" | "debug" | "delete" | "describe" | "diff"
+                    | "drain" | "edit" | "events" | "exec" | "explain" | "expose" | "get"
+                    | "help" | "kustomize" | "label" | "logs" | "options" | "patch" | "plugin"
+                    | "port-forward" | "proxy" | "replace" | "rollout" | "run" | "scale" | "set"
+                    | "taint" | "top" | "uncordon" | "version" | "wait"
+            ),
+            "docker" => !matches!(
+                second,
+                "attach" | "build" | "buildx" | "builder" | "commit" | "compose" | "config"
+                    | "container" | "context" | "cp" | "create" | "diff" | "events" | "exec"
+                    | "export" | "help" | "history" | "image" | "images" | "import" | "info"
+                    | "init" | "inspect" | "kill" | "load" | "login" | "logout" | "logs"
+                    | "manifest" | "network" | "node" | "pause" | "plugin" | "port" | "ps"
+                    | "pull" | "push" | "rename" | "restart" | "rm" | "rmi" | "run" | "save"
+                    | "scout" | "search" | "secret" | "service" | "stack" | "start" | "stats"
+                    | "stop" | "swarm" | "system" | "tag" | "top" | "trust" | "unpause"
+                    | "update" | "version" | "volume" | "wait"
+            ),
+            "helm" => !matches!(
+                second,
+                "completion" | "create" | "dependency" | "env" | "get" | "help" | "history"
+                    | "install" | "lint" | "list" | "ls" | "package" | "plugin" | "pull" | "push"
+                    | "registry" | "repo" | "rollback" | "search" | "show" | "status"
+                    | "template" | "test" | "uninstall" | "upgrade" | "verify" | "version"
+            ),
+            "terraform" => !matches!(
+                second,
+                "apply" | "console" | "destroy" | "fmt" | "force-unlock" | "get" | "graph"
+                    | "import" | "init" | "login" | "logout" | "metadata" | "output" | "plan"
+                    | "providers" | "refresh" | "show" | "state" | "taint" | "test" | "untaint"
+                    | "validate" | "version" | "workspace"
+            ),
+            "cargo" => !matches!(
+                second,
+                "add" | "bench" | "build" | "check" | "clean" | "clippy" | "doc" | "fetch"
+                    | "fix" | "fmt" | "generate-lockfile" | "help" | "info" | "init" | "install"
+                    | "locate-project" | "login" | "logout" | "metadata" | "new" | "owner"
+                    | "package" | "pkgid" | "publish" | "read-manifest" | "remove" | "report"
+                    | "run" | "rustc" | "rustdoc" | "search" | "test" | "tree" | "uninstall"
+                    | "update" | "vendor" | "verify-project" | "version" | "yank"
+            ),
+            "go" => !matches!(
+                second,
+                "bug" | "build" | "clean" | "doc" | "env" | "fix" | "fmt" | "generate" | "get"
+                    | "help" | "install" | "list" | "mod" | "run" | "telemetry" | "test" | "tool"
+                    | "version" | "vet" | "work"
+            ),
+            _ => false,
+        }
+    }
+
+    fn is_title_case_word(raw: &str) -> bool {
+        let mut cleaned = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if i + 2 < bytes.len()
+                && bytes[i] == b'['
+                && bytes[i + 1].is_ascii_alphabetic()
+                && bytes[i + 2] == b']'
+            {
+                cleaned.push(bytes[i + 1] as char);
+                i += 3;
+            } else if let Some(ch) = raw[i..].chars().next() {
+                cleaned.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let mut chars = cleaned.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_uppercase() => {
+                let rest: Vec<char> = chars.collect();
+                rest.len() >= 2 && rest.iter().all(|ch| ch.is_ascii_lowercase())
+            }
+            _ => false,
+        }
+    }
+
+    /// Terminal intent engine: differentiates standard Shell/Switch/REPL/Instrument commands
+    /// from conversational AI intent (aligned with frontend `src/utils/aiIntent.ts`).
     pub fn is_ai_intent(input: &str) -> bool {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -274,7 +527,7 @@ impl AiEngine {
         }
 
         // Comment prefixes and shell variable assignments are terminal/code input
-        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+        if trimmed.starts_with('#') || trimmed.starts_with("//") || trimmed.starts_with("--") {
             return false;
         }
         if let Some(eq_idx) = trimmed.find('=') {
@@ -287,22 +540,51 @@ impl AiEngine {
             }
         }
 
+        // Windows native `/?` help and industrial instrument commands (SCPI / AT / G-code)
+        if trimmed.ends_with(" /?")
+            && trimmed[..trimmed.len() - 3]
+                .split_whitespace()
+                .all(|t| t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+        {
+            return false;
+        }
+        if Self::is_instrument_command(trimmed) {
+            return false;
+        }
+
+        // Leading non-Latin script (Chinese, Japanese, Korean, Cyrillic, Arabic, Indic, Lao, etc.)
+        if trimmed.chars().next().is_some_and(Self::is_non_latin_script_char) {
+            return true;
+        }
+
         let unquoted = Self::strip_quoted_literals(trimmed);
         let unquoted_trimmed = unquoted.trim();
+        let unquoted_no_tpl = Self::strip_template_placeholders(unquoted_trimmed);
         let lower = unquoted_trimmed.to_lowercase();
+        let has_quotes = trimmed.contains('"') || trimmed.contains('\'') || trimmed.contains('`');
 
-        // 2. Conversational prefix check on unquoted text (so `echo "what is this"` stays CLI!)
+        // 2. Conversational greetings, prefixes, and pasted code / stack traces
+        let norm_greet = lower.trim_end_matches(['.', ',', '!', '?']).trim();
+        if matches!(
+            norm_greet,
+            "hello" | "hi" | "hey" | "thanks" | "thank you" | "good morning" | "good afternoon"
+                | "good evening" | "sorry" | "goodbye" | "please" | "who am i"
+        ) {
+            return true;
+        }
+
         const CONVERSATIONAL_PREFIXES: &[&str] = &[
-            "where is ", "where are ", "where can i ", "where does ", "where to ", "where do ", "where the ", "where should ",
-            "how about ", "how to ", "how do i ", "how do ", "how can i ", "how can ", "how should i ",
-            "how should ", "how is ", "how are ", "how much ", "how many ", "what is ", "what are ",
-            "what does ", "what command ", "what can ", "why is ", "why did ", "why does ", "why are ",
-            "who is ", "who are ", "which file ", "which process ", "which port ", "which service ",
+            "where is ", "where are ", "where can i ", "where does ", "where to ", "where do ", "where the ", "where should ", "where's ",
+            "how about ", "how to ", "how do i ", "how do ", "how can i ", "how can ", "how should i ", "how's ",
+            "how should ", "how is ", "how are ", "how much ", "how many ", "what is ", "what are ", "what's ",
+            "what does ", "what command ", "what can ", "what vlan ", "what port ", "why is ", "why did ", "why does ", "why are ", "why's ",
+            "who is ", "who are ", "who's ", "which file ", "which process ", "which port ", "which service ",
             "can you ", "could you ", "would you ", "should i ", "please ", "show me ", "tell me ",
             "help me ", "look for ", "search for ", "search the ", "find the ", "find my ",
-            "find where ", "find all ", "find any ", "find files ", "locate the ", "locate all ",
-            "check the ", "check if ", "check my ", "is there ", "are there ", "list the ", "give me ",
-            "analyze ", "inspect ", "monitor ", "diagnose ", "suggest "
+            "find where ", "find all ", "find any ", "find files ", "find which ", "find one ", "find strings ", "find a ",
+            "locate the ", "locate all ", "check the ", "check if ", "check my ", "is there ", "are there ",
+            "list the ", "list all ", "give me ", "analyze ", "inspect ", "monitor ", "diagnose ", "suggest ",
+            "it's ", "that's ", "i'm ", "i've ", "let's ",
         ];
 
         for prefix in CONVERSATIONAL_PREFIXES {
@@ -317,10 +599,18 @@ impl AiEngine {
                 return true;
             }
         }
+        if Self::looks_like_code_or_stack_trace(trimmed) {
+            return true;
+        }
 
         // 3. Known CLI command, PowerShell cmdlet, and path check
-        let raw_first = trimmed.split_whitespace().next().unwrap_or("");
+        let raw_tokens: Vec<&str> = unquoted_trimmed.split_whitespace().collect();
+        let raw_first = raw_tokens.first().copied().unwrap_or("");
         let first_word = raw_first.trim_end_matches(';').to_lowercase();
+        let words: Vec<&str> = lower
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'))
+            .split_whitespace()
+            .collect();
 
         let is_path_or_exec = first_word.starts_with("./")
             || first_word.starts_with("../")
@@ -336,35 +626,73 @@ impl AiEngine {
             "route", "router", "bgp", "ospf", "stp", "lldp", "quit", "return", "save", "reset", "reboot",
             "conf", "config", "configure", "enable", "en", "write", "wr", "terminal", "screen-length", "debugging",
             "tracert", "version", "ver", "description", "port", "trunk", "access", "shutdown", "end", "exit",
-            // Modern DevOps, Container, Virtualization, System & Network CLI
+            // Modern DevOps, Cloud, Bus, Container, Virtualization, System & Network CLI
             "curl", "wget", "git", "gh", "glab", "svn", "docker", "docker-compose", "podman", "nerdctl", "crictl",
-            "kubectl", "helm", "k9s", "minikube", "kind", "istioctl", "argocd", "flux",
-            "terraform", "tofu", "ansible", "ansible-playbook", "vagrant", "packer",
+            "kubectl", "helm", "k9s", "minikube", "kind", "kustomize", "istioctl", "argocd", "flux",
+            "aws", "az", "gcloud", "gsutil", "terraform", "tofu", "ansible", "ansible-playbook", "vagrant", "packer",
+            "candump", "cansend", "cangen", "canplayer", "cansniffer", "modpoll", "mbpoll", "mosquitto_pub", "mosquitto_sub",
             "pm2", "supervisorctl", "systemctl", "journalctl", "service", "timedatectl", "hostnamectl", "loginctl",
             "nmcli", "virsh", "qm", "pct", "zfs", "zpool", "lvdisplay", "vgdisplay", "pvdisplay", "lsblk", "blkid",
-            "fdisk", "parted", "mount", "umount", "Ollama", "ollama",
-            "ssh", "scp", "rsync", "sftp", "ping", "traceroute", "mtr", "telnet", "nc", "netcat", "socat",
+            "fdisk", "parted", "mount", "umount", "ollama", "nginx", "httpd", "apachectl",
+            "ssh", "scp", "rsync", "rclone", "sftp", "ping", "traceroute", "mtr", "telnet", "nc", "netcat", "socat",
             "netstat", "ss", "ip", "ifconfig", "iptables", "nft", "firewall-cmd", "ufw", "ethtool", "arp", "bridge",
             "ls", "ll", "la", "dir", "cd", "pwd", "cat", "tac", "more", "less", "head", "tail", "grep", "egrep",
             "fgrep", "rg", "awk", "sed", "cut", "sort", "uniq", "wc", "tr", "xargs", "tee", "find", "fd",
             "which", "where", "whereis", "type", "stat", "file", "echo", "printf", "touch", "mkdir", "rm",
             "rmdir", "cp", "mv", "ln", "chmod", "chown", "chgrp", "tar", "gzip", "gunzip", "zip", "unzip", "7z",
+            "diff", "cmp", "open", "bat", "eza", "fzf",
             "ps", "top", "htop", "btop", "vmstat", "iostat", "sar", "mpstat", "pidstat", "dmesg",
             "kill", "killall", "pkill", "df", "du", "free", "uname", "uptime", "whoami", "w", "last", "id",
             "useradd", "usermod", "userdel", "groupadd", "passwd", "su", "sudo", "visudo", "crontab",
             "yum", "apt", "apt-get", "apt-cache", "dnf", "pacman", "zypper", "apk", "rpm", "dpkg", "snap", "flatpak",
-            "brew", "pip", "pip3", "uv", "poetry", "conda", "npm", "pnpm", "yarn", "bun", "npx",
+            "brew", "pkg", "nix", "pip", "pip3", "uv", "poetry", "conda", "npm", "pnpm", "yarn", "bun", "npx",
             "cargo", "rustc", "rustup", "go", "python", "python3", "node", "deno", "java", "javac", "mvn", "gradle",
             "dotnet", "gcc", "g++", "clang", "make", "cmake",
-            "bash", "sh", "zsh", "fish", "tmux", "screen", "powershell", "pwsh", "cmd",
-            "vim", "nvim", "vi", "nano", "export", "unset", "set", "env", "printenv",
+            "bash", "sh", "zsh", "fish", "nu", "tmux", "screen", "powershell", "pwsh", "cmd",
+            "vim", "nvim", "vi", "nano", "emacs", "export", "unset", "set", "env", "printenv",
             "alias", "unalias", "source", "history", "clear", "cls", "nslookup", "dig", "host",
             "tree", "openssl", "tcpdump", "nmap", "strace", "lsof", "jq", "yq",
+            "adb", "fastboot", "pm", "am", "wm", "dumpsys", "screencap",
             // Windows & Database CLI / SQL statements
             "sc", "net", "netsh", "ipconfig", "tasklist", "taskkill", "systeminfo", "reg", "sfc", "winget", "choco",
+            "del", "copy", "move", "ren", "choice", "getmac",
             "mysql", "mysqldump", "psql", "pg_dump", "redis-cli", "mongosh", "mongo", "sqlite3", "sqlcmd",
             "select", "insert", "update", "delete", "create", "alter", "drop", "truncate",
             "describe", "desc", "explain", "use", "grant", "revoke", "begin", "commit", "rollback", "pragma"
+        ];
+
+        const FILE_ARG_COMMANDS: &[&str] = &[
+            "ls", "ll", "la", "dir", "cd", "cat", "tac", "head", "tail", "less", "more", "mkdir",
+            "rmdir", "touch", "cp", "mv", "rm", "ln", "chmod", "chown", "chgrp", "stat", "file",
+            "tar", "gzip", "gunzip", "zip", "unzip", "7z", "scp", "rsync", "rclone", "grep",
+            "egrep", "fgrep", "rg", "awk", "sed", "find", "fd", "diff", "cmp", "echo", "printf",
+            "vim", "vi", "nvim", "nano", "open", "git", "python", "python3", "node", "bash", "sh",
+            "del", "copy", "move", "ren", "description", "desc",
+        ];
+
+        const STRONG_PROSE_WORDS: &[&str] = &[
+            "the", "me", "my", "your", "our", "their", "this", "that", "these", "those",
+            "is", "are", "was", "were", "am", "been", "being",
+            "cannot", "can't", "cant", "won't", "wont", "doesn't", "doesnt", "don't", "dont",
+            "isn't", "isnt", "aren't", "arent", "wasn't", "weren't", "haven't", "hasn't",
+            "please", "because", "both", "every", "between", "through", "without", "instead",
+            "tonight", "today", "again", "unexpectedly", "unused", "unable", "should", "would", "could",
+        ];
+
+        const TROUBLE_WORDS: &[&str] = &[
+            "keeps", "flapping", "dropping", "blocking", "failing", "failed", "fails", "crashed",
+            "crashing", "stuck", "refused", "refuses", "rejected", "exhausted", "violation",
+            "forming", "restarting", "timed", "register", "reach", "returns", "returning", "hangs",
+            "hanging", "broken", "timeout", "expired", "invalid", "oomkilled", "limited", "error",
+            "slow", "reports", "vulnerabilities",
+        ];
+
+        const CONCEPT_TOPIC_WORDS: &[&str] = &[
+            "vs", "meaning", "conflicts", "keybindings", "shortcuts", "replication", "persistence",
+            "eviction", "indexes", "joins", "hooks", "reflogs", "statefulsets", "daemonsets",
+            "cronjobs", "affinity", "liveness", "probes", "timers", "vacuum", "commands",
+            "dependencies", "healthcheck", "tutorial", "guide", "cheatsheet", "examples", "syntax",
+            "basics", "internals", "lifecycle", "comparison", "difference", "differences",
         ];
 
         // Switch / router network CLI commands with '?' (e.g. "?", "dis ?", "display ?", "interface ?")
@@ -402,48 +730,114 @@ impl AiEngine {
             }
         }
 
+        let is_powershell = Self::is_powershell_cmdlet(&first_word);
         let is_known = KNOWN_COMMANDS.iter().any(|&cmd| cmd.eq_ignore_ascii_case(&first_word))
-            || Self::is_powershell_cmdlet(&first_word);
+            || is_powershell;
         let has_cli_flags = unquoted_trimmed.contains(" --") || unquoted_trimmed.contains(" -");
+        let has_angle_url = unquoted_trimmed.contains("<http://") || unquoted_trimmed.contains("<https://");
         let has_shell_operators = unquoted_trimmed.contains('|')
             || unquoted_trimmed.contains("&&")
             || unquoted_trimmed.contains("||")
-            || unquoted_trimmed.contains('>');
+            || (!has_angle_url && unquoted_trimmed.contains('>'));
 
         if is_known || is_path_or_exec || has_cli_flags || has_shell_operators {
-            // Check if user wrote a natural-language question about the command (outside quotes)
-            let is_question = unquoted_trimmed.contains("怎么")
-                || unquoted_trimmed.contains("如何")
-                || unquoted_trimmed.contains("怎样")
-                || unquoted_trimmed.contains("为什么")
-                || unquoted_trimmed.contains("报错")
-                || unquoted_trimmed.contains("失败")
-                || unquoted_trimmed.contains("无法")
-                || unquoted_trimmed.contains("啥意思")
-                || unquoted_trimmed.contains("什么意思")
-                || unquoted_trimmed.contains("用法")
-                || lower.contains("how to")
-                || lower.contains("how do")
-                || lower.contains("usage")
-                || lower.contains("what is")
-                || unquoted_trimmed.ends_with('?')
-                || unquoted_trimmed.ends_with('？');
-            if is_question {
-                return true;
-            }
-
-            // Detect English troubleshooting complaints starting with a binary name, e.g.:
-            // "docker container keeps restarting", "nginx returns 502 bad gateway", "ssh connection timed out"
-            if !has_cli_flags && !has_shell_operators {
-                let unquoted_words: Vec<&str> = lower.split_whitespace().collect();
-                if unquoted_words.len() >= 3 {
-                    const TROUBLE_WORDS: &[&str] = &[
-                        "keeps", "cannot", "cant", "can't", "wont", "won't", "doesnt", "doesn't",
-                        "failed", "failing", "crashed", "crashing", "stuck", "refused", "rejected",
-                        "timed", "broken", "returns", "returning", "hangs", "hanging", "slow",
-                    ];
-                    if unquoted_words[1..].iter().any(|w| TROUBLE_WORDS.contains(w)) {
+            if !has_shell_operators {
+                // Unquoted CJK prose after a known CLI binary
+                let has_unquoted_intl = unquoted_no_tpl.chars().any(Self::is_international_script_char);
+                if has_unquoted_intl && !is_path_or_exec && !has_cli_flags {
+                    let has_cjk_cue = unquoted_no_tpl.contains("怎么")
+                        || unquoted_no_tpl.contains("如何")
+                        || unquoted_no_tpl.contains("怎样")
+                        || unquoted_no_tpl.contains("为什么")
+                        || unquoted_no_tpl.contains("为啥")
+                        || unquoted_no_tpl.contains("啥意思")
+                        || unquoted_no_tpl.contains("什么意思")
+                        || unquoted_no_tpl.contains("请问")
+                        || unquoted_no_tpl.contains("帮我")
+                        || unquoted_no_tpl.contains("查看")
+                        || unquoted_no_tpl.contains("查询")
+                        || unquoted_no_tpl.contains("排查")
+                        || unquoted_no_tpl.contains("定位")
+                        || unquoted_no_tpl.contains("解决")
+                        || unquoted_no_tpl.contains("统计")
+                        || unquoted_no_tpl.contains("列出")
+                        || unquoted_no_tpl.contains("报错")
+                        || unquoted_no_tpl.contains("失败")
+                        || unquoted_no_tpl.contains("无法")
+                        || unquoted_no_tpl.contains("用法")
+                        || unquoted_no_tpl.contains('？')
+                        || unquoted_no_tpl.contains('：');
+                    if has_cjk_cue || !FILE_ARG_COMMANDS.contains(&first_word.as_str()) {
                         return true;
+                    }
+                }
+
+                // Check if user wrote a natural-language question about the command (outside quotes)
+                let is_question = lower.contains("how to")
+                    || lower.contains("how do")
+                    || lower.contains("usage")
+                    || lower.contains("what is")
+                    || unquoted_trimmed.ends_with('?')
+                    || unquoted_trimmed.ends_with('？');
+                if is_question {
+                    return true;
+                }
+
+                // Post-first-word English prose, trouble phrases, and conceptual topics
+                if !has_cli_flags && !is_path_or_exec && !is_powershell && words.len() >= 2 {
+                    let rest = &words[1..];
+                    if rest.iter().any(|w| STRONG_PROSE_WORDS.contains(w)) {
+                        return true;
+                    }
+                    // Indefinite article `a`/`an` before >=3-char alpha word (keeps `cmp a b` CLI)
+                    for pair in rest.windows(2) {
+                        if matches!(pair[0], "a" | "an")
+                            && pair[1].len() >= 3
+                            && pair[1].chars().all(|c| c.is_ascii_lowercase())
+                        {
+                            return true;
+                        }
+                    }
+                    if words.len() >= 3 && (rest.iter().any(|w| TROUBLE_WORDS.contains(w)) || rest.contains(&"and")) {
+                        return true;
+                    }
+                    if Self::is_title_case_word(raw_first)
+                        && !raw_tokens[1..]
+                            .iter()
+                            .any(|t| (t.contains('/') || t.contains('\\')) && !t.ends_with(':'))
+                    {
+                        return true;
+                    }
+                    if !has_quotes {
+                        let has_path_url_or_ext = raw_tokens[1..].iter().any(|tok| {
+                            tok.contains('/')
+                                || tok.contains('\\')
+                                || tok.contains("://")
+                                || tok.contains('@')
+                                || tok.contains(':')
+                                || tok.contains('=')
+                                || tok
+                                    .rsplit_once('.')
+                                    .is_some_and(|(_, ext)| !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+                        });
+                        if !has_path_url_or_ext {
+                            if Self::is_strict_subcommand_invalid(&first_word, words[1])
+                                || rest.iter().any(|w| CONCEPT_TOPIC_WORDS.contains(w))
+                                || first_word == "nginx"
+                                || (matches!(first_word.as_str(), "python" | "python3" | "node" | "java" | "bash" | "zsh")
+                                    && raw_tokens[1..].iter().all(|t| t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '\'' | '-'))))
+                                || (first_word == "curl" && !rest.contains(&"localhost"))
+                                || (first_word == "ssh"
+                                    && (matches!(
+                                        words[1],
+                                        "keys" | "key" | "tunnel" | "tunnels" | "tunneling" | "agent"
+                                            | "forwarding" | "config" | "known" | "timeout" | "connection"
+                                            | "login" | "port" | "ports" | "auth" | "authentication"
+                                    ) || words.len() >= 4))
+                            {
+                                return true;
+                            }
+                        }
                     }
                 }
             }
@@ -459,29 +853,32 @@ impl AiEngine {
             return true;
         }
 
-        // 5. Non-ASCII natural language script detection on UNQUOTED text:
-        // CJK, Hangul, Cyrillic, Arabic, Greek, Latin with diacritics
-        let has_international_script = unquoted_trimmed.chars().any(|c| {
-            matches!(c,
-                '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{3040}'..='\u{30FF}' |
-                '\u{AC00}'..='\u{D7AF}' | '\u{0400}'..='\u{04FF}' | '\u{0600}'..='\u{06FF}' |
-                '\u{0370}'..='\u{03FF}' | '\u{00C0}'..='\u{024F}'
-            )
-        });
-
-        if has_international_script {
+        // 5. Non-ASCII natural language script detection on UNQUOTED text (ignoring template placeholders)
+        if unquoted_no_tpl.chars().any(Self::is_international_script_char) {
             return true;
         }
 
         // 6. Natural language DevOps & Pinyin multi-word heuristic on unquoted words:
-        let words: Vec<&str> = lower
-            .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'))
-            .split_whitespace()
-            .collect();
-        if words.len() >= 2 && !unquoted_trimmed.contains('|') && !unquoted_trimmed.contains('>') && !unquoted_trimmed.contains('<') {
+        if words.len() >= 2 && !unquoted_trimmed.contains('|') && (!has_angle_url && !unquoted_trimmed.contains('>') && !unquoted_trimmed.contains('<') || has_angle_url) {
             // Typo guard: avoid misrouting obvious 1-edit CLI typos like `gti status` or `dockre ps` to LLM
             if Self::is_likely_command_typo(words[0]) {
                 return false;
+            }
+
+            if Self::is_title_case_word(raw_first)
+                && !raw_tokens[1..]
+                    .iter()
+                    .any(|t| (t.contains('/') || t.contains('\\')) && !t.contains("file(s)") && !t.starts_with("<http"))
+            {
+                return true;
+            }
+
+            if words.iter().any(|w| {
+                TROUBLE_WORDS.contains(w)
+                    || CONCEPT_TOPIC_WORDS.contains(w)
+                    || STRONG_PROSE_WORDS.contains(w)
+            }) {
+                return true;
             }
 
             const SYSTEM_TOPICS: &[&str] = &[
@@ -494,10 +891,40 @@ impl AiEngine {
                 "container", "containers", "image", "images", "k8s", "kubernetes", "pod", "pods", "cert", "certificate",
                 "ssl", "tls", "ssh", "user", "users", "permission", "permissions", "cron", "crontab", "temperature",
                 "temp", "hardware", "version", "connection", "connections", "speed", "traffic", "latency",
-                "nginx", "apache", "mysql", "mariadb", "postgres", "redis", "mongo", "systemd", "vlan", "vlans"
+                "nginx", "apache", "mysql", "mariadb", "postgres", "redis", "mongo", "systemd", "vlan", "vlans",
+                "switch", "switches", "bgp", "ospf", "stp", "acl", "nat", "arp", "mac", "trunk", "gateway",
+            ];
+            const METRIC_QUALIFIERS: &[&str] = &[
+                "use", "usage", "used", "util", "utilization", "free", "avail", "available", "left", "remaining",
+                "full", "almost", "high", "low", "slow", "fast", "down", "dead", "stuck", "hung", "busy", "idle",
+                "open", "closed", "listening", "listen", "running", "active", "inactive", "failed", "failing", "broken",
+                "crash", "crashed", "crashing", "error", "errors", "status", "state", "stat", "stats", "info", "detail",
+                "details", "list", "count", "top", "max", "min", "peak", "rate", "speed", "size", "space", "limit", "leak",
+                "report", "summary", "overview", "history", "recent", "latest", "last", "current", "total", "all",
+                "large", "largest", "big", "biggest", "heavy", "heaviest", "old", "oldest", "zombie", "orphan",
+                "address", "addr", "config", "conf", "configuration", "path", "location", "version", "ver", "check",
+                "view", "show", "display", "monitor", "watch", "clean", "clear", "flush", "restart", "reload", "start", "stop",
             ];
 
-            if words.iter().any(|w| SYSTEM_TOPICS.contains(w)) {
+            let topic_idx: Vec<usize> = words
+                .iter()
+                .enumerate()
+                .filter_map(|(i, w)| SYSTEM_TOPICS.contains(w).then_some(i))
+                .collect();
+            let qual_idx: Vec<usize> = words
+                .iter()
+                .enumerate()
+                .filter_map(|(i, w)| METRIC_QUALIFIERS.contains(w).then_some(i))
+                .collect();
+            let distinct_topic_qual = topic_idx
+                .iter()
+                .any(|ti| qual_idx.iter().any(|qi| qi != ti));
+            if !topic_idx.is_empty()
+                && (distinct_topic_qual
+                    || words
+                        .iter()
+                        .all(|w| SYSTEM_TOPICS.contains(w) || w.chars().all(|c| c.is_ascii_digit())))
+            {
                 return true;
             }
 
@@ -509,7 +936,7 @@ impl AiEngine {
                 "update", "upgrade", "backup", "restore", "compare", "compress", "extract", "download",
                 "upload", "scan", "verify", "optimize", "write", "generate", "convert", "test", "help",
                 "tell", "explain", "describe", "summarize", "translate", "give", "fix", "solve", "repair",
-                "diagnose", "troubleshoot", "debug", "suggest", "recommend", "count", "need", "want"
+                "diagnose", "troubleshoot", "debug", "suggest", "recommend", "count", "need", "want", "reset",
             ];
             if ACTION_VERBS.contains(&words[0]) {
                 return true;
@@ -553,6 +980,13 @@ impl AiEngine {
             ];
             let stopword_count = words.iter().filter(|w| STOPWORDS.contains(w)).count();
             if stopword_count >= 1 && (words.len() >= 3 || STOPWORDS.contains(&words[0])) {
+                return true;
+            }
+            if words.len() >= 4
+                && words
+                    .iter()
+                    .all(|w| w.chars().all(|c| c.is_ascii_lowercase() || c == '\''))
+            {
                 return true;
             }
         }

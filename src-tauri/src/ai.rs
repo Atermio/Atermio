@@ -3182,6 +3182,27 @@ mod tests {
         // Obvious 1-edit CLI typos must remain CLI (not trigger LLM)
         assert!(!AiEngine::is_ai_intent("gti status"));
         assert!(!AiEngine::is_ai_intent("dockre ps"));
+        // Post-first-word prose, DevOps topics, unquoted CJK after non-file CLI, and network-jargon traps -> AI
+        assert!(AiEngine::is_ai_intent("git commit the changes"));
+        assert!(AiEngine::is_ai_intent("tail the error logs"));
+        assert!(AiEngine::is_ai_intent("kubectl statefulsets"));
+        assert!(AiEngine::is_ai_intent("git hooks"));
+        assert!(AiEngine::is_ai_intent("python comprehensions"));
+        assert!(AiEngine::is_ai_intent("nginx reload"));
+        assert!(AiEngine::is_ai_intent("kubectl 查看崩溃的 pod 日志"));
+        assert!(AiEngine::is_ai_intent("clear arp cache on both switches"));
+        assert!(AiEngine::is_ai_intent("ip phones cannot register"));
+        assert!(AiEngine::is_ai_intent("what's the difference between -p and -P in ssh"));
+        assert!(AiEngine::is_ai_intent("fn main() { println!(\"hi\"); }"));
+        // Windows `/?` help, industrial SCPI/AT/G-code, and CJK file paths -> CLI
+        assert!(!AiEngine::is_ai_intent("ipconfig /?"));
+        assert!(!AiEngine::is_ai_intent("del /?"));
+        assert!(!AiEngine::is_ai_intent("*IDN?"));
+        assert!(!AiEngine::is_ai_intent(":MEAS:VOLT:DC?"));
+        assert!(!AiEngine::is_ai_intent("AT+COPS?"));
+        assert!(!AiEngine::is_ai_intent("G01 X10 Y20 F500"));
+        assert!(!AiEngine::is_ai_intent("cp 配置文件.yml /tmp/bak/"));
+        assert!(!AiEngine::is_ai_intent("bazel info"));
     }
 
     #[test]

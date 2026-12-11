@@ -1,7 +1,8 @@
 /**
  * Unified Syntax-Aware Natural Language & AI Intent Detection Engine (aligned with Rust backend).
- * Differentiates standard Shell / Switch / SQL / REPL commands from natural-language DevOps goals
- * across local terminals, remote SSH hosts, network switches (Telnet / Serial), containers, and DB REPLs.
+ * Differentiates standard Shell / Switch / SQL / REPL / Instrument commands from natural-language
+ * DevOps goals across local terminals, remote SSH hosts, network switches (Telnet / Serial),
+ * containers, and DB REPLs.
  */
 
 export type SubCliKind =
@@ -17,20 +18,22 @@ export type SubCliKind =
 // Network appliance and switch CLI commands (H3C, Huawei, Cisco, Arista, Ruijie, ZTE, etc.)
 const NETWORK_DEVICE_CLI_COMMANDS = new Set([
   'dis', 'display', 'show', 'sh', 'undo', 'un', 'no', 'sys', 'system-view', 'interface', 'int',
-  'vlan', 'port', 'port-group', 'link-aggregation', 'trunk', 'access', 'hybrid', 'switchport',
+  'vlan', 'port', 'port-group', 'link-aggregation', 'trunk', 'access', 'hybrid', 'switchport', 'sw',
   'route', 'router', 'bgp', 'ospf', 'isis', 'rip', 'mpls', 'bfd', 'stp', 'spanning-tree', 'lldp', 'lacp',
   'quit', 'q', 'exit', 'end', 'return', 'save', 'sa', 'reset', 'reboot', 'reload', 'conf', 'config', 'configure',
   'enable', 'en', 'disable', 'write', 'wr', 'copy', 'erase', 'delete', 'dir', 'more', 'terminal', 'term',
   'screen-length', 'clock', 'header', 'banner', 'debugging', 'debug', 'undebugging', 'undebug',
-  'tracert', 'traceroute', 'acl', 'access-list', 'dhcp', 'nat', 'vrrp', 'standby', 'qos', 'user-interface',
-  'line', 'username', 'enable', 'service', 'hostname', 'sysname', 'super', 'local-user', 'radius',
-  'hwtacacs', 'tacacs', 'version', 'ver', 'snmp', 'snmp-agent', 'ntp', 'ntp-service', 'ftp', 'tftp',
-  'info-center', 'logging', 'traffic-filter', 'traffic-policy', 'ip', 'ipv6', 'arp', 'mac', 'mac-address',
-  'mac-address-table', 'description', 'desc', 'shutdown', 'shut', 'ping', 'telnet', 'ssh', 'do',
+  'tracert', 'traceroute', 'acl', 'access-list', 'rule', 'permit', 'deny', 'dhcp', 'nat', 'vrrp', 'standby',
+  'qos', 'user-interface', 'line', 'username', 'service', 'hostname', 'sysname', 'super', 'local-user',
+  'radius', 'hwtacacs', 'tacacs', 'version', 'ver', 'snmp', 'snmp-agent', 'snmp-server', 'ntp', 'ntp-service',
+  'ftp', 'tftp', 'info-center', 'logging', 'traffic-filter', 'traffic-policy', 'ip', 'ipv6', 'arp', 'mac',
+  'mac-address', 'mac-address-table', 'description', 'desc', 'shutdown', 'shut', 'ping', 'telnet', 'ssh',
+  'sftp', 'do', 'clear', 'area', 'network', 'peer', 'neighbor', 'channel-group', 'transport', 'login',
+  'authentication-mode', 'protocol', 'service-type',
 ]);
 
-// Comprehensive OS, DevOps, virtualization, storage, network, and language CLI binaries
-// (Switch-only keywords like `show`, `display`, `port`, `config`, `enable`, `disable`, `delete`, `save`
+// Comprehensive OS, DevOps, virtualization, storage, network, bus, and language CLI binaries
+// (Switch-only verbs like `show`, `display`, `config`, `enable`, `disable`, `delete`, `save`
 // are intentionally kept in NETWORK_DEVICE_CLI_COMMANDS so English queries like `show memory` or `open ports`
 // are not misclassified as Linux CLI commands.)
 const KNOWN_CLI_COMMANDS = new Set([
@@ -40,9 +43,12 @@ const KNOWN_CLI_COMMANDS = new Set([
   'ip', 'ifconfig', 'iwconfig', 'iw', 'route', 'arp', 'ethtool', 'tc', 'bridge', 'nmcli', 'nmtui',
   'networkctl', 'resolvectl', 'nslookup', 'dig', 'host', 'whois', 'tcpdump', 'tshark', 'nmap',
   'iptables', 'ip6tables', 'ipset', 'nft', 'ebtables', 'conntrack', 'firewall-cmd', 'ufw',
-  // Containers, K8s & Virtualization
+  // Industrial bus & IoT tools
+  'candump', 'cansend', 'cangen', 'canplayer', 'cansniffer', 'modpoll', 'mbpoll', 'mosquitto_pub', 'mosquitto_sub',
+  // Containers, K8s, Cloud & Virtualization
   'docker', 'docker-compose', 'podman', 'nerdctl', 'crictl', 'ctr', 'buildah', 'skopeo',
-  'kubectl', 'helm', 'k9s', 'minikube', 'kind', 'kubeadm',
+  'kubectl', 'helm', 'k9s', 'minikube', 'kind', 'kubeadm', 'kustomize', 'istioctl', 'argocd', 'flux',
+  'aws', 'az', 'gcloud', 'gsutil', 'doctl', 'flyctl', 'wrangler', 'vercel', 'netlify',
   'virsh', 'virt-install', 'qm', 'pct', 'pvesm', 'pvecm', 'vagrant', 'vboxmanage', 'wsl',
   // Process, Systemd & Service Supervisors
   'systemctl', 'journalctl', 'service', 'chkconfig', 'timedatectl', 'hostnamectl', 'loginctl', 'localectl',
@@ -63,21 +69,24 @@ const KNOWN_CLI_COMMANDS = new Set([
   'unzip', '7z', 'rar', 'unrar', 'df', 'du', 'ncdu', 'tree', 'lsblk', 'blkid', 'findmnt', 'mount',
   'umount', 'fdisk', 'gdisk', 'parted', 'mkfs', 'fsck', 'tune2fs', 'xfs_growfs', 'resize2fs', 'dd',
   'pvs', 'vgs', 'lvs', 'pvcreate', 'vgcreate', 'lvcreate', 'lvextend', 'lvreduce', 'lvremove',
-  'pvdisplay', 'vgdisplay', 'lvdisplay', 'zpool', 'zfs', 'mdadm', 'diff',
+  'pvdisplay', 'vgdisplay', 'lvdisplay', 'zpool', 'zfs', 'mdadm', 'diff', 'cmp', 'open', 'bat', 'eza', 'fzf',
   // Users, Auth & Security
   'whoami', 'id', 'w', 'who', 'last', 'lastlog', 'groups', 'useradd', 'usermod', 'userdel',
   'groupadd', 'groupdel', 'passwd', 'chage', 'su', 'sudo', 'visudo', 'openssl', 'ssh-keygen',
-  'ssh-copy-id', 'gpg', 'certbot', 'getenforce', 'setenforce', 'sestatus', 'ausearch',
+  'ssh-copy-id', 'gpg', 'certbot', 'getenforce', 'setenforce', 'sestatus', 'ausearch', 'vault',
   // Package Managers, Build & Languages
-  'git', 'svn', 'gh', 'yum', 'dnf', 'apt', 'apt-get', 'apt-cache', 'pacman', 'zypper', 'apk',
-  'rpm', 'dpkg', 'snap', 'flatpak', 'brew', 'winget', 'choco', 'scoop',
+  'git', 'svn', 'gh', 'glab', 'yum', 'dnf', 'apt', 'apt-get', 'apt-cache', 'pacman', 'zypper', 'apk',
+  'rpm', 'dpkg', 'snap', 'flatpak', 'brew', 'winget', 'choco', 'scoop', 'pkg', 'nix', 'mise', 'just',
   'pip', 'pip3', 'uv', 'poetry', 'conda', 'npm', 'pnpm', 'yarn', 'npx', 'bun', 'deno', 'node',
   'cargo', 'rustup', 'rustc', 'go', 'python', 'python3', 'java', 'javac', 'mvn', 'gradle',
   'dotnet', 'php', 'composer', 'ruby', 'gem', 'bundle', 'gcc', 'g++', 'clang', 'make', 'cmake',
-  'ansible', 'ansible-playbook', 'terraform', 'packer', 'ollama', 'vllm', 'ffmpeg', 'jq', 'yq',
+  'ansible', 'ansible-playbook', 'terraform', 'tofu', 'packer', 'ollama', 'vllm', 'ffmpeg', 'jq', 'yq',
+  'nginx', 'httpd', 'apachectl', 'redis-server', 'restic', 'borg',
+  // Android / mobile / desktop utilities
+  'adb', 'fastboot', 'pm', 'am', 'wm', 'dumpsys', 'screencap', 'bugreport', 'bugreportz',
   // Shells, Editors & Builtins
   'bash', 'sh', 'zsh', 'fish', 'nu', 'ksh', 'csh', 'pwsh', 'powershell', 'cmd',
-  'vim', 'vi', 'nvim', 'nano', 'emacs', 'tmux', 'screen',
+  'vim', 'vi', 'nvim', 'nano', 'emacs', 'tmux', 'screen', 'code',
   'export', 'unset', 'set', 'env', 'printenv', 'alias', 'unalias', 'source', 'history', 'clear',
   'cls', 'true', 'false', 'test', 'sleep', 'date', 'cal', 'bc', 'watch', 'exit', 'logout',
   // Databases & Windows Native Admin
@@ -85,13 +94,89 @@ const KNOWN_CLI_COMMANDS = new Set([
   'clickhouse-client', 'influx', 'sc', 'net', 'netsh', 'tasklist', 'taskkill', 'reg', 'systeminfo',
   'ipconfig', 'pathping', 'robocopy', 'xcopy', 'icacls', 'takeown', 'gpupdate', 'gpresult',
   'diskpart', 'chkdsk', 'sfc', 'dism', 'wmic', 'wevtutil', 'schtasks', 'certutil',
+  'del', 'copy', 'move', 'ren', 'choice', 'getmac', 'attrib', 'assoc', 'ftype', 'findstr',
+]);
+
+// Commands that legitimately accept unquoted CJK filenames/patterns/arguments (e.g. `mkdir 备份目录`, `cp 配置.yml /tmp/`)
+const FILE_ARG_CLI_COMMANDS = new Set([
+  'ls', 'll', 'la', 'dir', 'cd', 'cat', 'tac', 'head', 'tail', 'less', 'more', 'mkdir', 'rmdir',
+  'touch', 'cp', 'mv', 'rm', 'ln', 'chmod', 'chown', 'chgrp', 'stat', 'file', 'readlink', 'realpath',
+  'tar', 'gzip', 'gunzip', 'bzip2', 'xz', 'zip', 'unzip', '7z', 'scp', 'rsync', 'rclone',
+  'grep', 'egrep', 'fgrep', 'rg', 'ag', 'awk', 'sed', 'find', 'fd', 'diff', 'cmp', 'wc', 'sort',
+  'echo', 'printf', 'vim', 'vi', 'nvim', 'nano', 'code', 'open', 'bat', 'tree', 'du',
+  'git', 'python', 'python3', 'node', 'bash', 'sh', 'del', 'copy', 'move', 'ren', 'xcopy', 'robocopy', 'type',
+]);
+
+// Valid subcommands for top subcommand-driven DevOps CLIs so topic queries (`git hooks`, `kubectl statefulsets`,
+// `terraform modules`, `go channels`) are recognized as natural language while real commands stay CLI.
+const STRICT_SUBCOMMANDS: Record<string, Set<string>> = {
+  git: new Set([
+    'add', 'am', 'apply', 'archive', 'bisect', 'blame', 'branch', 'bundle', 'checkout', 'cherry-pick',
+    'clean', 'clone', 'commit', 'config', 'describe', 'diff', 'fetch', 'format-patch', 'fsck', 'gc',
+    'grep', 'help', 'init', 'log', 'ls-files', 'ls-remote', 'ls-tree', 'merge', 'mv', 'notes', 'pull',
+    'push', 'range-diff', 'rebase', 'reflog', 'remote', 'repack', 'replace', 'reset', 'restore',
+    'rev-list', 'rev-parse', 'revert', 'rm', 'shortlog', 'show', 'sparse-checkout', 'stash', 'status',
+    'submodule', 'switch', 'tag', 'version', 'whatchanged', 'worktree',
+  ]),
+  kubectl: new Set([
+    'annotate', 'api-resources', 'api-versions', 'apply', 'attach', 'auth', 'autoscale', 'certificate',
+    'cluster-info', 'completion', 'config', 'cordon', 'cp', 'create', 'debug', 'delete', 'describe',
+    'diff', 'drain', 'edit', 'events', 'exec', 'explain', 'expose', 'get', 'help', 'kustomize', 'label',
+    'logs', 'options', 'patch', 'plugin', 'port-forward', 'proxy', 'replace', 'rollout', 'run', 'scale',
+    'set', 'taint', 'top', 'uncordon', 'version', 'wait',
+  ]),
+  docker: new Set([
+    'attach', 'build', 'buildx', 'builder', 'commit', 'compose', 'config', 'container', 'context', 'cp',
+    'create', 'diff', 'events', 'exec', 'export', 'help', 'history', 'image', 'images', 'import', 'info',
+    'init', 'inspect', 'kill', 'load', 'login', 'logout', 'logs', 'manifest', 'network', 'node', 'pause',
+    'plugin', 'port', 'ps', 'pull', 'push', 'rename', 'restart', 'rm', 'rmi', 'run', 'save', 'scout',
+    'search', 'secret', 'service', 'stack', 'start', 'stats', 'stop', 'swarm', 'system', 'tag', 'top',
+    'trust', 'unpause', 'update', 'version', 'volume', 'wait',
+  ]),
+  helm: new Set([
+    'completion', 'create', 'dependency', 'env', 'get', 'help', 'history', 'install', 'lint', 'list',
+    'ls', 'package', 'plugin', 'pull', 'push', 'registry', 'repo', 'rollback', 'search', 'show', 'status',
+    'template', 'test', 'uninstall', 'upgrade', 'verify', 'version',
+  ]),
+  terraform: new Set([
+    'apply', 'console', 'destroy', 'fmt', 'force-unlock', 'get', 'graph', 'import', 'init', 'login',
+    'logout', 'metadata', 'output', 'plan', 'providers', 'refresh', 'show', 'state', 'taint', 'test',
+    'untaint', 'validate', 'version', 'workspace',
+  ]),
+  cargo: new Set([
+    'add', 'bench', 'build', 'check', 'clean', 'clippy', 'doc', 'fetch', 'fix', 'fmt', 'generate-lockfile',
+    'help', 'info', 'init', 'install', 'locate-project', 'login', 'logout', 'metadata', 'new', 'owner',
+    'package', 'pkgid', 'publish', 'read-manifest', 'remove', 'report', 'run', 'rustc', 'rustdoc', 'search',
+    'test', 'tree', 'uninstall', 'update', 'vendor', 'verify-project', 'version', 'yank',
+  ]),
+  systemctl: new Set([
+    'add-requires', 'add-wants', 'cancel', 'cat', 'clean', 'daemon-reexec', 'daemon-reload', 'default',
+    'disable', 'edit', 'emergency', 'enable', 'freeze', 'get-default', 'halt', 'help', 'hibernate',
+    'hybrid-sleep', 'is-active', 'is-enabled', 'is-failed', 'isolate', 'kexec', 'kill', 'link',
+    'list-automounts', 'list-dependencies', 'list-jobs', 'list-machines', 'list-paths', 'list-sockets',
+    'list-timers', 'list-unit-files', 'list-units', 'mask', 'poweroff', 'preset', 'preset-all', 'reboot',
+    'reenable', 'reload', 'reload-or-restart', 'rescue', 'reset-failed', 'restart', 'revert', 'set-default',
+    'set-environment', 'set-property', 'show', 'show-environment', 'start', 'status', 'stop', 'suspend',
+    'switch-root', 'thaw', 'try-reload-or-restart', 'try-restart', 'unmask', 'unset-environment', 'whoami',
+  ]),
+  go: new Set([
+    'bug', 'build', 'clean', 'doc', 'env', 'fix', 'fmt', 'generate', 'get', 'help', 'install', 'list',
+    'mod', 'run', 'telemetry', 'test', 'tool', 'version', 'vet', 'work',
+  ]),
+};
+
+const INTERPRETER_TOPIC_BINARIES = new Set(['python', 'python3', 'node', 'java', 'bash', 'zsh']);
+
+const SSH_TOPIC_WORDS = new Set([
+  'keys', 'key', 'tunnel', 'tunnels', 'tunneling', 'agent', 'forwarding', 'config', 'known',
+  'timeout', 'connection', 'login', 'port', 'ports', 'auth', 'authentication', 'bastion', 'jump', 'proxy',
 ]);
 
 // PowerShell standard approved verbs (e.g. Get-Process, Restart-Service, Test-NetConnection)
 const POWERSHELL_VERBS = new Set([
   'get', 'set', 'new', 'remove', 'add', 'clear', 'copy', 'move', 'rename', 'start', 'stop',
   'restart', 'suspend', 'resume', 'wait', 'enable', 'disable', 'invoke', 'test', 'select',
-  'where', 'foreach', 'sort', 'group', 'measure', 'compare', 'Out', 'out', 'format', 'convert',
+  'where', 'foreach', 'sort', 'group', 'measure', 'compare', 'out', 'format', 'convert',
   'convertto', 'convertfrom', 'export', 'import', 'write', 'read', 'find', 'search', 'install',
   'uninstall', 'update', 'register', 'unregister', 'connect', 'disconnect', 'enter', 'exit',
 ]);
@@ -114,6 +199,46 @@ const REDIS_REPL_KEYWORDS = new Set([
   'publish', 'subscribe', 'eval', 'quit', 'exit',
 ]);
 
+// Strong English prose markers that almost never appear unquoted as CLI/Switch arguments
+const STRONG_PROSE_WORDS = new Set([
+  'the', 'me', 'my', 'your', 'our', 'their', 'this', 'that', 'these', 'those',
+  'is', 'are', 'was', 'were', 'am', 'been', 'being',
+  'cannot', "can't", 'cant', "won't", 'wont', "doesn't", 'doesnt', "don't", 'dont',
+  "isn't", 'isnt', "aren't", 'arent', "wasn't", "weren't", "haven't", "hasn't",
+  'please', 'because', 'both', 'every', 'between', 'through', 'without', 'instead',
+  'tonight', 'today', 'again', 'unexpectedly', 'unused', 'unable', 'should', 'would', 'could',
+]);
+
+// Troubleshooting & runtime symptom words when appearing in multi-word phrases
+const TROUBLE_PROSE_WORDS = new Set([
+  'keeps', 'flapping', 'dropping', 'blocking', 'failing', 'failed', 'fails', 'crashed', 'crashing',
+  'stuck', 'refused', 'refuses', 'rejected', 'exhausted', 'violation', 'forming', 'restarting', 'timed',
+  'register', 'reach', 'returns', 'returning', 'hangs', 'hanging', 'broken', 'timeout', 'expired',
+  'invalid', 'oomkilled', 'limited', 'error', 'slow', 'reports', 'vulnerabilities',
+]);
+
+// Non-CLI English nouns/phrases that indicate natural language on switches even without articles
+const SWITCH_NL_WORDS = new Set([
+  'usage', 'utilization', 'phones', 'switches', 'traffic', 'firmware', 'unused', 'old',
+  'hosts', 'packets', 'flapping', 'dropping', 'blocking', 'exhausted', 'violation',
+  'forming', 'unexpectedly', 'tonight', 'today', 'backup',
+]);
+
+// Conceptual DevOps/programming nouns that turn `<known-binary> <concept>` into a Q&A topic rather than a CLI command
+const CONCEPT_TOPIC_WORDS = new Set([
+  'vs', 'meaning', 'conflicts', 'keybindings', 'shortcuts', 'replication', 'persistence',
+  'eviction', 'indexes', 'joins', 'hooks', 'reflogs', 'statefulsets', 'daemonsets', 'cronjobs',
+  'affinity', 'liveness', 'probes', 'timers', 'vacuum', 'commands', 'dependencies', 'healthcheck',
+  'tutorial', 'guide', 'cheatsheet', 'examples', 'syntax', 'basics', 'internals', 'lifecycle',
+  'comparison', 'difference', 'differences',
+]);
+
+// Unambiguous single-word / short English conversational greetings (non-switch shell mode)
+const CONVERSATIONAL_GREETINGS = new Set([
+  'hello', 'hi', 'hey', 'thanks', 'thank you', 'good morning', 'good afternoon', 'good evening',
+  'sorry', 'goodbye', 'please', 'who am i',
+]);
+
 // DevOps, infrastructure, and network topics commonly targeted in natural-language queries
 const SYSTEM_TOPICS = new Set([
   'memory', 'mem', 'ram', 'cpu', 'processor', 'disk', 'disks', 'storage', 'drive', 'gpu', 'vram',
@@ -127,7 +252,8 @@ const SYSTEM_TOPICS = new Set([
   'temp', 'hardware', 'connection', 'connections', 'speed', 'traffic', 'latency', 'packet', 'packets',
   'file', 'files', 'folder', 'folders', 'directory', 'dir', 'size', 'cache', 'buffer', 'backup',
   'nginx', 'apache', 'httpd', 'mysql', 'mariadb', 'postgres', 'postgresql', 'redis', 'mongo', 'mongodb',
-  'docker', 'systemd', 'sshd', 'ssh', 'vlan', 'vlans', 'interface', 'interfaces', 'switch', 'bgp', 'ospf', 'stp',
+  'docker', 'systemd', 'sshd', 'ssh', 'vlan', 'vlans', 'interface', 'interfaces', 'switch', 'switches',
+  'bgp', 'ospf', 'stp', 'acl', 'nat', 'arp', 'mac', 'trunk', 'gateway', 'firmware',
 ]);
 
 // Metric qualifiers & status adjectives paired with SYSTEM_TOPICS (e.g. "mem use", "disk full", "open ports", "server slow")
@@ -141,6 +267,7 @@ const METRIC_QUALIFIERS = new Set([
   'large', 'largest', 'big', 'biggest', 'heavy', 'heaviest', 'old', 'oldest', 'zombie', 'orphan',
   'address', 'addr', 'config', 'conf', 'configuration', 'path', 'location', 'version', 'ver', 'check',
   'view', 'show', 'display', 'monitor', 'watch', 'clean', 'clear', 'flush', 'restart', 'reload', 'start', 'stop',
+  'exhausted', 'flapping', 'dropping', 'blocking', 'violation', 'changed', 'timed',
 ]);
 
 // High-frequency Mandarin Pinyin words/compounds used when users type Chinese queries in ASCII
@@ -218,12 +345,11 @@ function isEditDistanceOne(a: string, b: string): boolean {
 
 function isLikelyCommandTypo(word: string): boolean {
   if (word.length < 2 || word.length > 14) return false;
-  // Never treat genuine English/Pinyin vocabulary words as CLI typos (e.g. "mem", "use", "get", "see", "all", "my", "is", "no", "on", "to")
   if (
     SYSTEM_TOPICS.has(word) ||
     METRIC_QUALIFIERS.has(word) ||
     COMMON_PINYIN_WORDS.has(word) ||
-    /^(?:is|are|was|were|do|does|did|can|has|had|how|who|why|what|when|where|which|my|me|we|you|all|any|no|not|on|in|at|to|of|for|by|or|as|if|it|an|the|get|set|see|add|run|fix|top|big|old|new|out|too|bad|why|try|put|cut|let|may|now|end|use|log|ram|cpu|mem|net|dir|app|web|api|sql|key|url|dns|ssl|tls|tcp|udp|vpn|nat|acl|stp|bgp|arp|mac|lan|wan|hdd|ssd|gpu|pid|uid|gid|env|dev|var|tmp|opt|etc|bin|usr|src|lib|doc|man|cfg|ini|yml|xml|csv|pdf|png|jpg|zip|tar|gz|xz|sh|py|js|ts|go|rs|rb|pl)$/.test(word)
+    /^(?:is|are|was|were|do|does|did|can|has|had|how|who|why|what|when|where|which|my|me|we|you|all|any|no|not|on|in|at|to|of|for|by|or|as|if|it|an|the|get|set|see|add|run|fix|top|big|old|new|out|too|bad|try|put|cut|let|may|now|end|use|log|ram|cpu|mem|net|dir|app|web|api|sql|key|url|dns|ssl|tls|tcp|udp|vpn|nat|acl|stp|bgp|arp|mac|lan|wan|hdd|ssd|gpu|pid|uid|gid|env|dev|var|tmp|opt|etc|bin|usr|src|lib|doc|man|cfg|ini|yml|xml|csv|pdf|png|jpg|zip|tar|gz|xz|sh|py|js|ts|go|rs|rb|pl)$/.test(word)
   ) {
     return false;
   }
@@ -232,26 +358,29 @@ function isLikelyCommandTypo(word: string): boolean {
 
 // Explicit natural-language question & conversational openers
 const CONVERSATIONAL_PREFIXES = [
-  'where is ', 'where are ', 'where can i ', 'where does ', 'where to ', 'where do ', 'where should ',
+  'where is ', 'where are ', 'where can i ', 'where does ', 'where to ', 'where do ', 'where should ', "where's ",
   'how about ', 'how to ', 'how do i ', 'how do ', 'how can i ', 'how can ', 'how should i ',
-  'how should ', 'how is ', 'how are ', 'how much ', 'how many ', 'how long ', 'what is ', 'what are ',
-  'what does ', 'what did ', 'what was ', 'what happened', 'what command ', 'what can ', 'what uses ',
-  'why is ', 'why did ', 'why does ', 'why are ', 'why can', 'why won', 'why slow',
-  'who is ', 'who are ', 'who logged ', 'who uses ', 'when did ', 'when was ',
+  'how should ', 'how is ', 'how are ', 'how much ', 'how many ', 'how long ', "how's ",
+  'what is ', 'what are ', 'what does ', 'what did ', 'what was ', 'what happened', 'what command ',
+  'what can ', 'what uses ', "what's ", 'what vlan ', 'what port ',
+  'why is ', 'why did ', 'why does ', 'why are ', 'why can', 'why won', 'why slow', "why's ",
+  'who is ', 'who are ', 'who logged ', 'who uses ', "who's ", 'when did ', 'when was ',
   'which file ', 'which process ', 'which port ', 'which service ', 'which container ', 'which user ',
   'can you ', 'could you ', 'would you ', 'should i ', 'please ', 'show me ', 'tell me ',
   'help me ', 'explain ', 'describe ', 'summarize ', 'translate ', 'look for ', 'search for ',
-  'find where ', 'find all ', 'find files ', 'check the ', 'check if ', 'check my ',
-  'is there ', 'are there ', 'is my ', 'is the ', 'are the ', 'do we ', 'do i ', 'does the ',
-  'has the ', 'have we ', 'list all ', 'list the ', 'give me ', 'diagnose ', 'troubleshoot ', 'suggest ',
-  'out of memory', 'no space left', 'too many ', 'cannot connect', 'cant connect', "can't connect",
+  'find where ', 'find all ', 'find files ', 'find which ', 'find one ', 'find strings ', 'find a ',
+  'check the ', 'check if ', 'check my ', 'is there ', 'are there ', 'is my ', 'is the ', 'are the ',
+  'do we ', 'do i ', 'does the ', 'has the ', 'have we ', 'list all ', 'list the ', 'give me ',
+  'diagnose ', 'troubleshoot ', 'suggest ', 'out of memory', 'no space left', 'too many ',
+  'cannot connect', 'cant connect', "can't connect", "it's ", "that's ", "i'm ", "i've ", "let's ",
 ];
 
-const CJK_OR_INTL_REGEX =
-  /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0370-\u03ff\u00c0-\u024f]/;
+const CJK_OR_INTL_REGEX = /(?!\p{ASCII})\p{Letter}/u;
+
+const NON_LATIN_START_REGEX = /^(?!\p{Script=Latin})\p{Letter}/u;
 
 const QUESTION_ABOUT_CMD_REGEX =
-  /(?:怎么|如何|怎样|为什么|为啥|啥意思|什么意思|请问|用法|使用方法|报错|失败|卡住|进不去|打不开)|(?:\b(?:how to|how do|how can|what is|what does|why is|why does|why did|cannot|can't|won't|doesn't|failed to|not working|keeps)\b)/i;
+  /(?:怎么|如何|怎样|为什么|为啥|啥意思|什么意思|请问|用法|使用方法|报错|失败|卡住|进不去|打不开|查看|查询|帮我|排查|定位|解决|统计|列出)|(?:\b(?:how to|how do|how can|what is|what does|why is|why does|why did|cannot|can't|won't|doesn't|failed to|not working|keeps|timed out)\b)/i;
 
 /**
  * Strips quoted string literals ("...", '...', `...`) so Chinese/prose inside CLI arguments
@@ -269,6 +398,276 @@ function isPowerShellCmdlet(word: string): boolean {
   const m = word.match(/^([a-zA-Z]{2,12})-[a-zA-Z][a-zA-Z0-9]{1,24}$/);
   if (!m) return false;
   return POWERSHELL_VERBS.has(m[1].toLowerCase());
+}
+
+/**
+ * Recognizes industrial / serial instrument commands (SCPI / IEEE 488.2, Hayes AT, CNC G-code)
+ * so trailing `?` (e.g. `*IDN?`, `:MEAS:VOLT:DC?`, `AT+CSQ`, `AT+COPS?`, `G01 X10 Y20 F500`)
+ * is never misrouted as a natural-language question.
+ */
+function isInstrumentCommand(trimmed: string): boolean {
+  // IEEE 488.2 common commands: *IDN?, *RST, *CLS
+  if (/^\*[A-Z]{3}\??$/.test(trimmed)) {
+    return true;
+  }
+  // SCPI colon-delimited hierarchy: :MEAS:VOLT:DC?, SYST:ERR?, VOLT:LEV 5.0
+  const spaceIdx = trimmed.search(/\s/);
+  const head = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).replace(/[;?]$/, '');
+  const args = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
+  if (head.includes(':')) {
+    const colonLed = head.startsWith(':');
+    const parts = head.replace(/^:+/, '').split(':');
+    if (
+      (colonLed || parts.length >= 2) &&
+      parts.every((p) => {
+        const clean = p.replace(/\d+$/, '');
+        return (
+          clean.length >= 2 &&
+          /^[A-Za-z_]+$/.test(clean) &&
+          (colonLed || /^[A-Z]{2}/.test(clean))
+        );
+      })
+    ) {
+      if (!CJK_OR_INTL_REGEX.test(args)) {
+        const argWords = args.toLowerCase().split(/\s+/).filter(Boolean);
+        if (!argWords.some((w) => STRONG_PROSE_WORDS.has(w))) {
+          return true;
+        }
+      }
+    }
+  }
+  // Hayes AT modem commands: AT, AT+CGMR, AT+COPS?, ATI, ATE0
+  if (/^AT(?:[+&^$%#][A-Za-z0-9_]+(?:[=?].*)?|[EIQVZHD]\d{0,2})?$/.test(trimmed)) {
+    return true;
+  }
+  // CNC G-code: G00 X0 Y0 Z10, G01 X10 Y20 F500, N10 G28, M104 S200
+  const gcodePart = trimmed.split(';')[0].trim();
+  if (/^(?:N\d+\s+)?[GMT]\d{1,4}(?:\.\d+)?(?:\s+[A-Z][-+]?\d*\.?\d*)*$/.test(gcodePart)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Recognizes source-code declarations and runtime exception / stack-trace lines pasted into a shell.
+ */
+function looksLikeCodeOrStackTrace(trimmed: string): boolean {
+  if (
+    /^(?:pub\s+)?fn\s+[a-zA-Z_]\w*\s*\(/.test(trimmed) ||
+    /^let\s+mut\s+[a-zA-Z_]\w*/.test(trimmed) ||
+    /^async\s+function\s+[a-zA-Z_]\w*/.test(trimmed) ||
+    /^export\s+default\s+/.test(trimmed) ||
+    /^const\s+\[[^\]]+\]\s*=/.test(trimmed) ||
+    /^interface\s+[A-Z]\w*\s*\{/.test(trimmed)
+  ) {
+    return true;
+  }
+  if (
+    /^Traceback \(most recent call last\):/i.test(trimmed) ||
+    /^[A-Za-z_][\w.]*(?:Error|Exception):\s+\S/.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether the argument tokens after a known CLI / Switch command look like English prose
+ * rather than genuine command arguments (e.g. `git commit the changes`, `tail the error logs`,
+ * `clear arp cache on both switches`, `show me all vlans on trunk port`).
+ */
+function hasEnglishProseAfterCommand(
+  rawTokens: string[],
+  words: string[],
+  isSwitch: boolean
+): boolean {
+  if (words.length < 2) {
+    return false;
+  }
+  const rest = words.slice(1);
+  const first = words[0];
+
+  // 1. Strong English articles / pronouns / auxiliaries / modals / sentence adverbs
+  if (rest.some((w) => STRONG_PROSE_WORDS.has(w))) {
+    return true;
+  }
+
+  // 2. Indefinite article `a` / `an` followed by a real English word (>= 3 alpha chars),
+  //    excluding short placeholder filenames like `cmp a b` or `mv a b`.
+  for (let i = 1; i < words.length - 1; i++) {
+    if ((words[i] === 'a' || words[i] === 'an') && /^[a-z]{3,}$/.test(words[i + 1])) {
+      return true;
+    }
+  }
+
+  // 3. Troubleshooting / runtime failure symptoms in 3+ word phrases
+  if (words.length >= 3 && rest.some((w) => TROUBLE_PROSE_WORDS.has(w))) {
+    return true;
+  }
+
+  // 4. English coordinating conjunction `and` in 3+ word unquoted phrases (e.g. `show cpu and memory utilization`)
+  if (words.length >= 3 && rest.includes('and')) {
+    return true;
+  }
+
+  // 5. Title-case sentence starting with a known command word (e.g. `Clear the screen:`, `Ping a host ...`,
+  //    `Sort results by date/time`, `Find one or more strings`)
+  const firstRaw = rawTokens[0] || '';
+  if (
+    /^[A-Z][a-z]{2,}$/.test(firstRaw) &&
+    !isPowerShellCmdlet(firstRaw) &&
+    !rawTokens.slice(1).some((tok) => /[/\\:]/.test(tok) && !tok.endsWith(':')) &&
+    !rawTokens.slice(1).some((tok) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(tok))
+  ) {
+    return true;
+  }
+
+  // 6. Switch-context specific English natural-language guard
+  if (isSwitch) {
+    // Switch `configure` only takes terminal/t/memory/replace/network/exclusive/private/? (never `configure vlan 100 on ...`)
+    if (
+      (first === 'configure' || first === 'config' || first === 'conf') &&
+      words.length >= 3 &&
+      !['terminal', 't', 'memory', 'replace', 'network', 'exclusive', 'private'].includes(words[1])
+    ) {
+      return true;
+    }
+    // `... from <place>` on delete/remove (`remove vlan 50 from trunk`, `delete old firmware image from flash`)
+    if ((first === 'delete' || first === 'remove') && rest.includes('from')) {
+      return true;
+    }
+    // `... on <noun>` on switch action verbs (except legitimate `logging on` / `debug ... on` / `mode on` / `power inline`)
+    if (
+      ['disable', 'enable', 'reset', 'configure', 'clear', 'show', 'display', 'shutdown', 'switchport', 'ssh', 'ping'].includes(first) &&
+      rest.includes('on') &&
+      words.length >= 4 &&
+      !rest.includes('mode')
+    ) {
+      return true;
+    }
+    // Distinct non-CLI English nouns/metrics on switches (`display current memory usage`, `show open ports`,
+    // `display all down interfaces`, `nat translation table exhausted`, `route traffic ...`)
+    if (rest.some((w) => SWITCH_NL_WORDS.has(w))) {
+      return true;
+    }
+    if (first === 'reset' && rest.includes('counters') && rest.includes('on')) {
+      return true;
+    }
+    if (
+      (first === 'show' || first === 'display') &&
+      ((words[1] === 'open' && words.includes('ports')) ||
+        (words[1] === 'all' && words.includes('down')) ||
+        (words.includes('current') && words.includes('memory')))
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a known DevOps / interpreter / network binary is being used as a conceptual topic
+ * or English prose phrase instead of an executable command (e.g. `git hooks`, `kubectl statefulsets`,
+ * `python comprehensions`, `nginx reload`, `ps memory usage`, `tar compress folder`, `ssh tunnel`).
+ */
+function isKnownBinaryTopicOrProse(
+  firstWord: string,
+  rawTokens: string[],
+  words: string[],
+  hasQuotes: boolean
+): boolean {
+  if (words.length < 2 || hasQuotes) {
+    return false;
+  }
+  const restRaw = rawTokens.slice(1);
+  const hasPathUrlOrExt = restRaw.some(
+    (tok) =>
+      tok.includes('/') ||
+      tok.includes('\\') ||
+      tok.includes('://') ||
+      tok.includes('@') ||
+      tok.includes(':') ||
+      tok.includes('=') ||
+      /\.[a-zA-Z0-9]{1,8}$/.test(tok) ||
+      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(tok)
+  );
+
+  // 1. Subcommand-driven CLIs (`git`, `kubectl`, `docker`, `helm`, `terraform`, `cargo`, `systemctl`, `go`)
+  const validSubs = STRICT_SUBCOMMANDS[firstWord];
+  if (validSubs && !hasPathUrlOrExt) {
+    if (!validSubs.has(words[1])) {
+      return true;
+    }
+  }
+
+  // 1b. Conceptual topic nouns after any known binary (e.g. `vim commands`, `tmux shortcuts`,
+  //     `mysql replication`, `psql joins`, `redis eviction`, `git rebase vs merge`, `npm peer dependencies`)
+  if (!hasPathUrlOrExt) {
+    const rest = words.slice(1);
+    if (rest.some((w) => CONCEPT_TOPIC_WORDS.has(w))) {
+      return true;
+    }
+    if (
+      (firstWord === 'npm' || firstWord === 'pnpm' || firstWord === 'yarn') &&
+      words.length === 2 &&
+      words[1] === 'scripts'
+    ) {
+      return true;
+    }
+    if ((firstWord === 'screen' || firstWord === 'tmux') && words.length === 2 && words[1] === 'sessions') {
+      return true;
+    }
+    if (firstWord === 'git' && words.includes('message') && words.includes('format')) {
+      return true;
+    }
+    if (firstWord === 'docker' && rest.includes('too')) {
+      return true;
+    }
+  }
+
+  // 2. Interpreters & shells (`python`, `node`, `java`, `bash`, `zsh`): bare multi-word lowercase prose
+  //    with no file path, extension, flag, or code punctuation is a topic question (`python comprehensions`, `bash traps`).
+  if (INTERPRETER_TOPIC_BINARIES.has(firstWord) && !hasPathUrlOrExt) {
+    if (restRaw.every((tok) => /^[a-zA-Z][a-zA-Z0-9'-]*$/.test(tok))) {
+      return true;
+    }
+  }
+
+  // 3. Flag-only daemon binaries (`nginx` takes `-s reload`, `-t`, `-v`; bare `nginx reload` is NL)
+  if (firstWord === 'nginx' && !hasPathUrlOrExt) {
+    return true;
+  }
+
+  // 4. `ps` without flags (allow BSD flag forms like `ps aux`, `ps ef`, `ps ax`, `ps auxf`)
+  if (firstWord === 'ps' && !hasPathUrlOrExt) {
+    const second = rawTokens[1] || '';
+    if (!/^[aAeEfFlLuUxXwWHhT0-9]+$/.test(second) || words.length >= 3) {
+      return true;
+    }
+  }
+
+  // 5. `tar` without flags/extensions (allow BSD flags like `tar xvf archive`)
+  if (firstWord === 'tar' && !hasPathUrlOrExt) {
+    const second = rawTokens[1] || '';
+    if (!/^[ctxru][vfzjJpP]+$/.test(second)) {
+      return true;
+    }
+  }
+
+  // 6. `curl` without URL/host/IP/colon/flag (`curl timeout error` -> AI)
+  if (firstWord === 'curl' && !hasPathUrlOrExt && !restRaw.some((t) => t.toLowerCase() === 'localhost')) {
+    return true;
+  }
+
+  // 7. `ssh` topic phrases (`ssh keys`, `ssh tunnel`, `ssh agent`, `ssh known hosts`) while keeping `ssh mybox` CLI
+  if (firstWord === 'ssh' && !hasPathUrlOrExt) {
+    if (SSH_TOPIC_WORDS.has(words[1]) || words.length >= 4) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -384,34 +783,73 @@ export function isAiIntent(
     return false;
   }
 
+  // Windows native help invocation (`ipconfig /?`, `del /?`, `choice /?`) and industrial instrument commands
+  if (/^[a-zA-Z0-9_.-]+(?:\s+[a-zA-Z0-9_.-]+)*\s+\/\?$/.test(trimmed)) {
+    return false;
+  }
+  if (isInstrumentCommand(trimmed)) {
+    return false;
+  }
+
+  // Leading non-Latin natural language script (Chinese, Japanese, Korean, Cyrillic, Arabic, Indic, Lao, Thai, etc.)
+  // is always natural language regardless of embedded URLs (`<https://...>`) or punctuation.
+  if (NON_LATIN_START_REGEX.test(trimmed)) {
+    return true;
+  }
+
   const unquoted = stripQuotedLiterals(trimmed);
+  const unquotedNoTemplates = unquoted.replace(/\{\{[^{}]*\}\}/g, '');
   const lower = trimmed.toLowerCase();
   const unquotedLower = unquoted.toLowerCase();
+  const rawTokens = unquoted.trim().split(/\s+/).filter(Boolean);
   const firstWordMatch = unquoted.match(/^([^\s\r\n;(]+)/);
   const rawFirstToken = firstWordMatch ? firstWordMatch[1] : '';
   const firstWord = rawFirstToken.toLowerCase();
+  const words = unquotedLower
+    .replace(/[.,!?;:]+$/g, '')
+    .split(/\s+/)
+    .filter(Boolean);
 
-  const hasUnquotedIntl = CJK_OR_INTL_REGEX.test(unquoted);
-  const hasAnyIntl = CJK_OR_INTL_REGEX.test(trimmed);
+  const hasUnquotedIntl = CJK_OR_INTL_REGEX.test(unquotedNoTemplates);
+  const hasAnyIntl = CJK_OR_INTL_REGEX.test(trimmed.replace(/\{\{[^{}]*\}\}/g, ''));
+  const hasQuotes = /["'`]/.test(trimmed);
 
   // 2. Specialized handling inside nested Database / Language REPLs (SQL, Redis, Mongo, Python, Node)
   if (subCli === 'sql') {
+    if (
+      /^(?:show me|tell me|give me|find all|list all|please|how|what|why|can you)\b/i.test(unquoted) ||
+      hasUnquotedIntl
+    ) {
+      return true;
+    }
     if (SQL_REPL_KEYWORDS.has(firstWord) || trimmed.endsWith(';')) {
       return QUESTION_ABOUT_CMD_REGEX.test(unquoted);
     }
-    return hasUnquotedIntl || /^(?:how|what|why|show me|list all|please|can you)\b/i.test(unquoted);
+    return words.length >= 2 && words.some((w) => STRONG_PROSE_WORDS.has(w));
   }
   if (subCli === 'redis') {
+    if (
+      /^(?:show me|tell me|give me|find all|find |list all|please|how|what|why|can you|check |count )\b/i.test(unquoted) ||
+      hasUnquotedIntl
+    ) {
+      return true;
+    }
     if (REDIS_REPL_KEYWORDS.has(firstWord)) {
       return QUESTION_ABOUT_CMD_REGEX.test(unquoted);
     }
-    return hasUnquotedIntl || /^(?:how|what|why|show me|please|can you)\b/i.test(unquoted);
+    return words.length >= 2 && words.some((w) => STRONG_PROSE_WORDS.has(w));
   }
   if (subCli === 'mongo') {
+    if (
+      /^(?:show me|tell me|give me|find all|list all|please|how|what|why|can you)\b/i.test(unquoted) ||
+      hasUnquotedIntl
+    ) {
+      return true;
+    }
     if (firstWord.startsWith('db.') || firstWord.startsWith('rs.') || firstWord.startsWith('sh.') || firstWord === 'use' || firstWord === 'show') {
       return QUESTION_ABOUT_CMD_REGEX.test(unquoted);
     }
-    return hasUnquotedIntl || /^(?:how|what|why|show me|please|can you)\b/i.test(unquoted);
+    return words.length >= 2 && words.some((w) => STRONG_PROSE_WORDS.has(w));
   }
   if (subCli === 'python' || subCli === 'node') {
     if (/[()=\[\]{}.]/.test(unquoted) || /^(?:import|from|def|class|return|print|help|exit|quit|let|const|var|await)\b/.test(trimmed)) {
@@ -433,21 +871,21 @@ export function isAiIntent(
 
     // On network switch CLI, '?' or commands ending with '?' are native CLI help probes
     if (trimmed === '?' || trimmed === '？' || trimmed.endsWith('?') || trimmed.endsWith('？')) {
-      const words = lower.replace(/[?？.,!]+$/, '').split(/\s+/).filter(Boolean);
+      const qWords = lower.replace(/[?？.,!]+$/, '').split(/\s+/).filter(Boolean);
       if (
-        words.length >= 3 &&
-        (words[0] === 'how' || words[0] === 'what' || words[0] === 'why' || words[0] === 'where' || words[0] === 'which')
+        qWords.length >= 3 &&
+        (qWords[0] === 'how' || qWords[0] === 'what' || qWords[0] === 'why' || qWords[0] === 'where' || qWords[0] === 'which')
       ) {
         return true;
       }
       return false;
     }
 
-    const words = unquotedLower.replace(/[?？.,!]+$/, '').split(/\s+/).filter(Boolean);
     if (words.length >= 2) {
       const nlStarters = new Set([
         'how', 'what', 'why', 'can', 'could', 'should', 'would', 'is', 'are',
         'explain', 'tell', 'check', 'find', 'which', 'who', 'where', 'please',
+        'add', 'remove', 'backup',
       ]);
       if (nlStarters.has(words[0])) {
         return true;
@@ -463,11 +901,17 @@ export function isAiIntent(
         (cmd) => cmd.startsWith(firstWord) && firstWord.length >= 2
       );
     if (isNetworkCliCmd) {
+      if (hasEnglishProseAfterCommand(rawTokens, words, true)) {
+        return true;
+      }
       return QUESTION_ABOUT_CMD_REGEX.test(unquoted);
     }
 
     // Also detect English ops phrases & Chinese Pinyin on switches when NOT a switch CLI command
     if (words.length >= 2 && !/[-/\\|><;]/.test(unquoted)) {
+      if (hasEnglishProseAfterCommand(rawTokens, words, true)) {
+        return true;
+      }
       const hasTopic = words.some((w) => SYSTEM_TOPICS.has(w));
       const hasQualifier = words.some((w) => METRIC_QUALIFIERS.has(w));
       if (hasTopic && hasQualifier) {
@@ -482,11 +926,20 @@ export function isAiIntent(
     return false;
   }
 
-  // 4. Conversational prefix check (only when NOT starting with shell punctuation/flags)
+  // 4. Conversational greetings, prefixes, and pasted code / stack traces
+  const normalizedGreeting = unquotedLower.replace(/[.,!?]+$/g, '').trim();
+  if (CONVERSATIONAL_GREETINGS.has(normalizedGreeting)) {
+    return true;
+  }
+
   for (const prefix of CONVERSATIONAL_PREFIXES) {
     if (unquotedLower.startsWith(prefix)) {
       return true;
     }
+  }
+
+  if (looksLikeCodeOrStackTrace(trimmed)) {
+    return true;
   }
 
   // 5. Known CLI command, PowerShell Verb-Noun cmdlet, executable path, or explicit CLI flags/operators
@@ -499,22 +952,56 @@ export function isAiIntent(
     /^[a-zA-Z]:[\\/]/.test(rawFirstToken) ||
     /\.(?:sh|py|ps1|bat|cmd|exe|pl|rb|js|ts)$/i.test(rawFirstToken);
 
-  const isKnownCommand = KNOWN_CLI_COMMANDS.has(firstWord) || isPowerShellCmdlet(rawFirstToken);
+  const isPowerShell = isPowerShellCmdlet(rawFirstToken);
+  const isKnownCommand = KNOWN_CLI_COMMANDS.has(firstWord) || isPowerShell;
   const hasCliFlags = /(?:^|\s)--?[a-zA-Z0-9][a-zA-Z0-9_-]*/.test(unquoted);
-  const hasShellOperators = /(?:\|\||&&|[|><;])/.test(unquoted);
+  // Ignore angle-bracketed URLs (`<https://...>`) and keyboard hints (`<Ctrl d>`) when checking shell redirections
+  const unquotedNoAngleMeta = unquoted
+    .replace(/<https?:\/\/[^>\s]+>/gi, '')
+    .replace(/<[A-Za-z]+(?:\s+[A-Za-z0-9+-]+)?>/g, '');
+  const hasShellOperators = /(?:\|\||&&|[|><;])/.test(unquotedNoAngleMeta);
 
   if (isKnownCommand || isPathOrExecutable || hasCliFlags || hasShellOperators) {
-    // Allow genuine questions about a known command (e.g. "git 怎么回退版本", "docker container keeps restarting", "curl how to send json")
-    if (QUESTION_ABOUT_CMD_REGEX.test(unquoted) && !hasShellOperators) {
-      // Exclude grep/find/awk/echo searching for error keywords like `grep 报错 app.log`
-      if (
-        (firstWord === 'grep' || firstWord === 'egrep' || firstWord === 'rg' || firstWord === 'find' || firstWord === 'echo' || firstWord === 'printf' || firstWord === 'git') &&
-        !/[?？]$/.test(unquoted) &&
-        !/(?:怎么|如何|怎样|为什么|为啥|啥意思|什么意思|用法|how to|how do|what is|why )/i.test(unquoted)
-      ) {
-        return false;
+    // Allow genuine questions or unquoted CJK instructions about a known command
+    if (!hasShellOperators) {
+      // Unquoted CJK prose after a known CLI binary (e.g. `kubectl 查看崩溃的 pod 日志`, `Ping 主機：`, `mysql在哪里？`)
+      if (hasUnquotedIntl && !isPathOrExecutable && !hasCliFlags) {
+        const hasCjkSentenceCue =
+          /(?:查看|查询|怎么|如何|怎样|为什么|为啥|啥意思|什么意思|请问|帮我|列出|统计|排查|定位|解决|一直|报错|失败|哪些|什么|哪里|[：？。，])/.test(
+            unquotedNoTemplates
+          );
+        if (hasCjkSentenceCue || !FILE_ARG_CLI_COMMANDS.has(firstWord)) {
+          return true;
+        }
       }
-      return true;
+
+      if (QUESTION_ABOUT_CMD_REGEX.test(unquoted)) {
+        if (
+          (firstWord === 'grep' || firstWord === 'egrep' || firstWord === 'rg' || firstWord === 'find' || firstWord === 'echo' || firstWord === 'printf' || firstWord === 'git') &&
+          !/[?？]$/.test(unquoted) &&
+          !/(?:怎么|如何|怎样|为什么|为啥|啥意思|什么意思|用法|how to|how do|what is|why )/i.test(unquoted)
+        ) {
+          return false;
+        }
+        return true;
+      }
+
+      if (!hasCliFlags && !isPathOrExecutable && !isPowerShell) {
+        // Question mark on known command outside quotes (`mysql status?`)
+        if (/[?？]$/.test(unquoted.trim())) {
+          return true;
+        }
+        // English prose or trouble phrases after a known command (`git commit the changes`, `tail the error logs`,
+        // `ssh connection timed out`, `clear arp cache on both switches`, `ip phones cannot register`, `Clear the screen:`)
+        if (hasEnglishProseAfterCommand(rawTokens, words, false)) {
+          return true;
+        }
+        // Conceptual topic phrases on subcommand/interpreter binaries (`git hooks`, `kubectl statefulsets`,
+        // `python comprehensions`, `go channels`, `nginx reload`, `ps memory usage`, `tar compress folder`)
+        if (isKnownBinaryTopicOrProse(firstWord, rawTokens, words, hasQuotes)) {
+          return true;
+        }
+      }
     }
     return false;
   }
@@ -525,21 +1012,40 @@ export function isAiIntent(
   }
 
   // 7. Unquoted CJK / non-ASCII script when the first word is NOT a CLI command/path
-  // (e.g. "查看内存使用情况", "帮我排查端口占用", "test中文提问")
   if (hasUnquotedIntl || (hasAnyIntl && !isKnownCommand && !isPathOrExecutable)) {
     return true;
   }
 
   // 8. English & Pinyin multi-word DevOps natural-language heuristic
-  const words = unquotedLower
-    .replace(/[.,!?;:]+$/g, '')
-    .split(/\s+/)
-    .filter(Boolean);
   if (words.length >= 2) {
     // Guard against obvious 1-edit CLI command typos (e.g. `gti status`, `dockre ps`)
     // so typos stay in the CLI lane instead of triggering a slow LLM query.
     if (isLikelyCommandTypo(words[0])) {
       return false;
+    }
+
+    // 8a. Title-case prose sentence (English, German, French, Norwegian, Swahili, etc.)
+    // e.g. "Encrypt an existing archive", "Setze eine Konfiguration", "Recursively delete file(s)"
+    const firstRaw = rawTokens[0] || '';
+    const firstNormalized = firstRaw.replace(/\[([a-zA-Z])\]/g, '$1');
+    if (
+      /^[A-Z][a-z]{2,}$/.test(firstNormalized) &&
+      !rawTokens.slice(1).some((tok) => /[/\\]/.test(tok) && !tok.includes('file(s)') && !tok.startsWith('<http'))
+    ) {
+      return true;
+    }
+
+    // 8a-2. Unambiguous troubleshooting / conceptual / strong prose words in unknown multi-word input
+    // (works even when tokens include interfaces like `gi0/12` or paths)
+    if (
+      words.some(
+        (w) =>
+          TROUBLE_PROSE_WORDS.has(w) ||
+          CONCEPT_TOPIC_WORDS.has(w) ||
+          STRONG_PROSE_WORDS.has(w)
+      )
+    ) {
+      return true;
     }
 
     const stopwords = new Set([
@@ -551,7 +1057,7 @@ export function isAiIntent(
     ]);
     const stopwordCount = words.filter((w) => stopwords.has(w)).length;
 
-    // 8a. Natural-language action verbs (for non-CLI verbs like `check`, `show`, `view`, `get`, `restart`, `delete`, etc.)
+    // 8b. Natural-language action verbs (for non-CLI verbs like `check`, `show`, `view`, `get`, `restart`, `delete`, etc.)
     const nlLeadVerbs = new Set([
       'check', 'show', 'display', 'view', 'get', 'see', 'look', 'search', 'locate', 'inspect',
       'analyze', 'analyse', 'monitor', 'debug', 'diagnose', 'troubleshoot', 'explain', 'describe',
@@ -560,25 +1066,38 @@ export function isAiIntent(
       'install', 'uninstall', 'setup', 'configure', 'config', 'enable', 'disable', 'start', 'stop',
       'restart', 'reload', 'update', 'upgrade', 'backup', 'restore', 'compare', 'compress', 'extract',
       'download', 'upload', 'scan', 'verify', 'optimize', 'write', 'generate', 'convert', 'need', 'want',
+      'reset',
     ]);
     if (nlLeadVerbs.has(words[0])) {
       return true;
     }
 
-    // 8b. System / DevOps topic + metric qualifier / digit / topic pair
-    // Handles concise English queries: "mem use", "memory use", "cpu load", "disk full", "open ports", "port 8080", "server slow", "nginx status"
-    const hasTopic = words.some((w) => SYSTEM_TOPICS.has(w));
-    const hasQualifier = words.some((w) => METRIC_QUALIFIERS.has(w));
+    // 8c. System / DevOps topic + distinct metric qualifier / digit / topic pair
+    // Require distinct indices for topic & qualifier so `<unknown-cli> info` (e.g. `bazel info`) stays CLI.
+    const topicIndices = words.reduce<number[]>((acc, w, idx) => {
+      if (SYSTEM_TOPICS.has(w)) acc.push(idx);
+      return acc;
+    }, []);
+    const qualifierIndices = words.reduce<number[]>((acc, w, idx) => {
+      if (METRIC_QUALIFIERS.has(w)) acc.push(idx);
+      return acc;
+    }, []);
+    const hasTopic = topicIndices.length > 0;
+    const hasQualifier = qualifierIndices.length > 0;
+    const hasDistinctTopicAndQualifier =
+      hasTopic &&
+      hasQualifier &&
+      topicIndices.some((ti) => qualifierIndices.some((qi) => qi !== ti));
     if (
       hasTopic &&
-      (hasQualifier ||
+      (hasDistinctTopicAndQualifier ||
         stopwordCount >= 1 ||
         words.every((w) => SYSTEM_TOPICS.has(w) || /^\d+$/.test(w)))
     ) {
       return true;
     }
 
-    // 8c. Chinese Pinyin natural-language queries (e.g. "zhe shi shenme", "cha kan nei cun", "chongqi nginx")
+    // 8d. Chinese Pinyin natural-language queries (e.g. "zhe shi shenme", "cha kan nei cun", "chongqi nginx")
     const pinyinCount = words.filter((w) => COMMON_PINYIN_WORDS.has(w)).length;
     if (
       pinyinCount >= 2 ||
@@ -587,18 +1106,19 @@ export function isAiIntent(
       return true;
     }
 
-    // 8d. English conversational sentences / questions / noun phrases with stopwords
-    // (e.g. "is nginx running", "my ip", "this error", "what happened", "too slow", "server is down")
+    // 8e. English / multilingual conversational sentences or 4+ plain alphabetic prose words
     const plainAlphaWords = words.every((w) => /^[a-z0-9'?.-]+$/.test(w) && !w.startsWith('-'));
     if (plainAlphaWords) {
-      if (stopwordCount >= 1 && (words.length >= 3 || stopwords.has(words[0]) || hasTopic || hasQualifier)) {
+      if (
+        (stopwordCount >= 1 && (words.length >= 3 || stopwords.has(words[0]) || hasTopic || hasQualifier)) ||
+        words.some((w) => STRONG_PROSE_WORDS.has(w) || TROUBLE_PROSE_WORDS.has(w))
+      ) {
         return true;
       }
-      // Question / complaint lead words (e.g. "why slow", "cannot ssh", "high load")
-      if (
-        METRIC_QUALIFIERS.has(words[0]) &&
-        (hasTopic || words.length >= 2)
-      ) {
+      if (METRIC_QUALIFIERS.has(words[0]) && (hasTopic || words.length >= 2)) {
+        return true;
+      }
+      if (words.length >= 4 && words.every((w) => /^[a-z']+$/.test(w))) {
         return true;
       }
     }
