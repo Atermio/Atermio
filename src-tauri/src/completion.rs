@@ -135,6 +135,7 @@ pub struct TabCompletionResult {
 }
 
 /// Base64 encoding helper for safe argument passing across processes
+#[cfg(target_os = "windows")]
 fn to_base64(bytes: &[u8]) -> String {
     const CHARSET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -345,6 +346,7 @@ fn get_path_completions(cwd: &Path, raw_token: &str) -> Vec<String> {
     results
 }
 
+#[cfg(target_os = "windows")]
 #[derive(Deserialize)]
 struct PsCompletionOutput {
     #[serde(rename = "ReplacementIndex")]

@@ -7,7 +7,9 @@
 //! and upgrades folder pickers to the modern Explorer folder selector (`FOS_PICKFOLDERS`).
 
 use std::path::Path;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
+#[cfg(target_os = "windows")]
+use tauri::Manager;
 
 /// Extracts the native owner window handle from the Tauri `main` window (Windows `HWND`, else 0).
 pub fn owner_hwnd_from_app(app: &AppHandle) -> isize {
@@ -27,6 +29,7 @@ pub fn owner_hwnd_from_app(app: &AppHandle) -> isize {
 
 /// Parses WinForms-style filter strings (`"Label (*.ext)|*.ext|All Files (*.*)|*.*"`)
 /// into `(label, pattern)` pairs, defaulting to `("All Files (*.*)", "*.*")` when empty.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn parse_filter_specs(filter: Option<&str>) -> Vec<(String, String)> {
     let mut specs = Vec::new();
     if let Some(raw) = filter {
@@ -49,6 +52,7 @@ pub(crate) fn parse_filter_specs(filter: Option<&str>) -> Vec<(String, String)> 
 
 /// Infers a clean default extension (without leading dot) from the first filter pattern or
 /// default file name, e.g. `"*.vv"` -> `Some("vv")`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn infer_default_extension(
     default_name: Option<&str>,
     specs: &[(String, String)],

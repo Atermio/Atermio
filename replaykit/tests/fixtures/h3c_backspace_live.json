@@ -71,7 +71,7 @@
     {
       "t": 304,
       "dir": "rx",
-      "text": "\r\u0000\r\u0000               \r\u0000vlan 6 to 7\r\u0000\r\n#\r\u0000\r\nvlan 8\r\u0000\r\n description RD_Remote_Desktop\r\u0000\r\n#\r\u0000\r\nvlan 9\r\u0000\r\n description RD_5G_CAN_CONNECT_INTERNET\r\u0000\r\n#\r\u0000\r\nvlan 10\r\u0000\r\n description RD_4G_Server\r\u0000\r\n#\r\u0000\r\nvlan 11\r\u0000\r\n#\r\u0000\r\nvlan 20\r\u0000\r\n#\r\u0000\r\nvlan 38\r\u0000\r\n description wifi-kingsignal-guest-qr\r\u0000\r\n#\r\u0000\r\nvlan 104\r\u0000\r\n#\r\u0000\r\nvlan 133\r\u0000\r\n#\r\u0000\r\nvlan 232\r\u0000\r\n---- More ----"
+      "text": "\r\u0000\r\u0000               \r\u0000vlan 6 to 7\r\u0000\r\n#\r\u0000\r\nvlan 8\r\u0000\r\n description RD_Remote_Desktop\r\u0000\r\n#\r\u0000\r\nvlan 9\r\u0000\r\n description RD_5G_CAN_CONNECT_INTERNET\r\u0000\r\n#\r\u0000\r\nvlan 10\r\u0000\r\n description RD_4G_Server\r\u0000\r\n#\r\u0000\r\nvlan 11\r\u0000\r\n#\r\u0000\r\nvlan 20\r\u0000\r\n#\r\u0000\r\nvlan 38\r\u0000\r\n description wifi-enterprise-guest-qr\r\u0000\r\n#\r\u0000\r\nvlan 104\r\u0000\r\n#\r\u0000\r\nvlan 133\r\u0000\r\n#\r\u0000\r\nvlan 232\r\u0000\r\n---- More ----"
     },
     {
       "t": 1949,

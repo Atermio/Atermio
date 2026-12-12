@@ -3279,6 +3279,7 @@ fn extract_root_domain(host: &str) -> String {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn format_colon_hex(raw: &str) -> String {
     let clean: String = raw
         .chars()
@@ -3506,63 +3507,67 @@ try {
     #[cfg(not(target_os = "windows"))]
     {
         let host_clone = host.clone();
-        let output = tokio::task::spawn_blocking(move || {
-            use std::io::Write;
-            use std::process::{Command, Stdio};
+        let output = tokio::time::timeout(
+            std::time::Duration::from_millis(timeout_clamped),
+            tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                use std::process::{Command, Stdio};
 
-            let mut s_client = Command::new("openssl")
-                .args([
-                    "s_client",
-                    "-servername",
-                    &host_clone,
-                    "-connect",
-                    &format!("{}:{}", host_clone, port),
-                    "-showcerts",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            if let Some(mut stdin) = s_client.stdin.take() {
-                let _ = stdin.write_all(b"Q\n");
-            }
-            let out = s_client.wait_with_output()?;
-            let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
-            let pem_start = stdout_str.find("-----BEGIN CERTIFICATE-----");
-            let pem_end = stdout_str.find("-----END CERTIFICATE-----");
-            let pem = match (pem_start, pem_end) {
-                (Some(s), Some(e)) if e > s => stdout_str[s..e + "-----END CERTIFICATE-----".len()].to_string(),
-                _ => return Ok((stdout_str, String::new(), String::from_utf8_lossy(&out.stderr).to_string())),
-            };
+                let mut s_client = Command::new("openssl")
+                    .args([
+                        "s_client",
+                        "-servername",
+                        &host_clone,
+                        "-connect",
+                        &format!("{}:{}", host_clone, port),
+                        "-showcerts",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                if let Some(mut stdin) = s_client.stdin.take() {
+                    let _ = stdin.write_all(b"Q\n");
+                }
+                let out = s_client.wait_with_output()?;
+                let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
+                let pem_start = stdout_str.find("-----BEGIN CERTIFICATE-----");
+                let pem_end = stdout_str.find("-----END CERTIFICATE-----");
+                let pem = match (pem_start, pem_end) {
+                    (Some(s), Some(e)) if e > s => stdout_str[s..e + "-----END CERTIFICATE-----".len()].to_string(),
+                    _ => return Ok((stdout_str, String::new(), String::from_utf8_lossy(&out.stderr).to_string())),
+                };
 
-            let mut x509 = Command::new("openssl")
-                .args([
-                    "x509",
-                    "-noout",
-                    "-subject",
-                    "-issuer",
-                    "-dates",
-                    "-serial",
-                    "-fingerprint",
-                    "-sha256",
-                    "-ext",
-                    "subjectAltName",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            if let Some(mut stdin) = x509.stdin.take() {
-                let _ = stdin.write_all(pem.as_bytes());
-            }
-            let x509_out = x509.wait_with_output()?;
-            Ok::<_, std::io::Error>((
-                stdout_str,
-                String::from_utf8_lossy(&x509_out.stdout).to_string(),
-                String::from_utf8_lossy(&out.stderr).to_string(),
-            ))
-        })
+                let mut x509 = Command::new("openssl")
+                    .args([
+                        "x509",
+                        "-noout",
+                        "-subject",
+                        "-issuer",
+                        "-dates",
+                        "-serial",
+                        "-fingerprint",
+                        "-sha256",
+                        "-ext",
+                        "subjectAltName",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                if let Some(mut stdin) = x509.stdin.take() {
+                    let _ = stdin.write_all(pem.as_bytes());
+                }
+                let x509_out = x509.wait_with_output()?;
+                Ok::<_, std::io::Error>((
+                    stdout_str,
+                    String::from_utf8_lossy(&x509_out.stdout).to_string(),
+                    String::from_utf8_lossy(&out.stderr).to_string(),
+                ))
+            }),
+        )
         .await
+        .map_err(|_| format!("SSL inspection timed out after {}ms", timeout_clamped))?
         .map_err(|e| format!("SSL inspection task failed: {}", e))?
         .map_err(|e| format!("Failed invoking openssl: {}", e))?;
 

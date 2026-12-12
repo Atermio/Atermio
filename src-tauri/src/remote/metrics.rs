@@ -43,6 +43,7 @@ pub struct SystemMetrics {
     pub welcome_banner: Option<String>,
 }
 
+#[cfg(target_os = "windows")]
 #[derive(Clone)]
 struct HostTrackedStats {
     last_rx_bytes: u64,
@@ -56,6 +57,7 @@ struct HostTrackedStats {
     last_time: Instant,
 }
 
+#[cfg(target_os = "windows")]
 static STATS_TRACKER: Mutex<Option<HashMap<String, HostTrackedStats>>> = Mutex::new(None);
 
 pub fn format_network_speed(bytes_per_sec: f32) -> String {
@@ -936,7 +938,7 @@ pub fn get_local_primary_ip() -> String {
     if let Ok(hostname) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
         use std::net::ToSocketAddrs;
         if let Ok(mut addrs) = (hostname.as_str(), 0).to_socket_addrs() {
-            if let Some(addr) = addrs.find(|a| !a.ip().is_loopback() && !a.ip().is_unspecified()) {
+            if let Some(addr) = addrs.find(|a| a.is_ipv4() && !a.ip().is_loopback() && !a.ip().is_unspecified()) {
                 return addr.ip().to_string();
             }
         }
