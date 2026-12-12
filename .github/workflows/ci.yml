@@ -3,8 +3,26 @@ name: AITerminal CI
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
   pull_request:
     branches: [main, master]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: 'Also run macOS Rust & Shell checks [10x quota on private repos]'
+        type: boolean
+        default: false
+      include_windows:
+        description: 'Also run Windows Rust & Shell checks [2x quota on private repos]'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,6 +32,8 @@ jobs:
   frontend:
     name: Frontend (Lint, Build, Vitest)
     runs-on: ubuntu-latest
+    outputs:
+      os_matrix: ${{ steps.set_matrix.outputs.os_matrix }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -23,6 +43,15 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - name: Compute OS test matrix (Linux-only on routine push to save private quota)
+        id: set_matrix
+        shell: bash
+        run: |
+          OS_LIST='["ubuntu-latest"'
+          if [ "${{ inputs.include_macos }}" = "true" ]; then OS_LIST="${OS_LIST},\"macos-latest\""; fi
+          if [ "${{ inputs.include_windows }}" = "true" ]; then OS_LIST="${OS_LIST},\"windows-latest\""; fi
+          OS_LIST="${OS_LIST}]"
+          echo "os_matrix=${OS_LIST}" >> "$GITHUB_OUTPUT"
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: GATE-06 ESLint
@@ -44,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.frontend.outputs.os_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -74,10 +103,11 @@ jobs:
 
   shell-matrix:
     name: Multi-Shell Live Integration Matrix (${{ matrix.os }})
+    needs: frontend
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.frontend.outputs.os_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

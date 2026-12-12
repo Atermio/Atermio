@@ -1,128 +1,278 @@
-# ⚡ AITerminal - 现代化 AI 智能运维终端
+<div align="center">
 
-<p align="center">
-  <b>融合底层原生 Shell 极速体验与自主 Agent 规划复盘的新一代运维终端</b>
+<img src="./public/icon.png" alt="AITerminal Logo" width="112" height="112" />
+
+# AITerminal
+
+### Beyond AI Sidebars — The AI-Native Operations Terminal
+
+**Smart Block Stream · 26 Smart Tables · &lt;2ms Smart Completion · Bidirectional MCP · 10 Native Protocols**
+
+<p><strong>English</strong> &nbsp;|&nbsp; <a href="./README.zh-CN.md">简体中文</a></p>
+
+<p><a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" alt="MIT License" height="24" /></a>&nbsp;<img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" height="24" />&nbsp;<img src="https://img.shields.io/badge/Rust-2024-EA4335?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024" height="24" />&nbsp;<img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=0c1220" alt="React 19" height="24" />&nbsp;<img src="https://img.shields.io/badge/TypeScript-6-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 6" height="24" />&nbsp;<img src="https://img.shields.io/badge/MCP-Server%20%2B%20Client-8b5cf6?style=flat-square" alt="Bidirectional MCP" height="24" />&nbsp;<img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat-square" alt="Cross Platform" height="24" /></p>
+
+<p>
+  <a href="#-why-aiterminal">Why AITerminal</a> •
+  <a href="#-26-built-in-smart-interactive-tables">Smart Tables</a> •
+  <a href="#-zero-latency-smart-completion--bidirectional-mcp">Completion &amp; MCP</a> •
+  <a href="#-ai-in-the-loop-execution--safety-guard">AI &amp; Safety</a> •
+  <a href="#-three-handcrafted-themes">Themes</a> •
+  <a href="#-full-feature-matrix">Features</a> •
+  <a href="#-quick-start">Quick Start</a> •
+  <a href="./docs/index.html">Official Website</a>
 </p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Tauri-v2.0-blue?logo=tauri" alt="Tauri">
-  <img src="https://img.shields.io/badge/React-18-61dafb?logo=react" alt="React">
-  <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust" alt="Rust">
-  <img src="https://img.shields.io/badge/TailwindCSS-v3-38bdf8?logo=tailwind-css" alt="Tailwind">
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="License">
-</p>
+<br />
+
+<img src="./docs/media/aiterminal-promo.gif" alt="AITerminal 9-Scene Product Showcase" width="100%" />
+
+> 🎬 **Interactive 60fps Web Film & Official Site**: Open [`docs/media/promo.html`](./docs/media/promo.html) for the 9-chapter 60fps interactive bilingual showcase, or open [`docs/index.html`](./docs/index.html) to explore the official interactive product website.
+
+</div>
 
 ---
 
-## 🌟 核心亮点
+## ✨ Why AITerminal?
 
-* **对标阿里云 Workbench 体验**：深色海军蓝终端风格，彻底告别字符终端的简陋，将**执行审批卡片**、**5 列运维指标诊断表格**与**排查建议**优美地嵌入终端流中。
-* **双模式无缝切换 (Ctrl+Shift+I)**：
-  * **Shell 模式**：完全关闭 AI 拦截，所有命令 100% 直连底层 Shell，纯原生输出；
-  * **Agent 模式**：激活意图推理，支持自然语言运维、智能参数补全与自动多步排障。
-* **原生环境驱动 Tab 补全引擎 (Native Tab Completion)**：
-  * **PowerShell 真实引擎直连**：Windows 本地会话调用底层真实 PowerShell `CommandCompletion::CompleteInput`，100% 动态精准解析系统级 Cmdlet、别名、函数与细粒度参数（如 `-Path`, `-Filter`, `-Recurse`），绝无任何人工编造的死规则；
-  * **SSH 真实配置感知**：自动解析真实 `~/.ssh/known_hosts` 与 `~/.ssh/config`，支持 `ssh <Tab>`、`ssh root@<Tab>` 快速补全已知主机与 IP；
-  * **Linux / Readline 原生体验**：按一次 Tab 无歧义或公共前缀自动补全，有歧义则不打扰；连按两次（双击 Tab）直接在终端输出区以原生整齐对齐网格列出所有可用补全；
-  * **环境智能自动适配**：基于会话类型自动精准匹配补全交互规范（本地 PowerShell 轮换 vs 远程 Linux/网络设备双击列出），无需任何冗余手动切换开关。
-* **原生命令零干扰直出**：常规命令（`dir`、`ls`、`ping`、`git` 等）不加任何方框包裹，直接以文本流呈现；绝不出现多余的 AI 规划提示或复盘干扰。
-* **进程树强杀防卡死机制**：运行中遇到耗时过长或死循环命令，支持点击 **`[✕ 取消执行]`** 或按下 <kbd>Ctrl+C</kbd>，底层通过 `taskkill /F /T` 强行终止整棵子进程树，秒级恢复光标。
-* **三态互斥安全审批架构**：
-  * **一体化胶囊控制**：底部工具栏集成 `审批: [手动] [安全免审批] [全免审批]`，直观互斥，点击即切；
-  * **安全免审批（开）**：只读与安全命令（Safe）自动执行；任何涉及文件删除、修改、进程终止或高危模式（如 `rm`, `Remove-Item`, `kill` 等）自动暂停并保留审批界面等待人工授权；
-  * **全免审批（开）**：除极度危险（Critical）外全自动连续流转执行；
-  * **历史任务时序隔离**：提出新问题后，早前未执行的历史推荐命令自动封存，绝不在后续开启免审批时发生跨轮次串扰自动执行。
-* **企业级会话资产与分组管理器 (Session & Group Manager)**：
-  * **会话多层分组树**：支持创建自定义分组（如 Linux 服务器、核心交换机、串口设备等），支持分组折叠、重命名与一键管理；
-  * **认证账号与凭据持久化**：全面支持记住密码、SSH 私钥路径（id_rsa）、8-N-1 串口规范持久化存储，无需每次重复输入；
-  * **会话双击秒级直连**：保存的会话支持双击/单击在新标签页中秒级建立连接，并支持在线编辑与属性调整。
-* **多协议远程控制引擎 (SSH / Telnet / Serial)**：
-  * **Serial 串口控制台**：底层调用 Rust `serialport` 原生驱动，自动扫描宿主机可用物理/虚拟 COM 端口，支持 9600/115200 等波特率直连网络设备与嵌入式单板；
-  * **Telnet 网络会话**：内置 Rust TCP + Telnet IAC 协商状态机，支持传统交换机与工控设备自动化登录与命令下发；
-  * **SSH 远程会话**：集成 OpenSSH 远程执行协议栈，支持免密与公私钥远程运维调度。
-* **高保真语法与空格对齐引擎**：
-  * 完美保留 PowerShell `dir` 和 Linux `ls` 列间所有原生空格与对齐格式，杜绝空格坍塌与文字粘连；
-  * 依据文件属性智能配色（可执行文件翡翠绿、代码天青蓝、配置琥珀黄、压缩包珊瑚粉等）。
-* **全卡片文本自由选取与专属右键菜单**：
-  * 诊断结论、指标表格、建议要点与命令均支持鼠标拖拽划词复制；
-  * 内置终端专属右键上下文菜单（复制、粘贴、清屏、AI排障所选文本）。
-* **广泛的大模型兼容性**：支持接入 DeepSeek (V3/R1)、Qwen (通义千问)、OpenAI (GPT-4o)、Claude 等任何兼容 OpenAI 接口协议的模型。
+Most modern SSH clients bolt an AI chat box onto the sidebar as a detached "copilot" — leaving you to copy-paste commands back and forth, squint at misaligned CLI walls of text, and pray you didn't leak production secrets to an external LLM.
+
+**AITerminal reimagines the terminal from the inside out.** Built on a lightweight **Tauri v2 + Rust** native PTY engine, AITerminal weaves AI directly into the primary command stream (**Smart Block Stream**), turns raw DevOps & NetOps output into **26 Smart Interactive Tables**, ships **`<2ms` 5-source Smart Completion & Auto-Correction**, and connects your live servers with any AI IDE via **Bidirectional MCP** — all 100% local-first and **MIT open source**.
+
+| Capability | Traditional SSH Client + AI Sidebar | **AITerminal (AI-Native Terminal)** |
+| :--- | :--- | :--- |
+| **Input & Routing** | Ask sidebar → copy command → paste to terminal → copy error back | **Single prompt auto-routes CLI vs Natural Language** with live `CLI / ✨ AI` badge and instant `Alt+Enter` override |
+| **Output Visualization** | Walls of wrapped plain text that are painful to scan or export | **26 Smart Interactive Tables** with alert bars, health pills, live filter, size-aware sorting, CSV/Markdown copy & row actions |
+| **Smart Completion** | Basic remote Tab only; slow or nonexistent across hosts & switches | **`<2ms` 5-source Ghost Autocomplete** (Host/Shared History, Snippets, TLDR/Cheat Packs, Templates) + **`thefuck`-style Auto-Fix** |
+| **MCP Ecosystem** | Isolated app; external AI IDEs cannot see or touch live SSH/Switches | **Bidirectional MCP**: Built-in **Security-Gated MCP Server (10 tools)** for Cursor/Claude/Cline + **Outbound `stdio`/HTTP MCP Client Pool** |
+| **Production Safety** | Raw logs sent verbatim; accidental paste can break prod | **Local Privacy Masker** redacts keys/tokens/passwords/IPs before LLM calls + **3-tier Risk Guard** pauses `CRITICAL` commands |
+| **Network Switches & Ops** | Linux-only; juggling 5+ apps for SFTP, RDP/VNC, serial, bastions & 2FA | **Native Switch Engine** (H3C/Huawei/Cisco/Ruijie) + **10 protocols** + synchronized SFTP + embedded RDP/VNC/SPICE + built-in X11 + 2FA |
 
 ---
 
-## 📸 功能特性一览
+## 📊 26 Built-in Smart Interactive Tables
 
-| 模块 | 特性描述 |
+Stop grepping through cramped monospace columns. In Smart Block Stream mode, AITerminal automatically parses **26 high-frequency DevOps, Cloud-Native, Database, and Network Switch commands** into rich, interactive visual table cards — and remembers your Card vs Raw preference per command type:
+
+- **Inline Alert Bars & Health Pills**: Instantly spot high-utilization disks (`89%` amber/red bars), `Exited (137)` containers, failed systemd units, or down switch ports.
+- **Filter, Search & Size-Aware Sorting**: Toggle **All / Alerts**, search any row live, click any header to sort intelligently (`1.0T > 500G > 268M`), or click any cell to copy its cleaned value.
+- **One-Click Row Operational Actions**: Launch contextual follow-up actions directly from each row — `Top Space` (`du`), `Logs`, `Shell`, `Inspect`, `Restart Service`, `Show Interface`, and more.
+- **Context-Aware AI Diagnosis & Export**: Click **`✨ AI Inspect Disk`** / **`✨ AI Diagnose Issues`** right in the header to investigate anomalies immediately, copy as **Markdown** / **CSV**, or toggle **`>_ Raw Text`** anytime.
+
+<div align="center">
+  <img src="./docs/media/en/smart-table.png" alt="AITerminal Smart Interactive Tables (English UI)" width="100%" />
+</div>
+
+<details>
+<summary><strong>View all 26 supported Smart Interactive Table parsers</strong></summary>
+
+| Domain | Supported Commands & Parsers |
 | :--- | :--- |
-| **原生 Tab 补全** | 系统底层引擎直连（PowerShell / SSH / Compgen），智能自动感知环境（Linux 风格双击 Tab 列阵与 PowerShell 轮换）。 |
-| **执行审批卡片** | 展示 AI 规划命令、参数解析、风险等级（Safe / Warning / Critical）以及风险提示。支持【立即执行 ↵】、【修改】与【复制】。 |
-| **命令输出流** | 纯原生文本流直出，保留原生每列对齐格式，配备【正在执行中...】状态与【取消执行】防卡死按钮。 |
-| **诊断结论与建议** | 5 列数据指标表格（指标项、基准范围、当前实测值、状态评估、运维建议），目标达成指示 `(✓ 目标已达成)` 或 `(● 发现异常 / 排查中)`。 |
-| **底部超薄状态栏** | 28px 高度，集成快捷键提示、清屏、三态互斥审批胶囊（手动/安全免审批/全免审批）、AI 复盘与就绪状态，杜绝任何换行拥挤。 |
+| **Linux & Windows System (10)** | `df -h` (Disk Space) · `free -h` (Memory) · `ps aux` / `ps -ef` (Processes) · `ss` / `netstat` (Sockets) · `systemctl list-units` / `--failed` · `ip addr` · `lsblk` · `mount` · Windows Services · Windows Processes |
+| **Docker & Kubernetes (8)** | `docker ps` · `docker images` · `docker stats` · `docker network ls` · `docker volume ls` · `kubectl get` · `kubectl top` · `helm list` |
+| **Network Switches / NetOps (7)** | `display/show interface brief` · `vlan brief` · `mac-address` · `arp` · `ip routing-table` · `lldp neighbors` · `bgp/ospf neighbors` |
+| **Databases (1)** | SQL ASCII Result Tables (`mysql`, `psql`, `sqlite3`, `clickhouse`) |
+
+</details>
 
 ---
 
-## ⌨️ 常用快捷键
+## ⚡ Zero-Latency Smart Completion & Bidirectional MCP
 
-| 快捷键 | 功能 |
+### 1. `<2ms` 5-Source Smart Completion & `thefuck`-Style Auto-Correction *(Zero LLM Tokens)*
+- **5-Source Inline Ghost-Text (`→` to accept) & Fuzzy Dropdown**: Predicts commands in `<2ms` locally by blending **Per-Host History**, **Cross-Host Shared Linux/Switch History**, **Saved Snippets**, **Online/Local Command Packs (TLDR & Cheat.sh presets + custom URL/file import)**, and **Built-in DevOps/NetOps Templates** — with highlighted fuzzy token-prefix matches.
+- **Inline Typo Detection & One-Click Error Auto-Correction**: Catches CLI typos inline as you type, and automatically suggests risk-classified 1-click fixes on non-zero exit codes or switch syntax errors (never silently executes destructive commands).
+- **Native Shell `Tab` & Switch `?` Live Tree**: Combines native remote/local PTY `Tab` path completion with real-time H3C / Huawei / Cisco `?` command-tree probing and smart trailing-space insertion.
+
+### 2. Bidirectional MCP Ecosystem (`Model Context Protocol` · JSON-RPC 2.0)
+AITerminal is both an **MCP Client** AND a **Security-Gated MCP Server**, turning your live SSH servers, network switches, and bastions into a programmable, audited AI workspace:
+
+| Direction | Architecture | Capabilities |
+| :--- | :--- | :--- |
+| **📥 Inbound MCP Server** *(Built-in)* | Local HTTP / SSE server with Bearer token & approval gating | Exposes **10 audited tools** to **Claude Desktop, Cursor, Windsurf, Cline, Antigravity**, or any MCP client: `list_terminal_sessions`, `read_terminal_context`, `execute_session_command`, `get_terminal_state`, `start_interactive_command`, `write_session_stdin`, `interrupt_session`, `probe_switch_cli_help`, `search_ops_knowledge_base`, `read_ops_knowledge_doc` |
+| **📤 Outbound MCP Client** *(Built-in)* | Persistent pooled **`stdio`** (`npx`/`uvx`/binaries) + **Streamable HTTP / SSE** client | Lets AITerminal's own AI Agent discover and invoke external MCP tools (databases, GitHub/GitLab, Jira/Linear, cloud APIs, custom scripts) seamlessly during terminal diagnosis |
+
+---
+
+## 🤖 AI-in-the-Loop Execution & Safety Guard
+
+### 1. Natural Language Direct to Shell · Structured 5-Column Review · Live SFTP Sync
+
+Type plain English or Chinese directly at the prompt. AITerminal activates relevant operational **Skills**, runs local **Privacy Masking (`privacy_masker`)**, auto-executes read-only safe commands, and outputs a **5-column Diagnostic Findings & Suggestions** card — while the synchronized **SFTP File Manager** tracks your terminal `cd` path automatically and the bottom **Telemetry Bar** streams live CPU, RAM, Disk, and Network throughput.
+
+<div align="center">
+  <img src="./docs/media/en/ai-execution.png" alt="AITerminal AI Execution, Live Intent Badge & SFTP Sync (English UI)" width="100%" />
+</div>
+
+### 2. Human-in-the-Loop High-Risk Command Interception (`Critical Risk` Guard)
+
+Whenever an AI plan includes destructive operations (`rm -rf`, `find ... -delete`), live service restarts (`systemctl restart nginx`), or firewall/network changes, `risk_guard` automatically flags the card as **`Critical Risk` / `Manual approval required (Unsafe)`** and halts execution. Engineers explicitly review the risk explanation and choose **Run Now (`Enter`)**, **Modify (`Ctrl+E`)**, or **Reject (`Esc`)**.
+
+<div align="center">
+  <img src="./docs/media/en/ai-risk-approval.png" alt="AITerminal High-Risk Command Interception Card (English UI)" width="100%" />
+</div>
+
+---
+
+## 🎨 Three Handcrafted Themes
+
+Hot-switch themes anytime from the top `View (V)` menu — all screenshots below are real English-UI captures of the compiled desktop app showing the multi-group color-coded session tree, Smart Block Stream, and live host telemetry bar:
+
+### 🌌 Midnight Navy *(Default)*
+> Deep obsidian-navy canvas accented with electric sky & indigo highlights — engineered for low eye strain during late-night incident response.
+
+<div align="center">
+  <img src="./docs/media/en/theme-midnight.png" alt="AITerminal Midnight Navy Theme (English UI)" width="100%" />
+</div>
+
+### 🌑 Standard Dark
+> Clean neutral zinc charcoal dark theme tailored for distraction-free focus and harmony with modern IDEs.
+
+<div align="center">
+  <img src="./docs/media/en/theme-dark.png" alt="AITerminal Standard Dark Theme (English UI)" width="100%" />
+</div>
+
+### ☀️ Standard Light
+> Crisp high-contrast daylight theme designed for bright offices, projectors, and technical presentations.
+
+<div align="center">
+  <img src="./docs/media/en/theme-light.png" alt="AITerminal Standard Light Theme (English UI)" width="100%" />
+</div>
+
+---
+
+## 🚀 Full Feature Matrix
+
+### 🧠 AI-Native Terminal Engine
+- **Tri-Mode Terminal Seamless Switching**: Toggle instantly between **Agent Mode (Smart Block Stream)**, **Modern Terminal**, and **Native Terminal (xterm.js WebGL/Canvas)**. Interactive full-screen tools (`vim`, `htop`, `tmux`, `less`) automatically hand off to the native PTY canvas and return seamlessly on exit.
+- **Fast Local Intent Classifier**: Zero-latency local heuristic classifier tuned for Linux, Huawei VRP, H3C Comware, Cisco IOS, abbreviated commands, AT/SCPI, and English/Chinese natural language — override anytime via `Alt+Enter`.
+- **Multi-Step Agent Loop & 5-Column Review**: Configurable multi-step diagnosis loop, 3 approval levels (**Manual / Auto Safe / Auto All**), and adjustable context depth (**Compact 6K / Standard 14K / Enhanced 32K / Deep 80K / Custom**).
+- **Skills, Local Knowledge Base (KB) & Bidirectional MCP**: Attach local runbooks/docs/CHM manuals for RAG retrieval, trigger specialized Ops Skills, and integrate bidirectionally via MCP Server & Client.
+- **Local Privacy Masker**: Masks API keys, passwords, Bearer tokens, private keys, and sensitive private IPs locally before any prompt leaves your machine.
+
+### 🌐 10 Native Protocols (Rust Backend)
+| Protocol Stack | Capabilities |
 | :--- | :--- |
-| <kbd>Tab</kbd> | **智能命令/路径/SSH主机补全与候选项轮转** |
-| <kbd>Enter</kbd> | 执行命令 / 确认当前待审批卡片 |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>I</kbd> | 切换 **Shell 原生终端** / **Agent 智能终端** 模式 |
-| <kbd>Ctrl</kbd> + <kbd>C</kbd> | **强行终止当前正在执行的命令** / 取消当前输入 |
-| <kbd>Ctrl</kbd> + <kbd>L</kbd> | 清空终端屏幕历史 |
-| <kbd>Ctrl</kbd> + <kbd>E</kbd> | 将卡片中的命令快速填入命令行进行手动编辑修改 |
-| <kbd>↑</kbd> / <kbd>↓</kbd> | 翻阅历史执行命令 |
-| **鼠标右键** | 唤起终端专属上下文菜单 |
+| **SSH / Jump / Proxy** | Password, managed SSH keys, keyboard-interactive **2FA/TOTP auto-fill**, multi-hop **ProxyJump** with independent jump auth, **SOCKS5 & HTTP proxies**, post-connect remote commands, TOFU host-key policy |
+| **SFTP / Legacy SCP / FTP** | Sidebar & fullscreen dual views, **auto-follow terminal `cd`**, drag-and-drop transfer queue, built-in syntax-highlighted code editor, **automatic Legacy SCP fallback** for legacy devices, native FTP |
+| **Embedded RDP / VNC / SPICE** | Connect to Windows **RDP**, Linux **VNC** (UTF-8 bidirectional clipboard), and Proxmox/QEMU **SPICE** directly inside tabs with zero external viewers |
+| **Telnet / Serial / Bluetooth SPP** | Legacy network Telnet plus physical USB-TTL and **Bluetooth SPP serial ports** with friendly device descriptions and full serial parameters |
+| **Built-in X11 Server** | Native zero-dependency X11 Forwarding built right into the app — run remote Linux GUI apps without Xming or VcXsrv |
+
+### 🔌 Network Switches & Enterprise Bastions
+- **Native Switch CLI Engine**: Purpose-built for **H3C Comware, Huawei VRP, Cisco IOS, and Ruijie** — real-time `?` help probing, automatic `--More--` pagination, smart Tab spacing, 80-column wrapped command echo deduplication, and `replaykit` regression verification.
+- **Bastion Integration**: **JumpServer** API asset discovery & 1-click ephemeral token launch (SSH/RDP/Telnet/SFTP), **DAS-Security (`[GateShell]`)** menu compatibility, and OS URL protocol handler takeover.
+
+### 🔐 Security Vault, Cloud Sync & Power Productivity
+- **2FA / TOTP Authenticator Vault**: QR code import, live 6-digit OTP generation, and one-click binding to SSH/bastion sessions.
+- **Per-Session Audit Logs & Screen Recording**: Strictly isolated session logs with explicit `[AI PROMPT]` / `[AI PLAN]` / `[AI REVIEW]` prefixes, privacy toggle, and full session recording/replay.
+- **Multi-Level Session Groups & Importer**: Nested draggable groups, instant global search, and multi-source migration from **Xshell, MobaXterm, SecureCRT, FinalShell, and OpenSSH Config**.
+- **6-Backend Cloud Auto-Sync**: Encrypted synchronization across **WebDAV, Amazon S3, Aliyun OSS, Tencent COS, GitHub, and Gitee** with isolated per-provider configs and automatic scheduled sync.
+- **Pro Desktop Ergonomics**: Quad split panes with multi-session broadcast input, built-in **`Ctrl+F` search**, pinned **`Alt+1~9` snippet toolbar**, live MobaXterm-style host telemetry bar, bilingual **English / Simplified Chinese** UI + AI prompts, and real **GitHub/Gitee release updater**.
 
 ---
 
-## 🚀 快速上手与本地开发
+## ⌨️ Keyboard Shortcuts
 
-### 1. 环境准备
-- [Node.js](https://nodejs.org/) (>= 18.x) 与 [pnpm](https://pnpm.io/)
-- [Rust](https://www.rust-lang.org/) (建议最新稳定版，支持 2024 edition)
-- Windows: 安装 Visual Studio C++ 生成工具
+| Shortcut | Action |
+| :--- | :--- |
+| `Enter` | Smart execute (auto-routes CLI command vs AI natural-language prompt) |
+| `Alt + Enter` | Override route instantly (toggle CLI ↔ AI for current input) |
+| `→` | Accept `<2ms` inline ghost-text autocomplete suggestion |
+| `Tab` | Trigger native shell, file path, or switch keyword completion |
+| `Ctrl + F` | Open built-in terminal search bar with live match highlighting |
+| `Ctrl + C` | Copy selected text; send `SIGINT` interrupt when nothing is selected |
+| `Ctrl + V` | Smart paste into terminal |
+| `Ctrl + L` | Clear current terminal block stream |
+| `Ctrl + E` | Edit pending AI-suggested command before approval |
+| `Alt + 1 ~ 9` | Execute pinned quick snippet #1–#9 immediately |
+| `Alt + Shift + 1 ~ 9` | Insert pinned quick snippet #1–#9 into input without executing |
+| `↑` / `↓` | Navigate per-host isolated command history |
 
-### 2. 安装依赖
+---
+
+## 🛠️ Quick Start
+
+### Option 1: Download Prebuilt Binaries *(Recommended)*
+Grab the latest installer from **Releases** for **Windows** (`.exe` / `.msi`), **macOS** (`.dmg`), or **Linux** (`.AppImage` / `.deb`).
+
+### Option 2: Build from Source
+
+**Prerequisites:** Node.js `>= 20`, Rust `2024` Edition toolchain (`rustup` + `cargo`), and Tauri v2 platform dependencies (WebView2 + MSVC on Windows, Xcode CLT on macOS, WebKitGTK 4.1 on Linux).
+
 ```bash
-pnpm install
+# 1. Clone repository
+git clone https://gitee.com/xiaoxiaofengye/aiterminal.git
+cd aiterminal
+
+# 2. Install frontend dependencies
+npm install
+
+# 3. Run desktop app in dev mode (Vite HMR + Rust backend)
+npm run tauri dev
 ```
 
-### 3. 启动开发模式
+**Verification & Release Build:**
 ```bash
-pnpm tauri dev
+npm run build                                        # TypeScript check + Vite production bundle
+npm run lint && npm test                             # Zero-warning ESLint + Vitest suite
+cargo check --manifest-path src-tauri/Cargo.toml     # Rust backend type check
+cargo test --manifest-path src-tauri/Cargo.toml --lib
+npm run tauri build                                  # Package native desktop installer
 ```
 
-### 4. 生产版本打包
-```bash
-pnpm tauri build --no-bundle
+---
+
+## 🔌 Supported AI Providers
+
+Configure any cloud or local model in **`Settings (O) → AI Configuration`** (all keys stay encrypted locally):
+
+| Provider | Example Models | Highlights |
+| :--- | :--- | :--- |
+| **DeepSeek** | `deepseek-chat` / `deepseek-reasoner` | High accuracy, low latency, exceptional cost efficiency |
+| **OpenAI** | `gpt-4.1` / `gpt-4o` / `o3-mini` | Flagship general & systems reasoning |
+| **Anthropic Claude** | `claude-sonnet-4` / `claude-3-7-sonnet` | Deep troubleshooting & script generation |
+| **Google Gemini** | `gemini-2.5-pro` / `gemini-2.5-flash` | Massive context windows for long log audits |
+| **Alibaba Qwen** | `qwen-plus` / `qwen-max` / `qwen-coder` | Strong bilingual DevOps & NetOps fluency |
+| **Local LLMs (Ollama / vLLM / LM Studio)** | `qwen2.5-coder` / `deepseek-r1` | **100% air-gapped offline privacy** — zero data leaves your network |
+| **Any OpenAI-Compatible API** | Custom Base URL + Model | Works with OneAPI, NewAPI, OpenRouter, or enterprise gateways |
+
+---
+
+## 🏗️ Architecture Overview
+
+```text
+AITerminal/
+├── src/                        # React 19 + TypeScript 6 + Tailwind CSS v4 frontend
+│   ├── components/             # AgentStreamView, StructuredOutputCard (26 Smart Tables), FileManager, RDP/VNC/SPICE
+│   ├── hooks/                  # Session liveliness monitor, split panes, shortcuts
+│   └── utils/                  # Intent classifier, commandCorrector, ghostTemplates, PrivacyMasker, themes, i18n, sync
+├── src-tauri/                  # Rust (Edition 2024) + Tauri v2 native backend
+│   └── src/
+│       ├── ai/                 # Multi-LLM client, structured review, risk engine, Skills & KB retrieval
+│       ├── mcp.rs              # Bidirectional MCP (Persistent stdio/HTTP Client Pool + 10-tool Inbound MCP Server)
+│       ├── switch_cli.rs       # H3C / Huawei / Cisco / Ruijie state machine & wrapped echo tracker
+│       └── ...                 # Unified PTY, SSH/SFTP/SCP/FTP/Telnet/Serial/RDP/VNC/SPICE/X11, Vault, Updater
+├── replaykit/                  # Standalone network switch terminal replay & regression harness
+├── docs/                       # Official static product website (index.html) & bilingual media (media/ & media/en/)
+├── DESIGN.md                   # Detailed architecture & design specification
+└── LICENSE                     # MIT License
 ```
-构建生成的可执行文件将位于：`src-tauri/target/release/aiterminal.exe`。
+
+See [`DESIGN.md`](./DESIGN.md) for deep architectural documentation.
 
 ---
 
-## ⚙️ AI 模型配置指南
+## 📄 License
 
-点击界面左下角的 **「设置」** 图标即可配置大模型参数：
+**AITerminal** is open-source software licensed under the **[MIT License](./LICENSE)**.
 
-1. **API Key**：填入您的大模型平台 API 密钥（如 DeepSeek、SiliconFlow、OpenAI 等）；
-2. **Base URL**：
-   - 官方 DeepSeek：`https://api.deepseek.com`
-   - 硅基流动：`https://api.siliconflow.cn/v1`
-   - OpenAI 官方：`https://api.openai.com/v1`
-3. **Model Name**：如 `deepseek-chat`、`deepseek-reasoner`、`gpt-4o` 等；
-4. 点击 **「测试连接」**，验证模型就绪后即可享受完整的自主 Agent 运维排障体验！
+You are free to use, modify, distribute, and build upon AITerminal for personal, educational, and commercial purposes — completely free of charge.
 
 ---
 
-## 📑 架构与设计文档
+<div align="center">
 
-完整的系统架构说明、多步 Agent 隔离机制设计及进程强杀细节，请参见根目录下的设计方案文档：
-👉 [DESIGN.md](./DESIGN.md)
+**If AITerminal saves you from even one late-night outage, consider giving the repo a ⭐ Star!**
 
----
-
-## 📄 开源许可证
-
-本项目基于 [MIT License](./LICENSE) 开源发布。
+</div>
