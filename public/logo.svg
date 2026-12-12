@@ -1,65 +1,96 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
-  <title id="title">AITerminal</title>
-  <desc id="desc">AITerminal geometric A monogram integrated with a terminal prompt chevron</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <linearGradient id="bg" x1="88" y1="56" x2="432" y2="468" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1E293B"/>
-      <stop offset="38%" stop-color="#111A2E"/>
-      <stop offset="100%" stop-color="#070B14"/>
+    <!-- Satin dark obsidian squircle background matching reference (#242e3a -> #0e131d) -->
+    <linearGradient id="bgGrad" x1="12%" y1="6%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#273140" />
+      <stop offset="48%" stop-color="#171e2b" />
+      <stop offset="100%" stop-color="#0b0f18" />
     </linearGradient>
-    <linearGradient id="rim" x1="64" y1="48" x2="448" y2="464" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#94A3B8" stop-opacity="0.72"/>
-      <stop offset="32%" stop-color="#475569" stop-opacity="0.38"/>
-      <stop offset="72%" stop-color="#1E293B" stop-opacity="0.5"/>
-      <stop offset="100%" stop-color="#64748B" stop-opacity="0.55"/>
+
+    <!-- Subtle top-left studio sheen -->
+    <radialGradient id="topSheen" cx="24%" cy="18%" r="65%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.10" />
+      <stop offset="55%" stop-color="#94a3b8" stop-opacity="0.02" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Outer metallic bevel rim -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#52627a" stop-opacity="0.92" />
+      <stop offset="45%" stop-color="#2a3547" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#0a0e16" stop-opacity="0.96" />
     </linearGradient>
-    <linearGradient id="apex" x1="204" y1="116" x2="278" y2="220" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#67E8F9"/>
-      <stop offset="55%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#93C5FD"/>
+
+    <!-- Electric cyan left capsule gradient (#01d0fc) -->
+    <linearGradient id="cyanGrad" x1="40%" y1="0%" x2="10%" y2="100%">
+      <stop offset="0%" stop-color="#00dcff" />
+      <stop offset="55%" stop-color="#01cbfe" />
+      <stop offset="100%" stop-color="#00b4fc" />
     </linearGradient>
-    <linearGradient id="rightLeg" x1="264" y1="116" x2="404" y2="396" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#67E8F9"/>
-      <stop offset="38%" stop-color="#38BDF8"/>
-      <stop offset="76%" stop-color="#6366F1"/>
-      <stop offset="100%" stop-color="#818CF8"/>
+
+    <!-- Crisp pure white right arch gradient (#fefefd) -->
+    <linearGradient id="whiteGrad" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="80%" stop-color="#fcfdff" />
+      <stop offset="100%" stop-color="#f3f6fa" />
     </linearGradient>
-    <linearGradient id="chevron" x1="124" y1="208" x2="246" y2="396" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A5F3FC"/>
-      <stop offset="45%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#6366F1"/>
+
+    <!-- Vibrant emerald-mint arch crossbar gradient (#03d985) -->
+    <linearGradient id="greenGrad" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#00c574" />
+      <stop offset="50%" stop-color="#03de88" />
+      <stop offset="100%" stop-color="#00c978" />
     </linearGradient>
-    <linearGradient id="crossbar" x1="202" y1="304" x2="344" y2="352" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#67E8F9"/>
-      <stop offset="58%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#6366F1"/>
-    </linearGradient>
-    <filter id="glow" x="-16%" y="-16%" width="132%" height="132%">
-      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#020617" flood-opacity="0.65"/>
+
+    <!-- Full-canvas userSpaceOnUse filters so thick rounded stroke caps are never clipped -->
+    <filter id="softShadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.48" />
     </filter>
+
+    <filter id="cyanOverlapShadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feDropShadow dx="6" dy="5" stdDeviation="7" flood-color="#020612" flood-opacity="0.28" />
+    </filter>
+
+    <!-- Solid interior A-triangle clip so the green arch blends seamlessly under the legs -->
+    <clipPath id="innerArchClip">
+      <path d="M 272 742 L 512 260 L 752 742 Z" />
+    </clipPath>
   </defs>
 
-  <!-- Metallic obsidian squircle badge -->
-  <rect x="24" y="24" width="464" height="464" rx="116" fill="url(#bg)"/>
-  <rect x="27" y="27" width="458" height="458" rx="113" fill="none" stroke="url(#rim)" stroke-width="6"/>
+  <!-- 1. Outer continuous rounded square (transparent outer corners) -->
+  <rect x="38" y="38" width="948" height="948" rx="212" ry="212" fill="url(#bgGrad)" />
+  <rect x="38" y="38" width="948" height="948" rx="212" ry="212" fill="url(#topSheen)" />
 
-  <!-- Geometric faceted 'A' + '>' terminal chevron monogram -->
-  <g filter="url(#glow)">
-    <!-- Upper-left apex facet -->
-    <polygon points="228,116 284,116 238,218 198,178" fill="url(#apex)"/>
-    <!-- Subtle inner shadow bevel on apex -->
-    <polygon points="284,116 258,176 238,218 250,152" fill="#0EA5E9" opacity="0.28"/>
+  <!-- Metallic bevel rim & subtle inner catchlight -->
+  <rect x="44" y="44" width="936" height="936" rx="206" ry="206" fill="none" stroke="url(#rimGrad)" stroke-width="12" />
+  <rect x="52" y="52" width="920" height="920" rx="198" ry="198" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="3" />
 
-    <!-- Right diagonal pillar + integrated crossbar -->
-    <polygon points="284,116 416,396 356,396 330,340 204,340 238,302 312,302 256,180" fill="url(#rightLeg)"/>
-    <!-- Crossbar bright cyan specular facet -->
-    <polygon points="238,302 312,302 330,340 204,340" fill="url(#crossbar)"/>
-    <!-- Right leg metallic fold highlight -->
-    <polygon points="284,116 336,226 300,264 256,180" fill="#E0F2FE" opacity="0.24"/>
+  <!-- 2. Unified Sculpted Recessed Dark Groove / Embossed Well (zero double-lines!) -->
+  <g filter="url(#softShadow)">
+    <!-- Outer faint specular catchlight rim -->
+    <path d="M 272 742 L 474 322 C 494 280 530 280 550 322 L 752 742"
+          fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="162" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M 346 672 Q 512 566 678 672"
+          fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="124" stroke-linecap="round" />
 
-    <!-- Lower-left '>' prompt chevron forming the left leg -->
-    <polygon points="188,200 252,264 196,320 158,396 96,396 156,312 208,264 174,230" fill="url(#chevron)"/>
-    <!-- Dark glass facet along left outer slope -->
-    <polygon points="174,230 208,264 128,354 174,230" fill="#1E293B" opacity="0.72"/>
+    <!-- Deep dark recessed channel -->
+    <path d="M 272 742 L 474 322 C 494 280 530 280 550 322 L 752 742"
+          fill="none" stroke="#080c14" stroke-width="152" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M 346 672 Q 512 566 678 672"
+          fill="none" stroke="#080c14" stroke-width="114" stroke-linecap="round" />
   </g>
+
+  <!-- 3. Bottom Color Layer: Vibrant Emerald-Mint Arched Crossbar -->
+  <g clip-path="url(#innerArchClip)">
+    <path d="M 346 672 Q 512 566 678 672"
+          fill="none" stroke="url(#greenGrad)" stroke-width="96" stroke-linecap="round" />
+  </g>
+
+  <!-- 4. Middle Color Layer: Crisp Pure White Smooth Arch & Right Leg -->
+  <path d="M 426 422 L 474 322 C 494 280 530 280 550 322 L 752 742"
+        fill="none" stroke="url(#whiteGrad)" stroke-width="126" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- 5. Top Color Layer: Overlapping Electric Cyan Left Capsule -->
+  <line x1="434" y1="406" x2="272" y2="742"
+        stroke="url(#cyanGrad)" stroke-width="126" stroke-linecap="round" filter="url(#cyanOverlapShadow)" />
 </svg>
