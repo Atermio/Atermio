@@ -51,9 +51,9 @@ import {
   mergePortablePreferences,
 } from './preferencesSync';
 
-const STORAGE_KEY_CLOUD_SYNC = 'aiterminal_cloud_sync_config';
-const STORAGE_KEY_CLOUD_HISTORY = 'aiterminal_cloud_sync_history';
-const STORAGE_KEY_DEVICE_ID = 'aiterminal_sync_device_id';
+const STORAGE_KEY_CLOUD_SYNC = 'atermio_cloud_sync_config';
+const STORAGE_KEY_CLOUD_HISTORY = 'atermio_cloud_sync_history';
+const STORAGE_KEY_DEVICE_ID = 'atermio_sync_device_id';
 
 export interface CloudSnapshotData extends BackupData {
   preferences?: PortablePreferences;
@@ -426,7 +426,7 @@ export function collectScopedSnapshotData(scope: CloudSyncScope): CloudSnapshotD
   let snippets: Snippet[] = [];
   if (scope.snippets) {
     try {
-      const raw = localStorage.getItem('aiterminal_snippets');
+      const raw = localStorage.getItem('atermio_snippets');
       if (raw) snippets = JSON.parse(raw);
     } catch {
       snippets = [];
@@ -519,7 +519,7 @@ export function applyScopedSnapshotData(
       ? snapshot.snippets || []
       : (() => {
           try {
-            return JSON.parse(localStorage.getItem('aiterminal_snippets') || '[]');
+            return JSON.parse(localStorage.getItem('atermio_snippets') || '[]');
           } catch {
             return [];
           }
@@ -943,7 +943,7 @@ export async function resolveCloudSyncConflict(
     saveGroups(merged.groups);
   }
   if (config.scope.snippets) {
-    localStorage.setItem('aiterminal_snippets', JSON.stringify(merged.snippets));
+    localStorage.setItem('atermio_snippets', JSON.stringify(merged.snippets));
   }
   if (config.scope.skills && merged.skills) {
     saveAiSkills(merged.skills);
@@ -978,7 +978,7 @@ export async function resolveCloudSyncConflict(
       applyPortableAiConfig(merged.aiConfig, merged.aiProviderProfiles, 'overwrite');
     }
   }
-  window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
+  window.dispatchEvent(new CustomEvent('atermio_backup_imported'));
 
   return await pushSnapshotToCloud(config, { force: true, customData: merged });
 }

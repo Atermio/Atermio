@@ -59,7 +59,7 @@ describe('SnippetsModal', () => {
     fireEvent.click(screen.getByText(t('snippets_save')));
 
     expect(screen.getByText('Check Open Ports')).toBeTruthy();
-    const savedRaw = localStorage.getItem('aiterminal_snippets');
+    const savedRaw = localStorage.getItem('atermio_snippets');
     expect(savedRaw).toContain('Check Open Ports');
     expect(savedRaw).toContain('ss -tulpn');
 

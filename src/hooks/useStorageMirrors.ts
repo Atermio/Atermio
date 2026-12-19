@@ -69,13 +69,13 @@ export function useStorageMirrors({
       TERMINAL_PREFS_UPDATED_EVENT,
       PINNED_SNIPPETS_UPDATED_EVENT,
       GHOST_SOURCES_UPDATED_EVENT,
-      'aiterminal_approval_mode_changed',
-      'aiterminal_ghost_list_auto_changed',
+      'atermio_approval_mode_changed',
+      'atermio_ghost_list_auto_changed',
     ];
     for (const ev of prefEvents) {
       window.addEventListener(ev, onPrefsMutated);
     }
-    window.addEventListener('aiterminal_backup_imported', onBackupImported);
+    window.addEventListener('atermio_backup_imported', onBackupImported);
     window.addEventListener(SESSIONS_STORAGE_SYNCED_EVENT, onSessionsReloadedEvent);
 
     return () => {
@@ -83,7 +83,7 @@ export function useStorageMirrors({
       for (const ev of prefEvents) {
         window.removeEventListener(ev, onPrefsMutated);
       }
-      window.removeEventListener('aiterminal_backup_imported', onBackupImported);
+      window.removeEventListener('atermio_backup_imported', onBackupImported);
       window.removeEventListener(SESSIONS_STORAGE_SYNCED_EVENT, onSessionsReloadedEvent);
     };
   }, []);

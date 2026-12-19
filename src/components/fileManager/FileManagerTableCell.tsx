@@ -58,14 +58,15 @@ export const FileManagerTableCell: React.FC<FileManagerTableCellProps> = ({
   t,
 }) => {
   switch (colKey) {
-    case 'name':
+    case 'name': {
+      const nameW = columnWidths.name || defaultColumnWidths.name;
       return (
         <td
           key="name"
-          style={{ width: `${columnWidths.name}px` }}
-          className="py-1.5 px-2.5 truncate overflow-hidden align-middle"
+          style={{ width: `${nameW}px`, maxWidth: `${nameW}px` }}
+          className="py-1.5 px-2.5 overflow-hidden align-middle"
         >
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 w-full min-w-0">
             <span
               data-native-drag="true"
               draggable={!file.is_dir}
@@ -91,13 +92,21 @@ export const FileManagerTableCell: React.FC<FileManagerTableCellProps> = ({
             >
               {getFileIcon(file)}
             </span>
-            <span className="truncate">{file.name}</span>
+            <span className="truncate min-w-0 flex-1" title={file.name}>
+              {file.name}
+            </span>
             {file.is_symlink && file.target && (
-              <span className="text-[10px] text-slate-500 truncate">→ {file.target}</span>
+              <span
+                className="text-[10px] text-slate-500 truncate max-w-[35%] shrink-0"
+                title={file.target}
+              >
+                → {file.target}
+              </span>
             )}
           </div>
         </td>
       );
+    }
     case 'size':
       return (
         <td
@@ -177,45 +186,53 @@ export const FileManagerTableCell: React.FC<FileManagerTableCellProps> = ({
         </td>
       );
     }
-    case 'modified':
+    case 'modified': {
+      const w = columnWidths.modified || defaultColumnWidths.modified;
       return (
         <td
           key="modified"
-          style={{ width: `${columnWidths.modified}px` }}
+          style={{ width: `${w}px`, maxWidth: `${w}px` }}
           className="py-1.5 px-2 text-slate-500 font-mono text-[11px] whitespace-nowrap overflow-hidden truncate"
         >
           {formatFileTime(file.modified, file.modified_str)}
         </td>
       );
-    case 'permissions':
+    }
+    case 'permissions': {
+      const w = columnWidths.permissions || defaultColumnWidths.permissions;
       return (
         <td
           key="permissions"
-          style={{ width: `${columnWidths.permissions}px` }}
+          style={{ width: `${w}px`, maxWidth: `${w}px` }}
           className="py-1.5 px-2 text-slate-300 font-mono text-[11px] whitespace-nowrap overflow-hidden"
         >
           {formatPermissions(file.permissions, file.is_dir)}
         </td>
       );
-    case 'owner':
+    }
+    case 'owner': {
+      const w = columnWidths.owner || defaultColumnWidths.owner;
       return (
         <td
           key="owner"
-          style={{ width: `${columnWidths.owner}px` }}
+          style={{ width: `${w}px`, maxWidth: `${w}px` }}
           className="py-1.5 px-2 text-slate-400 font-mono text-[11px] truncate overflow-hidden"
         >
           {file.owner || '-'}
         </td>
       );
-    case 'group':
+    }
+    case 'group': {
+      const w = columnWidths.group || defaultColumnWidths.group;
       return (
         <td
           key="group"
-          style={{ width: `${columnWidths.group}px` }}
+          style={{ width: `${w}px`, maxWidth: `${w}px` }}
           className="py-1.5 px-2 text-slate-400 font-mono text-[11px] truncate overflow-hidden"
         >
           {file.group || '-'}
         </td>
       );
+    }
   }
 };

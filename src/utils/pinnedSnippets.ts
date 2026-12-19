@@ -1,13 +1,13 @@
 import { Snippet } from '../types';
 import { reportNonFatalError } from './errorHandling';
 
-export const STORAGE_KEY_CUSTOM_SNIPPETS = 'aiterminal_snippets';
-export const STORAGE_KEY_PINNED_SNIPPET_IDS = 'aiterminal_pinned_snippet_ids';
-export const STORAGE_KEY_PINNED_BAR_COLLAPSED = 'aiterminal_pinned_bar_collapsed';
-export const STORAGE_KEY_PINNED_BAR_ROWS = 'aiterminal_pinned_bar_rows';
-export const STORAGE_KEY_SNIPPET_TITLE_OVERRIDES = 'aiterminal_snippet_title_overrides';
-export const PINNED_SNIPPETS_UPDATED_EVENT = 'aiterminal_pinned_snippets_updated';
-export const OPEN_SNIPPETS_MODAL_EVENT = 'aiterminal_open_snippets_modal';
+export const STORAGE_KEY_CUSTOM_SNIPPETS = 'atermio_snippets';
+export const STORAGE_KEY_PINNED_SNIPPET_IDS = 'atermio_pinned_snippet_ids';
+export const STORAGE_KEY_PINNED_BAR_COLLAPSED = 'atermio_pinned_bar_collapsed';
+export const STORAGE_KEY_PINNED_BAR_ROWS = 'atermio_pinned_bar_rows';
+export const STORAGE_KEY_SNIPPET_TITLE_OVERRIDES = 'atermio_snippet_title_overrides';
+export const PINNED_SNIPPETS_UPDATED_EVENT = 'atermio_pinned_snippets_updated';
+export const OPEN_SNIPPETS_MODAL_EVENT = 'atermio_open_snippets_modal';
 
 export const MIN_PINNED_BAR_ROWS = 1;
 export const MAX_PINNED_BAR_ROWS = 6;

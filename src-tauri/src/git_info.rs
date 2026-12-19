@@ -401,12 +401,12 @@ mod tests {
             (Some("github".to_string()), Some("octocat/hello-world".to_string()))
         );
         assert_eq!(
-            parse_remote_provider_and_slug("git@github.com:org-team/aiterminal.git"),
-            (Some("github".to_string()), Some("org-team/aiterminal".to_string()))
+            parse_remote_provider_and_slug("git@github.com:org-team/atermio.git"),
+            (Some("github".to_string()), Some("org-team/atermio".to_string()))
         );
         assert_eq!(
-            parse_remote_provider_and_slug("https://gitee.com/xiaoxiaofengye/aiterminal.git"),
-            (Some("gitee".to_string()), Some("xiaoxiaofengye/aiterminal".to_string()))
+            parse_remote_provider_and_slug("https://gitee.com/atermio/atermio.git"),
+            (Some("gitee".to_string()), Some("atermio/atermio".to_string()))
         );
         assert_eq!(
             parse_remote_provider_and_slug("ssh://git@gitlab.example.com:2222/group/sub/service.git"),
@@ -426,11 +426,11 @@ mod tests {
 [remote "upstream"]
     url = https://github.com/other/repo.git
 [remote "origin"]
-    url = git@github.com:my-org/aiterminal.git
+    url = git@github.com:my-org/atermio.git
 "#;
         assert_eq!(
             parse_primary_remote_url(cfg).as_deref(),
-            Some("git@github.com:my-org/aiterminal.git")
+            Some("git@github.com:my-org/atermio.git")
         );
     }
 
@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn walks_git_directory_and_returns_none_outside_repo() {
         let base = std::env::temp_dir().join(format!(
-            "aiterminal_git_info_test_{}",
+            "atermio_git_info_test_{}",
             uuid::Uuid::new_v4()
         ));
         let non_repo = base.join("plain");

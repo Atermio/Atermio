@@ -59,16 +59,16 @@ if (tauriWindow && !tauriWindow.__TAURI_INTERNALS__) {
           return {};
 
         case 'pick_local_save_path':
-          return 'C:/AITerminal/backups/' + (strArg('defaultName') || 'backup.aiterm');
+          return 'C:/Atermio/backups/' + (strArg('defaultName') || 'backup.aiterm');
 
         case 'save_local_text_file':
-          return strArg('path') || 'C:/AITerminal/backups/backup.aiterm';
+          return strArg('path') || 'C:/Atermio/backups/backup.aiterm';
 
         case 'read_local_text_file':
           return '{}';
 
         case 'get_default_log_dir':
-          return 'C:\\AITerminal\\logs';
+          return 'C:\\Atermio\\logs';
 
         case 'list_session_logs':
         case 'list_all_session_logs':

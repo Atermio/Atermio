@@ -58,7 +58,7 @@ fn log_debug(msg: String) {
     #[cfg(debug_assertions)]
     {
         use std::io::Write;
-        let path = std::env::temp_dir().join("aiterminal_debug.log");
+        let path = std::env::temp_dir().join("atermio_debug.log");
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{}", msg);
         }
@@ -143,7 +143,7 @@ fn save_zmodem_file(
         if downloads.exists() {
             downloads
         } else {
-            base.join("Documents").join("AITerminal").join("downloads")
+            base.join("Documents").join("Atermio").join("downloads")
         }
     };
 
@@ -333,7 +333,7 @@ pub fn build_ssh_pty_args_and_envs(
                 "pty",
             ) {
                 envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
-                envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
+                envs.push(("ATERMIO_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
                 envs.push((
                     "SSH_ASKPASS_REQUIRE".into(),
                     if otp_code.is_some() || jump_otp.is_some() {
@@ -990,8 +990,8 @@ impl Default for SavedWindowState {
 fn build_tray_menu(app: &tauri::AppHandle, language: &str) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{MenuBuilder, MenuItemBuilder};
     let is_en = language.trim().to_lowercase().starts_with("en");
-    let show_label = if is_en { "Show AITerminal" } else { "显示主窗口" };
-    let quit_label = if is_en { "Quit AITerminal" } else { "退出 AITerminal" };
+    let show_label = if is_en { "Show Atermio" } else { "显示主窗口" };
+    let quit_label = if is_en { "Quit Atermio" } else { "退出 Atermio" };
     let show_item = MenuItemBuilder::with_id("tray_show", show_label).build(app)?;
     let quit_item = MenuItemBuilder::with_id("tray_quit", quit_label).build(app)?;
     MenuBuilder::new(app)
@@ -1015,7 +1015,7 @@ impl WindowBehaviorState {
         let dir = app
             .path()
             .app_data_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("aiterminal"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("atermio"));
         let _ = std::fs::create_dir_all(&dir);
         dir.join("window_state.json")
     }
@@ -1319,6 +1319,42 @@ struct LocalShellContext {
     user: String,
     hostname: String,
     home: String,
+    shell_name: String,
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_unix_local_hostname() -> String {
+    use std::sync::OnceLock;
+    static CACHED_HOST: OnceLock<String> = OnceLock::new();
+    CACHED_HOST
+        .get_or_init(|| {
+            if let Ok(h) = std::env::var("HOSTNAME") {
+                let t = h.trim();
+                if !t.is_empty() {
+                    return t.split('.').next().unwrap_or(t).to_string();
+                }
+            }
+            if let Ok(out) = std::process::Command::new("hostname")
+                .arg("-s")
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+            if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+                let s = raw.trim();
+                if !s.is_empty() {
+                    return s.split('.').next().unwrap_or(s).to_string();
+                }
+            }
+            String::new()
+        })
+        .clone()
 }
 
 #[tauri::command]
@@ -1327,35 +1363,74 @@ fn get_local_shell_context() -> LocalShellContext {
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_default();
 
-    let cwd = std::env::current_dir()
+    let raw_cwd = std::env::current_dir()
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .map(|s| {
             // Strip Windows verbatim path prefix if present
             s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
         })
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
+        .filter(|s| !s.trim().is_empty());
+
+    // On macOS `.app` (and some Linux desktop) launches, `current_dir()` defaults to `/`;
+    // prefer `$HOME` so initial prompt, CWD, and PTY startup match 1:1 from frame 1.
+    let cwd = match raw_cwd {
+        #[cfg(not(target_os = "windows"))]
+        Some(ref d) if d == "/" && !home.is_empty() && std::path::Path::new(&home).is_dir() => {
+            home.clone()
+        }
+        Some(d) => d,
+        None => {
             if !home.is_empty() {
                 home.clone()
             } else {
                 "~".to_string()
             }
-        });
+        }
+    };
 
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_default();
 
+    #[cfg(target_os = "windows")]
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_default();
+
+    #[cfg(not(target_os = "windows"))]
+    let hostname = resolve_unix_local_hostname();
+
+    #[cfg(target_os = "windows")]
+    let shell_name = "PowerShell".to_string();
+
+    #[cfg(not(target_os = "windows"))]
+    let shell_name = {
+        let default_sh = if cfg!(target_os = "macos") {
+            "/bin/zsh"
+        } else {
+            "/bin/bash"
+        };
+        let sh = std::env::var("SHELL").unwrap_or_else(|_| default_sh.to_string());
+        let base = sh.rsplit('/').next().unwrap_or(&sh).to_ascii_lowercase();
+        match base.as_str() {
+            "zsh" => "Zsh",
+            "bash" => "Bash",
+            "fish" => "Fish",
+            "nu" | "nushell" => "Nushell",
+            "sh" | "dash" | "ash" => "Sh",
+            _ if cfg!(target_os = "macos") => "Zsh",
+            _ => "Bash",
+        }
+        .to_string()
+    };
 
     LocalShellContext {
         cwd,
         user,
         hostname,
         home,
+        shell_name,
     }
 }
 
@@ -2088,7 +2163,7 @@ async fn append_native_command_history(
     command: String,
 ) -> Result<(), String> {
     let trimmed = command.trim();
-    if trimmed.is_empty() || trimmed.contains("__AITERMINAL_") {
+    if trimmed.is_empty() || trimmed.contains("__ATERMIO_") {
         return Ok(());
     }
     if let Some(ref sess) = session {
@@ -2559,7 +2634,7 @@ pub fn run() {
                 let tray_menu = build_tray_menu(app.handle(), &initial_lang)?;
 
                 let mut tray_builder = TrayIconBuilder::with_id("main-tray")
-                    .tooltip("AITerminal")
+                    .tooltip("Atermio")
                     .menu(&tray_menu)
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app_handle, event| match event.id().as_ref() {

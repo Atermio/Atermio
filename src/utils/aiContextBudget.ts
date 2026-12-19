@@ -1,7 +1,7 @@
-import type { AiConfig, AiTerminalContextPreset } from '../types';
+import type { AiConfig, AtermioContextPreset } from '../types';
 
 export interface TerminalContextBudget {
-  preset: AiTerminalContextPreset;
+  preset: AtermioContextPreset;
   maxBlocks: number;
   maxCharsPerBlock: number;
   totalMaxChars: number;
@@ -23,7 +23,7 @@ export const AI_CONTEXT_LIMITS = {
 } as const;
 
 export const AI_TERMINAL_CONTEXT_PRESETS: Record<
-  Exclude<AiTerminalContextPreset, 'custom'>,
+  Exclude<AtermioContextPreset, 'custom'>,
   Omit<TerminalContextBudget, 'preset'>
 > = {
   compact: {
@@ -66,7 +66,7 @@ export function resolveTerminalContextBudget(
   aiConfig?: Partial<AiConfig> | null
 ): TerminalContextBudget {
   const rawPreset = aiConfig?.terminalContextPreset;
-  const preset: AiTerminalContextPreset =
+  const preset: AtermioContextPreset =
     rawPreset === 'compact' ||
     rawPreset === 'standard' ||
     rawPreset === 'extended' ||
@@ -127,7 +127,7 @@ export function resolveTerminalContextBudget(
 export function getSavedTerminalContextBudget(): TerminalContextBudget {
   try {
     const raw =
-      typeof localStorage !== 'undefined' ? localStorage.getItem('aiterminal_ai_config') : null;
+      typeof localStorage !== 'undefined' ? localStorage.getItem('atermio_ai_config') : null;
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<AiConfig>;
       return resolveTerminalContextBudget(parsed);

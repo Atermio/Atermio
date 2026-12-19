@@ -405,7 +405,7 @@ impl SshPortTunnel {
                 "gtunnel",
             ) {
                 cmd.env("SSH_ASKPASS", script_path.to_string_lossy().to_string());
-                cmd.env("AITERMINAL_ASKPASS_DIR", auth_dir.to_string_lossy().to_string());
+                cmd.env("ATERMIO_ASKPASS_DIR", auth_dir.to_string_lossy().to_string());
                 cmd.env("SSH_ASKPASS_REQUIRE", "force");
                 cmd.env("DISPLAY", "1");
                 cleanup_dir = Some(auth_dir);
@@ -3009,7 +3009,7 @@ impl GraphicalSessionManager {
                 opts.redirect_drives.unwrap_or(false),
             );
             let rdp_file = std::env::temp_dir().join(format!(
-                "aiterminal_rdp_{}_{}.rdp",
+                "atermio_rdp_{}_{}.rdp",
                 std::process::id(),
                 opts.session_id.chars().filter(|c| c.is_alphanumeric()).collect::<String>()
             ));
@@ -3039,7 +3039,7 @@ impl GraphicalSessionManager {
                     opts.redirect_drives.unwrap_or(false),
                 );
                 let rdp_file = std::env::temp_dir().join(format!(
-                    "aiterminal_rdp_{}.rdp",
+                    "atermio_rdp_{}.rdp",
                     opts.session_id.chars().filter(|c| c.is_alphanumeric()).collect::<String>()
                 ));
                 std::fs::write(&rdp_file, rdp_content.as_bytes())
@@ -3081,7 +3081,7 @@ impl GraphicalSessionManager {
                     opts.redirect_drives.unwrap_or(false),
                 );
                 let rdp_file = std::env::temp_dir().join(format!(
-                    "aiterminal_rdp_{}.rdp",
+                    "atermio_rdp_{}.rdp",
                     opts.session_id.chars().filter(|c| c.is_alphanumeric()).collect::<String>()
                 ));
                 std::fs::write(&rdp_file, rdp_content.as_bytes())
@@ -3223,7 +3223,7 @@ impl GraphicalSessionManager {
 
         let mut temp_files = Vec::new();
         let vv_path = std::env::temp_dir().join(format!(
-            "aiterminal_spice_{}_{}.vv",
+            "atermio_spice_{}_{}.vv",
             std::process::id(),
             opts.session_id.chars().filter(|c| c.is_alphanumeric()).collect::<String>()
         ));
@@ -3320,7 +3320,7 @@ impl GraphicalSessionManager {
                 r"C:\Program Files\RealVNC\VNC Viewer\vncviewer.exe",
             ];
             let bin = find_executable(&candidates).ok_or_else(|| {
-                "No external VNC viewer found (TigerVNC / TightVNC / RealVNC / Remmina). Use the built-in AITerminal VNC Canvas instead!".to_string()
+                "No external VNC viewer found (TigerVNC / TightVNC / RealVNC / Remmina). Use the built-in Atermio VNC Canvas instead!".to_string()
             })?;
             let mut cmd = Command::new(&bin);
             if bin.ends_with("remmina") {
@@ -3366,7 +3366,7 @@ fn spawn_freerdp_process(
 ) -> Result<Child, String> {
     let mut cmd = Command::new(bin);
     cmd.arg(format!("/v:{}:{}", host, port));
-    cmd.arg(format!("/title:AITerminal - {}", opts.name));
+    cmd.arg(format!("/title:Atermio - {}", opts.name));
     cmd.arg("/cert:ignore");
 
     if opts.clipboard.unwrap_or(true) {
@@ -3546,7 +3546,7 @@ pub fn generate_spice_vv_file(opts: &SpiceLaunchOptions) -> String {
         "[virt-viewer]".to_string(),
         "type=spice".to_string(),
         format!("host={}", opts.host.trim()),
-        format!("title=AITerminal - {}", opts.name.trim()),
+        format!("title=Atermio - {}", opts.name.trim()),
         format!("fullscreen={}", if opts.fullscreen.unwrap_or(false) { 1 } else { 0 }),
         format!(
             "enable-usb-autoshare={}",

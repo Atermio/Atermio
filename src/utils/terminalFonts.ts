@@ -6,7 +6,7 @@
  * 1. Bundled JetBrainsMonoNL Nerd Font Mono (ASCII, box-drawing, Powerline & Nerd icons)
  * 2. Popular installed programmer/Nerd fonts
  * 3. Native OS Simplified Chinese fonts (macOS, Windows, Linux)
- * 4. Bundled SIL OFL Noto Sans SC WOFF2 fallback ('AITerminal CJK Fallback') for minimal
+ * 4. Bundled SIL OFL Noto Sans SC WOFF2 fallback ('Atermio CJK Fallback') for minimal
  *    Linux installations that ship without system CJK fonts
  * 5. Emoji/symbol and generic monospace fallback
  */
@@ -35,7 +35,7 @@ export const TERMINAL_FONT_FAMILY = [
   '"Noto Sans CJK SC"',
   '"Source Han Sans SC"',
   '"WenQuanYi Micro Hei"',
-  '"AITerminal CJK Fallback"',
+  '"Atermio CJK Fallback"',
   '"Segoe UI Emoji"',
   '"Segoe UI Symbol"',
   'monospace',

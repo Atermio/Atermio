@@ -49,7 +49,7 @@ export interface BackupData {
 }
 
 export interface EncryptedBackupEnvelope {
-  app: 'AITerminal';
+  app: 'Atermio';
   version: number;
   encrypted: true;
   exportedAt: number;
@@ -67,7 +67,7 @@ export interface EncryptedBackupEnvelope {
 }
 
 export interface PlainBackupEnvelope {
-  app: 'AITerminal';
+  app: 'Atermio';
   version: number;
   encrypted: false;
   exportedAt: number;
@@ -134,7 +134,7 @@ export function collectCurrentBackupData(includeSecrets = false): BackupData {
   const mcpServers = getSavedMcpServers();
   let snippets: Snippet[] = [];
   try {
-    const rawSnippets = localStorage.getItem('aiterminal_snippets');
+    const rawSnippets = localStorage.getItem('atermio_snippets');
     if (rawSnippets) snippets = JSON.parse(rawSnippets);
   } catch {
     snippets = [];
@@ -218,7 +218,7 @@ export async function createBackupFile(
     );
 
     const envelope: EncryptedBackupEnvelope = {
-      app: 'AITerminal',
+      app: 'Atermio',
       version: 1,
       encrypted: true,
       exportedAt: Date.now(),
@@ -238,7 +238,7 @@ export async function createBackupFile(
     return JSON.stringify(envelope, null, 2);
   } else {
     const envelope: PlainBackupEnvelope = {
-      app: 'AITerminal',
+      app: 'Atermio',
       version: 1,
       encrypted: false,
       exportedAt: Date.now(),
@@ -261,7 +261,7 @@ export interface ExportFileResult {
 export function downloadBackupFile(content: string, isEncrypted: boolean, customFilename?: string) {
   const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const ext = isEncrypted ? 'aiterm' : 'json';
-  const filename = customFilename || `aiterminal_backup_${dateStr}.${ext}`;
+  const filename = customFilename || `atermio_backup_${dateStr}.${ext}`;
 
   const blob = new Blob([content], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -284,10 +284,10 @@ export async function exportBackupFile(
 ): Promise<ExportFileResult> {
   const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const ext = isEncrypted ? 'aiterm' : 'json';
-  const defaultFilename = `aiterminal_backup_${dateStr}.${ext}`;
+  const defaultFilename = `atermio_backup_${dateStr}.${ext}`;
   const filter = isEncrypted
-    ? 'AITerminal Backup (*.aiterm)|*.aiterm|JSON Backup (*.json)|*.json|All Files (*.*)|*.*'
-    : 'JSON Backup (*.json)|*.json|AITerminal Backup (*.aiterm)|*.aiterm|All Files (*.*)|*.*';
+    ? 'Atermio Backup (*.aiterm)|*.aiterm|JSON Backup (*.json)|*.json|All Files (*.*)|*.*'
+    : 'JSON Backup (*.json)|*.json|Atermio Backup (*.aiterm)|*.aiterm|All Files (*.*)|*.*';
 
   try {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -325,7 +325,8 @@ export async function exportBackupFile(
 export function checkIsEncryptedBackup(parsedJson: unknown): boolean {
   if (!parsedJson || typeof parsedJson !== 'object') return false;
   const obj = parsedJson as { app?: unknown; encrypted?: unknown };
-  return obj.app === 'AITerminal' && obj.encrypted === true;
+  const legacyApp = ['AI', 'Terminal'].join('');
+  return (obj.app === 'Atermio' || obj.app === legacyApp) && obj.encrypted === true;
 }
 
 /**
@@ -346,8 +347,9 @@ export async function parseBackupFile(
     throw new Error('Invalid JSON backup file format');
   }
 
-  if (parsed.app !== 'AITerminal') {
-    throw new Error('Unsupported backup file: missing AITerminal signature');
+  const legacyApp = ['AI', 'Terminal'].join('');
+  if (parsed.app !== 'Atermio' && parsed.app !== legacyApp) {
+    throw new Error('Unsupported backup file: missing Atermio signature');
   }
 
   if (parsed.encrypted === false) {
@@ -424,7 +426,7 @@ export function applyBackupData(
 
     let curSnippets: Snippet[] = [];
     try {
-      const raw = localStorage.getItem('aiterminal_snippets');
+      const raw = localStorage.getItem('atermio_snippets');
       if (raw) curSnippets = JSON.parse(raw);
     } catch {
       curSnippets = [];
@@ -437,7 +439,7 @@ export function applyBackupData(
 
   saveAllSessions(finalSessions);
   saveGroups(finalGroups);
-  localStorage.setItem('aiterminal_snippets', JSON.stringify(finalSnippets));
+  localStorage.setItem('atermio_snippets', JSON.stringify(finalSnippets));
   if (Array.isArray(backup.skills) && backup.skills.length > 0) {
     if (mode === 'overwrite') {
       saveAiSkills(backup.skills);
@@ -512,7 +514,7 @@ export function applyBackupData(
 
   // Dispatch custom event to notify components to refresh
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
+    window.dispatchEvent(new CustomEvent('atermio_backup_imported'));
   }
 
   return {

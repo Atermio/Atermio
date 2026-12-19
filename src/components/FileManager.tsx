@@ -261,7 +261,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
   // Column reordering & resizing state (persisted in localStorage)
   const [columnOrder, setColumnOrder] = useState<ColumnKey[]>(() => {
     try {
-      const saved = localStorage.getItem('aiterminal_sftp_col_order_v2');
+      const saved = localStorage.getItem('atermio_sftp_col_order_v2');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -272,7 +272,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
 
   const [columnWidths, setColumnWidths] = useState<Record<ColumnKey, number>>(() => {
     try {
-      const saved = localStorage.getItem('aiterminal_sftp_col_widths_v2');
+      const saved = localStorage.getItem('atermio_sftp_col_widths_v2');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (typeof parsed === 'object' && parsed !== null) {
@@ -288,18 +288,20 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const [dragOverCol, setDragOverCol] = useState<ColumnKey | null>(null);
   const dragOverColRef = useRef<ColumnKey | null>(null);
   const resizingColRef = useRef<{ col: ColumnKey; startX: number; startWidth: number } | null>(null);
+  const [remoteContainerWidth, setRemoteContainerWidth] = useState<number>(0);
+  const [localContainerWidth, setLocalContainerWidth] = useState<number>(0);
 
   const saveColumnOrder = (newOrder: ColumnKey[]) => {
     setColumnOrder(newOrder);
     try {
-      localStorage.setItem('aiterminal_sftp_col_order_v2', JSON.stringify(newOrder));
+      localStorage.setItem('atermio_sftp_col_order_v2', JSON.stringify(newOrder));
     } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
   };
 
   const saveColumnWidths = (newWidths: Record<ColumnKey, number>) => {
     setColumnWidths(newWidths);
     try {
-      localStorage.setItem('aiterminal_sftp_col_widths_v2', JSON.stringify(newWidths));
+      localStorage.setItem('atermio_sftp_col_widths_v2', JSON.stringify(newWidths));
     } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
   };
 
@@ -309,13 +311,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
     resizingColRef.current = {
       col,
       startX: e.clientX,
-      startWidth: columnWidths[col] || DEFAULT_COLUMN_WIDTHS[col],
+      startWidth: effectiveColumnWidths[col] || DEFAULT_COLUMN_WIDTHS[col],
     };
 
     const handleMouseMove = (moveEvt: MouseEvent) => {
       if (!resizingColRef.current) return;
       const delta = moveEvt.clientX - resizingColRef.current.startX;
-      const newWidth = Math.max(45, resizingColRef.current.startWidth + delta);
+      const minW = resizingColRef.current.col === 'name' ? 90 : 45;
+      const newWidth = Math.max(minW, resizingColRef.current.startWidth + delta);
       setColumnWidths((prev) => ({
         ...prev,
         [resizingColRef.current!.col]: newWidth,
@@ -341,7 +344,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
   // Local Table Column reordering & resizing state (Requirement 3: Persisted in localStorage)
   const [localColumnOrder, setLocalColumnOrder] = useState<ColumnKey[]>(() => {
     try {
-      const saved = localStorage.getItem('aiterminal_local_col_order_v2');
+      const saved = localStorage.getItem('atermio_local_col_order_v2');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -352,7 +355,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
 
   const [localColumnWidths, setLocalColumnWidths] = useState<Record<ColumnKey, number>>(() => {
     try {
-      const saved = localStorage.getItem('aiterminal_local_col_widths_v2');
+      const saved = localStorage.getItem('atermio_local_col_widths_v2');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (typeof parsed === 'object' && parsed !== null) {
@@ -372,14 +375,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
   const saveLocalColumnOrder = (newOrder: ColumnKey[]) => {
     setLocalColumnOrder(newOrder);
     try {
-      localStorage.setItem('aiterminal_local_col_order_v2', JSON.stringify(newOrder));
+      localStorage.setItem('atermio_local_col_order_v2', JSON.stringify(newOrder));
     } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
   };
 
   const saveLocalColumnWidths = (newWidths: Record<ColumnKey, number>) => {
     setLocalColumnWidths(newWidths);
     try {
-      localStorage.setItem('aiterminal_local_col_widths_v2', JSON.stringify(newWidths));
+      localStorage.setItem('atermio_local_col_widths_v2', JSON.stringify(newWidths));
     } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
   };
 
@@ -493,13 +496,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
     resizingLocalColRef.current = {
       col,
       startX: e.clientX,
-      startWidth: localColumnWidths[col] || DEFAULT_COLUMN_WIDTHS[col],
+      startWidth: effectiveLocalColumnWidths[col] || DEFAULT_COLUMN_WIDTHS[col],
     };
 
     const handleMouseMove = (moveEvt: MouseEvent) => {
       if (!resizingLocalColRef.current) return;
       const delta = moveEvt.clientX - resizingLocalColRef.current.startX;
-      const newWidth = Math.max(45, resizingLocalColRef.current.startWidth + delta);
+      const minW = resizingLocalColRef.current.col === 'name' ? 90 : 45;
+      const newWidth = Math.max(minW, resizingLocalColRef.current.startWidth + delta);
       setLocalColumnWidths((prev) => ({
         ...prev,
         [resizingLocalColRef.current!.col]: newWidth,
@@ -589,7 +593,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
   // Follow terminal directory toggle (persistent)
   const [followTerminalDir, setFollowTerminalDir] = useState<boolean>(() => {
     try {
-      const saved = localStorage.getItem('aiterminal_sftp_follow_cwd');
+      const saved = localStorage.getItem('atermio_sftp_follow_cwd');
       return saved !== 'false';
     } catch {
       return true;
@@ -807,7 +811,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
     setFollowTerminalDir((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem('aiterminal_sftp_follow_cwd', String(next));
+        localStorage.setItem('atermio_sftp_follow_cwd', String(next));
       } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
       return next;
     });
@@ -1810,7 +1814,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
           }
           if (!dragStyleEl) {
             dragStyleEl = document.createElement('style');
-            dragStyleEl.id = 'aiterminal-drag-cursor-style';
+            dragStyleEl.id = 'atermio-drag-cursor-style';
             document.head.appendChild(dragStyleEl);
           }
         } else {
@@ -1863,7 +1867,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
         dragStyleEl.remove();
         dragStyleEl = null;
       }
-      document.getElementById('aiterminal-drag-cursor-style')?.remove();
+      document.getElementById('atermio-drag-cursor-style')?.remove();
 
       const dragInfo = pointerDragInfoRef.current;
       pointerDragInfoRef.current = null;
@@ -2134,10 +2138,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
       } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
-    // 3. Check 'application/aiterminal-files'
+    // 3. Check 'application/atermio-files'
     if (droppedFiles.length === 0) {
       try {
-        const dataStr = e.dataTransfer.getData('application/aiterminal-files');
+        const dataStr = e.dataTransfer.getData('application/atermio-files');
         if (dataStr) {
           const parsed = JSON.parse(dataStr);
           if (parsed && parsed.isLocal && Array.isArray(parsed.files)) {
@@ -2148,10 +2152,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
       } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
-    // 4. Check 'application/aiterminal-file'
+    // 4. Check 'application/atermio-file'
     if (droppedFiles.length === 0) {
       try {
-        const singleStr = e.dataTransfer.getData('application/aiterminal-file');
+        const singleStr = e.dataTransfer.getData('application/atermio-file');
         if (singleStr) {
           const parsed = JSON.parse(singleStr);
           if (parsed && parsed.isLocal && parsed.file) {
@@ -2265,7 +2269,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
     // 3. Files dragged from remote pane via dataTransfer
     if (droppedFiles.length === 0) {
       try {
-        const dataStr = e.dataTransfer.getData('application/aiterminal-files');
+        const dataStr = e.dataTransfer.getData('application/atermio-files');
         if (dataStr) {
           const parsed = JSON.parse(dataStr);
           if (parsed && !parsed.isLocal && Array.isArray(parsed.files)) {
@@ -2276,10 +2280,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
       } catch (nonFatalErr) { reportNonFatalError('FileManager', nonFatalErr); }
     }
 
-    // 4. Single file via application/aiterminal-file
+    // 4. Single file via application/atermio-file
     if (droppedFiles.length === 0) {
       try {
-        const singleStr = e.dataTransfer.getData('application/aiterminal-file');
+        const singleStr = e.dataTransfer.getData('application/atermio-file');
         if (singleStr) {
           const parsed = JSON.parse(singleStr);
           if (!parsed.isLocal && parsed.file) {
@@ -2556,12 +2560,54 @@ export const FileManager: React.FC<FileManagerProps> = ({
     }
   };
 
+  // Observe remote & local file table container widths so widening the sidebar, dock, or
+  // fullscreen pane automatically expands the Name column to reveal full filenames.
+  useEffect(() => {
+    if (!isOpen) return;
+    const remoteEl = tableContainerRef.current;
+    const localEl = localTableContainerRef.current;
+    const measure = () => {
+      if (remoteEl) {
+        const w = Math.floor(remoteEl.clientWidth);
+        setRemoteContainerWidth((prev) => (prev === w ? prev : w));
+      }
+      if (localEl) {
+        const w = Math.floor(localEl.clientWidth);
+        setLocalContainerWidth((prev) => (prev === w ? prev : w));
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    if (remoteEl) ro.observe(remoteEl);
+    if (localEl) ro.observe(localEl);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [isOpen, effectiveFullscreen, layoutMode, showLocalFiles]);
+
+  const effectiveColumnWidths = useMemo<Record<ColumnKey, number>>(() => {
+    const base: Record<ColumnKey, number> = {
+      ...DEFAULT_COLUMN_WIDTHS,
+      ...columnWidths,
+      actions: 78,
+    };
+    const otherSum = columnOrder.reduce(
+      (sum, key) => (key === 'name' ? sum : sum + (key === 'actions' ? 78 : base[key])),
+      0
+    );
+    const expandedName =
+      remoteContainerWidth > 0 ? Math.max(base.name, remoteContainerWidth - otherSum - 2) : base.name;
+    return { ...base, name: expandedName };
+  }, [columnOrder, columnWidths, remoteContainerWidth]);
+
   const tableMinWidth = useMemo(() => {
     return columnOrder.reduce((sum, key) => {
-      const w = key === 'actions' ? 78 : (columnWidths[key] || DEFAULT_COLUMN_WIDTHS[key]);
+      const w = key === 'actions' ? 78 : (effectiveColumnWidths[key] || DEFAULT_COLUMN_WIDTHS[key]);
       return sum + w;
     }, 0);
-  }, [columnOrder, columnWidths]);
+  }, [columnOrder, effectiveColumnWidths]);
 
   const renderRemoteTableCell = (file: RemoteFileInfo, colKey: ColumnKey) => (
     <FileManagerTableCell
@@ -2569,7 +2615,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       file={file}
       colKey={colKey}
       isLocal={false}
-      columnWidths={columnWidths}
+      columnWidths={effectiveColumnWidths}
       defaultColumnWidths={DEFAULT_COLUMN_WIDTHS}
       stagedRemoteFilesRef={stagedRemoteFilesRef}
       getBackendSession={getBackendSession}
@@ -2583,12 +2629,27 @@ export const FileManager: React.FC<FileManagerProps> = ({
     />
   );
 
+  const effectiveLocalColumnWidths = useMemo<Record<ColumnKey, number>>(() => {
+    const base: Record<ColumnKey, number> = {
+      ...DEFAULT_COLUMN_WIDTHS,
+      ...localColumnWidths,
+      actions: 78,
+    };
+    const otherSum = localColumnOrder.reduce(
+      (sum, key) => (key === 'name' ? sum : sum + (key === 'actions' ? 78 : base[key])),
+      0
+    );
+    const expandedName =
+      localContainerWidth > 0 ? Math.max(base.name, localContainerWidth - otherSum - 2) : base.name;
+    return { ...base, name: expandedName };
+  }, [localColumnOrder, localColumnWidths, localContainerWidth]);
+
   const localTableMinWidth = useMemo(() => {
     return localColumnOrder.reduce((sum, key) => {
-      const w = key === 'actions' ? 78 : (localColumnWidths[key] || DEFAULT_COLUMN_WIDTHS[key]);
+      const w = key === 'actions' ? 78 : (effectiveLocalColumnWidths[key] || DEFAULT_COLUMN_WIDTHS[key]);
       return sum + w;
     }, 0);
-  }, [localColumnOrder, localColumnWidths]);
+  }, [localColumnOrder, effectiveLocalColumnWidths]);
 
   const renderLocalTableCell = (file: RemoteFileInfo, colKey: ColumnKey) => (
     <FileManagerTableCell
@@ -2596,7 +2657,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
       file={file}
       colKey={colKey}
       isLocal={true}
-      columnWidths={localColumnWidths}
+      columnWidths={effectiveLocalColumnWidths}
       defaultColumnWidths={DEFAULT_COLUMN_WIDTHS}
       getFileIcon={getFileIcon}
       onNativeDragStart={handleNativeDragStart}
@@ -2607,6 +2668,18 @@ export const FileManager: React.FC<FileManagerProps> = ({
       t={t}
     />
   );
+
+  const autoFitNameColumn = (isLocalSide: boolean) => {
+    const list = isLocalSide ? filteredLocalFiles : filteredRemoteFiles;
+    if (list.length === 0) return;
+    const longest = list.reduce((max, f) => Math.max(max, f.name.length), 14);
+    const targetW = Math.min(720, Math.max(180, Math.round(longest * 7.6 + 52)));
+    if (isLocalSide) {
+      saveLocalColumnWidths({ ...localColumnWidths, name: targetW, actions: 78 });
+    } else {
+      saveColumnWidths({ ...columnWidths, name: targetW, actions: 78 });
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -3049,14 +3122,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
               >
                 <colgroup>
                   {localColumnOrder.map((colKey) => {
-                    const colW = colKey === 'actions' ? 78 : (localColumnWidths[colKey] || DEFAULT_COLUMN_WIDTHS[colKey]);
+                    const colW = colKey === 'actions' ? 78 : (effectiveLocalColumnWidths[colKey] || DEFAULT_COLUMN_WIDTHS[colKey]);
                     return <col key={colKey} style={{ width: `${colW}px` }} />;
                   })}
                 </colgroup>
                 <thead className="sticky top-0 bg-[#0c1220] z-10 text-[11px] text-slate-400 uppercase tracking-wider select-none">
                   <tr>
                     {localColumnOrder.map((colKey) => {
-                      const colW = colKey === 'actions' ? 78 : (localColumnWidths[colKey] || DEFAULT_COLUMN_WIDTHS[colKey]);
+                      const colW = colKey === 'actions' ? 78 : (effectiveLocalColumnWidths[colKey] || DEFAULT_COLUMN_WIDTHS[colKey]);
                       const isOver = dragOverLocalCol === colKey;
                       const isDragging = draggedLocalCol === colKey;
                       return (
@@ -3081,6 +3154,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
                           </div>
                           <div
                             onMouseDown={(e) => handleLocalResizeMouseDown(e, colKey)}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              if (colKey === 'name') autoFitNameColumn(true);
+                            }}
                             className="absolute right-0 top-0 bottom-0 w-2 cursor-col-resize hover:bg-indigo-500/60 z-20"
                           />
                         </th>
@@ -3798,14 +3875,14 @@ export const FileManager: React.FC<FileManagerProps> = ({
               >
                 <colgroup>
                   {columnOrder.map((colKey) => {
-                    const colW = colKey === 'actions' ? 78 : (columnWidths[colKey] || DEFAULT_COLUMN_WIDTHS[colKey]);
+                    const colW = colKey === 'actions' ? 78 : (effectiveColumnWidths[colKey] || DEFAULT_COLUMN_WIDTHS[colKey]);
                     return <col key={colKey} style={{ width: `${colW}px` }} />;
                   })}
                 </colgroup>
                 <thead className="sticky top-0 bg-[#0c1220] z-10 text-[11px] text-slate-400 uppercase tracking-wider select-none">
                   <tr>
                     {columnOrder.map((colKey) => {
-                      const colW = colKey === 'actions' ? 78 : (columnWidths[colKey] || DEFAULT_COLUMN_WIDTHS[colKey]);
+                      const colW = colKey === 'actions' ? 78 : (effectiveColumnWidths[colKey] || DEFAULT_COLUMN_WIDTHS[colKey]);
                       const isOver = dragOverCol === colKey;
                       const isDragging = draggedCol === colKey;
                       return (
@@ -3830,6 +3907,10 @@ export const FileManager: React.FC<FileManagerProps> = ({
                           </div>
                           <div
                             onMouseDown={(e) => handleResizeMouseDown(e, colKey)}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              if (colKey === 'name') autoFitNameColumn(false);
+                            }}
                             className="absolute right-0 top-0 bottom-0 w-2 cursor-col-resize hover:bg-indigo-500/60 z-20"
                           />
                         </th>

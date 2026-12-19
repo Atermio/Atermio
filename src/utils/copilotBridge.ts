@@ -1,6 +1,6 @@
 import type { AiAttachment } from '../types';
 
-export const COPILOT_ASK_EVENT = 'aiterminal-copilot-ask';
+export const COPILOT_ASK_EVENT = 'atermio-copilot-ask';
 
 export interface CopilotAskPayload {
   prompt?: string;
@@ -16,7 +16,7 @@ const MAX_PENDING_PAYLOADS = 10;
 
 /**
  * Queues or immediately delivers a Copilot prefill/ask request (such as "Screenshot & Ask AI")
- * and emits `aiterminal-copilot-ask` so `<App />` opens the lazy-loaded AI Copilot drawer.
+ * and emits `atermio-copilot-ask` so `<App />` opens the lazy-loaded AI Copilot drawer.
  * Eliminates the race condition where events fired before `AiCopilotDrawer` finishes mounting
  * were silently dropped.
  */

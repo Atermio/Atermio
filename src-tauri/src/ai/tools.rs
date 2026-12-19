@@ -138,7 +138,7 @@ impl AiEngine {
             "type": "function",
             "function": {
                 "name": "get_local_network_ips",
-                "description": "List the local workstation's active LAN IPv4 addresses (excluding 127.0.0.1 loopback) so remote switches, routers, or servers can reach AITerminal's built-in TFTP/FTP/HTTP servers.",
+                "description": "List the local workstation's active LAN IPv4 addresses (excluding 127.0.0.1 loopback) so remote switches, routers, or servers can reach Atermio's built-in TFTP/FTP/HTTP servers.",
                 "parameters": {
                     "type": "object",
                     "properties": {},
@@ -150,7 +150,7 @@ impl AiEngine {
             "type": "function",
             "function": {
                 "name": "manage_tftp_server",
-                "description": "Control AITerminal's built-in TFTP server (live-synced with Toolbox UI) for exporting/backing up switch/router configurations or serving firmware images. Supports status, start, stop, and list_files.",
+                "description": "Control Atermio's built-in TFTP server (live-synced with Toolbox UI) for exporting/backing up switch/router configurations or serving firmware images. Supports status, start, stop, and list_files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -188,7 +188,7 @@ impl AiEngine {
             "type": "function",
             "function": {
                 "name": "manage_ftp_server",
-                "description": "Control AITerminal's built-in FTP server (live-synced with Toolbox UI) for backing up or transferring switch/router configs and OS images. Supports status, start, stop, and list_files.",
+                "description": "Control Atermio's built-in FTP server (live-synced with Toolbox UI) for backing up or transferring switch/router configs and OS images. Supports status, start, stop, and list_files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -214,7 +214,7 @@ impl AiEngine {
             "type": "function",
             "function": {
                 "name": "manage_http_server",
-                "description": "Control AITerminal's built-in HTTP file server (live-synced with Toolbox UI) for serving/receiving configs, scripts, or firmware via curl/wget/fetch. Supports status, start, stop, and list_files.",
+                "description": "Control Atermio's built-in HTTP file server (live-synced with Toolbox UI) for serving/receiving configs, scripts, or firmware via curl/wget/fetch. Supports status, start, stop, and list_files.",
                 "parameters": {
                     "type": "object",
                     "properties": {

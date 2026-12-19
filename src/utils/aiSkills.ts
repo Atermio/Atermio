@@ -2,8 +2,8 @@ import { AiSkill } from '../types';
 import { BUILTIN_HUB_SKILLS } from '../data/builtinHubCatalog';
 import { reportNonFatalError } from './errorHandling';
 
-const STORAGE_KEY_SKILLS = 'aiterminal_ai_skills';
-const STORAGE_KEY_TOOLS_ENABLED = 'aiterminal_ai_tools_enabled';
+const STORAGE_KEY_SKILLS = 'atermio_ai_skills';
+const STORAGE_KEY_TOOLS_ENABLED = 'atermio_ai_tools_enabled';
 
 export const BUILTIN_AI_SKILLS: AiSkill[] = [
   {
@@ -120,7 +120,7 @@ export function getSavedAiSkills(): AiSkill[] {
 export function saveAiSkills(skills: AiSkill[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_SKILLS, JSON.stringify(skills));
-    window.dispatchEvent(new CustomEvent('aiterminal_skills_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_skills_updated'));
   } catch (nonFatalErr) {
     reportNonFatalError('aiSkills', nonFatalErr);
   }

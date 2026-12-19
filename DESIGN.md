@@ -1,14 +1,14 @@
-# AITerminal 核心架构与系统设计方案 (Architecture & Design Specification)
+# Atermio 核心架构与系统设计方案 (Architecture & Design Specification)
 
 > **版本**：v1.0.0 (Milestone Release)  
 > **更新时间**：2026-10-16  
-> **文档定位**：AITerminal 核心设计蓝图、系统交互规范与技术实现规范。
+> **文档定位**：Atermio 核心设计蓝图、系统交互规范与技术实现规范。
 
 ---
 
 ## 一、项目愿景与定位
 
-**AITerminal** 是一款对标 **阿里云 Cloud Shell / Workbench** 体验的高性能、智能化运维终端。它将传统的底层命令行控制台与新一代 **自主推理 Agent** 深度结合，旨在消除传统运维排障中高频的手动查错、参数翻找、命令误操作风险，提供兼具 **“原生终端极速响应”** 与 **“AI 自动推理规划诊断”** 的全流程运维伴侣。
+**Atermio** 是一款对标 **阿里云 Cloud Shell / Workbench** 体验的高性能、智能化运维终端。它将传统的底层命令行控制台与新一代 **自主推理 Agent** 深度结合，旨在消除传统运维排障中高频的手动查错、参数翻找、命令误操作风险，提供兼具 **“原生终端极速响应”** 与 **“AI 自动推理规划诊断”** 的全流程运维伴侣。
 
 ### 核心设计原则
 1. **运维第一，AI 赋能**：常规命令（如 `dir`、`ls`、`ping`、`git` 等）秒级直通底层，保持原生排版与纯净流式输出，绝不强制插手；自然语言意图或复杂排障任务主动激活 Agent 推理规划。
@@ -21,7 +21,7 @@
 
 ```
 +-----------------------------------------------------------------------+
-|                             AITerminal UI                             |
+|                             Atermio UI                             |
 |    React 18 + TypeScript + TailwindCSS + Lucide Icons + Vite 8.3       |
 +-----------------------------------+-----------------------------------+
                                     | IPC (Tauri v2 Invoke)
@@ -53,7 +53,7 @@
 
 ### 1. 终端流式混合渲染架构 (Terminal Stream Architecture)
 
-AITerminal 抛弃了传统终端将整个屏幕虚拟为单一不可编辑字符网格的限制，创造性地引入了 **`StreamBlock` 响应式流模型**：
+Atermio 抛弃了传统终端将整个屏幕虚拟为单一不可编辑字符网格的限制，创造性地引入了 **`StreamBlock` 响应式流模型**：
 
 ```typescript
 export type StreamBlockType = 
@@ -124,7 +124,7 @@ const isLatestActiveReview =
 
 ### 5. 原生环境驱动 Tab 补全引擎 (Native Environment-Driven Completion Engine)
 
-针对日常高频运维操作（特别是 SSH 远程运维、PowerShell 自动化与网络设备排障），AITerminal 彻底摒弃了“硬编码静态规则字典”的伪补全方案，全面接入底层系统与环境的原生补全机制：
+针对日常高频运维操作（特别是 SSH 远程运维、PowerShell 自动化与网络设备排障），Atermio 彻底摒弃了“硬编码静态规则字典”的伪补全方案，全面接入底层系统与环境的原生补全机制：
 
 1. **PowerShell 真实引擎直连 (Windows)**：
    - 底层由 Rust 动态驱动 PowerShell 官方 `[System.Management.Automation.CommandCompletion]::CompleteInput` 核心接口；
@@ -164,11 +164,11 @@ const isLatestActiveReview =
 
 ### 7. 会话管理器与多协议远程控制引擎 (Session Management & Multi-Protocol Remote Engine)
 
-AITerminal 对标 Xshell、SecureCRT、MobaXterm 构建了企业级会话资产管理器与底层通信架构：
+Atermio 对标 Xshell、SecureCRT、MobaXterm 构建了企业级会话资产管理器与底层通信架构：
 
 ```
 +-----------------------------------------------------------------------------------+
-|                            AITerminal 会话与凭据管理中心                           |
+|                            Atermio 会话与凭据管理中心                           |
 |  - 分组管理 (Session Groups): 默认分组 / Linux 服务器 / 核心交换机 / 串口调试设备   |
 |  - 凭据管理 (Credentials): 用户名 / 密码记忆 / 公私钥文件 (id_rsa) / 8-N-1 串口规范  |
 +-----------------------------------------+-----------------------------------------+

@@ -11,7 +11,7 @@ export function parseDfOutput(lines: string[]): StructuredOutputData | null {
 
   const headerLine = lines[headerIdx].trim();
   const hasType = /\bType\b/i.test(headerLine);
-  const hasInodes = /\biused\b/i.test(headerLine) && /%iused/i.test(headerLine);
+  const hasInodes = /\biused\b/i.test(headerLine) && (/\bifree\b/i.test(headerLine) || /%iused/i.test(headerLine));
   const pctHeader = /\bCapacity\b/i.test(headerLine) ? 'Capacity' : 'Use%';
   const headers = hasInodes
     ? hasType
@@ -25,9 +25,9 @@ export function parseDfOutput(lines: string[]): StructuredOutputData | null {
   // Number of columns strictly following the capacity/use% token before Mounted on (plus 1 for Mounted on itself)
   const afterPctCols = hasInodes ? 4 : 1;
 
-  const isPctOrDash = (tok: string): boolean => /^(?:\d+(?:\.\d+)?%|-)$/.test(tok);
+  const isPctOrDash = (tok: string): boolean => /^(?:\d+(?:\.\d+)?%|-|N\/A)$/i.test(tok);
   const isSizeOrNum = (tok: string): boolean =>
-    /^(?:\d+(?:\.\d+)?(?:[kmgtpe]i?b?|bi?)?|-)$/i.test(tok);
+    /^(?:\d+(?:\.\d+)?(?:[kmgtpe]i?b?|bi?)?|-|N\/A)$/i.test(tok);
 
   const rows: StructuredRow[] = [];
   let alertCount = 0;

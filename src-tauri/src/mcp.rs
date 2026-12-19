@@ -374,7 +374,7 @@ fn init_handshake_messages() -> (serde_json::Value, serde_json::Value) {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
             "clientInfo": {
-                "name": "AITerminal",
+                "name": "Atermio",
                 "version": "0.1.0"
             }
         }
@@ -491,8 +491,8 @@ pub async fn invoke_server_tool(
 }
 
 // ============================================================================
-// Part 2: Security-Gated AITerminal Built-In Inbound MCP Server
-// Exposes AITerminal sessions, switch CLI help, and Ops Knowledge Base over
+// Part 2: Security-Gated Atermio Built-In Inbound MCP Server
+// Exposes Atermio sessions, switch CLI help, and Ops Knowledge Base over
 // loopback Streamable HTTP (`http://127.0.0.1:<port>/mcp`) to external AI agents
 // (Claude Code, Cursor, Windsurf, OpenAI Agents) with Bearer Token auth,
 // credential isolation, privacy masking, and 3-tier operator command approval.
@@ -837,7 +837,7 @@ fn inbound_tools_catalog() -> serde_json::Value {
     serde_json::json!([
         {
             "name": "list_terminal_sessions",
-            "description": "List all configured and active SSH, Local Shell, Serial Console, and Telnet Switch sessions in AITerminal (zero credentials exposed).",
+            "description": "List all configured and active SSH, Local Shell, Serial Console, and Telnet Switch sessions in Atermio (zero credentials exposed).",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -862,7 +862,7 @@ fn inbound_tools_catalog() -> serde_json::Value {
         },
         {
             "name": "execute_session_command",
-            "description": "Execute a shell command (Linux/Windows/Container/SQL REPL) or single/multi-line network switch CLI command (Cisco IOS, H3C Comware, Huawei VRP, Ruijie) on an AITerminal session. Governed by AITerminal's 3-Tier Manual/Safe/Full Command Approval Engine.",
+            "description": "Execute a shell command (Linux/Windows/Container/SQL REPL) or single/multi-line network switch CLI command (Cisco IOS, H3C Comware, Huawei VRP, Ruijie) on an Atermio session. Governed by Atermio's 3-Tier Manual/Safe/Full Command Approval Engine.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -988,7 +988,7 @@ fn inbound_tools_catalog() -> serde_json::Value {
         },
         {
             "name": "search_ops_knowledge_base",
-            "description": "Search AITerminal's local DevOps Knowledge Base (Markdown runbooks, network topologies, VLAN plans, SOPs) using BM25 keyword retrieval.",
+            "description": "Search Atermio's local DevOps Knowledge Base (Markdown runbooks, network topologies, VLAN plans, SOPs) using BM25 keyword retrieval.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1006,7 +1006,7 @@ fn inbound_tools_catalog() -> serde_json::Value {
         },
         {
             "name": "read_ops_knowledge_doc",
-            "description": "Read lines from a specific document inside AITerminal's local DevOps Knowledge Base.",
+            "description": "Read lines from a specific document inside Atermio's local DevOps Knowledge Base.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1062,7 +1062,7 @@ fn resolve_mcp_session_id(
 
     if target_id.is_some() && sess_cfg.is_none() {
         return Err(format!(
-            "Session '{}' not found in AITerminal workspace. Call list_terminal_sessions first.",
+            "Session '{}' not found in Atermio workspace. Call list_terminal_sessions first.",
             target_id.unwrap_or_default()
         ));
     }
@@ -1354,7 +1354,7 @@ async fn execute_inbound_mcp_tool(
                 .clone();
             if !upty_mgr.has_session(&resolved_sid) {
                 return Err(format!(
-                    "Session '{}' does not have an open Unified Real PTY. Open the tab in AITerminal first.",
+                    "Session '{}' does not have an open Unified Real PTY. Open the tab in Atermio first.",
                     session_label
                 ));
             }
@@ -1648,7 +1648,7 @@ async fn execute_inbound_mcp_tool(
             };
             if target_id.is_some() && sess_cfg.is_none() {
                 return Err(format!(
-                    "Session '{}' not found in AITerminal workspace. Call list_terminal_sessions first.",
+                    "Session '{}' not found in Atermio workspace. Call list_terminal_sessions first.",
                     target_id.unwrap_or_default()
                 ));
             }
@@ -1853,7 +1853,7 @@ async fn execute_inbound_mcp_tool(
         }
         "search_ops_knowledge_base" => {
             if !ws_snapshot.kb_enabled {
-                return Ok("Local DevOps Knowledge Base is currently disabled in AITerminal.".to_string());
+                return Ok("Local DevOps Knowledge Base is currently disabled in Atermio.".to_string());
             }
             let query = args
                 .get("query")
@@ -1873,7 +1873,7 @@ async fn execute_inbound_mcp_tool(
             .map_err(|e| format!("KB search join error: {}", e))?;
 
             if hits.is_empty() {
-                return Ok("No matching documents found in AITerminal Knowledge Base.".to_string());
+                return Ok("No matching documents found in Atermio Knowledge Base.".to_string());
             }
             let formatted: Vec<String> = hits
                 .into_iter()
@@ -1901,7 +1901,7 @@ async fn execute_inbound_mcp_tool(
             .await
             .map_err(|e| format!("KB read join error: {}", e))?
         }
-        _ => Err(format!("Unknown AITerminal MCP tool '{}'", tool_name)),
+        _ => Err(format!("Unknown Atermio MCP tool '{}'", tool_name)),
     }
 }
 
@@ -1933,7 +1933,7 @@ async fn process_jsonrpc_message(
                         "tools": {}
                     },
                     "serverInfo": {
-                        "name": "aiterminal-ops-mcp",
+                        "name": "atermio-ops-mcp",
                         "version": "0.1.0"
                     }
                 }
@@ -2009,7 +2009,7 @@ async fn write_http_response(
 ) -> std::io::Result<()> {
     let bytes = body.as_bytes();
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: http://127.0.0.1\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-AITerminal-Token, Mcp-Session-Id\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: http://127.0.0.1\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Atermio-Token, Mcp-Session-Id\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
         status_line,
         content_type,
         bytes.len()
@@ -2062,7 +2062,7 @@ async fn handle_inbound_http_connection(
                     content_length = val.parse::<usize>().unwrap_or(0).min(2 * 1024 * 1024);
                 }
                 "authorization" => auth_header = val.to_string(),
-                "x-aiterminal-token" => alt_token = val.to_string(),
+                "x-atermio-token" => alt_token = val.to_string(),
                 "user-agent" => user_agent = val.chars().take(48).collect(),
                 _ => {}
             }
@@ -2086,7 +2086,7 @@ async fn handle_inbound_http_connection(
                 "id": null,
                 "error": {
                     "code": -32001,
-                    "message": "Unauthorized: valid Bearer token required for AITerminal Inbound MCP Server"
+                    "message": "Unauthorized: valid Bearer token required for Atermio Inbound MCP Server"
                 }
             })
             .to_string();
@@ -2104,7 +2104,7 @@ async fn handle_inbound_http_connection(
     if method == "GET" && (path == "/mcp" || path == "/health" || path == "/") {
         let info = serde_json::json!({
             "status": "ok",
-            "server": "aiterminal-ops-mcp",
+            "server": "atermio-ops-mcp",
             "protocol": "MCP Streamable HTTP (JSON-RPC 2.0)",
             "endpoint": format!("http://127.0.0.1:{}/mcp", cfg.port)
         })

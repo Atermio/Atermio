@@ -1684,7 +1684,7 @@ impl DeviceSessionManager {
                                 Outcome::PageLimit => (0, String::new()),
                                 Outcome::Closed => {
                                     if crate::remote::is_switch_exit_command(step_cmd) {
-                                        (0, "__AITERMINAL_SESSION_EXITED__".to_string())
+                                        (0, "__ATERMIO_SESSION_EXITED__".to_string())
                                     } else {
                                         (1, "Connection closed by remote device".to_string())
                                     }
@@ -1712,7 +1712,7 @@ impl DeviceSessionManager {
                                 latest_hostname = end_prompt;
                             }
 
-                            if stderr == "__AITERMINAL_SESSION_EXITED__" {
+                            if stderr == "__ATERMIO_SESSION_EXITED__" {
                                 final_exit_code = 0;
                                 final_stderr = stderr;
                                 break 'step_loop;
@@ -1728,7 +1728,7 @@ impl DeviceSessionManager {
                         Event::Closed(reason) => {
                             if crate::remote::is_switch_exit_command(step_cmd) {
                                 final_exit_code = 0;
-                                final_stderr = "__AITERMINAL_SESSION_EXITED__".to_string();
+                                final_stderr = "__ATERMIO_SESSION_EXITED__".to_string();
                             } else {
                                 fatal_err = Some(format!("Device session disconnected during execution: {:?}", reason));
                             }

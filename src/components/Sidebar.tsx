@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'rea
 import { createPortal } from 'react-dom';
 import { Session, SessionGroup, SavedSession } from '../types';
 import { Z_LAYER } from '../utils/zIndex';
+import { formatLocalizedSessionName } from '../utils/localShell';
 import {
   Terminal,
   Server,
@@ -157,27 +158,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setNewGroupPromptOpen(true);
   };
 
-  const getSessionDisplayName = (name: string, type: Session['type']) => {
-    if (type === 'local') {
-      if (
-        name.includes('PowerShell') ||
-        name === '本地终端 (PowerShell)' ||
-        name === 'Local Terminal (PowerShell)' ||
-        name.includes('控制台') ||
-        name.includes('Console')
-      ) {
-        return t('local_terminal_label');
-      }
-      if (name.startsWith('本地终端 #') || name.startsWith('Local Terminal #')) {
-        const num = name.replace(/[^0-9]/g, '');
-        return `${t('local_terminal')} #${num}`;
-      }
-      if (name === '本地终端' || name === 'Local Terminal') {
-        return t('local_terminal');
-      }
-    }
-    return name;
-  };
+  const getSessionDisplayName = (name: string, type: Session['type']) =>
+    formatLocalizedSessionName(name, type, t);
 
   const getGroupDisplayName = (group: SessionGroup) => {
     if (group.id === 'default' && (group.name === '默认分组' || group.name === 'Default Group')) {
@@ -426,7 +408,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // Sidebar width state and persistent storage
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
-      const saved = localStorage.getItem('aiterminal_sidebar_width');
+      const saved = localStorage.getItem('atermio_sidebar_width');
       if (saved) {
         const val = parseInt(saved, 10);
         if (!isNaN(val) && val >= 180 && val <= 600) return val;
@@ -469,7 +451,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   useEffect(() => {
     try {
-      localStorage.setItem('aiterminal_sidebar_width', String(sidebarWidth));
+      localStorage.setItem('atermio_sidebar_width', String(sidebarWidth));
     } catch (nonFatalErr) { reportNonFatalError('Sidebar', nonFatalErr); }
   }, [sidebarWidth]);
 

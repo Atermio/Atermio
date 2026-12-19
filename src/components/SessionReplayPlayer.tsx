@@ -666,8 +666,8 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
             ? 'You are a senior SRE / DevOps postmortem analyst reviewing an offline historical terminal session recording. Summarize strictly from the provided transcript into a clean, well-structured Markdown Ops Postmortem / Runbook report. Never attempt to inspect a live host or invoke any tools.'
             : '你是资深 SRE / 运维复盘专家，正在离线审阅一份历史终端录屏文字轨迹。请严格基于提供的录屏记录直接输出清晰、结构化的 Markdown 运维复盘与排障报告，不要尝试连接或核验实时主机，不要调用任何工具。'
           : lang.startsWith('en')
-          ? 'You are a DevOps automation architect distilling an offline historical terminal recording into a reusable AITerminal SKILL.md document with YAML frontmatter (name, slash_command, scope, description) followed by clear step-by-step instructions. Output ONLY the clean SKILL.md markdown without tool calls.'
-          : '你是运维自动化架构师，正在从历史终端录屏中离线提炼一份可复用的 AITerminal SKILL.md 技能文档（含标准 YAML Frontmatter：name、slash_command、scope、description，以及去噪后的分步排查与操作指令）。请直接输出纯净的 SKILL.md 内容，不要调用任何工具。';
+          ? 'You are a DevOps automation architect distilling an offline historical terminal recording into a reusable Atermio SKILL.md document with YAML frontmatter (name, slash_command, scope, description) followed by clear step-by-step instructions. Output ONLY the clean SKILL.md markdown without tool calls.'
+          : '你是运维自动化架构师，正在从历史终端录屏中离线提炼一份可复用的 Atermio SKILL.md 技能文档（含标准 YAML Frontmatter：name、slash_command、scope、description，以及去噪后的分步排查与操作指令）。请直接输出纯净的 SKILL.md 内容，不要调用任何工具。';
 
       let streamedRaw = '';
       let streamRafId: number | null = null;

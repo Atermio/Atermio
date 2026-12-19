@@ -91,8 +91,8 @@ describe('formatTerminalPrompt', () => {
     expect(formatGitProviderLabel(null)).toBe('Git');
 
     const sample = {
-      repo_name: 'aiterminal',
-      repo_slug: 'octocat/aiterminal',
+      repo_name: 'atermio',
+      repo_slug: 'octocat/atermio',
       provider: 'github',
       branch: 'main',
       dirty: true,
@@ -102,30 +102,59 @@ describe('formatTerminalPrompt', () => {
       ahead: 3,
       behind: 1,
     };
-    expect(formatGitPromptSummary(sample, false)).toBe('octocat/aiterminal · main* ↑3 ↓1');
+    expect(formatGitPromptSummary(sample, false)).toBe('octocat/atermio · main* ↑3 ↓1');
     expect(formatGitPromptSummary(sample, true)).toBe('main* ↑3 ↓1');
     expect(
       formatGitPromptSummary(
         { ...sample, repo_slug: null, dirty: false, ahead: 0, behind: 0 },
         false
       )
-    ).toBe('aiterminal · main');
+    ).toBe('atermio · main');
 
     expect(splitPromptSigil('[baiyong@BAIYONG src-tauri]❯')).toEqual({
       body: '[baiyong@BAIYONG src-tauri]',
       sigil: '❯',
     });
-    expect(splitPromptSigil('baiyong AITerminal ❯ ')).toEqual({
-      body: 'baiyong AITerminal',
+    expect(splitPromptSigil('baiyong Atermio ❯ ')).toEqual({
+      body: 'baiyong Atermio',
       sigil: '❯',
     });
-    expect(splitPromptSigil('PS E:\\AITerminal>')).toEqual({
-      body: 'PS E:\\AITerminal',
+    expect(splitPromptSigil('PS E:\\Atermio>')).toEqual({
+      body: 'PS E:\\Atermio',
       sigil: '>',
     });
     expect(splitPromptSigil('[baiyong@host ~]')).toEqual({
       body: '[baiyong@host ~]',
       sigil: '',
     });
+  });
+
+  it('preserves root `/` and collapses macOS/Linux home dirs to `~` in local prompts', () => {
+    const localSession: Session = {
+      id: 'local-1',
+      name: 'Local Terminal (Zsh)',
+      type: 'local',
+      groupId: 'default',
+      active: true,
+    };
+    const mk = (currentCwd: string, remoteHostname: string) =>
+      formatTerminalPrompt({
+        session: localSession,
+        isInteractivePasswordPrompt: false,
+        loginPromptStage: 'idle',
+        setupPromptLabel: '',
+        isSwitch: false,
+        runtimeUser: 'aestro',
+        remoteHostname,
+        currentCwd,
+        unifiedPrompt: '',
+        unifiedNestingDepth: 0,
+      });
+
+    expect(mk('/', 'AestrodeiMac')).toBe('[aestro@AestrodeiMac /]❯ ');
+    expect(mk('/Users/aestro', 'AestrodeiMac')).toBe('[aestro@AestrodeiMac ~]❯ ');
+    expect(mk('/Users/aestro/Projects', 'AestrodeiMac')).toBe('[aestro@AestrodeiMac Projects]❯ ');
+    expect(mk('/', '')).toBe('aestro / ❯ ');
+    expect(mk('C:\\', 'WIN11')).toBe('[aestro@WIN11 C:/]❯ ');
   });
 });

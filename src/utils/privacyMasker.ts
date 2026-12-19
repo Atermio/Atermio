@@ -269,7 +269,7 @@ export class PrivacyMasker {
   }
 }
 
-const STORAGE_KEY_PRIVACY_MASKING = 'aiterminal_privacy_masking_enabled';
+const STORAGE_KEY_PRIVACY_MASKING = 'atermio_privacy_masking_enabled';
 
 export function isPrivacyMaskingEnabled(): boolean {
   const val = localStorage.getItem(STORAGE_KEY_PRIVACY_MASKING);

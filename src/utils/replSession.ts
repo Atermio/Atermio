@@ -4,7 +4,7 @@ import { reportNonFatalError } from './errorHandling';
  * secret filtering for persisted history, and key-token parsing for Canvas AI Dock key suggestions.
  */
 
-const HISTORY_KEY_PREFIX = 'aiterminal_repl_history_';
+const HISTORY_KEY_PREFIX = 'atermio_repl_history_';
 const MAX_REPL_HISTORY = 300;
 
 /** Statements that must never be persisted (inline credentials / password changes). */

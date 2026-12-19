@@ -180,8 +180,8 @@ export interface UnifiedLiveSnapshot {
   repl_in_continuation?: boolean;
 }
 
-const STORAGE_KEY_REPL_VIEW_PREFS = 'aiterminal_interactive_mode_prefs';
-const STORAGE_KEY_HOST_VIEW_PREFS = 'aiterminal_host_view_prefs';
+const STORAGE_KEY_REPL_VIEW_PREFS = 'atermio_interactive_mode_prefs';
+const STORAGE_KEY_HOST_VIEW_PREFS = 'atermio_host_view_prefs';
 
 export type HostViewPreference = 'blocks' | 'canvas';
 

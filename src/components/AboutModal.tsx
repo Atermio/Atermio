@@ -57,11 +57,11 @@ export const AboutModal: React.FC<AboutModalProps> = ({
             <img
               src="/icon.png"
               className="w-14 h-14 object-contain drop-shadow-[0_8px_20px_rgba(56,189,248,0.22)] shrink-0"
-              alt="AITerminal"
+              alt="Atermio"
             />
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="text-xl font-bold text-slate-100 tracking-tight">AITerminal</h1>
+                <h1 className="text-xl font-bold text-slate-100 tracking-tight">Atermio</h1>
                 <span className="px-2 py-0.5 rounded-full bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 text-xs font-mono font-semibold">
                   v{CURRENT_APP_VERSION}
                 </span>
@@ -108,7 +108,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
             </div>
             <div className="flex items-center justify-between text-slate-400">
               <span>{t('about_license')}</span>
-              <span className="text-slate-200">MIT Open Source License</span>
+              <span className="text-slate-200">Apache License 2.0</span>
             </div>
           </div>
         </div>

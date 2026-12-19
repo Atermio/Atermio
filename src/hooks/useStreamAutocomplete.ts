@@ -112,7 +112,7 @@ export function useStreamAutocomplete(opts: UseStreamAutocompleteOptions) {
 
   const [ghostListAutoShow, setGhostListAutoShow] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('aiterminal_ghost_list_auto') !== 'false';
+      return localStorage.getItem('atermio_ghost_list_auto') !== 'false';
     } catch {
       return true;
     }
@@ -151,15 +151,15 @@ export function useStreamAutocomplete(opts: UseStreamAutocompleteOptions) {
   useEffect(() => {
     const syncPref = () => {
       try {
-        setGhostListAutoShow(localStorage.getItem('aiterminal_ghost_list_auto') !== 'false');
+        setGhostListAutoShow(localStorage.getItem('atermio_ghost_list_auto') !== 'false');
       } catch {
         setGhostListAutoShow(true);
       }
     };
-    window.addEventListener('aiterminal_ghost_list_auto_changed', syncPref);
+    window.addEventListener('atermio_ghost_list_auto_changed', syncPref);
     window.addEventListener('storage', syncPref);
     return () => {
-      window.removeEventListener('aiterminal_ghost_list_auto_changed', syncPref);
+      window.removeEventListener('atermio_ghost_list_auto_changed', syncPref);
       window.removeEventListener('storage', syncPref);
     };
   }, []);
@@ -168,8 +168,8 @@ export function useStreamAutocomplete(opts: UseStreamAutocompleteOptions) {
     setGhostListAutoShow((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem('aiterminal_ghost_list_auto', next ? 'true' : 'false');
-        window.dispatchEvent(new CustomEvent('aiterminal_ghost_list_auto_changed'));
+        localStorage.setItem('atermio_ghost_list_auto', next ? 'true' : 'false');
+        window.dispatchEvent(new CustomEvent('atermio_ghost_list_auto_changed'));
       } catch (nonFatalErr) {
         reportNonFatalError('useStreamAutocomplete', nonFatalErr);
       }

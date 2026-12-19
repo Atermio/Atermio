@@ -13,7 +13,7 @@ import { reportNonFatalError } from './errorHandling';
  * 4. Fast Baseline Table: Zero-latency baseline for classic Unix tools (top, vim, nano, less, su, ssh).
  */
 
-const STORAGE_KEY_INTERACTIVE_COMMANDS = 'aiterminal_dynamic_interactive_commands';
+const STORAGE_KEY_INTERACTIVE_COMMANDS = 'atermio_dynamic_interactive_commands';
 
 /** Fast baseline set for classic full-screen / dynamic dashboard programs */
 const BASELINE_FULLSCREEN_PROGRAMS = new Set([

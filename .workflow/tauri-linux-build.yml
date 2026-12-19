@@ -1,6 +1,6 @@
 version: '1.0'
-name: aiterminal-linux-build
-displayName: AITerminal Linux 自动化编译打包
+name: atermio-linux-build
+displayName: Atermio Linux 自动化编译打包
 
 triggers:
   trigger: manual
@@ -81,4 +81,4 @@ stages:
         displayName: 上传 Linux 安装包到 Gitee 制品库
         dependArtifact: LINUX_BUNDLES
         artifactRepository: default
-        artifactName: aiterminal-linux-x64
+        artifactName: atermio-linux-x64

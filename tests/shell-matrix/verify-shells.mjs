@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * AITerminal Multi-Shell Live Integration Matrix Runner.
+ * Atermio Multi-Shell Live Integration Matrix Runner.
  *
- * Verifies real shell execution of AITerminal's in-memory bootstrap hooks,
+ * Verifies real shell execution of Atermio's in-memory bootstrap hooks,
  * wire-command framing, UTF-8/CJK round-trips, exit-code propagation,
  * read-only $TMPDIR in-memory eval fallback, base64-absent degradation,
  * and nested-loader invariants across every available shell on the host or container:
@@ -146,7 +146,7 @@ __ait_c(){ _as=$((_as+1));printf '\\n__AITM_${nonce}_C_%d__\\n' $_as;}
 __ait_emit_d(){
 _ae=$?;_ai=0;${bashPcRun}_ac=$(_a6 "$PWD")
 ${promptEval}
-_am=;[ "$_at" != "$_apl" ]&&{ _apl=$_at;_am=$(_a6 "$_at");}
+_am=;[ "$_at" != "\${_apl:-}" ]&&{ _apl=$_at;_am=$(_a6 "$_at");}
 if [ $_ab = 0 ];then _ab=1;_af="READY_$_ac|$_ah|$(_a6 "$( (. /etc/os-release&&echo "\${PRETTY_NAME:-$NAME}")2>/dev/null||uname)")|$(_a6 "$(uname -r)")|$_ak|$_am"
 else [ $_as -le $_ad ]&&_as=$((_ad+1));_ad=$_as;__ait_c_next=$((_ad+1));_af="D_$_ae|$_ac|||$_ad|$_am";fi
 printf '\\033\\\\\\033[?7h\\033(B\\017\\n__AITM_${nonce}_%s__\\n' "$_af"
@@ -178,7 +178,7 @@ function buildPosixBootstrapChunks(nonce, cols = 120, rows = 36) {
     }
   }
   lines.push(
-    ` stty cols ${cols} rows ${rows} 2>/dev/null; printf '\\033[2J\\033[H'; eval "$(printf '%s' "$_ahb" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))"; unset _ahb`
+    ` stty cols ${cols} rows ${rows} echo 2>/dev/null; printf '\\033[2J\\033[H'; eval "$(printf '%s' "$_ahb" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))"; unset _ahb`
   );
   return lines;
 }
@@ -1157,7 +1157,7 @@ function runPowerShellBattery(psShell) {
 // 8. Main Entrypoint
 // ---------------------------------------------------------------------------
 
-console.log('=== AITerminal Multi-Shell Live Integration Matrix ===');
+console.log('=== Atermio Multi-Shell Live Integration Matrix ===');
 console.log(`Platform: ${process.platform} (${process.arch})`);
 
 if (!standalone) {

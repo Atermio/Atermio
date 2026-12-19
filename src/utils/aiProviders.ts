@@ -3,8 +3,8 @@ import { encryptSecret, decryptSecret } from './sessionStorage';
 import { ENC_V2_PREFIX, isVaultHydrated } from './vault';
 import { reportNonFatalError } from './errorHandling';
 
-export const STORAGE_KEY_AI_PROVIDER_PROFILES = 'aiterminal_ai_provider_profiles';
-export const AI_PROVIDER_PROFILES_UPDATED_EVENT = 'aiterminal_ai_provider_profiles_updated';
+export const STORAGE_KEY_AI_PROVIDER_PROFILES = 'atermio_ai_provider_profiles';
+export const AI_PROVIDER_PROFILES_UPDATED_EVENT = 'atermio_ai_provider_profiles_updated';
 
 export interface AiProviderPreset {
   id: string;

@@ -87,13 +87,13 @@ export function usePinnedSnippetShortcuts({
 
       if (e.shiftKey) {
         window.dispatchEvent(
-          new CustomEvent('aiterminal-insert-command', {
+          new CustomEvent('atermio-insert-command', {
             detail: { command: snippet.command, targetSessionId: activeSessionId },
           })
         );
       } else {
         window.dispatchEvent(
-          new CustomEvent('aiterminal-broadcast-command', {
+          new CustomEvent('atermio-broadcast-command', {
             detail: {
               commandsBySessionId: { [activeSessionId]: snippet.command },
             },

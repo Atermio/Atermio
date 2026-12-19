@@ -14,7 +14,7 @@ export const translations = {
 let currentLanguage: Language = (() => {
   try {
     if (typeof localStorage !== 'undefined') {
-      const saved = localStorage.getItem('aiterminal_language');
+      const saved = localStorage.getItem('atermio_language');
       if (saved === 'zh-CN' || saved === 'en-US') return saved;
     }
   } catch (nonFatalErr) {
@@ -32,7 +32,7 @@ export function setLanguage(lang: Language) {
   currentLanguage = lang;
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('aiterminal_language', lang);
+      localStorage.setItem('atermio_language', lang);
     }
   } catch (nonFatalErr) {
     reportNonFatalError('i18n', nonFatalErr);

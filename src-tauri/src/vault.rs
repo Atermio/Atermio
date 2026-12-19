@@ -29,7 +29,7 @@ use tauri::State;
 pub const ENC_V2_PREFIX: &str = "enc:v2:";
 pub const ENC_V1_PREFIX: &str = "enc:v1:";
 #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
-const KEYRING_SERVICE: &str = "com.baiyong.aiterminal.vault";
+const KEYRING_SERVICE: &str = "com.atermio.app.vault";
 #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
 const KEYRING_USER: &str = "master_dek_v1";
 const PBKDF2_ITERATIONS: u32 = 120_000;
@@ -130,7 +130,7 @@ pub fn get_vault_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
-        .or_else(|_| std::env::var("USERPROFILE").map(|p| PathBuf::from(p).join(".aiterminal")))
+        .or_else(|_| std::env::var("USERPROFILE").map(|p| PathBuf::from(p).join(".atermio")))
         .unwrap_or_else(|_| std::env::temp_dir());
 
     #[cfg(target_os = "macos")]
@@ -144,7 +144,7 @@ pub fn get_vault_dir() -> PathBuf {
         .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|_| std::env::temp_dir());
 
-    let dir = base.join("AITerminal").join("vault");
+    let dir = base.join("Atermio").join("vault");
     let _ = std::fs::create_dir_all(&dir);
     restrict_dir_permissions(&dir);
     dir

@@ -3,7 +3,7 @@ import type { I18nKey } from './zh-CN';
 // English (en-US) UI dictionary — compile-time key parity enforced via Record<I18nKey, string>
 export const enUS: Record<I18nKey, string> = {
   // Basic
-  app_title: 'AITerminal Smart Terminal',
+  app_title: 'Atermio Smart Terminal',
   cancel: 'Cancel',
   confirm: 'Confirm',
   save: 'Save',
@@ -43,7 +43,7 @@ export const enUS: Record<I18nKey, string> = {
   menu_unified_bar: 'Broadcast Bar',
   menu_shortcuts: 'Keyboard Shortcuts',
   menu_check_update: 'Check for Updates',
-  menu_about: 'About AITerminal',
+  menu_about: 'About Atermio',
   menu_settings: 'System Settings',
 
   // System Monitor & Status Bar
@@ -548,7 +548,7 @@ export const enUS: Record<I18nKey, string> = {
   exporting_backup: 'Exporting...',
   file_selected: 'Selected: ',
   click_select_backup_file: 'Click to select backup file (.aiterm or .json)',
-  backup_format_tip: 'Supports encrypted or plaintext backup packages exported from AITerminal',
+  backup_format_tip: 'Supports encrypted or plaintext backup packages exported from Atermio',
   backup_encrypted_tip: 'Backup is encrypted. Enter master password to decrypt',
   decrypt_btn: 'Decrypt File',
   import_mode_label: 'Select Import Mode:',
@@ -825,7 +825,7 @@ export const enUS: Record<I18nKey, string> = {
   broadcast_actual_preview: 'Commands that will be sent to each session:',
 
   // About
-  about_title: 'About AITerminal',
+  about_title: 'About Atermio',
   about_subtitle: 'Next-generation AI Agent powered cross-platform smart ops terminal',
   about_version: 'Version',
   about_desc: 'Next-generation AI-powered high-performance cross-platform operations terminal. Features instant PTY, native Jump Host tunneling, smart multi-split pane collaboration, session logging, and semantic colorization.',
@@ -840,7 +840,7 @@ export const enUS: Record<I18nKey, string> = {
   feat_split_desc: 'Flexible single/dual/quad split panes with broadcast command dispatch',
   about_platform: 'Technology Stack',
   about_license: 'License',
-  about_copyright: '© 2026 AITerminal Team. All rights reserved.',
+  about_copyright: '© 2026 Atermio Team. All rights reserved.',
 
   // Updater
   update_title: 'Software Update',
@@ -1519,7 +1519,7 @@ export const enUS: Record<I18nKey, string> = {
   subcli_inject_run: 'Inject & Run',
   subcli_insert_only: 'Insert Only',
   repl_transcript_summary: 'Interactive Sub-CLI Transcript (Preserved)',
-  mcp_inbound_title: 'AITerminal Built-In MCP Server (For External AI Agents)',
+  mcp_inbound_title: 'Atermio Built-In MCP Server (For External AI Agents)',
   mcp_inbound_desc: 'Expose a security-gated Streamable HTTP MCP server on loopback 127.0.0.1 so Claude Code, Cursor, or Claude Desktop can inspect masked terminal context, probe switch "?" syntax, and execute operator-approved commands.',
   mcp_inbound_enable: 'Enable Local MCP Server',
   mcp_inbound_port: 'Listen Port',
@@ -1699,7 +1699,7 @@ export const enUS: Record<I18nKey, string> = {
   cloud_backend_gist: 'GitHub Gist',
   cloud_backend_gist_desc: 'Zero-setup private GitHub Gist storage with one-click private Gist creation',
   cloud_backend_dropbox: 'Dropbox',
-  cloud_backend_dropbox_desc: 'Syncs to /aiterminal-sync via Dropbox API v2',
+  cloud_backend_dropbox_desc: 'Syncs to /atermio-sync via Dropbox API v2',
   cloud_backend_onedrive: 'OneDrive',
   cloud_backend_onedrive_desc: 'Syncs to OneDrive App Folder (AppRoot) via Microsoft Graph API v1.0',
   cloud_backend_gdrive: 'Google Drive',
@@ -2075,7 +2075,7 @@ export const enUS: Record<I18nKey, string> = {
   bastion_tab_presets: 'Cloud & Expect Presets',
   bastion_das_guide_title: 'Bastion Zero-Modification Integration',
   bastion_das_guide_desc:
-    'AITerminal natively parses SecureCRT (/SSH2 /L /PASSWORD /P), Xshell (-url), and PuTTY CLI flags with single-instance tab forwarding. Simply point your bastion client tool path to the executable below:',
+    'Atermio natively parses SecureCRT (/SSH2 /L /PASSWORD /P), Xshell (-url), and PuTTY CLI flags with single-instance tab forwarding. Simply point your bastion client tool path to the executable below:',
   bastion_tpl_securecrt: 'SecureCRT-Compatible Template',
   bastion_tpl_xshell: 'Xshell-Compatible Template',
   bastion_tpl_putty: 'PuTTY-Compatible Template',
@@ -2086,7 +2086,7 @@ export const enUS: Record<I18nKey, string> = {
   bastion_proto_desc: 'Register user-level URL protocol handlers without Administrator privileges (works with portable binaries).',
   bastion_proto_active: 'Registered',
   bastion_proto_jms_desc: 'Handles jms:// links launched from JumpServer Web UI ("Open in Native Client").',
-  bastion_proto_aiterminal_desc: 'Native AITerminal URI scheme for internal ops portals and runbook deep-links.',
+  bastion_proto_atermio_desc: 'Native Atermio URI scheme for internal ops portals and runbook deep-links.',
   bastion_proto_generic_desc: 'Handles standard terminal links from browsers or documentation directly in a new tab.',
   bastion_proto_register: 'Register Handler',
   bastion_proto_unregister: 'Unregister',
@@ -2108,8 +2108,8 @@ export const enUS: Record<I18nKey, string> = {
   bastion_menu_expect_desc: 'Preconfigured Expect step chain for legacy text-menu bastions with automatic host selection & 2FA injection.',
   // Unified Ecosystem Hub & One-Click Deploy
   hub_btn: 'Hub',
-  hub_btn_tip: 'Open AITerminal Hub: AI Skills · MCP Tools · One-Click Deploy Recipes · KB Packs',
-  hub_title: 'AITerminal Hub',
+  hub_btn_tip: 'Open Atermio Hub: AI Skills · MCP Tools · One-Click Deploy Recipes · KB Packs',
+  hub_title: 'Atermio Hub',
   hub_subtitle: 'Skills · MCP · Deploy · KB',
   hub_nav_featured: 'Featured',
   hub_nav_skills: 'AI Skills Hub',
@@ -2289,7 +2289,7 @@ export const enUS: Record<I18nKey, string> = {
   data_storage_apply_btn: 'Apply Path',
   data_storage_open_btn: 'Open Folder',
   data_storage_reset_btn: 'Reset to Default',
-  data_storage_picker_title: 'Select AITerminal Session Storage Directory',
+  data_storage_picker_title: 'Select Atermio Session Storage Directory',
   data_storage_updated_msg: 'Storage directory updated and current sessions & preferences synced to the new folder',
   data_storage_reset_msg: 'Restored default storage directory and synced current configuration',
   data_storage_loaded_msg: 'Switched directory and loaded existing sessions & preferences from disk',

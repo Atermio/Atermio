@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "aiterminal",
+  "productName": "Atermio",
   "version": "0.1.0",
-  "identifier": "com.baiyong.aiterminal",
+  "identifier": "com.atermio.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "AITerminal",
+        "title": "Atermio",
         "width": 1100,
         "height": 720,
         "minWidth": 800,

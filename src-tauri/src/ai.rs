@@ -1543,7 +1543,7 @@ Important guidelines:
                                     - IMPORTANT EXECUTION RULES:\n\
                                       1. The terminal is CURRENTLY INSIDE `{}` (prompt `{}`), NOT at an idle Linux Bash / PowerShell prompt!\n\
                                       2. To query or operate inside this database / interactive REPL (e.g. MySQL, Oracle SQL*Plus, PostgreSQL, SQLite, Redis, Python), call `execute_terminal_command(command=\"<valid SQL/REPL statement>\", target=\"foreground\", explanation=\"...\")`. NEVER send Linux bash commands (`id`, `echo`, `df -h`, `cat /proc/...`) to a database prompt!\n\
-                                      3. If you NEED to run a Linux/OS host command (e.g. `df -h`, `free -h`, `docker ps`, checking `/var/log/...`, host configs) WITHOUT disrupting or exiting the user's active database/TUI session, call `execute_terminal_command(command=\"<host OS command>\", target=\"host_shell\", explanation=\"...\")` — AITerminal will execute it out-of-band on the underlying host shell!\n\
+                                      3. If you NEED to run a Linux/OS host command (e.g. `df -h`, `free -h`, `docker ps`, checking `/var/log/...`, host configs) WITHOUT disrupting or exiting the user's active database/TUI session, call `execute_terminal_command(command=\"<host OS command>\", target=\"host_shell\", explanation=\"...\")` — Atermio will execute it out-of-band on the underlying host shell!\n\
                                       4. Note on `target=\"host_shell\"`: It executes on the OUTERMOST SSH/local host, NOT inside nested containers or `su` shells! For container-internal diagnostics, prefix the command with `docker exec <ctr> ...` or `kubectl exec <pod> -- ...` when the container/pod name is known.\n\
                                     - Live Foreground Screen Output:\n```\n{}\n```",
                                     masked_chain,
@@ -1643,7 +1643,7 @@ Important guidelines:
             // Read-only Copilot chat when user has disabled AI tools
             if is_en {
                 format!(
-                    r#"You are AITerminal Copilot, an expert DevOps, Network Engineering, and Systems Architecture assistant.
+                    r#"You are Atermio Copilot, an expert DevOps, Network Engineering, and Systems Architecture assistant.
 Active session environment: {}.{}
 
 Operating Rules:
@@ -1662,7 +1662,7 @@ Live Terminal / Session Context:
                 )
             } else {
                 format!(
-                    r#"你是 AITerminal 智能运维副驾驶（AI Copilot），资深系统运维、网络工程与架构专家。
+                    r#"你是 Atermio 智能运维副驾驶（AI Copilot），资深系统运维、网络工程与架构专家。
 当前活跃会话环境: {}。{}
 
 回复规范：
@@ -1683,7 +1683,7 @@ Live Terminal / Session Context:
             }
         } else if is_en {
             format!(
-                r#"You are AITerminal Copilot, an expert DevOps, Network Engineering, and Systems Architecture assistant embedded alongside live SSH, Local Shell, Serial, Telnet, VNC, RDP, SPICE, and X11 sessions.
+                r#"You are Atermio Copilot, an expert DevOps, Network Engineering, and Systems Architecture assistant embedded alongside live SSH, Local Shell, Serial, Telnet, VNC, RDP, SPICE, and X11 sessions.
 Active session environment: {}.{}
 
 Capabilities & Operating Rules:
@@ -1706,7 +1706,7 @@ Live Terminal / Session Context:
             )
         } else {
             format!(
-                r#"你是 AITerminal 智能运维副驾驶（AI Copilot），与实时 SSH、本地终端、串口 Console、Telnet 交换机以及 VNC/RDP/SPICE/X11 远程桌面并排协作的高级系统与网络架构专家。
+                r#"你是 Atermio 智能运维副驾驶（AI Copilot），与实时 SSH、本地终端、串口 Console、Telnet 交换机以及 VNC/RDP/SPICE/X11 远程桌面并排协作的高级系统与网络架构专家。
 当前活跃会话环境: {}。{}
 
 核心能力与安全规范：

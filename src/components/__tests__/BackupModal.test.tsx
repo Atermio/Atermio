@@ -17,7 +17,7 @@ describe('BackupModal plaintext secret stripping & portable preferences export',
     setLanguage('en-US');
     invokeMock.mockReset();
     localStorage.setItem(
-      'aiterminal_ai_config',
+      'atermio_ai_config',
       JSON.stringify({
         enabled: true,
         baseUrl: 'https://api.openai.com/v1',

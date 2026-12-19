@@ -145,7 +145,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     const text = getBufferContext(budget.bufferLines);
     if (!text.trim()) return;
     window.dispatchEvent(
-      new CustomEvent('aiterminal-pane-snapshot', {
+      new CustomEvent('atermio-pane-snapshot', {
         detail: {
           sessionId: parentSessionId,
           recentText: truncateTerminalContextTail(text, budget.totalMaxChars),

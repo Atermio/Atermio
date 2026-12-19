@@ -22,7 +22,7 @@ src-tauri/gen/schemas/
 *.dylib
 *.msi
 *.app
-aiterminal.exe
+atermio.exe
 
 # Logs & Debug Output
 logs/
@@ -33,7 +33,7 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 run_log.txt
-aiterminal_debug.log
+atermio_debug.log
 
 # Environment variables & secrets
 .env

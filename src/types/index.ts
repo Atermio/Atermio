@@ -72,7 +72,7 @@ export interface Session {
   encoding?: SessionEncoding;
   defaultMode?: 'native' | 'shell' | 'agent';
   sftpOnly?: boolean; // Standalone SFTP file-manager-only tab (spawns zero SSH shell PTY)
-  sftpInitialPath?: string; // Optional starting remote path from `sftp://host/path` or `aiterminal://`
+  sftpInitialPath?: string; // Optional starting remote path from `sftp://host/path` or `atermio://`
   jumpServerMeta?: JumpServerSessionMeta; // JumpServer API provenance for minting dedicated persistent SFTP tokens
   // Serial Console parameters
   serialPort?: string;
@@ -345,7 +345,7 @@ export interface AiChatResponse {
   proposed_file_edits: ProposedFileEdit[];
 }
 
-export type AiTerminalContextPreset = 'compact' | 'standard' | 'extended' | 'deep' | 'custom';
+export type AtermioContextPreset = 'compact' | 'standard' | 'extended' | 'deep' | 'custom';
 
 export interface AiConfig {
   enabled: boolean;
@@ -358,7 +358,7 @@ export interface AiConfig {
   agentMode?: boolean; // Agent automation mode toggle (default false)
   maxAgentSteps?: number; // Max steps for Agent automation (default 5)
   toolsEnabled?: boolean; // Enable autonomous read-only Agent diagnostic tools (default true)
-  terminalContextPreset?: AiTerminalContextPreset; // Terminal context window budget sent to LLM
+  terminalContextPreset?: AtermioContextPreset; // Terminal context window budget sent to LLM
   terminalContextMaxBlocks?: number; // Recent command/prompt blocks included when preset is 'custom'
   terminalContextMaxCharsPerBlock?: number; // Max characters kept per command output block
   terminalContextTotalMaxChars?: number; // Total max terminal context characters sent to LLM
@@ -958,7 +958,7 @@ export interface JumpServerTestResult {
   message: string;
 }
 
-// ==================== AITerminal Hub & One-Click Deploy ====================
+// ==================== Atermio Hub & One-Click Deploy ====================
 
 export type HubTrustLevel = 'official' | 'community' | 'private';
 

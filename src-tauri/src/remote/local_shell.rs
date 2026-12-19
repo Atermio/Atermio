@@ -55,7 +55,7 @@ pub fn get_local_system_history() -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
     for line in &raw_lines[start_idx..] {
         let t = line.trim();
-        if t.is_empty() || t.contains("__AITERMINAL_") {
+        if t.is_empty() || t.contains("__ATERMIO_") {
             continue;
         }
         if result.last().map(|last| last != t).unwrap_or(true) {
@@ -68,7 +68,7 @@ pub fn get_local_system_history() -> Vec<String> {
 /// Appends local command to native history file for bidirectional sync.
 pub fn append_local_system_history(command: &str) {
     let trimmed = command.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains("__AITERMINAL_") {
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains("__ATERMIO_") {
         return;
     }
 
@@ -142,12 +142,18 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     } else {
         let mut c = std::process::Command::new("bash");
         c.args(&["--norc", "--noprofile", "-s"]);
+        c.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
         c
     };
 
-    if let Some(dir) = initial_cwd {
-        if !dir.trim().is_empty() && dir.trim() != "~" {
-            let _ = cmd.current_dir(dir);
+    if let Some(dir) = initial_cwd.filter(|d| !d.trim().is_empty() && d.trim() != "~") {
+        let _ = cmd.current_dir(dir);
+    } else {
+        #[cfg(not(target_os = "windows"))]
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() && std::path::Path::new(&home).is_dir() {
+                let _ = cmd.current_dir(home);
+            }
         }
     }
 
@@ -228,9 +234,9 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     });
 
     let init_script = if cfg!(target_os = "windows") {
-        "chcp 65001 >$null\n$__ait_utf8 = [System.Text.UTF8Encoding]::new($false)\n[Console]::InputEncoding = $__ait_utf8\n[Console]::OutputEncoding = $__ait_utf8\n$OutputEncoding = $__ait_utf8\nif (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering = 'Ansi' }\nfunction prompt { \"\" }\nfunction ll { Get-ChildItem -Force @args }\nfunction la { Get-ChildItem -Force @args }\n[Console]::Out.WriteLine(\"__AITERMINAL_LOCAL_READY__\")\n[Console]::Out.Flush()\n"
+        "chcp 65001 >$null\n$__ait_utf8 = [System.Text.UTF8Encoding]::new($false)\n[Console]::InputEncoding = $__ait_utf8\n[Console]::OutputEncoding = $__ait_utf8\n$OutputEncoding = $__ait_utf8\nif (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering = 'Ansi' }\nfunction prompt { \"\" }\nfunction ll { Get-ChildItem -Force @args }\nfunction la { Get-ChildItem -Force @args }\n[Console]::Out.WriteLine(\"__ATERMIO_LOCAL_READY__\")\n[Console]::Out.Flush()\n"
     } else {
-        "shopt -s expand_aliases 2>/dev/null\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nunalias ll la 2>/dev/null\nif ls --color=always /dev/null >/dev/null 2>&1; then\n  ll() { ls -l --color=always \"$@\"; }\n  la() { ls -A --color=always \"$@\"; }\nelse\n  ll() { ls -lG \"$@\"; }\n  la() { ls -AG \"$@\"; }\nfi\necho \"__AITERMINAL_LOCAL_READY__\"\n"
+        "shopt -s expand_aliases 2>/dev/null\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nunalias ll la 2>/dev/null\nif ls --color=always /dev/null >/dev/null 2>&1; then\n  ll() { ls -l --color=always \"$@\"; }\n  la() { ls -A --color=always \"$@\"; }\nelse\n  ll() { ls -lG \"$@\"; }\n  la() { ls -AG \"$@\"; }\nfi\necho \"__ATERMIO_LOCAL_READY__\"\n"
     };
 
     if let Err(e) = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush()) {
@@ -243,7 +249,7 @@ fn spawn_persistent_local_shell(initial_cwd: Option<&str>) -> Result<PersistentL
     while wait_start.elapsed() < Duration::from_millis(4000) {
         match line_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => {
-                if line.trim().contains("__AITERMINAL_LOCAL_READY__") {
+                if line.trim().contains("__ATERMIO_LOCAL_READY__") {
                     ready = true;
                     break;
                 }
@@ -335,7 +341,7 @@ where
         while shell.line_rx.try_recv().is_ok() {}
 
         let safe_exec_tag = execution_id.replace('-', "_");
-        let meta_prefix = format!("__AITERMINAL_META_{}__", safe_exec_tag);
+        let meta_prefix = format!("__ATERMIO_META_{}__", safe_exec_tag);
 
         let payload = if cfg!(target_os = "windows") {
             let cd_stmt = match cwd {

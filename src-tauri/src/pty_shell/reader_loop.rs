@@ -123,7 +123,7 @@ fn finalize_unified_pty_exit(
             rt.active_cmd.completed = Some(UnifiedCommandResult {
                 stdout: clean_out,
                 stderr: if is_exit_cmd {
-                    "__AITERMINAL_SESSION_EXITED__".to_string()
+                    "__ATERMIO_SESSION_EXITED__".to_string()
                 } else {
                     "Session closed".to_string()
                 },

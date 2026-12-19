@@ -83,7 +83,7 @@ impl SimpleFtpClient {
         let u = user.unwrap_or("anonymous");
         let (user_code, user_resp) = client.send_cmd(&format!("USER {}", u))?;
         if user_code == 331 {
-            let p = pass.unwrap_or("anonymous@aiterminal.com");
+            let p = pass.unwrap_or("anonymous@atermio.com");
             let (pass_code, pass_resp) = client.send_cmd(&format!("PASS {}", p))?;
             if pass_code != 230 {
                 return Err(format!("FTP authentication failed: {}", pass_resp));

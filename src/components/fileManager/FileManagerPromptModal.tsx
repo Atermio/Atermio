@@ -53,7 +53,7 @@ export const FileManagerPromptModal: React.FC<FileManagerPromptModalProps> = ({
         if (e.key === 'Enter') {
           e.preventDefault();
           const btn = document.getElementById(
-            'aiterminal-prompt-confirm-btn'
+            'atermio-prompt-confirm-btn'
           ) as HTMLButtonElement | null;
           btn?.click();
         } else if (e.key === 'Escape') {
@@ -95,7 +95,7 @@ export const FileManagerPromptModal: React.FC<FileManagerPromptModalProps> = ({
             {t('cancel')}
           </button>
           <button
-            id="aiterminal-prompt-confirm-btn"
+            id="atermio-prompt-confirm-btn"
             type="button"
             autoFocus={promptDialog.type === 'delete'}
             onClick={async () => {

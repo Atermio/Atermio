@@ -245,7 +245,7 @@ pub async fn prepare_remote_file_for_drag(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "downloaded_file".to_string());
 
-        let temp_dir = std::env::temp_dir().join("AITerminal").join("drag_staging");
+        let temp_dir = std::env::temp_dir().join("Atermio").join("drag_staging");
         std::fs::create_dir_all(&temp_dir)
             .map_err(|e| format!("Failed to create temp drag dir: {}", e))?;
 
@@ -272,7 +272,7 @@ pub async fn download_remote_file_to_temp(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "temp_file".to_string());
 
-        let temp_dir = std::env::temp_dir().join("AITerminal").join("remote_open");
+        let temp_dir = std::env::temp_dir().join("Atermio").join("remote_open");
         std::fs::create_dir_all(&temp_dir)
             .map_err(|e| format!("Failed to create local open cache dir: {}", e))?;
 
@@ -700,13 +700,13 @@ mod tests {
     #[test]
     fn save_and_read_local_text_file_roundtrip_creates_parents_and_preserves_utf8() {
         let root = std::env::temp_dir().join(format!(
-            "aiterminal_local_ops_test_{}",
+            "atermio_local_ops_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
         let file = root.join("nested").join("config.toml");
         let path_str = file.to_string_lossy().to_string();
-        let payload = "title = \"AITerminal 配置\"\nport = 17380\n";
+        let payload = "title = \"Atermio 配置\"\nport = 17380\n";
 
         let saved = save_local_text_file(path_str.clone(), payload.to_string())
             .expect("save_local_text_file should succeed");
@@ -724,7 +724,7 @@ mod tests {
     #[test]
     fn apply_local_file_with_backup_creates_timestamped_backup_on_overwrite() {
         let root = std::env::temp_dir().join(format!(
-            "aiterminal_local_backup_test_{}",
+            "atermio_local_backup_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -756,7 +756,7 @@ mod tests {
     #[test]
     fn read_local_attachment_file_handles_text_images_and_guards_limits() {
         let root = std::env::temp_dir().join(format!(
-            "aiterminal_local_attach_test_{}",
+            "atermio_local_attach_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);

@@ -4,7 +4,7 @@
 //! Design highlights:
 //! - True SFTP binary framing (zero shell-command parsing, zero MOTD/.bashrc pollution,
 //!   zero shell-injection surface, full support for `ForceCommand internal-sftp` chroot servers).
-//! - Inherits 100% of AITerminal's SSH transport features (`SSH_ASKPASS`, Vault managed keys,
+//! - Inherits 100% of Atermio's SSH transport features (`SSH_ASKPASS`, Vault managed keys,
 //!   `JumpHost`, `ProxyCommand`, custom algorithms, IPv6, Windows `CREATE_NO_WINDOW`).
 //! - Persistent connection pool (`SFTP_POOL`) eliminates per-click SSH handshakes and
 //!   `MaxStartups` rate-limit failures across Windows, macOS, and Linux.
@@ -1742,7 +1742,7 @@ impl LiveSftpChannel {
                 "sftp_v3",
             ) {
                 cmd.env("SSH_ASKPASS", &script_path);
-                cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+                cmd.env("ATERMIO_ASKPASS_DIR", &auth_dir);
                 cmd.env("SSH_ASKPASS_REQUIRE", "force");
                 cmd.env("DISPLAY", "1");
                 temp_askpass = Some(auth_dir);

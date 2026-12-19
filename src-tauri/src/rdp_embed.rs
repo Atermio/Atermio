@@ -612,7 +612,7 @@ mod win_impl {
         pub _tunnel: Option<SshPortTunnel>,
     }
 
-    const RDP_HOST_CLASS_NAME: &str = "AITerminalRdpHost";
+    const RDP_HOST_CLASS_NAME: &str = "AtermioRdpHost";
 
     unsafe fn ensure_host_window_class() -> Vec<u16> {
         static REGISTER_ONCE: Once = Once::new();
@@ -734,7 +734,7 @@ mod win_impl {
             let owner = parent_hwnd as Hwnd;
             let host_cls = ensure_host_window_class();
             let h_inst = GetModuleHandleW(ptr::null());
-            let title = to_wide("AITerminal Embedded RDP");
+            let title = to_wide("Atermio Embedded RDP");
 
             // Compute screen position relative to the Tauri owner window so the owned WS_POPUP
             // always renders above WebView2's DirectComposition surface without taskbar clutter.

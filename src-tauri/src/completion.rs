@@ -46,7 +46,7 @@ pub fn prewarm_remote_host_commands(sess: &crate::remote::RemoteSessionConfig) {
         let mut cmds: Vec<String> = stdout
             .lines()
             .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty() && !l.contains("__AITERMINAL_"))
+            .filter(|l| !l.is_empty() && !l.contains("__ATERMIO_"))
             .collect();
         for builtin in LINUX_COMMON_COMMANDS {
             cmds.push((*builtin).to_string());
@@ -885,7 +885,7 @@ fn query_remote_cached_tokens(
         let mut items: Vec<String> = stdout
             .lines()
             .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty() && !l.contains("__AITERMINAL_"))
+            .filter(|l| !l.is_empty() && !l.contains("__ATERMIO_"))
             .collect();
         items.sort();
         items.dedup();
@@ -1609,7 +1609,7 @@ pub fn complete_input(
                             let mut cmds: Vec<String> = stdout
                                 .lines()
                                 .map(|l| l.trim().to_string())
-                                .filter(|l| !l.is_empty() && !l.contains("__AITERMINAL_"))
+                                .filter(|l| !l.is_empty() && !l.contains("__ATERMIO_"))
                                 .collect();
                             for builtin in LINUX_COMMON_COMMANDS {
                                 cmds.push((*builtin).to_string());
@@ -1892,7 +1892,7 @@ pub fn complete_input(
                                         && l != "./"
                                         && l != ".."
                                         && l != "../"
-                                        && !l.contains("__AITERMINAL_")
+                                        && !l.contains("__ATERMIO_")
                                 })
                                 .collect();
                             raw_entries_opt = Some(parsed);

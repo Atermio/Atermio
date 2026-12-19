@@ -18,7 +18,7 @@ describe('cloudSync per-provider configuration isolation', () => {
     cfg = {
       ...cfg,
       backendType: 'webdav',
-      endpoint: 'https://dav.jianguoyun.com/dav/AITerminal',
+      endpoint: 'https://dav.jianguoyun.com/dav/Atermio',
       namespace: 'work-dav',
       authType: 'basic',
       username: 'alice@example.com',
@@ -54,7 +54,7 @@ describe('cloudSync per-provider configuration isolation', () => {
 
     // Switch back to WebDAV — original WebDAV settings and sync cursor must be preserved
     const backToDav = switchCloudSyncBackend(gitCfg, 'webdav');
-    expect(backToDav.endpoint).toBe('https://dav.jianguoyun.com/dav/AITerminal');
+    expect(backToDav.endpoint).toBe('https://dav.jianguoyun.com/dav/Atermio');
     expect(backToDav.username).toBe('alice@example.com');
     expect(backToDav.password).toBe('dav-secret-password');
     expect(backToDav.namespace).toBe('work-dav');
@@ -64,7 +64,7 @@ describe('cloudSync per-provider configuration isolation', () => {
     saveCloudSyncConfig(backToDav);
     const reloaded = getCloudSyncConfig();
     expect(reloaded.backendType).toBe('webdav');
-    expect(reloaded.endpoint).toBe('https://dav.jianguoyun.com/dav/AITerminal');
+    expect(reloaded.endpoint).toBe('https://dav.jianguoyun.com/dav/Atermio');
     expect(reloaded.password).toBe('dav-secret-password');
 
     const reloadedS3 = switchCloudSyncBackend(reloaded, 's3');
@@ -75,7 +75,7 @@ describe('cloudSync per-provider configuration isolation', () => {
 
   it('migrates legacy flat config strictly into its own backend profile without polluting others', () => {
     localStorage.setItem(
-      'aiterminal_cloud_sync_config',
+      'atermio_cloud_sync_config',
       JSON.stringify({
         enabled: true,
         backendType: 'webdav',

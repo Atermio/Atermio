@@ -10,7 +10,7 @@
 //!   `-ssh user@host -P <port> -pw <pass> -i <key>`
 //! - URI Schemes:
 //!   `jms://<base64_json>` (JumpServer official web launcher)
-//!   `aiterminal://connect?protocol=ssh&host=...&port=...&user=...&password=...`
+//!   `atermio://connect?protocol=ssh&host=...&port=...&user=...&password=...`
 //!   `ssh://user:pass@host:port`, `telnet://host:port`, `rdp://user:pass@host:port`
 
 use base64::{
@@ -25,7 +25,7 @@ use url::Url;
 pub struct ExternalLaunchRequest {
     #[serde(default)]
     pub launch_id: String,
-    pub source: String,   // "securecrt_cli" | "xshell_cli" | "putty_cli" | "jumpserver_uri" | "jumpserver_api" | "aiterminal_uri" | "standard_uri"
+    pub source: String,   // "securecrt_cli" | "xshell_cli" | "putty_cli" | "jumpserver_uri" | "jumpserver_api" | "atermio_uri" | "standard_uri"
     pub protocol: String, // "ssh" | "sftp" | "telnet" | "rdp" | "vnc"
     pub name: String,
     pub host: String,
@@ -456,7 +456,7 @@ fn parse_standard_uri_lenient(trimmed: &str) -> Result<ExternalLaunchRequest, St
     })
 }
 
-/// Parses `aiterminal://connect?...` or standard `ssh://`, `sftp://`, `telnet://`, `rdp://`, `vnc://` URIs.
+/// Parses `atermio://connect?...` or standard `ssh://`, `sftp://`, `telnet://`, `rdp://`, `vnc://` URIs.
 pub fn parse_uri_launch(raw: &str) -> Result<ExternalLaunchRequest, String> {
     let trimmed = raw.trim().trim_matches('"');
     let lower = trimmed.to_lowercase();
@@ -475,7 +475,7 @@ pub fn parse_uri_launch(raw: &str) -> Result<ExternalLaunchRequest, String> {
     };
     let scheme = parsed.scheme().to_lowercase();
 
-    if scheme == "aiterminal" {
+    if scheme == "atermio" {
         let mut params = std::collections::HashMap::<String, String>::new();
         for (k, v) in parsed.query_pairs() {
             params.insert(k.to_lowercase(), v.to_string());
@@ -489,7 +489,7 @@ pub fn parse_uri_launch(raw: &str) -> Result<ExternalLaunchRequest, String> {
             .get("host")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| "aiterminal:// URI missing `host` parameter".to_string())?;
+            .ok_or_else(|| "atermio:// URI missing `host` parameter".to_string())?;
         let default_port = default_port_for_protocol(&protocol);
         let port = params
             .get("port")
@@ -509,7 +509,7 @@ pub fn parse_uri_launch(raw: &str) -> Result<ExternalLaunchRequest, String> {
 
         return Ok(ExternalLaunchRequest {
             launch_id: new_launch_id(),
-            source: "aiterminal_uri".to_string(),
+            source: "atermio_uri".to_string(),
             protocol,
             name,
             host,
@@ -520,7 +520,7 @@ pub fn parse_uri_launch(raw: &str) -> Result<ExternalLaunchRequest, String> {
             jump_host,
             remote_command,
             initial_path,
-            raw_hint: "aiterminal://connect".to_string(),
+            raw_hint: "atermio://connect".to_string(),
         });
     }
 
@@ -615,7 +615,7 @@ pub fn parse_cli_args(args: &[String]) -> Option<ExternalLaunchRequest> {
         let low = only.to_lowercase();
         let looks_like_uri = low.starts_with("jms://")
             || low.starts_with("jms2://")
-            || low.starts_with("aiterminal://")
+            || low.starts_with("atermio://")
             || low.starts_with("ssh://")
             || low.starts_with("ssh2://")
             || low.starts_with("sftp://")
@@ -636,7 +636,7 @@ pub fn parse_cli_args(args: &[String]) -> Option<ExternalLaunchRequest> {
         let lower = a.to_lowercase();
         if lower.starts_with("jms://")
             || lower.starts_with("jms2://")
-            || lower.starts_with("aiterminal://")
+            || lower.starts_with("atermio://")
             || lower.starts_with("ssh://")
             || lower.starts_with("ssh2://")
             || lower.starts_with("sftp://")
@@ -1212,8 +1212,8 @@ mod tests {
         assert_eq!(sfx.user.as_deref(), Some("ops"));
         assert_eq!(sfx.host, "10.0.0.5");
 
-        // 4. aiterminal://connect?protocol=sftp&...&path=/tmp
-        let custom = parse_uri_launch("aiterminal://connect?protocol=sftp&host=10.0.1.43&port=2222&user=JMS-1&password=pw&path=/tmp").unwrap();
+        // 4. atermio://connect?protocol=sftp&...&path=/tmp
+        let custom = parse_uri_launch("atermio://connect?protocol=sftp&host=10.0.1.43&port=2222&user=JMS-1&password=pw&path=/tmp").unwrap();
         assert_eq!(custom.protocol, "sftp");
         assert_eq!(custom.initial_path.as_deref(), Some("/tmp"));
     }

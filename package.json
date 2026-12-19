@@ -1,7 +1,14 @@
 {
-  "name": "aiterminal",
+  "name": "atermio",
   "private": true,
   "version": "0.1.0",
+  "description": "Atermio — AI-Native Cross-Platform Terminal & Ops Workspace",
+  "license": "Apache-2.0",
+  "author": "Atermio <atermio@outlook.com>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Atermio/Atermio.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

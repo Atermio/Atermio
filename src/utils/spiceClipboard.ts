@@ -64,7 +64,7 @@ export function createRawAgentPayload(bytes: Uint8Array): SpiceBinaryPayload {
 }
 
 /**
- * Capability bitmask announced by AITerminal to the guest `spice-vdagent`.
+ * Capability bitmask announced by Atermio to the guest `spice-vdagent`.
  * Advertises modern on-demand selection-aware clipboard, LF line-endings, and max clipboard size
  * alongside standard mouse state / monitors config / reply capabilities.
  */

@@ -3,11 +3,11 @@ import { encryptSecret, decryptSecret } from './sessionStorage';
 import { ENC_V2_PREFIX, getCachedDecryptedSecret, isVaultHydrated } from './vault';
 import { reportNonFatalError } from './errorHandling';
 
-const STORAGE_KEY_KB_CONFIG = 'aiterminal_kb_config';
-const STORAGE_KEY_MCP_SERVERS = 'aiterminal_mcp_servers';
-const STORAGE_KEY_INBOUND_MCP = 'aiterminal_inbound_mcp_config';
-const STORAGE_KEY_APPROVAL_MODE = 'aiterminal_approval_mode';
-const STORAGE_KEY_AUTO_APPROVE = 'aiterminal_auto_approve';
+const STORAGE_KEY_KB_CONFIG = 'atermio_kb_config';
+const STORAGE_KEY_MCP_SERVERS = 'atermio_mcp_servers';
+const STORAGE_KEY_INBOUND_MCP = 'atermio_inbound_mcp_config';
+const STORAGE_KEY_APPROVAL_MODE = 'atermio_approval_mode';
+const STORAGE_KEY_AUTO_APPROVE = 'atermio_auto_approve';
 
 export function getApprovalMode(): ApprovalMode {
   try {
@@ -26,7 +26,7 @@ export function setGlobalApprovalMode(mode: ApprovalMode): void {
     localStorage.setItem(STORAGE_KEY_APPROVAL_MODE, mode);
     localStorage.setItem(STORAGE_KEY_AUTO_APPROVE, mode === 'full' ? 'true' : 'false');
     window.dispatchEvent(
-      new CustomEvent('aiterminal_approval_mode_changed', { detail: { mode } })
+      new CustomEvent('atermio_approval_mode_changed', { detail: { mode } })
     );
   } catch (nonFatalErr) {
     reportNonFatalError('aiEcosystem', nonFatalErr);
@@ -87,7 +87,7 @@ export function saveKbConfig(config: KbConfig): void {
       ),
     };
     localStorage.setItem(STORAGE_KEY_KB_CONFIG, JSON.stringify(normalized));
-    window.dispatchEvent(new CustomEvent('aiterminal_kb_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_kb_updated'));
   } catch (nonFatalErr) {
     reportNonFatalError('aiEcosystem', nonFatalErr);
   }
@@ -124,7 +124,7 @@ export function getSavedMcpServers(): McpServerConfig[] {
 export function saveMcpServers(servers: McpServerConfig[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_MCP_SERVERS, JSON.stringify(servers));
-    window.dispatchEvent(new CustomEvent('aiterminal_mcp_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_mcp_updated'));
   } catch (nonFatalErr) {
     reportNonFatalError('aiEcosystem', nonFatalErr);
   }
@@ -238,7 +238,7 @@ export function saveInboundMcpConfig(config: InboundMcpConfig): void {
       JSON.stringify({ ...config, bearer_token: storedToken })
     );
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('aiterminal_inbound_mcp_updated', { detail: config }));
+      window.dispatchEvent(new CustomEvent('atermio_inbound_mcp_updated', { detail: config }));
     }
   } catch (nonFatalErr) {
     reportNonFatalError('aiEcosystem', nonFatalErr);

@@ -209,7 +209,7 @@ pub fn cleanup_stale_auth_dirs() {
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("aiterminal_auth_") {
+                if name.starts_with("atermio_auth_") {
                     let is_stale = entry
                         .metadata()
                         .ok()

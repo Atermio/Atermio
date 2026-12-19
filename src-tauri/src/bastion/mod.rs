@@ -2,7 +2,7 @@
 //!
 //! Covers:
 //! 1. External CLI launch compatibility (SecureCRT `/SSH2` for DAS-Security/安恒, Xshell `-url`, PuTTY `-ssh`).
-//! 2. Custom URI scheme registration & handling (`aiterminal://`, `jms://`, `ssh://`, `telnet://`).
+//! 2. Custom URI scheme registration & handling (`atermio://`, `jms://`, `ssh://`, `telnet://`).
 //! 3. JumpServer REST API v1 asset tree discovery & Connection Token direct connect.
 //! 4. Cloud-native ProxyCommand preset templates & interactive menu bastion Expect scripts.
 
@@ -89,7 +89,7 @@ impl BastionState {
 #[tauri::command]
 pub fn bastion_get_launcher_info() -> BastionLauncherInfo {
     let exe = current_exe_path_string();
-    let protocols = ["aiterminal", "jms", "jms2", "ssh", "sftp", "telnet", "rdp", "vnc"]
+    let protocols = ["atermio", "jms", "jms2", "ssh", "sftp", "telnet", "rdp", "vnc"]
         .iter()
         .map(|s| query_scheme_status(s))
         .collect();
@@ -132,7 +132,7 @@ pub fn bastion_parse_external_input(input: String) -> Result<ExternalLaunchReque
     }
     let tokens = shell_split_simple(trimmed);
     parse_cli_args(&tokens)
-        .ok_or_else(|| "Unable to parse launch command or URI. Supported: SecureCRT /SSH2 /SFTP, Xshell -url, PuTTY -ssh -sftp, jms://, aiterminal://, ssh://, sftp://".to_string())
+        .ok_or_else(|| "Unable to parse launch command or URI. Supported: SecureCRT /SSH2 /SFTP, Xshell -url, PuTTY -ssh -sftp, jms://, atermio://, ssh://, sftp://".to_string())
 }
 
 #[tauri::command]

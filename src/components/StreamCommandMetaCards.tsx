@@ -3,6 +3,7 @@ import { Bot, Database, Play, ShieldAlert, Sparkles, Terminal, Zap } from 'lucid
 import type { CommandFixSuggestion } from '../utils/commandCorrector';
 import { replDialectLabel } from '../utils/unifiedPty';
 import { useI18n } from '../utils/i18n';
+import { useTheme } from '../utils/theme';
 
 export interface StreamCommandPrefixBadgesProps {
   replHeader?: { dialect: string; version?: string | null };
@@ -122,46 +123,107 @@ export interface StreamSessionBannerCardProps {
 }
 
 /**
- * Compact connection-established / session-restored card rendered inside the Block Stream.
+ * Compact connection-established / session-restored banner rendered inside the Block Stream,
+ * featuring the Atermio brand icon and connection metadata.
  */
 export const StreamSessionBannerCard: React.FC<StreamSessionBannerCardProps> = ({ bannerInfo }) => {
   const { t } = useI18n();
+  const { theme } = useTheme();
+  const isLight = Boolean(theme.isLight);
 
   return (
-    <div className="my-0.5 inline-flex flex-col min-w-[420px] max-w-full rounded border border-emerald-500/35 bg-[#0c1322] px-3 py-1.5 font-mono text-xs shadow-sm select-text">
-      <div className="flex items-center justify-between gap-4 leading-snug">
-        <div className="flex items-center gap-2 text-emerald-400 font-semibold">
-          <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />
-          <span>
-            [{bannerInfo.protocol} SESSION {bannerInfo.isReconnect ? 'RESTORED' : 'ESTABLISHED'}]
+    <div
+      className={`my-0.5 inline-flex items-center gap-3 min-w-[440px] max-w-full rounded-lg border px-3 py-2 font-mono text-xs shadow-sm select-text ${
+        isLight
+          ? 'border-emerald-300/80 bg-gradient-to-r from-slate-50 via-white to-emerald-50/40 text-slate-800'
+          : 'border-emerald-500/35 bg-gradient-to-r from-[#0a1324] via-[#0c1528] to-[#0a1824] text-slate-200'
+      }`}
+    >
+      {/* Software Brand Icon + Atermio Wordmark */}
+      <div
+        className={`flex items-center gap-2 pr-3 border-r shrink-0 select-none ${
+          isLight ? 'border-slate-200' : 'border-slate-800/90'
+        }`}
+      >
+        <div
+          className={`w-9 h-9 rounded-lg flex items-center justify-center p-0.5 border shrink-0 ${
+            isLight
+              ? 'bg-slate-900 border-sky-400/40 shadow-xs'
+              : 'bg-[#070c17] border-sky-500/30 shadow-[0_0_12px_rgba(56,189,248,0.18)]'
+          }`}
+        >
+          <img
+            src="/icon.png"
+            alt="Atermio"
+            className="w-7 h-7 object-contain rounded-md"
+          />
+        </div>
+        <div className="flex flex-col leading-none">
+          <span className="text-[12px] font-bold tracking-tight bg-gradient-to-r from-sky-400 via-cyan-300 to-emerald-400 bg-clip-text text-transparent">
+            Atermio
           </span>
-          <span className="text-slate-200 font-medium">
-            {bannerInfo.isReconnect ? t('session_reconnected') : t('session_ready')}
+          <span
+            className={`text-[9px] font-semibold tracking-widest uppercase mt-1 ${
+              isLight ? 'text-slate-500' : 'text-slate-500'
+            }`}
+          >
+            {bannerInfo.protocol}
           </span>
         </div>
-        <span className="text-[10px] text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.2 rounded font-medium">
-          {t('connected')}
-        </span>
       </div>
-      <div className="flex items-center flex-wrap gap-x-2.5 gap-y-0.5 mt-1 pt-1 border-t border-slate-800/80 text-[11px] text-slate-300 leading-snug">
-        <span>
-          <span className="text-slate-500">Target: </span>
-          <span className="text-cyan-300 font-medium">{bannerInfo.target}</span>
-        </span>
-        <span className="text-slate-700">│</span>
-        <span>
-          <span className="text-slate-500">Host: </span>
-          <span className="text-slate-200 font-medium">{bannerInfo.hostname}</span>
-        </span>
-        {bannerInfo.osInfo && (
-          <>
-            <span className="text-slate-700">│</span>
-            <span>
-              <span className="text-slate-500">System: </span>
-              <span className="text-slate-300">{bannerInfo.osInfo}</span>
+
+      {/* Connection Status & Target Details */}
+      <div className="flex flex-col min-w-0 flex-1">
+        <div className="flex items-center justify-between gap-4 leading-snug">
+          <div className="flex items-center gap-2 text-emerald-400 font-semibold min-w-0">
+            <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)] shrink-0" />
+            <span className="whitespace-nowrap">
+              [{bannerInfo.protocol} SESSION {bannerInfo.isReconnect ? 'RESTORED' : 'ESTABLISHED'}]
             </span>
-          </>
-        )}
+            <span className={`font-medium truncate ${isLight ? 'text-slate-700' : 'text-slate-200'}`}>
+              {bannerInfo.isReconnect ? t('session_reconnected') : t('session_ready')}
+            </span>
+          </div>
+          <span
+            className={`text-[10px] border px-1.5 py-0.2 rounded font-medium shrink-0 ${
+              isLight
+                ? 'text-emerald-700 bg-emerald-50 border-emerald-300'
+                : 'text-emerald-300/90 bg-emerald-500/10 border-emerald-500/25'
+            }`}
+          >
+            {t('connected')}
+          </span>
+        </div>
+        <div
+          className={`flex items-center flex-wrap gap-x-2.5 gap-y-0.5 mt-1 pt-1 border-t text-[11px] leading-snug ${
+            isLight ? 'border-slate-200 text-slate-600' : 'border-slate-800/80 text-slate-300'
+          }`}
+        >
+          <span>
+            <span className="text-slate-500">Target: </span>
+            <span className={`font-medium ${isLight ? 'text-sky-700' : 'text-cyan-300'}`}>
+              {bannerInfo.target}
+            </span>
+          </span>
+          <span className={isLight ? 'text-slate-300' : 'text-slate-700'}>│</span>
+          <span>
+            <span className="text-slate-500">Host: </span>
+            <span className={`font-medium ${isLight ? 'text-slate-800' : 'text-slate-200'}`}>
+              {bannerInfo.hostname}
+            </span>
+          </span>
+          {bannerInfo.osInfo && (
+            <>
+              <span className={isLight ? 'text-slate-300' : 'text-slate-700'}>│</span>
+              <span>
+                <span className="text-slate-500">System: </span>
+                <span className={isLight ? 'text-slate-700' : 'text-slate-300'}>
+                  {bannerInfo.osInfo}
+                </span>
+              </span>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

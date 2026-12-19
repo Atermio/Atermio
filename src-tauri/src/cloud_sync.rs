@@ -14,7 +14,7 @@ use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const SNAPSHOT_CONTENT_TYPE: &str = "application/vnd.aiterminal.sync+json";
+const SNAPSHOT_CONTENT_TYPE: &str = "application/vnd.atermio.sync+json";
 const DEFAULT_GITHUB_API: &str = "https://api.github.com";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const DROPBOX_API_BASE: &str = "https://api.dropboxapi.com/2";
@@ -22,7 +22,7 @@ const DROPBOX_CONTENT_BASE: &str = "https://content.dropboxapi.com/2";
 const MICROSOFT_GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const GOOGLE_DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const GOOGLE_DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
-const GIST_BLOB_PREFIX: &str = "AITERMINAL-GIST-BLOB-V1\n";
+const GIST_BLOB_PREFIX: &str = "ATERMIO-GIST-BLOB-V1\n";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -134,7 +134,7 @@ pub struct CloudSyncTestResult {
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent("AITerminal-CloudSync/1.0")
+        .user_agent("Atermio-CloudSync/1.0")
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))
 }
@@ -251,7 +251,7 @@ fn build_metadata_json(
     blob_path: &str,
 ) -> Value {
     json!({
-        "app": "AITerminal",
+        "app": "Atermio",
         "schemaVersion": 1,
         "namespace": validate_namespace(&cfg.namespace).unwrap_or_else(|_| "default".to_string()),
         "revision": payload.revision,
@@ -1018,7 +1018,7 @@ async fn git_upload(
         &blob_path,
         payload.content.as_bytes(),
         existing_blob_sha.as_deref(),
-        &format!("[AITerminal Cloud Sync] snapshot {}", payload.revision),
+        &format!("[Atermio Cloud Sync] snapshot {}", payload.revision),
     )
     .await?;
 
@@ -1041,7 +1041,7 @@ async fn git_upload(
         &meta_path,
         &serde_json::to_vec_pretty(&meta_json).map_err(|e| e.to_string())?,
         meta_sha.as_deref(),
-        &format!("[AITerminal Cloud Sync] metadata {}", payload.revision),
+        &format!("[Atermio Cloud Sync] metadata {}", payload.revision),
     )
     .await?;
 
@@ -1102,8 +1102,8 @@ fn gist_safe_component(s: &str) -> String {
 fn gist_filenames(cfg: &CloudSyncBackendConfig) -> (String, String) {
     let ns = gist_safe_component(&validate_namespace(&cfg.namespace).unwrap_or_else(|_| "default".into()));
     (
-        format!("aiterminal-{}-latest.json", ns),
-        format!("aiterminal-{}-latest.aiterm.txt", ns),
+        format!("atermio-{}-latest.json", ns),
+        format!("atermio-{}-latest.aiterm.txt", ns),
     )
 }
 
@@ -1294,7 +1294,7 @@ async fn gist_download(
     };
     let (meta_file, blob_file) = gist_filenames(cfg);
     let Some(meta_text) = gist_read_file_text(client, cfg, &gist, &meta_file).await? else {
-        return Err("remote_not_found: No AITerminal snapshot found in this Gist".to_string());
+        return Err("remote_not_found: No Atermio snapshot found in this Gist".to_string());
     };
     let val: Value = serde_json::from_str(&meta_text).map_err(|e| e.to_string())?;
     let meta = parse_remote_metadata(val, gist_revision_id(&gist));
@@ -1325,7 +1325,7 @@ fn dropbox_headers(cfg: &CloudSyncBackendConfig) -> Result<HeaderMap, String> {
 
 fn dropbox_paths(cfg: &CloudSyncBackendConfig) -> Result<(String, String, String), String> {
     let ns = validate_namespace(&cfg.namespace)?;
-    let root = format!("/aiterminal-sync/{}", ns);
+    let root = format!("/atermio-sync/{}", ns);
     Ok((
         root.clone(),
         format!("{}/latest.json", root),
@@ -1714,8 +1714,8 @@ fn google_drive_headers(cfg: &CloudSyncBackendConfig) -> Result<HeaderMap, Strin
 fn google_drive_object_names(cfg: &CloudSyncBackendConfig) -> (String, String) {
     let ns = gist_safe_component(&validate_namespace(&cfg.namespace).unwrap_or_else(|_| "default".into()));
     (
-        format!("aiterminal__{}__latest.json", ns),
-        format!("aiterminal__{}__latest.aiterm", ns),
+        format!("atermio__{}__latest.json", ns),
+        format!("atermio__{}__latest.aiterm", ns),
     )
 }
 
@@ -1836,7 +1836,7 @@ async fn gdrive_write_file(
         let updated: GDriveFile = resp.json().await.map_err(|e| e.to_string())?;
         Ok(updated.head_revision_id)
     } else {
-        let boundary = format!("aiterminal-{}", &sha256_hex(name.as_bytes())[..16]);
+        let boundary = format!("atermio-{}", &sha256_hex(name.as_bytes())[..16]);
         let meta = serde_json::to_vec(&json!({
             "name": name,
             "parents": ["appDataFolder"],
@@ -2005,8 +2005,8 @@ async fn http_json_upload(
     let blob_url = http_json_url(cfg, "blob")?;
     let mut headers = build_auth_headers(cfg)?;
     insert_header(&mut headers, CONTENT_TYPE.as_str(), SNAPSHOT_CONTENT_TYPE)?;
-    insert_header(&mut headers, "X-AITerminal-Revision", &payload.revision)?;
-    insert_header(&mut headers, "X-AITerminal-Device-Id", &payload.device_id)?;
+    insert_header(&mut headers, "X-Atermio-Revision", &payload.revision)?;
+    insert_header(&mut headers, "X-Atermio-Device-Id", &payload.device_id)?;
     if !payload.force.unwrap_or(false) {
         if let Some(prev) = payload.previous_etag.as_deref().filter(|s| !s.is_empty()) {
             insert_header(&mut headers, "If-Match", prev)?;
@@ -2176,19 +2176,19 @@ pub async fn cloud_sync_create_gist(
 ) -> Result<String, String> {
     let client = build_http_client()?;
     let ns = validate_namespace(namespace.as_deref().unwrap_or("default"))?;
-    let readme = format!("aiterminal-{}-readme.txt", gist_safe_component(&ns));
+    let readme = format!("atermio-{}-readme.txt", gist_safe_component(&ns));
     let mut headers = gist_headers(&token)?;
-    insert_header(&mut headers, USER_AGENT.as_str(), "AITerminal-CloudSync/1.0")?;
+    insert_header(&mut headers, USER_AGENT.as_str(), "Atermio-CloudSync/1.0")?;
     let resp = client
         .post(format!("{}/gists", DEFAULT_GITHUB_API))
         .headers(headers)
         .header(CONTENT_TYPE, "application/json")
         .json(&json!({
-            "description": format!("AITerminal Cloud Sync ({})", ns),
+            "description": format!("Atermio Cloud Sync ({})", ns),
             "public": false,
             "files": {
                 readme: {
-                    "content": "AITerminal Cloud Sync encrypted storage. Do not edit manually.\n"
+                    "content": "Atermio Cloud Sync encrypted storage. Do not edit manually.\n"
                 }
             }
         }))

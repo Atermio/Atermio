@@ -608,7 +608,7 @@ pub(super) fn build_unified_ssh_args_and_envs(
             "upty",
         ) {
             envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
-            envs.push(("AITERMINAL_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
+            envs.push(("ATERMIO_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
             envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
             if resolved_x11_display.is_none() {
                 envs.push(("DISPLAY".into(), "1".into()));

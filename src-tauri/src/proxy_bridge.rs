@@ -816,10 +816,11 @@ mod tests {
             .contains(&"HostKeyAlias=prod-ssh.internal".to_string()));
 
         let mut client = TcpStream::connect(("127.0.0.1", resolved.connect_port)).unwrap();
-        client.write_all(b"SSH-2.0-AITerminalTest\r\n").unwrap();
-        let mut echoed = [0u8; 24];
+        let banner = b"SSH-2.0-AtermioTest\r\n";
+        client.write_all(banner).unwrap();
+        let mut echoed = [0u8; 21];
         client.read_exact(&mut echoed).unwrap();
-        assert_eq!(&echoed, b"SSH-2.0-AITerminalTest\r\n");
+        assert_eq!(&echoed, banner);
         drop(client);
 
         let _ = proxy_handle.join();

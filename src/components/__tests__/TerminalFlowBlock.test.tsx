@@ -48,13 +48,13 @@ describe('TerminalFlowBlock DOM interactions', () => {
     const toCardBtn = screen.getByTitle(/Table|Card/i);
     fireEvent.click(toCardBtn);
     expect(screen.getByRole('button', { name: /Raw/i })).toBeTruthy();
-    expect(localStorage.getItem('aiterminal_structured_card_prefs')).toContain('"df":"card"');
+    expect(localStorage.getItem('atermio_structured_card_prefs')).toContain('"df":"card"');
 
     // Toggle back to Raw view
     fireEvent.click(screen.getByRole('button', { name: /Raw/i }));
     expect(screen.getByLabelText('18ms')).toBeTruthy();
     expect(screen.queryByText('18ms')).toBeNull();
-    expect(localStorage.getItem('aiterminal_structured_card_prefs')).toContain('"df":"raw"');
+    expect(localStorage.getItem('atermio_structured_card_prefs')).toContain('"df":"raw"');
   });
 
   it('collapses and expands block output cleanly via blockId callback', () => {

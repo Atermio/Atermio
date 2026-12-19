@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Z_LAYER } from '../utils/zIndex';
+import { formatLocalizedSessionName } from '../utils/localShell';
 import {
   AppWindow,
   Check,
@@ -53,7 +54,7 @@ const GROUP_COLOR_PRESETS = [
   '#c084fc',
 ];
 
-const VIEW_MODE_STORAGE_KEY = 'aiterminal_session_manager_view';
+const VIEW_MODE_STORAGE_KEY = 'atermio_session_manager_view';
 
 type SortKey = 'name' | 'type' | 'host' | 'recent';
 type ViewMode = 'table' | 'grid';
@@ -314,27 +315,8 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
     return group.name;
   };
 
-  const getSessionDisplayName = (name: string, type: Session['type']) => {
-    if (type === 'local') {
-      if (
-        name.includes('PowerShell') ||
-        name === '本地终端 (PowerShell)' ||
-        name === 'Local Terminal (PowerShell)' ||
-        name.includes('控制台') ||
-        name.includes('Console')
-      ) {
-        return t('local_terminal_label');
-      }
-      if (name.startsWith('本地终端 #') || name.startsWith('Local Terminal #')) {
-        const num = name.replace(/[^0-9]/g, '');
-        return `${t('local_terminal')} #${num}`;
-      }
-      if (name === '本地终端' || name === 'Local Terminal') {
-        return t('local_terminal');
-      }
-    }
-    return name;
-  };
+  const getSessionDisplayName = (name: string, type: Session['type']) =>
+    formatLocalizedSessionName(name, type, t);
 
   const getIcon = (type: SessionType, sizeClass = 'w-4 h-4') => {
     switch (type) {

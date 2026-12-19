@@ -1,7 +1,7 @@
 //! Windows ConPTY console helper process FFI and cross-platform process-tree BFS collector.
 
 /// Pure BFS descendant collector (deepest-first) used by Windows forced child-tree stop.
-/// Strictly excludes `root_pid` (the tab's PowerShell process), `self_pid` (AITerminal itself),
+/// Strictly excludes `root_pid` (the tab's PowerShell process), `self_pid` (Atermio itself),
 /// and console host processes (`conhost.exe`, `openconsole.exe`).
 #[cfg(any(windows, test))]
 pub(super) fn collect_descendant_pids(

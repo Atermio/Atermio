@@ -65,13 +65,13 @@ export function useStreamSkillsAndAttachments(sessionId: string, isAiThinking: b
       setAgentToolsEnabledState(isAiToolsEnabled());
       setKbEnabledState(getKbConfig().enabled);
     };
-    window.addEventListener('aiterminal_skills_updated', syncSkills);
-    window.addEventListener('aiterminal_kb_updated', syncSkills);
-    window.addEventListener('aiterminal_backup_imported', syncSkills);
+    window.addEventListener('atermio_skills_updated', syncSkills);
+    window.addEventListener('atermio_kb_updated', syncSkills);
+    window.addEventListener('atermio_backup_imported', syncSkills);
     return () => {
-      window.removeEventListener('aiterminal_skills_updated', syncSkills);
-      window.removeEventListener('aiterminal_kb_updated', syncSkills);
-      window.removeEventListener('aiterminal_backup_imported', syncSkills);
+      window.removeEventListener('atermio_skills_updated', syncSkills);
+      window.removeEventListener('atermio_kb_updated', syncSkills);
+      window.removeEventListener('atermio_backup_imported', syncSkills);
     };
   }, []);
 

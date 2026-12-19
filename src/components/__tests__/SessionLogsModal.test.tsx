@@ -31,13 +31,13 @@ describe('SessionLogsModal', () => {
         return Promise.resolve([
           {
             name: 'ssh_10_0_2_200_2026-12-06.log',
-            path: 'C:/AITerminal/logs/ssh_10_0_2_200_2026-12-06.log',
+            path: 'C:/Atermio/logs/ssh_10_0_2_200_2026-12-06.log',
             size: 2048,
             modified: 1796550000,
           },
           {
             name: 'local_powershell_2026-12-05.log',
-            path: 'C:/AITerminal/logs/local_powershell_2026-12-05.log',
+            path: 'C:/Atermio/logs/local_powershell_2026-12-05.log',
             size: 512,
             modified: 1796460000,
           },
@@ -53,7 +53,7 @@ describe('SessionLogsModal', () => {
         return Promise.resolve([]);
       }
       if (cmd === 'get_default_log_dir') {
-        return Promise.resolve('C:/AITerminal/logs');
+        return Promise.resolve('C:/Atermio/logs');
       }
       return Promise.resolve(null);
     });
@@ -101,7 +101,7 @@ describe('SessionLogsModal', () => {
         return Promise.resolve([]);
       }
       if (cmd === 'get_default_log_dir') {
-        return Promise.resolve('C:/AITerminal/logs');
+        return Promise.resolve('C:/Atermio/logs');
       }
       return Promise.resolve(null);
     });

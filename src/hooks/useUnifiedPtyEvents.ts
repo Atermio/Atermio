@@ -297,7 +297,7 @@ export function useUnifiedPtyEvents(opts: UseUnifiedPtyEventsOptions): void {
             const reqId = activeCopilotExecReqRef.current;
             activeCopilotExecReqRef.current = null;
             window.dispatchEvent(
-              new CustomEvent('aiterminal-copilot-exec-state', {
+              new CustomEvent('atermio-copilot-exec-state', {
                 detail: {
                   executionReqId: reqId,
                   phase: 'completed',

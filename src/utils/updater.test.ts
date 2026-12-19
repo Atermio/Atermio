@@ -15,23 +15,23 @@ describe('updater version comparison and manifest parsing', () => {
       tag_name: 'v0.2.1',
       body: 'Bug fixes and performance improvements.',
       published_at: '2026-12-10T08:00:00Z',
-      html_url: 'https://github.com/xiaoxiaofengye/aiterminal/releases/tag/v0.2.1',
+      html_url: 'https://github.com/Atermio/Atermio/releases/tag/v0.2.1',
       assets: [
         {
-          name: 'AITerminal_0.2.1_x64-setup.exe.sig',
+          name: 'Atermio_0.2.1_x64-setup.exe.sig',
           browser_download_url: 'https://github.com/x/y/releases/download/v0.2.1/setup.exe.sig',
         },
         {
-          name: 'AITerminal_0.2.1_x64-setup.exe',
-          browser_download_url: 'https://github.com/x/y/releases/download/v0.2.1/AITerminal_0.2.1_x64-setup.exe',
+          name: 'Atermio_0.2.1_x64-setup.exe',
+          browser_download_url: 'https://github.com/x/y/releases/download/v0.2.1/Atermio_0.2.1_x64-setup.exe',
         },
         {
-          name: 'AITerminal_0.2.1_aarch64.dmg',
-          browser_download_url: 'https://github.com/x/y/releases/download/v0.2.1/AITerminal_0.2.1_aarch64.dmg',
+          name: 'Atermio_0.2.1_aarch64.dmg',
+          browser_download_url: 'https://github.com/x/y/releases/download/v0.2.1/Atermio_0.2.1_aarch64.dmg',
         },
         {
-          name: 'AITerminal_0.2.1_amd64.AppImage',
-          browser_download_url: 'https://github.com/x/y/releases/download/v0.2.1/AITerminal_0.2.1_amd64.AppImage',
+          name: 'Atermio_0.2.1_amd64.AppImage',
+          browser_download_url: 'https://github.com/x/y/releases/download/v0.2.1/Atermio_0.2.1_amd64.AppImage',
         },
       ],
     };
@@ -39,15 +39,15 @@ describe('updater version comparison and manifest parsing', () => {
     const win = parseUpdateReleasePayload(githubRelease, '0.1.0', 'windows');
     expect(win.hasUpdate).toBe(true);
     expect(win.latestVersion).toBe('0.2.1');
-    expect(win.assetName).toBe('AITerminal_0.2.1_x64-setup.exe');
+    expect(win.assetName).toBe('Atermio_0.2.1_x64-setup.exe');
     expect(win.downloadUrl).toContain('x64-setup.exe');
-    expect(win.releasePageUrl).toBe('https://github.com/xiaoxiaofengye/aiterminal/releases/tag/v0.2.1');
+    expect(win.releasePageUrl).toBe('https://github.com/Atermio/Atermio/releases/tag/v0.2.1');
 
     const mac = parseUpdateReleasePayload(githubRelease, '0.1.0', 'macos');
-    expect(mac.assetName).toBe('AITerminal_0.2.1_aarch64.dmg');
+    expect(mac.assetName).toBe('Atermio_0.2.1_aarch64.dmg');
 
     const linux = parseUpdateReleasePayload(githubRelease, '0.1.0', 'linux');
-    expect(linux.assetName).toBe('AITerminal_0.2.1_amd64.AppImage');
+    expect(linux.assetName).toBe('Atermio_0.2.1_amd64.AppImage');
   });
 
   it('parses Gitee Releases API payload and derives release page URL when html_url is absent', () => {
@@ -58,11 +58,11 @@ describe('updater version comparison and manifest parsing', () => {
       assets: [
         {
           name: 'Source code (zip)',
-          browser_download_url: 'https://gitee.com/myorg/aiterminal/repository/archive/v0.3.0.zip',
+          browser_download_url: 'https://gitee.com/myorg/atermio/repository/archive/v0.3.0.zip',
         },
         {
-          name: 'AITerminal_0.3.0_x64_en-US.msi',
-          browser_download_url: 'https://gitee.com/myorg/aiterminal/releases/download/v0.3.0/AITerminal_0.3.0_x64_en-US.msi',
+          name: 'Atermio_0.3.0_x64_en-US.msi',
+          browser_download_url: 'https://gitee.com/myorg/atermio/releases/download/v0.3.0/Atermio_0.3.0_x64_en-US.msi',
         },
       ],
     };
@@ -71,13 +71,13 @@ describe('updater version comparison and manifest parsing', () => {
       giteeRelease,
       '0.1.0',
       'windows',
-      'https://gitee.com/api/v5/repos/myorg/aiterminal/releases/latest'
+      'https://gitee.com/api/v5/repos/myorg/atermio/releases/latest'
     );
     expect(parsed.hasUpdate).toBe(true);
     expect(parsed.latestVersion).toBe('0.3.0');
-    expect(parsed.assetName).toBe('AITerminal_0.3.0_x64_en-US.msi');
+    expect(parsed.assetName).toBe('Atermio_0.3.0_x64_en-US.msi');
     expect(parsed.downloadUrl).toContain('.msi');
-    expect(parsed.releasePageUrl).toBe('https://gitee.com/myorg/aiterminal/releases/tag/v0.3.0');
+    expect(parsed.releasePageUrl).toBe('https://gitee.com/myorg/atermio/releases/tag/v0.3.0');
     expect(parsed.publishDate).toBe('2026-12-11T00:00:00+08:00');
   });
 
@@ -85,23 +85,23 @@ describe('updater version comparison and manifest parsing', () => {
     const manifest = {
       version: '0.2.5',
       releaseNotes: 'Enterprise mirror release',
-      releasePageUrl: 'https://mirror.internal/aiterminal/',
+      releasePageUrl: 'https://mirror.internal/atermio/',
       platforms: {
         windows: {
-          url: 'https://mirror.internal/aiterminal/AITerminal-0.2.5-setup.exe',
-          fileName: 'AITerminal-0.2.5-setup.exe',
+          url: 'https://mirror.internal/atermio/Atermio-0.2.5-setup.exe',
+          fileName: 'Atermio-0.2.5-setup.exe',
         },
-        linux: 'https://mirror.internal/aiterminal/AITerminal-0.2.5.AppImage',
+        linux: 'https://mirror.internal/atermio/Atermio-0.2.5.AppImage',
       },
     };
 
     const win = parseUpdateReleasePayload(manifest, '0.2.5', 'windows');
     expect(win.hasUpdate).toBe(false);
-    expect(win.downloadUrl).toBe('https://mirror.internal/aiterminal/AITerminal-0.2.5-setup.exe');
-    expect(win.assetName).toBe('AITerminal-0.2.5-setup.exe');
+    expect(win.downloadUrl).toBe('https://mirror.internal/atermio/Atermio-0.2.5-setup.exe');
+    expect(win.assetName).toBe('Atermio-0.2.5-setup.exe');
 
     const linux = parseUpdateReleasePayload(manifest, '0.1.0', 'linux');
     expect(linux.hasUpdate).toBe(true);
-    expect(linux.downloadUrl).toBe('https://mirror.internal/aiterminal/AITerminal-0.2.5.AppImage');
+    expect(linux.downloadUrl).toBe('https://mirror.internal/atermio/Atermio-0.2.5.AppImage');
   });
 });

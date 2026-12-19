@@ -10,7 +10,7 @@ use base64::Engine;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(super) fn build_powershell_bootstrap(nonce: &str) -> String {
     // Runs silently in-memory inside the active PowerShell ConPTY session.
-    // Removes PSReadLine redraw noise (AITerminal provides its own input bar & ghost completion),
+    // Removes PSReadLine redraw noise (Atermio provides its own input bar & ghost completion),
     // sets UTF-8 I/O, defines `__ait_c` (CommandStart) and `prompt` (emits one-shot `READY` on the
     // first idle prompt so zero stale `D` frame ever races the first command, then emits `D` after
     // every subsequent command with live CWD/Host/User).
@@ -86,7 +86,7 @@ __ait_c(){{ _as=$((_as+1));printf '\n__AITM_{n}_C_%d__\n' $_as;}}
 __ait_emit_d(){{
 _ae=$?;_ai=0;{bpc_run}_ac=$(_a6 "$PWD")
 {peval}
-_am=;[ "$_at" != "$_apl" ]&&{{ _apl=$_at;_am=$(_a6 "$_at");}}
+_am=;[ "$_at" != "${{_apl:-}}" ]&&{{ _apl=$_at;_am=$(_a6 "$_at");}}
 if [ $_ab = 0 ];then _ab=1;_af="READY_$_ac|$_ah|$(_a6 "$( (. /etc/os-release&&echo "${{PRETTY_NAME:-$NAME}}")2>/dev/null||uname)")|$(_a6 "$(uname -r)")|$_ak|$_am"
 else [ $_as -le $_ad ]&&_as=$((_ad+1));_ad=$_as;__ait_c_next=$((_ad+1));_af="D_$_ae|$_ac|||$_ad|$_am";fi
 printf '\033\\\033[?7h\033(B\017\n__AITM_{n}_%s__\n' "$_af"
@@ -142,7 +142,7 @@ pub(super) fn build_posix_bootstrap_chunks(nonce: &str, cols: u16, rows: u16) ->
         }
     }
     lines.push(format!(
-        " stty cols {} rows {} 2>/dev/null; printf '\\033[2J\\033[H'; eval \"$(printf '%s' \"$_ahb\" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))\"; unset _ahb\r",
+        " stty cols {} rows {} echo 2>/dev/null; printf '\\033[2J\\033[H'; eval \"$(printf '%s' \"$_ahb\" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))\"; unset _ahb\r",
         cols, rows
     ));
     lines

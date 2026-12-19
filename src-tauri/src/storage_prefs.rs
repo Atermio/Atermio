@@ -33,7 +33,7 @@ pub(crate) fn default_app_data_dir(app: &AppHandle) -> PathBuf {
     let dir = app
         .path()
         .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("aiterminal"));
+        .unwrap_or_else(|_| std::env::temp_dir().join("atermio"));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -127,7 +127,7 @@ pub(crate) fn save_custom_data_dir_config(
                 return Err(format!("Target path '{}' is not a valid directory", raw));
             }
             // Verify writability via temporary probe file
-            let probe = candidate.join(".aiterminal_write_probe.tmp");
+            let probe = candidate.join(".atermio_write_probe.tmp");
             std::fs::write(&probe, b"ok")
                 .map_err(|e| format!("Directory '{}' is not writable: {}", raw, e))?;
             let _ = std::fs::remove_file(&probe);
@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn test_data_storage_dir_selection_and_atomic_json_mirrors() {
-        let root = std::env::temp_dir().join(format!("aiterminal_storage_test_{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("atermio_storage_test_{}", uuid::Uuid::new_v4()));
         let default_dir = root.join("default_app_data");
         let custom_dir = root.join("custom_portable_dir");
         std::fs::create_dir_all(&default_dir).expect("create default dir");
@@ -288,7 +288,7 @@ mod tests {
 
     #[test]
     fn test_corrupted_storage_location_falls_back_cleanly_to_default() {
-        let root = std::env::temp_dir().join(format!("aiterminal_corrupt_storage_{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("atermio_corrupt_storage_{}", uuid::Uuid::new_v4()));
         let default_dir = root.join("default_app_data");
         std::fs::create_dir_all(&default_dir).expect("create default dir");
 

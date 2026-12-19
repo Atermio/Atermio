@@ -240,7 +240,7 @@ fn spawn_ssh_child_impl(
     if let Some(pass) = password.filter(|p| !p.is_empty()) {
         if let Some((script_path, auth_dir)) = create_ssh_askpass_dir(pass, "mon") {
             cmd.env("SSH_ASKPASS", &script_path);
-            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+            cmd.env("ATERMIO_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
             cmd.env("DISPLAY", "1");
             temp_askpass_file = Some(auth_dir);
@@ -658,7 +658,7 @@ fn spawn_ssh_child_process(
             "shell",
         ) {
             cmd.env("SSH_ASKPASS", &script_path);
-            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+            cmd.env("ATERMIO_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
             if resolved_x11_display.is_none() {
                 cmd.env("DISPLAY", "1");
@@ -873,7 +873,7 @@ fn spawn_persistent_ssh_shell(
                             let s = crate::pty::decode_bytes_with_encoding(&buf, phase1_encoding.as_deref());
                             let trimmed = s.trim_end();
                             let looks_like_prompt = !trimmed.is_empty()
-                                && !trimmed.contains("__AITERMINAL_")
+                                && !trimmed.contains("__ATERMIO_")
                                 && (trimmed.ends_with(':')
                                     || trimmed.ends_with('：')
                                     || trimmed.ends_with('?')
@@ -911,7 +911,7 @@ fn spawn_persistent_ssh_shell(
                                 && !t.starts_with("Warning: Permanently added")
                                 && !t.contains("to the list of known hosts")
                             {
-                                if line_tx_err.send(format!("__AITERMINAL_SSH_ERR__\t{}", t)).is_err() {
+                                if line_tx_err.send(format!("__ATERMIO_SSH_ERR__\t{}", t)).is_err() {
                                     break;
                                 }
                             }
@@ -990,7 +990,7 @@ fn spawn_persistent_ssh_shell(
             "}\n",
         );
         let init_script = format!(
-            "exec 2>&1\nshopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1 ANSIBLE_FORCE_COLOR=1\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__AITERMINAL_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
+            "exec 2>&1\nshopt -s expand_aliases 2>/dev/null\n[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1\n[ -f /etc/bashrc ] && . /etc/bashrc >/dev/null 2>&1\n[ -f ~/.bash_profile ] && . ~/.bash_profile >/dev/null 2>&1\n[ -f ~/.bashrc ] && . ~/.bashrc >/dev/null 2>&1\nexport TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 CARGO_TERM_COLOR=always PY_COLORS=1 ANSIBLE_FORCE_COLOR=1\n[ -z \"$LS_COLORS\" ] && command -v dircolors >/dev/null 2>&1 && eval \"$(dircolors -b 2>/dev/null)\"\nexport HISTFILE=\"${{HISTFILE:-$HOME/.bash_history}}\"\nhistory -r 2>/dev/null\nunalias ll la 2>/dev/null\nll() {{ ls -l --color=always \"$@\"; }}\nla() {{ ls -A --color=always \"$@\"; }}\n{}{}([ -s /run/motd.dynamic ] && cat /run/motd.dynamic 2>/dev/null || ([ -s /var/run/motd.dynamic ] && cat /var/run/motd.dynamic 2>/dev/null) || ([ -s /etc/motd ] && cat /etc/motd 2>/dev/null)); if [ -d /etc/motd.d ]; then for f in /etc/motd.d/*; do [ -f \"$f\" ] && [ -s \"$f\" ] && cat \"$f\" 2>/dev/null; done; fi;\nprintf \"__ATERMIO_SHELL_READY__\\t%s\\t%s\\t%s\\n\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\" \"$(. /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -s 2>/dev/null)\" \"$(uname -srm 2>/dev/null)\"\n",
             bg_job_helpers, cd_init
         );
         let _ = stdin.write_all(init_script.as_bytes()).and_then(|_| stdin.flush());
@@ -1007,8 +1007,8 @@ fn spawn_persistent_ssh_shell(
             match line_rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(line) => {
                     let trimmed = line.trim();
-                    if trimmed == "__AITERMINAL_SHELL_READY__" || trimmed.starts_with("__AITERMINAL_SHELL_READY__\t") {
-                        if let Some(rest) = trimmed.strip_prefix("__AITERMINAL_SHELL_READY__\t") {
+                    if trimmed == "__ATERMIO_SHELL_READY__" || trimmed.starts_with("__ATERMIO_SHELL_READY__\t") {
+                        if let Some(rest) = trimmed.strip_prefix("__ATERMIO_SHELL_READY__\t") {
                             let parts: Vec<&str> = rest.split('\t').collect();
                             if let Some(hn) = parts.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
                                 init_hostname = Some(hn.to_string());
@@ -1022,7 +1022,7 @@ fn spawn_persistent_ssh_shell(
                         }
                         ready = true;
                         break;
-                    } else if let Some(err_msg) = line.strip_prefix("__AITERMINAL_SSH_ERR__\t") {
+                    } else if let Some(err_msg) = line.strip_prefix("__ATERMIO_SSH_ERR__\t") {
                         let is_auth_failure = err_msg.to_lowercase().contains("permission denied")
                             || err_msg.to_lowercase().contains("authentication failed");
                         ssh_errors.push(err_msg.to_string());
@@ -1220,7 +1220,7 @@ fn spawn_persistent_ssh_shell(
                             && !t.starts_with("Warning: Permanently added")
                             && !t.contains("to the list of known hosts")
                         {
-                            if sw_tx_err.send(format!("__AITERMINAL_SSH_ERR__\t{}", t)).is_err() {
+                            if sw_tx_err.send(format!("__ATERMIO_SSH_ERR__\t{}", t)).is_err() {
                                 break;
                             }
                         }
@@ -1243,7 +1243,7 @@ fn spawn_persistent_ssh_shell(
     while sw_wait_start.elapsed() < Duration::from_millis(4500) {
         match sw_rx.recv_timeout(Duration::from_millis(25)) {
             Ok(line) => {
-                if let Some(err_msg) = line.strip_prefix("__AITERMINAL_SSH_ERR__\t") {
+                if let Some(err_msg) = line.strip_prefix("__ATERMIO_SSH_ERR__\t") {
                     let is_auth_failure = err_msg.to_lowercase().contains("permission denied")
                         || err_msg.to_lowercase().contains("authentication failed");
                     sw_errors.push(err_msg.to_string());
@@ -1402,7 +1402,7 @@ pub fn reap_ssh_background_jobs(session_id: &str) -> (String, bool) {
                 if let Some(rest) = line.strip_prefix(&marker_prefix) {
                     has_remaining = rest.trim() == "1";
                     break;
-                } else if !line.starts_with("__AITERMINAL_SSH_ERR__\t") {
+                } else if !line.starts_with("__ATERMIO_SSH_ERR__\t") {
                     lines.push(line);
                 }
             }
@@ -2010,7 +2010,7 @@ where
                 if is_switch_exit_command(trimmed_cmd) {
                     return Ok(CommandOutputResult {
                         stdout: clean_switch_final_output(&full_output, trimmed_cmd),
-                        stderr: "__AITERMINAL_SESSION_EXITED__".to_string(),
+                        stderr: "__ATERMIO_SESSION_EXITED__".to_string(),
                         exit_code: 0,
                         duration_ms: start_time.elapsed().as_millis() as u64,
                         cwd: None,
@@ -2091,8 +2091,8 @@ where
         } else {
             format!("{}_pty", safe_exec_tag)
         };
-        let meta_prefix = format!("__AITERMINAL_META_{}__", pass_tag);
-        let subdone_prefix = format!("__AITERMINAL_SUBDONE_{}__", pass_tag);
+        let meta_prefix = format!("__ATERMIO_META_{}__", pass_tag);
+        let subdone_prefix = format!("__ATERMIO_SUBDONE_{}__", pass_tag);
 
         let use_inline_fifo = is_user_cmd
             && trimmed_cmd != "jobs"
@@ -2412,7 +2412,7 @@ where
                             }
                         }
                         break;
-                    } else if let Some(err_msg) = line.strip_prefix("__AITERMINAL_SSH_ERR__\t") {
+                    } else if let Some(err_msg) = line.strip_prefix("__ATERMIO_SSH_ERR__\t") {
                         clean_lines.push(err_msg.to_string());
                         on_chunk(err_msg);
                     } else if let Some(prompt_body) = line.strip_prefix('\x1e') {
@@ -2759,7 +2759,7 @@ pub fn get_session_command_history(sess: Option<&RemoteSessionConfig>) -> Vec<St
                 for line in out.lines() {
                     let t = line.trim();
                     if t.is_empty()
-                        || t.contains("__AITERMINAL_")
+                        || t.contains("__ATERMIO_")
                         || t.starts_with("shopt -s expand_aliases")
                         || t.starts_with("export HISTFILE=")
                     {
@@ -2799,7 +2799,7 @@ pub fn run_ssh_command_with_cwd(
     };
 
     let wrapped_cmd = format!(
-        "{}{}\n__aiterm_ec=$?\nprintf \"\\n__AITERMINAL_META__\\t%s\\t%s\\t%s\\n\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\nexit $__aiterm_ec",
+        "{}{}\n__aiterm_ec=$?\nprintf \"\\n__ATERMIO_META__\\t%s\\t%s\\t%s\\n\" \"$(pwd 2>/dev/null)\" \"$HOME\" \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"\nexit $__aiterm_ec",
         cd_prefix, command
     );
 
@@ -2810,7 +2810,7 @@ pub fn run_ssh_command_with_cwd(
     let mut detected_hostname: Option<String> = None;
 
     for line in res.stdout.lines() {
-        if let Some(rest) = line.strip_prefix("__AITERMINAL_META__\t") {
+        if let Some(rest) = line.strip_prefix("__ATERMIO_META__\t") {
             let parts: Vec<&str> = rest.split('\t').collect();
             if let Some(pwd) = parts.first() {
                 let pwd_trim = pwd.trim();

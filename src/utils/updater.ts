@@ -5,13 +5,13 @@ import { getErrorMessage } from './errorHandling';
 
 export const CURRENT_APP_VERSION = '0.1.0';
 export const DEFAULT_UPDATE_SERVER_URL =
-  'https://api.github.com/repos/xiaoxiaofengye/aiterminal/releases/latest';
+  'https://api.github.com/repos/Atermio/Atermio/releases/latest';
 export const GITEE_UPDATE_URL_TEMPLATE =
   'https://gitee.com/api/v5/repos/<owner>/<repo>/releases/latest';
 export const CUSTOM_JSON_UPDATE_URL_TEMPLATE =
-  'https://example.com/aiterminal/latest.json';
+  'https://example.com/atermio/latest.json';
 
-const STORAGE_KEY_UPDATE_URL = 'aiterminal_update_server_url';
+const STORAGE_KEY_UPDATE_URL = 'atermio_update_server_url';
 
 export type UpdatePlatform = 'windows' | 'macos' | 'linux';
 
@@ -301,9 +301,9 @@ export async function checkForUpdates(
         '- Verified GitHub Releases / Gitee Releases / static latest.json update workflow\n' +
         '- Real streaming installer download with progress bar and one-click installer launch\n' +
         '- Cross-platform asset selection for Windows (.exe/.msi), macOS (.dmg), and Linux (.AppImage/.deb)',
-      downloadUrl: 'https://github.com/xiaoxiaofengye/aiterminal/releases/download/v0.2.0/AITerminal_0.2.0_x64-setup.exe',
-      assetName: 'AITerminal_0.2.0_x64-setup.exe',
-      releasePageUrl: 'https://github.com/xiaoxiaofengye/aiterminal/releases/tag/v0.2.0',
+      downloadUrl: 'https://github.com/Atermio/Atermio/releases/download/v0.2.0/Atermio_0.2.0_x64-setup.exe',
+      assetName: 'Atermio_0.2.0_x64-setup.exe',
+      releasePageUrl: 'https://github.com/Atermio/Atermio/releases/tag/v0.2.0',
       publishDate: new Date().toISOString().split('T')[0],
       isSimulated: true,
     };

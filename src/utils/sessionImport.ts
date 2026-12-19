@@ -180,7 +180,7 @@ export function applyThirdPartyImportSessions(
   }
   if (imported > 0 || updated > 0) {
     saveAllSessions(sessions);
-    window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
+    window.dispatchEvent(new CustomEvent('atermio_backup_imported'));
   }
 
   return {

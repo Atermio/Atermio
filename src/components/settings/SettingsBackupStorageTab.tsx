@@ -97,7 +97,7 @@ export const SettingsBackupStorageTab: React.FC<SettingsBackupStorageTabProps> =
             type="text"
             value={dataDirInput}
             onChange={(e) => onChangeDataDirInput(e.target.value)}
-            placeholder={dataStorageInfo?.defaultDir || '%APPDATA%\\com.baiyong.aiterminal'}
+            placeholder={dataStorageInfo?.defaultDir || '%APPDATA%\\com.atermio.app'}
             className="flex-1 px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-[11px] font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
           />
           <button
@@ -206,7 +206,7 @@ export const SettingsBackupStorageTab: React.FC<SettingsBackupStorageTabProps> =
           {t('prefs_mirror_desc')}
         </p>
         <div className="p-2.5 bg-slate-900/90 rounded border border-slate-800 text-[11px] font-mono text-sky-300 break-all select-all">
-          {prefsMirrorPath || '%APPDATA%\\com.baiyong.aiterminal\\preferences.json'}
+          {prefsMirrorPath || '%APPDATA%\\com.atermio.app\\preferences.json'}
         </div>
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           <button

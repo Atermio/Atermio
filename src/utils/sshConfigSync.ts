@@ -1,7 +1,7 @@
 import { SavedSession, SessionGroup, SshConfigHost, SshConfigSyncSettings } from '../types';
 import { getSavedGroups, getSavedSessions, saveAllSessions, saveGroups } from './sessionStorage';
 
-const STORAGE_KEY_SSH_CONFIG_SYNC = 'aiterminal_ssh_config_sync_settings';
+const STORAGE_KEY_SSH_CONFIG_SYNC = 'atermio_ssh_config_sync_settings';
 export const SSH_CONFIG_DEFAULT_GROUP_ID = 'group-ssh-config';
 export const SSH_CONFIG_DEFAULT_GROUP_NAME = 'SSH Config (~/.ssh/config)';
 
@@ -132,7 +132,7 @@ function sshConfigManagedFieldsEqual(existing: SavedSession, incoming: SshConfig
 }
 
 /**
- * Synchronize parsed ~/.ssh/config hosts into AITerminal's saved sessions.
+ * Synchronize parsed ~/.ssh/config hosts into Atermio's saved sessions.
  * - Updates existing sessions managed by SSH config while preserving user group/mode/password customizations.
  * - Never overwrites same-name manually created sessions.
  * - Imports new aliases when importNew is true or alias is in selectedAliases.
@@ -229,7 +229,7 @@ export function applySshConfigHostsSync(
 
   if (dirty) {
     saveAllSessions(sessions);
-    window.dispatchEvent(new CustomEvent('aiterminal_backup_imported'));
+    window.dispatchEvent(new CustomEvent('atermio_backup_imported'));
   }
 
   // Persist last sync summary

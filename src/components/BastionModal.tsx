@@ -483,8 +483,8 @@ export const BastionModal: React.FC<BastionModalProps> = ({
                           ? t('bastion_proto_jms_desc')
                           : p.scheme === 'sftp'
                           ? t('bastion_proto_sftp_desc')
-                          : p.scheme === 'aiterminal'
-                          ? t('bastion_proto_aiterminal_desc')
+                          : p.scheme === 'atermio'
+                          ? t('bastion_proto_atermio_desc')
                           : t('bastion_proto_generic_desc')}
                       </p>
                     </div>

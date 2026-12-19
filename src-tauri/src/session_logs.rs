@@ -61,7 +61,7 @@ fn resolve_log_dir(custom_dir: Option<String>) -> Result<PathBuf, String> {
         let base = std::env::var("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
-        Ok(base.join("Documents").join("AITerminal").join("logs"))
+        Ok(base.join("Documents").join("Atermio").join("logs"))
     }
 }
 
@@ -526,7 +526,7 @@ pub async fn pick_directory(
     app: tauri::AppHandle,
     title: Option<String>,
 ) -> Result<Option<String>, String> {
-    let prompt = title.unwrap_or_else(|| "Select AITerminal Directory".to_string());
+    let prompt = title.unwrap_or_else(|| "Select Atermio Directory".to_string());
     let owner = crate::native_dialog::owner_hwnd_from_app(&app);
     crate::native_dialog::pick_folder(owner, prompt).await
 }
@@ -534,7 +534,7 @@ pub async fn pick_directory(
 #[tauri::command]
 pub async fn pick_log_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let owner = crate::native_dialog::owner_hwnd_from_app(&app);
-    crate::native_dialog::pick_folder(owner, "Select AITerminal Session Log Directory").await
+    crate::native_dialog::pick_folder(owner, "Select Atermio Session Log Directory").await
 }
 
 #[cfg(test)]

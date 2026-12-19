@@ -142,6 +142,7 @@ import { isAutoLogEnabled, appendSessionLog } from './utils/logging';
 import { upsertProviderProfile, resolveProviderId } from './utils/aiProviders';
 import { isPrivacyMaskingEnabled } from './utils/privacyMasker';
 import { getCloudSyncConfig } from './utils/cloudSync';
+import { formatLocalizedSessionName, getDefaultLocalSessionName } from './utils/localShell';
 import './App.css';
 
 export function App() {
@@ -158,7 +159,7 @@ export function App() {
     {
       id: 'local-1',
       savedId: 'saved-local-powershell',
-      name: 'Local Terminal (PowerShell)',
+      name: getDefaultLocalSessionName(),
       type: 'local',
       groupId: 'default',
       active: true,
@@ -255,11 +256,11 @@ export function App() {
         scheduleMcpSnapshotSyncRef.current?.();
       }
     };
-    window.addEventListener('aiterminal_vault_hydrated', reloadOnVault);
-    window.addEventListener('aiterminal_vault_changed', reloadOnVault);
+    window.addEventListener('atermio_vault_hydrated', reloadOnVault);
+    window.addEventListener('atermio_vault_changed', reloadOnVault);
     return () => {
-      window.removeEventListener('aiterminal_vault_hydrated', reloadOnVault);
-      window.removeEventListener('aiterminal_vault_changed', reloadOnVault);
+      window.removeEventListener('atermio_vault_hydrated', reloadOnVault);
+      window.removeEventListener('atermio_vault_changed', reloadOnVault);
     };
   }, []);
 
@@ -319,7 +320,7 @@ export function App() {
   // Tab width mode ('auto' | 'compact' | 'standard' | 'wide')
   type TabWidthMode = 'auto' | 'compact' | 'standard' | 'wide';
   const [tabWidthMode, setTabWidthMode] = useState<TabWidthMode>(() => {
-    return (localStorage.getItem('aiterminal_tab_width_mode') as TabWidthMode) || 'auto';
+    return (localStorage.getItem('atermio_tab_width_mode') as TabWidthMode) || 'auto';
   });
 
   // Tab context menu state
@@ -372,26 +373,26 @@ export function App() {
   const [splitLayout, setSplitLayout] = useState<SplitLayoutMode>('single');
   const [splitPaneIds, setSplitPaneIds] = useState<string[]>(['local-1']);
   const [splitColRatio, setSplitColRatio] = useState<number>(() =>
-    loadSavedRatio('aiterminal_split_col_ratio')
+    loadSavedRatio('atermio_split_col_ratio')
   );
   const [splitRowRatio, setSplitRowRatio] = useState<number>(() =>
-    loadSavedRatio('aiterminal_split_row_ratio')
+    loadSavedRatio('atermio_split_row_ratio')
   );
   const [topColRatio, setTopColRatio] = useState<number>(() =>
-    loadSavedRatio('aiterminal_split_top_col')
+    loadSavedRatio('atermio_split_top_col')
   );
   const [bottomColRatio, setBottomColRatio] = useState<number>(() =>
-    loadSavedRatio('aiterminal_split_bottom_col')
+    loadSavedRatio('atermio_split_bottom_col')
   );
   const [leftRowRatio, setLeftRowRatio] = useState<number>(() =>
-    loadSavedRatio('aiterminal_split_left_row')
+    loadSavedRatio('atermio_split_left_row')
   );
   const [rightRowRatio, setRightRowRatio] = useState<number>(() =>
-    loadSavedRatio('aiterminal_split_right_row')
+    loadSavedRatio('atermio_split_right_row')
   );
   const [gridPrimaryAxis, setGridPrimaryAxis] = useState<'row' | 'col'>(() => {
     try {
-      return localStorage.getItem('aiterminal_split_grid_axis') === 'col' ? 'col' : 'row';
+      return localStorage.getItem('atermio_split_grid_axis') === 'col' ? 'col' : 'row';
     } catch {
       return 'row';
     }
@@ -454,10 +455,10 @@ export function App() {
     const handleAiConfigUpdated = () => {
       setAiConfig(loadAiConfigFromStorage());
     };
-    window.addEventListener('aiterminal_backup_imported', handleBackupImported);
+    window.addEventListener('atermio_backup_imported', handleBackupImported);
     window.addEventListener(AI_CONFIG_UPDATED_EVENT, handleAiConfigUpdated);
     return () => {
-      window.removeEventListener('aiterminal_backup_imported', handleBackupImported);
+      window.removeEventListener('atermio_backup_imported', handleBackupImported);
       window.removeEventListener(AI_CONFIG_UPDATED_EVENT, handleAiConfigUpdated);
     };
   }, []);
@@ -486,17 +487,17 @@ export function App() {
         setIsCopilotOpen((prev) => !prev);
       }
     };
-    window.addEventListener('aiterminal-pane-snapshot', onSnapshot);
-    window.addEventListener('aiterminal-copilot-ask', onCopilotAsk);
+    window.addEventListener('atermio-pane-snapshot', onSnapshot);
+    window.addEventListener('atermio-copilot-ask', onCopilotAsk);
     window.addEventListener('keydown', onGlobalCopilotHotkey);
     return () => {
-      window.removeEventListener('aiterminal-pane-snapshot', onSnapshot);
-      window.removeEventListener('aiterminal-copilot-ask', onCopilotAsk);
+      window.removeEventListener('atermio-pane-snapshot', onSnapshot);
+      window.removeEventListener('atermio-copilot-ask', onCopilotAsk);
       window.removeEventListener('keydown', onGlobalCopilotHotkey);
     };
   }, []);
 
-  // Auto-start Built-In AITerminal Inbound MCP Server if enabled & listen for operator approval requests
+  // Auto-start Built-In Atermio Inbound MCP Server if enabled & listen for operator approval requests
   const openAndSavedSessionsRef = useRef<{ active: Session[]; saved: SavedSession[] }>({
     active: [],
     saved: [],
@@ -679,16 +680,16 @@ export function App() {
     };
 
     const timer = setTimeout(syncWorkspace, 200);
-    window.addEventListener('aiterminal_approval_mode_changed', syncWorkspace);
-    window.addEventListener('aiterminal_kb_updated', syncWorkspace);
-    window.addEventListener('aiterminal_inbound_mcp_updated', syncWorkspace);
+    window.addEventListener('atermio_approval_mode_changed', syncWorkspace);
+    window.addEventListener('atermio_kb_updated', syncWorkspace);
+    window.addEventListener('atermio_inbound_mcp_updated', syncWorkspace);
     return () => {
       clearTimeout(timer);
       if (snapshotSyncTimer) clearTimeout(snapshotSyncTimer);
       scheduleMcpSnapshotSyncRef.current = null;
-      window.removeEventListener('aiterminal_approval_mode_changed', syncWorkspace);
-      window.removeEventListener('aiterminal_kb_updated', syncWorkspace);
-      window.removeEventListener('aiterminal_inbound_mcp_updated', syncWorkspace);
+      window.removeEventListener('atermio_approval_mode_changed', syncWorkspace);
+      window.removeEventListener('atermio_kb_updated', syncWorkspace);
+      window.removeEventListener('atermio_inbound_mcp_updated', syncWorkspace);
     };
   }, [activeSessions, savedSessions, activeSessionId]);
 
@@ -813,7 +814,7 @@ export function App() {
   focusOrAssignSessionRef.current = handleFocusOrAssignSession;
   const handledBastionLaunchIdsRef = useRef<Set<string>>(new Set());
 
-  // Open an external bastion launch request (SecureCRT CLI / Xshell / PuTTY / jms:// / aiterminal:// / JumpServer API)
+  // Open an external bastion launch request (SecureCRT CLI / Xshell / PuTTY / jms:// / atermio:// / JumpServer API)
   const handleExternalBastionLaunch = useCallback((req: ExternalLaunchRequest) => {
     const launchId = req.launchId?.trim();
     if (launchId) {
@@ -1146,13 +1147,13 @@ export function App() {
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       try {
-        localStorage.setItem('aiterminal_split_col_ratio', String(curMainCol));
-        localStorage.setItem('aiterminal_split_row_ratio', String(curMainRow));
-        localStorage.setItem('aiterminal_split_top_col', String(curTopCol));
-        localStorage.setItem('aiterminal_split_bottom_col', String(curBottomCol));
-        localStorage.setItem('aiterminal_split_left_row', String(curLeftRow));
-        localStorage.setItem('aiterminal_split_right_row', String(curRightRow));
-        localStorage.setItem('aiterminal_split_grid_axis', effectiveAxis);
+        localStorage.setItem('atermio_split_col_ratio', String(curMainCol));
+        localStorage.setItem('atermio_split_row_ratio', String(curMainRow));
+        localStorage.setItem('atermio_split_top_col', String(curTopCol));
+        localStorage.setItem('atermio_split_bottom_col', String(curBottomCol));
+        localStorage.setItem('atermio_split_left_row', String(curLeftRow));
+        localStorage.setItem('atermio_split_right_row', String(curRightRow));
+        localStorage.setItem('atermio_split_grid_axis', effectiveAxis);
       } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
       window.dispatchEvent(new Event('resize'));
     };
@@ -1167,37 +1168,37 @@ export function App() {
       switch (handle) {
         case 'mainCol':
           setSplitColRatio(50);
-          localStorage.setItem('aiterminal_split_col_ratio', '50');
+          localStorage.setItem('atermio_split_col_ratio', '50');
           break;
         case 'mainRow':
           setSplitRowRatio(50);
-          localStorage.setItem('aiterminal_split_row_ratio', '50');
+          localStorage.setItem('atermio_split_row_ratio', '50');
           break;
         case 'topCol':
           setTopColRatio(50);
-          localStorage.setItem('aiterminal_split_top_col', '50');
+          localStorage.setItem('atermio_split_top_col', '50');
           break;
         case 'bottomCol':
           setBottomColRatio(50);
-          localStorage.setItem('aiterminal_split_bottom_col', '50');
+          localStorage.setItem('atermio_split_bottom_col', '50');
           break;
         case 'leftRow':
           setLeftRowRatio(50);
-          localStorage.setItem('aiterminal_split_left_row', '50');
+          localStorage.setItem('atermio_split_left_row', '50');
           break;
         case 'rightRow':
           setRightRowRatio(50);
-          localStorage.setItem('aiterminal_split_right_row', '50');
+          localStorage.setItem('atermio_split_right_row', '50');
           break;
         case 'center':
           setTopColRatio(50);
           setBottomColRatio(50);
           setLeftRowRatio(50);
           setRightRowRatio(50);
-          localStorage.setItem('aiterminal_split_top_col', '50');
-          localStorage.setItem('aiterminal_split_bottom_col', '50');
-          localStorage.setItem('aiterminal_split_left_row', '50');
-          localStorage.setItem('aiterminal_split_right_row', '50');
+          localStorage.setItem('atermio_split_top_col', '50');
+          localStorage.setItem('atermio_split_bottom_col', '50');
+          localStorage.setItem('atermio_split_left_row', '50');
+          localStorage.setItem('atermio_split_right_row', '50');
           break;
       }
     } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
@@ -1344,7 +1345,7 @@ export function App() {
 
   function loadAiConfigFromStorage(): AiConfig {
     try {
-      const saved = localStorage.getItem('aiterminal_ai_config');
+      const saved = localStorage.getItem('atermio_ai_config');
       if (saved) {
         const parsed = JSON.parse(saved);
         return {
@@ -1378,7 +1379,7 @@ export function App() {
     try {
       let persistedApiKey = enriched.apiKey ? encryptSecret(enriched.apiKey) : '';
       if (!enriched.apiKey && !isVaultHydrated()) {
-        const existingRaw = localStorage.getItem('aiterminal_ai_config');
+        const existingRaw = localStorage.getItem('atermio_ai_config');
         if (existingRaw) {
           const existingParsed = JSON.parse(existingRaw);
           if (typeof existingParsed?.apiKey === 'string' && existingParsed.apiKey.startsWith(ENC_V2_PREFIX)) {
@@ -1387,7 +1388,7 @@ export function App() {
         }
       }
       localStorage.setItem(
-        'aiterminal_ai_config',
+        'atermio_ai_config',
         JSON.stringify({ ...enriched, apiKey: persistedApiKey })
       );
     } catch (nonFatalErr) {
@@ -1512,7 +1513,7 @@ export function App() {
       // Reset to default local terminal if last session exited
       const defaultLocal: Session = {
         id: `local-${Date.now()}`,
-        name: 'Local Terminal (PowerShell)',
+        name: getDefaultLocalSessionName(),
         type: 'local',
         groupId: 'default',
         active: true,
@@ -1683,32 +1684,13 @@ export function App() {
   const handleChangeTabWidthMode = (mode: TabWidthMode) => {
     setTabWidthMode(mode);
     try {
-      localStorage.setItem('aiterminal_tab_width_mode', mode);
+      localStorage.setItem('atermio_tab_width_mode', mode);
     } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
   };
 
   // Localized session display name calculation
-  const getSessionDisplayName = (name: string, type: Session['type']) => {
-    if (type === 'local') {
-      if (
-        name.includes('PowerShell') ||
-        name === '本地终端 (PowerShell)' ||
-        name === 'Local Terminal (PowerShell)' ||
-        name.includes('控制台') ||
-        name.includes('Console')
-      ) {
-        return t('local_terminal_label');
-      }
-      if (name.startsWith('本地终端 #') || name.startsWith('Local Terminal #')) {
-        const num = name.replace(/[^0-9]/g, '');
-        return `${t('local_terminal')} #${num}`;
-      }
-      if (name === '本地终端' || name === 'Local Terminal') {
-        return t('local_terminal');
-      }
-    }
-    return name;
-  };
+  const getSessionDisplayName = (name: string, type: Session['type']) =>
+    formatLocalizedSessionName(name, type, t);
 
   // Pointer-based Tab Drag and Drop with real-time horizontal mouse-following and smooth slot animation
   const handleTabPointerDown = (e: React.PointerEvent<HTMLDivElement>, sessionId: string) => {
@@ -3798,7 +3780,7 @@ export function App() {
               onExecuteCommand={(cmd) => {
                 if (!activeSessionId) return;
                 window.dispatchEvent(
-                  new CustomEvent('aiterminal-broadcast-command', {
+                  new CustomEvent('atermio-broadcast-command', {
                     detail: {
                       commandsBySessionId: { [activeSessionId]: cmd },
                     },
@@ -3808,7 +3790,7 @@ export function App() {
               onInsertCommand={(cmd) => {
                 if (!activeSessionId) return;
                 window.dispatchEvent(
-                  new CustomEvent('aiterminal-insert-command', {
+                  new CustomEvent('atermio-insert-command', {
                     detail: { command: cmd, targetSessionId: activeSessionId },
                   })
                 );
@@ -3836,7 +3818,7 @@ export function App() {
               onUpdateAiConfig={handleSaveAiConfig}
               onExecuteInTerminal={(cmd) => {
                 window.dispatchEvent(
-                  new CustomEvent('aiterminal-broadcast-command', {
+                  new CustomEvent('atermio-broadcast-command', {
                     detail: {
                       commandsBySessionId: { [activeSessionId]: cmd },
                     },
@@ -3845,7 +3827,7 @@ export function App() {
               }}
               onInsertInTerminal={(cmd) => {
                 window.dispatchEvent(
-                  new CustomEvent('aiterminal-insert-command', {
+                  new CustomEvent('atermio-insert-command', {
                     detail: { command: cmd, targetSessionId: activeSessionId },
                   })
                 );
@@ -4083,14 +4065,14 @@ export function App() {
         onClose={() => setIsSnippetsOpen(false)}
         onInsertCommand={(cmd) => {
           window.dispatchEvent(
-            new CustomEvent('aiterminal-insert-command', {
+            new CustomEvent('atermio-insert-command', {
               detail: { command: cmd, targetSessionId: activeSessionId },
             })
           );
         }}
         onExecuteCommand={(cmd) => {
           window.dispatchEvent(
-            new CustomEvent('aiterminal-broadcast-command', {
+            new CustomEvent('atermio-broadcast-command', {
               detail: {
                 commandsBySessionId: { [activeSessionId]: cmd },
               },
@@ -4183,7 +4165,7 @@ export function App() {
       </ErrorBoundary>
       )}
 
-      {/* AITerminal Unified Ecosystem Hub (Skills, MCP Tools, One-Click Deploy Recipes, KB Packs) */}
+      {/* Atermio Unified Ecosystem Hub (Skills, MCP Tools, One-Click Deploy Recipes, KB Packs) */}
       {isHubOpen && (
       <ErrorBoundary scope="modal" scopeLabel="Hub" onRecover={() => setIsHubOpen(false)}>
       <HubModal
@@ -4194,7 +4176,7 @@ export function App() {
         aiConfig={aiConfig}
         onUseSkill={(slashCmd) => {
           window.dispatchEvent(
-            new CustomEvent('aiterminal-insert-command', {
+            new CustomEvent('atermio-insert-command', {
               detail: { command: `${slashCmd} `, targetSessionId: activeSessionId },
             })
           );

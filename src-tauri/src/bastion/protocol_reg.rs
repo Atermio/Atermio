@@ -1,4 +1,4 @@
-//! User-level OS URI scheme registration (`aiterminal://`, `jms://`, `ssh://`, `telnet://`).
+//! User-level OS URI scheme registration (`atermio://`, `jms://`, `ssh://`, `telnet://`).
 //!
 //! Works without Administrator privileges on Windows (`HKCU\Software\Classes`) — including
 //! portable `--no-bundle` executables — and via XDG `.desktop` entries on Linux.
@@ -23,7 +23,7 @@ pub fn current_exe_path_string() -> String {
 pub fn is_valid_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
-        "aiterminal" | "jms" | "jms2" | "ssh" | "sftp" | "telnet" | "rdp" | "vnc"
+        "atermio" | "jms" | "jms2" | "ssh" | "sftp" | "telnet" | "rdp" | "vnc"
     )
 }
 
@@ -85,12 +85,12 @@ pub fn register_scheme(scheme: &str) -> Result<ProtocolRegistrationStatus, Strin
     }
     let exe = current_exe_path_string();
     if exe.is_empty() {
-        return Err("Unable to resolve AITerminal executable path".to_string());
+        return Err("Unable to resolve Atermio executable path".to_string());
     }
 
     let base_key = format!(r"HKCU\Software\Classes\{}", scheme);
     let cmd_key = format!(r"{}\shell\open\command", base_key);
-    let desc = format!("URL:AITerminal {} Protocol", scheme.to_uppercase());
+    let desc = format!("URL:Atermio {} Protocol", scheme.to_uppercase());
     let cmd_val = format!("\"{}\" \"%1\"", exe);
 
     let steps = [
@@ -141,7 +141,7 @@ pub fn query_scheme_status(scheme: &str) -> ProtocolRegistrationStatus {
     if let Ok(o) = out {
         if o.status.success() {
             let val = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let is_us = val == "aiterminal.desktop";
+            let is_us = val == "atermio.desktop";
             return ProtocolRegistrationStatus {
                 scheme: scheme.to_string(),
                 registered: is_us,
@@ -167,15 +167,15 @@ pub fn register_scheme(scheme: &str) -> Result<ProtocolRegistrationStatus, Strin
     let apps_dir = std::path::PathBuf::from(home).join(".local/share/applications");
     std::fs::create_dir_all(&apps_dir).map_err(|e| e.to_string())?;
     let exe = current_exe_path_string();
-    let desktop_path = apps_dir.join("aiterminal.desktop");
+    let desktop_path = apps_dir.join("atermio.desktop");
     let desktop_content = format!(
-        "[Desktop Entry]\nType=Application\nName=AITerminal\nExec=\"{}\" %u\nTerminal=false\nMimeType=x-scheme-handler/aiterminal;x-scheme-handler/jms;x-scheme-handler/jms2;x-scheme-handler/ssh;x-scheme-handler/sftp;x-scheme-handler/telnet;x-scheme-handler/rdp;x-scheme-handler/vnc;\n",
+        "[Desktop Entry]\nType=Application\nName=Atermio\nExec=\"{}\" %u\nTerminal=false\nMimeType=x-scheme-handler/atermio;x-scheme-handler/jms;x-scheme-handler/jms2;x-scheme-handler/ssh;x-scheme-handler/sftp;x-scheme-handler/telnet;x-scheme-handler/rdp;x-scheme-handler/vnc;\n",
         exe
     );
     std::fs::write(&desktop_path, desktop_content).map_err(|e| e.to_string())?;
     let mime = format!("x-scheme-handler/{}", scheme);
     let _ = std::process::Command::new("xdg-mime")
-        .args(["default", "aiterminal.desktop", &mime])
+        .args(["default", "atermio.desktop", &mime])
         .output();
     Ok(query_scheme_status(scheme))
 }

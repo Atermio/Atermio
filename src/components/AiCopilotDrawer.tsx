@@ -748,7 +748,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const [cmdTrackers, setCmdTrackers] = useState<Record<string, CmdExecTracker>>({});
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
     try {
-      const saved = Number(localStorage.getItem('aiterminal_copilot_width'));
+      const saved = Number(localStorage.getItem('atermio_copilot_width'));
       if (Number.isFinite(saved) && saved >= 320 && saved <= 960) {
         return saved;
       }
@@ -796,7 +796,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       try {
-        localStorage.setItem('aiterminal_copilot_width', String(latestW));
+        localStorage.setItem('atermio_copilot_width', String(latestW));
       } catch (nonFatalErr) { reportNonFatalError('AiCopilotDrawer', nonFatalErr); }
       window.dispatchEvent(new Event('resize'));
     };
@@ -809,7 +809,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const handleResetDrawerWidth = () => {
     setDrawerWidth(450);
     try {
-      localStorage.setItem('aiterminal_copilot_width', '450');
+      localStorage.setItem('atermio_copilot_width', '450');
     } catch (nonFatalErr) { reportNonFatalError('AiCopilotDrawer', nonFatalErr); }
     setTimeout(() => window.dispatchEvent(new Event('resize')), 20);
   };
@@ -861,13 +861,13 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         setApprovalModeState(mode);
       }
     };
-    window.addEventListener('aiterminal_skills_updated', refreshMeta);
-    window.addEventListener('aiterminal_kb_updated', refreshMeta);
-    window.addEventListener('aiterminal_approval_mode_changed', onApprovalModeChanged);
+    window.addEventListener('atermio_skills_updated', refreshMeta);
+    window.addEventListener('atermio_kb_updated', refreshMeta);
+    window.addEventListener('atermio_approval_mode_changed', onApprovalModeChanged);
     return () => {
-      window.removeEventListener('aiterminal_skills_updated', refreshMeta);
-      window.removeEventListener('aiterminal_kb_updated', refreshMeta);
-      window.removeEventListener('aiterminal_approval_mode_changed', onApprovalModeChanged);
+      window.removeEventListener('atermio_skills_updated', refreshMeta);
+      window.removeEventListener('atermio_kb_updated', refreshMeta);
+      window.removeEventListener('atermio_approval_mode_changed', onApprovalModeChanged);
     };
   }, []);
 
@@ -972,8 +972,8 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         };
       });
     };
-    window.addEventListener('aiterminal-copilot-exec-state', onExecState);
-    return () => window.removeEventListener('aiterminal-copilot-exec-state', onExecState);
+    window.addEventListener('atermio-copilot-exec-state', onExecState);
+    return () => window.removeEventListener('atermio-copilot-exec-state', onExecState);
   }, []);
 
   useEffect(() => {
@@ -1058,7 +1058,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       };
 
       window.dispatchEvent(
-        new CustomEvent('aiterminal-copilot-submit-command', { detail: submitDetail })
+        new CustomEvent('atermio-copilot-submit-command', { detail: submitDetail })
       );
 
       // Fallback when active terminal tab is in Native PTY / Serial mode (not AgentStreamView)
@@ -1108,7 +1108,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       if (!tr) return;
       if (tr.handledBy === 'stream' && tr.blockId) {
         window.dispatchEvent(
-          new CustomEvent('aiterminal-copilot-decision', {
+          new CustomEvent('atermio-copilot-decision', {
             detail: { blockId: tr.blockId, decision: 'approve' },
           })
         );
@@ -1132,7 +1132,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       if (!tr) return;
       if (tr.handledBy === 'stream' && tr.blockId) {
         window.dispatchEvent(
-          new CustomEvent('aiterminal-copilot-decision', {
+          new CustomEvent('atermio-copilot-decision', {
             detail: { blockId: tr.blockId, decision: 'reject' },
           })
         );
@@ -1290,7 +1290,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           mcpServers,
           privacyMasking: (() => {
             try {
-              const v = localStorage.getItem('aiterminal_privacy_masking_enabled');
+              const v = localStorage.getItem('atermio_privacy_masking_enabled');
               return v === null ? true : v === 'true';
             } catch {
               return true;
@@ -1580,7 +1580,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     const ctxSnapshot = buildTerminalContextText();
 
     const lines: string[] = [
-      `# AITerminal Operations & Incident Post-Mortem Report`,
+      `# Atermio Operations & Incident Post-Mortem Report`,
       ``,
       `- **Generated At**: ${nowIso}`,
       `- **Target Environment**: ${hostHeader}`,

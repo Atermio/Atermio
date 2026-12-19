@@ -10,14 +10,14 @@ import { ignoreNonFatal, reportNonFatalError } from './errorHandling';
 
 export type SshHostKeyPolicy = 'accept-new' | 'yes' | 'no';
 
-export const SSH_HOST_KEY_POLICY_KEY = 'aiterminal_ssh_host_key_policy';
-export const PREFERENCES_SYNCED_EVENT = 'aiterminal_preferences_synced';
-export const AI_CONFIG_UPDATED_EVENT = 'aiterminal_ai_config_updated';
+export const SSH_HOST_KEY_POLICY_KEY = 'atermio_ssh_host_key_policy';
+export const PREFERENCES_SYNCED_EVENT = 'atermio_preferences_synced';
+export const AI_CONFIG_UPDATED_EVENT = 'atermio_ai_config_updated';
 
 /**
  * Cross-platform portable behavior preferences safe to replicate across Windows/macOS/Linux.
- * Strictly excludes machine-local paths (`aiterminal_log_dir`, `aiterminal_custom_data_dir`),
- * device identifiers (`aiterminal_sync_device_id`), cloud sync credentials, local inbound MCP tokens,
+ * Strictly excludes machine-local paths (`atermio_log_dir`, `atermio_custom_data_dir`),
+ * device identifiers (`atermio_sync_device_id`), cloud sync credentials, local inbound MCP tokens,
  * and Vault-protected secrets (passwords, API keys, TOTP secrets, private keys).
  */
 export interface PortablePreferences {
@@ -145,20 +145,20 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
  * Collects all safe, cross-platform portable behavior preferences from localStorage.
  */
 export function collectPortablePreferences(): PortablePreferences {
-  const rightClickRaw = readRawString('aiterminal_right_click_action');
+  const rightClickRaw = readRawString('atermio_right_click_action');
   const rightClickAction =
     rightClickRaw === 'smart' || rightClickRaw === 'paste' || rightClickRaw === 'menu'
       ? rightClickRaw
       : undefined;
 
   const splitLayout: NonNullable<PortablePreferences['splitLayout']> = {};
-  const colRatio = readRawString('aiterminal_split_col_ratio');
-  const rowRatio = readRawString('aiterminal_split_row_ratio');
-  const topCol = readRawString('aiterminal_split_top_col');
-  const bottomCol = readRawString('aiterminal_split_bottom_col');
-  const leftRow = readRawString('aiterminal_split_left_row');
-  const rightRow = readRawString('aiterminal_split_right_row');
-  const gridAxis = readRawString('aiterminal_split_grid_axis');
+  const colRatio = readRawString('atermio_split_col_ratio');
+  const rowRatio = readRawString('atermio_split_row_ratio');
+  const topCol = readRawString('atermio_split_top_col');
+  const bottomCol = readRawString('atermio_split_bottom_col');
+  const leftRow = readRawString('atermio_split_left_row');
+  const rightRow = readRawString('atermio_split_right_row');
+  const gridAxis = readRawString('atermio_split_grid_axis');
   if (colRatio !== undefined) splitLayout.colRatio = colRatio;
   if (rowRatio !== undefined) splitLayout.rowRatio = rowRatio;
   if (topCol !== undefined) splitLayout.topCol = topCol;
@@ -168,35 +168,35 @@ export function collectPortablePreferences(): PortablePreferences {
   if (gridAxis !== undefined) splitLayout.gridAxis = gridAxis;
 
   const structuredCardPrefs = readJsonPref<Record<string, 'card' | 'raw'>>(STRUCTURED_CARD_PREFS_KEY);
-  const hostViewPrefs = readJsonPref<Record<string, string>>('aiterminal_host_view_prefs');
-  const interactiveModePrefs = readJsonPref<Record<string, unknown>>('aiterminal_interactive_mode_prefs');
-  const dynamicInteractiveCommands = readJsonPref<string[]>('aiterminal_dynamic_interactive_commands');
-  const pinnedSnippetIds = readJsonPref<string[]>('aiterminal_pinned_snippet_ids');
-  const snippetTitleOverrides = readJsonPref<Record<string, string>>('aiterminal_snippet_title_overrides');
+  const hostViewPrefs = readJsonPref<Record<string, string>>('atermio_host_view_prefs');
+  const interactiveModePrefs = readJsonPref<Record<string, unknown>>('atermio_interactive_mode_prefs');
+  const dynamicInteractiveCommands = readJsonPref<string[]>('atermio_dynamic_interactive_commands');
+  const pinnedSnippetIds = readJsonPref<string[]>('atermio_pinned_snippet_ids');
+  const snippetTitleOverrides = readJsonPref<Record<string, string>>('atermio_snippet_title_overrides');
 
-  const rawTheme = readRawString('aiterminal_theme');
+  const rawTheme = readRawString('atermio_theme');
   const prefs: PortablePreferences = {
     version: 1,
     themeId: rawTheme ? normalizeThemeId(rawTheme) : undefined,
-    language: readRawString('aiterminal_language'),
+    language: readRawString('atermio_language'),
     sshHostKeyPolicy: getSshHostKeyPolicy(),
     rightClickAction,
-    closeToTray: readBoolPref('aiterminal_close_to_tray'),
-    modernProgressBar: readBoolPref('aiterminal_modern_progress_bar'),
-    approvalMode: readRawString('aiterminal_approval_mode'),
-    privacyMaskingEnabled: readBoolPref('aiterminal_privacy_masking_enabled'),
-    autoLog: readBoolPref('aiterminal_auto_log'),
-    autoLogAi: readBoolPref('aiterminal_auto_log_ai'),
-    aiToolsEnabled: readBoolPref('aiterminal_ai_tools_enabled'),
-    showAiProcess: readBoolPref('aiterminal_show_ai_process'),
-    ghostListAuto: readBoolPref('aiterminal_ghost_list_auto'),
-    ghostCommandPacks: readJsonPref('aiterminal_ghost_command_packs'),
-    sftpAutoOpen: readBoolPref('aiterminal_sftp_auto_open'),
-    sftpFollowCwd: readBoolPref('aiterminal_sftp_follow_cwd'),
-    sftpColOrder: readJsonPref('aiterminal_sftp_col_order_v2'),
-    sftpColWidths: readJsonPref('aiterminal_sftp_col_widths_v2'),
-    localColOrder: readJsonPref('aiterminal_local_col_order_v2'),
-    localColWidths: readJsonPref('aiterminal_local_col_widths_v2'),
+    closeToTray: readBoolPref('atermio_close_to_tray'),
+    modernProgressBar: readBoolPref('atermio_modern_progress_bar'),
+    approvalMode: readRawString('atermio_approval_mode'),
+    privacyMaskingEnabled: readBoolPref('atermio_privacy_masking_enabled'),
+    autoLog: readBoolPref('atermio_auto_log'),
+    autoLogAi: readBoolPref('atermio_auto_log_ai'),
+    aiToolsEnabled: readBoolPref('atermio_ai_tools_enabled'),
+    showAiProcess: readBoolPref('atermio_show_ai_process'),
+    ghostListAuto: readBoolPref('atermio_ghost_list_auto'),
+    ghostCommandPacks: readJsonPref('atermio_ghost_command_packs'),
+    sftpAutoOpen: readBoolPref('atermio_sftp_auto_open'),
+    sftpFollowCwd: readBoolPref('atermio_sftp_follow_cwd'),
+    sftpColOrder: readJsonPref('atermio_sftp_col_order_v2'),
+    sftpColWidths: readJsonPref('atermio_sftp_col_widths_v2'),
+    localColOrder: readJsonPref('atermio_local_col_order_v2'),
+    localColWidths: readJsonPref('atermio_local_col_widths_v2'),
     structuredCardPrefs: isPlainObject(structuredCardPrefs) ? structuredCardPrefs : undefined,
     hostViewPrefs: isPlainObject(hostViewPrefs) ? hostViewPrefs : undefined,
     interactiveModePrefs: isPlainObject(interactiveModePrefs) ? interactiveModePrefs : undefined,
@@ -204,14 +204,14 @@ export function collectPortablePreferences(): PortablePreferences {
       ? dynamicInteractiveCommands
       : undefined,
     pinnedSnippetIds: Array.isArray(pinnedSnippetIds) ? pinnedSnippetIds : undefined,
-    pinnedBarCollapsed: readBoolPref('aiterminal_pinned_bar_collapsed'),
-    pinnedBarRows: readNumberPref('aiterminal_pinned_bar_rows'),
-    snippetCategories: readJsonPref('aiterminal_snippet_categories'),
+    pinnedBarCollapsed: readBoolPref('atermio_pinned_bar_collapsed'),
+    pinnedBarRows: readNumberPref('atermio_pinned_bar_rows'),
+    snippetCategories: readJsonPref('atermio_snippet_categories'),
     snippetTitleOverrides: isPlainObject(snippetTitleOverrides) ? snippetTitleOverrides : undefined,
-    sidebarWidth: readNumberPref('aiterminal_sidebar_width'),
-    copilotWidth: readNumberPref('aiterminal_copilot_width'),
-    sessionManagerView: readRawString('aiterminal_session_manager_view'),
-    tabWidthMode: readRawString('aiterminal_tab_width_mode'),
+    sidebarWidth: readNumberPref('atermio_sidebar_width'),
+    copilotWidth: readNumberPref('atermio_copilot_width'),
+    sessionManagerView: readRawString('atermio_session_manager_view'),
+    tabWidthMode: readRawString('atermio_tab_width_mode'),
     splitLayout: Object.keys(splitLayout).length > 0 ? splitLayout : undefined,
   };
 
@@ -326,10 +326,10 @@ export function applyPortablePreferences(
     prefs.rightClickAction === 'paste' ||
     prefs.rightClickAction === 'menu'
   ) {
-    safeSet('aiterminal_right_click_action', prefs.rightClickAction);
+    safeSet('atermio_right_click_action', prefs.rightClickAction);
   }
   if (typeof prefs.closeToTray === 'boolean') {
-    safeSet('aiterminal_close_to_tray', prefs.closeToTray ? 'true' : 'false');
+    safeSet('atermio_close_to_tray', prefs.closeToTray ? 'true' : 'false');
     if (typeof window !== 'undefined') {
       import('@tauri-apps/api/core')
         .then(({ invoke }) => invoke('set_close_to_tray', { enabled: prefs.closeToTray }))
@@ -339,49 +339,49 @@ export function applyPortablePreferences(
     }
   }
   if (typeof prefs.modernProgressBar === 'boolean') {
-    safeSet('aiterminal_modern_progress_bar', prefs.modernProgressBar ? 'true' : 'false');
+    safeSet('atermio_modern_progress_bar', prefs.modernProgressBar ? 'true' : 'false');
   }
   if (typeof prefs.approvalMode === 'string' && prefs.approvalMode.trim()) {
-    safeSet('aiterminal_approval_mode', prefs.approvalMode);
+    safeSet('atermio_approval_mode', prefs.approvalMode);
   }
   if (typeof prefs.privacyMaskingEnabled === 'boolean') {
-    safeSet('aiterminal_privacy_masking_enabled', prefs.privacyMaskingEnabled ? 'true' : 'false');
+    safeSet('atermio_privacy_masking_enabled', prefs.privacyMaskingEnabled ? 'true' : 'false');
   }
   if (typeof prefs.autoLog === 'boolean') {
-    safeSet('aiterminal_auto_log', prefs.autoLog ? 'true' : 'false');
+    safeSet('atermio_auto_log', prefs.autoLog ? 'true' : 'false');
   }
   if (typeof prefs.autoLogAi === 'boolean') {
-    safeSet('aiterminal_auto_log_ai', prefs.autoLogAi ? 'true' : 'false');
+    safeSet('atermio_auto_log_ai', prefs.autoLogAi ? 'true' : 'false');
   }
   if (typeof prefs.aiToolsEnabled === 'boolean') {
-    safeSet('aiterminal_ai_tools_enabled', prefs.aiToolsEnabled ? 'true' : 'false');
+    safeSet('atermio_ai_tools_enabled', prefs.aiToolsEnabled ? 'true' : 'false');
   }
   if (typeof prefs.showAiProcess === 'boolean') {
-    safeSet('aiterminal_show_ai_process', prefs.showAiProcess ? 'true' : 'false');
+    safeSet('atermio_show_ai_process', prefs.showAiProcess ? 'true' : 'false');
   }
   if (typeof prefs.ghostListAuto === 'boolean') {
-    safeSet('aiterminal_ghost_list_auto', prefs.ghostListAuto ? 'true' : 'false');
+    safeSet('atermio_ghost_list_auto', prefs.ghostListAuto ? 'true' : 'false');
   }
   if (prefs.ghostCommandPacks !== undefined) {
-    safeSet('aiterminal_ghost_command_packs', JSON.stringify(prefs.ghostCommandPacks));
+    safeSet('atermio_ghost_command_packs', JSON.stringify(prefs.ghostCommandPacks));
   }
   if (typeof prefs.sftpAutoOpen === 'boolean') {
-    safeSet('aiterminal_sftp_auto_open', prefs.sftpAutoOpen ? 'true' : 'false');
+    safeSet('atermio_sftp_auto_open', prefs.sftpAutoOpen ? 'true' : 'false');
   }
   if (typeof prefs.sftpFollowCwd === 'boolean') {
-    safeSet('aiterminal_sftp_follow_cwd', prefs.sftpFollowCwd ? 'true' : 'false');
+    safeSet('atermio_sftp_follow_cwd', prefs.sftpFollowCwd ? 'true' : 'false');
   }
   if (prefs.sftpColOrder !== undefined) {
-    safeSet('aiterminal_sftp_col_order_v2', JSON.stringify(prefs.sftpColOrder));
+    safeSet('atermio_sftp_col_order_v2', JSON.stringify(prefs.sftpColOrder));
   }
   if (prefs.sftpColWidths !== undefined) {
-    safeSet('aiterminal_sftp_col_widths_v2', JSON.stringify(prefs.sftpColWidths));
+    safeSet('atermio_sftp_col_widths_v2', JSON.stringify(prefs.sftpColWidths));
   }
   if (prefs.localColOrder !== undefined) {
-    safeSet('aiterminal_local_col_order_v2', JSON.stringify(prefs.localColOrder));
+    safeSet('atermio_local_col_order_v2', JSON.stringify(prefs.localColOrder));
   }
   if (prefs.localColWidths !== undefined) {
-    safeSet('aiterminal_local_col_widths_v2', JSON.stringify(prefs.localColWidths));
+    safeSet('atermio_local_col_widths_v2', JSON.stringify(prefs.localColWidths));
   }
 
   // Map-like preferences: deep-merge in merge mode, replace in overwrite mode
@@ -394,90 +394,90 @@ export function applyPortablePreferences(
   }
   if (isPlainObject(prefs.hostViewPrefs)) {
     const cur =
-      mode === 'merge' ? readJsonPref<Record<string, string>>('aiterminal_host_view_prefs') || {} : {};
-    safeSet('aiterminal_host_view_prefs', JSON.stringify({ ...cur, ...prefs.hostViewPrefs }));
+      mode === 'merge' ? readJsonPref<Record<string, string>>('atermio_host_view_prefs') || {} : {};
+    safeSet('atermio_host_view_prefs', JSON.stringify({ ...cur, ...prefs.hostViewPrefs }));
   }
   if (isPlainObject(prefs.interactiveModePrefs)) {
     const cur =
       mode === 'merge'
-        ? readJsonPref<Record<string, unknown>>('aiterminal_interactive_mode_prefs') || {}
+        ? readJsonPref<Record<string, unknown>>('atermio_interactive_mode_prefs') || {}
         : {};
     safeSet(
-      'aiterminal_interactive_mode_prefs',
+      'atermio_interactive_mode_prefs',
       JSON.stringify({ ...cur, ...prefs.interactiveModePrefs })
     );
   }
   if (Array.isArray(prefs.dynamicInteractiveCommands)) {
     const cur =
       mode === 'merge'
-        ? readJsonPref<string[]>('aiterminal_dynamic_interactive_commands') || []
+        ? readJsonPref<string[]>('atermio_dynamic_interactive_commands') || []
         : [];
     const next =
       mode === 'merge'
         ? Array.from(new Set([...cur, ...prefs.dynamicInteractiveCommands]))
         : prefs.dynamicInteractiveCommands;
-    safeSet('aiterminal_dynamic_interactive_commands', JSON.stringify(next));
+    safeSet('atermio_dynamic_interactive_commands', JSON.stringify(next));
   }
   if (Array.isArray(prefs.pinnedSnippetIds)) {
     const cur =
-      mode === 'merge' ? readJsonPref<string[]>('aiterminal_pinned_snippet_ids') || [] : [];
+      mode === 'merge' ? readJsonPref<string[]>('atermio_pinned_snippet_ids') || [] : [];
     const next =
       mode === 'merge'
         ? Array.from(new Set([...cur, ...prefs.pinnedSnippetIds]))
         : prefs.pinnedSnippetIds;
-    safeSet('aiterminal_pinned_snippet_ids', JSON.stringify(next));
+    safeSet('atermio_pinned_snippet_ids', JSON.stringify(next));
   }
   if (typeof prefs.pinnedBarCollapsed === 'boolean') {
-    safeSet('aiterminal_pinned_bar_collapsed', prefs.pinnedBarCollapsed ? 'true' : 'false');
+    safeSet('atermio_pinned_bar_collapsed', prefs.pinnedBarCollapsed ? 'true' : 'false');
   }
   if (typeof prefs.pinnedBarRows === 'number' && Number.isFinite(prefs.pinnedBarRows)) {
     const clampedRows = Math.min(6, Math.max(1, Math.round(prefs.pinnedBarRows)));
-    safeSet('aiterminal_pinned_bar_rows', String(clampedRows));
+    safeSet('atermio_pinned_bar_rows', String(clampedRows));
   }
   if (prefs.snippetCategories !== undefined) {
-    safeSet('aiterminal_snippet_categories', JSON.stringify(prefs.snippetCategories));
+    safeSet('atermio_snippet_categories', JSON.stringify(prefs.snippetCategories));
   }
   if (isPlainObject(prefs.snippetTitleOverrides)) {
     const cur =
       mode === 'merge'
-        ? readJsonPref<Record<string, string>>('aiterminal_snippet_title_overrides') || {}
+        ? readJsonPref<Record<string, string>>('atermio_snippet_title_overrides') || {}
         : {};
     safeSet(
-      'aiterminal_snippet_title_overrides',
+      'atermio_snippet_title_overrides',
       JSON.stringify({ ...cur, ...prefs.snippetTitleOverrides })
     );
   }
   if (typeof prefs.sidebarWidth === 'number' && Number.isFinite(prefs.sidebarWidth)) {
-    safeSet('aiterminal_sidebar_width', String(prefs.sidebarWidth));
+    safeSet('atermio_sidebar_width', String(prefs.sidebarWidth));
   }
   if (typeof prefs.copilotWidth === 'number' && Number.isFinite(prefs.copilotWidth)) {
-    safeSet('aiterminal_copilot_width', String(prefs.copilotWidth));
+    safeSet('atermio_copilot_width', String(prefs.copilotWidth));
   }
   if (typeof prefs.sessionManagerView === 'string' && prefs.sessionManagerView.trim()) {
-    safeSet('aiterminal_session_manager_view', prefs.sessionManagerView);
+    safeSet('atermio_session_manager_view', prefs.sessionManagerView);
   }
   if (typeof prefs.tabWidthMode === 'string' && prefs.tabWidthMode.trim()) {
-    safeSet('aiterminal_tab_width_mode', prefs.tabWidthMode);
+    safeSet('atermio_tab_width_mode', prefs.tabWidthMode);
   }
   if (isPlainObject(prefs.splitLayout)) {
     const sl = prefs.splitLayout;
-    if (typeof sl.colRatio === 'string') safeSet('aiterminal_split_col_ratio', sl.colRatio);
-    if (typeof sl.rowRatio === 'string') safeSet('aiterminal_split_row_ratio', sl.rowRatio);
-    if (typeof sl.topCol === 'string') safeSet('aiterminal_split_top_col', sl.topCol);
-    if (typeof sl.bottomCol === 'string') safeSet('aiterminal_split_bottom_col', sl.bottomCol);
-    if (typeof sl.leftRow === 'string') safeSet('aiterminal_split_left_row', sl.leftRow);
-    if (typeof sl.rightRow === 'string') safeSet('aiterminal_split_right_row', sl.rightRow);
-    if (typeof sl.gridAxis === 'string') safeSet('aiterminal_split_grid_axis', sl.gridAxis);
+    if (typeof sl.colRatio === 'string') safeSet('atermio_split_col_ratio', sl.colRatio);
+    if (typeof sl.rowRatio === 'string') safeSet('atermio_split_row_ratio', sl.rowRatio);
+    if (typeof sl.topCol === 'string') safeSet('atermio_split_top_col', sl.topCol);
+    if (typeof sl.bottomCol === 'string') safeSet('atermio_split_bottom_col', sl.bottomCol);
+    if (typeof sl.leftRow === 'string') safeSet('atermio_split_left_row', sl.leftRow);
+    if (typeof sl.rightRow === 'string') safeSet('atermio_split_right_row', sl.rightRow);
+    if (typeof sl.gridAxis === 'string') safeSet('atermio_split_grid_axis', sl.gridAxis);
   }
 
   // Notify live UI components so changes take effect immediately without restarting
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(STRUCTURED_CARD_PREFS_EVENT));
     window.dispatchEvent(new CustomEvent(TERMINAL_PREFS_UPDATED_EVENT));
-    window.dispatchEvent(new CustomEvent('aiterminal_approval_mode_changed'));
-    window.dispatchEvent(new CustomEvent('aiterminal_pinned_snippets_updated'));
-    window.dispatchEvent(new CustomEvent('aiterminal_ghost_sources_updated'));
-    window.dispatchEvent(new CustomEvent('aiterminal_ghost_list_auto_changed'));
+    window.dispatchEvent(new CustomEvent('atermio_approval_mode_changed'));
+    window.dispatchEvent(new CustomEvent('atermio_pinned_snippets_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_ghost_sources_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_ghost_list_auto_changed'));
     window.dispatchEvent(new CustomEvent(PREFERENCES_SYNCED_EVENT));
   }
 
@@ -496,7 +496,7 @@ export function collectPortableAiConfig(includeSecrets: boolean): {
 } {
   let aiConfig: AiConfig | undefined;
   try {
-    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('aiterminal_ai_config') : null;
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('atermio_ai_config') : null;
     if (raw) {
       const parsed = JSON.parse(raw) as AiConfig;
       if (parsed && typeof parsed === 'object') {
@@ -547,7 +547,7 @@ export function applyPortableAiConfig(
   if (aiConfig && typeof aiConfig === 'object') {
     try {
       let existingDecryptedKey = '';
-      const existingRaw = localStorage.getItem('aiterminal_ai_config');
+      const existingRaw = localStorage.getItem('atermio_ai_config');
       if (existingRaw) {
         const existingParsed = JSON.parse(existingRaw);
         if (typeof existingParsed?.apiKey === 'string') {
@@ -562,7 +562,7 @@ export function applyPortableAiConfig(
             : '';
       const storedKey = nextPlainKey ? encryptSecret(nextPlainKey) : '';
       localStorage.setItem(
-        'aiterminal_ai_config',
+        'atermio_ai_config',
         JSON.stringify({
           ...aiConfig,
           apiKey: storedKey,
@@ -681,10 +681,10 @@ export async function initPreferencesDiskMirror(): Promise<boolean> {
   if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
   try {
     const hasCoreLocalPrefs = Boolean(
-      localStorage.getItem('aiterminal_theme') ||
-        localStorage.getItem('aiterminal_language') ||
+      localStorage.getItem('atermio_theme') ||
+        localStorage.getItem('atermio_language') ||
         localStorage.getItem(STRUCTURED_CARD_PREFS_KEY) ||
-        localStorage.getItem('aiterminal_right_click_action') ||
+        localStorage.getItem('atermio_right_click_action') ||
         localStorage.getItem(SSH_HOST_KEY_POLICY_KEY)
     );
 

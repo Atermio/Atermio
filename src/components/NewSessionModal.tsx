@@ -434,11 +434,11 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     if (!isOpen) return;
     loadVaultCredentials();
     const onRefresh = () => loadVaultCredentials();
-    window.addEventListener('aiterminal_totp_updated', onRefresh);
-    window.addEventListener('aiterminal_vault_changed', onRefresh);
+    window.addEventListener('atermio_totp_updated', onRefresh);
+    window.addEventListener('atermio_vault_changed', onRefresh);
     return () => {
-      window.removeEventListener('aiterminal_totp_updated', onRefresh);
-      window.removeEventListener('aiterminal_vault_changed', onRefresh);
+      window.removeEventListener('atermio_totp_updated', onRefresh);
+      window.removeEventListener('atermio_vault_changed', onRefresh);
     };
   }, [isOpen, loadVaultCredentials]);
 

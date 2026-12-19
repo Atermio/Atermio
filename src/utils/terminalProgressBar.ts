@@ -1,6 +1,6 @@
 import { reportNonFatalError } from './errorHandling';
-const STORAGE_KEY_MODERN_PROGRESS_BAR = 'aiterminal_modern_progress_bar';
-export const TERMINAL_PREFS_UPDATED_EVENT = 'aiterminal_terminal_prefs_updated';
+const STORAGE_KEY_MODERN_PROGRESS_BAR = 'atermio_modern_progress_bar';
+export const TERMINAL_PREFS_UPDATED_EVENT = 'atermio_terminal_prefs_updated';
 
 export type ProgressBarTone = 'cyan' | 'emerald' | 'indigo' | 'amber';
 

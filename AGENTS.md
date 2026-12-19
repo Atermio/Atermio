@@ -1,6 +1,6 @@
-# AITerminal Agent Development & Architectural Guidelines
+# Atermio Agent Development & Architectural Guidelines
 
-This document serves as the supreme development and architectural specification for the **AITerminal** project. All AI assistants and human developers contributing, refactoring, or debugging code in this repository must strictly adhere to the following standards.
+This document serves as the supreme development and architectural specification for the **Atermio** project. All AI assistants and human developers contributing, refactoring, or debugging code in this repository must strictly adhere to the following standards.
 
 ---
 
@@ -60,7 +60,7 @@ This document serves as the supreme development and architectural specification 
 ## 4. Storage & State Management
 
 1. **LocalStorage Namespace**:
-   - Storage keys must follow the standardized prefix `aiterminal_*` (e.g. `aiterminal_session_groups`, `aiterminal_auto_log_ai`).
+   - Storage keys must follow the standardized prefix `atermio_*` (e.g. `atermio_session_groups`, `atermio_auto_log_ai`).
 2. **Backward Compatibility & Null Safety**:
    - Reading JSON from local storage must be wrapped in `try...catch` blocks with safe fallback default values.
    - When evolving data schemas (e.g., adding `parentId` to session groups), migrations must remain backward-compatible with legacy flat data structures.

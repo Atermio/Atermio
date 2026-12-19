@@ -82,7 +82,7 @@ fn runtime_cache() -> &'static Mutex<HashMap<PathBuf, Arc<IndexedDocument>>> {
     KB_RUNTIME_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Returns the default managed knowledge directory (`~/Documents/AITerminal/knowledge`).
+/// Returns the default managed knowledge directory (`~/Documents/Atermio/knowledge`).
 pub fn get_managed_kb_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     let base = std::env::var("USERPROFILE")
@@ -93,7 +93,7 @@ pub fn get_managed_kb_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
 
-    let dir = base.join("Documents").join("AITerminal").join("knowledge");
+    let dir = base.join("Documents").join("Atermio").join("knowledge");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -1614,7 +1614,7 @@ pub fn delete_managed_kb_note(path: String) -> Result<(), String> {
         .canonicalize()
         .map_err(|e| format!("Invalid note path: {}", e))?;
     if !canonical.starts_with(&managed_root) {
-        return Err("Only managed notes inside AITerminal/knowledge can be deleted".to_string());
+        return Err("Only managed notes inside Atermio/knowledge can be deleted".to_string());
     }
     if is_chm_file(&canonical) {
         let cache_dir = chm_cache_dir_for(&canonical);

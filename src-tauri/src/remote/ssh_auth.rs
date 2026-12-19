@@ -530,7 +530,7 @@ pub fn resolve_jump_host_otp(
         .map(|c| c.code)
 }
 
-/// Native, shell-free SSH_ASKPASS handler invoked directly by OpenSSH via `AITERMINAL_ASKPASS_DIR`.
+/// Native, shell-free SSH_ASKPASS handler invoked directly by OpenSSH via `ATERMIO_ASKPASS_DIR`.
 /// Evaluates prompt arguments purely in Rust (immune to CVE-2024-24576 `cmd.exe` injection) and
 /// writes the matching secret (`jump_otp.txt` / `jump_pwd.txt` for ProxyJump hop, or `otp.txt` /
 /// `pwd.txt` for target hop) directly to stdout. Never leaks target passwords to a jump host, and
@@ -664,7 +664,7 @@ pub fn create_ssh_askpass_dir_with_jump(
         .unwrap_or_default()
         .as_nanos();
     let seq = ASKPASS_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let auth_dir = temp_dir.join(format!("aiterminal_auth_{}_{}_{}_{}", tag, std::process::id(), ts, seq));
+    let auth_dir = temp_dir.join(format!("atermio_auth_{}_{}_{}_{}", tag, std::process::id(), ts, seq));
     if std::fs::create_dir_all(&auth_dir).is_err() {
         return None;
     }
@@ -721,7 +721,7 @@ pub fn create_ssh_askpass_dir_with_jump(
         }
     }
 
-    // On Windows, prefer invoking `aiterminal.exe` directly via `AITERMINAL_ASKPASS_DIR` so
+    // On Windows, prefer invoking `atermio.exe` directly via `ATERMIO_ASKPASS_DIR` so
     // OpenSSH never spawns `cmd.exe` on an untrusted server prompt (eliminates CVE-2024-24576).
     #[cfg(target_os = "windows")]
     {
@@ -729,7 +729,7 @@ pub fn create_ssh_askpass_dir_with_jump(
             let is_main_app = exe_path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.eq_ignore_ascii_case("aiterminal.exe"))
+                .map(|n| n.eq_ignore_ascii_case("atermio.exe"))
                 .unwrap_or(false);
             if is_main_app {
                 let _ = (&has_otp, &jump_host_clean);

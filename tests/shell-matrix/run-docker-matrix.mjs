@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Docker orchestrator for the AITerminal Multi-Shell Integration Matrix.
+ * Docker orchestrator for the Atermio Multi-Shell Integration Matrix.
  * Builds `tests/shell-matrix/Dockerfile` and executes the matrix under:
  *   1. Standard writable /tmp across bash, sh, dash, zsh, mksh, ksh, busybox ash (+ real PTY).
  *   2. Read-only /tmp (`--read-only --tmpfs /tmp:ro,size=1m`) simulating hardened K8s pods.
@@ -15,7 +15,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..', '..');
 
-const IMAGE_TAG = 'aiterminal-shell-matrix:latest';
+const IMAGE_TAG = 'atermio-shell-matrix:latest';
 const args = new Set(process.argv.slice(2));
 const withNetem = args.has('--netem');
 

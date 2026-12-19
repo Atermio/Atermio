@@ -81,7 +81,7 @@ describe('Round 54: Three-theme consolidation & terminal WCAG color adaptation',
 
     setTheme('dracula');
     expect(getActiveTheme().id).toBe('dark');
-    expect(localStorage.getItem('aiterminal_theme')).toBe('dark');
+    expect(localStorage.getItem('atermio_theme')).toBe('dark');
     expect(root.getAttribute('data-theme')).toBe('dark');
     expect(root.classList.contains('theme-standard-dark')).toBe(true);
     expect(root.classList.contains('theme-light-mode')).toBe(false);
@@ -89,7 +89,7 @@ describe('Round 54: Three-theme consolidation & terminal WCAG color adaptation',
 
     setTheme('github-light');
     expect(getActiveTheme().id).toBe('light');
-    expect(localStorage.getItem('aiterminal_theme')).toBe('light');
+    expect(localStorage.getItem('atermio_theme')).toBe('light');
     expect(root.getAttribute('data-theme')).toBe('light');
     expect(root.classList.contains('theme-light-mode')).toBe(true);
     expect(root.classList.contains('theme-standard-dark')).toBe(false);

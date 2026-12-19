@@ -195,7 +195,7 @@ pub fn get_recordings_dir(custom_log_dir: Option<&str>) -> PathBuf {
         let home = std::env::var("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
-        home.join("Documents").join("AITerminal").join("logs")
+        home.join("Documents").join("Atermio").join("logs")
     };
     let dir = base.join("recordings");
     let _ = std::fs::create_dir_all(&dir);
@@ -399,7 +399,7 @@ impl SessionRecorderManager {
             "timestamp": now_ts,
             "title": title,
             "env": { "TERM": "xterm-256color" },
-            "aiterminal": {
+            "atermio": {
                 "id": rec_id,
                 "session_id": session_id,
                 "host": host,
@@ -681,12 +681,12 @@ pub fn parse_cast_file(path: &Path) -> Result<CastPlaybackData, String> {
         .unwrap_or("Terminal Recording")
         .to_string();
     let host = header
-        .pointer("/aiterminal/host")
+        .pointer("/atermio/host")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     let protocol = header
-        .pointer("/aiterminal/protocol")
+        .pointer("/atermio/protocol")
         .and_then(|v| v.as_str())
         .unwrap_or("local")
         .to_string();
@@ -770,7 +770,7 @@ pub fn build_standalone_html(cast: &CastPlaybackData) -> String {
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>{safe_title} — AITerminal Replay</title>
+<title>{safe_title} — Atermio Replay</title>
 <style>
   :root {{ color-scheme: dark; }}
   body {{ margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:#090d16; color:#e2e8f0; display:flex; flex-direction:column; height:100vh; }}
@@ -794,7 +794,7 @@ pub fn build_standalone_html(cast: &CastPlaybackData) -> String {
     <h1>{safe_title}</h1>
     <div class="meta" id="metaLine"></div>
   </div>
-  <div class="meta">AITerminal Offline Vector Replay</div>
+  <div class="meta">Atermio Offline Vector Replay</div>
 </header>
 <main>
   <pre id="screen"></pre>
@@ -1147,7 +1147,7 @@ mod tests {
         assert_eq!(parsed.markers[0].label, "ls -la");
 
         let html = build_standalone_html(&parsed);
-        assert!(html.contains("AITerminal Offline Vector Replay"));
+        assert!(html.contains("Atermio Offline Vector Replay"));
         assert!(html.contains("ls -la"));
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -7,9 +7,9 @@ export interface LogFileInfo {
   modified_ts: number;
 }
 
-const STORAGE_KEY_AUTO_LOG = 'aiterminal_auto_log';
-const STORAGE_KEY_AUTO_LOG_AI = 'aiterminal_auto_log_ai';
-const STORAGE_KEY_LOG_DIR = 'aiterminal_log_dir';
+const STORAGE_KEY_AUTO_LOG = 'atermio_auto_log';
+const STORAGE_KEY_AUTO_LOG_AI = 'atermio_auto_log_ai';
+const STORAGE_KEY_LOG_DIR = 'atermio_log_dir';
 
 export function isAutoLogEnabled(): boolean {
   const val = localStorage.getItem(STORAGE_KEY_AUTO_LOG);
@@ -41,7 +41,7 @@ export async function getDefaultLogDir(): Promise<string> {
   try {
     return await invoke<string>('get_default_log_dir');
   } catch {
-    return 'C:\\Users\\...\\Documents\\AITerminal\\logs';
+    return 'C:\\Users\\...\\Documents\\Atermio\\logs';
   }
 }
 

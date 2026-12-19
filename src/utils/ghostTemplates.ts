@@ -35,14 +35,14 @@ interface CommandPackUrlResult {
   error: string | null;
 }
 
-const STORAGE_KEY_SHARED_HISTORY_LINUX = 'aiterminal_ghost_shared_history_linux';
-const STORAGE_KEY_SHARED_HISTORY_SWITCH = 'aiterminal_ghost_shared_history_switch';
-const STORAGE_KEY_GHOST_PACKS = 'aiterminal_ghost_command_packs';
-const STORAGE_KEY_SNIPPETS = 'aiterminal_snippets';
+const STORAGE_KEY_SHARED_HISTORY_LINUX = 'atermio_ghost_shared_history_linux';
+const STORAGE_KEY_SHARED_HISTORY_SWITCH = 'atermio_ghost_shared_history_switch';
+const STORAGE_KEY_GHOST_PACKS = 'atermio_ghost_command_packs';
+const STORAGE_KEY_SNIPPETS = 'atermio_snippets';
 const MAX_SHARED_HISTORY = 500;
 const MAX_COMMANDS_PER_PACK = 2000;
 
-export const GHOST_SOURCES_UPDATED_EVENT = 'aiterminal_ghost_sources_updated';
+export const GHOST_SOURCES_UPDATED_EVENT = 'atermio_ghost_sources_updated';
 
 function notifyGhostSourcesUpdated(): void {
   try {

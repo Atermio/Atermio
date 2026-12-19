@@ -285,7 +285,7 @@ impl X11World {
             0x000F_172A,
         );
         root.mapped = true;
-        root.title = "AITerminal X11 Root".to_string();
+        root.title = "Atermio X11 Root".to_string();
         drawables.insert(ROOT_WINDOW_ID, root);
 
         let mut atoms_by_name = HashMap::new();
@@ -1497,7 +1497,7 @@ pub fn build_x11_setup_success_packet(
     screen_w: u16,
     screen_h: u16,
 ) -> Vec<u8> {
-    let vendor = b"AITerminal Pure-Rust X11R6"; // 26 bytes -> pad to 28
+    let vendor = b"Atermio Pure-Rust X11R6"; // 26 bytes -> pad to 28
     // Pixmap formats: 5 formats * 8 bytes = 40 bytes
     let formats: [(u8, u8, u8); 5] = [
         (1, 1, 32),
@@ -3954,7 +3954,7 @@ impl X11ServerManager {
     }
 }
 
-/// Ensures an X11 DISPLAY endpoint managed by AITerminal is listening and ready when an SSH session
+/// Ensures an X11 DISPLAY endpoint managed by Atermio is listening and ready when an SSH session
 /// requests X11 forwarding. Never hijacks a third-party X server (e.g. MobaXterm's XWin_MobaX.exe)
 /// on port 6000; if port 6000 is occupied, the built-in embedded server automatically binds a free
 /// display (such as :1 / TCP 6001). Users who explicitly want a third-party X server can set

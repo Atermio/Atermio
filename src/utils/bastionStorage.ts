@@ -1,7 +1,7 @@
 import { BastionExpectStep, JumpServerConfig } from '../types';
 import { decryptSecret, encryptSecret } from './sessionStorage';
 
-const STORAGE_KEY_JUMPSERVERS = 'aiterminal_bastion_jumpservers';
+const STORAGE_KEY_JUMPSERVERS = 'atermio_bastion_jumpservers';
 
 export function getSavedJumpServers(): JumpServerConfig[] {
   try {
@@ -34,7 +34,7 @@ export function saveJumpServers(configs: JumpServerConfig[]): void {
       token: c.token ? encryptSecret(c.token) : '',
     }));
     localStorage.setItem(STORAGE_KEY_JUMPSERVERS, JSON.stringify(secured));
-    window.dispatchEvent(new CustomEvent('aiterminal_bastion_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_bastion_updated'));
   } catch (err) {
     console.error('Failed saving JumpServer configs:', err);
   }

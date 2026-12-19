@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unified cross-platform verification script for AITerminal.
+ * Unified cross-platform verification script for Atermio.
  * Runs all mandatory per-round automated gates sequentially and fails fast:
  *   GATE-06: ESLint static analysis & React Hooks rules (`npm run lint`)
  *   GATE-01: TypeScript & Vite production bundle (`npm run build`)

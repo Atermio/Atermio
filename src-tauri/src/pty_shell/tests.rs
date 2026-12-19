@@ -956,7 +956,7 @@ fn sql_splitter_dialect_awareness_echo_strip_and_pager_merge() {
 #[test]
 fn win_descendant_filter_protects_root_shell_and_conhost() {
     let entries = vec![
-        (100u32, 1u32, "aiterminal.exe".to_string()),
+        (100u32, 1u32, "atermio.exe".to_string()),
         (200, 100, "conhost.exe".to_string()),
         (300, 100, "powershell.exe".to_string()),
         (400, 300, "wsl.exe".to_string()),
@@ -1150,7 +1150,7 @@ fn post_menu_prompt_idle_async_and_resize_helpers_work() {
     assert!(!is_meaningful_idle_async_output("   \n\t  "));
     assert!(!is_meaningful_idle_async_output("^C\n<toptst:/u1/toptst> "));
     assert!(!is_meaningful_idle_async_output("[tiptop@T100-AP toptst]$ "));
-    assert!(!is_meaningful_idle_async_output("PS E:\\AITerminal> "));
+    assert!(!is_meaningful_idle_async_output("PS E:\\Atermio> "));
     assert!(!is_meaningful_idle_async_output("__AITM_deadbeef_D_0|||1__"));
 
     assert!(is_aitm_protocol_or_bootstrap_line(
@@ -1599,7 +1599,7 @@ fn round2_fullscreen_tui_shell_hooks_and_quote_tokenizer() {
             String::from_utf8_lossy(&syntax_out.stderr)
         );
 
-        // Simulate a Starship/direnv user who already set PROMPT_COMMAND before AITerminal loads its hook:
+        // Simulate a Starship/direnv user who already set PROMPT_COMMAND before Atermio loads its hook:
         // call __ait_emit_d once for READY boot, then run `false` and call __ait_emit_d for D_1.
         let chain_test = format!(
             "AIT_CHAIN_COUNT=0\nPROMPT_COMMAND='AIT_CHAIN_COUNT=$((AIT_CHAIN_COUNT+1)); printf \"CHAIN=%s\\n\" \"$AIT_CHAIN_COUNT\"'\n{}\n__ait_emit_d\nfalse\n__ait_emit_d\n",
@@ -2423,4 +2423,20 @@ fn gateshell_bastion_tui_menu_detection_and_viewport_snapshot() {
         "normal Linux MOTD + root prompt must stay in Smart Block Stream"
     );
     assert!(looks_like_strict_posix_prompt("[root@ks ~]#"));
+
+    // Regression guard: `build_welcome_banner` must preserve genuine MOTD/Last-login lines while
+    // cutting off completely before chunked `_ahb` bootstrap lines and their wrapped base64 tails.
+    let pre_ready = concat!(
+        "Activate the web console with: systemctl enable --now cockpit.socket\n",
+        "Last login: Tue Dec 15 10:47:10 2026 from 10.0.2.202\n",
+        "[root@ks ~]#  stty -echo 2>/dev/null\n",
+        "[root@ks ~]#  unset _ahb; _ahb='cm0gLWYgL3RtcC8uYWl0X3JfNjhmYTJmNWk='\n",
+        "wrappedBase64ContinuationLineThatMustNeverLeakIntoBanner1234567890=='\n",
+        "[root@ks ~]#  _ahb=\"$_ahb\"'WyAkX2FiID0gMCBd'\n",
+    );
+    let banner = super::output_clean::build_welcome_banner(pre_ready, "68fa2f5i");
+    assert_eq!(
+        banner,
+        "Activate the web console with: systemctl enable --now cockpit.socket\nLast login: Tue Dec 15 10:47:10 2026 from 10.0.2.202"
+    );
 }

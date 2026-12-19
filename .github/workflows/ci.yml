@@ -1,4 +1,4 @@
-name: AITerminal CI
+name: Atermio CI
 
 on:
   push:

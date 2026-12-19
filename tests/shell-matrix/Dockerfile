@@ -1,4 +1,4 @@
-# Multi-shell live integration matrix container for AITerminal.
+# Multi-shell live integration matrix container for Atermio.
 # Covers GNU bash, zsh, dash, mksh, ksh93, BusyBox ash, fish, and Python PTY framing
 # plus optional tc netem high-latency / packet-loss simulation and read-only /tmp runs.
 FROM debian:bookworm-slim

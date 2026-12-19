@@ -342,7 +342,7 @@ describe('NewSessionModal tabbed protocol configuration', () => {
 
     // Simulate user adding a token in TotpVaultModal and broadcasting live refresh event
     vaultMocks.listTotpEntries.mockResolvedValue([SAMPLE_TOTP_ENTRY]);
-    window.dispatchEvent(new CustomEvent('aiterminal_totp_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_totp_updated'));
 
     await waitFor(() => {
       expect(screen.getByText('Prod Bastion (ops)')).toBeTruthy();

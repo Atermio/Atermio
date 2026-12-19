@@ -1,4 +1,4 @@
-//! Per-request LLM privacy sanitizer for AITerminal.
+//! Per-request LLM privacy sanitizer for Atermio.
 //!
 //! Masks sensitive credentials, keys, tokens, REPL connection passwords, and RFC1918
 //! private IPv4 addresses before dispatching live terminal snapshots or tool results

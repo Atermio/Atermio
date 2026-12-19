@@ -11,7 +11,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Containers',
     scope: 'linux',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['kubernetes', 'k8s', 'pods', 'cni'],
     instructions:
@@ -27,7 +27,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Web & Proxy',
     scope: 'linux',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['nginx', 'proxy', 'http', 'tls'],
     instructions:
@@ -43,7 +43,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Database',
     scope: 'linux',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['mysql', 'postgres', 'database', 'sql'],
     instructions:
@@ -59,7 +59,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Security',
     scope: 'linux',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['security', 'ssh', 'hardening', 'audit'],
     instructions:
@@ -75,7 +75,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Network',
     scope: 'network',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['h3c', 'comware', 'switch', 'netops'],
     instructions:
@@ -91,7 +91,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Network',
     scope: 'network',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['huawei', 'vrp', 'switch', 'netops'],
     instructions:
@@ -107,7 +107,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Network',
     scope: 'network',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['cisco', 'ruijie', 'ios', 'switch'],
     instructions:
@@ -123,7 +123,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Containers',
     scope: 'linux',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['docker', 'disk', 'containers'],
     instructions:
@@ -139,7 +139,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Linux Ops',
     scope: 'linux',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['systemd', 'journalctl', 'linux'],
     instructions:
@@ -155,7 +155,7 @@ export const BUILTIN_HUB_SKILLS: HubSkillItem[] = [
     category: 'Security',
     scope: 'all',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     tags: ['incident-response', 'security', 'forensics'],
     instructions:
@@ -375,7 +375,7 @@ export const BUILTIN_DEPLOY_RECIPES: HubDeployRecipe[] = [
     descriptionZh: '一键安装 htop、ncdu、jq、mtr、tcpdump、lsof、curl 等常用排障利器（自动适配 apt/dnf/yum/apk）。',
     category: 'diagnostics',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     platforms: ['linux'],
     params: [
@@ -413,7 +413,7 @@ export const BUILTIN_DEPLOY_RECIPES: HubDeployRecipe[] = [
     descriptionZh: '一键部署 Docker CE 与 Compose 插件，支持官方源或阿里云国内加速源切换并启动服务。',
     category: 'containers',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     platforms: ['linux'],
     params: [
@@ -465,7 +465,7 @@ export const BUILTIN_DEPLOY_RECIPES: HubDeployRecipe[] = [
     descriptionZh: '一键部署 node_exporter 并注册 systemd 服务，支持无外网主机走 SFTP 离线二进制投递。',
     category: 'monitoring',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     platforms: ['linux'],
     supportsOfflineBundle: true,
@@ -520,7 +520,7 @@ export const BUILTIN_DEPLOY_RECIPES: HubDeployRecipe[] = [
     descriptionZh: '一键安装高颜值终端监控面板 btop（支持包管理器安装或离线压缩包投递）。',
     category: 'diagnostics',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     platforms: ['linux'],
     supportsOfflineBundle: true,
@@ -552,7 +552,7 @@ export const BUILTIN_DEPLOY_RECIPES: HubDeployRecipe[] = [
     descriptionZh: '通过 Docker 快速拉起持久化配置目录的 Nginx 服务，支持自定义端口。',
     category: 'middleware',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     platforms: ['linux'],
     params: [
@@ -590,7 +590,7 @@ export const BUILTIN_DEPLOY_RECIPES: HubDeployRecipe[] = [
     descriptionZh: '一键部署开启密码认证与 AOF 持久化的 Redis 7 容器实例。',
     category: 'middleware',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     platforms: ['linux'],
     params: [
@@ -621,7 +621,7 @@ export const BUILTIN_DEPLOY_RECIPES: HubDeployRecipe[] = [
     descriptionZh: '一键部署高颜值轻量级 HTTP/TCP/SSL 拨测与告警面板 Uptime Kuma。',
     category: 'monitoring',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     platforms: ['linux'],
     params: [
@@ -650,7 +650,7 @@ export const BUILTIN_DEPLOY_RECIPES: HubDeployRecipe[] = [
     descriptionZh: '为新主机一键开启 Fail2ban SSH 防暴力破解保护并统一校准时区与时间同步。',
     category: 'network_security',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     platforms: ['linux'],
     params: [
@@ -674,7 +674,7 @@ export const BUILTIN_DEPLOY_RECIPES: HubDeployRecipe[] = [
           'if command -v apt-get >/dev/null 2>&1; then {{sudo}}apt-get update && {{sudo}}apt-get install -y fail2ban; ' +
           'elif command -v dnf >/dev/null 2>&1; then {{sudo}}dnf install -y fail2ban; ' +
           'elif command -v yum >/dev/null 2>&1; then {{sudo}}yum install -y epel-release && {{sudo}}yum install -y fail2ban; fi; ' +
-          '{{sudo}}tee /etc/fail2ban/jail.d/sshd-aiterminal.local >/dev/null <<EOF\n[sshd]\nenabled = true\nmaxretry = {{maxretry}}\nbantime = 3600\nEOF\n{{sudo}}systemctl enable --now fail2ban',
+          '{{sudo}}tee /etc/fail2ban/jail.d/sshd-atermio.local >/dev/null <<EOF\n[sshd]\nenabled = true\nmaxretry = {{maxretry}}\nbantime = 3600\nEOF\n{{sudo}}systemctl enable --now fail2ban',
       },
     ],
     verifyCommand: 'timedatectl | head -n 5 && {{sudo}}fail2ban-client status sshd',
@@ -691,7 +691,7 @@ export const BUILTIN_HUB_KB_PACKS: HubKbPack[] = [
     descriptionZh: '汇集 Cisco IOS、华为 VRP、H3C Comware 与锐捷 RGOS 高频排查与配置对照命令，供 AI 随时检索。',
     category: 'Network',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     filename: 'hub_switch_cli_cheatsheet.md',
     tags: ['cisco', 'huawei', 'h3c', 'ruijie'],
@@ -719,7 +719,7 @@ export const BUILTIN_HUB_KB_PACKS: HubKbPack[] = [
     descriptionZh: '覆盖 60 秒定位法、CPU 软中断、OOM Killer 日志检索、磁盘 I/O Wait 与网络丢包的标准排障手册。',
     category: 'Linux Ops',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     filename: 'hub_linux_perf_playbook.md',
     tags: ['linux', 'performance', 'oom'],
@@ -753,7 +753,7 @@ export const BUILTIN_HUB_KB_PACKS: HubKbPack[] = [
     descriptionZh: '速查 CrashLoopBackOff、退出码 137/143、Pending 调度失败、Evicted 驱逐与镜像拉取报错。',
     category: 'Containers',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     filename: 'hub_k8s_failure_guide.md',
     tags: ['kubernetes', 'k8s', 'pods'],
@@ -778,7 +778,7 @@ export const BUILTIN_HUB_KB_PACKS: HubKbPack[] = [
     descriptionZh: '精选 tcpdump 抓包过滤表达式，快速定位 SYN 重传、RST 复位、DNS 超时与 TLS 握手失败。',
     category: 'Network',
     trust: 'official',
-    author: 'AITerminal Team',
+    author: 'Atermio Team',
     version: '1.0.0',
     filename: 'hub_tcpdump_forensics.md',
     tags: ['tcpdump', 'network', 'tls'],

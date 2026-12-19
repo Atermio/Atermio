@@ -8,12 +8,13 @@ import {
   vaultEncryptSecret,
 } from './vault';
 import { UI_TIMINGS } from './timings';
+import { getDefaultLocalSessionName } from './localShell';
 
-const STORAGE_KEY_GROUPS = 'aiterminal_session_groups';
-const STORAGE_KEY_SESSIONS = 'aiterminal_saved_sessions';
-const STORAGE_KEY_CUSTOM_DATA_DIR = 'aiterminal_custom_data_dir';
+const STORAGE_KEY_GROUPS = 'atermio_session_groups';
+const STORAGE_KEY_SESSIONS = 'atermio_saved_sessions';
+const STORAGE_KEY_CUSTOM_DATA_DIR = 'atermio_custom_data_dir';
 
-export const SESSIONS_STORAGE_SYNCED_EVENT = 'aiterminal_sessions_storage_synced';
+export const SESSIONS_STORAGE_SYNCED_EVENT = 'atermio_sessions_storage_synced';
 
 export interface DataStorageInfo {
   activeDir: string;
@@ -98,7 +99,7 @@ export const DEFAULT_GROUPS: SessionGroup[] = [
 export const DEFAULT_SAVED_SESSIONS: SavedSession[] = [
   {
     id: 'saved-local-powershell',
-    name: 'Local Terminal (PowerShell)',
+    name: getDefaultLocalSessionName(),
     type: 'local',
     groupId: 'default',
     savedAt: Date.now(),

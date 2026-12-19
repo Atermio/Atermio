@@ -747,7 +747,7 @@ mod win_impl {
         (small, big)
     }
 
-    /// Lightweight COM `IFileDialogEvents` sink that sets AITerminal's `HICON` on the
+    /// Lightweight COM `IFileDialogEvents` sink that sets Atermio's `HICON` on the
     /// dialog's titlebar (`WM_SETICON`) as soon as `OnFolderChange` fires.
     #[repr(C)]
     struct DialogIconEvents {

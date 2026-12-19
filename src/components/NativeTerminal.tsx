@@ -139,7 +139,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
     if (!text) return;
     const sess = sessionRef.current;
     window.dispatchEvent(
-      new CustomEvent('aiterminal-pane-snapshot', {
+      new CustomEvent('atermio-pane-snapshot', {
         detail: {
           sessionId: sess.id,
           recentText: text.slice(-budget.totalMaxChars),
@@ -634,11 +634,11 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         }
       }
     };
-    window.addEventListener('aiterminal-broadcast-command', onBroadcast);
-    window.addEventListener('aiterminal-insert-command', onInsert);
+    window.addEventListener('atermio-broadcast-command', onBroadcast);
+    window.addEventListener('atermio-insert-command', onInsert);
     return () => {
-      window.removeEventListener('aiterminal-broadcast-command', onBroadcast);
-      window.removeEventListener('aiterminal-insert-command', onInsert);
+      window.removeEventListener('atermio-broadcast-command', onBroadcast);
+      window.removeEventListener('atermio-insert-command', onInsert);
     };
   }, [session.id]);
 

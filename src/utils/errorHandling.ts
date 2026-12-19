@@ -77,7 +77,7 @@ export function reportNonFatalError(scope: string, err?: unknown): void {
     recentNonFatalErrors.splice(0, recentNonFatalErrors.length - MAX_NON_FATAL_HISTORY);
   }
   if (!isTestRuntime() && typeof console !== 'undefined' && typeof console.debug === 'function') {
-    console.debug(`[AITerminal:${scope}]`, message);
+    console.debug(`[Atermio:${scope}]`, message);
   }
 }
 

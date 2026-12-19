@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="./public/icon.png" alt="AITerminal Logo" width="112" height="112" />
+<img src="./public/icon.png" alt="Atermio Logo" width="112" height="112" />
 
-# AITerminal
+# Atermio
 
 ### Beyond AI Sidebars — The AI-Native Operations Terminal
 
@@ -10,10 +10,10 @@
 
 <p><strong>English</strong> &nbsp;|&nbsp; <a href="./README.zh-CN.md">简体中文</a></p>
 
-<p><a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" alt="MIT License" height="24" /></a>&nbsp;<img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" height="24" />&nbsp;<img src="https://img.shields.io/badge/Rust-2024-EA4335?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024" height="24" />&nbsp;<img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=0c1220" alt="React 19" height="24" />&nbsp;<img src="https://img.shields.io/badge/TypeScript-6-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 6" height="24" />&nbsp;<img src="https://img.shields.io/badge/MCP-Server%20%2B%20Client-8b5cf6?style=flat-square" alt="Bidirectional MCP" height="24" />&nbsp;<img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat-square" alt="Cross Platform" height="24" /></p>
+<p><a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-10b981?style=flat-square" alt="Apache 2.0 License" height="24" /></a>&nbsp;<img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" height="24" />&nbsp;<img src="https://img.shields.io/badge/Rust-2024-EA4335?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024" height="24" />&nbsp;<img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=0c1220" alt="React 19" height="24" />&nbsp;<img src="https://img.shields.io/badge/TypeScript-6-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 6" height="24" />&nbsp;<img src="https://img.shields.io/badge/MCP-Server%20%2B%20Client-8b5cf6?style=flat-square" alt="Bidirectional MCP" height="24" />&nbsp;<img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat-square" alt="Cross Platform" height="24" /></p>
 
 <p>
-  <a href="#-why-aiterminal">Why AITerminal</a> •
+  <a href="#-why-atermio">Why Atermio</a> •
   <a href="#-26-built-in-smart-interactive-tables">Smart Tables</a> •
   <a href="#-zero-latency-smart-completion--bidirectional-mcp">Completion &amp; MCP</a> •
   <a href="#-ai-in-the-loop-execution--safety-guard">AI &amp; Safety</a> •
@@ -25,7 +25,7 @@
 
 <br />
 
-<img src="./docs/media/aiterminal-promo.gif" alt="AITerminal 9-Scene Product Showcase" width="100%" />
+<img src="./docs/media/atermio-promo.gif" alt="Atermio 9-Scene Product Showcase" width="100%" />
 
 > 🎬 **Interactive 60fps Web Film & Official Site**: Open [`docs/media/promo.html`](./docs/media/promo.html) for the 9-chapter 60fps interactive bilingual showcase, or open [`docs/index.html`](./docs/index.html) to explore the official interactive product website.
 
@@ -33,13 +33,13 @@
 
 ---
 
-## ✨ Why AITerminal?
+## ✨ Why Atermio?
 
 Most modern SSH clients bolt an AI chat box onto the sidebar as a detached "copilot" — leaving you to copy-paste commands back and forth, squint at misaligned CLI walls of text, and pray you didn't leak production secrets to an external LLM.
 
-**AITerminal reimagines the terminal from the inside out.** Built on a lightweight **Tauri v2 + Rust** native PTY engine, AITerminal weaves AI directly into the primary command stream (**Smart Block Stream**), turns raw DevOps & NetOps output into **26 Smart Interactive Tables**, ships **`<2ms` 5-source Smart Completion & Auto-Correction**, and connects your live servers with any AI IDE via **Bidirectional MCP** — all 100% local-first and **MIT open source**.
+**Atermio reimagines the terminal from the inside out.** Built on a lightweight **Tauri v2 + Rust** native PTY engine, Atermio weaves AI directly into the primary command stream (**Smart Block Stream**), turns raw DevOps & NetOps output into **26 Smart Interactive Tables**, ships **`<2ms` 5-source Smart Completion & Auto-Correction**, and connects your live servers with any AI IDE via **Bidirectional MCP** — all 100% local-first and **Apache 2.0 open source**.
 
-| Capability | Traditional SSH Client + AI Sidebar | **AITerminal (AI-Native Terminal)** |
+| Capability | Traditional SSH Client + AI Sidebar | **Atermio (AI-Native Terminal)** |
 | :--- | :--- | :--- |
 | **Input & Routing** | Ask sidebar → copy command → paste to terminal → copy error back | **Single prompt auto-routes CLI vs Natural Language** with live `CLI / ✨ AI` badge and instant `Alt+Enter` override |
 | **Output Visualization** | Walls of wrapped plain text that are painful to scan or export | **26 Smart Interactive Tables** with alert bars, health pills, live filter, size-aware sorting, CSV/Markdown copy & row actions |
@@ -52,7 +52,7 @@ Most modern SSH clients bolt an AI chat box onto the sidebar as a detached "copi
 
 ## 📊 26 Built-in Smart Interactive Tables
 
-Stop grepping through cramped monospace columns. In Smart Block Stream mode, AITerminal automatically parses **26 high-frequency DevOps, Cloud-Native, Database, and Network Switch commands** into rich, interactive visual table cards — and remembers your Card vs Raw preference per command type:
+Stop grepping through cramped monospace columns. In Smart Block Stream mode, Atermio automatically parses **26 high-frequency DevOps, Cloud-Native, Database, and Network Switch commands** into rich, interactive visual table cards — and remembers your Card vs Raw preference per command type:
 
 - **Inline Alert Bars & Health Pills**: Instantly spot high-utilization disks (`89%` amber/red bars), `Exited (137)` containers, failed systemd units, or down switch ports.
 - **Filter, Search & Size-Aware Sorting**: Toggle **All / Alerts**, search any row live, click any header to sort intelligently (`1.0T > 500G > 268M`), or click any cell to copy its cleaned value.
@@ -60,7 +60,7 @@ Stop grepping through cramped monospace columns. In Smart Block Stream mode, AIT
 - **Context-Aware AI Diagnosis & Export**: Click **`✨ AI Inspect Disk`** / **`✨ AI Diagnose Issues`** right in the header to investigate anomalies immediately, copy as **Markdown** / **CSV**, or toggle **`>_ Raw Text`** anytime.
 
 <div align="center">
-  <img src="./docs/media/en/smart-table.png" alt="AITerminal Smart Interactive Tables (English UI)" width="100%" />
+  <img src="./docs/media/en/smart-table.png" alt="Atermio Smart Interactive Tables (English UI)" width="100%" />
 </div>
 
 <details>
@@ -85,12 +85,12 @@ Stop grepping through cramped monospace columns. In Smart Block Stream mode, AIT
 - **Native Shell `Tab` & Switch `?` Live Tree**: Combines native remote/local PTY `Tab` path completion with real-time H3C / Huawei / Cisco `?` command-tree probing and smart trailing-space insertion.
 
 ### 2. Bidirectional MCP Ecosystem (`Model Context Protocol` · JSON-RPC 2.0)
-AITerminal is both an **MCP Client** AND a **Security-Gated MCP Server**, turning your live SSH servers, network switches, and bastions into a programmable, audited AI workspace:
+Atermio is both an **MCP Client** AND a **Security-Gated MCP Server**, turning your live SSH servers, network switches, and bastions into a programmable, audited AI workspace:
 
 | Direction | Architecture | Capabilities |
 | :--- | :--- | :--- |
 | **📥 Inbound MCP Server** *(Built-in)* | Local HTTP / SSE server with Bearer token & approval gating | Exposes **10 audited tools** to **Claude Desktop, Cursor, Windsurf, Cline, Antigravity**, or any MCP client: `list_terminal_sessions`, `read_terminal_context`, `execute_session_command`, `get_terminal_state`, `start_interactive_command`, `write_session_stdin`, `interrupt_session`, `probe_switch_cli_help`, `search_ops_knowledge_base`, `read_ops_knowledge_doc` |
-| **📤 Outbound MCP Client** *(Built-in)* | Persistent pooled **`stdio`** (`npx`/`uvx`/binaries) + **Streamable HTTP / SSE** client | Lets AITerminal's own AI Agent discover and invoke external MCP tools (databases, GitHub/GitLab, Jira/Linear, cloud APIs, custom scripts) seamlessly during terminal diagnosis |
+| **📤 Outbound MCP Client** *(Built-in)* | Persistent pooled **`stdio`** (`npx`/`uvx`/binaries) + **Streamable HTTP / SSE** client | Lets Atermio's own AI Agent discover and invoke external MCP tools (databases, GitHub/GitLab, Jira/Linear, cloud APIs, custom scripts) seamlessly during terminal diagnosis |
 
 ---
 
@@ -98,10 +98,10 @@ AITerminal is both an **MCP Client** AND a **Security-Gated MCP Server**, turnin
 
 ### 1. Natural Language Direct to Shell · Structured 5-Column Review · Live SFTP Sync
 
-Type plain English or Chinese directly at the prompt. AITerminal activates relevant operational **Skills**, runs local **Privacy Masking (`privacy_masker`)**, auto-executes read-only safe commands, and outputs a **5-column Diagnostic Findings & Suggestions** card — while the synchronized **SFTP File Manager** tracks your terminal `cd` path automatically and the bottom **Telemetry Bar** streams live CPU, RAM, Disk, and Network throughput.
+Type plain English or Chinese directly at the prompt. Atermio activates relevant operational **Skills**, runs local **Privacy Masking (`privacy_masker`)**, auto-executes read-only safe commands, and outputs a **5-column Diagnostic Findings & Suggestions** card — while the synchronized **SFTP File Manager** tracks your terminal `cd` path automatically and the bottom **Telemetry Bar** streams live CPU, RAM, Disk, and Network throughput.
 
 <div align="center">
-  <img src="./docs/media/en/ai-execution.png" alt="AITerminal AI Execution, Live Intent Badge & SFTP Sync (English UI)" width="100%" />
+  <img src="./docs/media/en/ai-execution.png" alt="Atermio AI Execution, Live Intent Badge & SFTP Sync (English UI)" width="100%" />
 </div>
 
 ### 2. Human-in-the-Loop High-Risk Command Interception (`Critical Risk` Guard)
@@ -109,7 +109,7 @@ Type plain English or Chinese directly at the prompt. AITerminal activates relev
 Whenever an AI plan includes destructive operations (`rm -rf`, `find ... -delete`), live service restarts (`systemctl restart nginx`), or firewall/network changes, `risk_guard` automatically flags the card as **`Critical Risk` / `Manual approval required (Unsafe)`** and halts execution. Engineers explicitly review the risk explanation and choose **Run Now (`Enter`)**, **Modify (`Ctrl+E`)**, or **Reject (`Esc`)**.
 
 <div align="center">
-  <img src="./docs/media/en/ai-risk-approval.png" alt="AITerminal High-Risk Command Interception Card (English UI)" width="100%" />
+  <img src="./docs/media/en/ai-risk-approval.png" alt="Atermio High-Risk Command Interception Card (English UI)" width="100%" />
 </div>
 
 ---
@@ -122,21 +122,21 @@ Hot-switch themes anytime from the top `View (V)` menu — all screenshots below
 > Deep obsidian-navy canvas accented with electric sky & indigo highlights — engineered for low eye strain during late-night incident response.
 
 <div align="center">
-  <img src="./docs/media/en/theme-midnight.png" alt="AITerminal Midnight Navy Theme (English UI)" width="100%" />
+  <img src="./docs/media/en/theme-midnight.png" alt="Atermio Midnight Navy Theme (English UI)" width="100%" />
 </div>
 
 ### 🌑 Standard Dark
 > Clean neutral zinc charcoal dark theme tailored for distraction-free focus and harmony with modern IDEs.
 
 <div align="center">
-  <img src="./docs/media/en/theme-dark.png" alt="AITerminal Standard Dark Theme (English UI)" width="100%" />
+  <img src="./docs/media/en/theme-dark.png" alt="Atermio Standard Dark Theme (English UI)" width="100%" />
 </div>
 
 ### ☀️ Standard Light
 > Crisp high-contrast daylight theme designed for bright offices, projectors, and technical presentations.
 
 <div align="center">
-  <img src="./docs/media/en/theme-light.png" alt="AITerminal Standard Light Theme (English UI)" width="100%" />
+  <img src="./docs/media/en/theme-light.png" alt="Atermio Standard Light Theme (English UI)" width="100%" />
 </div>
 
 ---
@@ -202,8 +202,8 @@ Grab the latest installer from **Releases** for **Windows** (`.exe` / `.msi`), *
 
 ```bash
 # 1. Clone repository
-git clone https://gitee.com/xiaoxiaofengye/aiterminal.git
-cd aiterminal
+git clone https://github.com/Atermio/Atermio.git
+cd Atermio
 
 # 2. Install frontend dependencies
 npm install
@@ -242,7 +242,7 @@ Configure any cloud or local model in **`Settings (O) → AI Configuration`** (a
 ## 🏗️ Architecture Overview
 
 ```text
-AITerminal/
+Atermio/
 ├── src/                        # React 19 + TypeScript 6 + Tailwind CSS v4 frontend
 │   ├── components/             # AgentStreamView, StructuredOutputCard (26 Smart Tables), FileManager, RDP/VNC/SPICE
 │   ├── hooks/                  # Session liveliness monitor, split panes, shortcuts
@@ -256,7 +256,7 @@ AITerminal/
 ├── replaykit/                  # Standalone network switch terminal replay & regression harness
 ├── docs/                       # Official static product website (index.html) & bilingual media (media/ & media/en/)
 ├── DESIGN.md                   # Detailed architecture & design specification
-└── LICENSE                     # MIT License
+└── LICENSE                     # Apache License 2.0
 ```
 
 See [`DESIGN.md`](./DESIGN.md) for deep architectural documentation.
@@ -265,14 +265,14 @@ See [`DESIGN.md`](./DESIGN.md) for deep architectural documentation.
 
 ## 📄 License
 
-**AITerminal** is open-source software licensed under the **[MIT License](./LICENSE)**.
+**Atermio** is open-source software licensed under the **[Apache License 2.0](./LICENSE)**.
 
-You are free to use, modify, distribute, and build upon AITerminal for personal, educational, and commercial purposes — completely free of charge.
+You are free to use, modify, distribute, and build upon Atermio for personal, educational, and commercial purposes — completely free of charge.
 
 ---
 
 <div align="center">
 
-**If AITerminal saves you from even one late-night outage, consider giving the repo a ⭐ Star!**
+**If Atermio saves you from even one late-night outage, consider giving the repo a ⭐ Star!**
 
 </div>

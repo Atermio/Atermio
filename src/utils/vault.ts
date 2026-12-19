@@ -72,7 +72,7 @@ export async function unlockVault(password: string): Promise<VaultStatus> {
   const status = await invoke<VaultStatus>('vault_unlock', { password });
   cachedVaultStatus = status;
   await hydrateVaultSecretsFromStorage();
-  window.dispatchEvent(new CustomEvent('aiterminal_vault_changed', { detail: status }));
+  window.dispatchEvent(new CustomEvent('atermio_vault_changed', { detail: status }));
   return status;
 }
 
@@ -80,7 +80,7 @@ export async function lockVault(): Promise<VaultStatus> {
   const status = await invoke<VaultStatus>('vault_lock');
   cachedVaultStatus = status;
   clearVaultMemoryCache();
-  window.dispatchEvent(new CustomEvent('aiterminal_vault_changed', { detail: status }));
+  window.dispatchEvent(new CustomEvent('atermio_vault_changed', { detail: status }));
   return status;
 }
 
@@ -93,14 +93,14 @@ export async function setVaultMasterPassword(
     autoLockMinutes,
   });
   cachedVaultStatus = status;
-  window.dispatchEvent(new CustomEvent('aiterminal_vault_changed', { detail: status }));
+  window.dispatchEvent(new CustomEvent('atermio_vault_changed', { detail: status }));
   return status;
 }
 
 export async function disableVaultMasterPassword(): Promise<VaultStatus> {
   const status = await invoke<VaultStatus>('vault_disable_master_password');
   cachedVaultStatus = status;
-  window.dispatchEvent(new CustomEvent('aiterminal_vault_changed', { detail: status }));
+  window.dispatchEvent(new CustomEvent('atermio_vault_changed', { detail: status }));
   return status;
 }
 
@@ -150,12 +150,12 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
     };
 
     const keysToInspect = [
-      'aiterminal_saved_sessions',
-      'aiterminal_cloud_sync_config',
-      'aiterminal_bastion_jumpservers',
-      'aiterminal_ai_config',
-      'aiterminal_ai_provider_profiles',
-      'aiterminal_inbound_mcp_config',
+      'atermio_saved_sessions',
+      'atermio_cloud_sync_config',
+      'atermio_bastion_jumpservers',
+      'atermio_ai_config',
+      'atermio_ai_provider_profiles',
+      'atermio_inbound_mcp_config',
     ];
     for (const k of keysToInspect) {
       const raw = localStorage.getItem(k);
@@ -180,7 +180,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
     vaultHydrated = true;
 
     // Transparently upgrade any legacy enc:v1: secrets in saved sessions to enc:v2:
-    const rawSessions = localStorage.getItem('aiterminal_saved_sessions');
+    const rawSessions = localStorage.getItem('atermio_saved_sessions');
     if (rawSessions && rawSessions.includes('enc:v1:')) {
       try {
         const parsed = JSON.parse(rawSessions);
@@ -207,7 +207,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
             }
             // Re-read CURRENT storage after async IPC calls so any session added or edited
             // concurrently during startup hydration is never clobbered.
-            const latestRaw = localStorage.getItem('aiterminal_saved_sessions');
+            const latestRaw = localStorage.getItem('atermio_saved_sessions');
             const latestParsed = latestRaw ? JSON.parse(latestRaw) : parsed;
             if (Array.isArray(latestParsed)) {
               const upgraded = latestParsed.map((item: unknown) => {
@@ -222,7 +222,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
                   proxyPassword: (proxyPwd && upgradeMap.get(proxyPwd)) || s.proxyPassword,
                 };
               });
-              localStorage.setItem('aiterminal_saved_sessions', JSON.stringify(upgraded));
+              localStorage.setItem('atermio_saved_sessions', JSON.stringify(upgraded));
             }
           }
         }
@@ -240,7 +240,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
         }
       };
 
-      const rawAiCfg = localStorage.getItem('aiterminal_ai_config');
+      const rawAiCfg = localStorage.getItem('atermio_ai_config');
       if (rawAiCfg) {
         try {
           collectUpgradeable(JSON.parse(rawAiCfg)?.apiKey);
@@ -249,7 +249,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
         }
       }
 
-      const rawProfiles = localStorage.getItem('aiterminal_ai_provider_profiles');
+      const rawProfiles = localStorage.getItem('atermio_ai_provider_profiles');
       if (rawProfiles) {
         try {
           const parsedProfiles = JSON.parse(rawProfiles);
@@ -263,7 +263,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
         }
       }
 
-      const rawMcpCfg = localStorage.getItem('aiterminal_inbound_mcp_config');
+      const rawMcpCfg = localStorage.getItem('atermio_inbound_mcp_config');
       if (rawMcpCfg) {
         try {
           collectUpgradeable(JSON.parse(rawMcpCfg)?.bearer_token);
@@ -306,20 +306,20 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
           }
 
           // Re-read CURRENT storage after async IPC calls so concurrent user edits are never clobbered.
-          const latestAiCfg = localStorage.getItem('aiterminal_ai_config');
+          const latestAiCfg = localStorage.getItem('atermio_ai_config');
           if (latestAiCfg) {
             try {
               const parsed = JSON.parse(latestAiCfg);
               if (parsed && typeof parsed.apiKey === 'string' && upgradeMap.has(parsed.apiKey)) {
                 parsed.apiKey = upgradeMap.get(parsed.apiKey);
-                localStorage.setItem('aiterminal_ai_config', JSON.stringify(parsed));
+                localStorage.setItem('atermio_ai_config', JSON.stringify(parsed));
               }
             } catch (nonFatalErr) {
               reportNonFatalError('vault', nonFatalErr);
             }
           }
 
-          const latestProfiles = localStorage.getItem('aiterminal_ai_provider_profiles');
+          const latestProfiles = localStorage.getItem('atermio_ai_provider_profiles');
           if (latestProfiles) {
             try {
               const parsed = JSON.parse(latestProfiles);
@@ -332,7 +332,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
                   }
                 }
                 if (changed) {
-                  localStorage.setItem('aiterminal_ai_provider_profiles', JSON.stringify(parsed));
+                  localStorage.setItem('atermio_ai_provider_profiles', JSON.stringify(parsed));
                 }
               }
             } catch (nonFatalErr) {
@@ -340,7 +340,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
             }
           }
 
-          const latestMcpCfg = localStorage.getItem('aiterminal_inbound_mcp_config');
+          const latestMcpCfg = localStorage.getItem('atermio_inbound_mcp_config');
           if (latestMcpCfg) {
             try {
               const parsed = JSON.parse(latestMcpCfg);
@@ -350,7 +350,7 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
                 upgradeMap.has(parsed.bearer_token)
               ) {
                 parsed.bearer_token = upgradeMap.get(parsed.bearer_token);
-                localStorage.setItem('aiterminal_inbound_mcp_config', JSON.stringify(parsed));
+                localStorage.setItem('atermio_inbound_mcp_config', JSON.stringify(parsed));
               }
             } catch (nonFatalErr) {
               reportNonFatalError('vault', nonFatalErr);
@@ -362,8 +362,8 @@ export async function hydrateVaultSecretsFromStorage(): Promise<void> {
       reportNonFatalError('vault', nonFatalErr);
     }
 
-    window.dispatchEvent(new CustomEvent('aiterminal_vault_hydrated'));
-    window.dispatchEvent(new CustomEvent('aiterminal_ai_provider_profiles_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_vault_hydrated'));
+    window.dispatchEvent(new CustomEvent('atermio_ai_provider_profiles_updated'));
   } catch (err) {
     console.warn('Vault hydration skipped:', err);
   }
@@ -423,13 +423,13 @@ export async function listTotpEntries(): Promise<TotpEntrySummary[]> {
 
 export async function saveTotpEntry(input: TotpEntryInput): Promise<TotpEntrySummary> {
   const res = await invoke<TotpEntrySummary>('totp_save_entry', { input });
-  window.dispatchEvent(new CustomEvent('aiterminal_totp_updated'));
+  window.dispatchEvent(new CustomEvent('atermio_totp_updated'));
   return res;
 }
 
 export async function deleteTotpEntry(id: string): Promise<void> {
   await invoke('totp_delete_entry', { id });
-  window.dispatchEvent(new CustomEvent('aiterminal_totp_updated'));
+  window.dispatchEvent(new CustomEvent('atermio_totp_updated'));
 }
 
 export async function parseTotpUri(uri: string): Promise<ParsedOtpDraft[]> {
@@ -482,6 +482,6 @@ export async function importTotpPortable(
   replace = false
 ): Promise<number> {
   const n = await invoke<number>('totp_import_portable', { entries, replace });
-  window.dispatchEvent(new CustomEvent('aiterminal_totp_updated'));
+  window.dispatchEvent(new CustomEvent('atermio_totp_updated'));
   return n;
 }

@@ -19,7 +19,7 @@ describe('SettingsModal SSH host key policy & preferences.json mirror controls',
     setLanguage('en-US');
     invokeMock.mockReset();
     let currentCustomDir: string | null = null;
-    const defaultDir = 'C:\\Users\\demo\\AppData\\Roaming\\com.baiyong.aiterminal';
+    const defaultDir = 'C:\\Users\\demo\\AppData\\Roaming\\com.atermio.app';
     const buildStorageInfo = (hasSessions: boolean, hasPrefs: boolean) => {
       const activeDir = currentCustomDir || defaultDir;
       return {
@@ -39,7 +39,7 @@ describe('SettingsModal SSH host key policy & preferences.json mirror controls',
         return Promise.resolve(buildStorageInfo(true, true));
       }
       if (cmd === 'pick_directory') {
-        return Promise.resolve('D:\\OpsSync\\AITerminal');
+        return Promise.resolve('D:\\OpsSync\\Atermio');
       }
       if (cmd === 'set_custom_data_directory') {
         const nextDir = (args?.dir as string | null | undefined) || null;
@@ -164,7 +164,7 @@ describe('SettingsModal SSH host key policy & preferences.json mirror controls',
     expect(screen.getByText('Readable Preferences Mirror (preferences.json)')).toBeTruthy();
     await waitFor(() => {
       expect(
-        screen.getByText('C:\\Users\\demo\\AppData\\Roaming\\com.baiyong.aiterminal\\preferences.json')
+        screen.getByText('C:\\Users\\demo\\AppData\\Roaming\\com.atermio.app\\preferences.json')
       ).toBeTruthy();
     });
 
@@ -189,7 +189,7 @@ describe('SettingsModal SSH host key policy & preferences.json mirror controls',
     // Wait for default active directory to hydrate
     await waitFor(() => {
       const input = screen.getByDisplayValue(
-        'C:\\Users\\demo\\AppData\\Roaming\\com.baiyong.aiterminal'
+        'C:\\Users\\demo\\AppData\\Roaming\\com.atermio.app'
       );
       expect(input).toBeTruthy();
     });
@@ -198,13 +198,13 @@ describe('SettingsModal SSH host key policy & preferences.json mirror controls',
     // Pick custom directory that already contains sessions.json -> shows safe choice banner
     fireEvent.click(screen.getByRole('button', { name: /Change Location/i }));
     await waitFor(() => {
-      expect(screen.getByDisplayValue('D:\\OpsSync\\AITerminal')).toBeTruthy();
+      expect(screen.getByDisplayValue('D:\\OpsSync\\Atermio')).toBeTruthy();
       expect(screen.getByText('Custom')).toBeTruthy();
       expect(screen.getByRole('button', { name: /Load Existing Config/i })).toBeTruthy();
     });
 
     // Preferences mirror path automatically follows the newly selected directory
-    expect(screen.getByText('D:\\OpsSync\\AITerminal\\preferences.json')).toBeTruthy();
+    expect(screen.getByText('D:\\OpsSync\\Atermio\\preferences.json')).toBeTruthy();
 
     // Load existing sessions from the selected directory
     fireEvent.click(screen.getByRole('button', { name: /Load Existing Config/i }));

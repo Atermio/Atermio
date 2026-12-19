@@ -142,7 +142,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
     }
 
     window.dispatchEvent(
-      new CustomEvent('aiterminal-broadcast-command', {
+      new CustomEvent('atermio-broadcast-command', {
         detail: {
           commandsBySessionId,
         },

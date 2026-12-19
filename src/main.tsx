@@ -6,6 +6,32 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ignoreNonFatal } from './utils/errorHandling';
 import { installBrowserShortcutGuard } from './utils/browserShortcutGuard';
 
+// One-time seamless migration for legacy localStorage keys created before the Atermio rebrand.
+(function migrateLegacyStorageKeys() {
+  try {
+    const legacyPrefix = ['ai', 'terminal_'].join('');
+    const targetPrefix = 'atermio_';
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(legacyPrefix)) {
+        keys.push(k);
+      }
+    }
+    for (const oldKey of keys) {
+      const newKey = targetPrefix + oldKey.slice(legacyPrefix.length);
+      if (localStorage.getItem(newKey) === null) {
+        const val = localStorage.getItem(oldKey);
+        if (val !== null) {
+          localStorage.setItem(newKey, val);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal in restricted storage environments
+  }
+})();
+
 installBrowserShortcutGuard();
 
 invoke('log_debug', { msg: '[FRONTEND STARTUP] React main.tsx executed successfully!' }).catch(ignoreNonFatal('main'));

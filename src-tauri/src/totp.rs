@@ -1327,7 +1327,7 @@ mod tests {
 
     #[test]
     fn test_base32_roundtrip() {
-        let orig = b"Hello-AITerminal-2FA!";
+        let orig = b"Hello-Atermio-2FA!";
         let b32 = base32_encode(orig);
         let decoded = base32_decode(&b32).unwrap();
         assert_eq!(decoded, orig);

@@ -234,7 +234,7 @@ pub fn default_toolbox_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir());
-    let dir = base.join("Documents").join("AITerminal").join("toolbox");
+    let dir = base.join("Documents").join("Atermio").join("toolbox");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -1069,7 +1069,7 @@ impl ToolboxManager {
             cmd.args(["-o", "PreferredAuthentications=password,keyboard-interactive"]);
             if let Some((script_path, auth_dir)) = crate::remote::create_ssh_askpass_dir(pass, "tun") {
                 cmd.env("SSH_ASKPASS", script_path);
-                cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+                cmd.env("ATERMIO_ASKPASS_DIR", &auth_dir);
                 cmd.env("SSH_ASKPASS_REQUIRE", "force");
                 cmd.env("DISPLAY", "1");
                 cleanup_dir = Some(auth_dir);
@@ -1694,7 +1694,7 @@ async fn handle_http_connection(
             "401 Unauthorized",
             "text/plain; charset=utf-8",
             b"Authentication required",
-            "WWW-Authenticate: Basic realm=\"AITerminal HTTP Server\"\r\n",
+            "WWW-Authenticate: Basic realm=\"Atermio HTTP Server\"\r\n",
         )
         .await;
         emit_log("warn", &format!("{} {} -> 401 Unauthorized", method, decoded_path));
@@ -1796,7 +1796,7 @@ async fn handle_http_connection(
         match zip_res {
             Ok(Ok((zip_bytes, file_count))) => {
                 let archive_name = format!(
-                    "aiterminal_batch_{}.zip",
+                    "atermio_batch_{}.zip",
                     Local::now().format("%Y%m%d_%H%M%S")
                 );
                 let extra = format!(
@@ -1963,7 +1963,7 @@ async fn handle_http_connection(
         };
         let escaped_title_path = html_escape(&decoded_path);
         let html = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>AITerminal HTTP Server</title><style>body{{font-family:ui-monospace,Consolas,monospace;background:#090d16;color:#e2e8f0;padding:24px;max-width:1040px;margin:0 auto}}a{{color:#38bdf8;text-decoration:none}}a:hover{{text-decoration:underline}}.toolbar-card{{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px;padding:11px 14px;border:1px solid #1e293b;border-radius:10px;background:#0f172a}}.batch-left{{display:flex;align-items:center;gap:8px;flex-wrap:wrap}}.btn{{border:none;padding:6px 13px;border-radius:7px;font-size:12px;font-family:inherit;cursor:pointer;transition:opacity .15s,background .15s}}.btn:disabled{{opacity:.45;cursor:not-allowed}}.btn-primary{{background:#4f46e5;color:#fff}}.btn-primary:hover:not(:disabled){{background:#4338ca}}.btn-ghost{{background:#1e293b;color:#cbd5e1;border:1px solid #334155}}.btn-ghost:hover{{background:#334155}}.sel-badge{{font-size:12px;color:#38bdf8;padding:2px 8px;border-radius:999px;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.3)}}table{{width:100%;border-collapse:collapse;background:#0f172a;border:1px solid #1e293b;border-radius:10px;overflow:hidden}}th,td{{text-align:left;padding:8px 12px;border-bottom:1px solid #1e293b;font-size:13px}}th{{color:#94a3b8;background:#111827}}tr:hover td{{background:rgba(30,41,59,.45)}}.cb-col{{width:34px;text-align:center}}input[type=\"checkbox\"]{{width:15px;height:15px;accent-color:#4f46e5;cursor:pointer}}.row-action{{font-size:12px;color:#818cf8}}</style></head><body><h3 style=\"color:#38bdf8;margin-top:0\">AITerminal HTTP Share — {}</h3>{}<form id=\"batchForm\" method=\"POST\" action=\"/__aiterm_batch_download\">{}<table><thead><tr><th class=\"cb-col\"><input type=\"checkbox\" id=\"cbHeader\" title=\"Select all\" /></th><th>Name</th><th>Size</th><th>Modified</th><th>Action</th></tr></thead><tbody>{}</tbody></table></form><script>(function(){{var header=document.getElementById('cbHeader');var boxes=Array.prototype.slice.call(document.querySelectorAll('.row-cb'));var countEl=document.getElementById('selectedCount');var dlBtn=document.getElementById('btnBatchDownload');var selAll=document.getElementById('btnSelectAll');var clearAll=document.getElementById('btnClearAll');function sync(){{var n=boxes.filter(function(b){{return b.checked;}}).length;if(countEl)countEl.textContent=n+' selected';if(dlBtn)dlBtn.disabled=(n===0);if(header){{header.checked=(boxes.length>0&&n===boxes.length);header.indeterminate=(n>0&&n<boxes.length);}}}}if(header){{header.addEventListener('change',function(){{boxes.forEach(function(b){{b.checked=header.checked;}});sync();}});}}boxes.forEach(function(b){{b.addEventListener('change',sync);}});if(selAll){{selAll.addEventListener('click',function(){{boxes.forEach(function(b){{b.checked=true;}});sync();}});}}if(clearAll){{clearAll.addEventListener('click',function(){{boxes.forEach(function(b){{b.checked=false;}});sync();}});}}sync();}})();</script></body></html>",
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Atermio HTTP Server</title><style>body{{font-family:ui-monospace,Consolas,monospace;background:#090d16;color:#e2e8f0;padding:24px;max-width:1040px;margin:0 auto}}a{{color:#38bdf8;text-decoration:none}}a:hover{{text-decoration:underline}}.toolbar-card{{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px;padding:11px 14px;border:1px solid #1e293b;border-radius:10px;background:#0f172a}}.batch-left{{display:flex;align-items:center;gap:8px;flex-wrap:wrap}}.btn{{border:none;padding:6px 13px;border-radius:7px;font-size:12px;font-family:inherit;cursor:pointer;transition:opacity .15s,background .15s}}.btn:disabled{{opacity:.45;cursor:not-allowed}}.btn-primary{{background:#4f46e5;color:#fff}}.btn-primary:hover:not(:disabled){{background:#4338ca}}.btn-ghost{{background:#1e293b;color:#cbd5e1;border:1px solid #334155}}.btn-ghost:hover{{background:#334155}}.sel-badge{{font-size:12px;color:#38bdf8;padding:2px 8px;border-radius:999px;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.3)}}table{{width:100%;border-collapse:collapse;background:#0f172a;border:1px solid #1e293b;border-radius:10px;overflow:hidden}}th,td{{text-align:left;padding:8px 12px;border-bottom:1px solid #1e293b;font-size:13px}}th{{color:#94a3b8;background:#111827}}tr:hover td{{background:rgba(30,41,59,.45)}}.cb-col{{width:34px;text-align:center}}input[type=\"checkbox\"]{{width:15px;height:15px;accent-color:#4f46e5;cursor:pointer}}.row-action{{font-size:12px;color:#818cf8}}</style></head><body><h3 style=\"color:#38bdf8;margin-top:0\">Atermio HTTP Share — {}</h3>{}<form id=\"batchForm\" method=\"POST\" action=\"/__aiterm_batch_download\">{}<table><thead><tr><th class=\"cb-col\"><input type=\"checkbox\" id=\"cbHeader\" title=\"Select all\" /></th><th>Name</th><th>Size</th><th>Modified</th><th>Action</th></tr></thead><tbody>{}</tbody></table></form><script>(function(){{var header=document.getElementById('cbHeader');var boxes=Array.prototype.slice.call(document.querySelectorAll('.row-cb'));var countEl=document.getElementById('selectedCount');var dlBtn=document.getElementById('btnBatchDownload');var selAll=document.getElementById('btnSelectAll');var clearAll=document.getElementById('btnClearAll');function sync(){{var n=boxes.filter(function(b){{return b.checked;}}).length;if(countEl)countEl.textContent=n+' selected';if(dlBtn)dlBtn.disabled=(n===0);if(header){{header.checked=(boxes.length>0&&n===boxes.length);header.indeterminate=(n>0&&n<boxes.length);}}}}if(header){{header.addEventListener('change',function(){{boxes.forEach(function(b){{b.checked=header.checked;}});sync();}});}}boxes.forEach(function(b){{b.addEventListener('change',sync);}});if(selAll){{selAll.addEventListener('click',function(){{boxes.forEach(function(b){{b.checked=true;}});sync();}});}}if(clearAll){{clearAll.addEventListener('click',function(){{boxes.forEach(function(b){{b.checked=false;}});sync();}});}}sync();}})();</script></body></html>",
             escaped_title_path, upload_html, batch_toolbar, rows
         );
         if method == "HEAD" {
@@ -2256,7 +2256,7 @@ mod http_batch_download_tests {
     #[test]
     fn builds_valid_zip_from_files_and_folders_and_blocks_traversal() {
         let tmp = std::env::temp_dir().join(format!(
-            "aiterminal_http_batch_test_{}",
+            "atermio_http_batch_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2308,7 +2308,7 @@ async fn handle_ftp_session(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let _ = write_half.write_all(b"220 AITerminal Built-in FTP Server Ready\r\n").await;
+    let _ = write_half.write_all(b"220 Atermio Built-in FTP Server Ready\r\n").await;
     emit_log("info", "FTP client connected");
 
     let mut authed = false;
@@ -3313,9 +3313,9 @@ pub async fn inspect_ssl_certificate(
 
             let ps_script = r#"
 $ErrorActionPreference = 'Stop'
-$targetHost = $env:AITERMINAL_SSL_HOST
-$targetPort = [int]$env:AITERMINAL_SSL_PORT
-$timeoutMs  = [int]$env:AITERMINAL_SSL_TIMEOUT
+$targetHost = $env:ATERMIO_SSL_HOST
+$targetPort = [int]$env:ATERMIO_SSL_PORT
+$timeoutMs  = [int]$env:ATERMIO_SSL_TIMEOUT
 $script:policyErr = ''
 $tcp = New-Object System.Net.Sockets.TcpClient
 $iar = $tcp.BeginConnect($targetHost, $targetPort, $null, $null)
@@ -3405,9 +3405,9 @@ try {
                     "-Command",
                     ps_script,
                 ])
-                .env("AITERMINAL_SSL_HOST", &host_clone)
-                .env("AITERMINAL_SSL_PORT", port.to_string())
-                .env("AITERMINAL_SSL_TIMEOUT", timeout_clamped.to_string())
+                .env("ATERMIO_SSL_HOST", &host_clone)
+                .env("ATERMIO_SSL_PORT", port.to_string())
+                .env("ATERMIO_SSL_TIMEOUT", timeout_clamped.to_string())
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
         })
@@ -3835,7 +3835,7 @@ pub async fn query_domain_info(domain_input: String) -> Result<DomainInfoResult,
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
-        .user_agent("AITerminal-NetOps/1.0")
+        .user_agent("Atermio-NetOps/1.0")
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 

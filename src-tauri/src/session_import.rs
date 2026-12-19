@@ -2523,7 +2523,7 @@ mod tests {
     #[test]
     fn test_directory_scanning_and_parser_fixes() {
         let dir = std::env::temp_dir().join(format!(
-            "aiterminal_import_dir_fix_{}",
+            "atermio_import_dir_fix_{}",
             uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&dir).unwrap();

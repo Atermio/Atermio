@@ -15,7 +15,7 @@ pub struct UpdateDownloadProgress {
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    let ua = format!("AITerminal/{}", env!("CARGO_PKG_VERSION"));
+    let ua = format!("Atermio/{}", env!("CARGO_PKG_VERSION"));
     reqwest::Client::builder()
         .user_agent(ua)
         .timeout(Duration::from_secs(timeout_secs))
@@ -54,12 +54,12 @@ fn sanitize_download_filename(preferred: Option<&str>, url: &Url) -> String {
                 .and_then(|mut segs| segs.next_back())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or("AITerminal-Update-Installer");
+        .unwrap_or("Atermio-Update-Installer");
 
     let base = Path::new(candidate)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("AITerminal-Update-Installer");
+        .unwrap_or("Atermio-Update-Installer");
 
     let cleaned: String = base
         .chars()
@@ -74,7 +74,7 @@ fn sanitize_download_filename(preferred: Option<&str>, url: &Url) -> String {
 
     let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
     if trimmed.is_empty() {
-        "AITerminal-Update-Installer".to_string()
+        "Atermio-Update-Installer".to_string()
     } else {
         trimmed.chars().take(160).collect()
     }
@@ -99,7 +99,7 @@ fn resolve_update_download_dir() -> PathBuf {
             }
         }
     }
-    std::env::temp_dir().join("AITerminal-Updates")
+    std::env::temp_dir().join("Atermio-Updates")
 }
 
 /// Fetches a release manifest from GitHub Releases API, Gitee Releases API, or a custom
@@ -259,11 +259,11 @@ mod tests {
     #[test]
     fn validate_update_url_accepts_https_and_rejects_local_schemes() {
         assert!(validate_update_url(
-            "https://api.github.com/repos/xiaoxiaofengye/aiterminal/releases/latest"
+            "https://api.github.com/repos/Atermio/Atermio/releases/latest"
         )
         .is_ok());
         assert!(validate_update_url(
-            "https://gitee.com/api/v5/repos/example/aiterminal/releases/latest"
+            "https://gitee.com/api/v5/repos/example/atermio/releases/latest"
         )
         .is_ok());
         assert!(validate_update_url("file:///etc/passwd").is_err());
@@ -272,10 +272,10 @@ mod tests {
 
     #[test]
     fn sanitize_filename_strips_traversal_and_falls_back() {
-        let url = Url::parse("https://example.com/releases/AITerminal_0.2.0_x64-setup.exe").unwrap();
+        let url = Url::parse("https://example.com/releases/Atermio_0.2.0_x64-setup.exe").unwrap();
         assert_eq!(
             sanitize_download_filename(None, &url),
-            "AITerminal_0.2.0_x64-setup.exe"
+            "Atermio_0.2.0_x64-setup.exe"
         );
         assert_eq!(
             sanitize_download_filename(Some("../../evil/setup.exe"), &url),
@@ -283,7 +283,7 @@ mod tests {
         );
         assert_eq!(
             sanitize_download_filename(Some("..."), &url),
-            "AITerminal-Update-Installer"
+            "Atermio-Update-Installer"
         );
     }
 }

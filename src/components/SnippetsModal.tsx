@@ -107,7 +107,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   const { t, lang } = useI18n();
 
   const [snippets, setSnippets] = useState<Snippet[]>(() => {
-    const saved = localStorage.getItem('aiterminal_snippets');
+    const saved = localStorage.getItem('atermio_snippets');
     if (saved) {
       try {
         const custom = JSON.parse(saved);
@@ -120,7 +120,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   });
 
   const [customCategories, setCustomCategories] = useState<string[]>(() => {
-    const saved = localStorage.getItem('aiterminal_snippet_categories');
+    const saved = localStorage.getItem('atermio_snippet_categories');
     if (saved) {
       try {
         return JSON.parse(saved);
@@ -230,7 +230,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     }
     const updated = [...customCategories, trimmed];
     setCustomCategories(updated);
-    localStorage.setItem('aiterminal_snippet_categories', JSON.stringify(updated));
+    localStorage.setItem('atermio_snippet_categories', JSON.stringify(updated));
     setNewCategory(trimmed);
     setSelectedCategory(trimmed);
     setNewCategoryInput('');
@@ -242,14 +242,14 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     if (BUILTIN_CATEGORIES.includes(catToDelete)) return;
     const updatedCats = customCategories.filter((c) => c !== catToDelete);
     setCustomCategories(updatedCats);
-    localStorage.setItem('aiterminal_snippet_categories', JSON.stringify(updatedCats));
+    localStorage.setItem('atermio_snippet_categories', JSON.stringify(updatedCats));
 
     const updatedSnippets = snippets.map((s) =>
       s.category === catToDelete ? { ...s, category: '自定义' } : s
     );
     setSnippets(updatedSnippets);
     const customOnly = updatedSnippets.filter((s) => s.id.startsWith('custom-'));
-    localStorage.setItem('aiterminal_snippets', JSON.stringify(customOnly));
+    localStorage.setItem('atermio_snippets', JSON.stringify(customOnly));
 
     if (selectedCategory === catToDelete) {
       setSelectedCategory('全部');
@@ -285,7 +285,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     setSnippets(updated);
 
     const customOnly = updated.filter((s) => s.id.startsWith('custom-'));
-    localStorage.setItem('aiterminal_snippets', JSON.stringify(customOnly));
+    localStorage.setItem('atermio_snippets', JSON.stringify(customOnly));
     window.dispatchEvent(new CustomEvent(GHOST_SOURCES_UPDATED_EVENT));
 
     setNewTitle('');
@@ -315,7 +315,7 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
     const updated = snippets.filter((s) => s.id !== id);
     setSnippets(updated);
     const customOnly = updated.filter((s) => s.id.startsWith('custom-'));
-    localStorage.setItem('aiterminal_snippets', JSON.stringify(customOnly));
+    localStorage.setItem('atermio_snippets', JSON.stringify(customOnly));
     setPinnedIds(unpinSnippet(id));
     window.dispatchEvent(new CustomEvent(GHOST_SOURCES_UPDATED_EVENT));
   };

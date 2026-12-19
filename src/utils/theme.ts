@@ -198,10 +198,10 @@ export function normalizeThemeId(raw: string | null | undefined): ThemeId {
 let currentThemeId: ThemeId = (() => {
   try {
     if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem('aiterminal_theme');
+      const raw = localStorage.getItem('atermio_theme');
       const normalized = normalizeThemeId(raw);
       if (raw && raw !== normalized) {
-        localStorage.setItem('aiterminal_theme', normalized);
+        localStorage.setItem('atermio_theme', normalized);
       }
       return normalized;
     }
@@ -252,7 +252,7 @@ export function setTheme(themeId: ThemeId | string) {
   currentThemeId = normalized;
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('aiterminal_theme', normalized);
+      localStorage.setItem('atermio_theme', normalized);
     }
   } catch (nonFatalErr) {
     reportNonFatalError('theme', nonFatalErr);

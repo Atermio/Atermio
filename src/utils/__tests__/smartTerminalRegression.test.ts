@@ -319,7 +319,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
         skip_approval: false,
       });
 
-      const rawStorage = localStorage.getItem('aiterminal_inbound_mcp_config') || '';
+      const rawStorage = localStorage.getItem('atermio_inbound_mcp_config') || '';
       expect(rawStorage).not.toContain(token);
       expect(rawStorage).toContain('enc:v');
       expect(getInboundMcpConfig().bearer_token).toBe(token);
@@ -327,7 +327,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
       // Simulate cold start with un-hydrated enc:v2: token
       const fakeCipher = `${ENC_V2_PREFIX}opaque-mcp-token-cipher`;
       localStorage.setItem(
-        'aiterminal_inbound_mcp_config',
+        'atermio_inbound_mcp_config',
         JSON.stringify({
           enabled: true,
           port: 17380,
@@ -346,7 +346,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
         require_auth: true,
         skip_approval: false,
       });
-      const rawPreserved = JSON.parse(localStorage.getItem('aiterminal_inbound_mcp_config') || '{}');
+      const rawPreserved = JSON.parse(localStorage.getItem('atermio_inbound_mcp_config') || '{}');
       expect(rawPreserved.bearer_token).toBe(fakeCipher);
 
       rememberVaultPair(fakeCipher, token);
@@ -793,7 +793,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
   });
 
   describe('Round 10: Structured card preference persistence & Network Switch cards (H3C / Huawei / Cisco)', () => {
-    it('persists per-kind structured card preferences safely in localStorage under aiterminal_* namespace', () => {
+    it('persists per-kind structured card preferences safely in localStorage under atermio_* namespace', () => {
       localStorage.removeItem(STRUCTURED_CARD_PREFS_KEY);
       expect(getStructuredCardPreference('docker_ps')).toBe('raw');
       expect(getStructuredCardPreference('df')).toBe('raw');
@@ -890,13 +890,14 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
       );
       expect(buildStructuredRowActions(df, df.rows[1], 'df -h')).toEqual([]);
 
-      // macOS / BSD 9-column df -h with Capacity/iused/ifree/%iused, spaces in Filesystem & Mounted on, and 0Bi units
+      // macOS / BSD 9-column df -h with Capacity/iused/ifree/%iused, spaces in Filesystem & Mounted on, WebDAV URLs, and 0Bi units
       const macDfOut = [
         'Filesystem        Size    Used   Avail Capacity iused ifree %iused  Mounted on',
         '/dev/disk3s1s1   460Gi    10Gi    88Gi    11%   402k  923M    0%   /',
         'devfs            205Ki   205Ki     0Bi   100%    710     0  100%   /dev',
         'map auto_home      0Bi     0Bi     0Bi   100%      0     0     -   /System/Volumes/Data/home',
         '/dev/disk4s2     931Gi   860Gi    71Gi    92%  12345  4.5G    0%   /Volumes/My External Drive',
+        'http://10.0.2.2:19847/dav/macos-tahoe  0Bi  0Bi  0Bi  100%  0  0  -  /Users/aestro/ReimsShareMount',
       ].join('\n');
       const macDf = parseStructuredCommandOutput('df -h', macDfOut)!;
       expect(macDf.kind).toBe('df');
@@ -911,13 +912,15 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
         '%iused',
         'Mounted on',
       ]);
-      expect(macDf.rows).toHaveLength(4);
+      expect(macDf.rows).toHaveLength(5);
       expect(macDf.rows[0].cells[8]).toBe('/');
       expect(macDf.rows[0].usagePercent).toBe(11);
       expect(macDf.rows[2].cells[0]).toBe('map auto_home');
       expect(macDf.rows[2].cells[8]).toBe('/System/Volumes/Data/home');
       expect(macDf.rows[3].cells[8]).toBe('/Volumes/My External Drive');
       expect(macDf.rows[3].tone).toBe('error');
+      expect(macDf.rows[4].cells[0]).toBe('http://10.0.2.2:19847/dav/macos-tahoe');
+      expect(macDf.rows[4].cells[8]).toBe('/Users/aestro/ReimsShareMount');
       expect(parseHumanSizeToBytes('0Bi')).toBe(0);
       expect(buildStructuredRowActions(macDf, macDf.rows[0], 'df -h')[0].command).toBe(
         "du -xhd 1 '/' 2>/dev/null | sort -hr | head -n 20"
@@ -925,6 +928,9 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
       expect(buildStructuredRowActions(macDf, macDf.rows[1], 'df -h')).toEqual([]);
       expect(buildStructuredRowActions(macDf, macDf.rows[3], 'df -h')[0].command).toBe(
         "du -xhd 1 '/Volumes/My External Drive' 2>/dev/null | sort -hr | head -n 20"
+      );
+      expect(buildStructuredRowActions(macDf, macDf.rows[4], 'df -h')[0].command).toBe(
+        "du -xhd 1 '/Users/aestro/ReimsShareMount' 2>/dev/null | sort -hr | head -n 20"
       );
 
       const k8sOut = [
@@ -1818,23 +1824,23 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
 
   describe('Round 21: Portable preferences migration, plaintext secret stripping, and SSH host key policy', () => {
     it('collects portable behavior prefs while strictly excluding machine-local paths and credentials', () => {
-      localStorage.setItem('aiterminal_theme', 'dracula');
-      localStorage.setItem('aiterminal_language', 'en-US');
+      localStorage.setItem('atermio_theme', 'dracula');
+      localStorage.setItem('atermio_language', 'en-US');
       localStorage.setItem(SSH_HOST_KEY_POLICY_KEY, 'yes');
-      localStorage.setItem('aiterminal_right_click_action', 'paste');
-      localStorage.setItem('aiterminal_modern_progress_bar', 'false');
-      localStorage.setItem('aiterminal_sftp_auto_open', 'true');
+      localStorage.setItem('atermio_right_click_action', 'paste');
+      localStorage.setItem('atermio_modern_progress_bar', 'false');
+      localStorage.setItem('atermio_sftp_auto_open', 'true');
       localStorage.setItem(
         STRUCTURED_CARD_PREFS_KEY,
         JSON.stringify({ docker_ps: 'raw', sql_table: 'card' })
       );
-      localStorage.setItem('aiterminal_pinned_snippet_ids', JSON.stringify(['sn-1', 'sn-2']));
+      localStorage.setItem('atermio_pinned_snippet_ids', JSON.stringify(['sn-1', 'sn-2']));
       // Machine-local & sensitive entries that must NEVER leak into portable preferences
-      localStorage.setItem('aiterminal_log_dir', 'C:\\Users\\alice\\Logs');
-      localStorage.setItem('aiterminal_custom_data_dir', 'D:\\PrivateData');
-      localStorage.setItem('aiterminal_sync_device_id', 'dev-machine-123');
-      localStorage.setItem('aiterminal_cloud_sync_config', JSON.stringify({ token: 'secret-tok' }));
-      localStorage.setItem('aiterminal_inbound_mcp_config', JSON.stringify({ token: 'mcp-tok' }));
+      localStorage.setItem('atermio_log_dir', 'C:\\Users\\alice\\Logs');
+      localStorage.setItem('atermio_custom_data_dir', 'D:\\PrivateData');
+      localStorage.setItem('atermio_sync_device_id', 'dev-machine-123');
+      localStorage.setItem('atermio_cloud_sync_config', JSON.stringify({ token: 'secret-tok' }));
+      localStorage.setItem('atermio_inbound_mcp_config', JSON.stringify({ token: 'mcp-tok' }));
 
       const prefs = collectPortablePreferences();
       expect(prefs.version).toBe(1);
@@ -1861,7 +1867,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
         STRUCTURED_CARD_PREFS_KEY,
         JSON.stringify({ docker_ps: 'card', df: 'raw' })
       );
-      localStorage.setItem('aiterminal_pinned_snippet_ids', JSON.stringify(['local-1']));
+      localStorage.setItem('atermio_pinned_snippet_ids', JSON.stringify(['local-1']));
 
       applyPortablePreferences(
         {
@@ -1878,7 +1884,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
         df: 'raw',
         sql_table: 'card',
       });
-      expect(JSON.parse(localStorage.getItem('aiterminal_pinned_snippet_ids') || '[]')).toEqual([
+      expect(JSON.parse(localStorage.getItem('atermio_pinned_snippet_ids') || '[]')).toEqual([
         'local-1',
         'remote-2',
       ]);
@@ -1897,7 +1903,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
       expect(JSON.parse(localStorage.getItem(STRUCTURED_CARD_PREFS_KEY) || '{}')).toEqual({
         sql_table: 'raw',
       });
-      expect(JSON.parse(localStorage.getItem('aiterminal_pinned_snippet_ids') || '[]')).toEqual([
+      expect(JSON.parse(localStorage.getItem('atermio_pinned_snippet_ids') || '[]')).toEqual([
         'only-remote',
       ]);
       expect(getSshHostKeyPolicy()).toBe('accept-new');
@@ -1920,7 +1926,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
 
     it('strips AI API keys on plaintext backup export while preserving existing keys on merge import and legacy backups', async () => {
       localStorage.setItem(
-        'aiterminal_ai_config',
+        'atermio_ai_config',
         JSON.stringify({
           enabled: true,
           providerId: 'openai',

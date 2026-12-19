@@ -53,44 +53,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aiterminal"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "base64 0.22.1",
- "chrono",
- "encoding_rs",
- "flate2",
- "hmac",
- "keyring",
- "pbkdf2",
- "portable-pty",
- "proptest",
- "quick-xml 0.37.5",
- "rand 0.8.8",
- "replaykit",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "serialport",
- "sha1",
- "sha2",
- "tauri",
- "tauri-build",
- "tauri-plugin-drag",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
- "tokio",
- "url",
- "uuid",
- "vt100",
- "webview2-com",
- "windows-core 0.62.2",
- "zip",
- "zune-jpeg",
-]
-
-[[package]]
 name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -276,6 +238,44 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "atermio"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "chrono",
+ "encoding_rs",
+ "flate2",
+ "hmac",
+ "keyring",
+ "pbkdf2",
+ "portable-pty",
+ "proptest",
+ "quick-xml 0.37.5",
+ "rand 0.8.8",
+ "replaykit",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serialport",
+ "sha1",
+ "sha2",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-drag",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+ "tokio",
+ "url",
+ "uuid",
+ "vt100",
+ "webview2-com",
+ "windows-core 0.62.2",
+ "zip",
+ "zune-jpeg",
 ]
 
 [[package]]

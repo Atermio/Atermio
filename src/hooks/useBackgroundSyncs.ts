@@ -28,7 +28,7 @@ export function useBackgroundSyncs({
   // Sync close-to-tray preference + initial Toolbox active server count on startup
   useEffect(() => {
     try {
-      const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
+      const savedCloseToTray = localStorage.getItem('atermio_close_to_tray');
       if (savedCloseToTray !== null) {
         invoke('set_close_to_tray', { enabled: savedCloseToTray !== 'false' }).catch(ignoreNonFatal('useBackgroundSyncs'));
       }
@@ -100,7 +100,7 @@ export function useBackgroundSyncs({
       performSmartCloudSync(cfg)
         .then(() => {
           if (!disposed) {
-            window.dispatchEvent(new CustomEvent('aiterminal_cloud_sync_updated'));
+            window.dispatchEvent(new CustomEvent('atermio_cloud_sync_updated'));
           }
         })
         .catch((err) => {

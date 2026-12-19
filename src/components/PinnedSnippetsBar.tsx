@@ -165,7 +165,7 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
     }
     if (!targetSessionId) return;
     window.dispatchEvent(
-      new CustomEvent('aiterminal-broadcast-command', {
+      new CustomEvent('atermio-broadcast-command', {
         detail: {
           commandsBySessionId: { [targetSessionId]: cmd },
         },
@@ -180,7 +180,7 @@ export const PinnedSnippetsBar: React.FC<PinnedSnippetsBarProps> = ({
     }
     if (!targetSessionId) return;
     window.dispatchEvent(
-      new CustomEvent('aiterminal-insert-command', {
+      new CustomEvent('atermio-insert-command', {
         detail: { command: cmd, targetSessionId },
       })
     );

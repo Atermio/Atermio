@@ -1291,7 +1291,7 @@ pub fn set_ssh_config_watch(
         let watch_path = target_path.clone();
         let watch_state = Arc::clone(&state_arc);
         std::thread::Builder::new()
-            .name("aiterminal-ssh-config-watcher".to_string())
+            .name("atermio-ssh-config-watcher".to_string())
             .spawn(move || {
                 let mut last_fp = initial_fp;
                 while !new_stop_flag.load(std::sync::atomic::Ordering::SeqCst) {

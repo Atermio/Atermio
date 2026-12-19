@@ -1,13 +1,13 @@
 import { HubRegistrySource } from '../types';
 import { reportNonFatalError } from './errorHandling';
 
-const STORAGE_KEY_HUB_SOURCES = 'aiterminal_hub_sources';
-const STORAGE_KEY_HUB_INSTALLED = 'aiterminal_hub_installed';
+const STORAGE_KEY_HUB_SOURCES = 'atermio_hub_sources';
+const STORAGE_KEY_HUB_INSTALLED = 'atermio_hub_installed';
 
 export const DEFAULT_HUB_SOURCES: HubRegistrySource[] = [
   {
     id: 'builtin-official',
-    name: 'AITerminal Official Built-in Catalog',
+    name: 'Atermio Official Built-in Catalog',
     url: 'builtin://official',
     trust: 'official',
     enabled: true,
@@ -32,7 +32,7 @@ export function getHubSources(): HubRegistrySource[] {
 export function saveHubSources(sources: HubRegistrySource[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_HUB_SOURCES, JSON.stringify(sources));
-    window.dispatchEvent(new CustomEvent('aiterminal_hub_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_hub_updated'));
   } catch (err) {
     console.error('Failed saving Hub sources:', err);
   }
@@ -65,7 +65,7 @@ export function markHubItemInstalled(
   list.push({ id, kind, version, installedAt: Date.now() });
   try {
     localStorage.setItem(STORAGE_KEY_HUB_INSTALLED, JSON.stringify(list));
-    window.dispatchEvent(new CustomEvent('aiterminal_hub_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_hub_updated'));
   } catch (nonFatalErr) {
     reportNonFatalError('hubStorage', nonFatalErr);
   }
@@ -75,7 +75,7 @@ export function unmarkHubItemInstalled(id: string, kind: HubInstalledRecord['kin
   const list = getHubInstalledRecords().filter((r) => !(r.id === id && r.kind === kind));
   try {
     localStorage.setItem(STORAGE_KEY_HUB_INSTALLED, JSON.stringify(list));
-    window.dispatchEvent(new CustomEvent('aiterminal_hub_updated'));
+    window.dispatchEvent(new CustomEvent('atermio_hub_updated'));
   } catch (nonFatalErr) {
     reportNonFatalError('hubStorage', nonFatalErr);
   }

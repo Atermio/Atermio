@@ -138,7 +138,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
       const paths = await invoke<string[]>('pick_import_paths', {
         mode: 'file',
         title: t('import_backup_dialog_title'),
-        filter: 'AITerminal Backup (*.aiterm;*.json)|*.aiterm;*.json|All Files (*.*)|*.*',
+        filter: 'Atermio Backup (*.aiterm;*.json)|*.aiterm;*.json|All Files (*.*)|*.*',
       });
       if (paths && paths.length > 0 && paths[0]) {
         const filePath = paths[0];

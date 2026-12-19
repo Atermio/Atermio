@@ -1,6 +1,9 @@
 [package]
 name = "replaykit"
 version = "0.1.0"
+authors = ["Atermio <atermio@outlook.com>"]
+license = "Apache-2.0"
+repository = "https://github.com/Atermio/Atermio"
 edition = "2021"
 # async fn in traits (AFIT) needs 1.75+
 rust-version = "1.75"

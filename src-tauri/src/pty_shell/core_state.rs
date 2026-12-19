@@ -122,7 +122,7 @@ pub(super) struct ActiveCommandState {
     /// Absolute VT row floor past the last 2D TUI frame so exiting primary-buffer TUIs like `top`
     /// do not dump stacked screen-buffer frames into the completed Block Stream card.
     pub(super) tui_suppress_until_abs_row: usize,
-    /// True when AITerminal itself prefixed this wire command with a pre-start screen clear
+    /// True when Atermio itself prefixed this wire command with a pre-start screen clear
     /// (`[Console]::Clear(); __ait_c; ...`), so `PendingStart` must ignore that clear's VT signals.
     pub(super) has_pre_clear: bool,
     /// Suppresses UI stream events when running internal background queries (e.g. reading host history)
@@ -142,7 +142,7 @@ pub(super) struct ActiveCommandState {
     pub(super) deferred_hook: DeferredHook,
     /// True once a runtime Hook injection (or inspection / offer) was attempted for this command
     pub(super) runtime_hook_attempted: bool,
-    /// Absolute VT row where AITerminal typed the runtime Hook bootstrap line (trimmed from the block)
+    /// Absolute VT row where Atermio typed the runtime Hook bootstrap line (trimmed from the block)
     pub(super) hook_injected_at_abs: Option<usize>,
     /// When the runtime Hook was injected (READY timeout -> generic shell-as-REPL fallback)
     pub(super) hook_injected_at: Option<Instant>,

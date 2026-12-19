@@ -569,7 +569,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
     e.preventDefault();
     e.stopPropagation();
     const hasSelection = Boolean(termRef.current?.hasSelection());
-    const action = localStorage.getItem('aiterminal_right_click_action') || 'smart';
+    const action = localStorage.getItem('atermio_right_click_action') || 'smart';
 
     if (e.shiftKey) {
       setContextMenu({ x: e.clientX, y: e.clientY, hasSelection });

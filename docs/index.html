@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>AITerminal — Beyond AI Sidebars. The AI-Native Operations Terminal.</title>
-<meta name="description" content="AITerminal is an open-source (MIT) AI-native operations terminal built with Tauri v2 & Rust. Smart Block Stream, 26 Smart Interactive Tables, 10 native protocols, network switches, bastions, and local-first privacy." />
+<title>Atermio — Beyond AI Sidebars. The AI-Native Operations Terminal.</title>
+<meta name="description" content="Atermio is an open-source (Apache 2.0) AI-native operations terminal built with Tauri v2 & Rust. Smart Block Stream, 26 Smart Interactive Tables, 10 native protocols, network switches, bastions, and local-first privacy." />
 <link rel="icon" type="image/png" href="./media/icon.png" />
 <style>
   :root {
@@ -347,9 +347,9 @@
 <header class="nav">
   <div class="container nav-inner">
     <a class="brand" href="#top">
-      <img src="./media/icon.png" alt="AITerminal" />
-      <span>AITerminal</span>
-      <span class="mit-chip">MIT</span>
+      <img src="./media/icon.png" alt="Atermio" />
+      <span>Atermio</span>
+      <span class="mit-chip">Apache 2.0</span>
     </a>
     <nav class="nav-links">
       <a href="#why" data-i18n="nav_why"></a>
@@ -364,7 +364,7 @@
         <button id="lang-en" class="active">EN</button>
         <button id="lang-zh">中文</button>
       </div>
-      <a class="btn btn-primary" href="https://gitee.com/xiaoxiaofengye/aiterminal" target="_blank" rel="noreferrer" data-i18n="nav_repo"></a>
+      <a class="btn btn-primary" href="https://github.com/Atermio/Atermio" target="_blank" rel="noreferrer" data-i18n="nav_repo"></a>
     </div>
   </div>
 </header>
@@ -379,7 +379,7 @@
       <div class="hero-ctas">
         <a class="btn btn-primary btn-lg" href="#quickstart" data-i18n="hero_cta1"></a>
         <a class="btn btn-ghost btn-lg" href="./media/promo.html" target="_blank" rel="noreferrer" id="promo-ext-link" data-i18n="hero_cta2"></a>
-        <a class="btn btn-ghost btn-lg" href="https://gitee.com/xiaoxiaofengye/aiterminal" target="_blank" rel="noreferrer" data-i18n="hero_cta3"></a>
+        <a class="btn btn-ghost btn-lg" href="https://github.com/Atermio/Atermio" target="_blank" rel="noreferrer" data-i18n="hero_cta3"></a>
       </div>
 
       <!-- INTERACTIVE THEATER STAGE -->
@@ -392,7 +392,7 @@
         </div>
         <div class="stage-viewport">
           <div class="stage-pane active" data-pane="promo">
-            <iframe id="promo-iframe" src="./media/promo.html?lang=en" title="AITerminal 8-Scene Interactive Product Film" loading="eager"></iframe>
+            <iframe id="promo-iframe" src="./media/promo.html?lang=en" title="Atermio 8-Scene Interactive Product Film" loading="eager"></iframe>
           </div>
           <div class="stage-pane" data-pane="tables">
             <img id="stage-img-tables" src="./media/en/smart-table.png" alt="Smart Interactive Tables" data-zoom />
@@ -416,12 +416,12 @@
         <div class="stat-card"><div class="stat-val">10</div><div class="stat-label" data-i18n="st_2"></div></div>
         <div class="stat-card"><div class="stat-val">6</div><div class="stat-label" data-i18n="st_3"></div></div>
         <div class="stat-card"><div class="stat-val">3</div><div class="stat-label" data-i18n="st_4"></div></div>
-        <div class="stat-card"><div class="stat-val">MIT</div><div class="stat-label" data-i18n="st_5"></div></div>
+        <div class="stat-card"><div class="stat-val">Apache 2.0</div><div class="stat-label" data-i18n="st_5"></div></div>
       </div>
     </div>
   </section>
 
-  <!-- WHY AITERMINAL -->
+  <!-- WHY ATERMIO -->
   <section class="block" id="why">
     <div class="container">
       <div class="sec-head">
@@ -454,7 +454,7 @@
       </div>
       <div class="smart-panel">
         <div class="shot-frame">
-          <img id="sec-img-tables" src="./media/en/smart-table.png" alt="AITerminal Smart Interactive Tables" data-zoom />
+          <img id="sec-img-tables" src="./media/en/smart-table.png" alt="Atermio Smart Interactive Tables" data-zoom />
         </div>
         <div>
           <h3 style="font-size:21px;font-weight:800;margin-bottom:6px;" data-i18n="tbl_sub"></h3>
@@ -597,7 +597,7 @@
           <p data-i18n="f6_d"></p>
           <div class="tag-row">
             <span class="tag amber">WebDAV · S3 · OSS</span>
-            <span class="tag amber">COS · GitHub · Gitee</span>
+            <span class="tag amber">COS · GitHub</span>
             <span class="tag">Split &amp; Ctrl+F</span>
           </div>
         </div>
@@ -654,15 +654,15 @@
           <h2 style="font-size:32px;font-weight:850;letter-spacing:-0.02em;margin-bottom:12px;" data-i18n="qs_title"></h2>
           <p style="color:var(--text-2);font-size:15px;margin-bottom:22px;" data-i18n="qs_desc"></p>
           <div style="display:flex;gap:12px;flex-wrap:wrap;">
-            <a class="btn btn-primary" href="https://gitee.com/xiaoxiaofengye/aiterminal/releases" target="_blank" rel="noreferrer" data-i18n="qs_btn1"></a>
+            <a class="btn btn-primary" href="https://github.com/Atermio/Atermio/releases" target="_blank" rel="noreferrer" data-i18n="qs_btn1"></a>
             <a class="btn btn-ghost" href="../README.md" data-i18n="qs_btn2"></a>
           </div>
         </div>
         <div class="code-box">
           <button class="copy-btn" id="copy-cmd" data-i18n="copy_btn"></button>
-<pre id="qs-code"><span class="cm"># Clone &amp; run AITerminal from source (Node 20+ &amp; Rust 2024)</span>
-<span class="kw">git</span> clone https://gitee.com/xiaoxiaofengye/aiterminal.git
-<span class="kw">cd</span> aiterminal
+<pre id="qs-code"><span class="cm"># Clone &amp; run Atermio from source (Node 20+ &amp; Rust 2024)</span>
+<span class="kw">git</span> clone https://github.com/Atermio/Atermio.git
+<span class="kw">cd</span> Atermio
 <span class="kw">npm</span> install
 <span class="kw">npm</span> run tauri dev
 
@@ -678,15 +678,15 @@
 <footer>
   <div class="container footer-inner">
     <div style="display:flex;align-items:center;gap:10px;">
-      <img src="./media/icon.png" alt="AITerminal" width="26" height="26" style="border-radius:7px;" />
+      <img src="./media/icon.png" alt="Atermio" width="26" height="26" style="border-radius:7px;" />
       <span data-i18n="footer_copy"></span>
     </div>
     <div class="footer-links">
       <a href="../README.md">README (EN)</a>
       <a href="../README.zh-CN.md">README (中文)</a>
-      <a href="../LICENSE">MIT License</a>
+      <a href="../LICENSE">Apache 2.0 License</a>
       <a href="./media/promo.html" target="_blank" rel="noreferrer" data-i18n="footer_film"></a>
-      <a href="https://gitee.com/xiaoxiaofengye/aiterminal" target="_blank" rel="noreferrer">Gitee Repo</a>
+      <a href="https://github.com/Atermio/Atermio" target="_blank" rel="noreferrer">Github Repo</a>
     </div>
   </div>
 </footer>
@@ -698,18 +698,18 @@
 (() => {
   const I18N = {
     en: {
-      nav_why: 'Why AITerminal', nav_tables: 'Smart Tables', nav_mcp: 'Completion & MCP', nav_features: 'Features', nav_themes: 'Themes', nav_start: 'Quick Start', nav_repo: '⭐ Star & Download',
-      hero_badge: 'MIT Open Source · Tauri v2 + Rust · Windows / macOS / Linux',
+      nav_why: 'Why Atermio', nav_tables: 'Smart Tables', nav_mcp: 'Completion & MCP', nav_features: 'Features', nav_themes: 'Themes', nav_start: 'Quick Start', nav_repo: '⭐ Star & Download',
+      hero_badge: 'Apache 2.0 Open Source · Tauri v2 + Rust · Windows / macOS / Linux',
       hero_title: 'Beyond AI Sidebars. The AI-Native Operations Terminal.',
       hero_lead: 'Weave AI directly into a real native PTY shell with Smart Block Stream, 26 Smart Interactive Tables, <2ms 5-source Smart Completion, Bidirectional MCP, 10 native protocols, and zero-trust local privacy.',
-      hero_cta1: '🚀 Get Started Free', hero_cta2: '▶ Open 60fps Promo Film', hero_cta3: 'View Source (MIT)',
+      hero_cta1: '🚀 Get Started Free', hero_cta2: '▶ Open 60fps Promo Film', hero_cta3: 'View Source (Apache 2.0)',
       tab_promo: '🎬 9-Scene Interactive Film', tab_tables: '📊 26 Smart Tables', tab_ai: '🤖 AI Block Stream + SFTP', tab_risk: '🛡️ High-Risk Guard',
       stage_tip: 'Tip: Switch tabs above or click any screenshot to zoom full resolution.',
       stage_open: 'Open Cinema Mode ↗',
       st_1: 'Smart Table Parsers', st_2: 'Native Protocols', st_3: 'Cloud Sync Backends', st_4: 'Handcrafted Themes', st_5: '100% Free & Open Source',
-      why_kicker: 'Architectural Leap', why_title: 'Why AITerminal Beats "SSH + AI Sidebar"',
-      why_desc: 'Other terminals bolt a chat panel beside a legacy emulator. AITerminal puts AI, structured tables, and safety rails natively inside the execution loop.',
-      cmp_h1: 'Dimension', cmp_h2: 'Traditional SSH + AI Sidebar', cmp_h3: 'AITerminal (AI-Native)',
+      why_kicker: 'Architectural Leap', why_title: 'Why Atermio Beats "SSH + AI Sidebar"',
+      why_desc: 'Other terminals bolt a chat panel beside a legacy emulator. Atermio puts AI, structured tables, and safety rails natively inside the execution loop.',
+      cmp_h1: 'Dimension', cmp_h2: 'Traditional SSH + AI Sidebar', cmp_h3: 'Atermio (AI-Native)',
       cmp_rows: [
         ['Input & Routing', 'Type in sidebar → copy command → paste in shell → copy error back.', 'Single prompt auto-routes CLI vs Natural Language with live badge & Alt+Enter override.'],
         ['Output Readability', 'Cramped monospace text walls; hard to sort, filter, or spot anomalies.', '26 Smart Interactive Tables with alert bars, health pills, live filter, sorting, CSV/MD copy & row actions.'],
@@ -748,7 +748,7 @@
       cm_mcp_bullets: [
         'Inbound MCP Server (Bearer-gated): exposes 10 audited tools (list_terminal_sessions, read_terminal_context, execute_session_command, probe_switch_cli_help, search_ops_knowledge_base...) to Claude Desktop, Cursor, Windsurf, Cline & Antigravity.',
         'Outbound MCP Client Pool: persistent stdio child-process pool (npx/uvx/binaries) + Streamable HTTP/SSE endpoints.',
-        'AITerminal AI Agent discovers and invokes external DB, GitHub, Jira, and Cloud API tools mid-diagnosis.',
+        'Atermio AI Agent discovers and invokes external DB, GitHub, Jira, and Cloud API tools mid-diagnosis.',
       ],
       feat_kicker: 'Complete Platform', feat_title: 'Everything an Ops Engineer Needs — Built Natively in Rust',
       feat_desc: 'Zero Electron bloat. Built on Tauri v2 + Rust 2024 + React 19 for instant startup, crisp typography, and rock-solid protocol stability.',
@@ -763,7 +763,7 @@
       f5_t: 'Enterprise Bastion Ready',
       f5_d: 'JumpServer API asset discovery & 1-click token launch across SSH/RDP/Telnet/SFTP, DAS-Security [GateShell] compatibility, and OS URL protocol handler takeover.',
       f6_t: '6-Backend Cloud Auto-Sync & Power Workspace',
-      f6_d: 'Encrypted auto-sync via WebDAV, S3, Aliyun OSS, Tencent COS, GitHub & Gitee with isolated configs. Import from Xshell, MobaXterm, SecureCRT & FinalShell, plus quad split, broadcast input, and built-in Ctrl+F search.',
+      f6_d: 'Encrypted auto-sync via WebDAV, S3, Aliyun OSS, Tencent COS, GitHub with isolated configs. Import from Xshell, MobaXterm, SecureCRT & FinalShell, plus quad split, broadcast input, and built-in Ctrl+F search.',
       th_kicker: 'Visual Craft', th_title: 'Three Handcrafted Built-in Themes',
       th_desc: 'Hot-switch themes live without restarting sessions. Click any preview to inspect full 1440×940 resolution.',
       th_1: 'Midnight Navy (Default)', th_2: 'Standard Dark', th_3: 'Standard Light',
@@ -774,27 +774,27 @@
       llm_3: 'Huge context windows and fluent bilingual DevOps & NetOps comprehension.',
       llm_4: '100% air-gapped on-premise inference — zero bytes ever leave your internal network.',
       llm_5: 'Plug in OneAPI, NewAPI, OpenRouter, vLLM, or any corporate OpenAI-compatible gateway.',
-      llm_6: 'Connect external MCP tool servers or expose AITerminal workspace state over inbound MCP.',
-      qs_kicker: 'Open Source · MIT License', qs_title: 'Ready in 60 Seconds',
+      llm_6: 'Connect external MCP tool servers or expose Atermio workspace state over inbound MCP.',
+      qs_kicker: 'Open Source · Apache 2.0 License', qs_title: 'Ready in 60 Seconds',
       qs_desc: 'Download prebuilt installers for Windows, macOS, and Linux, or build straight from source with Node.js 20+ and Rust.',
       qs_btn1: 'Download Latest Release', qs_btn2: 'Read Full Documentation',
       copy_btn: 'Copy', copied_btn: 'Copied ✓',
-      footer_copy: '© 2026 AITerminal Contributors · Released under the MIT License.',
+      footer_copy: '© 2026 Atermio Contributors · Released under the Apache License 2.0.',
       footer_film: '60fps Promo Film',
     },
     zh: {
       nav_why: '核心突破', nav_tables: '智能表格', nav_mcp: '补全与 MCP', nav_features: '功能全景', nav_themes: '三套主题', nav_start: '快速开始', nav_repo: '⭐ 源码与下载',
-      hero_badge: 'MIT 开源协议 · Tauri v2 + Rust · Windows / macOS / Linux',
+      hero_badge: 'Apache 2.0 开源协议 · Tauri v2 + Rust · Windows / macOS / Linux',
       hero_title: '不止于 AI 副驾驶 · 原生一体化的智能运维终端',
-      hero_lead: '将 AI 直接编织进原生真实 PTY 命令行流：智能块流、26 种智能交互表格、<2ms 五源智能补全、双向 MCP 生态、10 大原生协议与本地隐私脱敏，永久 MIT 免费开源。',
-      hero_cta1: '🚀 立即免费开始', hero_cta2: '▶ 观看 60fps 完整宣传动画', hero_cta3: '查看开源仓库 (MIT)',
+      hero_lead: '将 AI 直接编织进原生真实 PTY 命令行流：智能块流、26 种智能交互表格、<2ms 五源智能补全、双向 MCP 生态、10 大原生协议与本地隐私脱敏，Apache 2.0 免费开源。',
+      hero_cta1: '🚀 立即免费开始', hero_cta2: '▶ 观看 60fps 完整宣传动画', hero_cta3: '查看开源仓库 (Apache 2.0)',
       tab_promo: '🎬 9 镜头交互宣传动画', tab_tables: '📊 26 种智能交互表格', tab_ai: '🤖 AI 块流 + SFTP 联动', tab_risk: '🛡️ 高危命令拦截审批',
       stage_tip: '提示：点击上方标签即时切换体验，点击任意高清实拍图可放大全屏预览。',
       stage_open: '全屏剧场模式打开 ↗',
-      st_1: '内置智能表格解析器', st_2: '原生支持运维协议', st_3: '多端云同步后端', st_4: '高颜值内置主题', st_5: '永久开源免费协议',
-      why_kicker: '范式革新', why_title: '为什么 AITerminal 远超「传统 SSH + AI 侧边栏」？',
-      why_desc: '市面上大多数终端只是在侧边栏塞了一个聊天窗口；AITerminal 则把 AI、可视化智能表格与安全审批护栏原生融进终端执行闭环。',
-      cmp_h1: '核心维度', cmp_h2: '传统 SSH 终端 + AI 侧边栏', cmp_h3: 'AITerminal（AI 原生终端）',
+      st_1: '内置智能表格解析器', st_2: '原生支持运维协议', st_3: '多端云同步后端', st_4: '高颜值内置主题', st_5: '开源免费协议',
+      why_kicker: '范式革新', why_title: '为什么 Atermio 远超「传统 SSH + AI 侧边栏」？',
+      why_desc: '市面上大多数终端只是在侧边栏塞了一个聊天窗口；Atermio 则把 AI、可视化智能表格与安全审批护栏原生融进终端执行闭环。',
+      cmp_h1: '核心维度', cmp_h2: '传统 SSH 终端 + AI 侧边栏', cmp_h3: 'Atermio（AI 原生终端）',
       cmp_rows: [
         ['输入与智能分流', '侧边栏问答 → 复制命令 → 粘贴执行 → 复制报错再贴回 AI。', '同一输入框自动识别 CLI 与自然语言，实时点亮路由徽章，Alt+Enter 一键覆写。'],
         ['输出可读性', '大段杂乱等宽纯文本，难以快速定位异常、排序或导出。', '26 种智能交互表格：容量告警条、健康徽章、实时筛选、大小排序、CSV/MD 复制与行级操作。'],
@@ -848,7 +848,7 @@
       f5_t: '企业堡垒机开箱即用',
       f5_d: '支持 JumpServer API 资产自动拉取与一次性令牌直连（SSH/RDP/Telnet/SFTP）、安恒堡垒机 [GateShell] 交互菜单适配与系统 URL 协议接管。',
       f6_t: '六大后端自动云同步 & 极客效率工作台',
-      f6_d: '原生支持 WebDAV、S3、阿里云 OSS、腾讯云 COS、GitHub、Gitee 配置隔离加密自动同步；一键导入 Xshell/MobaXterm/SecureCRT/FinalShell，支持四分屏广播与内置 Ctrl+F 查找。',
+      f6_d: '原生支持 WebDAV、S3、阿里云 OSS、腾讯云 COS、GitHub 配置隔离加密自动同步；一键导入 Xshell/MobaXterm/SecureCRT/FinalShell，支持四分屏广播与内置 Ctrl+F 查找。',
       th_kicker: '视觉美学', th_title: '三套精雕细琢的高颜值内置主题',
       th_desc: '无需重启会话实时热切换，点击下方任意实拍图即可全屏放大检视 1440×940 原生细节。',
       th_1: '午夜深蓝（默认）', th_2: '标准暗色', th_3: '标准亮色',
@@ -860,11 +860,11 @@
       llm_4: '100% 离线私有部署，数据零出域，满足政企金融安全合规要求。',
       llm_5: '无缝兼容 OneAPI、NewAPI、硅基流动、火山引擎与企业自建网关。',
       llm_6: '支持挂载外部 MCP 工具服务，或通过入站 MCP 暴露终端工作区能力。',
-      qs_kicker: 'MIT 协议永久开源', qs_title: '60 秒开启下一代运维体验',
+      qs_kicker: 'Apache 2.0 协议开源', qs_title: '60 秒开启下一代运维体验',
       qs_desc: '直接下载 Windows / macOS / Linux 预编译安装包，或使用 Node.js 20+ 与 Rust 工具链从源码本地构建。',
       qs_btn1: '前往下载最新发行版', qs_btn2: '阅读完整中文文档',
       copy_btn: '复制命令', copied_btn: '已复制 ✓',
-      footer_copy: '© 2026 AITerminal Contributors · 基于 MIT License 开源发布。',
+      footer_copy: '© 2026 Atermio Contributors · 基于 Apache License 2.0 开源发布。',
       footer_film: '60fps 宣传动画',
     },
   };
@@ -1000,7 +1000,7 @@
   // Copy Quick Start code
   const copyBtn = document.getElementById('copy-cmd');
   copyBtn.onclick = async () => {
-    const raw = `git clone https://gitee.com/xiaoxiaofengye/aiterminal.git\ncd aiterminal\nnpm install\nnpm run tauri dev`;
+    const raw = `git clone https://github.com/Atermio/Atermio.git\ncd Atermio\nnpm install\nnpm run tauri dev`;
     try { await navigator.clipboard.writeText(raw); } catch {}
     copyBtn.textContent = I18N[lang].copied_btn;
     setTimeout(() => { copyBtn.textContent = I18N[lang].copy_btn; }, 1600);

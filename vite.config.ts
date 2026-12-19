@@ -13,7 +13,7 @@ function rrwebOfflineBundlePlugin(): Plugin {
   const virtualId = "virtual:rrweb-umd";
   const resolvedId = "\0" + virtualId;
   return {
-    name: "aiterminal-rrweb-offline-bundle",
+    name: "atermio-rrweb-offline-bundle",
     resolveId(id) {
       if (id === virtualId) return resolvedId;
       return null;

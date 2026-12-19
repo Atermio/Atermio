@@ -1,6 +1,6 @@
-# AITerminal Multi-Shell Integration Matrix
+# Atermio Multi-Shell Integration Matrix
 
-This directory provides a live, zero-dotfile integration test harness that executes AITerminal's production shell hooks and wire-command framing directly against real shell binaries.
+This directory provides a live, zero-dotfile integration test harness that executes Atermio's production shell hooks and wire-command framing directly against real shell binaries.
 
 ## What Is Verified
 

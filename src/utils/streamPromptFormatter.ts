@@ -222,9 +222,22 @@ export function formatTerminalPrompt(params: FormatTerminalPromptParams): string
   // Local terminal: display user, host, and current directory
   let shortLocalDir = '~';
   if (dirRaw && dirRaw !== '~') {
-    const norm = dirRaw.replace(/\\/g, '/').replace(/\/+$/, '');
-    const parts = norm.split('/').filter(Boolean);
-    shortLocalDir = parts.length > 0 ? parts[parts.length - 1] : norm;
+    const norm = dirRaw.replace(/\\/g, '/');
+    const trimmed = norm.replace(/\/+$/, '');
+    if (norm === '/' || trimmed === '') {
+      shortLocalDir = '/';
+    } else if (
+      trimmed === `/Users/${user}` ||
+      trimmed === `/home/${user}` ||
+      trimmed === '/root'
+    ) {
+      shortLocalDir = '~';
+    } else if (/^[A-Za-z]:$/.test(trimmed)) {
+      shortLocalDir = `${trimmed}/`;
+    } else {
+      const parts = trimmed.split('/').filter(Boolean);
+      shortLocalDir = parts.length > 0 ? parts[parts.length - 1] : '/';
+    }
   }
   const localHost = hostOverride || remoteHostname;
   return localHost ? `[${user}@${localHost} ${shortLocalDir}]❯ ` : `${user} ${shortLocalDir} ❯ `;

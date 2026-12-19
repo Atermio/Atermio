@@ -221,7 +221,7 @@ export async function buildOfflineRrwebHtml(opts: OfflineRrwebHtmlOptions): Prom
   const rrwebScript = rrwebUmdModule.default.replace(/<\/script/gi, '<\\/script');
   const safeEventsJson = opts.rrwebEventsJson.replace(/<\/script/gi, '<\\/script');
   const safeMarkersJson = JSON.stringify(opts.markers || []).replace(/<\/script/gi, '<\\/script');
-  const safeTitle = (opts.title || 'AITerminal Replay')
+  const safeTitle = (opts.title || 'Atermio Replay')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
@@ -237,7 +237,7 @@ export async function buildOfflineRrwebHtml(opts: OfflineRrwebHtmlOptions): Prom
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>${safeTitle} — AITerminal UI Replay</title>
+<title>${safeTitle} — Atermio UI Replay</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -286,7 +286,7 @@ export async function buildOfflineRrwebHtml(opts: OfflineRrwebHtmlOptions): Prom
     <h1>${safeTitle}</h1>
     <div class="meta">${safeSubtitle}</div>
   </div>
-  <div class="meta">AITerminal Offline Interactive UI Replay</div>
+  <div class="meta">Atermio Offline Interactive UI Replay</div>
 </header>
 <main>
   <div id="stage">

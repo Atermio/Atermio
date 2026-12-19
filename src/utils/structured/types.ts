@@ -33,8 +33,8 @@ export type StructuredCardKind =
 
 export type StructuredViewMode = 'card' | 'raw';
 
-export const STRUCTURED_CARD_PREFS_KEY = 'aiterminal_structured_card_prefs';
-export const STRUCTURED_CARD_PREFS_EVENT = 'aiterminal-structured-card-prefs-updated';
+export const STRUCTURED_CARD_PREFS_KEY = 'atermio_structured_card_prefs';
+export const STRUCTURED_CARD_PREFS_EVENT = 'atermio-structured-card-prefs-updated';
 
 /**
  * Reads the user's saved display preference (`card` or `raw`) for a given structured command kind.

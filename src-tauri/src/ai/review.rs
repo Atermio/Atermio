@@ -338,7 +338,7 @@ impl AiEngine {
                 ]
             };
             let recommendation = if is_en {
-                Some("Ensure AITerminal's built-in TFTP server is running (UDP 69 allowed in firewall) and execute the vendor-matched command.".to_string())
+                Some("Ensure Atermio's built-in TFTP server is running (UDP 69 allowed in firewall) and execute the vendor-matched command.".to_string())
             } else {
                 Some("请确认内置工具箱 TFTP 服务已启动（且防火墙放行 UDP 69），并使用与当前交换机厂商匹配的导出指令执行。".to_string())
             };

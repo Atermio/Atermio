@@ -22,6 +22,7 @@ import { startDomRecording, stopDomRecording, isDomRecordingSession, formatDurat
 import { RecordingStatus } from '../types';
 import { useI18n } from '../utils/i18n';
 import { isIndustrialTheme, useTheme } from '../utils/theme';
+import { formatLocalizedSessionName } from '../utils/localShell';
 
 interface TerminalViewProps {
   session: Session;
@@ -77,7 +78,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const [activeMode, setActiveMode] = useState<TerminalWorkbenchMode>(() => {
     if (session.defaultMode) return session.defaultMode;
     try {
-      const saved = localStorage.getItem(`aiterminal_mode_${session.id}`);
+      const saved = localStorage.getItem(`atermio_mode_${session.id}`);
       if (saved === 'native' || saved === 'shell' || saved === 'agent') return saved as TerminalWorkbenchMode;
     } catch (nonFatalErr) { reportNonFatalError('TerminalView', nonFatalErr); }
     return 'agent';
@@ -154,7 +155,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         startDomRecording(session.id);
         await invoke('record_session_chunk', {
           sessionId: session.id,
-          text: `\x1b[36m[AITerminal Recording Started · ${session.name || session.id}]\x1b[0m\r\n`,
+          text: `\x1b[36m[Atermio Recording Started · ${session.name || session.id}]\x1b[0m\r\n`,
           markerKind: 'manual',
           markerLabel: 'Recording Started',
         }).catch(ignoreNonFatal('TerminalView'));
@@ -189,7 +190,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       if (hasAutoOpenedRef.current !== nonce) {
         hasAutoOpenedRef.current = nonce;
         try {
-          const autoOpen = localStorage.getItem('aiterminal_sftp_auto_open');
+          const autoOpen = localStorage.getItem('atermio_sftp_auto_open');
           if (autoOpen !== 'false') {
             onAutoOpenFileManager?.();
           }
@@ -223,7 +224,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     if (mode === 'native') setNativeActivated(true);
     if (mode !== 'native') setStreamActivated(true);
     try {
-      localStorage.setItem(`aiterminal_mode_${session.id}`, mode);
+      localStorage.setItem(`atermio_mode_${session.id}`, mode);
     } catch (nonFatalErr) { reportNonFatalError('TerminalView', nonFatalErr); }
   };
 
@@ -280,8 +281,11 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         }}
       >
         <div className="flex items-center gap-2 text-slate-300 font-mono text-xs min-w-0 flex-1 overflow-hidden mr-2">
-          <span className="font-semibold text-slate-200 truncate" title={session.name}>
-            {session.name}
+          <span
+            className="font-semibold text-slate-200 truncate"
+            title={formatLocalizedSessionName(session.name, session.type, t)}
+          >
+            {formatLocalizedSessionName(session.name, session.type, t)}
           </span>
           {session.type === 'ssh' && session.x11Forwarding && (
             <span

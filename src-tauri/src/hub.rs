@@ -1,4 +1,4 @@
-//! AITerminal Hub backend: registry fetcher (official + custom private sources),
+//! Atermio Hub backend: registry fetcher (official + custom private sources),
 //! SHA-256 verification, local MCP runtime detector, and remote host pre-flight prober
 //! for One-Click Deploy Recipes.
 
@@ -117,7 +117,7 @@ pub async fn hub_fetch_registry_sources(
 ) -> Vec<HubSourceFetchResult> {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
-        .user_agent("AITerminal-Hub/0.1")
+        .user_agent("Atermio-Hub/0.1")
         .build()
     {
         Ok(c) => c,
@@ -366,7 +366,7 @@ pub async fn hub_fetch_command_pack_urls(urls: Vec<String>) -> Vec<CommandPackUr
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
-        .user_agent("AITerminal-GhostPacks/0.1")
+        .user_agent("Atermio-GhostPacks/0.1")
         .build()
     {
         Ok(c) => c,
@@ -494,7 +494,7 @@ mod tests {
 
     #[test]
     fn test_sha256_and_probe_parser() {
-        let h = sha256_hex(b"aiterminal");
+        let h = sha256_hex(b"atermio");
         assert_eq!(h.len(), 64);
 
         let sample = "OS=Linux\nARCH=x86_64\nUID=0\nDISTRO=ubuntu\nPRETTY=Ubuntu 24.04 LTS\nPKG=apt-get\nSUDO=1\nDOCKER=1\nCURL=1\nWGET=0\nSYSTEMD=1\n";

@@ -92,7 +92,7 @@ Run every **P0** case on W and S at minimum.
 
 | ID | Steps | Expected |
 |---|---|---|
-| V-01 | In an active REPL click "Raw terminal" | Same-PTY canvas shows the full REPL transcript; preference `aiterminal_interactive_mode_prefs.canvasPrograms` now contains the program key (e.g. `mysql`) |
+| V-01 | In an active REPL click "Raw terminal" | Same-PTY canvas shows the full REPL transcript; preference `atermio_interactive_mode_prefs.canvasPrograms` now contains the program key (e.g. `mysql`) |
 | V-02 | Type a few statements in the canvas, then click "Smart blocks" in the canvas header | Back in blocks; one "Transcript from the raw terminal view" block contains what was typed in the canvas; the preference no longer lists the program |
 | V-03 | After V-01, exit and relaunch `mysql` | It opens directly in canvas (only because the user chose it). Other programs (e.g. `psql`) still open in Smart blocks |
 | V-04 | Never click a view button, relaunch | Preferences are never written implicitly |
@@ -138,10 +138,10 @@ Run every **P0** case on W and S at minimum.
 | N-02 | `docker compose exec <svc> bash` | Hooked (rewritten at launch) |
 | N-03 | `docker compose exec -T <svc> bash` | Not rewritten (no TTY) |
 | N-04 | `kubectl exec -it <pod> -c <ctr> -- bash -l` | Hooked |
-| N-05 | `docker run -it --rm ubuntu` (no command) | Runs unchanged (ENTRYPOINT/CMD never overridden). At the `root@...:/# ` prompt, AITerminal verifies out-of-band with `docker image inspect` that the default program is a shell, then injects the eval-only hook: subsequent commands become blocks. The bootstrap line never appears in any block |
+| N-05 | `docker run -it --rm ubuntu` (no command) | Runs unchanged (ENTRYPOINT/CMD never overridden). At the `root@...:/# ` prompt, Atermio verifies out-of-band with `docker image inspect` that the default program is a shell, then injects the eval-only hook: subsequent commands become blocks. The bootstrap line never appears in any block |
 | N-06 | `docker run -it nginx` (default CMD is nginx) | Nothing is typed into the container |
 | N-07 | `docker attach <c>` where the main process is `bash` | Verified via `docker inspect` then hooked; where it is an app process, nothing is typed |
-| N-08 | Container with read-only root filesystem / no writable `/tmp`: `docker exec -it <c> bash` | Launch loader falls back to a plain shell; AITerminal rescues it with the eval-only bootstrap (no temp file) → blocks |
+| N-08 | Container with read-only root filesystem / no writable `/tmp`: `docker exec -it <c> bash` | Launch loader falls back to a plain shell; Atermio rescues it with the eval-only bootstrap (no temp file) → blocks |
 | N-09 | Container without `base64` (minimal busybox build): `docker exec -it <c> sh` | Hook fails within ~3.5s → generic "shell as REPL" fallback: per-command blocks segmented by the shell prompt (no exit codes) |
 | N-10 | `docker exec -it <c> mysql -uroot -p` | Smart REPL Blocks at depth 2 (same as R-01..R-22) |
 | N-11 | Windows local PowerShell: `bash` (WSL or Git Bash) | Hooked via `bash -c "<loader>"` (no `sh` required on Windows) |
@@ -190,7 +190,7 @@ Run every **P0** case on W and S at minimum.
 
 ## 10. Known limitations (expected, not bugs)
 
-- In Smart blocks, the REPL's own Tab completion, Ctrl+R and history are replaced by AITerminal's input bar (dialect keywords + per-dialect history). Use "Raw terminal" for the native experience.
+- In Smart blocks, the REPL's own Tab completion, Ctrl+R and history are replaced by Atermio's input bar (dialect keywords + per-dialect history). Use "Raw terminal" for the native experience.
 - REPL statements have no exit code; success / failure is inferred from dialect error patterns (unknown programs show neutral status).
 - Programs without a prompt (e.g. `bc`) cannot be segmented and stay as one running block with passthrough input.
 - Pager backfill contains only the pages the user actually viewed.

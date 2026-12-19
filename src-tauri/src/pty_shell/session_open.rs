@@ -58,7 +58,12 @@ impl UnifiedPtyManager {
         let (program, args, default_kind, extra_envs, cleanup_path, needs_stdin_bootstrap) = {
             use std::os::unix::fs::PermissionsExt;
 
-            let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+            let default_sh = if cfg!(target_os = "macos") {
+                "/bin/zsh"
+            } else {
+                "/bin/bash"
+            };
+            let sh = std::env::var("SHELL").unwrap_or_else(|_| default_sh.to_string());
             let base = sh.rsplit('/').next().unwrap_or(&sh);
             let kind = match base {
                 "zsh" => ShellKind::Zsh,
@@ -250,6 +255,8 @@ unset _AIT_ORIG_ENV ENV\n\
             }
             #[cfg(not(target_os = "windows"))]
             {
+                let _ = sess.write_raw(b" stty -echo 2>/dev/null\r");
+                std::thread::sleep(Duration::from_millis(12));
                 let chunks = build_posix_bootstrap_chunks(&nonce, c, r);
                 for (i, chunk) in chunks.iter().enumerate() {
                     sess.write_raw(chunk.as_bytes())?;
@@ -623,9 +630,15 @@ unset _AIT_ORIG_ENV ENV\n\
                         injected = true;
                         injected_at = Some(Instant::now());
                         drop(rt);
-                        // Send chunked bootstrap lines (<= 540 bytes each) so SSH hosts with small
-                        // canonical PTY input buffers (macOS/BSD MAX_CANON=1024, AIX, BusyBox ash)
-                        // never truncate the injected hook mid-quote.
+                        // Suppress remote PTY echo before streaming chunked bootstrap lines
+                        // (<= 540 bytes each) so zero base64 characters ever leak into scrollback
+                        // or welcome banners, while keeping lines strictly below Darwin/BSD MAX_CANON=1024.
+                        // `stty echo` is unconditionally restored at the end of the final chunk & hook.
+                        if let Err(e) = sess.write_raw(b" stty -echo 2>/dev/null\r") {
+                            self.close_session(&session_id);
+                            return Err(e);
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
                         let chunks = build_posix_bootstrap_chunks(&nonce, c, r);
                         for (i, chunk) in chunks.iter().enumerate() {
                             if let Err(e) = sess.write_raw(chunk.as_bytes()) {

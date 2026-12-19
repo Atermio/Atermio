@@ -287,7 +287,7 @@ pub fn spawn_sftp_ssh_cmd(
             "sftp",
         ) {
             cmd.env("SSH_ASKPASS", &script_path);
-            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+            cmd.env("ATERMIO_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
             cmd.env("DISPLAY", "1");
             temp_askpass = Some(auth_dir);
@@ -530,7 +530,7 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
             "sftp_native",
         ) {
             cmd.env("SSH_ASKPASS", &script_path);
-            cmd.env("AITERMINAL_ASKPASS_DIR", &auth_dir);
+            cmd.env("ATERMIO_ASKPASS_DIR", &auth_dir);
             cmd.env("SSH_ASKPASS_REQUIRE", "force");
             cmd.env("DISPLAY", "1");
             temp_askpass = Some(auth_dir);
@@ -4370,7 +4370,7 @@ Directory of flash:/
     #[test]
     fn cleanup_local_partial_file_only_removes_ait_part_and_never_destination() {
         let dir = std::env::temp_dir().join(format!(
-            "aiterminal_partial_test_{}",
+            "atermio_partial_test_{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);

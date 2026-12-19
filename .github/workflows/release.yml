@@ -1,4 +1,4 @@
-name: AITerminal Release Build
+name: Atermio Release Build
 
 on:
   push:
@@ -85,7 +85,7 @@ jobs:
       - name: Upload Linux test artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: aiterminal-linux-x64
+          name: atermio-linux-x64
           path: release-artifacts/*
           retention-days: 14
 
@@ -135,7 +135,7 @@ jobs:
       - name: Upload macOS ARM64 test artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: aiterminal-macos-arm64
+          name: atermio-macos-arm64
           path: release-artifacts/*
           retention-days: 14
 
@@ -185,7 +185,7 @@ jobs:
       - name: Upload macOS Intel test artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: aiterminal-macos-x64
+          name: atermio-macos-x64
           path: release-artifacts/*
           retention-days: 14
 
@@ -234,7 +234,7 @@ jobs:
       - name: Upload Windows test artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: aiterminal-windows-x64
+          name: atermio-windows-x64
           path: release-artifacts/*
           retention-days: 14
 

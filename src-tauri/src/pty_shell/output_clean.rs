@@ -75,7 +75,7 @@ fn looks_like_aitm_continuation_fragment(plain: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'|' | b'-'))
 }
 
-/// Detects AITerminal protocol markers (`__AITM_<hex>_(READY|C|D)_...`) from both active and
+/// Detects Atermio protocol markers (`__AITM_<hex>_(READY|C|D)_...`) from both active and
 /// previously exited nested shells, as well as internal multiline/bootstrap loader echoes.
 pub(super) fn is_aitm_protocol_or_bootstrap_line(plain: &str) -> bool {
     if is_wrapped_aitm_protocol_tail(plain) {
@@ -119,9 +119,12 @@ pub(super) fn is_aitm_protocol_or_bootstrap_line(plain: &str) -> bool {
         || plain.contains(" _ab=\"$_ab\"'")
         || plain.trim_start().starts_with("_ab='")
         || plain.trim_start().starts_with("_ab=\"$_ab\"'")
+        || plain.contains("stty -echo 2>/dev/null")
         || plain.contains(" _ahb='")
         || plain.contains("unset _ahb;")
         || plain.contains(" _ahb=\"$_ahb\"'")
+        || plain.contains("_ahb=\"$_ahb\"'")
+        || plain.contains("ahb=\"$_ahb\"'")
         || plain.trim_start().starts_with("_ahb='")
         || plain.trim_start().starts_with("_ahb=\"$_ahb\"'")
         || plain.contains("__ait_raw_on")
@@ -300,15 +303,26 @@ pub(super) fn build_welcome_banner(pre_ready_plain: &str, nonce: &str) -> String
     let mut out: Vec<&str> = Vec::new();
     for line in pre_ready_plain.lines() {
         let t = line.trim();
-        if t.is_empty()
-            || t.contains(&marker_prefix)
+        if t.is_empty() {
+            continue;
+        }
+        // Stop immediately once our injected bootstrap preamble/chunks start appearing:
+        // everything from the first bootstrap line onward is internal setup echo (including
+        // wrapped base64 continuation lines on hosts that ignore `stty -echo`), never MOTD.
+        if t.contains(&marker_prefix)
+            || t.contains("stty -echo")
+            || t.contains("unset _ahb")
+            || t.contains("_ahb='")
+            || t.contains("_ahb=\"$_ahb\"'")
+            || t.contains("ahb=\"$_ahb\"'")
             || t.contains("stty cols")
             || t.contains("base64 -d")
             || t.contains("__ait_tok")
             || t.contains("Remove-Module PSReadLine")
             || t.contains("chcp 65001")
+            || is_aitm_protocol_or_bootstrap_line(t)
         {
-            continue;
+            break;
         }
         // Skip bare trailing shell prompts (e.g. `[root@host ~]#` or `user@host:~$`)
         if (t.ends_with('#') || t.ends_with('$') || t.ends_with('%')) && t.contains('@') && t.len() < 80 {

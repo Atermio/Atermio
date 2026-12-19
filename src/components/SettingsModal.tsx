@@ -120,7 +120,7 @@ import {
   AI_TERMINAL_CONTEXT_PRESETS,
   resolveTerminalContextBudget,
 } from '../utils/aiContextBudget';
-import type { AiTerminalContextPreset } from '../types';
+import type { AtermioContextPreset } from '../types';
 
 interface SettingsModalProps {
   config: AiConfig;
@@ -230,7 +230,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     Record<string, { ok: boolean; tools?: McpToolInfo[]; error?: string }>
   >({});
 
-  // Built-in AITerminal Inbound MCP Server state
+  // Built-in Atermio Inbound MCP Server state
   const [inboundMcpConfig, setInboundMcpConfigState] = useState<InboundMcpConfig>(() =>
     getInboundMcpConfig()
   );
@@ -282,8 +282,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (activeTab === 'kb') {
       onKbUpdated();
     }
-    window.addEventListener('aiterminal_kb_updated', onKbUpdated);
-    return () => window.removeEventListener('aiterminal_kb_updated', onKbUpdated);
+    window.addEventListener('atermio_kb_updated', onKbUpdated);
+    return () => window.removeEventListener('atermio_kb_updated', onKbUpdated);
   }, [isOpen, activeTab]);
 
   // Sync latest configuration whenever modal opens
@@ -373,13 +373,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         .catch(ignoreNonFatal('SettingsModal'));
       setTestStatus('idle');
       setTestResult('');
-      const rawSavedAction = localStorage.getItem('aiterminal_right_click_action');
+      const rawSavedAction = localStorage.getItem('atermio_right_click_action');
       const savedAction: 'paste' | 'menu' | 'smart' =
         rawSavedAction === 'paste' || rawSavedAction === 'menu' || rawSavedAction === 'smart'
           ? rawSavedAction
           : 'smart';
       setRightClickAction(savedAction);
-      const savedCloseToTray = localStorage.getItem('aiterminal_close_to_tray');
+      const savedCloseToTray = localStorage.getItem('atermio_close_to_tray');
       setCloseToTray(savedCloseToTray === null ? true : savedCloseToTray !== 'false');
       setModernProgressBarState(isModernProgressBarEnabled());
       setSshHostKeyPolicyState(getSshHostKeyPolicy());
@@ -746,8 +746,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    localStorage.setItem('aiterminal_right_click_action', rightClickAction);
-    localStorage.setItem('aiterminal_close_to_tray', closeToTray ? 'true' : 'false');
+    localStorage.setItem('atermio_right_click_action', rightClickAction);
+    localStorage.setItem('atermio_close_to_tray', closeToTray ? 'true' : 'false');
     setModernProgressBarEnabled(modernProgressBar);
     setSshHostKeyPolicy(sshHostKeyPolicy);
     invoke('set_close_to_tray', { enabled: closeToTray }).catch(ignoreNonFatal('SettingsModal'));
@@ -1503,7 +1503,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {(() => {
                 const effectiveBudget = resolveTerminalContextBudget(formData);
                 const presetOptions: Array<{
-                  id: AiTerminalContextPreset;
+                  id: AtermioContextPreset;
                   labelKey: 'ai_context_preset_compact' | 'ai_context_preset_standard' | 'ai_context_preset_extended' | 'ai_context_preset_deep' | 'ai_context_preset_custom';
                   badge?: string;
                 }> = [
@@ -2286,7 +2286,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* ==================== Tab 2.7: MCP Server & External Tool Servers ==================== */}
           {activeTab === 'mcp' && (
             <div className="space-y-4 animate-in fade-in-50 duration-150">
-              {/* Built-In AITerminal Inbound MCP Server (for Claude Code / Cursor / Claude Desktop) */}
+              {/* Built-In Atermio Inbound MCP Server (for Claude Code / Cursor / Claude Desktop) */}
               <div className="p-3.5 rounded-xl bg-slate-950/75 border border-indigo-500/35 space-y-3">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
@@ -2439,7 +2439,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       const snippet = JSON.stringify(
                         {
                           mcpServers: {
-                            aiterminal: {
+                            atermio: {
                               type: 'http',
                               url: `http://127.0.0.1:${inboundMcpConfig.port}/mcp`,
                               headers: inboundMcpConfig.require_auth
@@ -3126,7 +3126,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="text"
                     value={logDir || defaultLogDir}
                     onChange={(e) => setLogDirState(e.target.value)}
-                    placeholder={defaultLogDir || 'C:\\Users\\...\\Documents\\AITerminal\\logs'}
+                    placeholder={defaultLogDir || 'C:\\Users\\...\\Documents\\Atermio\\logs'}
                     className="flex-1 px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                   />
                   <button
@@ -3239,7 +3239,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               ) : (
                 <div className="text-[11px] text-slate-500 font-mono">
-                  AITerminal v0.1.0 · {t('settings_live_effect_note')}
+                  Atermio v0.1.0 · {t('settings_live_effect_note')}
                 </div>
               )}
 

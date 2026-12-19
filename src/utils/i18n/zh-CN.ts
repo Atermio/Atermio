@@ -1,7 +1,7 @@
 // Simplified Chinese (zh-CN) UI dictionary
 export const zhCN = {
   // 基础通用
-  app_title: 'AITerminal 智能终端',
+  app_title: 'Atermio 智能终端',
   cancel: '取消',
   confirm: '确认',
   save: '保存',
@@ -41,7 +41,7 @@ export const zhCN = {
   menu_unified_bar: '多端协同广播栏',
   menu_shortcuts: '快捷键说明',
   menu_check_update: '检查软件更新',
-  menu_about: '关于 AITerminal',
+  menu_about: '关于 Atermio',
   menu_settings: '系统设置',
 
   // 系统状态监控与快捷栏
@@ -546,7 +546,7 @@ export const zhCN = {
   exporting_backup: '正在导出...',
   file_selected: '已选择：',
   click_select_backup_file: '点击选择备份文件 (.aiterm 或 .json)',
-  backup_format_tip: '支持由 AITerminal 导出的加密或明文备份包',
+  backup_format_tip: '支持由 Atermio 导出的加密或明文备份包',
   backup_encrypted_tip: '该备份已加密，请输入主密码进行解密',
   decrypt_btn: '解密文件',
   import_mode_label: '选择导入模式：',
@@ -827,7 +827,7 @@ export const zhCN = {
   broadcast_actual_preview: '各目标会话实际下发命令预览：',
 
   // 关于对话框
-  about_title: '关于 AITerminal',
+  about_title: '关于 Atermio',
   about_subtitle: '下一代 AI Agent 赋能的跨平台智能运维终端',
   about_version: '版本',
   about_desc: '新一代融合全自动 AI Agent 赋能的跨平台高性能服务器运维终端。支持极速 PTY 交互、原生跳板机穿透、智能多路分屏协同、会话安全归档与全方位语义高亮。',
@@ -842,7 +842,7 @@ export const zhCN = {
   feat_split_desc: '自由单屏/双屏/四分屏，统一广播命令调度',
   about_platform: '底层技术',
   about_license: '开源授权',
-  about_copyright: '© 2026 AITerminal Team. 保留所有权利。',
+  about_copyright: '© 2026 Atermio Team. 保留所有权利。',
 
   // 在线升级
   update_title: '软件检查更新',
@@ -1521,7 +1521,7 @@ export const zhCN = {
   subcli_inject_run: '注入并执行',
   subcli_insert_only: '仅填入终端',
   repl_transcript_summary: '交互式会话回显记录（已自动归档）',
-  mcp_inbound_title: 'AITerminal 内置 MCP 服务端（供外部 AI 调用）',
+  mcp_inbound_title: 'Atermio 内置 MCP 服务端（供外部 AI 调用）',
   mcp_inbound_desc: '在本地环回地址 127.0.0.1 开启受控 Streamable HTTP MCP 服务，允许 Claude Code、Cursor、Claude Desktop 等外部 AI 在您的审批管控下读写终端上下文、探测交换机 ? 语法及运维设备。',
   mcp_inbound_enable: '启用本地 MCP 服务端',
   mcp_inbound_port: '监听端口',
@@ -1701,7 +1701,7 @@ export const zhCN = {
   cloud_backend_gist: 'GitHub Gist',
   cloud_backend_gist_desc: '使用私有 GitHub Gist 零运维云同步，支持一键创建私有 Gist',
   cloud_backend_dropbox: 'Dropbox',
-  cloud_backend_dropbox_desc: '通过 Dropbox API v2 同步至专属应用目录 /aiterminal-sync',
+  cloud_backend_dropbox_desc: '通过 Dropbox API v2 同步至专属应用目录 /atermio-sync',
   cloud_backend_onedrive: 'OneDrive',
   cloud_backend_onedrive_desc: '通过 Microsoft Graph API 同步至 OneDrive 应用专属目录 (AppRoot)',
   cloud_backend_gdrive: 'Google Drive',
@@ -2077,7 +2077,7 @@ export const zhCN = {
   bastion_tab_presets: '云原生 & 菜单预设',
   bastion_das_guide_title: '堡垒机接入指南',
   bastion_das_guide_desc:
-    'AITerminal 已原生兼容 SecureCRT (/SSH2 /L /PASSWORD /P)、Xshell (-url) 与 PuTTY 启动参数，并支持单实例转发至新标签页。只需在堡垒机「工具路径配置」中将 SecureCRT 或 Xshell 路径改为下方程序路径即可即插即用：',
+    'Atermio 已原生兼容 SecureCRT (/SSH2 /L /PASSWORD /P)、Xshell (-url) 与 PuTTY 启动参数，并支持单实例转发至新标签页。只需在堡垒机「工具路径配置」中将 SecureCRT 或 Xshell 路径改为下方程序路径即可即插即用：',
   bastion_tpl_securecrt: 'SecureCRT 兼容启动模板',
   bastion_tpl_xshell: 'Xshell 兼容启动模板',
   bastion_tpl_putty: 'PuTTY 兼容启动模板',
@@ -2088,8 +2088,8 @@ export const zhCN = {
   bastion_proto_desc: '无需管理员权限即可在当前系统注册 URL 协议关联（便携版 exe 直接生效）。',
   bastion_proto_active: '已接管',
   bastion_proto_jms_desc: '接管 JumpServer Web 端点击「使用本地客户端打开」触发的 jms:// 链接。',
-  bastion_proto_aiterminal_desc: 'AITerminal 专属唤起协议，支持第三方运维平台或内部门户直接拉起会话。',
-  bastion_proto_generic_desc: '接管浏览器或文档中的标准终端链接，自动在 AITerminal 新标签页打开。',
+  bastion_proto_atermio_desc: 'Atermio 专属唤起协议，支持第三方运维平台或内部门户直接拉起会话。',
+  bastion_proto_generic_desc: '接管浏览器或文档中的标准终端链接，自动在 Atermio 新标签页打开。',
   bastion_proto_register: '一键注册接管',
   bastion_proto_unregister: '取消接管',
   bastion_proto_registered: '协议接管注册成功',
@@ -2110,8 +2110,8 @@ export const zhCN = {
   bastion_menu_expect_desc: '适用于登录后弹出交互菜单输入 IP/序号选机的传统堡垒机，内置自动匹配与 2FA 注入链。',
   // 统一生态广场 Hub & 一键部署
   hub_btn: '生态广场',
-  hub_btn_tip: '打开 AITerminal Hub：AI 技能广场 · MCP 工具 · 一键部署常用工具 · 知识库包',
-  hub_title: 'AITerminal Hub',
+  hub_btn_tip: '打开 Atermio Hub：AI 技能广场 · MCP 工具 · 一键部署常用工具 · 知识库包',
+  hub_title: 'Atermio Hub',
   hub_subtitle: '技能 · MCP · 一键部署 · 知识库',
   hub_nav_featured: '精选总览',
   hub_nav_skills: 'AI 技能广场',
@@ -2291,7 +2291,7 @@ export const zhCN = {
   data_storage_apply_btn: '应用路径',
   data_storage_open_btn: '打开目录',
   data_storage_reset_btn: '恢复默认',
-  data_storage_picker_title: '选择 AITerminal 会话配置持久化存储目录',
+  data_storage_picker_title: '选择 Atermio 会话配置持久化存储目录',
   data_storage_updated_msg: '存储目录已更新，并已将当前会话与偏好同步写入目标目录',
   data_storage_reset_msg: '已恢复为系统默认存储目录，并同步当前配置',
   data_storage_loaded_msg: '已切换目录并从目标目录加载已有会话与偏好配置',

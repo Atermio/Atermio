@@ -71,6 +71,7 @@ import { StreamPreInputBanners } from './StreamPromptHelperBanners';
 import { StreamCommandInputBar } from './StreamCommandInputBar';
 import { StreamCanvasOverlay } from './StreamCanvasOverlay';
 import { StreamVisibleBlockList } from './StreamVisibleBlockList';
+import { setDetectedLocalShellLabel } from '../utils/localShell';
 import { useStreamSkillsAndAttachments } from '../hooks/useStreamSkillsAndAttachments';
 import { useStreamAutoScroll } from '../hooks/useStreamAutoScroll';
 import { useTerminalMetrics } from '../hooks/useTerminalMetrics';
@@ -236,7 +237,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   );
   const [showPendingBar, setShowPendingBar] = useState<boolean>(false);
   const [showAiProcess, setShowAiProcess] = useState<boolean>(() =>
-    localStorage.getItem('aiterminal_show_ai_process') !== 'false'
+    localStorage.getItem('atermio_show_ai_process') !== 'false'
   );
   const aiOperationTokenRef = useRef<number>(0);
   const aiBusyRef = useRef<boolean>(false);
@@ -778,9 +779,12 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     // Immediately hydrate real local shell CWD, username, and hostname so the initial prompt
     // displays the actual working directory from frame 1 instead of a stale `~` placeholder.
     let localCancelled = false;
-    invoke<{ cwd: string; user: string; hostname: string; home: string }>('get_local_shell_context')
+    invoke<{ cwd: string; user: string; hostname: string; home: string; shell_name?: string }>('get_local_shell_context')
       .then((ctx) => {
         if (localCancelled || !ctx) return;
+        if (ctx.shell_name) {
+          setDetectedLocalShellLabel(ctx.shell_name);
+        }
         if (ctx.cwd) {
           currentCwdRef.current = ctx.cwd;
           setCurrentCwd(ctx.cwd);
@@ -1154,8 +1158,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         setApprovalMode(nextMode);
       }
     };
-    window.addEventListener('aiterminal_approval_mode_changed', onGlobalModeChange);
-    return () => window.removeEventListener('aiterminal_approval_mode_changed', onGlobalModeChange);
+    window.addEventListener('atermio_approval_mode_changed', onGlobalModeChange);
+    return () => window.removeEventListener('atermio_approval_mode_changed', onGlobalModeChange);
   }, []);
 
   useEffect(() => {
@@ -1171,7 +1175,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const toggleAiProcessVisibility = () => {
     setShowAiProcess((current) => {
       const next = !current;
-      localStorage.setItem('aiterminal_show_ai_process', String(next));
+      localStorage.setItem('atermio_show_ai_process', String(next));
       return next;
     });
   };
@@ -1663,7 +1667,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const targetEl = e.target as HTMLElement | null;
     const linkUrl =
       targetEl?.closest<HTMLElement>('[data-terminal-link]')?.dataset.terminalLink || undefined;
-    const action = localStorage.getItem('aiterminal_right_click_action') || 'smart';
+    const action = localStorage.getItem('atermio_right_click_action') || 'smart';
 
     // 1. Right-clicking on a link or Shift+Right-Click unconditionally opens context menu
     if (linkUrl || e.shiftKey) {
@@ -2215,11 +2219,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const promptNow = setupPromptLabel || 'Verification code:';
       void loadTotpChallengeState(promptNow, totpChallenge?.selectedId);
     };
-    window.addEventListener('aiterminal_vault_changed', onVaultRefresh);
-    window.addEventListener('aiterminal_totp_updated', onVaultRefresh);
+    window.addEventListener('atermio_vault_changed', onVaultRefresh);
+    window.addEventListener('atermio_totp_updated', onVaultRefresh);
     return () => {
-      window.removeEventListener('aiterminal_vault_changed', onVaultRefresh);
-      window.removeEventListener('aiterminal_totp_updated', onVaultRefresh);
+      window.removeEventListener('atermio_vault_changed', onVaultRefresh);
+      window.removeEventListener('atermio_totp_updated', onVaultRefresh);
     };
   }, [loginPromptStage, setupPromptLabel, totpChallenge?.selectedId, loadTotpChallengeState]);
 
@@ -3157,7 +3161,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const timer = window.setTimeout(() => {
       const recentText = buildTerminalContextForAi();
       window.dispatchEvent(
-        new CustomEvent('aiterminal-pane-snapshot', {
+        new CustomEvent('atermio-pane-snapshot', {
           detail: {
             sessionId: session.id,
             recentText,
@@ -3916,7 +3920,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
       // Clean device-initiated logout/quit at top-level view (e.g. `<SW> quit` or `Switch> exit`):
       // Close the session gracefully instead of displaying a connection-dropped error banner.
-      if (res.stderr === '__AITERMINAL_SESSION_EXITED__') {
+      if (res.stderr === '__ATERMIO_SESSION_EXITED__') {
         isCancellingRef.current = false;
         setShowPendingBar(false);
         setBlocks((prev) => prev.filter((b) => b.id !== outputBlockId));
@@ -4046,7 +4050,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           const reqId = activeCopilotExecReqRef.current;
           activeCopilotExecReqRef.current = null;
           window.dispatchEvent(
-            new CustomEvent('aiterminal-copilot-exec-state', {
+            new CustomEvent('atermio-copilot-exec-state', {
               detail: {
                 executionReqId: reqId,
                 phase: res.exit_code === 0 ? 'completed' : 'error',
@@ -4156,7 +4160,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const reqId = activeCopilotExecReqRef.current;
         activeCopilotExecReqRef.current = null;
         window.dispatchEvent(
-          new CustomEvent('aiterminal-copilot-exec-state', {
+          new CustomEvent('atermio-copilot-exec-state', {
             detail: {
               executionReqId: reqId,
               phase: effectiveExitCode === 0 ? 'completed' : 'error',
@@ -4231,7 +4235,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const reqId = activeCopilotExecReqRef.current;
         activeCopilotExecReqRef.current = null;
         window.dispatchEvent(
-          new CustomEvent('aiterminal-copilot-exec-state', {
+          new CustomEvent('atermio-copilot-exec-state', {
             detail: {
               executionReqId: reqId,
               phase: 'error',
@@ -5763,11 +5767,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         }
       }
     };
-    window.addEventListener('aiterminal-broadcast-command', onBroadcast);
-    window.addEventListener('aiterminal-insert-command', onInsert);
+    window.addEventListener('atermio-broadcast-command', onBroadcast);
+    window.addEventListener('atermio-insert-command', onInsert);
     return () => {
-      window.removeEventListener('aiterminal-broadcast-command', onBroadcast);
-      window.removeEventListener('aiterminal-insert-command', onInsert);
+      window.removeEventListener('atermio-broadcast-command', onBroadcast);
+      window.removeEventListener('atermio-insert-command', onInsert);
     };
   }, [session.id]);
 
@@ -5916,7 +5920,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (copilotMeta) {
       activeCopilotExecReqRef.current = copilotMeta.executionReqId;
       window.dispatchEvent(
-        new CustomEvent('aiterminal-copilot-exec-state', {
+        new CustomEvent('atermio-copilot-exec-state', {
           detail: {
             executionReqId: copilotMeta.executionReqId,
             blockId,
@@ -5935,7 +5939,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           if (copilotMeta) {
             activeCopilotExecReqRef.current = null;
             window.dispatchEvent(
-              new CustomEvent('aiterminal-copilot-exec-state', {
+              new CustomEvent('atermio-copilot-exec-state', {
                 detail: {
                   executionReqId: copilotMeta.executionReqId,
                   blockId,
@@ -5965,7 +5969,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (copilotMeta) {
         activeCopilotExecReqRef.current = null;
         window.dispatchEvent(
-          new CustomEvent('aiterminal-copilot-exec-state', {
+          new CustomEvent('atermio-copilot-exec-state', {
             detail: { executionReqId: copilotMeta.executionReqId, blockId, phase: 'rejected' },
           })
         );
@@ -5994,7 +5998,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           if (copilotMeta) {
             activeCopilotExecReqRef.current = null;
             window.dispatchEvent(
-              new CustomEvent('aiterminal-copilot-exec-state', {
+              new CustomEvent('atermio-copilot-exec-state', {
                 detail: {
                   executionReqId: copilotMeta.executionReqId,
                   blockId,
@@ -6040,7 +6044,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const copilotMeta = copilotBlockMapRef.current.get(blockId);
     if (copilotMeta) {
       window.dispatchEvent(
-        new CustomEvent('aiterminal-copilot-exec-state', {
+        new CustomEvent('atermio-copilot-exec-state', {
           detail: {
             executionReqId: copilotMeta.executionReqId,
             blockId,
@@ -6132,7 +6136,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         : 'waiting_approval';
 
     window.dispatchEvent(
-      new CustomEvent('aiterminal-copilot-exec-state', {
+      new CustomEvent('atermio-copilot-exec-state', {
         detail: {
           executionReqId: detail.executionReqId,
           handledBy: 'stream',
@@ -6169,11 +6173,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     const onCopilotDecision = (e: Event) => {
       copilotDecisionHandlerRef.current((e as CustomEvent).detail);
     };
-    window.addEventListener('aiterminal-copilot-submit-command', onCopilotSubmit);
-    window.addEventListener('aiterminal-copilot-decision', onCopilotDecision);
+    window.addEventListener('atermio-copilot-submit-command', onCopilotSubmit);
+    window.addEventListener('atermio-copilot-decision', onCopilotDecision);
     return () => {
-      window.removeEventListener('aiterminal-copilot-submit-command', onCopilotSubmit);
-      window.removeEventListener('aiterminal-copilot-decision', onCopilotDecision);
+      window.removeEventListener('atermio-copilot-submit-command', onCopilotSubmit);
+      window.removeEventListener('atermio-copilot-decision', onCopilotDecision);
     };
   }, [session.id]);
 

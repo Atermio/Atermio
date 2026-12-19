@@ -104,9 +104,9 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
         lastSyncDirection: fresh.lastSyncDirection,
       }));
     };
-    window.addEventListener('aiterminal_cloud_sync_updated', handleBackgroundUpdated);
+    window.addEventListener('atermio_cloud_sync_updated', handleBackgroundUpdated);
     return () => {
-      window.removeEventListener('aiterminal_cloud_sync_updated', handleBackgroundUpdated);
+      window.removeEventListener('atermio_cloud_sync_updated', handleBackgroundUpdated);
     };
   }, [isOpen]);
 
@@ -431,7 +431,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                             type="text"
                             value={config.endpoint}
                             onChange={(e) => updateField('endpoint', e.target.value)}
-                            placeholder="https://dav.jianguoyun.com/dav/AITerminal"
+                            placeholder="https://dav.jianguoyun.com/dav/Atermio"
                             className="w-full bg-[#060a14] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                           />
                         </div>
@@ -614,7 +614,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                             type="text"
                             value={config.gitRepository}
                             onChange={(e) => updateField('gitRepository', e.target.value)}
-                            placeholder="username/aiterminal-sync"
+                            placeholder="username/atermio-sync"
                             className="w-full bg-[#060a14] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                           />
                         </div>

@@ -52,12 +52,12 @@ describe('aiContextBudget', () => {
 
   it('reads persisted budget from localStorage safely', () => {
     localStorage.setItem(
-      'aiterminal_ai_config',
+      'atermio_ai_config',
       JSON.stringify({ terminalContextPreset: 'deep' })
     );
     expect(getSavedTerminalContextBudget().totalMaxChars).toBe(80_000);
 
-    localStorage.setItem('aiterminal_ai_config', '{broken');
+    localStorage.setItem('atermio_ai_config', '{broken');
     expect(getSavedTerminalContextBudget().preset).toBe('standard');
   });
 
