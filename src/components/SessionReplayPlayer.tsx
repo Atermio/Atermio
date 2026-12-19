@@ -35,6 +35,7 @@ import {
 import { AiConfig, CastPlaybackData, RecordingMeta } from '../types';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
+import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
 import { stripAnsi } from '../utils/logging';
 import { getSavedAiSkills, parseSkillMarkdown, saveAiSkills } from '../utils/aiSkills';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
@@ -347,7 +348,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
       cursorBlink: false,
       disableStdin: true,
       convertEol: true,
-      fontFamily: '"JetBrains Mono", Consolas, monospace',
+      fontFamily: TERMINAL_FONT_FAMILY,
       fontSize: 13,
       lineHeight: 1.35,
       theme: initialTerminalThemeRef.current,

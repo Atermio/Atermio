@@ -7,6 +7,7 @@ use base64::Engine;
 // 4. Shell Bootstrap Scripts (In-Memory Only, Zero Dotfiles Modified)
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(super) fn build_powershell_bootstrap(nonce: &str) -> String {
     // Runs silently in-memory inside the active PowerShell ConPTY session.
     // Removes PSReadLine redraw noise (AITerminal provides its own input bar & ghost completion),
@@ -40,7 +41,7 @@ function global:prompt {{ $__ok = $?; $__ec = if ($null -ne $global:LASTEXITCODE
 /// command completion spawns only one `base64` call for `$PWD`.
 pub(super) fn build_posix_hook_script(nonce: &str, load_profile: bool, load_bashrc: bool, include_zsh: bool) -> String {
     let mut rc = String::new();
-    rc.push_str(&format!("rm -f /tmp/.ait_r_{} 2>/dev/null\n", nonce));
+    rc.push_str(&format!("rm -f /tmp/.ait_r_{}\n", nonce));
     if load_profile {
         rc.push_str("[ -r /etc/profile ]&&. /etc/profile 2>/dev/null\n");
     }
@@ -75,7 +76,7 @@ eval 'preexec_functions=(__ait_c ${preexec_functions:#__ait_c});precmd_functions
         r#"if [ "$_ak" = zsh ];then [ "$PROMPT" ]&&{ _ap=$PROMPT;PROMPT=;};RPROMPT=;_at=$_ap;eval '_at=${(%)_ap}' 2>/dev/null
 else [ "$PS1" ]&&{ case "${PS1% }" in *'#'|*'$'|*'>'|*'%'|*':'|*']') _ap=$PS1;;*) _ap="$PS1$_ap";;esac;PS1=;};_at=$_ap;[ $_ax = 1 ]&&eval '_at=${_ap@P}' 2>/dev/null;[ $_ak = sh ]&&case $_ap in *'"'*|*'\');;*) eval "_at=\"$_ap\"" 2>/dev/null;;esac;fi"#
     } else {
-        r#"[ "$PS1" ]&&{ _ap=$PS1;PS1=;};_at=$_ap;[ $_ax = 1 ]&&eval '_at=${_ap@P}' 2>/dev/null;[ $_ak = sh ]&&case $_ap in *'"'*|*'\');;*) eval "_at=\"$_ap\"" 2>/dev/null;;esac"#
+        r#"[ "$PS1" ]&&_ap=$PS1&&PS1=;_at=$_ap;[ $_ax = 1 ]&&eval '_at=${_ap@P}' 2>/dev/null;[ $_ak = sh ]&&case $_ap in *'"'*|*'\');;*) eval "_at=\"$_ap\"" 2>/dev/null;;esac"#
     };
     format!(
         r#"{rc}_ab=0;_as=0;_ad=0;_ax=0;__ait_c_next=1;_ak=sh;_ap=$PS1
@@ -85,21 +86,18 @@ __ait_c(){{ _as=$((_as+1));printf '\n__AITM_{n}_C_%d__\n' $_as;}}
 __ait_emit_d(){{
 _ae=$?;_ai=0;{bpc_run}_ac=$(_a6 "$PWD")
 {peval}
-_am=$(_a6 "$_at")
-if [ $_ab = 0 ];then _ab=1
-printf '\n__AITM_{n}_READY_%s__\n' "$_ac|$_ah|$(_a6 "$( (. /etc/os-release 2>/dev/null&&echo "${{PRETTY_NAME:-$NAME}}")||uname -s)")|$(_a6 "$(uname -r)")|$_ak|$_am"
-return;fi
-[ $_as -le $_ad ]&&_as=$((_ad+1))
-_ad=$_as;__ait_c_next=$((_ad+1))
-printf '\n__AITM_{n}_D_%s__\n' "$_ae|$_ac|$_ah|$_ad|$_am"
+_am=;[ "$_at" != "$_apl" ]&&{{ _apl=$_at;_am=$(_a6 "$_at");}}
+if [ $_ab = 0 ];then _ab=1;_af="READY_$_ac|$_ah|$(_a6 "$( (. /etc/os-release&&echo "${{PRETTY_NAME:-$NAME}}")2>/dev/null||uname)")|$(_a6 "$(uname -r)")|$_ak|$_am"
+else [ $_as -le $_ad ]&&_as=$((_ad+1));_ad=$_as;__ait_c_next=$((_ad+1));_af="D_$_ae|$_ac|||$_ad|$_am";fi
+printf '\033\\\033[?7h\033(B\017\n__AITM_{n}_%s__\n' "$_af"
 }}
 if [ "${{BASH_VERSION:-}}" ];then
 _ak=bash
 HISTCONTROL=${{HISTCONTROL:+$HISTCONTROL:}}ignorespace
-{bpc_save}PS1=;PS2=;PROMPT_COMMAND=__ait_emit_d
+{bpc_save}unset PROMPT_COMMAND;PS1=;PS2=;PROMPT_COMMAND=__ait_emit_d
 case $BASH_VERSION in
-[5-9].*|[1-9]?.*|4.[4-9].*) _ax=1;shopt -s promptvars 2>/dev/null;PS0='\n__AITM_{n}_C_${{__ait_c_next}}__\n';;
-*) set +T 2>/dev/null;_ai=0;trap 'case $BASH_COMMAND in __ait_*);;*) [ $_ai = 0 ]&&{{ _ai=1;__ait_c;}};;esac' DEBUG;;
+[5-9].*|[1-9]?.*|4.[4-9].*) _ax=1;shopt -s promptvars;PS0='\n__AITM_{n}_C_${{__ait_c_next}}__\n';;
+*) set +T;_ai=0;trap 'case $BASH_COMMAND in __ait_*);;*) [ $_ai = 0 ]&&_ai=1&&__ait_c;;esac' DEBUG;;
 esac
 {zsh}else
 PS1=;PS2=;__ait_emit_d
@@ -114,6 +112,8 @@ fi
     )
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn build_posix_bootstrap_line(nonce: &str, cols: u16, rows: u16) -> String {
     let script = build_posix_hook_script(nonce, false, false, true);
     let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());

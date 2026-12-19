@@ -15,6 +15,7 @@ import {
 } from '../utils/canvasBufferSync';
 import { UI_TIMINGS } from '../utils/timings';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
+import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { TerminalSearchBar } from './TerminalSearchBar';
 import { useXtermSearch } from '../hooks/useXtermSearch';
@@ -128,7 +129,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       scrollback: initMode === 'native' ? 5000 : 0,
       fontSize: 12,
       lineHeight: 1.2,
-      fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace",
+      fontFamily: TERMINAL_FONT_FAMILY,
       drawBoldTextInBrightColors: true,
       minimumContrastRatio: 4.5,
       theme: {

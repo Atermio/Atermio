@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef } from 'react';
+import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
 
 export interface GlyphMetrics {
   charW: number;
@@ -41,8 +42,7 @@ export function useTerminalMetrics(
     if (scrollContainerRef.current && typeof document !== 'undefined') {
       try {
         const probe = document.createElement('span');
-        probe.style.fontFamily =
-          "'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace";
+        probe.style.fontFamily = TERMINAL_FONT_FAMILY;
         probe.style.fontSize = '12px';
         probe.style.lineHeight = '1.2';
         probe.style.position = 'absolute';

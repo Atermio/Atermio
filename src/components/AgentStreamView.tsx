@@ -871,50 +871,83 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     [session.id]
   );
 
+  const localUnifiedOpenPromiseRef = useRef<Promise<boolean> | null>(null);
+  const localUnifiedOpenFailedUntilRef = useRef<number>(0);
+
+  const ensureLocalUnifiedPtyOpen = useCallback(
+    (force = false): Promise<boolean> => {
+      if (session.type !== 'local') return Promise.resolve(false);
+      if (unifiedPtyActiveRef.current) return Promise.resolve(true);
+      if (localUnifiedOpenPromiseRef.current) {
+        return localUnifiedOpenPromiseRef.current;
+      }
+      if (!force && Date.now() < localUnifiedOpenFailedUntilRef.current) {
+        return Promise.resolve(false);
+      }
+
+      const promise = invoke<UnifiedSessionInfo>('unified_pty_open_local', {
+        sessionId: session.id,
+        cwd: currentCwdRef.current && currentCwdRef.current !== '~' ? currentCwdRef.current : null,
+        cols: calculateTermCols(),
+        rows: calculateTermRows(),
+      })
+        .then((info) => {
+          localUnifiedOpenFailedUntilRef.current = 0;
+          setUnifiedActive(true);
+          if (info.cwd) {
+            currentCwdRef.current = info.cwd;
+            setCurrentCwd(info.cwd);
+          }
+          if (info.hostname) {
+            setRemoteHostname((prev) => prev || info.hostname);
+          }
+          if (info.user) {
+            setRuntimeUser((prev) => prev || info.user);
+          }
+          if (info.os_name) {
+            setUnifiedOsName(info.os_name);
+          }
+          if (typeof info.prompt === 'string') {
+            const nextP = info.prompt.trim();
+            unifiedPromptRef.current = nextP;
+            setUnifiedPrompt(nextP);
+          }
+          return true;
+        })
+        .catch((err) => {
+          console.error('Unified local PTY initialization failed:', err);
+          // Back off 30s so fallback commands never pay an 8s retry stall on every invocation
+          localUnifiedOpenFailedUntilRef.current = Date.now() + 30_000;
+          setUnifiedActive(false);
+          return false;
+        })
+        .finally(() => {
+          if (localUnifiedOpenPromiseRef.current === promise) {
+            localUnifiedOpenPromiseRef.current = null;
+          }
+        });
+
+      localUnifiedOpenPromiseRef.current = promise;
+      return promise;
+    },
+    [session.id, session.type, setUnifiedActive, calculateTermCols, calculateTermRows]
+  );
+
   // Open persistent Unified Real PTY unconditionally for local PowerShell / Bash / Zsh sessions
   useEffect(() => {
     if (session.type !== 'local') return;
     let cancelled = false;
-    invoke<UnifiedSessionInfo>('unified_pty_open_local', {
-      sessionId: session.id,
-      cwd: currentCwdRef.current && currentCwdRef.current !== '~' ? currentCwdRef.current : null,
-      cols: calculateTermCols(),
-      rows: calculateTermRows(),
-    })
-      .then((info) => {
-        if (cancelled) {
-          invoke('unified_pty_close', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
-          return;
-        }
-        setUnifiedActive(true);
-        if (info.cwd) {
-          currentCwdRef.current = info.cwd;
-          setCurrentCwd(info.cwd);
-        }
-        if (info.hostname) {
-          setRemoteHostname((prev) => prev || info.hostname);
-        }
-        if (info.user) {
-          setRuntimeUser((prev) => prev || info.user);
-        }
-        if (info.os_name) {
-          setUnifiedOsName(info.os_name);
-        }
-        if (typeof info.prompt === 'string') {
-          const nextP = info.prompt.trim();
-          unifiedPromptRef.current = nextP;
-          setUnifiedPrompt(nextP);
-        }
-      })
-      .catch((err) => {
-        console.error('Unified local PTY initialization failed:', err);
-        if (!cancelled) setUnifiedActive(false);
-      });
+    localUnifiedOpenFailedUntilRef.current = 0;
+    ensureLocalUnifiedPtyOpen(true).then((ok) => {
+      if (cancelled && ok) {
+        invoke('unified_pty_close', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
+      }
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [session.id, session.type, session.connectNonce, setUnifiedActive, calculateTermCols, calculateTermRows]);
+  }, [session.id, session.type, session.connectNonce, ensureLocalUnifiedPtyOpen]);
 
   const unifiedEventsRef = useRef<{
     sessionType: Session['type'];
@@ -3746,32 +3779,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       !isSwitch &&
       (session.type === 'local' || session.type === 'ssh');
 
-    // Lazily ensure local Unified PTY is open if it previously exited
+    // Lazily ensure local Unified PTY is open (deduplicated & backed off if previously failed)
     if (!useUnifiedPty && session.type === 'local' && !isSwitch) {
-      try {
-        const info = await invoke<UnifiedSessionInfo>('unified_pty_open_local', {
-          sessionId: session.id,
-          cwd: currentCwdRef.current && currentCwdRef.current !== '~' ? currentCwdRef.current : null,
-          cols: calculateTermCols(),
-          rows: calculateTermRows(),
-        });
-        setUnifiedActive(true);
-        if (info.cwd) {
-          currentCwdRef.current = info.cwd;
-          setCurrentCwd(info.cwd);
-        }
-        if (info.os_name) {
-          setUnifiedOsName(info.os_name);
-        }
-        if (typeof info.prompt === 'string') {
-          const nextP = info.prompt.trim();
-          unifiedPromptRef.current = nextP;
-          setUnifiedPrompt(nextP);
-        }
-        useUnifiedPty = true;
-      } catch {
-        setUnifiedActive(false);
-      }
+      useUnifiedPty = await ensureLocalUnifiedPtyOpen(false);
     }
 
     const outputBlockId = `output-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -6642,6 +6652,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           onFocusInputWithCursor={() => {
             scheduleInputFocus(10, true);
           }}
+          onOpenSettings={onOpenSettings}
           searchHighlight={streamSearch.highlight}
         />
         {/* Display thinking badge, real-time AI tool trace, streaming plan & review previews */}

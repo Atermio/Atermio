@@ -3,29 +3,76 @@
 
 use super::vt::{row_to_string, LogicalLine, VtGrid};
 
-/// Matches a soft-wrapped tail fragment of an `__AITM_<nonce>_READY_...|<shell>__` or
-/// `__AITM_<nonce>_D_...|<seq>__` frame when a terminal wraps the Base64 marker across two
-/// physical rows (e.g. `Dg2XzY0|bash__`).
+/// Matches a soft-wrapped tail fragment of an `__AITM_<nonce>_READY_...|<shell>[|<promptB64>]__` or
+/// `__AITM_<nonce>_D_...|<seq>[|<promptB64>]__` frame when a terminal wraps the Base64 marker across
+/// two or more physical rows (e.g. `Dg2XzY0|bash__` or `12|W3Jvb3RAa3M=__`).
 pub(super) fn is_wrapped_aitm_protocol_tail(plain: &str) -> bool {
     let t = plain.trim();
-    if t.len() < 6 || !t.ends_with("__") {
+    if t.len() < 4 || !t.ends_with("__") {
         return false;
     }
     let body = &t[..t.len() - 2];
-    let Some((prefix, last_seg)) = body.rsplit_once('|') else {
-        return false;
-    };
-    if prefix.is_empty()
-        || !prefix
+    if body.is_empty()
+        || !body
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'|' | b'-'))
     {
         return false;
     }
-    matches!(last_seg, "bash" | "zsh" | "sh" | "pwsh" | "powershell")
+    let Some((prefix, last_seg)) = body.rsplit_once('|') else {
+        return false;
+    };
+    if prefix.is_empty() && last_seg.is_empty() {
+        return false;
+    }
+    if matches!(last_seg, "bash" | "zsh" | "sh" | "pwsh" | "powershell")
         || (!last_seg.is_empty()
             && last_seg.len() <= 6
             && last_seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    // Wrapped `D` or `READY` ending with `|<seq>|<promptB64>__` or `|<shell>|<promptB64>__` or `|<seq>|__`
+    if let Some((_, prev_seg)) = prefix.rsplit_once('|') {
+        if matches!(prev_seg, "bash" | "zsh" | "sh" | "pwsh" | "powershell")
+            || (!prev_seg.is_empty()
+                && prev_seg.len() <= 6
+                && prev_seg.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when `plain` begins an `__AITM_<hex>_(READY|C|D)_` protocol marker that was hard-wrapped
+/// before its closing `__` delimiter.
+fn is_unclosed_aitm_marker_head(plain: &str) -> bool {
+    let Some(pos) = plain.find("__AITM_") else {
+        return false;
+    };
+    let rest = &plain[pos + 7..];
+    let Some(sep) = rest.find('_') else {
+        return false;
+    };
+    if !(4..=16).contains(&sep) || !rest[..sep].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let after = &rest[sep + 1..];
+    (after.starts_with("READY_") || after.starts_with("C_") || after.starts_with("D_"))
+        && !after.contains("__")
+}
+
+fn looks_like_aitm_continuation_fragment(plain: &str) -> bool {
+    let t = plain.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let core = t.strip_suffix("__").unwrap_or(t);
+    !core.is_empty()
+        && core
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'|' | b'-'))
 }
 
 /// Detects AITerminal protocol markers (`__AITM_<hex>_(READY|C|D)_...`) from both active and
@@ -97,11 +144,27 @@ pub(super) fn build_clean_output(
     let mut colored_lines: Vec<String> = Vec::with_capacity(lines.len());
     let mut last_non_empty_plain = String::new();
     let mut pending_ps_indent_shift: usize = 0;
+    let mut wrapped_marker_cont_remaining: usize = 0;
 
     for l in lines {
+        if wrapped_marker_cont_remaining > 0 {
+            if looks_like_aitm_continuation_fragment(&l.plain) {
+                let closed = l.plain.trim_end().ends_with("__");
+                wrapped_marker_cont_remaining = if closed {
+                    0
+                } else {
+                    wrapped_marker_cont_remaining.saturating_sub(1)
+                };
+                continue;
+            }
+            wrapped_marker_cont_remaining = 0;
+        }
         if marker_prefixes.iter().any(|p| l.plain.contains(p))
             || is_aitm_protocol_or_bootstrap_line(&l.plain)
         {
+            if is_unclosed_aitm_marker_head(&l.plain) {
+                wrapped_marker_cont_remaining = 4;
+            }
             continue;
         }
         // Skip echoed internal wrapper command line, EXCEPT PowerShell error context lines (`+ __ait_c; <cmd>`)

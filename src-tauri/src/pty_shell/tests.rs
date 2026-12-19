@@ -66,8 +66,69 @@ fn parses_protocol_frames_with_cjk_base64_cwd() {
             prompt: "<toptst:/u1/toptst>".into(),
         })
     );
-    // Wrong nonce must be ignored
-    assert_eq!(parse_protocol_frame("__AITM_deadbeef_C__", nonce), None);
+    assert!(
+        parse_protocol_frame("__AITM_deadbeef_C__", nonce).is_none()
+    );
+
+    // Compact D frame omitting static host/user and unchanged prompt parses cleanly
+    assert_eq!(
+        parse_protocol_frame(
+            &format!("__AITM_a1b2c3d4_D_0|{}|||9|__", cwd_b64),
+            nonce
+        ),
+        Some(ProtocolFrame::CommandEnd {
+            exit_code: 0,
+            cwd: "E:\\项目\\测试目录".into(),
+            hostname: String::new(),
+            user: String::new(),
+            seq: Some(9),
+            prompt: String::new(),
+        })
+    );
+
+    // Multi-row hard-wrapped D frame reassembly & clean output stripping
+    let wrapped_full = format!(
+        "__AITM_a1b2c3d4_D_0|{}|||42|{}__",
+        cwd_b64, prompt_b64
+    );
+    let mid = wrapped_full.len() / 2;
+    let wrapped_lines = vec![
+        LogicalLine {
+            start_abs_row: 1,
+            end_abs_row: 1,
+            plain: "Complete!".into(),
+            colored: "Complete!".into(),
+        },
+        LogicalLine {
+            start_abs_row: 2,
+            end_abs_row: 2,
+            plain: wrapped_full[..mid].into(),
+            colored: wrapped_full[..mid].into(),
+        },
+        LogicalLine {
+            start_abs_row: 3,
+            end_abs_row: 3,
+            plain: wrapped_full[mid..].into(),
+            colored: wrapped_full[mid..].into(),
+        },
+    ];
+    let (reassembled, end_idx) =
+        reader_loop::try_parse_protocol_frame_window(&wrapped_lines, 1, nonce)
+            .expect("multi-row wrapped D frame must reassemble cleanly");
+    assert_eq!(end_idx, 2);
+    assert_eq!(
+        reassembled,
+        ProtocolFrame::CommandEnd {
+            exit_code: 0,
+            cwd: "E:\\项目\\测试目录".into(),
+            hostname: String::new(),
+            user: String::new(),
+            seq: Some(42),
+            prompt: "<toptst:/u1/toptst>".into(),
+        }
+    );
+    let (cleaned_wrapped, _) = build_clean_output(&wrapped_lines, &[nonce.to_string()], true);
+    assert_eq!(cleaned_wrapped, "Complete!");
 }
 
 #[test]
@@ -1774,6 +1835,7 @@ fn make_test_runtime(kind: ShellKind, native_osc133: bool) -> SessionRuntime {
         saw_native_osc133_prompt: native_osc133,
         saw_native_osc133_prompt_end: native_osc133,
         native_osc133_prompt_hint: "dev@fishbox ~>".into(),
+        raw_marker_tail: String::new(),
         nested_osc133_saw_prompt_start: false,
     }
 }

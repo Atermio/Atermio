@@ -397,6 +397,9 @@ pub(super) struct SessionRuntime {
     pub(super) saw_native_osc133_prompt_end: bool,
     /// Latest plain-text prompt line captured right at `OSC 133;B`
     pub(super) native_osc133_prompt_hint: String,
+    /// Bounded rolling plain-text tail of raw PTY bytes (ANSI/CR/LF stripped) for VT-independent
+    /// chunk-split alt-screen self-heal and fallback protocol marker recovery (`Ready` / `CommandEnd`).
+    pub(super) raw_marker_tail: String,
     /// Set when `OSC 133;A` arrives while a non-native parent command is launching a nested OSC 133 shell
     pub(super) nested_osc133_saw_prompt_start: bool,
 }
@@ -1076,6 +1079,7 @@ mod core_state_tests {
             saw_native_osc133_prompt: false,
             saw_native_osc133_prompt_end: false,
             native_osc133_prompt_hint: String::new(),
+            raw_marker_tail: String::new(),
             nested_osc133_saw_prompt_start: false,
         }
     }

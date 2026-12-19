@@ -39,6 +39,56 @@ use super::types::{
 use super::vt::{LogicalLine, OscNativeSignal, VtFeedResult, VtGrid, STREAM_SNAPSHOT_MAX_BYTES};
 use super::{emit_unified_state_frame, UnifiedPtyManager, UnifiedPtySession};
 
+/// Attempts to parse a nonce-framed protocol marker starting at `lines[start_idx]`.
+/// When a long marker (e.g. deep `$PWD` or ANSI `$PS1`) was hard-wrapped across up to 4 physical
+/// rows by Windows ConPTY or a narrow PTY (`wrapped = false`), transparently rejoins consecutive
+/// rows so `CommandEnd` / `Ready` frames are never dropped.
+/// Returns `Some((frame, end_idx))` where `end_idx` is the inclusive last row index consumed.
+pub(super) fn try_parse_protocol_frame_window(
+    lines: &[LogicalLine],
+    start_idx: usize,
+    nonce: &str,
+) -> Option<(ProtocolFrame, usize)> {
+    let first = &lines[start_idx].plain;
+    if let Some(frame) = parse_protocol_frame(first, nonce) {
+        return Some((frame, start_idx));
+    }
+    let prefix = format!("__AITM_{}_", nonce);
+    let pos = first.find(&prefix)?;
+    // Already had a closing `__` on the same row but failed to parse -> do not join unrelated rows
+    if first[pos + prefix.len()..].contains("__") {
+        return None;
+    }
+    let mut joined = first.trim_end_matches(['\r', '\n']).to_string();
+    let max_end = (start_idx + 3).min(lines.len().saturating_sub(1));
+    for end_idx in (start_idx + 1)..=max_end {
+        joined.push_str(lines[end_idx].plain.trim_end_matches(['\r', '\n']));
+        if let Some(frame) = parse_protocol_frame(&joined, nonce) {
+            return Some((frame, end_idx));
+        }
+    }
+    None
+}
+
+/// Appends ANSI-stripped, newline-free text into a bounded 1024-byte rolling buffer used for
+/// chunk-split alt-screen self-heal and VT-independent fallback protocol marker detection.
+pub(super) fn append_raw_marker_tail(tail: &mut String, chunk: &str) {
+    let plain = strip_ansi_simple(chunk);
+    for ch in plain.chars() {
+        if ch != '\r' && ch != '\n' {
+            tail.push(ch);
+        }
+    }
+    const MAX_TAIL_BYTES: usize = 1024;
+    if tail.len() > MAX_TAIL_BYTES {
+        let mut cut = tail.len() - MAX_TAIL_BYTES;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}
+
 /// Idempotently finalizes a terminated unified PTY session (triggered either by the `child.wait()`
 /// watcher on Windows ConPTY or by reader pipe EOF). Resolves any in-flight `exit`/`logout` command
 /// cleanly and notifies the frontend exactly once.
@@ -261,6 +311,7 @@ impl UnifiedPtyManager {
                 saw_native_osc133_prompt: false,
                 saw_native_osc133_prompt_end: false,
                 native_osc133_prompt_hint: String::new(),
+                raw_marker_tail: String::new(),
                 nested_osc133_saw_prompt_start: false,
             }),
             notify: Condvar::new(),
@@ -334,14 +385,21 @@ impl UnifiedPtyManager {
 
                         {
                             let mut rt = sess_reader.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                            // Maintain a bounded ANSI-stripped rolling tail across PTY read chunks so
+                            // chunk-split `__AITM_<nonce>_` markers still self-heal alt-screen and
+                            // recover `Ready`/`CommandEnd` even if VT grid state was corrupted.
+                            append_raw_marker_tail(&mut rt.raw_marker_tail, &text);
                             // Self-heal stale alt-screen state if an authenticated protocol marker from our
                             // shell stack arrives on the primary buffer (e.g. a pager/TUI crashed or exited
-                            // without emitting `CSI ?1049l`).
-                            if rt.vt.in_alt_screen && text.contains("__AITM_") {
+                            // without emitting `CSI ?1049l`), including when split across adjacent chunks.
+                            if rt.vt.in_alt_screen
+                                && (text.contains("__AITM_") || rt.raw_marker_tail.contains("__AITM_"))
+                            {
                                 let nonces = rt.all_nonces();
-                                let has_own_marker = nonces
-                                    .iter()
-                                    .any(|n| text.contains(&format!("__AITM_{}_", n)));
+                                let has_own_marker = nonces.iter().any(|n| {
+                                    let pat = format!("__AITM_{}_", n);
+                                    text.contains(&pat) || rt.raw_marker_tail.contains(&pat)
+                                });
                                 if has_own_marker {
                                     rt.vt.in_alt_screen = false;
                                     if !rt.in_native_canvas {
@@ -744,7 +802,8 @@ impl UnifiedPtyManager {
                                 if let Some((dirty_lo, dirty_hi)) = feed_res.dirty_row_range {
                                     if dirty_lo < rt.last_marker_scan_row {
                                         let probe_lines = rt.vt.extract_logical_lines_since(dirty_lo);
-                                        let has_fresh_dirty_marker = probe_lines.iter().any(|l| {
+                                        let has_fresh_dirty_marker = (0..probe_lines.len()).any(|idx| {
+                                            let l = &probe_lines[idx];
                                             if l.end_abs_row < dirty_lo
                                                 || l.start_abs_row > dirty_hi
                                                 || l.end_abs_row >= rt.last_marker_scan_row
@@ -753,16 +812,16 @@ impl UnifiedPtyManager {
                                             }
                                             if let Some(ref pn) = rt.pending_nest_nonce {
                                                 if matches!(
-                                                    parse_protocol_frame(&l.plain, pn),
-                                                    Some(ProtocolFrame::Ready { .. })
+                                                    try_parse_protocol_frame_window(&probe_lines, idx, pn),
+                                                    Some((ProtocolFrame::Ready { .. }, _))
                                                 ) {
                                                     return true;
                                                 }
                                             }
                                             rt.shell_stack.iter().any(|f| {
-                                                match parse_protocol_frame(&l.plain, &f.nonce) {
-                                                    Some(ProtocolFrame::CommandStart { seq: Some(s) }) => s > f.last_c_seq,
-                                                    Some(ProtocolFrame::CommandEnd { seq: Some(s), .. }) => s > f.last_d_seq,
+                                                match try_parse_protocol_frame_window(&probe_lines, idx, &f.nonce) {
+                                                    Some((ProtocolFrame::CommandStart { seq: Some(s) }, _)) => s > f.last_c_seq,
+                                                    Some((ProtocolFrame::CommandEnd { seq: Some(s), .. }, _)) => s > f.last_d_seq,
                                                     _ => false,
                                                 }
                                             })
@@ -793,480 +852,550 @@ impl UnifiedPtyManager {
                                     }
                                 }
 
-                                for l in &lines {
-                                    if l.end_abs_row < rt.last_marker_scan_row {
-                                        continue;
-                                    }
+                                for pass in 0..2u8 {
+                                    let fallback_lines: Vec<LogicalLine>;
+                                    let scan_lines: &[LogicalLine] = if pass == 0 {
+                                        &lines
+                                    } else {
+                                        // Pass 1: VT-independent raw-stream fallback — recovers an unconsumed
+                                        // `Ready` or `CommandEnd` marker even if broken VT modes (`CSI ?7l`,
+                                        // `ESC ( 0`, stuck OSC/DCS string, or ConPTY row overwrite) prevented
+                                        // `VtGrid` from rendering it verbatim.
+                                        let raw_tail = rt.raw_marker_tail.clone();
+                                        let has_unconsumed_raw = if raw_tail.contains("__AITM_") {
+                                            let pend_hit = rt.pending_nest_nonce.as_deref().is_some_and(|pn| {
+                                                matches!(
+                                                    parse_protocol_frame(&raw_tail, pn),
+                                                    Some(ProtocolFrame::Ready { .. })
+                                                )
+                                            });
+                                            let stack_hit = rt.shell_stack.iter().enumerate().any(|(idx, f)| {
+                                                match parse_protocol_frame(&raw_tail, &f.nonce) {
+                                                    Some(ProtocolFrame::Ready { .. }) => {
+                                                        idx == 0 && rt.ready_info.is_none()
+                                                    }
+                                                    Some(ProtocolFrame::CommandEnd { seq: Some(s), .. }) => {
+                                                        s > f.last_d_seq
+                                                    }
+                                                    Some(ProtocolFrame::CommandEnd { seq: None, .. }) => {
+                                                        rt.active_cmd.phase != ActiveCmdPhase::Idle
+                                                    }
+                                                    _ => false,
+                                                }
+                                            });
+                                            pend_hit || stack_hit
+                                        } else {
+                                            false
+                                        };
+                                        if !has_unconsumed_raw {
+                                            break;
+                                        }
+                                        let cur_abs = rt.vt.abs_cursor_row();
+                                        fallback_lines = vec![LogicalLine {
+                                            start_abs_row: cur_abs + 1,
+                                            end_abs_row: cur_abs + 1,
+                                            plain: raw_tail,
+                                            colored: String::new(),
+                                        }];
+                                        &fallback_lines
+                                    };
 
-                                    // 1. Check pending nested shell handshake (`su`, `sudo -i/-s/su`, `ssh`, `docker/kubectl exec -it`, or manual hook)
-                                    if let Some(pending_nonce) = rt.pending_nest_nonce.clone() {
-                                        if let Some(ProtocolFrame::Ready {
-                                            cwd,
-                                            hostname,
-                                            user,
-                                            os_name,
-                                            os_kernel,
-                                            shell_kind,
-                                            prompt,
-                                        }) = parse_protocol_frame(&l.plain, &pending_nonce)
-                                        {
-                                            let nonces_snapshot = rt.all_nonces();
-                                            let next_cwd = if cwd.is_empty() { rt.cwd.clone() } else { cwd };
-                                            let next_host = if hostname.is_empty() { rt.hostname.clone() } else { hostname };
-                                            let next_user = if user.is_empty() { rt.user.clone() } else { user };
-                                            let next_os = if os_name.is_empty() { rt.os_name.clone() } else { os_name };
-                                            let next_kn = if os_kernel.is_empty() { rt.os_kernel.clone() } else { os_kernel };
-                                            let hint_prompt = std::mem::take(&mut rt.pre_hook_prompt_hint);
-                                            let next_prompt = if !prompt.is_empty() {
-                                                prompt
-                                            } else if rt.root_hook_pending && !hint_prompt.is_empty() {
-                                                hint_prompt
-                                            } else {
-                                                String::new()
-                                            };
+                                    let mut line_idx = 0usize;
+                                    while line_idx < scan_lines.len() {
+                                        let l = &scan_lines[line_idx];
+                                        if pass == 0 && l.end_abs_row < rt.last_marker_scan_row {
+                                            line_idx += 1;
+                                            continue;
+                                        }
 
-                                            let new_frame = ShellFrame {
-                                                nonce: pending_nonce,
-                                                shell_kind,
-                                                cwd: next_cwd.clone(),
-                                                hostname: next_host.clone(),
-                                                user: next_user.clone(),
-                                                os_name: next_os.clone(),
-                                                os_kernel: next_kn.clone(),
-                                                prompt: next_prompt.clone(),
-                                                is_local: false,
-                                                native_osc133: false,
-                                                last_c_seq: 0,
-                                                last_d_seq: 0,
-                                            };
-                                            if rt.root_hook_pending {
-                                                rt.root_hook_pending = false;
-                                                rt.auto_hook_after_menu = false;
-                                                rt.login_menu_submitted = false;
-                                                if let Some(root) = rt.shell_stack.first_mut() {
-                                                    *root = new_frame;
+                                        // 1. Check pending nested shell handshake (`su`, `sudo -i/-s/su`, `ssh`, `docker/kubectl exec -it`, or manual hook)
+                                        if let Some(pending_nonce) = rt.pending_nest_nonce.clone() {
+                                            if let Some((
+                                                ProtocolFrame::Ready {
+                                                    cwd,
+                                                    hostname,
+                                                    user,
+                                                    os_name,
+                                                    os_kernel,
+                                                    shell_kind,
+                                                    prompt,
+                                                },
+                                                end_idx,
+                                            )) = try_parse_protocol_frame_window(
+                                                scan_lines,
+                                                line_idx,
+                                                &pending_nonce,
+                                            ) {
+                                                let marker_start_abs = l.start_abs_row;
+                                                let marker_end_abs = scan_lines[end_idx].end_abs_row;
+                                                let nonces_snapshot = rt.all_nonces();
+                                                let next_cwd = if cwd.is_empty() { rt.cwd.clone() } else { cwd };
+                                                let next_host = if hostname.is_empty() { rt.hostname.clone() } else { hostname };
+                                                let next_user = if user.is_empty() { rt.user.clone() } else { user };
+                                                let next_os = if os_name.is_empty() { rt.os_name.clone() } else { os_name };
+                                                let next_kn = if os_kernel.is_empty() { rt.os_kernel.clone() } else { os_kernel };
+                                                let hint_prompt = std::mem::take(&mut rt.pre_hook_prompt_hint);
+                                                let next_prompt = if !prompt.is_empty() {
+                                                    prompt
+                                                } else if rt.root_hook_pending && !hint_prompt.is_empty() {
+                                                    hint_prompt
+                                                } else {
+                                                    String::new()
+                                                };
+
+                                                let new_frame = ShellFrame {
+                                                    nonce: pending_nonce,
+                                                    shell_kind,
+                                                    cwd: next_cwd.clone(),
+                                                    hostname: next_host.clone(),
+                                                    user: next_user.clone(),
+                                                    os_name: next_os.clone(),
+                                                    os_kernel: next_kn.clone(),
+                                                    prompt: next_prompt.clone(),
+                                                    is_local: false,
+                                                    native_osc133: false,
+                                                    last_c_seq: 0,
+                                                    last_d_seq: 0,
+                                                };
+                                                if rt.root_hook_pending {
+                                                    rt.root_hook_pending = false;
+                                                    rt.auto_hook_after_menu = false;
+                                                    rt.login_menu_submitted = false;
+                                                    if let Some(root) = rt.shell_stack.first_mut() {
+                                                        *root = new_frame;
+                                                    } else {
+                                                        rt.shell_stack.push(new_frame);
+                                                    }
+                                                    rt.active_cmd.promoted_repl = false;
+                                                    rt.active_cmd.promoted_primary_tui = false;
+                                                    rt.active_cmd.promoted_fullscreen_tui = false;
+                                                    rt.active_cmd.fullscreen_tui_drew_frame = false;
                                                 } else {
                                                     rt.shell_stack.push(new_frame);
                                                 }
-                                                rt.active_cmd.promoted_repl = false;
-                                                rt.active_cmd.promoted_primary_tui = false;
-                                                rt.active_cmd.promoted_fullscreen_tui = false;
-                                                rt.active_cmd.fullscreen_tui_drew_frame = false;
-                                            } else {
-                                                rt.shell_stack.push(new_frame);
-                                            }
-                                            rt.cwd = next_cwd;
-                                            rt.hostname = next_host;
-                                            rt.user = next_user;
-                                            rt.os_name = next_os;
-                                            rt.os_kernel = next_kn;
-                                            rt.prompt = next_prompt;
-                                            rt.shell_kind = shell_kind;
-                                            rt.pending_nest_nonce = None;
-                                            rt.hook_inject_in_progress = false;
-                                            rt.last_marker_scan_row = l.end_abs_row + 1;
-                                            let async_floor = (l.end_abs_row + 1).max(rt.vt.abs_cursor_row());
-                                            rt.idle_async_start_abs_row = async_floor;
-                                            rt.idle_async_committed_end_row = async_floor;
-                                            rt.idle_async_burst_id = None;
-                                            rt.idle_async_last_emitted.clear();
-
-                                            // If user manually activated block stream from NativeCanvas, fold canvas back!
-                                            if rt.in_native_canvas {
-                                                rt.in_native_canvas = false;
-                                                rt.canvas_epoch = next_canvas_epoch();
-                                                rt.alt_screen_buf.clear();
-                                                rt.alt_screen_seq = 0;
-                                                rt.vt.clear_below_cursor();
-                                                rt.vt.clear_pending_home_draw();
-                                                if rt.pending_pty_resize.is_some() {
-                                                    flush_pending_resize = true;
-                                                }
-                                                if rt.shell_kind == ShellKind::PowerShell {
-                                                    rt.needs_ps_pre_clear = true;
-                                                }
-                                                emit_alt_transitions.push((false, "native", false, false, rt.canvas_epoch, None));
-                                            }
-
-                                            if rt.active_cmd.phase != ActiveCmdPhase::Idle {
-                                                let extract_from = if rt.active_cmd.phase == ActiveCmdPhase::Running {
-                                                    rt.active_cmd.output_start_abs_row
-                                                } else {
-                                                    rt.active_cmd.sent_abs_row + 1
-                                                };
-                                                let all_cmd_lines = rt.vt.extract_logical_lines_since(extract_from);
-                                                let hook_cut = rt.active_cmd.hook_injected_at_abs;
-                                                let cmd_slice: Vec<LogicalLine> = all_cmd_lines
-                                                    .into_iter()
-                                                    .filter(|row| {
-                                                        row.end_abs_row < l.start_abs_row
-                                                            && hook_cut.map_or(true, |h| row.end_abs_row < h)
-                                                    })
-                                                    .collect();
-                                                let (raw_clean_stdout, _) =
-                                                    build_clean_output(&cmd_slice, &nonces_snapshot, true);
-                                                // Strip harmless util-linux `su -c` / `bash -i` non-controlling-tty
-                                                // job-control boilerplate lines while preserving real auth/login messages.
-                                                let clean_stdout: String = raw_clean_stdout
-                                                    .lines()
-                                                    .filter(|ln| {
-                                                        let plain = strip_ansi_simple(ln);
-                                                        let t = plain.trim();
-                                                        !(t.starts_with("bash: cannot set terminal process group")
-                                                            || t == "bash: no job control in this shell")
-                                                    })
-                                                    .collect::<Vec<_>>()
-                                                    .join("\n")
-                                                    .trim()
-                                                    .to_string();
-                                                let duration_ms = rt.active_cmd.started_at.elapsed().as_millis() as u64;
-                                                let nesting_depth = rt.shell_stack.len().saturating_sub(1);
-                                                let host_key = rt.active_host_key();
-                                                rt.active_cmd.completed = Some(UnifiedCommandResult {
-                                                    stdout: clean_stdout,
-                                                    stderr: String::new(),
-                                                    exit_code: 0,
-                                                    duration_ms,
-                                                    cwd: if rt.cwd.is_empty() { None } else { Some(rt.cwd.clone()) },
-                                                    hostname: if rt.hostname.is_empty() { None } else { Some(rt.hostname.clone()) },
-                                                    user: if rt.user.is_empty() { None } else { Some(rt.user.clone()) },
-                                                    os_name: if rt.os_name.is_empty() { None } else { Some(rt.os_name.clone()) },
-                                                    host_key: Some(host_key),
-                                                    nesting_depth,
-                                                    used_interactive_canvas: rt.active_cmd.used_interactive_canvas,
-                                                    prompt: Some(rt.prompt.clone()),
-                                                });
-                                                rt.active_cmd.phase = ActiveCmdPhase::Idle;
-                                                rt.cmd_raw_since_start.clear();
-                                                sess_reader.notify.notify_all();
-                                            }
-                                            state_event = Some(rt.state_snapshot(&sid_reader));
-                                            continue;
-                                        }
-                                    }
-
-                                    // 2. Match against active shell stack from top (innermost) down to root (index 0)
-                                    let mut matched_stack: Option<(usize, ProtocolFrame)> = None;
-                                    for idx in (0..rt.shell_stack.len()).rev() {
-                                        if let Some(frame) =
-                                            parse_protocol_frame(&l.plain, &rt.shell_stack[idx].nonce)
-                                        {
-                                            matched_stack = Some((idx, frame));
-                                            break;
-                                        }
-                                    }
-                                    let Some((frame_idx, frame)) = matched_stack else {
-                                        continue;
-                                    };
-
-                                    match frame {
-                                        ProtocolFrame::Ready {
-                                            cwd,
-                                            hostname,
-                                            user,
-                                            os_name,
-                                            os_kernel,
-                                            shell_kind,
-                                            prompt,
-                                        } => {
-                                            if frame_idx == 0 && rt.ready_info.is_none() {
-                                                let banner = build_welcome_banner(&rt.pre_ready_plain, &sess_reader.nonce);
-                                                if !cwd.is_empty() {
-                                                    rt.cwd = cwd.clone();
-                                                }
-                                                if !hostname.is_empty() {
-                                                    rt.hostname = hostname.clone();
-                                                }
-                                                if !user.is_empty() {
-                                                    rt.user = user.clone();
-                                                }
-                                                rt.os_name = os_name.clone();
-                                                rt.os_kernel = os_kernel.clone();
-                                                rt.prompt = prompt.clone();
+                                                rt.cwd = next_cwd;
+                                                rt.hostname = next_host;
+                                                rt.user = next_user;
+                                                rt.os_name = next_os;
+                                                rt.os_kernel = next_kn;
+                                                rt.prompt = next_prompt;
                                                 rt.shell_kind = shell_kind;
-                                                let cur_cwd = rt.cwd.clone();
-                                                let cur_host = rt.hostname.clone();
-                                                let cur_user = rt.user.clone();
-                                                let cur_os = rt.os_name.clone();
-                                                let cur_kn = rt.os_kernel.clone();
-                                                let cur_prompt = rt.prompt.clone();
-                                                if let Some(root) = rt.shell_stack.get_mut(0) {
-                                                    root.shell_kind = shell_kind;
-                                                    root.cwd = cur_cwd;
-                                                    root.hostname = cur_host;
-                                                    root.user = cur_user;
-                                                    root.os_name = cur_os;
-                                                    root.os_kernel = cur_kn;
-                                                    root.prompt = cur_prompt;
-                                                }
-                                                rt.ready_info = Some(UnifiedSessionInfo {
-                                                    session_id: sid_reader.clone(),
-                                                    cwd: rt.cwd.clone(),
-                                                    hostname: rt.hostname.clone(),
-                                                    user: rt.user.clone(),
-                                                    os_name,
-                                                    os_kernel,
-                                                    welcome_banner: banner,
-                                                    shell_kind: shell_kind.as_str().to_string(),
-                                                    is_switch: false,
-                                                    prompt: rt.prompt.clone(),
-                                                });
-                                                rt.last_marker_scan_row = l.end_abs_row + 1;
-                                                let async_floor = (l.end_abs_row + 1).max(rt.vt.abs_cursor_row());
+                                                rt.pending_nest_nonce = None;
+                                                rt.hook_inject_in_progress = false;
+                                                rt.raw_marker_tail.clear();
+                                                rt.last_marker_scan_row = marker_end_abs + 1;
+                                                let async_floor = (marker_end_abs + 1).max(rt.vt.abs_cursor_row());
                                                 rt.idle_async_start_abs_row = async_floor;
                                                 rt.idle_async_committed_end_row = async_floor;
                                                 rt.idle_async_burst_id = None;
                                                 rt.idle_async_last_emitted.clear();
-                                                state_event = Some(rt.state_snapshot(&sid_reader));
-                                                sess_reader.notify.notify_all();
-                                            }
-                                        }
-                                        ProtocolFrame::CommandStart { seq } => {
-                                            if let Some(s) = seq {
-                                                if s <= rt.shell_stack[frame_idx].last_c_seq {
-                                                    continue;
-                                                }
-                                                rt.shell_stack[frame_idx].last_c_seq = s;
-                                            }
-                                            if frame_idx + 1 == rt.shell_stack.len()
-                                                && rt.active_cmd.phase == ActiveCmdPhase::PendingStart
-                                            {
-                                                rt.active_cmd.phase = ActiveCmdPhase::Running;
-                                                rt.active_cmd.output_start_abs_row = l.end_abs_row + 1;
-                                                rt.active_cmd.last_output_at = Instant::now();
-                                                rt.active_cmd.waiting_for_input = false;
-                                                rt.last_marker_scan_row = l.end_abs_row + 1;
-                                                rt.cmd_raw_since_start.clear();
-                                                if !split_c_in_chunk {
+
+                                                // If user manually activated block stream from NativeCanvas, fold canvas back!
+                                                if rt.in_native_canvas {
+                                                    rt.in_native_canvas = false;
+                                                    rt.canvas_epoch = next_canvas_epoch();
+                                                    rt.alt_screen_buf.clear();
+                                                    rt.alt_screen_seq = 0;
+                                                    rt.vt.clear_below_cursor();
                                                     rt.vt.clear_pending_home_draw();
-                                                    rt.active_cmd.cmd_start_vp_row = rt.vt.cursor_row;
-                                                    rt.active_cmd.cmd_start_vp_col = rt.vt.cursor_col;
+                                                    if rt.pending_pty_resize.is_some() {
+                                                        flush_pending_resize = true;
+                                                    }
+                                                    if rt.shell_kind == ShellKind::PowerShell {
+                                                        rt.needs_ps_pre_clear = true;
+                                                    }
+                                                    emit_alt_transitions.push((false, "native", false, false, rt.canvas_epoch, None));
                                                 }
-                                                if !rt.active_cmd.silent_internal {
-                                                    state_event = Some(rt.state_snapshot(&sid_reader));
+
+                                                if rt.active_cmd.phase != ActiveCmdPhase::Idle {
+                                                    let extract_from = if rt.active_cmd.phase == ActiveCmdPhase::Running {
+                                                        rt.active_cmd.output_start_abs_row
+                                                    } else {
+                                                        rt.active_cmd.sent_abs_row + 1
+                                                    };
+                                                    let all_cmd_lines = rt.vt.extract_logical_lines_since(extract_from);
+                                                    let hook_cut = rt.active_cmd.hook_injected_at_abs;
+                                                    let cmd_slice: Vec<LogicalLine> = all_cmd_lines
+                                                        .into_iter()
+                                                        .filter(|row| {
+                                                            row.end_abs_row < marker_start_abs
+                                                                && hook_cut.map_or(true, |h| row.end_abs_row < h)
+                                                        })
+                                                        .collect();
+                                                    let (raw_clean_stdout, _) =
+                                                        build_clean_output(&cmd_slice, &nonces_snapshot, true);
+                                                    // Strip harmless util-linux `su -c` / `bash -i` non-controlling-tty
+                                                    // job-control boilerplate lines while preserving real auth/login messages.
+                                                    let clean_stdout: String = raw_clean_stdout
+                                                        .lines()
+                                                        .filter(|ln| {
+                                                            let plain = strip_ansi_simple(ln);
+                                                            let t = plain.trim();
+                                                            !(t.starts_with("bash: cannot set terminal process group")
+                                                                || t == "bash: no job control in this shell")
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                        .join("\n")
+                                                        .trim()
+                                                        .to_string();
+                                                    let duration_ms = rt.active_cmd.started_at.elapsed().as_millis() as u64;
+                                                    let nesting_depth = rt.shell_stack.len().saturating_sub(1);
+                                                    let host_key = rt.active_host_key();
+                                                    rt.active_cmd.completed = Some(UnifiedCommandResult {
+                                                        stdout: clean_stdout,
+                                                        stderr: String::new(),
+                                                        exit_code: 0,
+                                                        duration_ms,
+                                                        cwd: if rt.cwd.is_empty() { None } else { Some(rt.cwd.clone()) },
+                                                        hostname: if rt.hostname.is_empty() { None } else { Some(rt.hostname.clone()) },
+                                                        user: if rt.user.is_empty() { None } else { Some(rt.user.clone()) },
+                                                        os_name: if rt.os_name.is_empty() { None } else { Some(rt.os_name.clone()) },
+                                                        host_key: Some(host_key),
+                                                        nesting_depth,
+                                                        used_interactive_canvas: rt.active_cmd.used_interactive_canvas,
+                                                        prompt: Some(rt.prompt.clone()),
+                                                    });
+                                                    rt.active_cmd.phase = ActiveCmdPhase::Idle;
+                                                    rt.cmd_raw_since_start.clear();
+                                                    sess_reader.notify.notify_all();
                                                 }
+                                                state_event = Some(rt.state_snapshot(&sid_reader));
+                                                line_idx = end_idx + 1;
+                                                continue;
                                             }
                                         }
-                                        ProtocolFrame::CommandEnd {
-                                            exit_code,
-                                            cwd,
-                                            hostname,
-                                            user,
-                                            seq,
-                                            prompt,
-                                        } => {
-                                            if let Some(s) = seq {
-                                                if s <= rt.shell_stack[frame_idx].last_d_seq {
-                                                    continue;
-                                                }
-                                                rt.shell_stack[frame_idx].last_d_seq = s;
-                                            }
-                                            let nonces_snapshot = rt.all_nonces();
-                                            // If an ancestor frame emitted `D`, one or more nested shells exited -> pop stack!
-                                            let popped_nested = frame_idx + 1 < rt.shell_stack.len();
-                                            // If we were in (or pending) NativeCanvas, automatically fold/cancel back to Block Stream
-                                            let was_native_before_d = rt.in_native_canvas;
-                                            rt.pending_native_canvas = None;
-                                            rt.drop_repl_resize_until = None;
-                                            rt.in_conpty_repaint_burst = false;
-                                            rt.cmd_raw_since_start.clear();
-                                            if rt.in_native_canvas {
-                                                rt.in_native_canvas = false;
-                                                rt.canvas_epoch = next_canvas_epoch();
-                                                rt.alt_screen_buf.clear();
-                                                rt.alt_screen_seq = 0;
-                                                rt.vt.clear_below_cursor();
-                                                rt.vt.clear_pending_home_draw();
-                                                if rt.pending_pty_resize.is_some() {
-                                                    flush_pending_resize = true;
-                                                }
-                                                if rt.shell_kind == ShellKind::PowerShell {
-                                                    rt.needs_ps_pre_clear = true;
-                                                }
-                                                emit_alt_transitions.push((false, "native", false, false, rt.canvas_epoch, None));
-                                            }
 
-                                            if popped_nested {
-                                                rt.shell_stack.truncate(frame_idx + 1);
-                                                rt.shell_kind = rt.shell_stack[frame_idx].shell_kind;
-                                                rt.os_name = rt.shell_stack[frame_idx].os_name.clone();
-                                                rt.os_kernel = rt.shell_stack[frame_idx].os_kernel.clone();
+                                        // 2. Match against active shell stack from top (innermost) down to root (index 0)
+                                        let mut matched_stack: Option<(usize, ProtocolFrame, usize)> = None;
+                                        for idx in (0..rt.shell_stack.len()).rev() {
+                                            if let Some((frame, end_idx)) = try_parse_protocol_frame_window(
+                                                scan_lines,
+                                                line_idx,
+                                                &rt.shell_stack[idx].nonce,
+                                            ) {
+                                                matched_stack = Some((idx, frame, end_idx));
+                                                break;
                                             }
-                                            rt.pending_nest_nonce = None;
+                                        }
+                                        let Some((frame_idx, frame, end_idx)) = matched_stack else {
+                                            line_idx += 1;
+                                            continue;
+                                        };
+                                        let marker_start_abs = l.start_abs_row;
+                                        let marker_end_abs = scan_lines[end_idx].end_abs_row;
+                                        line_idx = end_idx + 1;
 
-                                            if !cwd.is_empty() {
-                                                rt.cwd = cwd.clone();
-                                            } else {
-                                                rt.cwd = rt.shell_stack[frame_idx].cwd.clone();
-                                            }
-                                            if !hostname.is_empty() {
-                                                rt.hostname = hostname.clone();
-                                            } else {
-                                                rt.hostname = rt.shell_stack[frame_idx].hostname.clone();
-                                            }
-                                            if !user.is_empty() {
-                                                rt.user = user.clone();
-                                            } else {
-                                                rt.user = rt.shell_stack[frame_idx].user.clone();
-                                            }
-                                            if !prompt.is_empty() {
-                                                rt.prompt = prompt.clone();
-                                            } else {
-                                                rt.prompt = rt.shell_stack[frame_idx].prompt.clone();
-                                            }
-                                            let sync_cwd = rt.cwd.clone();
-                                            let sync_host = rt.hostname.clone();
-                                            let sync_user = rt.user.clone();
-                                            let sync_prompt = rt.prompt.clone();
-                                            if let Some(cur_frame) = rt.shell_stack.get_mut(frame_idx) {
-                                                cur_frame.cwd = sync_cwd;
-                                                cur_frame.hostname = sync_host;
-                                                cur_frame.user = sync_user;
-                                                cur_frame.prompt = sync_prompt;
-                                            }
-                                            rt.last_marker_scan_row = l.end_abs_row + 1;
-
-                                            if rt.active_cmd.phase != ActiveCmdPhase::Idle {
-                                                let was_silent = rt.active_cmd.silent_internal;
-                                                let base_extract_from = if rt.active_cmd.phase == ActiveCmdPhase::Running {
-                                                    rt.active_cmd.output_start_abs_row
-                                                } else {
-                                                    // Syntax error / cancelled before `C` fired: extract after sent row
-                                                    rt.active_cmd.sent_abs_row + 1
-                                                };
-                                                let cmd_slice: Vec<LogicalLine> =
-                                                    if rt.active_cmd.promoted_fullscreen_tui
-                                                        && was_native_before_d
-                                                    {
-                                                        // Full-screen primary-buffer TUIs (`top`, `watch`, `screen ti@:te@`,
-                                                        // `tmux smcup@`) suppress their full viewport grid while preserving
-                                                        // concise trailing multiplexer detach/exit notices (`[detached ...]`).
-                                                        extract_post_fullscreen_status_tail(
-                                                            &rt.vt,
-                                                            l.start_abs_row,
-                                                            &nonces_snapshot,
-                                                        )
-                                                    } else {
-                                                        let extract_from =
-                                                            if rt.active_cmd.promoted_primary_tui {
-                                                                // Inline/hybrid primary-buffer TUIs (e.g. `claude`, `codex`) may
-                                                                // print post-exit summary lines below the suppressed frame; clamp
-                                                                // to `l.start_abs_row` so equality never falls back and leaks rows.
-                                                                base_extract_from
-                                                                    .max(rt.active_cmd.tui_suppress_until_abs_row)
-                                                                    .min(l.start_abs_row)
-                                                            } else {
-                                                                base_extract_from
-                                                            };
-                                                        let all_cmd_lines = rt
-                                                            .vt
-                                                            .extract_logical_lines_since(extract_from);
-                                                        // Smart REPL launcher: the statements already live in their own blocks, so
-                                                        // the launcher block keeps only the banner plus the exit tail (`Bye`).
-                                                        let repl_ranges = rt
-                                                            .repl
-                                                            .as_ref()
-                                                            .map(|r| (r.banner_end_abs_row, r.last_stmt_end_abs_row));
-                                                        all_cmd_lines
-                                                            .into_iter()
-                                                            .filter(|row| row.end_abs_row < l.start_abs_row)
-                                                            .filter(|row| match repl_ranges {
-                                                                Some((banner_end, last_end)) => {
-                                                                    row.end_abs_row < banner_end
-                                                                        || (last_end != usize::MAX
-                                                                            && row.start_abs_row > last_end)
-                                                                }
-                                                                None => true,
-                                                            })
-                                                            .collect()
-                                                    };
-                                                let (clean_stdout, _) =
-                                                    build_clean_output(&cmd_slice, &nonces_snapshot, true);
-                                                if let Some(repl) = rt.repl.take() {
-                                                    repl_exit_event = Some(UnifiedReplEvent {
+                                        match frame {
+                                            ProtocolFrame::Ready {
+                                                cwd,
+                                                hostname,
+                                                user,
+                                                os_name,
+                                                os_kernel,
+                                                shell_kind,
+                                                prompt,
+                                            } => {
+                                                if frame_idx == 0 && rt.ready_info.is_none() {
+                                                    let banner = build_welcome_banner(&rt.pre_ready_plain, &sess_reader.nonce);
+                                                    if !cwd.is_empty() {
+                                                        rt.cwd = cwd.clone();
+                                                    }
+                                                    if !hostname.is_empty() {
+                                                        rt.hostname = hostname.clone();
+                                                    }
+                                                    if !user.is_empty() {
+                                                        rt.user = user.clone();
+                                                    }
+                                                    rt.os_name = os_name.clone();
+                                                    rt.os_kernel = os_kernel.clone();
+                                                    rt.prompt = prompt.clone();
+                                                    rt.shell_kind = shell_kind;
+                                                    let cur_cwd = rt.cwd.clone();
+                                                    let cur_host = rt.hostname.clone();
+                                                    let cur_user = rt.user.clone();
+                                                    let cur_os = rt.os_name.clone();
+                                                    let cur_kn = rt.os_kernel.clone();
+                                                    let cur_prompt = rt.prompt.clone();
+                                                    if let Some(root) = rt.shell_stack.get_mut(0) {
+                                                        root.shell_kind = shell_kind;
+                                                        root.cwd = cur_cwd;
+                                                        root.hostname = cur_host;
+                                                        root.user = cur_user;
+                                                        root.os_name = cur_os;
+                                                        root.os_kernel = cur_kn;
+                                                        root.prompt = cur_prompt;
+                                                    }
+                                                    rt.ready_info = Some(UnifiedSessionInfo {
                                                         session_id: sid_reader.clone(),
-                                                        active: false,
-                                                        mode: repl.mode.as_str().to_string(),
-                                                        dialect: repl.dialect,
-                                                        prompt: String::new(),
-                                                        launch_command: repl.launch_command,
-                                                        program_key: repl.program_key,
-                                                        banner: String::new(),
-                                                        banner_version: repl.banner_version,
-                                                        outer_exec_id: rt.active_cmd.exec_id.clone(),
-                                                        is_shell_fallback: repl.is_shell_fallback,
-                                                        archived_transcript: None,
+                                                        cwd: rt.cwd.clone(),
+                                                        hostname: rt.hostname.clone(),
+                                                        user: rt.user.clone(),
+                                                        os_name,
+                                                        os_kernel,
+                                                        welcome_banner: banner,
+                                                        shell_kind: shell_kind.as_str().to_string(),
+                                                        is_switch: false,
+                                                        prompt: rt.prompt.clone(),
                                                     });
+                                                    rt.raw_marker_tail.clear();
+                                                    rt.last_marker_scan_row = marker_end_abs + 1;
+                                                    let async_floor = (marker_end_abs + 1).max(rt.vt.abs_cursor_row());
+                                                    rt.idle_async_start_abs_row = async_floor;
+                                                    rt.idle_async_committed_end_row = async_floor;
+                                                    rt.idle_async_burst_id = None;
+                                                    rt.idle_async_last_emitted.clear();
+                                                    state_event = Some(rt.state_snapshot(&sid_reader));
+                                                    sess_reader.notify.notify_all();
                                                 }
-
-                                                let is_user_exit_cmd = matches!(
-                                                    rt.active_cmd.raw_command.trim().to_ascii_lowercase().as_str(),
-                                                    "exit" | "logout"
-                                                );
-                                                let effective_ec = if rt.active_cmd.cancel_requested
-                                                    || exit_code == 130
-                                                    || exit_code == -1073741510
+                                            }
+                                            ProtocolFrame::CommandStart { seq } => {
+                                                if let Some(s) = seq {
+                                                    if s <= rt.shell_stack[frame_idx].last_c_seq {
+                                                        continue;
+                                                    }
+                                                    rt.shell_stack[frame_idx].last_c_seq = s;
+                                                }
+                                                if frame_idx + 1 == rt.shell_stack.len()
+                                                    && rt.active_cmd.phase == ActiveCmdPhase::PendingStart
                                                 {
-                                                    130
-                                                } else if popped_nested && is_user_exit_cmd {
-                                                    0
-                                                } else {
-                                                    exit_code
-                                                };
-                                                let duration_ms = rt.active_cmd.started_at.elapsed().as_millis() as u64;
-                                                let final_cwd = if rt.cwd.is_empty() { None } else { Some(rt.cwd.clone()) };
-                                                let final_hn = if rt.hostname.is_empty() { None } else { Some(rt.hostname.clone()) };
-                                                let final_user = if rt.user.is_empty() { None } else { Some(rt.user.clone()) };
-                                                let final_os = if rt.os_name.is_empty() { None } else { Some(rt.os_name.clone()) };
-                                                let host_key = rt.active_host_key();
-                                                let nesting_depth = rt.shell_stack.len().saturating_sub(1);
-
-                                                rt.active_cmd.completed = Some(UnifiedCommandResult {
-                                                    stdout: clean_stdout,
-                                                    stderr: if effective_ec == 130 {
-                                                        "^C".to_string()
-                                                    } else {
-                                                        String::new()
-                                                    },
-                                                    exit_code: effective_ec,
-                                                    duration_ms,
-                                                    cwd: final_cwd,
-                                                    hostname: final_hn,
-                                                    user: final_user,
-                                                    os_name: final_os,
-                                                    host_key: Some(host_key),
-                                                    nesting_depth,
-                                                    used_interactive_canvas: rt.active_cmd.used_interactive_canvas,
-                                                    prompt: Some(rt.prompt.clone()),
-                                                });
-                                                rt.active_cmd.phase = ActiveCmdPhase::Idle;
-                                                if !sess_reader.is_ssh
-                                                    && rt.shell_kind == ShellKind::PowerShell
-                                                    && (rt.vt.saw_win32_input_mode || rt.active_cmd.cancel_requested)
-                                                {
-                                                    rt.needs_win_console_reset = true;
-                                                    if rt.active_cmd.cancel_requested {
-                                                        rt.needs_win_input_flush = true;
+                                                    rt.active_cmd.phase = ActiveCmdPhase::Running;
+                                                    rt.active_cmd.output_start_abs_row = marker_end_abs + 1;
+                                                    rt.active_cmd.last_output_at = Instant::now();
+                                                    rt.active_cmd.waiting_for_input = false;
+                                                    rt.last_marker_scan_row = marker_end_abs + 1;
+                                                    rt.cmd_raw_since_start.clear();
+                                                    if !split_c_in_chunk {
+                                                        rt.vt.clear_pending_home_draw();
+                                                        rt.active_cmd.cmd_start_vp_row = rt.vt.cursor_row;
+                                                        rt.active_cmd.cmd_start_vp_col = rt.vt.cursor_col;
+                                                    }
+                                                    if !rt.active_cmd.silent_internal {
+                                                        state_event = Some(rt.state_snapshot(&sid_reader));
                                                     }
                                                 }
-                                                rt.vt.saw_win32_input_mode = false;
-                                                // Clear any leftover primary-buffer cells at/below the idle prompt cursor
-                                                // so subsequent `\r` progress bars without `CSI K` never merge with stale text.
-                                                rt.vt.clear_below_cursor();
-                                                rt.vt.clear_pending_home_draw();
-                                                if !was_silent {
-                                                    state_event = Some(rt.state_snapshot(&sid_reader));
-                                                }
-                                                sess_reader.notify.notify_all();
-                                            } else {
-                                                state_event = Some(rt.state_snapshot(&sid_reader));
-                                                sess_reader.notify.notify_all();
                                             }
-                                            let async_floor = (l.end_abs_row + 1).max(rt.vt.abs_cursor_row());
-                                            rt.idle_async_start_abs_row = async_floor;
-                                            rt.idle_async_committed_end_row = async_floor;
-                                            rt.idle_async_burst_id = None;
-                                            rt.idle_async_last_emitted.clear();
+                                            ProtocolFrame::CommandEnd {
+                                                exit_code,
+                                                cwd,
+                                                hostname,
+                                                user,
+                                                seq,
+                                                prompt,
+                                            } => {
+                                                if let Some(s) = seq {
+                                                    if s <= rt.shell_stack[frame_idx].last_d_seq {
+                                                        continue;
+                                                    }
+                                                    rt.shell_stack[frame_idx].last_d_seq = s;
+                                                }
+                                                rt.raw_marker_tail.clear();
+                                                let nonces_snapshot = rt.all_nonces();
+                                                // If an ancestor frame emitted `D`, one or more nested shells exited -> pop stack!
+                                                let popped_nested = frame_idx + 1 < rt.shell_stack.len();
+                                                // If we were in (or pending) NativeCanvas, automatically fold/cancel back to Block Stream
+                                                let was_native_before_d = rt.in_native_canvas;
+                                                rt.pending_native_canvas = None;
+                                                rt.drop_repl_resize_until = None;
+                                                rt.in_conpty_repaint_burst = false;
+                                                rt.cmd_raw_since_start.clear();
+                                                if rt.in_native_canvas {
+                                                    rt.in_native_canvas = false;
+                                                    rt.canvas_epoch = next_canvas_epoch();
+                                                    rt.alt_screen_buf.clear();
+                                                    rt.alt_screen_seq = 0;
+                                                    rt.vt.clear_below_cursor();
+                                                    rt.vt.clear_pending_home_draw();
+                                                    if rt.pending_pty_resize.is_some() {
+                                                        flush_pending_resize = true;
+                                                    }
+                                                    if rt.shell_kind == ShellKind::PowerShell {
+                                                        rt.needs_ps_pre_clear = true;
+                                                    }
+                                                    emit_alt_transitions.push((false, "native", false, false, rt.canvas_epoch, None));
+                                                }
+
+                                                if popped_nested {
+                                                    rt.shell_stack.truncate(frame_idx + 1);
+                                                    rt.shell_kind = rt.shell_stack[frame_idx].shell_kind;
+                                                    rt.os_name = rt.shell_stack[frame_idx].os_name.clone();
+                                                    rt.os_kernel = rt.shell_stack[frame_idx].os_kernel.clone();
+                                                }
+                                                rt.pending_nest_nonce = None;
+
+                                                if !cwd.is_empty() {
+                                                    rt.cwd = cwd.clone();
+                                                } else {
+                                                    rt.cwd = rt.shell_stack[frame_idx].cwd.clone();
+                                                }
+                                                if !hostname.is_empty() {
+                                                    rt.hostname = hostname.clone();
+                                                } else {
+                                                    rt.hostname = rt.shell_stack[frame_idx].hostname.clone();
+                                                }
+                                                if !user.is_empty() {
+                                                    rt.user = user.clone();
+                                                } else {
+                                                    rt.user = rt.shell_stack[frame_idx].user.clone();
+                                                }
+                                                if !prompt.is_empty() {
+                                                    rt.prompt = prompt.clone();
+                                                } else {
+                                                    rt.prompt = rt.shell_stack[frame_idx].prompt.clone();
+                                                }
+                                                let sync_cwd = rt.cwd.clone();
+                                                let sync_host = rt.hostname.clone();
+                                                let sync_user = rt.user.clone();
+                                                let sync_prompt = rt.prompt.clone();
+                                                if let Some(cur_frame) = rt.shell_stack.get_mut(frame_idx) {
+                                                    cur_frame.cwd = sync_cwd;
+                                                    cur_frame.hostname = sync_host;
+                                                    cur_frame.user = sync_user;
+                                                    cur_frame.prompt = sync_prompt;
+                                                }
+                                                rt.last_marker_scan_row = marker_end_abs + 1;
+
+                                                if rt.active_cmd.phase != ActiveCmdPhase::Idle {
+                                                    let was_silent = rt.active_cmd.silent_internal;
+                                                    let base_extract_from = if rt.active_cmd.phase == ActiveCmdPhase::Running {
+                                                        rt.active_cmd.output_start_abs_row
+                                                    } else {
+                                                        // Syntax error / cancelled before `C` fired: extract after sent row
+                                                        rt.active_cmd.sent_abs_row + 1
+                                                    };
+                                                    let cmd_slice: Vec<LogicalLine> =
+                                                        if rt.active_cmd.promoted_fullscreen_tui
+                                                            && was_native_before_d
+                                                        {
+                                                            // Full-screen primary-buffer TUIs (`top`, `watch`, `screen ti@:te@`,
+                                                            // `tmux smcup@`) suppress their full viewport grid while preserving
+                                                            // concise trailing multiplexer detach/exit notices (`[detached ...]`).
+                                                            extract_post_fullscreen_status_tail(
+                                                                &rt.vt,
+                                                                marker_start_abs,
+                                                                &nonces_snapshot,
+                                                            )
+                                                        } else {
+                                                            let extract_from =
+                                                                if rt.active_cmd.promoted_primary_tui {
+                                                                    // Inline/hybrid primary-buffer TUIs (e.g. `claude`, `codex`) may
+                                                                    // print post-exit summary lines below the suppressed frame; clamp
+                                                                    // to `marker_start_abs` so equality never falls back and leaks rows.
+                                                                    base_extract_from
+                                                                        .max(rt.active_cmd.tui_suppress_until_abs_row)
+                                                                        .min(marker_start_abs)
+                                                                } else {
+                                                                    base_extract_from
+                                                                };
+                                                            let all_cmd_lines = rt
+                                                                .vt
+                                                                .extract_logical_lines_since(extract_from);
+                                                            // Smart REPL launcher: the statements already live in their own blocks, so
+                                                            // the launcher block keeps only the banner plus the exit tail (`Bye`).
+                                                            let repl_ranges = rt
+                                                                .repl
+                                                                .as_ref()
+                                                                .map(|r| (r.banner_end_abs_row, r.last_stmt_end_abs_row));
+                                                            all_cmd_lines
+                                                                .into_iter()
+                                                                .filter(|row| row.end_abs_row < marker_start_abs)
+                                                                .filter(|row| match repl_ranges {
+                                                                    Some((banner_end, last_end)) => {
+                                                                        row.end_abs_row < banner_end
+                                                                            || (last_end != usize::MAX
+                                                                                && row.start_abs_row > last_end)
+                                                                    }
+                                                                    None => true,
+                                                                })
+                                                                .collect()
+                                                        };
+                                                    let (clean_stdout, _) =
+                                                        build_clean_output(&cmd_slice, &nonces_snapshot, true);
+                                                    if let Some(repl) = rt.repl.take() {
+                                                        repl_exit_event = Some(UnifiedReplEvent {
+                                                            session_id: sid_reader.clone(),
+                                                            active: false,
+                                                            mode: repl.mode.as_str().to_string(),
+                                                            dialect: repl.dialect,
+                                                            prompt: String::new(),
+                                                            launch_command: repl.launch_command,
+                                                            program_key: repl.program_key,
+                                                            banner: String::new(),
+                                                            banner_version: repl.banner_version,
+                                                            outer_exec_id: rt.active_cmd.exec_id.clone(),
+                                                            is_shell_fallback: repl.is_shell_fallback,
+                                                            archived_transcript: None,
+                                                        });
+                                                    }
+
+                                                    let is_user_exit_cmd = matches!(
+                                                        rt.active_cmd.raw_command.trim().to_ascii_lowercase().as_str(),
+                                                        "exit" | "logout"
+                                                    );
+                                                    let effective_ec = if rt.active_cmd.cancel_requested
+                                                        || exit_code == 130
+                                                        || exit_code == -1073741510
+                                                    {
+                                                        130
+                                                    } else if popped_nested && is_user_exit_cmd {
+                                                        0
+                                                    } else {
+                                                        exit_code
+                                                    };
+                                                    let duration_ms = rt.active_cmd.started_at.elapsed().as_millis() as u64;
+                                                    let final_cwd = if rt.cwd.is_empty() { None } else { Some(rt.cwd.clone()) };
+                                                    let final_hn = if rt.hostname.is_empty() { None } else { Some(rt.hostname.clone()) };
+                                                    let final_user = if rt.user.is_empty() { None } else { Some(rt.user.clone()) };
+                                                    let final_os = if rt.os_name.is_empty() { None } else { Some(rt.os_name.clone()) };
+                                                    let host_key = rt.active_host_key();
+                                                    let nesting_depth = rt.shell_stack.len().saturating_sub(1);
+
+                                                    rt.active_cmd.completed = Some(UnifiedCommandResult {
+                                                        stdout: clean_stdout,
+                                                        stderr: if effective_ec == 130 {
+                                                            "^C".to_string()
+                                                        } else {
+                                                            String::new()
+                                                        },
+                                                        exit_code: effective_ec,
+                                                        duration_ms,
+                                                        cwd: final_cwd,
+                                                        hostname: final_hn,
+                                                        user: final_user,
+                                                        os_name: final_os,
+                                                        host_key: Some(host_key),
+                                                        nesting_depth,
+                                                        used_interactive_canvas: rt.active_cmd.used_interactive_canvas,
+                                                        prompt: Some(rt.prompt.clone()),
+                                                    });
+                                                    rt.active_cmd.phase = ActiveCmdPhase::Idle;
+                                                    if !sess_reader.is_ssh
+                                                        && rt.shell_kind == ShellKind::PowerShell
+                                                        && (rt.vt.saw_win32_input_mode || rt.active_cmd.cancel_requested)
+                                                    {
+                                                        rt.needs_win_console_reset = true;
+                                                        if rt.active_cmd.cancel_requested {
+                                                            rt.needs_win_input_flush = true;
+                                                        }
+                                                    }
+                                                    rt.vt.saw_win32_input_mode = false;
+                                                    // Clear any leftover primary-buffer cells at/below the idle prompt cursor
+                                                    // so subsequent `\r` progress bars without `CSI K` never merge with stale text.
+                                                    rt.vt.clear_below_cursor();
+                                                    rt.vt.clear_pending_home_draw();
+                                                    if !was_silent {
+                                                        state_event = Some(rt.state_snapshot(&sid_reader));
+                                                    }
+                                                    sess_reader.notify.notify_all();
+                                                } else {
+                                                    state_event = Some(rt.state_snapshot(&sid_reader));
+                                                    sess_reader.notify.notify_all();
+                                                }
+                                                let async_floor = (marker_end_abs + 1).max(rt.vt.abs_cursor_row());
+                                                rt.idle_async_start_abs_row = async_floor;
+                                                rt.idle_async_committed_end_row = async_floor;
+                                                rt.idle_async_burst_id = None;
+                                                rt.idle_async_last_emitted.clear();
+                                            }
                                         }
                                     }
                                 }

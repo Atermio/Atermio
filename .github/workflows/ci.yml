@@ -93,13 +93,40 @@ jobs:
             replaykit -> target
             src-tauri -> target
       - name: GATE-04a replaykit crate tests
-        run: cargo test --manifest-path replaykit/Cargo.toml
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --manifest-path replaykit/Cargo.toml 2>&1 | tee /tmp/gate-04a.log || {
+            echo "### GATE-04a replaykit failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 60 /tmp/gate-04a.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
       - name: GATE-03 Rust strict check (deny warnings)
+        shell: bash
         env:
           RUSTFLAGS: -D warnings
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+        run: |
+          set -o pipefail
+          cargo check --manifest-path src-tauri/Cargo.toml 2>&1 | tee /tmp/gate-03.log || {
+            echo "### GATE-03 Rust strict check failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^(error|warning)' -A 4 /tmp/gate-03.log | head -n 80 >> "$GITHUB_STEP_SUMMARY" || tail -n 60 /tmp/gate-03.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
       - name: GATE-04b Rust backend unit & proptest suites
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --manifest-path src-tauri/Cargo.toml --lib 2>&1 | tee /tmp/gate-04b.log || {
+            echo "### GATE-04b Rust backend tests failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 80 /tmp/gate-04b.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
 
   shell-matrix:
     name: Multi-Shell Live Integration Matrix (${{ matrix.os }})

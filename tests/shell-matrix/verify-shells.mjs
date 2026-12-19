@@ -118,7 +118,7 @@ function verifyProductionSourceParity() {
 // ---------------------------------------------------------------------------
 
 function buildPosixHookScript(nonce, includeZsh = true) {
-  const rc = `rm -f /tmp/.ait_r_${nonce} 2>/dev/null\nstty erase '^?' echoe echoke 2>/dev/null\n`;
+  const rc = `rm -f /tmp/.ait_r_${nonce}\nstty erase '^?' echoe echoke 2>/dev/null\n`;
   const zshBranch = includeZsh
     ? `elif [ -n "\${ZSH_VERSION:-}" ];then
 _ak=zsh;_ap="$PROMPT"
@@ -137,7 +137,7 @@ eval 'preexec_functions=(__ait_c \${preexec_functions:#__ait_c});precmd_function
   const promptEval = includeZsh
     ? `if [ "$_ak" = zsh ];then [ "$PROMPT" ]&&{ _ap=$PROMPT;PROMPT=;};RPROMPT=;_at=$_ap;eval '_at=\${(%)_ap}' 2>/dev/null
 else [ "$PS1" ]&&{ case "\${PS1% }" in *'#'|*'$'|*'>'|*'%'|*':'|*']') _ap=$PS1;;*) _ap="$PS1$_ap";;esac;PS1=;};_at=$_ap;[ $_ax = 1 ]&&eval '_at=\${_ap@P}' 2>/dev/null;[ $_ak = sh ]&&case $_ap in *'"'*|*'\\');;*) eval "_at=\\"$_ap\\"" 2>/dev/null;;esac;fi`
-    : `[ "$PS1" ]&&{ _ap=$PS1;PS1=;};_at=$_ap;[ $_ax = 1 ]&&eval '_at=\${_ap@P}' 2>/dev/null;[ $_ak = sh ]&&case $_ap in *'"'*|*'\\');;*) eval "_at=\\"$_ap\\"" 2>/dev/null;;esac`;
+    : `[ "$PS1" ]&&_ap=$PS1&&PS1=;_at=$_ap;[ $_ax = 1 ]&&eval '_at=\${_ap@P}' 2>/dev/null;[ $_ak = sh ]&&case $_ap in *'"'*|*'\\');;*) eval "_at=\\"$_ap\\"" 2>/dev/null;;esac`;
 
   return `${rc}_ab=0;_as=0;_ad=0;_ax=0;__ait_c_next=1;_ak=sh;_ap=$PS1
 _a6(){ printf %s "$1"|base64|tr -d '\\r\\n';}
@@ -146,21 +146,18 @@ __ait_c(){ _as=$((_as+1));printf '\\n__AITM_${nonce}_C_%d__\\n' $_as;}
 __ait_emit_d(){
 _ae=$?;_ai=0;${bashPcRun}_ac=$(_a6 "$PWD")
 ${promptEval}
-_am=$(_a6 "$_at")
-if [ $_ab = 0 ];then _ab=1
-printf '\\n__AITM_${nonce}_READY_%s__\\n' "$_ac|$_ah|$(_a6 "$( (. /etc/os-release 2>/dev/null&&echo "\${PRETTY_NAME:-$NAME}")||uname -s)")|$(_a6 "$(uname -r)")|$_ak|$_am"
-return;fi
-[ $_as -le $_ad ]&&_as=$((_ad+1))
-_ad=$_as;__ait_c_next=$((_ad+1))
-printf '\\n__AITM_${nonce}_D_%s__\\n' "$_ae|$_ac|$_ah|$_ad|$_am"
+_am=;[ "$_at" != "$_apl" ]&&{ _apl=$_at;_am=$(_a6 "$_at");}
+if [ $_ab = 0 ];then _ab=1;_af="READY_$_ac|$_ah|$(_a6 "$( (. /etc/os-release&&echo "\${PRETTY_NAME:-$NAME}")2>/dev/null||uname)")|$(_a6 "$(uname -r)")|$_ak|$_am"
+else [ $_as -le $_ad ]&&_as=$((_ad+1));_ad=$_as;__ait_c_next=$((_ad+1));_af="D_$_ae|$_ac|||$_ad|$_am";fi
+printf '\\033\\\\\\033[?7h\\033(B\\017\\n__AITM_${nonce}_%s__\\n' "$_af"
 }
 if [ "\${BASH_VERSION:-}" ];then
 _ak=bash
 HISTCONTROL=\${HISTCONTROL:+$HISTCONTROL:}ignorespace
-${bashPcSave}PS1=;PS2=;PROMPT_COMMAND=__ait_emit_d
+${bashPcSave}unset PROMPT_COMMAND;PS1=;PS2=;PROMPT_COMMAND=__ait_emit_d
 case $BASH_VERSION in
-[5-9].*|[1-9]?.*|4.[4-9].*) _ax=1;shopt -s promptvars 2>/dev/null;PS0='\\n__AITM_${nonce}_C_\${__ait_c_next}__\\n';;
-*) set +T 2>/dev/null;_ai=0;trap 'case $BASH_COMMAND in __ait_*);;*) [ $_ai = 0 ]&&{ _ai=1;__ait_c;};;esac' DEBUG;;
+[5-9].*|[1-9]?.*|4.[4-9].*) _ax=1;shopt -s promptvars;PS0='\\n__AITM_${nonce}_C_\${__ait_c_next}__\\n';;
+*) set +T;_ai=0;trap 'case $BASH_COMMAND in __ait_*);;*) [ $_ai = 0 ]&&_ai=1&&__ait_c;;esac' DEBUG;;
 esac
 ${zshBranch}else
 PS1=;PS2=;__ait_emit_d

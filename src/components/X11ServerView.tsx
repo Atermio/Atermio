@@ -120,6 +120,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [hasReceivedFrame, setHasReceivedFrame] = useState(false);
+  const [layerCount, setLayerCount] = useState(0);
 
   const lastMoveSentRef = useRef<number>(0);
   const lastRequestedSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -205,6 +206,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
       const st = await invoke<X11ServerStatus>('stop_x11_server');
       setStatus(st);
       setHasReceivedFrame(false);
+      setLayerCount(0);
       onUpdateSessionStatus?.('disconnected');
     } catch (err: unknown) {
       setErrorMsg(String(err));
@@ -388,6 +390,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
       if (!payload) return;
       const layers = Array.isArray(payload.layers) ? payload.layers : [];
       latestFrame = { width: payload.width, height: payload.height, layers };
+      setLayerCount((prev) => (prev === layers.length ? prev : layers.length));
 
       const liveIds = new Set<number>();
       for (const layer of layers) {
@@ -497,6 +500,13 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
     const { x, y } = mapCanvasCoordinates(e);
     const button = kind === 'move' ? 0 : mapMouseButton(e.button);
     invoke('x11_pointer_event', { x, y, button, kind }).catch(ignoreNonFatal('X11ServerView'));
+  };
+
+  const handleCanvasMouseLeave = () => {
+    if (!status?.running || status.mode !== 'embedded') return;
+    invoke('x11_pointer_event', { x: -1, y: -1, button: 0, kind: 'move' }).catch(
+      ignoreNonFatal('X11ServerView')
+    );
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -619,18 +629,23 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
 
   const isRunning = Boolean(status?.running);
   const windows = status?.windows || [];
+  const isEmbeddedMode = (status?.mode || selectedMode) === 'embedded';
+  const canInteractEmbedded = isRunning && status?.mode === 'embedded';
+  const compactToolbar = isSplitMode || (viewportSize.w > 0 && viewportSize.w < 860);
+  const ultraCompactToolbar = viewportSize.w > 0 && viewportSize.w < 540;
+  const hideDisplayPill = viewportSize.w > 0 && viewportSize.w < 380;
 
   return (
     <div
       onContextMenu={(e) => e.preventDefault()}
-      className="w-full h-full flex flex-col bg-[#0c1220] text-slate-200 overflow-hidden select-none"
+      className="w-full h-full min-h-0 min-w-0 flex flex-col bg-[#0c1220] text-slate-200 overflow-hidden select-none"
     >
       {/* Control Toolbar */}
       <div className="h-9 px-2.5 border-b border-slate-800/90 bg-slate-950/80 flex items-center justify-between gap-2 text-xs shrink-0 overflow-hidden">
         <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
           <span
             className={`inline-flex items-center justify-center gap-1.5 h-6 ${
-              isSplitMode ? 'w-6 px-0' : 'px-2'
+              compactToolbar ? 'w-6 px-0' : 'px-2'
             } rounded border text-[11px] leading-none font-medium shrink-0 whitespace-nowrap ${
               isRunning
                 ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
@@ -643,7 +658,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
                 isRunning ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
               }`}
             />
-            {!isSplitMode && <span>{isRunning ? t('x11_status_running') : t('x11_status_stopped')}</span>}
+            {!compactToolbar && <span>{isRunning ? t('x11_status_running') : t('x11_status_stopped')}</span>}
           </span>
 
           {/* Mode Selector */}
@@ -657,7 +672,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
               }
             }}
             className={`h-6 px-2 rounded bg-slate-900 border border-slate-700/80 text-[11px] leading-none text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer min-w-0 ${
-              isSplitMode ? 'max-w-[120px]' : 'max-w-[260px]'
+              ultraCompactToolbar ? 'max-w-[96px]' : compactToolbar ? 'max-w-[140px]' : 'max-w-[260px]'
             } truncate`}
           >
             <option value="embedded">{t('x11_mode_embedded')}</option>
@@ -665,28 +680,30 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
           </select>
 
           {/* Active DISPLAY Copy Pill */}
-          <button
-            type="button"
-            onClick={handleCopyDisplay}
-            className="inline-flex items-center gap-1 h-6 px-2 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] leading-none font-mono text-cyan-300 transition-colors cursor-pointer min-w-0 truncate"
-            title={`${t('copy')}: export DISPLAY=${status?.display_env || '127.0.0.1:0.0'}`}
-          >
-            {!isSplitMode && <span className="text-slate-400 shrink-0">{t('x11_display_label')}:</span>}
-            <span className="truncate">{status?.display_env || '127.0.0.1:0.0'}</span>
-            {copiedDisplay ? (
-              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            ) : (
-              <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            )}
-          </button>
+          {!hideDisplayPill && (
+            <button
+              type="button"
+              onClick={handleCopyDisplay}
+              className="inline-flex items-center gap-1 h-6 px-2 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] leading-none font-mono text-cyan-300 transition-colors cursor-pointer min-w-0 truncate"
+              title={`${t('copy')}: export DISPLAY=${status?.display_env || '127.0.0.1:0.0'}`}
+            >
+              {!compactToolbar && <span className="text-slate-400 shrink-0">{t('x11_display_label')}:</span>}
+              <span className="truncate">{status?.display_env || '127.0.0.1:0.0'}</span>
+              {copiedDisplay ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              ) : (
+                <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              )}
+            </button>
+          )}
 
-          {!isSplitMode && (
+          {!compactToolbar && (
             <span className="inline-flex items-center gap-1 h-6 px-2 rounded bg-slate-900/90 border border-slate-800 text-[11px] leading-none text-slate-400 font-mono shrink-0 whitespace-nowrap">
               {t('x11_clients_label')}: <strong className="text-slate-200">{status?.connected_clients ?? 0}</strong>
             </span>
           )}
 
-          {savedToast && (
+          {savedToast && !ultraCompactToolbar && (
             <span
               className="inline-flex items-center h-6 px-2 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] leading-none truncate max-w-[180px]"
               title={savedToast}
@@ -698,14 +715,15 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
 
         {/* Right Actions */}
         <div className="flex items-center gap-1 shrink-0">
-          {status?.mode === 'embedded' && isRunning && (
+          {isEmbeddedMode && (
             <>
               <button
                 type="button"
+                disabled={!canInteractEmbedded}
                 onClick={() => setScaleMode((m) => (m === 'fit' ? 'actual' : 'fit'))}
                 className={`inline-flex items-center justify-center gap-1.5 h-6 ${
-                  isSplitMode ? 'w-6 px-0' : 'px-2'
-                } rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] leading-none text-slate-300 transition-colors cursor-pointer whitespace-nowrap shrink-0`}
+                  compactToolbar ? 'w-6 px-0' : 'px-2'
+                } rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] leading-none text-slate-300 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0`}
                 title={scaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}
               >
                 {scaleMode === 'fit' ? (
@@ -713,31 +731,33 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
                 ) : (
                   <Minimize2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                 )}
-                {!isSplitMode && <span>{scaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}</span>}
+                {!compactToolbar && <span>{scaleMode === 'fit' ? t('vnc_scale_fit') : t('vnc_scale_actual')}</span>}
               </button>
 
               <button
                 type="button"
+                disabled={!canInteractEmbedded}
                 onClick={handleSaveScreenshot}
                 className={`inline-flex items-center justify-center gap-1.5 h-6 ${
-                  isSplitMode ? 'w-6 px-0' : 'px-2'
-                } rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] leading-none text-slate-300 transition-colors cursor-pointer whitespace-nowrap shrink-0`}
+                  compactToolbar ? 'w-6 px-0' : 'px-2'
+                } rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] leading-none text-slate-300 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0`}
                 title={t('x11_screenshot_btn')}
               >
                 <Camera className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                {!isSplitMode && <span>{t('x11_screenshot_btn')}</span>}
+                {!compactToolbar && <span>{t('x11_screenshot_btn')}</span>}
               </button>
 
               <button
                 type="button"
+                disabled={!canInteractEmbedded}
                 onClick={handleAskAiWithScreen}
                 className={`inline-flex items-center justify-center gap-1.5 h-6 ${
-                  isSplitMode ? 'w-6 px-0' : 'px-2.5'
-                } rounded bg-gradient-to-r from-indigo-600/80 to-sky-600/80 hover:from-indigo-500 hover:to-sky-500 border border-indigo-400/40 text-white text-[11px] leading-none font-medium shadow-xs transition-colors cursor-pointer whitespace-nowrap shrink-0`}
+                  compactToolbar ? 'w-6 px-0' : 'px-2.5'
+                } rounded bg-gradient-to-r from-indigo-600/80 to-sky-600/80 hover:from-indigo-500 hover:to-sky-500 border border-indigo-400/40 text-white text-[11px] leading-none font-medium shadow-xs transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0`}
                 title={t('vnc_ask_ai_screen_tip')}
               >
                 <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                {!isSplitMode && <span>{t('vnc_ask_ai_screen')}</span>}
+                {!compactToolbar && <span>{t('vnc_ask_ai_screen')}</span>}
               </button>
             </>
           )}
@@ -759,24 +779,24 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
               type="button"
               onClick={handleStopServer}
               className={`inline-flex items-center justify-center gap-1.5 h-6 ${
-                isSplitMode ? 'w-6 px-0' : 'px-2.5'
+                compactToolbar ? 'w-6 px-0' : 'px-2.5'
               } rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-[11px] leading-none font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0`}
               title={t('x11_stop_btn')}
             >
               <Square className="w-3.5 h-3.5 fill-current shrink-0" />
-              {!isSplitMode && <span>{t('x11_stop_btn')}</span>}
+              {!compactToolbar && <span>{t('x11_stop_btn')}</span>}
             </button>
           ) : (
             <button
               type="button"
               onClick={() => handleStartServer()}
               className={`inline-flex items-center justify-center gap-1.5 h-6 ${
-                isSplitMode ? 'w-6 px-0' : 'px-2.5'
+                compactToolbar ? 'w-6 px-0' : 'px-2.5'
               } rounded bg-emerald-600 hover:bg-emerald-500 border border-emerald-500/40 text-white text-[11px] leading-none font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0`}
               title={t('x11_start_btn')}
             >
               <Play className="w-3.5 h-3.5 fill-current shrink-0" />
-              {!isSplitMode && <span>{t('x11_start_btn')}</span>}
+              {!compactToolbar && <span>{t('x11_start_btn')}</span>}
             </button>
           )}
         </div>
@@ -802,7 +822,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
         onContextMenu={(e) => e.preventDefault()}
-        className={`flex-1 min-h-0 relative flex items-center justify-center bg-[#070b14] outline-none ${
+        className={`flex-1 min-h-0 min-w-0 relative flex items-center justify-center bg-[#070b14] outline-none ${
           scaleMode === 'fit' ? 'overflow-hidden' : 'overflow-auto p-2'
         }`}
       >
@@ -844,6 +864,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
                   onMouseDown={(e) => handlePointerEvent(e, 'down')}
                   onMouseMove={(e) => handlePointerEvent(e, 'move')}
                   onMouseUp={(e) => handlePointerEvent(e, 'up')}
+                  onMouseLeave={handleCanvasMouseLeave}
                   className={`bg-[#0c1220] ${
                     scaleMode === 'fit' ? 'block' : 'rounded-lg border border-slate-800/90 shadow-2xl'
                   } ${
@@ -853,8 +874,8 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
               );
             })()}
 
-            {/* Helpful Quick-Start Overlay when 0 X11 Windows are Mapped */}
-            {isRunning && windows.length === 0 && (
+            {/* Helpful Quick-Start Overlay when 0 X11 Windows or Floating Override-Redirect Layers are Mapped */}
+            {isRunning && windows.length === 0 && layerCount === 0 && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
                 <div className="max-w-md rounded-2xl border border-slate-800/90 bg-slate-950/88 backdrop-blur-md p-5 text-left space-y-2.5 shadow-2xl">
                   <div className="flex items-center gap-2.5">

@@ -6,6 +6,7 @@ import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 import { Copy, Check, ChevronDown, ChevronRight } from 'lucide-react';
 import { reportNonFatalError } from '../utils/errorHandling';
+import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
 
 interface XtermBlockProps {
   prompt?: string;
@@ -110,7 +111,7 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
       convertEol: true,
       allowTransparency: false,
       scrollback: 5000,
-      fontFamily: 'Cascadia Code, Consolas, Fira Code, monospace',
+      fontFamily: TERMINAL_FONT_FAMILY,
       fontSize: 12,
       lineHeight: 1.25,
       drawBoldTextInBrightColors: true,

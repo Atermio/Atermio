@@ -10,21 +10,22 @@ import type { CellTone, StructuredCardKind, StructuredRow } from './types';
  */
 export function parseHumanSizeToBytes(raw: string): number | null {
   const cleaned = raw.trim().replace(/,/g, '');
-  const m = cleaned.match(/^(\d+(?:\.\d+)?)\s*([kmgtpe]?i?b?)?$/i);
+  const m = cleaned.match(/^(\d+(?:\.\d+)?)\s*(?:([kmgtpe]i?b?|bi?))?$/i);
   if (!m) return null;
   const val = parseFloat(m[1]);
   if (Number.isNaN(val)) return null;
   const unit = (m[2] || '').toLowerCase();
-  if (!unit || unit === 'b') return val;
+  if (!unit || unit === 'b' || unit === 'bi') return val;
   if (unit.startsWith('k')) return val * 1024;
   if (unit.startsWith('m')) return val * 1024 ** 2;
   if (unit.startsWith('g')) return val * 1024 ** 3;
   if (unit.startsWith('t')) return val * 1024 ** 4;
   if (unit.startsWith('p')) return val * 1024 ** 5;
+  if (unit.startsWith('e')) return val * 1024 ** 6;
   return val;
 }
 
-const HUMAN_SIZE_WITH_UNIT_RE = /^(\d+(?:\.\d+)?)\s*([kmgtpe]i?b?|b)$/i;
+const HUMAN_SIZE_WITH_UNIT_RE = /^(\d+(?:\.\d+)?)\s*(?:[kmgtpe]i?b?|bi?)$/i;
 
 /**
  * Extracts a numeric byte size when a cell holds a human-readable size (e.g. `1.1GB`, `419MB`,

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AiSuggestion, ApprovalMode } from '../types';
-import { Bot, Check, Copy, Edit3, X, RotateCw, AlertTriangle, ShieldAlert, Wrench, Sparkles, BookOpen } from 'lucide-react';
+import { Bot, Check, Copy, Edit3, X, RotateCw, AlertTriangle, ShieldAlert, Wrench, Sparkles, BookOpen, Settings } from 'lucide-react';
 import { useI18n, type I18nKey } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { highlightShellCommand } from '../utils/codeHighlighter';
@@ -18,6 +18,7 @@ export interface AiApprovalBlockProps {
   onFillIn?: (command: string) => void;
   onCancel?: () => void;
   onReExecute?: (command: string) => void;
+  onOpenSettings?: () => void;
 }
 
 export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
@@ -30,6 +31,7 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
   onFillIn,
   onCancel,
   onReExecute,
+  onOpenSettings,
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
@@ -72,6 +74,81 @@ export const AiApprovalBlock: React.FC<AiApprovalBlockProps> = ({
       onReExecute(suggestion.command);
     }
   };
+
+  const hasCommand = Boolean(suggestion.command && suggestion.command.trim().length > 0);
+
+  if (!hasCommand) {
+    return (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`w-full my-2 border rounded-lg shadow-md overflow-hidden text-xs select-text pointer-events-auto transition-all ${
+          theme.isLight
+            ? 'bg-amber-50/70 border-amber-200 text-slate-800'
+            : 'bg-[#121927] border-amber-500/40 text-slate-100 shadow-xl'
+        }`}
+      >
+        <div
+          className={`flex items-center justify-between px-3 py-2 border-b select-none ${
+            theme.isLight
+              ? 'bg-amber-100/70 border-amber-200 text-amber-900'
+              : 'bg-amber-950/35 border-amber-500/25 text-amber-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0" />
+            <span className="font-semibold">{t('ai_notice_title')}</span>
+          </div>
+          {status === 'rejected' && (
+            <span className="flex items-center gap-1 text-[11px] font-semibold text-slate-400 bg-slate-800 border border-slate-700 px-2 py-0.5 rounded">
+              <X className="w-3 h-3" />
+              {t('close')}
+            </span>
+          )}
+        </div>
+        <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div
+            className={`text-xs leading-relaxed select-text min-w-0 ${
+              theme.isLight ? 'text-amber-950' : 'text-amber-200/95'
+            }`}
+          >
+            {suggestion.explanation || t('no_command_generated')}
+          </div>
+          <div className="flex items-center gap-2 flex-shrink-0 select-none">
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenSettings();
+                }}
+                className="flex items-center gap-1.5 px-3 py-1 bg-indigo-600 hover:bg-indigo-500 text-white font-medium rounded shadow transition-all cursor-pointer text-xs whitespace-nowrap"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>{t('config_api_key')}</span>
+              </button>
+            )}
+            {status === 'pending' && onCancel && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCancel();
+                }}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded border transition-all cursor-pointer text-xs whitespace-nowrap ${
+                  theme.isLight
+                    ? 'bg-white hover:bg-slate-100 text-slate-600 border-slate-300'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                }`}
+              >
+                <X className="w-3 h-3" />
+                <span>{t('close')}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

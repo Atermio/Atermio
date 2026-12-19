@@ -12,6 +12,7 @@ import { Upload, Download, X, Sparkles, Send, Play, CornerDownLeft, Loader2 } fr
 import { AiConfig, AiSuggestion, RemoteSessionPayload } from '../types';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
+import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 import { TerminalSearchBar } from './TerminalSearchBar';
 import { useXtermSearch } from '../hooks/useXtermSearch';
@@ -244,7 +245,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     const activeTerminalTheme = getActiveTheme().terminal;
 
     const term = new Terminal({
-      fontFamily: '"JetBrainsMonoNL NFM", "JetBrainsMonoNL NFM Regular", "JetBrainsMonoNL Nerd Font Mono", "JetBrainsMonoNL Nerd Font", "JetBrainsMono NFM", "JetBrainsMono Nerd Font", "CaskaydiaCove Nerd Font", "Cascadia Code NF", "Cascadia Mono NF", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "JetBrains Mono", Consolas, "Segoe UI Emoji", "Segoe UI Symbol", monospace',
+      fontFamily: TERMINAL_FONT_FAMILY,
       fontSize: 12,
       lineHeight: 1.4,
       cursorBlink: true,

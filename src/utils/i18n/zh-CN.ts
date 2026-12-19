@@ -871,6 +871,7 @@ export const zhCN = {
   cancel_exec: '取消',
   ai_thinking_cmd: 'AI 正在深度思考中，生成精准执行命令...',
   no_command_generated: '未生成可执行命令',
+  ai_notice_title: 'AI 配置提示',
   config_api_key: '去配置 API Key',
   run_cmd_view_output: '执行命令查看结果',
   risk_critical: '高危',

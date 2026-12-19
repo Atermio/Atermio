@@ -316,9 +316,9 @@ impl AiEngine {
             _ if is_local_ollama => "ollama".to_string(),
             _ => {
                 let explanation = if is_en {
-                    "No AI API Key configured. Please configure your API Key in Settings (supports DeepSeek, Alibaba Qwen, OpenAI, etc.) or enable local offline Ollama."
+                    "No AI API Key configured. Open Settings → System Settings → Model Provider in the top menu bar (or click the model indicator in the bottom-right status bar) to configure your API Key (DeepSeek, Alibaba Qwen, OpenAI, etc.) or enable local offline Ollama."
                 } else {
-                    "未检测到配置的 AI 模型 API Key。请在左下角【系统与大模型设置】中配置你的 API Key (支持 DeepSeek, 阿里云通义千问, OpenAI 等) 或启用本地离线 Ollama。"
+                    "未检测到配置的 AI 模型 API Key。请点击顶部菜单栏【设置 → 系统设置 → 大模型接入】（或右下角状态栏模型入口）配置你的 API Key（支持 DeepSeek、阿里云通义千问、OpenAI 等）或启用本地离线 Ollama。"
                 };
                 return Ok(AiSuggestion {
                     prompt: clean_prompt.to_string(),
@@ -1432,9 +1432,9 @@ Important guidelines:
             _ if is_local_ollama => "ollama".to_string(),
             _ => {
                 let msg = if is_en {
-                    "No AI API Key configured yet. Open **Settings → AI Engine** in the bottom-left corner to configure your API Key (DeepSeek, Qwen, OpenAI, etc.) or point Base URL to a local Ollama endpoint."
+                    "No AI API Key configured yet. Open **Settings → System Settings → Model Provider** in the top menu bar (or click the model indicator in the bottom-right status bar) to configure your API Key (DeepSeek, Qwen, OpenAI, etc.) or point Base URL to a local Ollama endpoint."
                 } else {
-                    "尚未检测到 AI 模型 API Key。请点击左下角 **【系统与大模型设置 → AI 引擎】** 配置 API Key（支持 DeepSeek、通义千问、OpenAI 等），或连接本地离线 Ollama 服务。"
+                    "尚未检测到 AI 模型 API Key。请点击顶部菜单栏 **【设置 → 系统设置 → 大模型接入】**（或右下角状态栏模型入口）配置 API Key（支持 DeepSeek、通义千问、OpenAI 等），或连接本地离线 Ollama 服务。"
                 };
                 return Ok(AiChatResponse {
                     reply: msg.to_string(),

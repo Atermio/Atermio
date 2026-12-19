@@ -11,11 +11,23 @@ export function parseDfOutput(lines: string[]): StructuredOutputData | null {
 
   const headerLine = lines[headerIdx].trim();
   const hasType = /\bType\b/i.test(headerLine);
-  const headers = hasType
-    ? ['Filesystem', 'Type', 'Size', 'Used', 'Avail', 'Use%', 'Mounted on']
-    : ['Filesystem', 'Size', 'Used', 'Avail', 'Use%', 'Mounted on'];
+  const hasInodes = /\biused\b/i.test(headerLine) && /%iused/i.test(headerLine);
+  const pctHeader = /\bCapacity\b/i.test(headerLine) ? 'Capacity' : 'Use%';
+  const headers = hasInodes
+    ? hasType
+      ? ['Filesystem', 'Type', 'Size', 'Used', 'Avail', pctHeader, 'iused', 'ifree', '%iused', 'Mounted on']
+      : ['Filesystem', 'Size', 'Used', 'Avail', pctHeader, 'iused', 'ifree', '%iused', 'Mounted on']
+    : hasType
+    ? ['Filesystem', 'Type', 'Size', 'Used', 'Avail', pctHeader, 'Mounted on']
+    : ['Filesystem', 'Size', 'Used', 'Avail', pctHeader, 'Mounted on'];
   const minCols = headers.length;
   const pctCol = hasType ? 5 : 4;
+  // Number of columns strictly following the capacity/use% token before Mounted on (plus 1 for Mounted on itself)
+  const afterPctCols = hasInodes ? 4 : 1;
+
+  const isPctOrDash = (tok: string): boolean => /^(?:\d+(?:\.\d+)?%|-)$/.test(tok);
+  const isSizeOrNum = (tok: string): boolean =>
+    /^(?:\d+(?:\.\d+)?(?:[kmgtpe]i?b?|bi?)?|-)$/i.test(tok);
 
   const rows: StructuredRow[] = [];
   let alertCount = 0;
@@ -34,9 +46,61 @@ export function parseDfOutput(lines: string[]): StructuredOutputData | null {
       }
     }
     if (parts.length < minCols) continue;
-    // Preserve spaces in mount point by joining remaining tokens
-    const fixed = parts.slice(0, minCols - 1);
-    fixed.push(parts.slice(minCols - 1).join(' '));
+
+    // Anchor on the numeric Size/Used/Avail/Pct (and optional iused/ifree/%iused) tuple so
+    // filesystems with spaces (e.g. macOS `map auto_home`, SMB shares) AND mount points with
+    // spaces (e.g. `/Volumes/My External Drive`) are both preserved accurately.
+    let anchorPctIdx = -1;
+    let fallbackPctIdx = -1;
+    const minAnchorIdx = hasType ? 5 : 4;
+    const maxAnchorIdx = parts.length - 1 - afterPctCols;
+    for (let idx = minAnchorIdx; idx <= maxAnchorIdx; idx++) {
+      if (
+        !isPctOrDash(parts[idx]) ||
+        !isSizeOrNum(parts[idx - 1]) ||
+        !isSizeOrNum(parts[idx - 2]) ||
+        !isSizeOrNum(parts[idx - 3])
+      ) {
+        continue;
+      }
+      if (
+        hasInodes &&
+        (!isSizeOrNum(parts[idx + 1]) ||
+          !isSizeOrNum(parts[idx + 2]) ||
+          !isPctOrDash(parts[idx + 3]))
+      ) {
+        continue;
+      }
+      if (fallbackPctIdx < 0) fallbackPctIdx = idx;
+      if (parts[idx + afterPctCols]?.startsWith('/')) {
+        anchorPctIdx = idx;
+        break;
+      }
+    }
+    if (anchorPctIdx < 0) anchorPctIdx = fallbackPctIdx;
+
+    let fixed: string[];
+    if (anchorPctIdx >= minAnchorIdx) {
+      const leftStop = hasType ? anchorPctIdx - 4 : anchorPctIdx - 3;
+      const fsName = parts.slice(0, leftStop).join(' ');
+      const mountPoint = parts.slice(anchorPctIdx + afterPctCols).join(' ');
+      fixed = [fsName];
+      if (hasType) fixed.push(parts[anchorPctIdx - 4]);
+      fixed.push(
+        parts[anchorPctIdx - 3],
+        parts[anchorPctIdx - 2],
+        parts[anchorPctIdx - 1],
+        parts[anchorPctIdx]
+      );
+      if (hasInodes) {
+        fixed.push(parts[anchorPctIdx + 1], parts[anchorPctIdx + 2], parts[anchorPctIdx + 3]);
+      }
+      fixed.push(mountPoint);
+    } else {
+      // Fallback: classic positional split preserving spaces in mount point
+      fixed = parts.slice(0, minCols - 1);
+      fixed.push(parts.slice(minCols - 1).join(' '));
+    }
 
     const pctMatch = fixed[pctCol].match(/^(\d+(?:\.\d+)?)%$/);
     const pct = pctMatch ? Math.min(100, Math.max(0, parseFloat(pctMatch[1]))) : undefined;

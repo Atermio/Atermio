@@ -869,6 +869,7 @@ export const enUS: Record<I18nKey, string> = {
   cancel_exec: 'Cancel',
   ai_thinking_cmd: 'AI is thinking deeply to generate precise command...',
   no_command_generated: 'No executable command generated',
+  ai_notice_title: 'AI Setup Notice',
   config_api_key: 'Configure API Key',
   run_cmd_view_output: 'Run command to view results',
   risk_critical: 'Critical',

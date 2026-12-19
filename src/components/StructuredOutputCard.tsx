@@ -366,7 +366,7 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
     return (
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`my-1.5 w-fit min-w-[min(100%,620px)] max-w-full rounded-xl border overflow-hidden shadow-sm font-sans cursor-default ${
+        className={`my-1.5 w-full max-w-full rounded-xl border overflow-hidden shadow-sm font-sans cursor-default ${
           isLight
             ? 'bg-white border-slate-200 text-slate-800'
             : 'bg-[#0b1120] border-slate-800/90 text-slate-200'
@@ -686,7 +686,7 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
                 ))}
                 {hasAnyRowActions && (
                   <th
-                    className={`sticky top-0 z-10 px-2.5 py-1.5 font-semibold whitespace-nowrap text-right border-b ${
+                    className={`sticky top-0 right-0 z-20 px-2.5 py-1.5 font-semibold whitespace-nowrap text-right border-b border-l ${
                       isLight
                         ? 'bg-slate-100 border-slate-200 text-slate-600'
                         : 'bg-[#0f172a] border-slate-800 text-slate-400'
@@ -736,14 +736,14 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
                 return (
                 <tr
                   key={rIdx}
-                  className={`transition-colors ${
+                  className={`group/row transition-colors ${
                     isLight ? 'hover:bg-indigo-50/50' : 'hover:bg-slate-800/40'
                   }`}
                 >
                   {row.cells.map((cell, cIdx) => {
                     const isUsageBar =
                       row.usagePercent !== undefined &&
-                      ((data.kind === 'df' && data.headers[cIdx] === 'Use%') ||
+                      ((data.kind === 'df' && /^(?:Use%|Capacity)$/i.test(data.headers[cIdx] || '')) ||
                         (data.kind === 'lsblk' && /^FSUSE%$/i.test(data.headers[cIdx] || '')) ||
                         (data.kind === 'docker_stats' && /^MEM\s*%$/i.test(data.headers[cIdx] || '')) ||
                         (data.kind === 'kube_top' && /^MEMORY%$/i.test(data.headers[cIdx] || '')));
@@ -768,10 +768,10 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
                           data.kind === 'switch_vlan' ? 'align-top' : ''
                         } ${
                           isVlanPortsCol
-                            ? 'whitespace-normal break-words min-w-[200px] max-w-[540px]'
+                            ? 'whitespace-normal break-words min-w-[200px]'
                             : isTreeNameCol
-                            ? 'whitespace-pre max-w-[280px] truncate'
-                            : 'whitespace-nowrap max-w-[280px] truncate'
+                            ? 'whitespace-pre'
+                            : 'whitespace-nowrap'
                         }`}
                         title={canCopyCell ? `${cell}\n(${t('structured_card_cell_copy_tip')})` : cell}
                       >
@@ -823,8 +823,8 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
                             <span className="leading-relaxed">{cell}</span>
                           </div>
                         ) : (
-                          <span className="inline-flex items-center gap-1 max-w-full">
-                            <span className="truncate">{cell}</span>
+                          <span className="inline-flex items-center gap-1">
+                            <span>{cell}</span>
                             {canCopyCell && (
                               <button
                                 type="button"
@@ -857,8 +857,12 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
                   })}
                   {hasAnyRowActions && (
                     <td
-                      className={`px-2.5 py-1 whitespace-nowrap text-right ${rowBorderClass} ${
+                      className={`sticky right-0 z-10 px-2.5 py-1 whitespace-nowrap text-right border-l transition-colors ${rowBorderClass} ${
                         data.kind === 'switch_vlan' ? 'align-top' : ''
+                      } ${
+                        isLight
+                          ? 'bg-white group-hover/row:bg-indigo-50 border-l-slate-200/80'
+                          : 'bg-[#0b1120] group-hover/row:bg-[#131d33] border-l-slate-800/80'
                       }`}
                     >
                       <div className="inline-flex items-center justify-end gap-1">

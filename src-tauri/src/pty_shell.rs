@@ -663,7 +663,7 @@ impl UnifiedPtyManager {
                 .cloned()
                 .ok_or_else(|| format!("Unified PTY session {} not found", session_id))?
         };
-        let (is_local_win_fg, attempt_num, elapsed_since_first) = {
+        let (is_local_win_fg, can_unix_sigquit_escalate, attempt_num, elapsed_since_first) = {
             let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let running = rt.active_cmd.phase != ActiveCmdPhase::Idle;
             let mut attempts = 0u32;
@@ -675,15 +675,17 @@ impl UnifiedPtyManager {
                 let first = *rt.active_cmd.first_cancel_at.get_or_insert_with(Instant::now);
                 elapsed = first.elapsed();
             }
-            let local_win = cfg!(windows)
-                && !sess.is_ssh
-                && running
-                && rt.shell_stack.len() == 1
-                && rt.shell_kind == ShellKind::PowerShell
+            let plain_fg = running
                 && !rt.vt.in_alt_screen
                 && !rt.in_native_canvas
                 && rt.repl.is_none();
-            (local_win, attempts, elapsed)
+            let local_win = cfg!(windows)
+                && !sess.is_ssh
+                && plain_fg
+                && rt.shell_stack.len() == 1
+                && rt.shell_kind == ShellKind::PowerShell;
+            let unix_sigquit = plain_fg && (sess.is_ssh || !cfg!(windows));
+            (local_win, unix_sigquit, attempts, elapsed)
         };
 
         #[cfg(windows)]
@@ -731,7 +733,18 @@ impl UnifiedPtyManager {
             }
         }
         #[cfg(not(windows))]
-        let _ = (is_local_win_fg, attempt_num, elapsed_since_first);
+        let _ = is_local_win_fg;
+
+        // Unix / SSH repeated Ctrl+C escalation: when a stubborn foreground child (`podman`, `dnf`,
+        // `python`, `java`) ignores or traps SIGINT across >= 3 presses over >= 1.5s, also send
+        // Ctrl-\ (`\x1c`, SIGQUIT). POSIX interactive bash/zsh explicitly ignore SIGQUIT so the
+        // login shell remains intact while the hung foreground job terminates cleanly.
+        if can_unix_sigquit_escalate
+            && attempt_num >= 3
+            && elapsed_since_first >= Duration::from_millis(1500)
+        {
+            return sess.write_raw(b"\x1c\x03");
+        }
 
         sess.write_raw(b"\x03")
     }

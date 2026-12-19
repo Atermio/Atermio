@@ -886,9 +886,46 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
       ].join('\n');
       const df = parseStructuredCommandOutput('df -h', dfOut)!;
       expect(buildStructuredRowActions(df, df.rows[0], 'df -h')[0].command).toBe(
-        "du -xh --max-depth=1 '/var/lib/docker' 2>/dev/null | sort -hr | head -n 20"
+        "du -xhd 1 '/var/lib/docker' 2>/dev/null | sort -hr | head -n 20"
       );
       expect(buildStructuredRowActions(df, df.rows[1], 'df -h')).toEqual([]);
+
+      // macOS / BSD 9-column df -h with Capacity/iused/ifree/%iused, spaces in Filesystem & Mounted on, and 0Bi units
+      const macDfOut = [
+        'Filesystem        Size    Used   Avail Capacity iused ifree %iused  Mounted on',
+        '/dev/disk3s1s1   460Gi    10Gi    88Gi    11%   402k  923M    0%   /',
+        'devfs            205Ki   205Ki     0Bi   100%    710     0  100%   /dev',
+        'map auto_home      0Bi     0Bi     0Bi   100%      0     0     -   /System/Volumes/Data/home',
+        '/dev/disk4s2     931Gi   860Gi    71Gi    92%  12345  4.5G    0%   /Volumes/My External Drive',
+      ].join('\n');
+      const macDf = parseStructuredCommandOutput('df -h', macDfOut)!;
+      expect(macDf.kind).toBe('df');
+      expect(macDf.headers).toEqual([
+        'Filesystem',
+        'Size',
+        'Used',
+        'Avail',
+        'Capacity',
+        'iused',
+        'ifree',
+        '%iused',
+        'Mounted on',
+      ]);
+      expect(macDf.rows).toHaveLength(4);
+      expect(macDf.rows[0].cells[8]).toBe('/');
+      expect(macDf.rows[0].usagePercent).toBe(11);
+      expect(macDf.rows[2].cells[0]).toBe('map auto_home');
+      expect(macDf.rows[2].cells[8]).toBe('/System/Volumes/Data/home');
+      expect(macDf.rows[3].cells[8]).toBe('/Volumes/My External Drive');
+      expect(macDf.rows[3].tone).toBe('error');
+      expect(parseHumanSizeToBytes('0Bi')).toBe(0);
+      expect(buildStructuredRowActions(macDf, macDf.rows[0], 'df -h')[0].command).toBe(
+        "du -xhd 1 '/' 2>/dev/null | sort -hr | head -n 20"
+      );
+      expect(buildStructuredRowActions(macDf, macDf.rows[1], 'df -h')).toEqual([]);
+      expect(buildStructuredRowActions(macDf, macDf.rows[3], 'df -h')[0].command).toBe(
+        "du -xhd 1 '/Volumes/My External Drive' 2>/dev/null | sort -hr | head -n 20"
+      );
 
       const k8sOut = [
         'NAMESPACE   NAME                  READY   STATUS             RESTARTS   AGE',
@@ -1203,7 +1240,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
         { id: 'blk-inspect', labelKey: 'structured_action_inspect', command: 'lsblk -f /dev/sda', mode: 'run' },
       ]);
       expect(buildStructuredRowActions(blk!, blk!.rows[3], 'lsblk')[0].command).toBe(
-        "du -xh --max-depth=1 '/' 2>/dev/null | sort -hr | head -n 20"
+        "du -xhd 1 '/' 2>/dev/null | sort -hr | head -n 20"
       );
     });
   });
@@ -1685,7 +1722,7 @@ describe('Smart Terminal Regression Suite (Round 1)', () => {
       expect(fm!.rows[3].tone).toBe('muted');
       expect(fm!.alertCount).toBe(1);
       expect(buildStructuredRowActions(fm!, fm!.rows[2], 'findmnt')[0].command).toBe(
-        "du -xh --max-depth=1 '/mnt/nas' 2>/dev/null | sort -hr | head -n 20"
+        "du -xhd 1 '/mnt/nas' 2>/dev/null | sort -hr | head -n 20"
       );
       expect(buildStructuredRowActions(fm!, fm!.rows[3], 'findmnt')).toEqual([]);
     });

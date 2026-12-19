@@ -1,5 +1,11 @@
 @import "tailwindcss";
+@custom-variant hover (&:hover);
 @import "@xterm/xterm/css/xterm.css";
+
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "AITerminal CJK Fallback", sans-serif;
+  --font-mono: "JetBrainsMonoNL NFM", "JetBrainsMonoNL NFM Regular", "JetBrainsMonoNL Nerd Font Mono", "JetBrainsMonoNL Nerd Font", "JetBrainsMono NFM", "JetBrainsMono Nerd Font", "CaskaydiaCove Nerd Font", "Cascadia Code NF", "Cascadia Mono NF", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "Cascadia Code", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, "Courier New", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "AITerminal CJK Fallback", "Segoe UI Emoji", "Segoe UI Symbol", monospace;
+}
 
 @font-face {
   font-family: 'JetBrainsMonoNL NFM';
@@ -13,6 +19,15 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: 'AITerminal CJK Fallback';
+  src: url('/fonts/NotoSansSC-Fallback.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+FF00-FFEF;
+}
+
 html, body, #root {
   width: 100%;
   height: 100%;
@@ -22,7 +37,7 @@ html, body, #root {
   user-select: none;
   background-color: var(--app-bg, #090d16);
   color: var(--text-color, #e2e8f0);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "AITerminal CJK Fallback", sans-serif;
   tab-size: 8;
   -moz-tab-size: 8;
 }
@@ -705,7 +720,7 @@ html, body, #root {
 }
 
 pre, code, .font-mono {
-  font-family: "JetBrainsMonoNL NFM", "JetBrainsMonoNL NFM Regular", "JetBrainsMonoNL Nerd Font Mono", "JetBrainsMonoNL Nerd Font", "JetBrainsMono NFM", "JetBrainsMono Nerd Font", "CaskaydiaCove Nerd Font", "Cascadia Code NF", "Cascadia Mono NF", "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", "Segoe UI Emoji", "Segoe UI Symbol", monospace !important;
+  font-family: "JetBrainsMonoNL NFM", "JetBrainsMonoNL NFM Regular", "JetBrainsMonoNL Nerd Font Mono", "JetBrainsMonoNL Nerd Font", "JetBrainsMono NFM", "JetBrainsMono Nerd Font", "CaskaydiaCove Nerd Font", "Cascadia Code NF", "Cascadia Mono NF", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "Cascadia Code", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, "Courier New", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "AITerminal CJK Fallback", "Segoe UI Emoji", "Segoe UI Symbol", monospace !important;
   tab-size: 8;
   -moz-tab-size: 8;
   font-variant-numeric: tabular-nums;

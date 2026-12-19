@@ -1219,6 +1219,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     ? `${session.serialPort || ''}${session.baudRate ? '@' + session.baudRate : ''}`
                     : session.type === 'rdp' || session.type === 'vnc' || session.type === 'spice'
                     ? `${session.host || ''}${session.port ? ':' + session.port : ''}`
+                    : session.type === 'x11'
+                    ? `X11 · ${session.x11Mode === 'external' ? t('x11_mode_external') : t('x11_mode_embedded')}`
                     : t('local_console');
 
                   return (

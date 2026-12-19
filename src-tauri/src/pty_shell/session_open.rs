@@ -6,7 +6,11 @@ use tauri::AppHandle;
 
 use crate::remote::{self, RemoteSessionConfig};
 
-use super::bootstrap::{build_posix_bootstrap_line, build_powershell_bootstrap};
+use super::bootstrap::build_posix_bootstrap_chunks;
+#[cfg(not(target_os = "windows"))]
+use super::bootstrap::build_posix_hook_script;
+#[cfg(target_os = "windows")]
+use super::bootstrap::build_powershell_bootstrap;
 use super::command_builder::build_unified_ssh_args_and_envs;
 use super::output_clean::build_clean_output;
 use super::protocol::{
@@ -35,7 +39,7 @@ impl UnifiedPtyManager {
         let nonce = format!("{:x}", uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF);
 
         #[cfg(target_os = "windows")]
-        let (program, args, default_kind) = (
+        let (program, args, default_kind, extra_envs, cleanup_path, needs_stdin_bootstrap) = (
             "powershell.exe".to_string(),
             vec![
                 "-NoLogo".to_string(),
@@ -45,10 +49,15 @@ impl UnifiedPtyManager {
                 "Bypass".to_string(),
             ],
             ShellKind::PowerShell,
+            Vec::<(String, String)>::new(),
+            None::<std::path::PathBuf>,
+            true,
         );
 
         #[cfg(not(target_os = "windows"))]
-        let (program, args, default_kind) = {
+        let (program, args, default_kind, extra_envs, cleanup_path, needs_stdin_bootstrap) = {
+            use std::os::unix::fs::PermissionsExt;
+
             let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
             let base = sh.rsplit('/').next().unwrap_or(&sh);
             let kind = match base {
@@ -58,12 +67,135 @@ impl UnifiedPtyManager {
                 "nu" | "nushell" => ShellKind::Nushell,
                 _ => ShellKind::Sh,
             };
-            let launch_args = if kind == ShellKind::Nushell {
-                vec!["--interactive".to_string()]
-            } else {
-                vec!["-i".to_string()]
+
+            let mut shell_envs: Vec<(String, String)> = Vec::new();
+            let mut tmp_cleanup: Option<std::path::PathBuf> = None;
+            let mut use_stdin_bootstrap = false;
+
+            let launch_args = match kind {
+                ShellKind::Nushell => vec!["--interactive".to_string()],
+                ShellKind::Fish => vec!["-i".to_string()],
+                ShellKind::Zsh => {
+                    // Load hook at launch via a self-deleting 0700 ZDOTDIR so macOS Darwin PTY
+                    // `MAX_CANON = 1024` NEVER truncates a large stdin bootstrap line, and macOS
+                    // `-l -i` loads `/etc/zprofile` (`path_helper` & Homebrew PATH) automatically.
+                    let zdir = std::env::temp_dir()
+                        .join(format!(".ait_local_z_{}_{}", std::process::id(), nonce));
+                    let setup_ok = (|| -> std::io::Result<()> {
+                        std::fs::create_dir_all(&zdir)?;
+                        let _ = std::fs::set_permissions(&zdir, std::fs::Permissions::from_mode(0o700));
+                        let zdir_q = zdir.to_string_lossy().replace('\'', "'\\''");
+                        let zshenv = concat!(
+                            "_ait_zd=\"${_AIT_ORIG_ZDOTDIR:-$HOME}\"\n",
+                            "[ -r \"$_ait_zd/.zshenv\" ] && . \"$_ait_zd/.zshenv\" 2>/dev/null\n",
+                            "unset _ait_zd\n",
+                        );
+                        let zprofile = concat!(
+                            "_ait_zd=\"${_AIT_ORIG_ZDOTDIR:-$HOME}\"\n",
+                            "[ -r \"$_ait_zd/.zprofile\" ] && . \"$_ait_zd/.zprofile\" 2>/dev/null\n",
+                            "unset _ait_zd\n",
+                        );
+                        let hook_body = build_posix_hook_script(&nonce, false, false, true);
+                        let zshrc = format!(
+                            "rm -rf '{}' 2>/dev/null\n\
+if [ -n \"${{_AIT_ORIG_ZDOTDIR:-}}\" ]; then export ZDOTDIR=\"$_AIT_ORIG_ZDOTDIR\"; else unset ZDOTDIR; fi\n\
+unset _AIT_ORIG_ZDOTDIR\n\
+_ait_zd=\"${{ZDOTDIR:-$HOME}}\"\n\
+[ -r \"$_ait_zd/.zshrc\" ] && . \"$_ait_zd/.zshrc\" 2>/dev/null\n\
+unset _ait_zd\n\
+{}\n",
+                            zdir_q, hook_body
+                        );
+                        for (fname, content) in [
+                            (".zshenv", zshenv),
+                            (".zprofile", zprofile),
+                            (".zshrc", zshrc.as_str()),
+                        ] {
+                            let p = zdir.join(fname);
+                            std::fs::write(&p, content.as_bytes())?;
+                            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                        }
+                        Ok(())
+                    })()
+                    .is_ok();
+
+                    if setup_ok {
+                        if let Ok(orig_zdotdir) = std::env::var("ZDOTDIR") {
+                            if !orig_zdotdir.trim().is_empty() {
+                                shell_envs.push(("_AIT_ORIG_ZDOTDIR".to_string(), orig_zdotdir));
+                            }
+                        }
+                        shell_envs.push(("ZDOTDIR".to_string(), zdir.to_string_lossy().to_string()));
+                        tmp_cleanup = Some(zdir);
+                        if cfg!(target_os = "macos") {
+                            vec!["-l".to_string(), "-i".to_string()]
+                        } else {
+                            vec!["-i".to_string()]
+                        }
+                    } else {
+                        let _ = std::fs::remove_dir_all(&zdir);
+                        use_stdin_bootstrap = true;
+                        vec!["-i".to_string()]
+                    }
+                }
+                ShellKind::Bash => {
+                    let rc_file = std::env::temp_dir()
+                        .join(format!(".ait_local_b_{}_{}.sh", std::process::id(), nonce));
+                    let rc_q = rc_file.to_string_lossy().replace('\'', "'\\''");
+                    let hook_body = build_posix_hook_script(&nonce, false, false, false);
+                    let profile_preamble = if cfg!(target_os = "macos") {
+                        "[ -r /etc/profile ] && . /etc/profile 2>/dev/null\n\
+if [ -r \"$HOME/.bash_profile\" ]; then . \"$HOME/.bash_profile\" 2>/dev/null\n\
+elif [ -r \"$HOME/.bash_login\" ]; then . \"$HOME/.bash_login\" 2>/dev/null\n\
+elif [ -r \"$HOME/.profile\" ]; then . \"$HOME/.profile\" 2>/dev/null; fi\n"
+                    } else {
+                        ""
+                    };
+                    let rc_content = format!(
+                        "rm -f '{}' 2>/dev/null\n\
+{}[ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\" 2>/dev/null\n\
+{}\n",
+                        rc_q, profile_preamble, hook_body
+                    );
+                    if std::fs::write(&rc_file, rc_content.as_bytes()).is_ok() {
+                        let _ = std::fs::set_permissions(&rc_file, std::fs::Permissions::from_mode(0o600));
+                        let rc_arg = rc_file.to_string_lossy().to_string();
+                        tmp_cleanup = Some(rc_file);
+                        vec!["--rcfile".to_string(), rc_arg, "-i".to_string()]
+                    } else {
+                        use_stdin_bootstrap = true;
+                        vec!["-i".to_string()]
+                    }
+                }
+                ShellKind::Sh | ShellKind::OscNative | ShellKind::PowerShell => {
+                    let env_file = std::env::temp_dir()
+                        .join(format!(".ait_local_s_{}_{}.sh", std::process::id(), nonce));
+                    let env_q = env_file.to_string_lossy().replace('\'', "'\\''");
+                    let hook_body = build_posix_hook_script(&nonce, false, false, false);
+                    let env_content = format!(
+                        "rm -f '{}' 2>/dev/null\n\
+if [ -n \"${{_AIT_ORIG_ENV:-}}\" ] && [ -r \"$_AIT_ORIG_ENV\" ]; then . \"$_AIT_ORIG_ENV\" 2>/dev/null; fi\n\
+unset _AIT_ORIG_ENV ENV\n\
+{}\n",
+                        env_q, hook_body
+                    );
+                    if std::fs::write(&env_file, env_content.as_bytes()).is_ok() {
+                        let _ = std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600));
+                        if let Ok(orig_env) = std::env::var("ENV") {
+                            if !orig_env.trim().is_empty() {
+                                shell_envs.push(("_AIT_ORIG_ENV".to_string(), orig_env));
+                            }
+                        }
+                        shell_envs.push(("ENV".to_string(), env_file.to_string_lossy().to_string()));
+                        tmp_cleanup = Some(env_file);
+                        vec!["-i".to_string()]
+                    } else {
+                        use_stdin_bootstrap = true;
+                        vec!["-i".to_string()]
+                    }
+                }
             };
-            (sh, launch_args, kind)
+            (sh, launch_args, kind, shell_envs, tmp_cleanup, use_stdin_bootstrap)
         };
 
         let resolved_cwd = initial_cwd
@@ -72,17 +204,25 @@ impl UnifiedPtyManager {
             .filter(|d| !d.is_empty() && *d != "~" && std::path::Path::new(d).is_dir())
             .map(|s| s.to_string())
             .or_else(|| {
+                // On macOS `.app` launches, `current_dir()` defaults to `/`; prefer `$HOME`.
+                #[cfg(not(target_os = "windows"))]
+                if let Ok(home) = std::env::var("HOME") {
+                    if !home.trim().is_empty() && std::path::Path::new(&home).is_dir() {
+                        return Some(home);
+                    }
+                }
                 std::env::current_dir()
                     .ok()
                     .and_then(|p| p.to_str().map(|s| s.strip_prefix(r"\\?\").unwrap_or(s).to_string()))
             });
 
-        let envs = vec![
+        let mut envs = vec![
             ("TERM".to_string(), "xterm-256color".to_string()),
             ("COLORTERM".to_string(), "truecolor".to_string()),
             ("CLICOLOR".to_string(), "1".to_string()),
             ("FORCE_COLOR".to_string(), "1".to_string()),
         ];
+        envs.extend(extra_envs);
 
         let sess = self.spawn_unified_pty(
             app,
@@ -94,21 +234,30 @@ impl UnifiedPtyManager {
             args,
             envs,
             resolved_cwd,
-            None,
+            cleanup_path,
             c,
             r,
             None,
         )?;
 
-        // Inject in-memory shell integration bootstrap for POSIX / PowerShell shells;
-        // native OSC 133 shells (`fish`, `nushell`) emit `OSC 133;A/B/C/D` natively without a POSIX hook.
-        if !default_kind.is_native_osc133() {
-            let bootstrap = if cfg!(target_os = "windows") {
-                build_powershell_bootstrap(&nonce)
-            } else {
-                build_posix_bootstrap_line(&nonce, c, r)
-            };
-            sess.write_raw(bootstrap.as_bytes())?;
+        // Inject in-memory shell integration bootstrap for PowerShell (or POSIX fallback if temp
+        // launch file creation failed); chunked POSIX lines stay strictly below Darwin MAX_CANON=1024.
+        if needs_stdin_bootstrap && !default_kind.is_native_osc133() {
+            #[cfg(target_os = "windows")]
+            {
+                let bootstrap = build_powershell_bootstrap(&nonce);
+                sess.write_raw(bootstrap.as_bytes())?;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let chunks = build_posix_bootstrap_chunks(&nonce, c, r);
+                for (i, chunk) in chunks.iter().enumerate() {
+                    sess.write_raw(chunk.as_bytes())?;
+                    if i + 1 < chunks.len() {
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                }
+            }
         }
 
         // Wait up to 8s for READY frame (or native OSC 133 prompt readiness)
@@ -474,10 +623,18 @@ impl UnifiedPtyManager {
                         injected = true;
                         injected_at = Some(Instant::now());
                         drop(rt);
-                        let hook = build_posix_bootstrap_line(&nonce, c, r);
-                        if let Err(e) = sess.write_raw(hook.as_bytes()) {
-                            self.close_session(&session_id);
-                            return Err(e);
+                        // Send chunked bootstrap lines (<= 540 bytes each) so SSH hosts with small
+                        // canonical PTY input buffers (macOS/BSD MAX_CANON=1024, AIX, BusyBox ash)
+                        // never truncate the injected hook mid-quote.
+                        let chunks = build_posix_bootstrap_chunks(&nonce, c, r);
+                        for (i, chunk) in chunks.iter().enumerate() {
+                            if let Err(e) = sess.write_raw(chunk.as_bytes()) {
+                                self.close_session(&session_id);
+                                return Err(e);
+                            }
+                            if i + 1 < chunks.len() {
+                                std::thread::sleep(Duration::from_millis(12));
+                            }
                         }
                         rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         continue;

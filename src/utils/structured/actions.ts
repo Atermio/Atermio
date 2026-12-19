@@ -98,7 +98,7 @@ export function buildStructuredRowActions(
       {
         id: 'top-space',
         labelKey: 'structured_action_top_space',
-        command: `du -xh --max-depth=1 ${quoted} 2>/dev/null | sort -hr | head -n 20`,
+        command: `du -xhd 1 ${quoted} 2>/dev/null | sort -hr | head -n 20`,
         mode: 'run',
       },
     ];
@@ -307,7 +307,7 @@ export function buildStructuredRowActions(
         {
           id: 'top-space',
           labelKey: 'structured_action_top_space',
-          command: `du -xh --max-depth=1 ${quoted} 2>/dev/null | sort -hr | head -n 20`,
+          command: `du -xhd 1 ${quoted} 2>/dev/null | sort -hr | head -n 20`,
           mode: 'run',
         },
       ];
@@ -629,7 +629,7 @@ export function buildStructuredRowActions(
       {
         id: 'mnt-top-space',
         labelKey: 'structured_action_top_space',
-        command: `du -xh --max-depth=1 ${quoted} 2>/dev/null | sort -hr | head -n 20`,
+        command: `du -xhd 1 ${quoted} 2>/dev/null | sort -hr | head -n 20`,
         mode: 'run',
       },
     ];

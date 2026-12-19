@@ -73,6 +73,7 @@ export interface StreamVisibleBlockListProps {
   setInput: React.Dispatch<React.SetStateAction<string>>;
   setAgentStep: React.Dispatch<React.SetStateAction<number>>;
   onFocusInputWithCursor: (text?: string) => void;
+  onOpenSettings?: () => void;
   searchHighlight?: StreamSearchHighlight | null;
 }
 
@@ -126,6 +127,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
   setInput,
   setAgentStep,
   onFocusInputWithCursor,
+  onOpenSettings,
   searchHighlight = null,
 }) => {
   const { t } = useI18n();
@@ -302,6 +304,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
                 }}
                 onCancel={() => handleCancelBlock(block.id)}
                 onReExecute={(cmd) => runAiCommand(cmd, blockGoal)}
+                onOpenSettings={onOpenSettings}
               />
             </div>
           );
