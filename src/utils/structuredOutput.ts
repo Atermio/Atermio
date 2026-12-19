@@ -34,9 +34,14 @@ import {
 import { parseSqlAsciiTableOutput } from './structured/sql';
 
 export {
+  STRUCTURED_CARD_HINT_DISMISSED_EVENT,
+  STRUCTURED_CARD_HINT_DISMISSED_KEY,
   STRUCTURED_CARD_PREFS_EVENT,
   STRUCTURED_CARD_PREFS_KEY,
+  dismissStructuredCardHint,
   getStructuredCardPreference,
+  getStructuredCardTitleKey,
+  isStructuredCardHintDismissed,
   setStructuredCardPreference,
 } from './structured/types';
 export type {

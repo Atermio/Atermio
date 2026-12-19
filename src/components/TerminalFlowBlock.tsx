@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import { Copy, Check, ChevronDown, ChevronRight, WrapText, Table2, Sparkles } from 'lucide-react';
+import { Copy, Check, ChevronDown, ChevronRight, WrapText, Table2, Sparkles, X } from 'lucide-react';
 import {
   detectTabularOutput,
   renderTerminalColorizedOutput,
@@ -13,6 +13,10 @@ import {
   parseStructuredCommandOutput,
   getStructuredCardPreference,
   setStructuredCardPreference,
+  getStructuredCardTitleKey,
+  isStructuredCardHintDismissed,
+  dismissStructuredCardHint,
+  STRUCTURED_CARD_HINT_DISMISSED_EVENT,
 } from '../utils/structuredOutput';
 import { StructuredOutputCard } from './StructuredOutputCard';
 import {
@@ -151,10 +155,29 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
 
   // Restore saved card/raw preference automatically once structured output becomes available
   const structuredKind = structuredData?.kind ?? null;
+  const [hintDismissed, setHintDismissed] = useState(false);
+
   useEffect(() => {
     if (structuredKind && !userToggledCardRef.current) {
       setViewAsCard(getStructuredCardPreference(structuredKind) === 'card');
     }
+  }, [structuredKind]);
+
+  // Sync per-kind hint dismissal state and hide sibling blocks immediately when dismissed
+  useEffect(() => {
+    if (!structuredKind) {
+      setHintDismissed(false);
+      return;
+    }
+    setHintDismissed(isStructuredCardHintDismissed(structuredKind));
+    const onHintDismissed = (e: Event) => {
+      const detail = (e as CustomEvent<{ kind?: string }>).detail;
+      if (!detail?.kind || detail.kind === structuredKind) {
+        setHintDismissed(isStructuredCardHintDismissed(structuredKind));
+      }
+    };
+    window.addEventListener(STRUCTURED_CARD_HINT_DISMISSED_EVENT, onHintDismissed);
+    return () => window.removeEventListener(STRUCTURED_CARD_HINT_DISMISSED_EVENT, onHintDismissed);
   }, [structuredKind]);
 
   const handleSetCardMode = useCallback(
@@ -168,8 +191,28 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
     [structuredKind]
   );
 
+  const handleDismissHint = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (structuredKind) {
+        dismissStructuredCardHint(structuredKind);
+      }
+      setHintDismissed(true);
+    },
+    [structuredKind]
+  );
+
   const isCardRendered = Boolean(
     !isCollapsed && viewAsCard && structuredData && !searchQuery
+  );
+
+  const isHintVisible = Boolean(
+    !isCollapsed &&
+      !isCardRendered &&
+      status !== 'running' &&
+      structuredData &&
+      !searchQuery &&
+      !hintDismissed
   );
 
   const renderedOutput = useMemo(
@@ -332,9 +375,73 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
             onFillCommand={onFillCommand}
           />
         ) : (
-          <div className="w-full select-text">
-            {displayRenderedOutput}
-          </div>
+          <>
+            <div className="w-full select-text">
+              {displayRenderedOutput}
+            </div>
+            {isHintVisible && structuredData && (
+              <div
+                data-testid="structured-card-hint-bar"
+                className={`mt-1 inline-flex flex-wrap items-center gap-1.5 max-w-full rounded-md border px-2 py-0.5 text-[11px] font-sans leading-tight select-none transition-colors ${
+                  theme.isLight
+                    ? 'bg-slate-50/90 border-slate-200/90 text-slate-600'
+                    : 'bg-slate-900/65 border-slate-800/80 text-slate-400'
+                }`}
+              >
+                <Table2
+                  className={`w-3 h-3 flex-shrink-0 ${
+                    theme.isLight ? 'text-indigo-600' : 'text-cyan-400'
+                  }`}
+                />
+                <span className={theme.isLight ? 'text-slate-700 font-medium' : 'text-slate-300 font-medium'}>
+                  {t(getStructuredCardTitleKey(structuredData.kind))}
+                </span>
+                <span className="opacity-70">
+                  · {t('structured_card_hint_rows').replace('{count}', String(structuredData.rows.length))}
+                </span>
+                {structuredData.alertCount > 0 && (
+                  <span
+                    className={`px-1 py-0 rounded text-[10px] font-medium ${
+                      theme.isLight
+                        ? 'bg-amber-100 text-amber-800 border border-amber-200/80'
+                        : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                    }`}
+                  >
+                    {t('structured_card_hint_alerts').replace('{count}', String(structuredData.alertCount))}
+                  </span>
+                )}
+                <span className="opacity-35" aria-hidden="true">|</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleSetCardMode(true);
+                  }}
+                  title={t('structured_card_toggle_card')}
+                  className={`inline-flex items-center gap-1 font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                    theme.isLight
+                      ? 'text-indigo-600 hover:text-indigo-700'
+                      : 'text-cyan-400 hover:text-cyan-300'
+                  }`}
+                >
+                  {t('structured_card_hint_switch_btn')}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDismissHint}
+                  title={t('structured_card_hint_dismiss')}
+                  aria-label={t('structured_card_hint_dismiss')}
+                  className={`p-0.5 rounded cursor-pointer transition-colors ${
+                    theme.isLight
+                      ? 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                      : 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
+                  }`}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+          </>
         )
       ) : (
         <button

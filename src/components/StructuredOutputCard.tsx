@@ -33,6 +33,7 @@ import {
   compareStructuredCells,
   countVlanPorts,
   formatStructuredAsCsv,
+  getStructuredCardTitleKey,
   isVlanPortsHeader,
   type CellTone,
   type StructuredCardKind,
@@ -220,58 +221,7 @@ export const StructuredOutputCard: React.FC<StructuredOutputCardProps> = React.m
     }, []);
 
     const Icon = getKindIcon(data.kind);
-    const titleText =
-      data.kind === 'df'
-        ? t('structured_card_df')
-        : data.kind === 'free'
-        ? t('structured_card_free')
-        : data.kind === 'docker_ps'
-        ? t('structured_card_docker')
-        : data.kind === 'docker_images'
-        ? t('structured_card_docker_images')
-        : data.kind === 'docker_stats'
-        ? t('structured_card_docker_stats')
-        : data.kind === 'docker_networks'
-        ? t('structured_card_docker_networks')
-        : data.kind === 'docker_volumes'
-        ? t('structured_card_docker_volumes')
-        : data.kind === 'kubectl'
-        ? t('structured_card_kubectl')
-        : data.kind === 'kube_top'
-        ? t('structured_card_kube_top')
-        : data.kind === 'helm_releases'
-        ? t('structured_card_helm')
-        : data.kind === 'win_services'
-        ? t('structured_card_win_services')
-        : data.kind === 'win_processes'
-        ? t('structured_card_win_processes')
-        : data.kind === 'mount_points'
-        ? t('structured_card_mount_points')
-        : data.kind === 'sql_table'
-        ? t('structured_card_sql_table')
-        : data.kind === 'switch_if'
-        ? t('structured_card_switch_if')
-        : data.kind === 'switch_vlan'
-        ? t('structured_card_switch_vlan')
-        : data.kind === 'switch_mac'
-        ? t('structured_card_switch_mac')
-        : data.kind === 'switch_arp'
-        ? t('structured_card_switch_arp')
-        : data.kind === 'switch_route'
-        ? t('structured_card_switch_route')
-        : data.kind === 'switch_lldp'
-        ? t('structured_card_switch_lldp')
-        : data.kind === 'switch_neighbors'
-        ? t('structured_card_switch_neighbors')
-        : data.kind === 'ps'
-        ? t('structured_card_ps')
-        : data.kind === 'systemctl'
-        ? t('structured_card_systemctl')
-        : data.kind === 'ip_addr'
-        ? t('structured_card_ip_addr')
-        : data.kind === 'lsblk'
-        ? t('structured_card_lsblk')
-        : t('structured_card_sockets');
+    const titleText = t(getStructuredCardTitleKey(data.kind));
 
     const visibleRows = useMemo(() => {
       let list = data.rows;

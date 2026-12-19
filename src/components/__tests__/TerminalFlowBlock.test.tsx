@@ -40,21 +40,74 @@ describe('TerminalFlowBlock DOM interactions', () => {
     expect(screen.queryByText('18ms')).toBeNull();
 
     // Clicking AI Analyze in toolbar invokes parent callback with stable blockId
-    const rawAiBtn = screen.getByTitle(/AI/i);
+    const rawAiBtn = screen.getByTitle(/AI Analyze/i);
     fireEvent.click(rawAiBtn);
     expect(onAnalyzeBlockById).toHaveBeenCalledWith('blk-df-1');
 
-    // Toggle into Smart Structured Card view and verify table + preference persistence
-    const toCardBtn = screen.getByTitle(/Table|Card/i);
-    fireEvent.click(toCardBtn);
+    // Toggle into Smart Structured Card view via the inline hint bar and verify table + preference persistence
+    const hintBar = screen.getByTestId('structured-card-hint-bar');
+    expect(hintBar.textContent).toContain('Disk Usage');
+    expect(hintBar.textContent).toContain('2 rows');
+    expect(hintBar.textContent).toContain('1 alerts');
+    const switchHintBtn = screen.getByRole('button', { name: /Switch to Smart Table/i });
+    fireEvent.click(switchHintBtn);
     expect(screen.getByRole('button', { name: /Raw/i })).toBeTruthy();
+    expect(screen.queryByTestId('structured-card-hint-bar')).toBeNull();
     expect(localStorage.getItem('atermio_structured_card_prefs')).toContain('"df":"card"');
 
     // Toggle back to Raw view
     fireEvent.click(screen.getByRole('button', { name: /Raw/i }));
     expect(screen.getByLabelText('18ms')).toBeTruthy();
     expect(screen.queryByText('18ms')).toBeNull();
+    expect(screen.getByTestId('structured-card-hint-bar')).toBeTruthy();
     expect(localStorage.getItem('atermio_structured_card_prefs')).toContain('"df":"raw"');
+  });
+
+  it('dismisses the Smart Table hint bar across sibling blocks of the same kind while keeping hover toggle', () => {
+    const dfOutput = [
+      'Filesystem      Size  Used Avail Use% Mounted on',
+      '/dev/sda1        50G   10G   40G  20% /',
+    ].join('\n');
+
+    render(
+      <>
+        <TerminalFlowBlock blockId="blk-df-a" command="df -h" output={dfOutput} status="success" />
+        <TerminalFlowBlock blockId="blk-df-b" command="df -h" output={dfOutput} status="success" />
+      </>
+    );
+
+    expect(screen.getAllByTestId('structured-card-hint-bar')).toHaveLength(2);
+
+    const dismissBtns = screen.getAllByRole('button', { name: /Don't show hint/i });
+    fireEvent.click(dismissBtns[0]);
+
+    expect(screen.queryByTestId('structured-card-hint-bar')).toBeNull();
+    expect(localStorage.getItem('atermio_structured_card_hint_dismissed')).toContain('"df":true');
+    // Hover toolbar toggle button remains accessible even after dismissing the hint bar
+    expect(screen.getAllByTitle(/Smart Card/i)).toHaveLength(2);
+  });
+
+  it('does not show the Smart Table hint bar while command is still running or during search highlighting', () => {
+    const dfOutput = [
+      'Filesystem      Size  Used Avail Use% Mounted on',
+      '/dev/sda1        50G   10G   40G  20% /',
+    ].join('\n');
+
+    const { rerender } = render(
+      <TerminalFlowBlock blockId="blk-df-run" command="df -h" output={dfOutput} status="running" />
+    );
+    expect(screen.queryByTestId('structured-card-hint-bar')).toBeNull();
+
+    rerender(
+      <TerminalFlowBlock
+        blockId="blk-df-run"
+        command="df -h"
+        output={dfOutput}
+        status="success"
+        searchQuery="/dev/sda1"
+      />
+    );
+    expect(screen.queryByTestId('structured-card-hint-bar')).toBeNull();
   });
 
   it('collapses and expands block output cleanly via blockId callback', () => {
