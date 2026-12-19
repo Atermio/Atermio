@@ -6920,8 +6920,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       {/* Pinned quick-command bar (single-pane mode: sits right below terminal prompt, above status & control bars) */}
       {!isSplitMode && <PinnedSnippetsBar targetSessionId={session.id} />}
 
-      {/* Remote Linux / local system metrics status bar (MobaXterm style) - disabled for network switches (telnet/serial/switch SSH), 2FA SSH hosts (avoiding secondary-connection TOTP collisions), and only active when authenticated & connected */}
-      {!isSwitch && !sessionUsed2fa && session.connectionStatus === 'connected' && loginPromptStage === 'idle' && !disconnectReason && (
+      {/* Remote Linux / local system metrics status bar (MobaXterm style) - disabled for network switches (telnet/serial/switch SSH), 2FA SSH hosts (avoiding secondary-connection TOTP collisions), and only active when local or authenticated & connected */}
+      {!isSwitch && !sessionUsed2fa && (session.type === 'local' || session.connectionStatus === 'connected') && loginPromptStage === 'idle' && !disconnectReason && (
         <RemoteStatusBar
           session={session}
           onUpdateSessionStatus={onUpdateSessionStatus}

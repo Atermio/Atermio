@@ -43,7 +43,7 @@ pub struct SystemMetrics {
     pub welcome_banner: Option<String>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Clone)]
 struct HostTrackedStats {
     last_rx_bytes: u64,
@@ -57,8 +57,726 @@ struct HostTrackedStats {
     last_time: Instant,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 static STATS_TRACKER: Mutex<Option<HashMap<String, HostTrackedStats>>> = Mutex::new(None);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static LOCAL_DISK_CACHE: Mutex<Option<(Instant, f32, f32, f32, Vec<DiskMountInfo>)>> =
+    Mutex::new(None);
+
+/// Formats a duration in seconds into a concise human-readable uptime string (`2d 4h`, `3h 12m`, `18m`).
+fn format_uptime_seconds(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "Running".to_string();
+    }
+    let total_secs = secs as u64;
+    let days = total_secs / 86400;
+    let hours = (total_secs % 86400) / 3600;
+    let mins = (total_secs % 3600) / 60;
+    if days > 0 {
+        format!("{}d {}h", days, hours)
+    } else if hours > 0 {
+        format!("{}h {}m", hours, mins)
+    } else {
+        format!("{}m", mins)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn is_pseudo_fs_or_mount(fs: &str, mount: &str) -> bool {
+    let fs_l = fs.to_ascii_lowercase();
+    if fs_l.starts_with("map ")
+        || matches!(
+            fs_l.as_str(),
+            "devfs"
+                | "proc"
+                | "sysfs"
+                | "tmpfs"
+                | "devtmpfs"
+                | "overlay"
+                | "squashfs"
+                | "udev"
+                | "cgroup"
+                | "cgroup2"
+                | "efivarfs"
+                | "shm"
+                | "none"
+                | "fdesc"
+                | "fusectl"
+                | "debugfs"
+                | "tracefs"
+                | "securityfs"
+                | "mqueue"
+                | "hugetlbfs"
+                | "pstore"
+                | "bpf"
+                | "binfmt_misc"
+                | "configfs"
+        )
+    {
+        return true;
+    }
+    matches!(mount, "/dev" | "/proc" | "/sys" | "/run" | "/dev/shm")
+        || mount.starts_with("/proc/")
+        || mount.starts_with("/sys/")
+        || mount.starts_with("/run/")
+        || mount.starts_with("/dev/")
+        || mount.starts_with("/snap/")
+        || mount.starts_with("/System/Volumes/VM")
+        || mount.starts_with("/System/Volumes/Preboot")
+        || mount.starts_with("/System/Volumes/Update")
+        || mount.starts_with("/System/Volumes/xarts")
+        || mount.starts_with("/System/Volumes/iSCPreboot")
+        || mount.starts_with("/System/Volumes/Hardware")
+        || mount.starts_with("/System/Volumes/FieldService")
+        || mount.starts_with("/System/Volumes/Recovery")
+        || mount.starts_with("/System/Volumes/BaseSystem")
+        || mount.starts_with("/System/Volumes/Data/home")
+}
+
+/// Parses POSIX `df -lPk` output into `(summary_used_gb, summary_total_gb, summary_pct, disks)`.
+/// Works identically across GNU/Linux and macOS/BSD (handles spaces in both filesystem and mount point).
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn parse_posix_df_pk_output(content: &str) -> (f32, f32, f32, Vec<DiskMountInfo>) {
+    let mut raw_disks: Vec<(u64, u64, DiskMountInfo)> = Vec::new();
+    for line in content.lines() {
+        let trim = line.trim();
+        if trim.is_empty() || trim.to_ascii_lowercase().starts_with("filesystem") {
+            continue;
+        }
+        let parts: Vec<&str> = trim.split_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        // Locate the `blocks used avail pct%` numeric tuple so spaces in `Filesystem`
+        // (e.g. `map auto_home`) and `Mounted on` (e.g. `/Volumes/My Drive`) are preserved.
+        let mut tuple_idx = None;
+        for idx in 1..=(parts.len().saturating_sub(5)) {
+            let pct_ok = parts[idx + 3].ends_with('%')
+                && parts[idx + 3][..parts[idx + 3].len() - 1]
+                    .parse::<u32>()
+                    .is_ok();
+            if parts[idx].parse::<u64>().is_ok()
+                && parts[idx + 1].parse::<u64>().is_ok()
+                && parts[idx + 2].parse::<u64>().is_ok()
+                && pct_ok
+            {
+                tuple_idx = Some(idx);
+                break;
+            }
+        }
+        let Some(idx) = tuple_idx else {
+            continue;
+        };
+        let total_kb = parts[idx].parse::<u64>().unwrap_or(0);
+        let used_kb = parts[idx + 1].parse::<u64>().unwrap_or(0);
+        if total_kb == 0 {
+            continue;
+        }
+        let fs = parts[..idx].join(" ");
+        let mount = parts[idx + 4..].join(" ");
+        if mount.is_empty() || is_pseudo_fs_or_mount(&fs, &mount) {
+            continue;
+        }
+        let total_gb = ((total_kb as f64 / (1024.0 * 1024.0)) * 10.0).round() as f32 / 10.0;
+        let used_gb = ((used_kb as f64 / (1024.0 * 1024.0)) * 10.0).round() as f32 / 10.0;
+        if total_gb <= 0.0 {
+            continue;
+        }
+        let pct = ((used_kb as f64 / total_kb as f64) * 1000.0).round() as f32 / 10.0;
+        raw_disks.push((
+            total_kb,
+            used_kb,
+            DiskMountInfo {
+                filesystem: fs,
+                mount_point: mount,
+                used_gb,
+                total_gb,
+                percent: pct,
+            },
+        ));
+    }
+
+    // On macOS APFS (Catalina+), `/` is a read-only OS snapshot sharing the exact same container
+    // capacity as `/System/Volumes/Data`. Prefer `/System/Volumes/Data` as the primary partition
+    // and drop the duplicate snapshot entry when sizes match within 1%.
+    let data_vol_total = raw_disks
+        .iter()
+        .find(|(_, _, d)| d.mount_point == "/System/Volumes/Data")
+        .map(|(t, _, _)| *t);
+
+    let disks: Vec<DiskMountInfo> = raw_disks
+        .into_iter()
+        .filter(|(t, _, d)| {
+            if d.mount_point == "/" {
+                if let Some(dt) = data_vol_total {
+                    let diff = (*t as i128 - dt as i128).abs();
+                    if dt > 0 && (diff as f64 / dt as f64) < 0.01 {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .map(|(_, _, d)| d)
+        .collect();
+
+    if disks.is_empty() {
+        return (0.0, 1.0, 0.0, disks);
+    }
+
+    let summary = disks
+        .iter()
+        .find(|d| d.mount_point == "/System/Volumes/Data")
+        .or_else(|| disks.iter().find(|d| d.mount_point == "/"))
+        .unwrap_or(&disks[0]);
+
+    (summary.used_gb, summary.total_gb, summary.percent, disks)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat(content: &str) -> Option<(u64, u64)> {
+    let line = content.lines().find(|l| l.starts_with("cpu "))?;
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let user: u64 = parts[1].parse().unwrap_or(0);
+    let nice: u64 = parts[2].parse().unwrap_or(0);
+    let system: u64 = parts[3].parse().unwrap_or(0);
+    let idle: u64 = parts[4].parse().unwrap_or(0);
+    let iowait: u64 = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let irq: u64 = parts.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let softirq: u64 = parts.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let steal: u64 = parts.get(8).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let idle_all = idle.saturating_add(iowait);
+    let total = user
+        .saturating_add(nice)
+        .saturating_add(system)
+        .saturating_add(idle)
+        .saturating_add(iowait)
+        .saturating_add(irq)
+        .saturating_add(softirq)
+        .saturating_add(steal);
+    if total == 0 {
+        None
+    } else {
+        Some((idle_all, total))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_meminfo(content: &str) -> Option<(u64, u64)> {
+    let mut mem_total_kb: u64 = 0;
+    let mut mem_avail_kb: Option<u64> = None;
+    let mut mem_free_kb: u64 = 0;
+    let mut buffers_kb: u64 = 0;
+    let mut cached_kb: u64 = 0;
+    let mut sreclaim_kb: u64 = 0;
+
+    for line in content.lines() {
+        let mut it = line.split_whitespace();
+        let Some(key) = it.next() else { continue };
+        let Some(val_str) = it.next() else { continue };
+        let Ok(val) = val_str.parse::<u64>() else { continue };
+        match key {
+            "MemTotal:" => mem_total_kb = val,
+            "MemAvailable:" => mem_avail_kb = Some(val),
+            "MemFree:" => mem_free_kb = val,
+            "Buffers:" => buffers_kb = val,
+            "Cached:" => cached_kb = val,
+            "SReclaimable:" => sreclaim_kb = val,
+            _ => {}
+        }
+    }
+    if mem_total_kb == 0 {
+        return None;
+    }
+    let avail_kb = mem_avail_kb.unwrap_or_else(|| {
+        mem_free_kb
+            .saturating_add(buffers_kb)
+            .saturating_add(cached_kb)
+            .saturating_add(sreclaim_kb)
+    });
+    let total_mb = (mem_total_kb / 1024).max(1);
+    let used_mb = mem_total_kb.saturating_sub(avail_kb.min(mem_total_kb)) / 1024;
+    Some((used_mb, total_mb))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_net_dev(content: &str) -> (Option<u64>, Option<u64>) {
+    let mut phys_rx: u64 = 0;
+    let mut phys_tx: u64 = 0;
+    let mut has_phys = false;
+    let mut all_rx: u64 = 0;
+    let mut all_tx: u64 = 0;
+    let mut has_any = false;
+
+    for line in content.lines().skip(2) {
+        let Some((name_raw, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = name_raw.trim();
+        if iface.is_empty() || iface == "lo" {
+            continue;
+        }
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() < 9 {
+            continue;
+        }
+        let Ok(rx) = fields[0].parse::<u64>() else { continue };
+        let Ok(tx) = fields[8].parse::<u64>() else { continue };
+
+        all_rx = all_rx.saturating_add(rx);
+        all_tx = all_tx.saturating_add(tx);
+        has_any = true;
+
+        let is_virtual = iface.starts_with("docker")
+            || iface.starts_with("veth")
+            || iface.starts_with("br-")
+            || iface.starts_with("virbr")
+            || iface.starts_with("tun")
+            || iface.starts_with("tap")
+            || iface.starts_with("wg")
+            || iface.starts_with("tailscale")
+            || iface.starts_with("cni")
+            || iface.starts_with("flannel")
+            || iface.starts_with("cali")
+            || iface.starts_with("kube-")
+            || iface.starts_with("podman")
+            || iface.starts_with("dummy");
+        if !is_virtual {
+            phys_rx = phys_rx.saturating_add(rx);
+            phys_tx = phys_tx.saturating_add(tx);
+            has_phys = true;
+        }
+    }
+
+    if has_phys && (phys_rx > 0 || phys_tx > 0) {
+        (Some(phys_rx), Some(phys_tx))
+    } else if has_any {
+        (Some(all_rx), Some(all_tx))
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_os_release(content: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for line in content.lines() {
+        let trim = line.trim();
+        if let Some(val) = trim.strip_prefix("PRETTY_NAME=") {
+            let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        } else if let Some(val) = trim.strip_prefix("NAME=") {
+            let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !cleaned.is_empty() {
+                fallback = Some(cleaned.to_string());
+            }
+        }
+    }
+    fallback
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_vm_stat(content: &str, total_bytes: u64) -> Option<(u64, u64)> {
+    if total_bytes == 0 {
+        return None;
+    }
+    let mut page_size: u64 = 4096;
+    let mut active_pages: u64 = 0;
+    let mut wired_pages: u64 = 0;
+    let mut compressed_pages: u64 = 0;
+    let mut saw_any = false;
+
+    for line in content.lines() {
+        let trim = line.trim();
+        if let Some(pos) = trim.find("page size of ") {
+            let rest = &trim[pos + "page size of ".len()..];
+            if let Some(num_str) = rest.split_whitespace().next() {
+                if let Ok(ps) = num_str.parse::<u64>() {
+                    if ps > 0 {
+                        page_size = ps;
+                    }
+                }
+            }
+            continue;
+        }
+        let Some((k, v)) = trim.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val_str = v.trim().trim_end_matches('.');
+        let Ok(pages) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "Pages active" => {
+                active_pages = pages;
+                saw_any = true;
+            }
+            "Pages wired down" => {
+                wired_pages = pages;
+                saw_any = true;
+            }
+            "Pages occupied by compressor" => {
+                compressed_pages = pages;
+                saw_any = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_any {
+        return None;
+    }
+    let total_mb = (total_bytes / (1024 * 1024)).max(1);
+    let used_bytes = active_pages
+        .saturating_add(wired_pages)
+        .saturating_add(compressed_pages)
+        .saturating_mul(page_size);
+    let used_mb = (used_bytes / (1024 * 1024)).min(total_mb);
+    Some((used_mb, total_mb))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_boottime(content: &str, now_unix_secs: u64) -> Option<String> {
+    let pos = content.find("sec =")?;
+    let rest = content[pos + "sec =".len()..].trim_start();
+    let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let boot_sec = num_str.parse::<u64>().ok()?;
+    Some(format_uptime_seconds(now_unix_secs.saturating_sub(boot_sec) as f64))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_netstat_ibn(content: &str) -> (Option<u64>, Option<u64>) {
+    use std::collections::HashSet;
+
+    let mut seen = HashSet::new();
+    let mut total_rx: u64 = 0;
+    let mut total_tx: u64 = 0;
+    let mut has_any = false;
+
+    for line in content.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 10 {
+            continue;
+        }
+        let iface = parts[0].trim_end_matches('*');
+        if !parts[2].starts_with("<Link#") {
+            continue;
+        }
+        if iface.is_empty()
+            || iface.starts_with("lo")
+            || iface.starts_with("gif")
+            || iface.starts_with("stf")
+            || iface.starts_with("awdl")
+            || iface.starts_with("llw")
+            || iface.starts_with("utun")
+            || iface.starts_with("bridge")
+            || iface.starts_with("ap")
+            || iface.starts_with("anpi")
+            || iface.starts_with("XHC")
+        {
+            continue;
+        }
+        if !seen.insert(iface.to_string()) {
+            continue;
+        }
+        // With link address column (11+ fields): Name Mtu <Link#N> Addr Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
+        // Without link address column (10 fields): Name Mtu <Link#N> Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
+        let (rx_idx, tx_idx) = if parts.len() >= 11 { (6, 9) } else { (5, 8) };
+        let (Ok(rx), Ok(tx)) = (parts[rx_idx].parse::<u64>(), parts[tx_idx].parse::<u64>()) else {
+            continue;
+        };
+        total_rx = total_rx.saturating_add(rx);
+        total_tx = total_tx.saturating_add(tx);
+        has_any = true;
+    }
+
+    if has_any {
+        (Some(total_rx), Some(total_tx))
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unix_local_hostname() -> Option<String> {
+    use std::sync::OnceLock;
+    static HOST: OnceLock<Option<String>> = OnceLock::new();
+    HOST.get_or_init(|| {
+        if let Ok(h) = std::env::var("HOSTNAME") {
+            let t = h.trim();
+            if !t.is_empty() {
+                return Some(t.split('.').next().unwrap_or(t).to_string());
+            }
+        }
+        if let Ok(out) = std::process::Command::new("hostname")
+            .arg("-s")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+            let s = raw.trim();
+            if !s.is_empty() {
+                return Some(s.split('.').next().unwrap_or(s).to_string());
+            }
+        }
+        None
+    })
+    .clone()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_local_unix_disks() -> (f32, f32, f32, Vec<DiskMountInfo>) {
+    {
+        let guard = LOCAL_DISK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, used, total, pct, ref disks)) = *guard {
+            if at.elapsed() < Duration::from_secs(5) {
+                return (used, total, pct, disks.clone());
+            }
+        }
+    }
+    let result = std::process::Command::new("df")
+        .arg("-lPk")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_posix_df_pk_output(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_else(|| (0.0, 1.0, 0.0, Vec::new()));
+
+    {
+        let mut guard = LOCAL_DISK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), result.0, result.1, result.2, result.3.clone()));
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_cpu_ticks() -> Option<(u64, u64)> {
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    const HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(
+            host_priv: u32,
+            flavor: i32,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        static mach_task_self_: u32;
+    }
+
+    let mut ticks = [0u32; 4];
+    let mut count = HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `ticks` holds exactly `HOST_CPU_LOAD_INFO_COUNT` (4) `u32` elements matching
+    // Mach `host_cpu_load_info_data_t` across both Intel x86_64 and Apple Silicon arm64.
+    unsafe {
+        let host = mach_host_self();
+        let kr = host_statistics(
+            host,
+            HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr() as *mut i32,
+            &mut count,
+        );
+        let _ = mach_port_deallocate(mach_task_self_, host);
+        if kr != 0 {
+            return None;
+        }
+    }
+    let user = ticks[0] as u64;
+    let sys = ticks[1] as u64;
+    let idle = ticks[2] as u64;
+    let nice = ticks[3] as u64;
+    let total = user.saturating_add(sys).saturating_add(idle).saturating_add(nice);
+    if total == 0 {
+        None
+    } else {
+        Some((idle, total))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn build_smoothed_unix_local_metrics(
+    tracker_key: &str,
+    os_name: String,
+    os_kernel: Option<String>,
+    hostname: Option<String>,
+    uptime: String,
+    read_cpu: impl Fn() -> Option<(u64, u64)>,
+    raw_mem: Option<(u64, u64)>,
+    net_bytes: (Option<u64>, Option<u64>),
+) -> SystemMetrics {
+    let (disk_used_gb, disk_total_gb, disk_percent, disks) = read_local_unix_disks();
+    let local_ip = get_local_primary_ip();
+    let cores = num_cpus();
+
+    let prev_opt = {
+        let mut guard = STATS_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.get(tracker_key).cloned()
+    };
+
+    let (raw_used_mb, memory_total_mb) = raw_mem.unwrap_or((0, 1));
+
+    // Reuse smoothed sample within 1.2s so multiple split local tabs share one lightweight probe
+    if let Some(ref prev) = prev_opt {
+        if prev.last_time.elapsed() < Duration::from_millis(1200) && memory_total_mb > 0 {
+            let mem_used = if prev.last_mem_used_mb > 0 {
+                prev.last_mem_used_mb.min(memory_total_mb)
+            } else {
+                raw_used_mb
+            };
+            let mem_pct = ((mem_used as f32 / memory_total_mb as f32) * 1000.0).round() / 10.0;
+            return SystemMetrics {
+                os_name,
+                os_kernel,
+                hostname,
+                cpu_usage: prev.last_cpu_usage,
+                cpu_cores: cores,
+                memory_used_mb: mem_used,
+                memory_total_mb,
+                memory_percent: mem_pct,
+                disk_used_gb,
+                disk_total_gb,
+                disk_percent,
+                disks,
+                uptime,
+                ip: local_ip,
+                net_upload_speed: prev.last_net_up.clone(),
+                net_download_speed: prev.last_net_down.clone(),
+                welcome_banner: None,
+            };
+        }
+    }
+
+    let memory_used_mb = if let Some(ref prev) = prev_opt {
+        if prev.last_mem_used_mb > 0 && raw_used_mb > 0 {
+            let diff = (raw_used_mb as i64 - prev.last_mem_used_mb as i64).abs();
+            if diff < 64 {
+                prev.last_mem_used_mb.min(memory_total_mb)
+            } else {
+                (((prev.last_mem_used_mb as f64 * 0.75) + (raw_used_mb as f64 * 0.25)).round() as u64)
+                    .min(memory_total_mb)
+            }
+        } else {
+            raw_used_mb
+        }
+    } else {
+        raw_used_mb
+    };
+    let memory_percent = if memory_total_mb > 0 {
+        ((memory_used_mb as f32 / memory_total_mb as f32) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    // On first call (no previous sample), take a quick 80ms baseline delta so frame 1 shows
+    // real CPU utilization immediately instead of a hardcoded placeholder percentage.
+    let (cur_cpu_idle, cur_cpu_total, cpu_usage) = if let Some(ref prev) = prev_opt {
+        let cur = read_cpu().unwrap_or((prev.last_cpu_idle, prev.last_cpu_total));
+        let total_diff = cur.1.saturating_sub(prev.last_cpu_total);
+        let idle_diff = cur.0.saturating_sub(prev.last_cpu_idle);
+        let pct = if total_diff > 0 {
+            let busy = total_diff.saturating_sub(idle_diff);
+            let raw_cpu = ((busy as f32 / total_diff as f32) * 100.0).clamp(0.0, 100.0);
+            ((prev.last_cpu_usage * 0.6 + raw_cpu * 0.4) * 10.0).round() / 10.0
+        } else {
+            prev.last_cpu_usage
+        };
+        (cur.0, cur.1, pct)
+    } else if let Some(first) = read_cpu() {
+        std::thread::sleep(Duration::from_millis(80));
+        if let Some(second) = read_cpu() {
+            let total_diff = second.1.saturating_sub(first.1);
+            let idle_diff = second.0.saturating_sub(first.0);
+            let pct = if total_diff > 0 {
+                let busy = total_diff.saturating_sub(idle_diff);
+                (((busy as f32 / total_diff as f32) * 100.0).clamp(0.0, 100.0) * 10.0).round()
+                    / 10.0
+            } else {
+                0.0
+            };
+            (second.0, second.1, pct)
+        } else {
+            (first.0, first.1, 0.0)
+        }
+    } else {
+        (0, 0, 0.0)
+    };
+
+    let mut net_upload_speed = "0 B/s".to_string();
+    let mut net_download_speed = "0 B/s".to_string();
+    let mut next_rx = prev_opt.as_ref().map(|p| p.last_rx_bytes).unwrap_or(0);
+    let mut next_tx = prev_opt.as_ref().map(|p| p.last_tx_bytes).unwrap_or(0);
+
+    if let (Some(cur_rx), Some(cur_tx)) = net_bytes {
+        if let Some(ref prev) = prev_opt {
+            let elapsed_secs = prev.last_time.elapsed().as_secs_f32().max(0.5);
+            let rx_diff = cur_rx.saturating_sub(prev.last_rx_bytes);
+            let tx_diff = cur_tx.saturating_sub(prev.last_tx_bytes);
+            net_download_speed = format_network_speed(rx_diff as f32 / elapsed_secs);
+            net_upload_speed = format_network_speed(tx_diff as f32 / elapsed_secs);
+        }
+        next_rx = cur_rx;
+        next_tx = cur_tx;
+    }
+
+    {
+        let mut guard = STATS_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.insert(
+            tracker_key.to_string(),
+            HostTrackedStats {
+                last_rx_bytes: next_rx,
+                last_tx_bytes: next_tx,
+                last_cpu_idle: cur_cpu_idle,
+                last_cpu_total: cur_cpu_total,
+                last_mem_used_mb: memory_used_mb,
+                last_cpu_usage: cpu_usage,
+                last_net_up: net_upload_speed.clone(),
+                last_net_down: net_download_speed.clone(),
+                last_time: Instant::now(),
+            },
+        );
+    }
+
+    SystemMetrics {
+        os_name,
+        os_kernel,
+        hostname,
+        cpu_usage,
+        cpu_cores: cores,
+        memory_used_mb,
+        memory_total_mb,
+        memory_percent,
+        disk_used_gb,
+        disk_total_gb,
+        disk_percent,
+        disks,
+        uptime,
+        ip: local_ip,
+        net_upload_speed,
+        net_download_speed,
+        welcome_banner: None,
+    }
+}
 
 pub fn format_network_speed(bytes_per_sec: f32) -> String {
     if bytes_per_sec >= 1024.0 * 1024.0 {
@@ -160,17 +878,7 @@ fn parse_metrics_block(
         if uptime == "Running" && trim.contains('.') && !trim.contains('/') && !trim.starts_with("cpu") && !trim.contains(':') {
             if let Some(first) = trim.split_whitespace().next() {
                 if let Ok(secs) = first.parse::<f64>() {
-                    let total_secs = secs as u64;
-                    let days = total_secs / 86400;
-                    let hours = (total_secs % 86400) / 3600;
-                    let mins = (total_secs % 3600) / 60;
-                    uptime = if days > 0 {
-                        format!("{}d {}h", days, hours)
-                    } else if hours > 0 {
-                        format!("{}h {}m", hours, mins)
-                    } else {
-                        format!("{}m", mins)
-                    };
+                    uptime = format_uptime_seconds(secs);
                     continue;
                 }
             }
@@ -677,7 +1385,9 @@ pub fn get_local_system_metrics() -> SystemMetrics {
                 lpTotalNumberOfBytes: *mut u64,
                 lpTotalNumberOfFreeBytes: *mut u64,
             ) -> i32;
+            fn GetTickCount64() -> u64;
         }
+        let local_uptime = unsafe { format_uptime_seconds((GetTickCount64() / 1000) as f64) };
 
         // Enumerate local disk drives on Windows
         let mut disks: Vec<DiskMountInfo> = Vec::new();
@@ -795,7 +1505,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
                     disk_total_gb: summary_total_gb,
                     disk_percent: summary_disk_pct,
                     disks,
-                    uptime: "Running".to_string(),
+                    uptime: local_uptime,
                     ip: local_ip.clone(),
                     net_upload_speed: prev.last_net_up.clone(),
                     net_download_speed: prev.last_net_down.clone(),
@@ -890,32 +1600,159 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             disk_total_gb: summary_total_gb,
             disk_percent: summary_disk_pct,
             disks,
-            uptime: "Running".to_string(),
+            uptime: local_uptime,
             ip: local_ip,
             net_upload_speed,
             net_download_speed,
             welcome_banner: None,
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        static LINUX_OS_META: OnceLock<(String, Option<String>)> = OnceLock::new();
+        let (os_name, os_kernel) = LINUX_OS_META
+            .get_or_init(|| {
+                let name = std::fs::read_to_string("/etc/os-release")
+                    .ok()
+                    .and_then(|s| parse_linux_os_release(&s))
+                    .unwrap_or_else(|| "Linux".to_string());
+                let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|k| format!("{} ({})", k, std::env::consts::ARCH));
+                (name, kernel)
+            })
+            .clone();
+
+        let uptime = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .map(format_uptime_seconds)
+            .unwrap_or_else(|| "Running".to_string());
+
+        let raw_mem = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| parse_linux_meminfo(&s));
+
+        let net_bytes = std::fs::read_to_string("/proc/net/dev")
+            .ok()
+            .map(|s| parse_linux_net_dev(&s))
+            .unwrap_or((None, None));
+
+        build_smoothed_unix_local_metrics(
+            "local_linux",
+            os_name,
+            os_kernel,
+            unix_local_hostname(),
+            uptime,
+            || {
+                std::fs::read_to_string("/proc/stat")
+                    .ok()
+                    .and_then(|s| parse_linux_proc_stat(&s))
+            },
+            raw_mem,
+            net_bytes,
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::OnceLock;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static MACOS_META: OnceLock<(String, Option<String>, u64)> = OnceLock::new();
+        let (os_name, os_kernel, total_mem_bytes) = MACOS_META
+            .get_or_init(|| {
+                let run_trim = |prog: &str, args: &[&str]| -> Option<String> {
+                    std::process::Command::new(prog)
+                        .args(args)
+                        .stdin(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                };
+                let prod = run_trim("sw_vers", &["-productName"]).unwrap_or_else(|| "macOS".to_string());
+                let ver = run_trim("sw_vers", &["-productVersion"]).unwrap_or_default();
+                let name = if ver.is_empty() {
+                    prod
+                } else {
+                    format!("{} {}", prod, ver)
+                };
+                let rel = run_trim("uname", &["-r"]);
+                let arch = run_trim("uname", &["-m"]).unwrap_or_else(|| std::env::consts::ARCH.to_string());
+                let kernel = rel.map(|r| format!("Darwin {} ({})", r, arch));
+                let mem_bytes = run_trim("sysctl", &["-n", "hw.memsize"])
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                (name, kernel, mem_bytes)
+            })
+            .clone();
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let uptime = std::process::Command::new("sysctl")
+            .args(["-n", "kern.boottime"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_macos_boottime(&String::from_utf8_lossy(&o.stdout), now_secs))
+            .unwrap_or_else(|| "Running".to_string());
+
+        let raw_mem = std::process::Command::new("vm_stat")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_macos_vm_stat(&String::from_utf8_lossy(&o.stdout), total_mem_bytes));
+
+        let net_bytes = std::process::Command::new("netstat")
+            .arg("-ibn")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_macos_netstat_ibn(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or((None, None));
+
+        build_smoothed_unix_local_metrics(
+            "local_macos",
+            os_name,
+            os_kernel,
+            unix_local_hostname(),
+            uptime,
+            read_macos_cpu_ticks,
+            raw_mem,
+            net_bytes,
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         SystemMetrics {
-            os_name: "macOS / Linux Local Terminal".to_string(),
-            os_kernel: Some("Darwin / Unix Kernel".to_string()),
+            os_name: std::env::consts::OS.to_string(),
+            os_kernel: Some(std::env::consts::ARCH.to_string()),
             hostname: std::env::var("HOSTNAME").ok(),
-            cpu_usage: 10.0,
+            cpu_usage: 0.0,
             cpu_cores: num_cpus(),
-            memory_used_mb: 4096,
-            memory_total_mb: 16384,
-            memory_percent: 25.0,
-            disk_used_gb: 64.0,
-            disk_total_gb: 256.0,
-            disk_percent: 25.0,
+            memory_used_mb: 0,
+            memory_total_mb: 1,
+            memory_percent: 0.0,
+            disk_used_gb: 0.0,
+            disk_total_gb: 1.0,
+            disk_percent: 0.0,
             disks: Vec::new(),
             uptime: "Running".to_string(),
             ip: get_local_primary_ip(),
-            net_upload_speed: "0.0 KB/s".to_string(),
-            net_download_speed: "0.0 KB/s".to_string(),
+            net_upload_speed: "0 B/s".to_string(),
+            net_download_speed: "0 B/s".to_string(),
             welcome_banner: None,
         }
     }
@@ -1111,6 +1948,171 @@ fn num_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_uptime_seconds_handles_ranges_and_invalid_inputs() {
+        assert_eq!(format_uptime_seconds(0.0), "0m");
+        assert_eq!(format_uptime_seconds(59.9), "0m");
+        assert_eq!(format_uptime_seconds(18.0 * 60.0), "18m");
+        assert_eq!(format_uptime_seconds(3.0 * 3600.0 + 12.0 * 60.0), "3h 12m");
+        assert_eq!(format_uptime_seconds(2.0 * 86400.0 + 4.0 * 3600.0 + 30.0), "2d 4h");
+        assert_eq!(format_uptime_seconds(-5.0), "Running");
+        assert_eq!(format_uptime_seconds(f64::NAN), "Running");
+        assert_eq!(format_uptime_seconds(f64::INFINITY), "Running");
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_sums_idle_iowait_and_total() {
+        let sample = "\
+cpu  100 20 30 400 50 5 10 15 0 0
+cpu0 50 10 15 200 25 2 5 7 0 0
+";
+        assert_eq!(parse_linux_proc_stat(sample), Some((450, 630)));
+        assert_eq!(parse_linux_proc_stat("cpu  0 0 0 0\n"), None);
+        assert_eq!(parse_linux_proc_stat("intr 123\n"), None);
+    }
+
+    #[test]
+    fn parse_linux_meminfo_prefers_mem_available_and_falls_back() {
+        let with_avail = "\
+MemTotal:       16384000 kB
+MemFree:         2048000 kB
+MemAvailable:   10240000 kB
+Buffers:          512000 kB
+Cached:          4096000 kB
+";
+        assert_eq!(parse_linux_meminfo(with_avail), Some((6000, 16000)));
+
+        let legacy = "\
+MemTotal:        8192000 kB
+MemFree:         1024000 kB
+Buffers:          512000 kB
+Cached:          2048000 kB
+SReclaimable:     512000 kB
+";
+        assert_eq!(parse_linux_meminfo(legacy), Some((4000, 8000)));
+        assert_eq!(parse_linux_meminfo("MemFree: 1024 kB\n"), None);
+    }
+
+    #[test]
+    fn parse_linux_net_dev_skips_loopback_and_virtual_nics() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 999999 10 0 0 0 0 0 0 888888 10 0 0 0 0 0 0
+  eth0: 1000   10 0 0 0 0 0 0 2000   10 0 0 0 0 0 0
+docker0: 5000  10 0 0 0 0 0 0 6000   10 0 0 0 0 0 0
+vethab12: 7000 10 0 0 0 0 0 0 8000   10 0 0 0 0 0 0
+";
+        assert_eq!(parse_linux_net_dev(sample), (Some(1000), Some(2000)));
+
+        let virtual_only = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 999999 10 0 0 0 0 0 0 888888 10 0 0 0 0 0 0
+docker0: 5000  10 0 0 0 0 0 0 6000   10 0 0 0 0 0 0
+";
+        assert_eq!(parse_linux_net_dev(virtual_only), (Some(5000), Some(6000)));
+    }
+
+    #[test]
+    fn parse_linux_os_release_prefers_pretty_name() {
+        let sample = "\
+NAME=\"Ubuntu\"
+PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"
+";
+        assert_eq!(
+            parse_linux_os_release(sample).as_deref(),
+            Some("Ubuntu 24.04.1 LTS")
+        );
+        let fallback = "NAME='Alpine Linux'\nID=alpine\n";
+        assert_eq!(
+            parse_linux_os_release(fallback).as_deref(),
+            Some("Alpine Linux")
+        );
+    }
+
+    #[test]
+    fn parse_posix_df_pk_handles_linux_and_macos_apfs_and_spaces() {
+        let mac_sample = "\
+Filesystem     1024-blocks      Used Available Capacity  Mounted on
+/dev/disk3s1s1   524288000  10485760 209715200     5%    /
+devfs                  200       200         0   100%    /dev
+/dev/disk3s6     524288000   2097152 209715200     1%    /System/Volumes/VM
+/dev/disk3s5     524288000 104857600 209715200    34%    /System/Volumes/Data
+map auto_home            0         0         0   100%    /System/Volumes/Data/home
+/dev/disk4s1     104857600  52428800  52428800    50%    /Volumes/My External Drive
+";
+        let (used, total, pct, disks) = parse_posix_df_pk_output(mac_sample);
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].mount_point, "/System/Volumes/Data");
+        assert_eq!(disks[1].mount_point, "/Volumes/My External Drive");
+        assert!((used - 100.0).abs() < 0.2);
+        assert!((total - 500.0).abs() < 0.2);
+        assert!((pct - 20.0).abs() < 0.2);
+
+        let linux_sample = "\
+Filesystem     1024-blocks     Used Available Capacity Mounted on
+tmpfs              4096000     1024   4094976       1% /run
+/dev/nvme0n1p2   104857600 41943040  62914560      40% /
+";
+        let (l_used, l_total, l_pct, l_disks) = parse_posix_df_pk_output(linux_sample);
+        assert_eq!(l_disks.len(), 1);
+        assert_eq!(l_disks[0].mount_point, "/");
+        assert!((l_used - 40.0).abs() < 0.2);
+        assert!((l_total - 100.0).abs() < 0.2);
+        assert!((l_pct - 40.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn parse_macos_vm_stat_handles_apple_silicon_page_size_and_clamping() {
+        let sample = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               10000.
+Pages active:                            200000.
+Pages wired down:                        100000.
+Pages occupied by compressor:             50000.
+";
+        let total_bytes = 16u64 * 1024 * 1024 * 1024;
+        // (200000 + 100000 + 50000) * 16384 / (1024*1024) = 5468 MB
+        assert_eq!(parse_macos_vm_stat(sample, total_bytes), Some((5468, 16384)));
+
+        // Clamp used_mb to total_mb when pages exceed reported total
+        let small_total = 1024u64 * 1024 * 1024;
+        assert_eq!(parse_macos_vm_stat(sample, small_total), Some((1024, 1024)));
+        assert_eq!(parse_macos_vm_stat(sample, 0), None);
+    }
+
+    #[test]
+    fn parse_macos_boottime_extracts_uptime() {
+        let sample = "{ sec = 1700000000, usec = 123456 } Tue Nov 14 22:13:20 2023\n";
+        let now = 1_700_000_000 + 86_400 + 2 * 3600;
+        assert_eq!(parse_macos_boottime(sample, now).as_deref(), Some("1d 2h"));
+        assert_eq!(parse_macos_boottime("invalid", now), None);
+    }
+
+    #[test]
+    fn parse_macos_netstat_ibn_handles_mac_and_no_mac_rows_and_dedups() {
+        let sample = "\
+Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
+lo0        16384 <Link#1>                       1000000     0 9999999999  1000000     0 9999999999     0
+en0        1500  <Link#6>      a4:83:e7:11:22:33    500     0      12345      300     0       6789     0
+en0        1500  192.168.1/24  192.168.1.10         500     0      12345      300     0       6789     0
+en0        1500  <Link#6>      a4:83:e7:11:22:33    999     0      99999      999     0      99999     0
+en1        1500  <Link#7>                            50     0       1000       40     0        500     0
+utun0      1380  <Link#10>                          100     0      50000      100     0      50000     0
+awdl0*     1500  <Link#11>     aa:bb:cc:dd:ee:ff    100     0      40000      100     0      40000     0
+";
+        assert_eq!(
+            parse_macos_netstat_ibn(sample),
+            (Some(12345 + 1000), Some(6789 + 500))
+        );
+    }
 }
 
 

@@ -1872,7 +1872,9 @@ async fn get_session_system_metrics(
             .map_err(|e| format!("System monitor query error: {}", e))?;
         }
     }
-    Ok(remote::get_local_system_metrics())
+    tokio::task::spawn_blocking(remote::get_local_system_metrics)
+        .await
+        .map_err(|e| format!("Local metrics query error: {}", e))
 }
 
 #[tauri::command]

@@ -163,6 +163,7 @@ export function App() {
       type: 'local',
       groupId: 'default',
       active: true,
+      connectionStatus: 'connected',
     },
   ]);
   const [activeSessionId, setActiveSessionId] = useState<string>('local-1');
@@ -720,6 +721,7 @@ export function App() {
       type: 'local',
       groupId: 'default',
       active: true,
+      connectionStatus: 'connected',
     };
     setActiveSessions((prev) => [...prev, newLocal]);
     setActiveSessionId(newId);
@@ -782,6 +784,7 @@ export function App() {
           type: 'local',
           groupId: 'default',
           active: true,
+          connectionStatus: 'connected',
         });
         chosenIds.push(newId);
       }
@@ -944,6 +947,7 @@ export function App() {
       type: 'local',
       groupId: 'default',
       active: true,
+      connectionStatus: 'connected',
     };
     setActiveSessions((prev) => [...prev, newLocal]);
 
@@ -1517,6 +1521,7 @@ export function App() {
         type: 'local',
         groupId: 'default',
         active: true,
+        connectionStatus: 'connected',
       };
       setActiveSessions([defaultLocal]);
       setActiveSessionId(defaultLocal.id);
@@ -1615,6 +1620,7 @@ export function App() {
           type: 'local',
           groupId: 'default',
           active: true,
+          connectionStatus: 'connected',
         };
         setActiveSessions((prev) => [...prev, newLocal]);
         setSplitLayout('split-h');
@@ -1650,6 +1656,7 @@ export function App() {
           type: 'local',
           groupId: 'default',
           active: true,
+          connectionStatus: 'connected',
         };
         setActiveSessions((prev) => [...prev, newLocal]);
         setSplitLayout('split-v');

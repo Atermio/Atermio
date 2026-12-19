@@ -120,4 +120,35 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
     });
     expect(onDisconnected).not.toHaveBeenCalled();
   });
+
+  it('polls and renders local session metrics immediately even when connectionStatus is unset', async () => {
+    setLanguage('en-US');
+    invokeMock.mockResolvedValueOnce({
+      ...MOCK_METRICS,
+      os_name: 'macOS 15.2',
+      os_kernel: 'Darwin 24.2.0 (arm64)',
+      hostname: 'dev-macbook',
+      cpu_usage: 14.2,
+      cpu_cores: 10,
+      uptime: '2d 5h',
+    });
+    const localSession: Session = {
+      id: 'local-1',
+      name: 'Local Terminal',
+      type: 'local',
+      groupId: 'default',
+      active: true,
+    };
+
+    render(<RemoteStatusBar session={localSession} />);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('get_session_system_metrics', { session: null });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('14.2%')).toBeTruthy();
+    });
+    expect(screen.getByText('[10 Cores]')).toBeTruthy();
+    expect(screen.getByText('2d 5h')).toBeTruthy();
+  });
 });
