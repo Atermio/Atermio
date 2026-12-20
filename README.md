@@ -10,7 +10,7 @@
 
 <p><strong>English</strong> &nbsp;|&nbsp; <a href="./README.zh-CN.md">简体中文</a></p>
 
-<p><a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-10b981?style=flat-square" alt="Apache 2.0 License" height="24" /></a>&nbsp;<img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" height="24" />&nbsp;<img src="https://img.shields.io/badge/Rust-2024-EA4335?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024" height="24" />&nbsp;<img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=0c1220" alt="React 19" height="24" />&nbsp;<img src="https://img.shields.io/badge/TypeScript-6-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 6" height="24" />&nbsp;<img src="https://img.shields.io/badge/MCP-Server%20%2B%20Client-8b5cf6?style=flat-square" alt="Bidirectional MCP" height="24" />&nbsp;<img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat-square" alt="Cross Platform" height="24" /></p>
+<p><a href="https://atermio.com"><img src="https://img.shields.io/badge/Website-atermio.com-0ea5e9?style=flat-square" alt="Official Website" height="24" /></a>&nbsp;<a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-10b981?style=flat-square" alt="Apache 2.0 License" height="24" /></a>&nbsp;<img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" height="24" />&nbsp;<img src="https://img.shields.io/badge/Rust-2024-EA4335?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024" height="24" />&nbsp;<img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=0c1220" alt="React 19" height="24" />&nbsp;<img src="https://img.shields.io/badge/TypeScript-6-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 6" height="24" />&nbsp;<img src="https://img.shields.io/badge/MCP-Server%20%2B%20Client-8b5cf6?style=flat-square" alt="Bidirectional MCP" height="24" />&nbsp;<img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat-square" alt="Cross Platform" height="24" /></p>
 
 <p>
   <a href="#-why-atermio">Why Atermio</a> •
@@ -20,14 +20,14 @@
   <a href="#-three-handcrafted-themes">Themes</a> •
   <a href="#-full-feature-matrix">Features</a> •
   <a href="#-quick-start">Quick Start</a> •
-  <a href="./docs/index.html">Official Website</a>
+  <a href="https://atermio.com">Official Website</a>
 </p>
 
 <br />
 
 <img src="./docs/media/atermio-promo.gif" alt="Atermio 9-Scene Product Showcase" width="100%" />
 
-> 🎬 **Interactive 60fps Web Film & Official Site**: Open [`docs/media/promo.html`](./docs/media/promo.html) for the 9-chapter 60fps interactive bilingual showcase, or open [`docs/index.html`](./docs/index.html) to explore the official interactive product website.
+> 🎬 **Interactive 60fps Web Film & Official Site**: Watch the 9-chapter 60fps interactive showcase at [atermio.com/media/promo.html](https://atermio.com/media/promo.html), or visit the official website at [atermio.com](https://atermio.com).
 
 </div>
 
@@ -254,7 +254,7 @@ Atermio/
 │       ├── switch_cli.rs       # H3C / Huawei / Cisco / Ruijie state machine & wrapped echo tracker
 │       └── ...                 # Unified PTY, SSH/SFTP/SCP/FTP/Telnet/Serial/RDP/VNC/SPICE/X11, Vault, Updater
 ├── replaykit/                  # Standalone network switch terminal replay & regression harness
-├── docs/                       # Official static product website (index.html) & bilingual media (media/ & media/en/)
+├── docs/                       # Official website (https://atermio.com) & bilingual media (media/ & media/en/)
 ├── DESIGN.md                   # Detailed architecture & design specification
 └── LICENSE                     # Apache License 2.0
 ```
