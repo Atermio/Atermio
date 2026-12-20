@@ -558,7 +558,10 @@ mod win_impl {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        #[cfg(target_pointer_width = "64")]
         fn GetClassLongPtrW(hwnd: isize, index: i32) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn GetClassLongW(hwnd: isize, index: i32) -> u32;
         fn CreateIconFromResourceEx(
             presbits: *const u8,
             dw_res_size: u32,
@@ -708,6 +711,18 @@ mod win_impl {
         }
     }
 
+    #[inline]
+    unsafe fn get_class_long_ptr_w(hwnd: isize, index: i32) -> isize {
+        #[cfg(target_pointer_width = "64")]
+        unsafe {
+            GetClassLongPtrW(hwnd, index)
+        }
+        #[cfg(target_pointer_width = "32")]
+        unsafe {
+            GetClassLongW(hwnd, index) as usize as isize
+        }
+    }
+
     fn resolve_app_icons(owner_hwnd: isize) -> (Option<OwnedIcon>, Option<OwnedIcon>) {
         let mut small = None;
         let mut big = None;
@@ -716,7 +731,7 @@ mod win_impl {
             unsafe {
                 let mut h_sm = SendMessageW(owner_hwnd, WM_GETICON, ICON_SMALL, 0);
                 if h_sm == 0 {
-                    h_sm = GetClassLongPtrW(owner_hwnd, GCLP_HICONSM);
+                    h_sm = get_class_long_ptr_w(owner_hwnd, GCLP_HICONSM);
                 }
                 if h_sm != 0 {
                     small = Some(OwnedIcon {
@@ -727,7 +742,7 @@ mod win_impl {
 
                 let mut h_big = SendMessageW(owner_hwnd, WM_GETICON, ICON_BIG, 0);
                 if h_big == 0 {
-                    h_big = GetClassLongPtrW(owner_hwnd, GCLP_HICON);
+                    h_big = get_class_long_ptr_w(owner_hwnd, GCLP_HICON);
                 }
                 if h_big != 0 {
                     big = Some(OwnedIcon {
