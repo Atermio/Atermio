@@ -233,6 +233,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Include *.exe,*.msi | Copy-Item -Destination release-artifacts/
+          $ver = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if (Test-Path src-tauri/target/release/atermio.exe) {
+            Copy-Item src-tauri/target/release/atermio.exe "release-artifacts/Atermio_${ver}_x64_portable.exe"
+          }
           Get-ChildItem release-artifacts/
 
       - name: Upload Windows test artifacts
@@ -284,6 +288,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           Get-ChildItem -Path src-tauri/target/i686-pc-windows-msvc/release/bundle -Recurse -Include *.exe,*.msi | Copy-Item -Destination release-artifacts/
+          $ver = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if (Test-Path src-tauri/target/i686-pc-windows-msvc/release/atermio.exe) {
+            Copy-Item src-tauri/target/i686-pc-windows-msvc/release/atermio.exe "release-artifacts/Atermio_${ver}_x86_portable.exe"
+          }
           Get-ChildItem release-artifacts/
 
       - name: Upload Windows x86 test artifacts
