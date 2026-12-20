@@ -963,6 +963,7 @@ impl UnifiedPtyManager {
                 rt.idle_async_last_emitted.clear();
             }
             rt.cmd_raw_since_start.clear();
+            rt.raw_marker_tail.clear();
             if open_native_canvas {
                 // Defer opening NativeCanvas until the CLI proves it launched/connected cleanly
                 // (prevents flashing full-screen on `command not found` or instant `Connection refused`).

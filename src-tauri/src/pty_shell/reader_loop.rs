@@ -28,8 +28,8 @@ use super::protocol::{
     has_unambiguous_primary_tui_signal, is_known_fullscreen_primary_tui_cmd,
     is_meaningful_idle_async_output, line_looks_like_password_prompt,
     looks_like_network_switch_banner, looks_like_post_menu_shell_prompt, looks_like_ssh_auth_error,
-    parse_protocol_frame, should_promote_primary_tui, slice_after_c_marker, split_at_c_marker,
-    split_at_osc133_c, ProtocolFrame,
+    parse_protocol_frame, parse_protocol_frames_with_offsets, should_promote_primary_tui,
+    slice_after_c_marker, split_at_c_marker, split_at_osc133_c, ProtocolFrame,
 };
 use super::types::{
     next_canvas_epoch, normalize_osc7_cwd, ShellKind, UnifiedAltDataChunk, UnifiedAltScreenEvent,
@@ -87,6 +87,40 @@ pub(super) fn append_raw_marker_tail(tail: &mut String, chunk: &str) {
         }
         tail.drain(..cut);
     }
+}
+
+/// Searches `rt.raw_marker_tail` for a complete, **unconsumed** `Ready` or `CommandEnd` protocol
+/// marker belonging to `pending_nest_nonce` or any active frame in `shell_stack`.
+/// Strictly ignores `CommandStart` (`C`), already-consumed `CommandEnd` (`seq <= last_d_seq`),
+/// and incomplete prefixes so active alt-screen TUIs (`watch`, `tmux`, `vim`, `htop`, `less`)
+/// are NEVER falsely ejected by the preceding command's `C` marker.
+pub(super) fn find_unconsumed_raw_marker_offset(rt: &SessionRuntime) -> Option<usize> {
+    if !rt.raw_marker_tail.contains("__AITM_") {
+        return None;
+    }
+    if let Some(ref pn) = rt.pending_nest_nonce {
+        for (off, frame) in parse_protocol_frames_with_offsets(&rt.raw_marker_tail, pn) {
+            if matches!(frame, ProtocolFrame::Ready { .. }) {
+                return Some(off);
+            }
+        }
+    }
+    for (idx, f) in rt.shell_stack.iter().enumerate().rev() {
+        for (off, frame) in parse_protocol_frames_with_offsets(&rt.raw_marker_tail, &f.nonce) {
+            let unconsumed = match frame {
+                ProtocolFrame::Ready { .. } => idx == 0 && rt.ready_info.is_none(),
+                ProtocolFrame::CommandEnd { seq: Some(s), .. } => s > f.last_d_seq,
+                ProtocolFrame::CommandEnd { seq: None, .. } => {
+                    rt.active_cmd.phase != ActiveCmdPhase::Idle
+                }
+                ProtocolFrame::CommandStart { .. } => false,
+            };
+            if unconsumed {
+                return Some(off);
+            }
+        }
+    }
+    None
 }
 
 /// Idempotently finalizes a terminated unified PTY session (triggered either by the `child.wait()`
@@ -389,27 +423,20 @@ impl UnifiedPtyManager {
                             // chunk-split `__AITM_<nonce>_` markers still self-heal alt-screen and
                             // recover `Ready`/`CommandEnd` even if VT grid state was corrupted.
                             append_raw_marker_tail(&mut rt.raw_marker_tail, &text);
-                            // Self-heal stale alt-screen state if an authenticated protocol marker from our
-                            // shell stack arrives on the primary buffer (e.g. a pager/TUI crashed or exited
-                            // without emitting `CSI ?1049l`), including when split across adjacent chunks.
-                            if rt.vt.in_alt_screen
-                                && (text.contains("__AITM_") || rt.raw_marker_tail.contains("__AITM_"))
-                            {
-                                let nonces = rt.all_nonces();
-                                let has_own_marker = nonces.iter().any(|n| {
-                                    let pat = format!("__AITM_{}_", n);
-                                    text.contains(&pat) || rt.raw_marker_tail.contains(&pat)
-                                });
-                                if has_own_marker {
-                                    rt.vt.in_alt_screen = false;
-                                    if !rt.in_native_canvas {
-                                        rt.canvas_epoch = next_canvas_epoch();
-                                        rt.alt_screen_buf.clear();
-                                        rt.alt_screen_seq = 0;
-                                        emit_alt_transitions.push((false, "alt_screen", false, false, rt.canvas_epoch, None));
-                                    }
-                                    state_event = Some(rt.state_snapshot(&sid_reader));
+                            // Self-heal stale alt-screen state ONLY when a complete, unconsumed `Ready`
+                            // or `CommandEnd` (`D`) marker from our shell stack arrives (e.g. a pager/TUI
+                            // crashed or exited without emitting `CSI ?1049l`), including across split
+                            // chunks. Strictly ignores `CommandStart` (`C`) and stale `D` frames so
+                            // `watch`, `tmux`, `vim`, `htop`, etc. are never falsely ejected on entry.
+                            if rt.vt.in_alt_screen && find_unconsumed_raw_marker_offset(&rt).is_some() {
+                                rt.vt.in_alt_screen = false;
+                                if !rt.in_native_canvas {
+                                    rt.canvas_epoch = next_canvas_epoch();
+                                    rt.alt_screen_buf.clear();
+                                    rt.alt_screen_seq = 0;
+                                    emit_alt_transitions.push((false, "alt_screen", false, false, rt.canvas_epoch, None));
                                 }
+                                state_event = Some(rt.state_snapshot(&sid_reader));
                             }
                             let was_alt = rt.vt.in_alt_screen;
                             let was_native = rt.in_native_canvas;
@@ -571,6 +598,7 @@ impl UnifiedPtyManager {
                                 if entering {
                                     rt.active_cmd.used_interactive_canvas = true;
                                     rt.active_cmd.entered_alt_screen = true;
+                                    rt.raw_marker_tail.clear();
                                     if rt.pending_pty_resize.is_some() {
                                         flush_pending_resize = true;
                                     }
@@ -861,40 +889,15 @@ impl UnifiedPtyManager {
                                         // `Ready` or `CommandEnd` marker even if broken VT modes (`CSI ?7l`,
                                         // `ESC ( 0`, stuck OSC/DCS string, or ConPTY row overwrite) prevented
                                         // `VtGrid` from rendering it verbatim.
-                                        let raw_tail = rt.raw_marker_tail.clone();
-                                        let has_unconsumed_raw = if raw_tail.contains("__AITM_") {
-                                            let pend_hit = rt.pending_nest_nonce.as_deref().is_some_and(|pn| {
-                                                matches!(
-                                                    parse_protocol_frame(&raw_tail, pn),
-                                                    Some(ProtocolFrame::Ready { .. })
-                                                )
-                                            });
-                                            let stack_hit = rt.shell_stack.iter().enumerate().any(|(idx, f)| {
-                                                match parse_protocol_frame(&raw_tail, &f.nonce) {
-                                                    Some(ProtocolFrame::Ready { .. }) => {
-                                                        idx == 0 && rt.ready_info.is_none()
-                                                    }
-                                                    Some(ProtocolFrame::CommandEnd { seq: Some(s), .. }) => {
-                                                        s > f.last_d_seq
-                                                    }
-                                                    Some(ProtocolFrame::CommandEnd { seq: None, .. }) => {
-                                                        rt.active_cmd.phase != ActiveCmdPhase::Idle
-                                                    }
-                                                    _ => false,
-                                                }
-                                            });
-                                            pend_hit || stack_hit
-                                        } else {
-                                            false
-                                        };
-                                        if !has_unconsumed_raw {
+                                        let Some(raw_off) = find_unconsumed_raw_marker_offset(&rt) else {
                                             break;
-                                        }
+                                        };
+                                        let raw_slice = rt.raw_marker_tail[raw_off..].to_string();
                                         let cur_abs = rt.vt.abs_cursor_row();
                                         fallback_lines = vec![LogicalLine {
                                             start_abs_row: cur_abs + 1,
                                             end_abs_row: cur_abs + 1,
-                                            plain: raw_tail,
+                                            plain: raw_slice,
                                             colored: String::new(),
                                         }];
                                         &fallback_lines

@@ -47,18 +47,7 @@ pub(super) fn decode_b64_utf8(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Parses a single logical plain-text line for our per-session nonce protocol markers.
-/// Format:
-/// - `__AITM_<nonce>_C__` or `__AITM_<nonce>_C_<seq>__`
-/// - `__AITM_<nonce>_D_<ec>|<cwdB64>|<hostB64>|<userB64>[|<seq>]__`
-/// - `__AITM_<nonce>_READY_<cwdB64>|<hostB64>|<userB64>|<osB64>|<kernelB64>|<shellKind>__`
-pub fn parse_protocol_frame(plain_line: &str, nonce: &str) -> Option<ProtocolFrame> {
-    let prefix = format!("__AITM_{}_", nonce);
-    let start = plain_line.find(&prefix)?;
-    let after_prefix = &plain_line[start + prefix.len()..];
-    let end = after_prefix.find("__")?;
-    let payload = &after_prefix[..end];
-
+fn parse_protocol_payload(payload: &str) -> Option<ProtocolFrame> {
     if payload == "C" {
         return Some(ProtocolFrame::CommandStart { seq: None });
     }
@@ -115,6 +104,51 @@ pub fn parse_protocol_frame(plain_line: &str, nonce: &str) -> Option<ProtocolFra
     }
 
     None
+}
+
+/// Parses a single logical plain-text line for our per-session nonce protocol markers.
+/// Format:
+/// - `__AITM_<nonce>_C__` or `__AITM_<nonce>_C_<seq>__`
+/// - `__AITM_<nonce>_D_<ec>|<cwdB64>|<hostB64>|<userB64>[|<seq>]__`
+/// - `__AITM_<nonce>_READY_<cwdB64>|<hostB64>|<userB64>|<osB64>|<kernelB64>|<shellKind>__`
+pub fn parse_protocol_frame(plain_line: &str, nonce: &str) -> Option<ProtocolFrame> {
+    let prefix = format!("__AITM_{}_", nonce);
+    let start = plain_line.find(&prefix)?;
+    let after_prefix = &plain_line[start + prefix.len()..];
+    let end = after_prefix.find("__")?;
+    parse_protocol_payload(&after_prefix[..end])
+}
+
+/// Scans `text` for every complete nonce-framed protocol marker (`__AITM_<nonce>_...__`),
+/// returning `(byte_offset, ProtocolFrame)` pairs in stream order.
+/// Safely locates trailing `CommandEnd` / `Ready` markers even when an earlier `CommandStart`,
+/// stale marker, or malformed prefix precedes them in a rolling raw-stream tail buffer.
+pub(super) fn parse_protocol_frames_with_offsets(
+    text: &str,
+    nonce: &str,
+) -> Vec<(usize, ProtocolFrame)> {
+    let prefix = format!("__AITM_{}_", nonce);
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let Some(rel_start) = text[cursor..].find(&prefix) else {
+            break;
+        };
+        let abs_start = cursor + rel_start;
+        let payload_start = abs_start + prefix.len();
+        let Some(rel_end) = text[payload_start..].find("__") else {
+            break;
+        };
+        let payload = &text[payload_start..payload_start + rel_end];
+        if let Some(frame) = parse_protocol_payload(payload) {
+            out.push((abs_start, frame));
+            cursor = payload_start + rel_end + 2;
+        } else {
+            // Do not skip over `__` in case it begins the next valid `__AITM_<nonce>_...__` frame.
+            cursor = payload_start + rel_end;
+        }
+    }
+    out
 }
 
 /// Normalizes a raw shell prompt (`PS1`/`PROMPT`) captured from a POSIX shell (`ksh`, `bash`, `zsh`, `sh`)

@@ -2440,3 +2440,64 @@ fn gateshell_bastion_tui_menu_detection_and_viewport_snapshot() {
         "Activate the web console with: systemctl enable --now cockpit.socket\nLast login: Tue Dec 15 10:47:10 2026 from 10.0.2.202"
     );
 }
+
+#[test]
+fn alt_screen_self_heal_ignores_command_start_and_recovers_chunk_split_command_end() {
+    use super::reader_loop::{append_raw_marker_tail, find_unconsumed_raw_marker_offset};
+
+    let nonce = "a1b2c3d4";
+    let mut rt = make_test_runtime(ShellKind::Bash, false);
+    rt.shell_stack[0].nonce = nonce.to_string();
+    rt.shell_stack[0].last_c_seq = 5;
+    rt.shell_stack[0].last_d_seq = 4;
+    rt.ready_info = Some(UnifiedSessionInfo {
+        session_id: "sess-alt".into(),
+        cwd: "/root".into(),
+        hostname: "ks".into(),
+        user: "root".into(),
+        os_name: "Rocky Linux 9".into(),
+        os_kernel: "5.14".into(),
+        welcome_banner: String::new(),
+        shell_kind: "bash".into(),
+        is_switch: false,
+        prompt: "[root@ks ~]#".into(),
+    });
+    rt.active_cmd.phase = ActiveCmdPhase::Running;
+    rt.vt.in_alt_screen = true;
+
+    // Regression guard (`watch -n 1 date` / `tmux new -s test1`): the command's own `C` marker
+    // and previously consumed `D` marker sitting in `raw_marker_tail` MUST NEVER eject alt-screen!
+    append_raw_marker_tail(
+        &mut rt.raw_marker_tail,
+        &format!(
+            "__AITM_{n}_D_0|L3Jvb3Q=|a3M=|cm9vdA==|4|__\r\n__AITM_{n}_C_5__\r\n\x1b[?1049h\x1b[1;1HEvery 1.0s: date",
+            n = nonce
+        ),
+    );
+    assert_eq!(
+        find_unconsumed_raw_marker_offset(&rt),
+        None,
+        "stale D_4 and current C_5 must never falsely exit alt-screen"
+    );
+
+    // Partial chunk-split D_5 (no closing `__` yet) must also wait cleanly
+    append_raw_marker_tail(
+        &mut rt.raw_marker_tail,
+        &format!("\r\n__AITM_{n}_garbage__AITM_{n}_D_0|L3Jvb3Q=", n = nonce),
+    );
+    assert_eq!(find_unconsumed_raw_marker_offset(&rt), None);
+
+    // Second half of chunk-split D_5 arrives -> must self-heal and point straight at D_5
+    append_raw_marker_tail(&mut rt.raw_marker_tail, "|a3M=|cm9vdA==|5|__\r\n");
+    let off = find_unconsumed_raw_marker_offset(&rt)
+        .expect("complete unconsumed D_5 must trigger alt-screen self-heal and Pass 1 recovery");
+    assert!(
+        rt.raw_marker_tail[off..].starts_with(&format!("__AITM_{}_D_0|", nonce)),
+        "returned slice must start directly at the fresh D_5 marker, got: {}",
+        &rt.raw_marker_tail[off..]
+    );
+    assert!(matches!(
+        parse_protocol_frame(&rt.raw_marker_tail[off..], nonce),
+        Some(ProtocolFrame::CommandEnd { seq: Some(5), .. })
+    ));
+}
