@@ -132,6 +132,7 @@ interface SettingsModalProps {
   onOpenImport?: () => void;
   onOpenCloudSync?: () => void;
   onOpenUpdater?: () => void;
+  availableUpdateVersion?: string | null;
   onOpenLogs?: () => void;
 }
 
@@ -145,6 +146,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenImport,
   onOpenCloudSync,
   onOpenUpdater,
+  availableUpdateVersion,
   onOpenLogs,
 }) => {
   const { lang, t } = useI18n();
@@ -3217,7 +3219,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
 
           {/* ==================== Tab 7: Software Update ==================== */}
-          {activeTab === 'updater' && <SettingsUpdaterTab onOpenUpdater={onOpenUpdater} />}
+          {activeTab === 'updater' && (
+            <SettingsUpdaterTab
+              onOpenUpdater={onOpenUpdater}
+              availableUpdateVersion={availableUpdateVersion}
+            />
+          )}
 
             </div>
 

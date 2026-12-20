@@ -33,6 +33,8 @@ import {
 interface UpdateModalProps {
   isOpen: boolean;
   onClose: () => void;
+  initialUpdateInfo?: UpdateInfo | null;
+  onUpdateResult?: (info: UpdateInfo) => void;
 }
 
 function formatByteSize(bytes: number): string {
@@ -42,7 +44,12 @@ function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => {
+export const UpdateModal: React.FC<UpdateModalProps> = ({
+  isOpen,
+  onClose,
+  initialUpdateInfo = null,
+  onUpdateResult,
+}) => {
   const { t } = useI18n();
   const [appVersion, setAppVersion] = useState(CURRENT_APP_VERSION);
   const [serverUrl, setServerUrlState] = useState('');
@@ -99,6 +106,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
         const info = await checkForUpdates(targetUrl, simulate);
         setAppVersion(info.currentVersion);
         setUpdateInfo(info);
+        if (!simulate) {
+          onUpdateResult?.(info);
+        }
       } catch (err) {
         const ver = await getCurrentAppVersion();
         setAppVersion(ver);
@@ -113,8 +123,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
         setIsChecking(false);
       }
     },
-    [clearSimTimer, t]
+    [clearSimTimer, onUpdateResult, t]
   );
+
+  const initialUpdateInfoRef = useRef<UpdateInfo | null>(initialUpdateInfo);
+  initialUpdateInfoRef.current = initialUpdateInfo;
 
   useEffect(() => {
     if (!isOpen) {
@@ -129,6 +142,13 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ isOpen, onClose }) => 
     setDownloadStatus('idle');
     setDownloadError(null);
     setDownloadedFilePath(null);
+    const cached = initialUpdateInfoRef.current;
+    if (cached && cached.hasUpdate && !cached.isSimulated) {
+      setAppVersion(cached.currentVersion);
+      setUpdateInfo(cached);
+      setIsChecking(false);
+      return;
+    }
     void getCurrentAppVersion().then(setAppVersion);
     void handleCheck(false, freshUrl);
   }, [isOpen, handleCheck, clearSimTimer]);

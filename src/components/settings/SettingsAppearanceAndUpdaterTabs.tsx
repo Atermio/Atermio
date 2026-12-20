@@ -1,7 +1,15 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowUpCircle, Check, Languages, Palette } from 'lucide-react';
 import { useI18n } from '../../utils/i18n';
 import { useTheme } from '../../utils/theme';
+import {
+  UPDATE_PREFS_UPDATED_EVENT,
+  getLastUpdateCheckedAt,
+  getUpdateAutoCheck,
+  getUpdateCheckIntervalHours,
+  setUpdateAutoCheck,
+  setUpdateCheckIntervalHours,
+} from '../../utils/updater';
 
 export const SettingsAppearanceTab: React.FC = () => {
   const { t, lang, setLanguage } = useI18n();
@@ -142,23 +150,53 @@ export const SettingsAppearanceTab: React.FC = () => {
 
 export interface SettingsUpdaterTabProps {
   onOpenUpdater?: () => void;
+  availableUpdateVersion?: string | null;
 }
 
-export const SettingsUpdaterTab: React.FC<SettingsUpdaterTabProps> = ({ onOpenUpdater }) => {
-  const { t } = useI18n();
+export const SettingsUpdaterTab: React.FC<SettingsUpdaterTabProps> = ({
+  onOpenUpdater,
+  availableUpdateVersion = null,
+}) => {
+  const { t, lang } = useI18n();
+  const [autoCheck, setAutoCheckState] = useState<boolean>(() => getUpdateAutoCheck());
+  const [intervalHours, setIntervalHoursState] = useState<number>(() =>
+    getUpdateCheckIntervalHours()
+  );
+  const [lastCheckedAt, setLastCheckedAtState] = useState<number | null>(() =>
+    getLastUpdateCheckedAt()
+  );
+
+  useEffect(() => {
+    const sync = () => {
+      setAutoCheckState(getUpdateAutoCheck());
+      setIntervalHoursState(getUpdateCheckIntervalHours());
+      setLastCheckedAtState(getLastUpdateCheckedAt());
+    };
+    window.addEventListener(UPDATE_PREFS_UPDATED_EVENT, sync);
+    return () => window.removeEventListener(UPDATE_PREFS_UPDATED_EVENT, sync);
+  }, []);
+
+  const lastCheckedText = lastCheckedAt
+    ? new Date(lastCheckedAt).toLocaleString(lang === 'zh-CN' ? 'zh-CN' : 'en-US')
+    : t('update_last_checked_never');
 
   return (
     <div className="space-y-4 animate-in fade-in-50 duration-150">
-      <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+      <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-4">
         <div className="space-y-0.5">
-          <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+          <div className="text-xs font-semibold text-slate-200 flex items-center gap-2 flex-wrap">
             <ArrowUpCircle className="w-4 h-4 text-amber-400" />
             <span>{t('check_update')}</span>
+            {availableUpdateVersion && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                {t('update_settings_available_badge').replace('{version}', availableUpdateVersion)}
+              </span>
+            )}
           </div>
           <p className="text-[11px] text-slate-400">{t('settings_updater_desc')}</p>
         </div>
 
-        <div className="pt-2 flex items-center gap-3">
+        <div className="pt-1 flex items-center gap-3 flex-wrap">
           <button
             type="button"
             onClick={onOpenUpdater}
@@ -167,6 +205,54 @@ export const SettingsUpdaterTab: React.FC<SettingsUpdaterTabProps> = ({ onOpenUp
             <ArrowUpCircle className="w-4 h-4" />
             <span>{t('settings_updater_check_now')}</span>
           </button>
+          <span className="text-[11px] text-slate-500">
+            {t('update_last_checked_label').replace('{time}', lastCheckedText)}
+          </span>
+        </div>
+
+        <div className="pt-3 border-t border-slate-800/80 space-y-3">
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div className="space-y-0.5">
+              <div className="text-xs font-medium text-slate-200">
+                {t('update_auto_check_label')}
+              </div>
+              <div className="text-[11px] text-slate-400">
+                {t('update_auto_check_desc')}
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={autoCheck}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setAutoCheckState(next);
+                setUpdateAutoCheck(next);
+              }}
+              className="mt-0.5 h-4 w-4 rounded accent-indigo-500 cursor-pointer flex-shrink-0"
+            />
+          </label>
+
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-xs font-medium text-slate-200">
+              {t('update_check_interval_label')}
+            </span>
+            <select
+              value={intervalHours}
+              disabled={!autoCheck}
+              onChange={(e) => {
+                const next = Number.parseInt(e.target.value, 10);
+                setIntervalHoursState(next);
+                setUpdateCheckIntervalHours(next);
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
+            >
+              <option value={0}>{t('update_interval_startup_only')}</option>
+              <option value={6}>{t('update_interval_6h')}</option>
+              <option value={12}>{t('update_interval_12h')}</option>
+              <option value={24}>{t('update_interval_24h')}</option>
+              <option value={168}>{t('update_interval_weekly')}</option>
+            </select>
+          </div>
         </div>
       </div>
     </div>

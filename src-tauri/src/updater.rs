@@ -102,6 +102,13 @@ fn resolve_update_download_dir() -> PathBuf {
     std::env::temp_dir().join("Atermio-Updates")
 }
 
+/// Returns the compiled binary's target CPU architecture (`x86_64`, `x86`, `aarch64`, etc.)
+/// so the updater always picks the matching installer even when WebView user agents lie.
+#[tauri::command]
+pub fn get_runtime_arch() -> String {
+    std::env::consts::ARCH.to_string()
+}
+
 /// Fetches a release manifest from GitHub Releases API, Gitee Releases API, or a custom
 /// static JSON endpoint via Rust `reqwest` (avoiding WebView CORS restrictions).
 #[tauri::command]
@@ -285,5 +292,12 @@ mod tests {
             sanitize_download_filename(Some("..."), &url),
             "Atermio-Update-Installer"
         );
+    }
+
+    #[test]
+    fn get_runtime_arch_returns_non_empty_arch() {
+        let arch = get_runtime_arch();
+        assert!(!arch.trim().is_empty());
+        assert_eq!(arch, std::env::consts::ARCH);
     }
 }

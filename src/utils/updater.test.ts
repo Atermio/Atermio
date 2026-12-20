@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { compareVersions, parseUpdateReleasePayload } from './updater';
+import {
+  compareVersions,
+  isUpdateVersionSkipped,
+  normalizeRuntimeArch,
+  parseUpdateReleasePayload,
+  shouldRunPeriodicUpdateCheck,
+  shouldRunStartupUpdateCheck,
+} from './updater';
 
 describe('updater version comparison and manifest parsing', () => {
   it('compares SemVer strings accurately across prefixes and multi-digit segments', () => {
@@ -43,7 +50,7 @@ describe('updater version comparison and manifest parsing', () => {
     expect(win.downloadUrl).toContain('x64-setup.exe');
     expect(win.releasePageUrl).toBe('https://github.com/Atermio/Atermio/releases/tag/v0.2.1');
 
-    const mac = parseUpdateReleasePayload(githubRelease, '0.1.0', 'macos');
+    const mac = parseUpdateReleasePayload(githubRelease, '0.1.0', 'macos', undefined, 'arm64');
     expect(mac.assetName).toBe('Atermio_0.2.1_aarch64.dmg');
 
     const linux = parseUpdateReleasePayload(githubRelease, '0.1.0', 'linux');
@@ -103,5 +110,110 @@ describe('updater version comparison and manifest parsing', () => {
     const linux = parseUpdateReleasePayload(manifest, '0.1.0', 'linux');
     expect(linux.hasUpdate).toBe(true);
     expect(linux.downloadUrl).toBe('https://mirror.internal/atermio/Atermio-0.2.5.AppImage');
+  });
+
+  it('selects exact CPU architecture assets and prefers setup installer over portable binary', () => {
+    const multiArchRelease = {
+      tag_name: 'v0.2.0',
+      body: 'Multi-arch release',
+      assets: [
+        {
+          name: 'Atermio_0.2.0_aarch64.dmg',
+          browser_download_url: 'https://github.com/Atermio/Atermio/releases/download/v0.2.0/Atermio_0.2.0_aarch64.dmg',
+        },
+        {
+          name: 'Atermio_0.2.0_x64.dmg',
+          browser_download_url: 'https://github.com/Atermio/Atermio/releases/download/v0.2.0/Atermio_0.2.0_x64.dmg',
+        },
+        {
+          name: 'Atermio_0.2.0_x64_portable.exe',
+          browser_download_url: 'https://github.com/Atermio/Atermio/releases/download/v0.2.0/Atermio_0.2.0_x64_portable.exe',
+        },
+        {
+          name: 'Atermio_0.2.0_x64-setup.exe',
+          browser_download_url: 'https://github.com/Atermio/Atermio/releases/download/v0.2.0/Atermio_0.2.0_x64-setup.exe',
+        },
+        {
+          name: 'Atermio_0.2.0_x86_portable.exe',
+          browser_download_url: 'https://github.com/Atermio/Atermio/releases/download/v0.2.0/Atermio_0.2.0_x86_portable.exe',
+        },
+        {
+          name: 'Atermio_0.2.0_x86-setup.exe',
+          browser_download_url: 'https://github.com/Atermio/Atermio/releases/download/v0.2.0/Atermio_0.2.0_x86-setup.exe',
+        },
+        {
+          name: 'Atermio_0.2.0_amd64.AppImage',
+          browser_download_url: 'https://github.com/Atermio/Atermio/releases/download/v0.2.0/Atermio_0.2.0_amd64.AppImage',
+        },
+      ],
+    };
+
+    expect(parseUpdateReleasePayload(multiArchRelease, '0.1.0', 'macos', undefined, 'x64').assetName).toBe(
+      'Atermio_0.2.0_x64.dmg'
+    );
+    expect(parseUpdateReleasePayload(multiArchRelease, '0.1.0', 'macos', undefined, 'arm64').assetName).toBe(
+      'Atermio_0.2.0_aarch64.dmg'
+    );
+    expect(parseUpdateReleasePayload(multiArchRelease, '0.1.0', 'windows', undefined, 'x64').assetName).toBe(
+      'Atermio_0.2.0_x64-setup.exe'
+    );
+    expect(parseUpdateReleasePayload(multiArchRelease, '0.1.0', 'windows', undefined, 'x86').assetName).toBe(
+      'Atermio_0.2.0_x86-setup.exe'
+    );
+    expect(parseUpdateReleasePayload(multiArchRelease, '0.1.0', 'linux', undefined, 'x64').assetName).toBe(
+      'Atermio_0.2.0_amd64.AppImage'
+    );
+    // Reject mismatched architecture instead of serving an unrunnable binary
+    expect(parseUpdateReleasePayload(multiArchRelease, '0.1.0', 'linux', undefined, 'arm64').downloadUrl).toBeUndefined();
+
+    // Fall back to universal macOS DMG when exact arch is absent
+    const universalOnly = {
+      tag_name: 'v0.2.2',
+      assets: [
+        {
+          name: 'Atermio_0.2.2_universal.dmg',
+          browser_download_url: 'https://github.com/Atermio/Atermio/releases/download/v0.2.2/Atermio_0.2.2_universal.dmg',
+        },
+      ],
+    };
+    expect(parseUpdateReleasePayload(universalOnly, '0.1.0', 'macos', undefined, 'x64').assetName).toBe(
+      'Atermio_0.2.2_universal.dmg'
+    );
+
+    // Arch-qualified custom latest.json keys override generic platform keys
+    const archManifest = {
+      version: '0.3.0',
+      platforms: {
+        windows: 'https://mirror.internal/win-x64.exe',
+        'windows-x86': 'https://mirror.internal/win-x86.exe',
+      },
+    };
+    expect(parseUpdateReleasePayload(archManifest, '0.1.0', 'windows', undefined, 'x86').downloadUrl).toBe(
+      'https://mirror.internal/win-x86.exe'
+    );
+    expect(parseUpdateReleasePayload(archManifest, '0.1.0', 'windows', undefined, 'x64').downloadUrl).toBe(
+      'https://mirror.internal/win-x64.exe'
+    );
+  });
+
+  it('normalizes architectures and gates startup, periodic, and skipped-version checks', () => {
+    expect(normalizeRuntimeArch('aarch64')).toBe('arm64');
+    expect(normalizeRuntimeArch('x86_64')).toBe('x64');
+    expect(normalizeRuntimeArch('i686')).toBe('x86');
+    expect(normalizeRuntimeArch('win32')).toBe('x86');
+
+    expect(isUpdateVersionSkipped('0.2.0', '0.2.0')).toBe(true);
+    expect(isUpdateVersionSkipped('0.1.9', '0.2.0')).toBe(true);
+    expect(isUpdateVersionSkipped('0.2.1', '0.2.0')).toBe(false);
+
+    const now = 1_700_000_000_000;
+    expect(shouldRunStartupUpdateCheck(now, null, false)).toBe(false);
+    expect(shouldRunStartupUpdateCheck(now, null, true)).toBe(true);
+    expect(shouldRunStartupUpdateCheck(now, now - 60_000, true)).toBe(false);
+    expect(shouldRunStartupUpdateCheck(now, now - 15 * 60_000, true)).toBe(true);
+
+    expect(shouldRunPeriodicUpdateCheck(now, now - 25 * 3_600_000, true, 0)).toBe(false);
+    expect(shouldRunPeriodicUpdateCheck(now, now - 1 * 3_600_000, true, 6)).toBe(false);
+    expect(shouldRunPeriodicUpdateCheck(now, now - 6 * 3_600_000, true, 6)).toBe(true);
   });
 });

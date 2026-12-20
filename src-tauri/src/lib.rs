@@ -3002,6 +3002,7 @@ pub fn run() {
             hub::hub_fetch_command_pack_urls,
             hub::hub_verify_sha256,
             hub::hub_probe_remote_host,
+            updater::get_runtime_arch,
             updater::fetch_update_manifest,
             updater::download_update_installer
         ])
