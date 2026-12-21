@@ -271,6 +271,12 @@ You are free to use, modify, distribute, and build upon Atermio for personal, ed
 
 ---
 
+## 🙏 Acknowledgements
+
+Thanks to the [LINUX DO](https://linux.do/) community for technical exchange and support on network routing and local security practices.
+
+---
+
 <div align="center">
 
 **If Atermio saves you from even one late-night outage, consider giving the repo a ⭐ Star!**
