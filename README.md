@@ -267,7 +267,7 @@ See [`DESIGN.md`](./DESIGN.md) for deep architectural documentation.
 
 **Atermio** is open-source software licensed under the **[Apache License 2.0](./LICENSE)**.
 
-You are free to use, modify, distribute, and build upon Atermio for personal, educational, and commercial purposes — completely free of charge.
+You are free to use, modify, distribute, and build upon Atermio for personal, educational, and commercial purposes, subject to the terms of the Apache License 2.0 (preserving license/copyright notices, stating changes, and without trademark rights).
 
 ---
 
