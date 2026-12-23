@@ -1,6 +1,6 @@
 [package]
 name = "atermio"
-version = "0.1.0"
+version = "0.1.1"
 description = "Atermio — AI-Native Cross-Platform Terminal & Ops Workspace"
 authors = ["Atermio <atermio@outlook.com>"]
 license = "Apache-2.0"
