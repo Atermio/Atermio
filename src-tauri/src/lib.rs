@@ -717,12 +717,128 @@ fn spawn_interactive_command(
     state.spawn_program(app, id, cols, rows, program, args, envs, local_cwd, None, None)
 }
 
+/// Computes inner window size and outer top-left position fitted strictly inside the monitor's
+/// work area (excluding the OS taskbar/dock) while accounting for non-client window frame metrics.
+fn compute_work_area_fit(
+    wa_x: i32,
+    wa_y: i32,
+    wa_w: u32,
+    wa_h: u32,
+    inner_w: u32,
+    inner_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+    cur_pos: Option<(i32, i32)>,
+    center_if_no_saved: bool,
+) -> (u32, u32, Option<(i32, i32)>) {
+    let max_inner_w = wa_w.saturating_sub(frame_w).max(320);
+    let max_inner_h = wa_h.saturating_sub(frame_h).max(240);
+    let target_w = inner_w.min(max_inner_w);
+    let target_h = inner_h.min(max_inner_h);
+    let outer_w = target_w.saturating_add(frame_w);
+    let outer_h = target_h.saturating_add(frame_h);
+
+    let max_x = wa_x + (wa_w as i32 - outer_w as i32).max(0);
+    let max_y = wa_y + (wa_h as i32 - outer_h as i32).max(0);
+
+    let next_pos = if center_if_no_saved {
+        let cx = wa_x + ((wa_w as i32 - outer_w as i32) / 2).max(0);
+        let cy = wa_y + ((wa_h as i32 - outer_h as i32) / 2).max(0);
+        Some((cx, cy))
+    } else if let Some((px, py)) = cur_pos {
+        let clamped_x = px.clamp(wa_x, max_x);
+        let clamped_y = py.clamp(wa_y, max_y);
+        if (clamped_x, clamped_y) != (px, py) {
+            Some((clamped_x, clamped_y))
+        } else {
+            None
+        }
+    } else {
+        let cx = wa_x + ((wa_w as i32 - outer_w as i32) / 2).max(0);
+        let cy = wa_y + ((wa_h as i32 - outer_h as i32) / 2).max(0);
+        Some((cx, cy))
+    };
+
+    (target_w, target_h, next_pos)
+}
+
+/// Fits a Tauri window strictly inside its monitor's work area so the bottom never overflows
+/// behind the Windows taskbar (e.g. on 1920x1080 @ 150% DPI or 1366x768 displays).
+fn fit_window_to_work_area(window: &tauri::Window, center_if_no_saved: bool) {
+    if window.is_minimized().unwrap_or(false)
+        || window.is_maximized().unwrap_or(false)
+        || window.is_fullscreen().unwrap_or(false)
+    {
+        return;
+    }
+    let Some(monitor) = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+    else {
+        if center_if_no_saved {
+            let _ = window.center();
+        }
+        return;
+    };
+    let wa = monitor.work_area();
+    if wa.size.width < 320 || wa.size.height < 240 {
+        return;
+    }
+    let Ok(inner) = window.inner_size() else {
+        return;
+    };
+    let outer = window.outer_size().ok();
+    let frame_w = outer
+        .map(|o| o.width.saturating_sub(inner.width).min(64))
+        .unwrap_or(0);
+    let frame_h = outer
+        .map(|o| o.height.saturating_sub(inner.height).min(120))
+        .unwrap_or(0);
+    // Guard against pre-show Windows frame metrics occasionally reporting 0 on hidden HWNDs
+    let effective_frame_h = if cfg!(target_os = "windows") && frame_h == 0 {
+        (38.0 * monitor.scale_factor().max(1.0)).round() as u32
+    } else {
+        frame_h
+    };
+    let cur_pos = window
+        .outer_position()
+        .ok()
+        .filter(|p| p.x > -10000 && p.y > -10000)
+        .map(|p| (p.x, p.y));
+
+    let (target_w, target_h, next_pos) = compute_work_area_fit(
+        wa.position.x,
+        wa.position.y,
+        wa.size.width,
+        wa.size.height,
+        inner.width,
+        inner.height,
+        frame_w,
+        effective_frame_h,
+        cur_pos,
+        center_if_no_saved,
+    );
+
+    if target_w != inner.width || target_h != inner.height {
+        let _ = window.set_size(tauri::PhysicalSize::new(target_w, target_h));
+    }
+    if let Some((nx, ny)) = next_pos {
+        let _ = window.set_position(tauri::PhysicalPosition::new(nx, ny));
+    }
+}
+
 /// Displays main window after first frame renders to eliminate startup flicker
 #[tauri::command]
 fn show_main_window(app: AppHandle) {
     use tauri::Manager;
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.center();
+        let has_pos = w
+            .try_state::<WindowBehaviorState>()
+            .map(|wb| wb.has_saved_position.load(Ordering::Relaxed))
+            .unwrap_or(false);
+        fit_window_to_work_area(&w.as_ref().window(), !has_pos);
         let _ = w.show();
         let _ = w.set_focus();
     }
@@ -2486,9 +2602,7 @@ pub fn run() {
                             (wb.has_saved_position.load(Ordering::Relaxed), max)
                         })
                         .unwrap_or((false, false));
-                    if !has_pos {
-                        let _ = window.center();
-                    }
+                    fit_window_to_work_area(&window, !has_pos);
                     let _ = window.show();
                     if is_max {
                         let _ = window.maximize();
@@ -2547,6 +2661,10 @@ pub fn run() {
                                 wb_state.has_saved_position.store(true, Ordering::Relaxed);
                             }
                         }
+                        fit_window_to_work_area(
+                            &main_win.as_ref().window(),
+                            !wb_state.has_saved_position.load(Ordering::Relaxed),
+                        );
                     }
                 }
                 app.manage(wb_state);
@@ -3037,5 +3155,39 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_work_area_fit;
+
+    #[test]
+    fn test_compute_work_area_fit_clamps_high_dpi_1080p_above_taskbar() {
+        // 1920x1080 @ 150% DPI -> physical work area height = 1080 - 72 (taskbar) = 1008
+        // Default 1100x720 logical -> 1650x1080 physical inner + 57px frame = 1137px outer (> 1008!)
+        let (w, h, pos) = compute_work_area_fit(0, 0, 1920, 1008, 1650, 1080, 16, 57, None, true);
+        assert_eq!(w, 1650);
+        assert_eq!(h, 951); // 1008 - 57
+        assert_eq!(pos, Some((127, 0))); // centered horizontally, y=0, outer bottom == 1008
+    }
+
+    #[test]
+    fn test_compute_work_area_fit_centers_small_window_in_work_area() {
+        // 1920x1080 @ 100% DPI -> work area = 1920x1032
+        let (w, h, pos) = compute_work_area_fit(0, 0, 1920, 1032, 1100, 720, 16, 38, None, true);
+        assert_eq!(w, 1100);
+        assert_eq!(h, 720);
+        assert_eq!(pos, Some((402, 137))); // outer=(1116,758) centered inside (1920,1032)
+    }
+
+    #[test]
+    fn test_compute_work_area_fit_clamps_saved_position_overlapping_taskbar() {
+        // Saved y=400 with outer_h=758 -> bottom=1158 > work_area height 1032
+        let (w, h, pos) =
+            compute_work_area_fit(0, 0, 1920, 1032, 1100, 720, 16, 38, Some((200, 400)), false);
+        assert_eq!(w, 1100);
+        assert_eq!(h, 720);
+        assert_eq!(pos, Some((200, 274))); // 1032 - 758 = 274
+    }
 }
 
