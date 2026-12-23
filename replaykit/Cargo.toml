@@ -1,0 +1,16 @@
+[package]
+name = "replaykit"
+version = "0.1.0"
+authors = ["Atermio <atermio@outlook.com>"]
+license = "Apache-2.0"
+repository = "https://github.com/Atermio/Atermio"
+edition = "2021"
+# async fn in traits (AFIT) needs 1.75+
+rust-version = "1.75"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# pinned: engine relies on on_scroll + capture APIs verified against 0.18.1
+vt100 = "=0.18.1"
+encoding_rs = "0.8"

@@ -1,0 +1,260 @@
+import React, { useEffect, useState } from 'react';
+import { ArrowUpCircle, Check, Languages, Palette } from 'lucide-react';
+import { useI18n } from '../../utils/i18n';
+import { useTheme } from '../../utils/theme';
+import {
+  UPDATE_PREFS_UPDATED_EVENT,
+  getLastUpdateCheckedAt,
+  getUpdateAutoCheck,
+  getUpdateCheckIntervalHours,
+  setUpdateAutoCheck,
+  setUpdateCheckIntervalHours,
+} from '../../utils/updater';
+
+export const SettingsAppearanceTab: React.FC = () => {
+  const { t, lang, setLanguage } = useI18n();
+  const { theme, setTheme, allThemes } = useTheme();
+
+  return (
+    <div className="space-y-4 animate-in fade-in-50 duration-150">
+      {/* UI Language Switcher */}
+      <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+        <div className="space-y-0.5">
+          <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+            <Languages className="w-4 h-4 text-indigo-400" />
+            <span>{t('lang_switch')}</span>
+          </div>
+          <p className="text-[11px] text-slate-400">{t('settings_lang_desc')}</p>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => setLanguage('zh-CN')}
+            className={`p-3 rounded-lg border text-left transition-all cursor-pointer ${
+              lang === 'zh-CN'
+                ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-200">简体中文 (zh-CN)</span>
+              {lang === 'zh-CN' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+            </div>
+            <p className="text-[10px] text-slate-400 mt-1">{t('settings_lang_zh_desc')}</p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLanguage('en-US')}
+            className={`p-3 rounded-lg border text-left transition-all cursor-pointer ${
+              lang === 'en-US'
+                ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-200">English (en-US)</span>
+              {lang === 'en-US' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+            </div>
+            <p className="text-[10px] text-slate-400 mt-1">{t('settings_lang_en_desc')}</p>
+          </button>
+        </div>
+      </div>
+
+      {/* Theme Switcher */}
+      <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+        <div className="space-y-0.5">
+          <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+            <Palette className="w-4 h-4 text-indigo-400" />
+            <span>{t('theme_switch')}</span>
+          </div>
+          <p className="text-[11px] text-slate-400">{t('settings_theme_desc')}</p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          {allThemes.map((thm) => {
+            const isCurrent = theme.id === thm.id;
+            return (
+              <button
+                type="button"
+                key={thm.id}
+                onClick={() => setTheme(thm.id)}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
+                  isCurrent
+                    ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-indigo-500/40 hover:text-slate-200'
+                }`}
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-xs font-bold text-slate-200 truncate">
+                      {lang === 'zh-CN' ? thm.name : thm.enName}
+                    </span>
+                    {isCurrent && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+                  </div>
+                  <p className="text-[10px] leading-relaxed text-slate-400 line-clamp-2">
+                    {lang === 'zh-CN' ? thm.desc : thm.enDesc}
+                  </p>
+                </div>
+
+                {/* Live Terminal Palette Preview */}
+                <div
+                  aria-hidden="true"
+                  className="rounded-lg border border-slate-400/40 px-2 py-1.5 font-mono text-[10px] leading-tight space-y-1"
+                  style={{
+                    backgroundColor: thm.terminal.background,
+                    color: thm.terminal.foreground,
+                  }}
+                >
+                  <div className="flex items-center gap-1 truncate">
+                    <span style={{ color: thm.terminal.green }}>ops@srv</span>
+                    <span style={{ color: thm.terminal.blue }}>~/app</span>
+                    <span style={{ color: thm.terminal.foreground }}>$ ls</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.red }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.green }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.yellow }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.blue }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.magenta }}
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-slate-400/40"
+                      style={{ backgroundColor: thm.terminal.cyan }}
+                    />
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export interface SettingsUpdaterTabProps {
+  onOpenUpdater?: () => void;
+  availableUpdateVersion?: string | null;
+}
+
+export const SettingsUpdaterTab: React.FC<SettingsUpdaterTabProps> = ({
+  onOpenUpdater,
+  availableUpdateVersion = null,
+}) => {
+  const { t, lang } = useI18n();
+  const [autoCheck, setAutoCheckState] = useState<boolean>(() => getUpdateAutoCheck());
+  const [intervalHours, setIntervalHoursState] = useState<number>(() =>
+    getUpdateCheckIntervalHours()
+  );
+  const [lastCheckedAt, setLastCheckedAtState] = useState<number | null>(() =>
+    getLastUpdateCheckedAt()
+  );
+
+  useEffect(() => {
+    const sync = () => {
+      setAutoCheckState(getUpdateAutoCheck());
+      setIntervalHoursState(getUpdateCheckIntervalHours());
+      setLastCheckedAtState(getLastUpdateCheckedAt());
+    };
+    window.addEventListener(UPDATE_PREFS_UPDATED_EVENT, sync);
+    return () => window.removeEventListener(UPDATE_PREFS_UPDATED_EVENT, sync);
+  }, []);
+
+  const lastCheckedText = lastCheckedAt
+    ? new Date(lastCheckedAt).toLocaleString(lang === 'zh-CN' ? 'zh-CN' : 'en-US')
+    : t('update_last_checked_never');
+
+  return (
+    <div className="space-y-4 animate-in fade-in-50 duration-150">
+      <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-4">
+        <div className="space-y-0.5">
+          <div className="text-xs font-semibold text-slate-200 flex items-center gap-2 flex-wrap">
+            <ArrowUpCircle className="w-4 h-4 text-amber-400" />
+            <span>{t('check_update')}</span>
+            {availableUpdateVersion && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                {t('update_settings_available_badge').replace('{version}', availableUpdateVersion)}
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-400">{t('settings_updater_desc')}</p>
+        </div>
+
+        <div className="pt-1 flex items-center gap-3 flex-wrap">
+          <button
+            type="button"
+            onClick={onOpenUpdater}
+            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-all shadow-md flex items-center gap-2 cursor-pointer"
+          >
+            <ArrowUpCircle className="w-4 h-4" />
+            <span>{t('settings_updater_check_now')}</span>
+          </button>
+          <span className="text-[11px] text-slate-500">
+            {t('update_last_checked_label').replace('{time}', lastCheckedText)}
+          </span>
+        </div>
+
+        <div className="pt-3 border-t border-slate-800/80 space-y-3">
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div className="space-y-0.5">
+              <div className="text-xs font-medium text-slate-200">
+                {t('update_auto_check_label')}
+              </div>
+              <div className="text-[11px] text-slate-400">
+                {t('update_auto_check_desc')}
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={autoCheck}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setAutoCheckState(next);
+                setUpdateAutoCheck(next);
+              }}
+              className="mt-0.5 h-4 w-4 rounded accent-indigo-500 cursor-pointer flex-shrink-0"
+            />
+          </label>
+
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-xs font-medium text-slate-200">
+              {t('update_check_interval_label')}
+            </span>
+            <select
+              value={intervalHours}
+              disabled={!autoCheck}
+              onChange={(e) => {
+                const next = Number.parseInt(e.target.value, 10);
+                setIntervalHoursState(next);
+                setUpdateCheckIntervalHours(next);
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
+            >
+              <option value={0}>{t('update_interval_startup_only')}</option>
+              <option value={6}>{t('update_interval_6h')}</option>
+              <option value={12}>{t('update_interval_12h')}</option>
+              <option value={24}>{t('update_interval_24h')}</option>
+              <option value={168}>{t('update_interval_weekly')}</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

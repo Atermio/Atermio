@@ -1,0 +1,122 @@
+{
+  "schema": 1,
+  "id": "h3c-comware7-backspace-live",
+  "meta": {
+    "vendor": "h3c",
+    "os": "comware7",
+    "transport": "telnet",
+    "cols": 80,
+    "rows": 24,
+    "device": "H3C-S5560",
+    "sw_version": "Comware v7",
+    "captured": "2026-11-04",
+    "sanitized": true,
+    "notes": "LIVE capture of Backspace key. Confirms H3C sends ESC[1D ESC[J (CSI 1 D + CSI J)."
+  },
+  "setup": {
+    "hostname": "SW-TEST-01",
+    "state": "IDLE"
+  },
+  "events": [
+    {
+      "t": 0,
+      "dir": "tx",
+      "text": "display current-configuration\r\n"
+    },
+    {
+      "t": 13,
+      "dir": "rx",
+      "text": "display current-configuration\r\u0000\r\n"
+    },
+    {
+      "t": 54,
+      "dir": "rx",
+      "text": "#\r\u0000\r\n version 7.1.070, Release 6126P20\r\u0000\r\n#\r\u0000\r\n sysname SW-TEST-01\r\u0000\r\n#\r\u0000\r\n telnet server enable\r\u0000\r\n#\r\u0000\r\n irf mac-address persistent timer\r\u0000\r\n irf auto-update enable\r\u0000\r\n undo irf link-delay\r\u0000\r\n irf member 1 priority 1\r\u0000\r\n"
+    },
+    {
+      "t": 60,
+      "dir": "rx",
+      "text": "#\r\u0000\r\n lldp global enable\r\u0000\r\n"
+    },
+    {
+      "t": 67,
+      "dir": "rx",
+      "text": "#\r\u0000\r\n password-recovery enable\r\u0000\r\n"
+    },
+    {
+      "t": 81,
+      "dir": "rx",
+      "text": "#\r\u0000\r\nvlan 1\r\u0000\r\n"
+    },
+    {
+      "t": 81,
+      "dir": "rx",
+      "text": "#\r\u0000\r\nvlan 2 to 4\r\u0000\r\n"
+    },
+    {
+      "t": 81,
+      "dir": "rx",
+      "text": "#\r\u0000\r\nvlan 5\r\u0000\r\n description VM\r\u0000\r\n"
+    },
+    {
+      "t": 82,
+      "dir": "rx",
+      "text": "#\r\u0000\r\n---- More ----"
+    },
+    {
+      "t": 293,
+      "dir": "tx",
+      "text": " "
+    },
+    {
+      "t": 304,
+      "dir": "rx",
+      "text": "\r\u0000\r\u0000               \r\u0000vlan 6 to 7\r\u0000\r\n#\r\u0000\r\nvlan 8\r\u0000\r\n description RD_Remote_Desktop\r\u0000\r\n#\r\u0000\r\nvlan 9\r\u0000\r\n description RD_5G_CAN_CONNECT_INTERNET\r\u0000\r\n#\r\u0000\r\nvlan 10\r\u0000\r\n description RD_4G_Server\r\u0000\r\n#\r\u0000\r\nvlan 11\r\u0000\r\n#\r\u0000\r\nvlan 20\r\u0000\r\n#\r\u0000\r\nvlan 38\r\u0000\r\n description wifi-enterprise-guest-qr\r\u0000\r\n#\r\u0000\r\nvlan 104\r\u0000\r\n#\r\u0000\r\nvlan 133\r\u0000\r\n#\r\u0000\r\nvlan 232\r\u0000\r\n---- More ----"
+    },
+    {
+      "t": 1949,
+      "dir": "tx",
+      "text": "q"
+    },
+    {
+      "t": 2261,
+      "dir": "rx",
+      "text": "\r\u0000\r\u0000               \r\u0000<SW-TEST-01>"
+    },
+    {
+      "t": 2371,
+      "dir": "tx",
+      "text": "display curren"
+    },
+    {
+      "t": 2480,
+      "dir": "rx",
+      "text": "display curren"
+    },
+    {
+      "t": 2590,
+      "dir": "tx",
+      "text": "\b"
+    },
+    {
+      "t": 2793,
+      "dir": "rx",
+      "text": "\u001b[1D\u001b[J"
+    },
+    {
+      "t": 2902,
+      "dir": "tx",
+      "text": "\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b"
+    },
+    {
+      "t": 2902,
+      "dir": "tx",
+      "text": "\r\n"
+    },
+    {
+      "t": 3104,
+      "dir": "rx",
+      "text": "\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u001b[1D\u001b[J\u0007\u0007\r\u0000\r\n<SW-TEST-01>"
+    }
+  ]
+}

@@ -1,0 +1,154 @@
+name: Atermio CI
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
+  pull_request:
+    branches: [main, master]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: 'Also run macOS Rust & Shell checks [10x quota on private repos]'
+        type: boolean
+        default: false
+      include_windows:
+        description: 'Also run Windows Rust & Shell checks [2x quota on private repos]'
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend (Lint, Build, Vitest)
+    runs-on: ubuntu-latest
+    outputs:
+      os_matrix: ${{ steps.set_matrix.outputs.os_matrix }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 9
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Compute OS test matrix (Linux-only on routine push to save private quota)
+        id: set_matrix
+        shell: bash
+        run: |
+          OS_LIST='["ubuntu-latest"'
+          if [ "${{ inputs.include_macos }}" = "true" ]; then OS_LIST="${OS_LIST},\"macos-latest\""; fi
+          if [ "${{ inputs.include_windows }}" = "true" ]; then OS_LIST="${OS_LIST},\"windows-latest\""; fi
+          OS_LIST="${OS_LIST}]"
+          echo "os_matrix=${OS_LIST}" >> "$GITHUB_OUTPUT"
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: GATE-06 ESLint
+        run: pnpm run lint
+      - name: GATE-01 TypeScript & Vite build
+        run: pnpm run build
+      - name: GATE-02 Vitest & RTL suites
+        run: pnpm test
+      - name: Upload built dist for Rust Tauri check
+        uses: actions/upload-artifact@v6
+        with:
+          name: frontend-dist
+          path: dist/
+          retention-days: 1
+
+  rust:
+    name: Rust Backend & replaykit (${{ matrix.os }})
+    needs: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.frontend.outputs.os_matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: frontend-dist
+          path: dist/
+      - name: Install Linux Tauri system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libudev-dev libsecret-1-dev libssl-dev libxdo-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            replaykit -> target
+            src-tauri -> target
+      - name: GATE-04a replaykit crate tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --manifest-path replaykit/Cargo.toml 2>&1 | tee /tmp/gate-04a.log || {
+            echo "### GATE-04a replaykit failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 60 /tmp/gate-04a.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+      - name: GATE-03 Rust strict check (deny warnings)
+        shell: bash
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          set -o pipefail
+          cargo check --manifest-path src-tauri/Cargo.toml 2>&1 | tee /tmp/gate-03.log || {
+            echo "### GATE-03 Rust strict check failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^(error|warning)' -A 4 /tmp/gate-03.log | head -n 80 >> "$GITHUB_STEP_SUMMARY" || tail -n 60 /tmp/gate-03.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+      - name: GATE-04b Rust backend unit & proptest suites
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --manifest-path src-tauri/Cargo.toml --lib 2>&1 | tee /tmp/gate-04b.log || {
+            echo "### GATE-04b Rust backend tests failed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 80 /tmp/gate-04b.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+  shell-matrix:
+    name: Multi-Shell Live Integration Matrix (${{ matrix.os }})
+    needs: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.frontend.outputs.os_matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install Linux multi-shell suite
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bash zsh dash mksh ksh busybox tcsh tmux screen python3
+      - name: GATE-07 Multi-shell live integration matrix (Linux strict)
+        if: runner.os == 'Linux'
+        run: node tests/shell-matrix/verify-shells.mjs --strict-shells
+      - name: GATE-07 Multi-shell live integration matrix (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: node tests/shell-matrix/verify-shells.mjs

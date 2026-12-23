@@ -1,0 +1,84 @@
+version: '1.0'
+name: atermio-linux-build
+displayName: Atermio Linux 自动化编译打包
+
+triggers:
+  trigger: manual
+  push:
+    tags:
+      prefix:
+        - v
+
+stages:
+  - name: build-linux-stage
+    displayName: Linux (Tauri v2) 编译打包
+    steps:
+      - step: build@custom
+        name: build_tauri_linux
+        displayName: 安装依赖并编译 Linux 安装包 (.deb / .rpm / .AppImage)
+        commands:
+          # 1. Install Linux Tauri v2 system dependencies
+          - |
+            if command -v apt-get >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y \
+                build-essential curl wget file pkg-config ca-certificates \
+                libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+                patchelf libudev-dev libsecret-1-dev libssl-dev libxdo-dev rpm
+            fi
+
+          # 2. Ensure Node.js 22+ and pnpm (using China npmmirror registry)
+          - |
+            if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d. -f1 | tr -d v)" -lt 20 ]; then
+              curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+              apt-get install -y nodejs
+            fi
+            npm config set registry https://registry.npmmirror.com
+            npm install -g pnpm@9
+            pnpm config set registry https://registry.npmmirror.com
+
+          # 3. Ensure Rust stable toolchain (using rsproxy.cn China mirrors)
+          - |
+            export RUSTUP_DIST_SERVER="https://rsproxy.cn"
+            export RUSTUP_UPDATE_ROOT="https://rsproxy.cn/rustup"
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh | sh -s -- -y --default-toolchain stable
+            fi
+            export PATH="$HOME/.cargo/bin:$PATH"
+            mkdir -p "$HOME/.cargo"
+            cat > "$HOME/.cargo/config.toml" << 'EOF'
+            [source.crates-io]
+            replace-with = 'rsproxy-sparse'
+            [source.rsproxy-sparse]
+            registry = "sparse+https://rsproxy.cn/index/"
+            [net]
+            git-fetch-with-cli = true
+            EOF
+
+          # 4. Install JS deps and build Linux Tauri installers
+          - |
+            export PATH="$HOME/.cargo/bin:$PATH"
+            export APPIMAGE_EXTRACT_AND_RUN=1
+            pnpm install --frozen-lockfile
+            pnpm tauri build
+
+          # 5. Collect generated installers into ./release-linux
+          - |
+            mkdir -p release-linux
+            find src-tauri/target/release/bundle -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec cp -v {} release-linux/ \;
+            ls -lh release-linux/
+        artifacts:
+          - name: LINUX_BUNDLES
+            path:
+              - ./release-linux
+
+  - name: publish-stage
+    displayName: 上传制品库
+    steps:
+      - step: publish@general_artifacts
+        name: upload_linux_bundles
+        displayName: 上传 Linux 安装包到 Gitee 制品库
+        dependArtifact: LINUX_BUNDLES
+        artifactRepository: default
+        artifactName: atermio-linux-x64

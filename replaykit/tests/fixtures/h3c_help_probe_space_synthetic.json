@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "id": "h3c-comware7-help-probe-arguments-synthetic",
+  "meta": {
+    "vendor": "h3c",
+    "os": "comware7",
+    "transport": "ssh-pty",
+    "sanitized": true,
+    "synthetic": true,
+    "notes": "TRANSCRIBED sample B ('dis cu ?'). The redrawn buffer is 'dis cu ' WITH a trailing space: it must never be trimmed when computing how much to clear. Replace with a real capture."
+  },
+  "setup": { "hostname": "SW-TEST-01" },
+  "events": [
+    {
+      "t": 0,
+      "dir": "rx",
+      "text": "<SW-TEST-01>",
+      "expect": { "state": "IDLE", "cursor_line": "<SW-TEST-01>" }
+    },
+    { "t": 900, "dir": "tx", "text": "dis cu ?" },
+    {
+      "t": 918,
+      "dir": "rx",
+      "text": "dis cu ? \r\n  >                  Redirect it to a file \r\n  >>                 Redirect it to a file in append mode \r\n  configuration      The pre-positive and post-positive configuration  \r\n                     information \r\n  diff               Display the differences between the current configuration  \r\n                     and the next-startup configuration \r\n  exclude-provision  Exclude commands for offline modules \r\n  interface          The interface configuration information \r\n  slot               Specify the slot number \r\n  |                  Matching output \r\n  <cr>                \r\n\r\n<SW-TEST-01>dis cu ",
+      "expect": {
+        "state": "IDLE",
+        "cursor_line": "<SW-TEST-01>dis cu ",
+        "pending_input": "dis cu "
+      }
+    }
+  ]
+}

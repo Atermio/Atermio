@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Satin dark obsidian squircle background matching reference (#242e3a -> #0e131d) -->
+    <linearGradient id="bgGrad" x1="12%" y1="6%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#273140" />
+      <stop offset="48%" stop-color="#171e2b" />
+      <stop offset="100%" stop-color="#0b0f18" />
+    </linearGradient>
+
+    <!-- Subtle top-left studio sheen -->
+    <radialGradient id="topSheen" cx="24%" cy="18%" r="65%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.10" />
+      <stop offset="55%" stop-color="#94a3b8" stop-opacity="0.02" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Outer metallic bevel rim -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#52627a" stop-opacity="0.92" />
+      <stop offset="45%" stop-color="#2a3547" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#0a0e16" stop-opacity="0.96" />
+    </linearGradient>
+
+    <!-- Electric cyan left capsule gradient (#01d0fc) -->
+    <linearGradient id="cyanGrad" x1="40%" y1="0%" x2="10%" y2="100%">
+      <stop offset="0%" stop-color="#00dcff" />
+      <stop offset="55%" stop-color="#01cbfe" />
+      <stop offset="100%" stop-color="#00b4fc" />
+    </linearGradient>
+
+    <!-- Crisp pure white right arch gradient (#fefefd) -->
+    <linearGradient id="whiteGrad" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="80%" stop-color="#fcfdff" />
+      <stop offset="100%" stop-color="#f3f6fa" />
+    </linearGradient>
+
+    <!-- Vibrant emerald-mint arch crossbar gradient (#03d985) -->
+    <linearGradient id="greenGrad" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#00c574" />
+      <stop offset="50%" stop-color="#03de88" />
+      <stop offset="100%" stop-color="#00c978" />
+    </linearGradient>
+
+    <!-- Full-canvas userSpaceOnUse filters so thick rounded stroke caps are never clipped -->
+    <filter id="softShadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.48" />
+    </filter>
+
+    <filter id="cyanOverlapShadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feDropShadow dx="6" dy="5" stdDeviation="7" flood-color="#020612" flood-opacity="0.28" />
+    </filter>
+
+    <!-- Solid interior A-triangle clip so the green arch blends seamlessly under the legs -->
+    <clipPath id="innerArchClip">
+      <path d="M 272 742 L 512 260 L 752 742 Z" />
+    </clipPath>
+  </defs>
+
+  <!-- 1. Outer continuous rounded square (transparent outer corners) -->
+  <rect x="38" y="38" width="948" height="948" rx="212" ry="212" fill="url(#bgGrad)" />
+  <rect x="38" y="38" width="948" height="948" rx="212" ry="212" fill="url(#topSheen)" />
+
+  <!-- Metallic bevel rim & subtle inner catchlight -->
+  <rect x="44" y="44" width="936" height="936" rx="206" ry="206" fill="none" stroke="url(#rimGrad)" stroke-width="12" />
+  <rect x="52" y="52" width="920" height="920" rx="198" ry="198" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="3" />
+
+  <!-- 2. Unified Sculpted Recessed Dark Groove / Embossed Well (zero double-lines!) -->
+  <g filter="url(#softShadow)">
+    <!-- Outer faint specular catchlight rim -->
+    <path d="M 272 742 L 474 322 C 494 280 530 280 550 322 L 752 742"
+          fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="162" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M 346 672 Q 512 566 678 672"
+          fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="124" stroke-linecap="round" />
+
+    <!-- Deep dark recessed channel -->
+    <path d="M 272 742 L 474 322 C 494 280 530 280 550 322 L 752 742"
+          fill="none" stroke="#080c14" stroke-width="152" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M 346 672 Q 512 566 678 672"
+          fill="none" stroke="#080c14" stroke-width="114" stroke-linecap="round" />
+  </g>
+
+  <!-- 3. Bottom Color Layer: Vibrant Emerald-Mint Arched Crossbar -->
+  <g clip-path="url(#innerArchClip)">
+    <path d="M 346 672 Q 512 566 678 672"
+          fill="none" stroke="url(#greenGrad)" stroke-width="96" stroke-linecap="round" />
+  </g>
+
+  <!-- 4. Middle Color Layer: Crisp Pure White Smooth Arch & Right Leg -->
+  <path d="M 426 422 L 474 322 C 494 280 530 280 550 322 L 752 742"
+        fill="none" stroke="url(#whiteGrad)" stroke-width="126" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- 5. Top Color Layer: Overlapping Electric Cyan Left Capsule -->
+  <line x1="434" y1="406" x2="272" y2="742"
+        stroke="url(#cyanGrad)" stroke-width="126" stroke-linecap="round" filter="url(#cyanOverlapShadow)" />
+</svg>

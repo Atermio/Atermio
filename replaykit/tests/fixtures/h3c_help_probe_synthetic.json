@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "id": "h3c-comware7-help-probe-keyword-synthetic",
+  "meta": {
+    "vendor": "h3c",
+    "os": "comware7",
+    "transport": "ssh-pty",
+    "sanitized": true,
+    "synthetic": true,
+    "notes": "TRANSCRIBED sample A ('dis cu?'). '?' is a live key: no CR is sent, the device echoes it, prints the help list and REDRAWS 'prompt + buffer' with no trailing newline. Replace with a real capture."
+  },
+  "setup": { "hostname": "SW-TEST-01" },
+  "events": [
+    {
+      "t": 0,
+      "dir": "rx",
+      "text": "<SW-TEST-01>",
+      "expect": { "state": "IDLE", "prompt": "<SW-TEST-01>", "cursor_line": "<SW-TEST-01>" }
+    },
+    { "t": 800, "dir": "tx", "text": "dis cu?", "note": "no CR on purpose" },
+    {
+      "t": 815,
+      "dir": "rx",
+      "text": "dis cu?\r\n  current-configuration  Current configuration\r\n\r\n<SW-TEST-01>dis cu",
+      "expect": {
+        "state": "IDLE",
+        "prompt": "<SW-TEST-01>",
+        "cursor_line": "<SW-TEST-01>dis cu",
+        "pending_input": "dis cu",
+        "committed": ["dis cu?", "  current-configuration  Current configuration", ""]
+      }
+    }
+  ]
+}

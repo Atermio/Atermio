@@ -1,0 +1,906 @@
+@import "tailwindcss";
+@custom-variant hover (&:hover);
+@import "@xterm/xterm/css/xterm.css";
+
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "Atermio CJK Fallback", sans-serif;
+  --font-mono: "JetBrainsMonoNL NFM", "JetBrainsMonoNL NFM Regular", "JetBrainsMonoNL Nerd Font Mono", "JetBrainsMonoNL Nerd Font", "JetBrainsMono NFM", "JetBrainsMono Nerd Font", "CaskaydiaCove Nerd Font", "Cascadia Code NF", "Cascadia Mono NF", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "Cascadia Code", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, "Courier New", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "Atermio CJK Fallback", "Segoe UI Emoji", "Segoe UI Symbol", monospace;
+}
+
+@font-face {
+  font-family: 'JetBrainsMonoNL NFM';
+  src: url('/fonts/JetBrainsMonoNLNerdFontMono-Regular.ttf') format('truetype'),
+       local('JetBrainsMonoNL NFM Regular'),
+       local('JetBrainsMonoNL NFM'),
+       local('JetBrainsMonoNL Nerd Font Mono'),
+       local('JetBrainsMono Nerd Font');
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Atermio CJK Fallback';
+  src: url('/fonts/NotoSansSC-Fallback.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+FF00-FFEF;
+}
+
+html, body, #root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  user-select: none;
+  background-color: var(--app-bg, #090d16);
+  color: var(--text-color, #e2e8f0);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "Atermio CJK Fallback", sans-serif;
+  tab-size: 8;
+  -moz-tab-size: 8;
+}
+
+:root {
+  --app-bg: #090d16;
+  --sidebar-bg: #0b0f19;
+  --topbar-bg: #070b14;
+  --card-bg: #101726;
+  --border-color: #1e293b;
+  --accent-color: #38bdf8;
+  --text-color: #e2e8f0;
+  --terminal-bg: #090d16;
+  --terminal-fg: #e2e8f0;
+  --cursor-color: #38bdf8;
+  --selection-bg: #1e293b;
+  /* Restrained Mist Blue (Plan B) for Midnight Navy: replaces saturated violet-indigo
+     with a calm, eye-friendly blue scale across all selected/active states and accents. */
+  --color-indigo-50: #eff6ff;
+  --color-indigo-100: #dbeafe;
+  --color-indigo-200: #bfdbfe;
+  --color-indigo-300: #93c5fd;
+  --color-indigo-400: #60a5fa;
+  --color-indigo-500: #3b82f6;
+  --color-indigo-600: #2563eb;
+  --color-indigo-700: #1d4ed8;
+  --color-indigo-800: #1e40af;
+  --color-indigo-900: #1e3a8a;
+  --color-indigo-950: #172554;
+}
+
+.theme-app-bg {
+  background-color: var(--app-bg) !important;
+}
+
+.theme-sidebar-bg {
+  background-color: var(--sidebar-bg) !important;
+}
+
+.theme-topbar-bg {
+  background-color: var(--topbar-bg) !important;
+}
+
+.theme-card-bg {
+  background-color: var(--card-bg) !important;
+}
+
+.theme-border {
+  border-color: var(--border-color) !important;
+}
+
+.theme-text {
+  color: var(--text-color) !important;
+}
+
+.theme-accent {
+  color: var(--accent-color) !important;
+}
+
+/* ============================================================================
+   Standard Dark (Industry-standard neutral charcoal + restrained steel blue)
+   Overrides Tailwind v4 palette variables & arbitrary dark-navy surfaces while
+   leaving the default Midnight Navy theme 100% untouched.
+   ============================================================================ */
+.theme-standard-dark {
+  color-scheme: dark;
+  accent-color: #3b82f6;
+  /* Neutralize slate scale to pure charcoal (zero blue cast) */
+  --color-slate-50: #fafafa;
+  --color-slate-100: #f4f4f5;
+  --color-slate-200: #e4e4e7;
+  --color-slate-300: #d4d4d8;
+  --color-slate-400: #a1a1aa;
+  --color-slate-500: #71717a;
+  --color-slate-600: #52525b;
+  --color-slate-700: #333339;
+  --color-slate-800: #242428;
+  --color-slate-900: #18181b;
+  --color-slate-950: #111114;
+  /* Remap purple/indigo/violet/fuchsia UI accents to restrained engineering blue */
+  --color-indigo-50: #eff6ff;
+  --color-indigo-100: #dbeafe;
+  --color-indigo-200: #bfdbfe;
+  --color-indigo-300: #93c5fd;
+  --color-indigo-400: #60a5fa;
+  --color-indigo-500: #3b82f6;
+  --color-indigo-600: #2563eb;
+  --color-indigo-700: #1d4ed8;
+  --color-indigo-800: #1e40af;
+  --color-indigo-900: #1e3a8a;
+  --color-indigo-950: #172554;
+  --color-purple-50: #eff6ff;
+  --color-purple-100: #dbeafe;
+  --color-purple-200: #bfdbfe;
+  --color-purple-300: #93c5fd;
+  --color-purple-400: #60a5fa;
+  --color-purple-500: #3b82f6;
+  --color-purple-600: #2563eb;
+  --color-purple-700: #1d4ed8;
+  --color-purple-800: #1e40af;
+  --color-purple-900: #1e3a8a;
+  --color-purple-950: #172554;
+  --color-violet-300: #93c5fd;
+  --color-violet-400: #60a5fa;
+  --color-violet-500: #3b82f6;
+  --color-violet-600: #2563eb;
+  --color-fuchsia-300: #93c5fd;
+  --color-fuchsia-400: #60a5fa;
+  --color-fuchsia-500: #3b82f6;
+}
+/* Exhaustive dark-navy arbitrary hex normalization (covers all opacity suffixes, never matches hover:) */
+.theme-standard-dark [class^="bg-[#04"],
+.theme-standard-dark [class*=" bg-[#04"],
+.theme-standard-dark [class^="bg-[#05"],
+.theme-standard-dark [class*=" bg-[#05"],
+.theme-standard-dark [class^="bg-[#06"],
+.theme-standard-dark [class*=" bg-[#06"],
+.theme-standard-dark [class^="bg-[#07"],
+.theme-standard-dark [class*=" bg-[#07"] {
+  background-color: var(--topbar-bg, #111114) !important;
+}
+.theme-standard-dark [class^="bg-[#08"],
+.theme-standard-dark [class*=" bg-[#08"],
+.theme-standard-dark [class^="bg-[#090"],
+.theme-standard-dark [class*=" bg-[#090"],
+.theme-standard-dark [class^="bg-[#091"],
+.theme-standard-dark [class*=" bg-[#091"],
+.theme-standard-dark [class^="bg-[#0a"],
+.theme-standard-dark [class*=" bg-[#0a"] {
+  background-color: var(--sidebar-bg, #141417) !important;
+}
+.theme-standard-dark [class^="bg-[#0b"],
+.theme-standard-dark [class*=" bg-[#0b"],
+.theme-standard-dark [class^="bg-[#0c"],
+.theme-standard-dark [class*=" bg-[#0c"],
+.theme-standard-dark [class^="bg-[#0d"],
+.theme-standard-dark [class*=" bg-[#0d"],
+.theme-standard-dark [class^="bg-[#0e"],
+.theme-standard-dark [class*=" bg-[#0e"],
+.theme-standard-dark [class^="bg-[#0f"],
+.theme-standard-dark [class*=" bg-[#0f"],
+.theme-standard-dark [class^="bg-[#10"],
+.theme-standard-dark [class*=" bg-[#10"],
+.theme-standard-dark [class^="bg-[#12"],
+.theme-standard-dark [class*=" bg-[#12"],
+.theme-standard-dark [class^="bg-[#14"],
+.theme-standard-dark [class*=" bg-[#14"],
+.theme-standard-dark [class^="bg-[#162"],
+.theme-standard-dark [class*=" bg-[#162"] {
+  background-color: var(--card-bg, #1e1e22) !important;
+}
+/* Flatten decorative dark-navy header gradients into calm charcoal */
+.theme-standard-dark [class*="from-indigo-950"],
+.theme-standard-dark [class*="via-[#0"],
+.theme-standard-dark [class*="to-[#0"] {
+  background-image: none !important;
+  background-color: #16161a !important;
+}
+/* Flatten AI-style solid gradient buttons into crisp solid engineering blue */
+.theme-standard-dark button[class*="bg-gradient-to-"] {
+  background-image: none !important;
+  background-color: #2563eb !important;
+  border-color: #3b82f6 !important;
+  color: #ffffff !important;
+}
+.theme-standard-dark button[class*="bg-gradient-to-"]:hover {
+  background-color: #1d4ed8 !important;
+}
+/* Translucent gradient nav items (e.g. Snippets ghost library tab) use neutral dark charcoal selection */
+.theme-standard-dark button[class*="bg-gradient-to-"][class*="from-indigo-600/"],
+.theme-standard-dark button[class*="bg-gradient-to-"][class*="from-indigo-500/"] {
+  background-color: #26262c !important;
+  border-color: #3a3a44 !important;
+  color: #f4f4f5 !important;
+}
+.theme-standard-dark button[class*="bg-gradient-to-"][class*="from-indigo-600/"]:hover,
+.theme-standard-dark button[class*="bg-gradient-to-"][class*="from-indigo-500/"]:hover {
+  background-color: #2e2e36 !important;
+}
+/* Unify all translucent active/selected/focused list surfaces in Standard Dark to match
+   the main sidebar session list neutral elevated charcoal (#26262c + #3a3a44 border) */
+.theme-standard-dark [class^="bg-indigo-600/"],
+.theme-standard-dark [class*=" bg-indigo-600/"],
+.theme-standard-dark [class^="bg-indigo-500/"],
+.theme-standard-dark [class*=" bg-indigo-500/"],
+.theme-standard-dark [class^="bg-indigo-950"],
+.theme-standard-dark [class*=" bg-indigo-950"],
+.theme-standard-dark [class^="bg-indigo-900"],
+.theme-standard-dark [class*=" bg-indigo-900"],
+.theme-standard-dark [class^="bg-purple-600/"],
+.theme-standard-dark [class*=" bg-purple-600/"],
+.theme-standard-dark [class^="bg-purple-500/"],
+.theme-standard-dark [class*=" bg-purple-500/"],
+.theme-standard-dark [class^="bg-blue-500/15"],
+.theme-standard-dark [class*=" bg-blue-500/15"],
+.theme-standard-dark [class^="bg-sky-600/"],
+.theme-standard-dark [class*=" bg-sky-600/"] {
+  background-color: #26262c !important;
+}
+/* Slightly brighter neutral pill for nested count badges inside active dark rows */
+.theme-standard-dark span[class^="bg-indigo-500/"],
+.theme-standard-dark span[class*=" bg-indigo-500/"],
+.theme-standard-dark span[class^="bg-indigo-600/"],
+.theme-standard-dark span[class*=" bg-indigo-600/"] {
+  background-color: #33333c !important;
+  color: #e4e4e7 !important;
+  border-color: #444450 !important;
+}
+/* Keep neutral crisp borders on translucent active/focused items & header icon boxes */
+.theme-standard-dark [class^="border-indigo-500/"],
+.theme-standard-dark [class*=" border-indigo-500/"],
+.theme-standard-dark [class^="border-indigo-400/"],
+.theme-standard-dark [class*=" border-indigo-400/"],
+.theme-standard-dark [class^="border-indigo-600/"],
+.theme-standard-dark [class*=" border-indigo-600/"],
+.theme-standard-dark [class^="border-indigo-700/"],
+.theme-standard-dark [class*=" border-indigo-700/"],
+.theme-standard-dark [class^="border-purple-500/"],
+.theme-standard-dark [class*=" border-purple-500/"],
+.theme-standard-dark [class^="border-blue-500/"],
+.theme-standard-dark [class*=" border-blue-500/"],
+.theme-standard-dark [class^="border-sky-500/"],
+.theme-standard-dark [class*=" border-sky-500/"] {
+  border-color: #3a3a44 !important;
+}
+/* Crisp neutral foreground on neutral charcoal active rows & icon boxes */
+.theme-standard-dark [class^="bg-indigo-600/"][class*="text-indigo-"],
+.theme-standard-dark [class*=" bg-indigo-600/"][class*="text-indigo-"],
+.theme-standard-dark [class^="bg-indigo-500/"][class*="text-indigo-"],
+.theme-standard-dark [class*=" bg-indigo-500/"][class*="text-indigo-"],
+.theme-standard-dark [class^="bg-blue-500/15"][class*="text-blue-"],
+.theme-standard-dark [class*=" bg-blue-500/15"][class*="text-blue-"],
+.theme-standard-dark [class^="bg-sky-600/"][class*="text-sky-"],
+.theme-standard-dark [class*=" bg-sky-600/"][class*="text-sky-"] {
+  color: #f4f4f5 !important;
+}
+.theme-standard-dark [class^="bg-indigo-600/"] svg,
+.theme-standard-dark [class*=" bg-indigo-600/"] svg,
+.theme-standard-dark [class^="bg-indigo-500/"] svg,
+.theme-standard-dark [class*=" bg-indigo-500/"] svg {
+  color: #d4d4d8;
+}
+.theme-standard-dark [class*="hover:bg-indigo-600/"]:hover,
+.theme-standard-dark [class*="hover:bg-indigo-500/"]:hover {
+  background-color: #2c2c34 !important;
+  color: #f4f4f5 !important;
+}
+/* Preserve solid dark blue focus on primary buttons when opaque (e.g. bg-indigo-600/90) */
+.theme-standard-dark .bg-indigo-600\/90 {
+  background-color: #2563eb !important;
+  border-color: #3b82f6 !important;
+  color: #ffffff !important;
+}
+.theme-standard-dark .bg-indigo-600\/90:hover {
+  background-color: #1d4ed8 !important;
+}
+.theme-standard-dark .bg-indigo-600\/90 svg {
+  color: #ffffff !important;
+}
+/* Calm monochrome icons in dropdowns, context menus, and Settings left navigation */
+.theme-standard-dark [data-industrial-menu="true"] button svg:not([data-keep-color="true"]) {
+  color: #a1a1aa !important;
+}
+.theme-standard-dark [data-industrial-menu="true"] button:hover svg:not([data-keep-color="true"]) {
+  color: #f4f4f5 !important;
+}
+.theme-standard-dark [data-industrial-menu="true"] button[class*="text-rose-"] svg:not([data-keep-color="true"]) {
+  color: #f87171 !important;
+}
+.theme-standard-dark [data-settings-nav="true"] button svg {
+  color: currentColor !important;
+}
+.theme-standard-dark *::-webkit-scrollbar-thumb,
+.theme-standard-dark ::-webkit-scrollbar-thumb {
+  background: #3f3f46;
+}
+.theme-standard-dark *::-webkit-scrollbar-thumb:hover,
+.theme-standard-dark ::-webkit-scrollbar-thumb:hover {
+  background: #52525b;
+}
+
+/* ============================================================================
+   Standard Light (Industry-standard crisp light + GitHub/VS Code engineering blue)
+   Zero dark-surface leaks, zero purple overload, WCAG AA >= 4.5:1 legibility.
+   ============================================================================ */
+.theme-light-mode {
+  color-scheme: light;
+  accent-color: #0969da;
+  /* Remap purple/indigo/violet/fuchsia UI accents to clean engineering blue */
+  --color-indigo-50: #f0f6fc;
+  --color-indigo-100: #ddf4ff;
+  --color-indigo-200: #b6d4f5;
+  --color-indigo-300: #79b8ff;
+  --color-indigo-400: #218bff;
+  --color-indigo-500: #0969da;
+  --color-indigo-600: #0969da;
+  --color-indigo-700: #0550ae;
+  --color-indigo-800: #033d8b;
+  --color-indigo-900: #0a3069;
+  --color-indigo-950: #002155;
+  --color-purple-50: #f0f6fc;
+  --color-purple-100: #ddf4ff;
+  --color-purple-200: #b6d4f5;
+  --color-purple-300: #79b8ff;
+  --color-purple-400: #218bff;
+  --color-purple-500: #0969da;
+  --color-purple-600: #0969da;
+  --color-purple-700: #0550ae;
+  --color-purple-800: #033d8b;
+  --color-purple-900: #0a3069;
+  --color-purple-950: #002155;
+  --color-violet-300: #79b8ff;
+  --color-violet-400: #218bff;
+  --color-violet-500: #0969da;
+  --color-violet-600: #0969da;
+  --color-fuchsia-300: #79b8ff;
+  --color-fuchsia-400: #218bff;
+  --color-fuchsia-500: #0969da;
+  --color-blue-600: #0969da;
+  --color-blue-700: #0550ae;
+}
+.theme-light-mode html,
+.theme-light-mode body,
+.theme-light-mode #root {
+  color: #1f2328 !important;
+  background-color: var(--app-bg, #ffffff) !important;
+}
+/* 1. Exhaustive dark surface overrides (covers ALL opacity variants; leading-space anchored so hover: is untouched) */
+.theme-light-mode [class^="bg-[#04"],
+.theme-light-mode [class*=" bg-[#04"],
+.theme-light-mode [class^="bg-[#05"],
+.theme-light-mode [class*=" bg-[#05"],
+.theme-light-mode [class^="bg-[#06"],
+.theme-light-mode [class*=" bg-[#06"],
+.theme-light-mode [class^="bg-[#07"],
+.theme-light-mode [class*=" bg-[#07"],
+.theme-light-mode [class^="bg-slate-950"],
+.theme-light-mode [class*=" bg-slate-950"] {
+  background-color: #f6f8fa !important;
+}
+.theme-light-mode [class^="bg-[#08"],
+.theme-light-mode [class*=" bg-[#08"],
+.theme-light-mode [class^="bg-[#090"],
+.theme-light-mode [class*=" bg-[#090"],
+.theme-light-mode [class^="bg-[#091"],
+.theme-light-mode [class*=" bg-[#091"],
+.theme-light-mode [class^="bg-[#0a"],
+.theme-light-mode [class*=" bg-[#0a"],
+.theme-light-mode [class^="bg-[#0b"],
+.theme-light-mode [class*=" bg-[#0b"],
+.theme-light-mode [class^="bg-[#0c"],
+.theme-light-mode [class*=" bg-[#0c"],
+.theme-light-mode [class^="bg-[#0d"],
+.theme-light-mode [class*=" bg-[#0d"],
+.theme-light-mode [class^="bg-[#0e"],
+.theme-light-mode [class*=" bg-[#0e"],
+.theme-light-mode [class^="bg-[#0f"],
+.theme-light-mode [class*=" bg-[#0f"],
+.theme-light-mode [class^="bg-[#10"],
+.theme-light-mode [class*=" bg-[#10"],
+.theme-light-mode [class^="bg-[#12"],
+.theme-light-mode [class*=" bg-[#12"],
+.theme-light-mode [class^="bg-[#14"],
+.theme-light-mode [class*=" bg-[#14"],
+.theme-light-mode [class^="bg-[#162"],
+.theme-light-mode [class*=" bg-[#162"],
+.theme-light-mode [class^="bg-slate-900"],
+.theme-light-mode [class*=" bg-slate-900"] {
+  background-color: #ffffff !important;
+}
+.theme-light-mode [class^="bg-slate-850"],
+.theme-light-mode [class*=" bg-slate-850"],
+.theme-light-mode [class^="bg-slate-800"],
+.theme-light-mode [class*=" bg-slate-800"],
+.theme-light-mode [class^="bg-slate-750"],
+.theme-light-mode [class*=" bg-slate-750"],
+.theme-light-mode [class^="bg-slate-700"],
+.theme-light-mode [class*=" bg-slate-700"] {
+  background-color: #eef1f5 !important;
+}
+/* Dark tinted status panels -> clean crisp light tints */
+.theme-light-mode [class^="bg-indigo-950"],
+.theme-light-mode [class*=" bg-indigo-950"],
+.theme-light-mode [class^="bg-indigo-900"],
+.theme-light-mode [class*=" bg-indigo-900"],
+.theme-light-mode [class^="bg-purple-950"],
+.theme-light-mode [class*=" bg-purple-950"] {
+  background-color: #eaf2fb !important;
+  color: #0a3069 !important;
+}
+.theme-light-mode [class^="bg-cyan-950"],
+.theme-light-mode [class*=" bg-cyan-950"],
+.theme-light-mode [class^="bg-cyan-900"],
+.theme-light-mode [class*=" bg-cyan-900"],
+.theme-light-mode [class^="bg-sky-950"],
+.theme-light-mode [class*=" bg-sky-950"] {
+  background-color: #eef6fc !important;
+  color: #0c4a6e !important;
+}
+.theme-light-mode [class^="bg-amber-950"],
+.theme-light-mode [class*=" bg-amber-950"],
+.theme-light-mode [class^="bg-amber-900"],
+.theme-light-mode [class*=" bg-amber-900"] {
+  background-color: #fff8e6 !important;
+  color: #7c4a00 !important;
+}
+.theme-light-mode [class^="bg-rose-950"],
+.theme-light-mode [class*=" bg-rose-950"] {
+  background-color: #ffebe9 !important;
+  color: #a40e26 !important;
+}
+.theme-light-mode [class^="bg-emerald-950"],
+.theme-light-mode [class*=" bg-emerald-950"] {
+  background-color: #dafbe1 !important;
+  color: #116329 !important;
+}
+/* Flatten decorative dark gradients & gradient primary buttons in Light Mode */
+.theme-light-mode [class*="from-indigo-950"],
+.theme-light-mode [class*="via-[#0"],
+.theme-light-mode [class*="to-[#0"] {
+  background-image: none !important;
+  background-color: #f6f8fa !important;
+}
+.theme-light-mode button[class*="bg-gradient-to-"] {
+  background-image: none !important;
+  background-color: #0969da !important;
+  border-color: #0969da !important;
+  color: #ffffff !important;
+}
+.theme-light-mode button[class*="bg-gradient-to-"]:hover {
+  background-color: #0550ae !important;
+}
+.theme-light-mode button[class*="bg-gradient-to-"][class*="from-indigo-600/"],
+.theme-light-mode button[class*="bg-gradient-to-"][class*="from-indigo-500/"] {
+  background-color: #eaf2fb !important;
+  border-color: #b6d4f5 !important;
+  color: #0969da !important;
+}
+.theme-light-mode button[class*="bg-gradient-to-"][class*="from-indigo-600/"]:hover,
+.theme-light-mode button[class*="bg-gradient-to-"][class*="from-indigo-500/"]:hover {
+  background-color: #dceafb !important;
+}
+/* Crisp visible toggle switch tracks (OFF + ON) in Standard Light */
+.theme-light-mode div.peer.rounded-full.bg-slate-700,
+.theme-light-mode button.rounded-full.bg-slate-700 {
+  background-color: #cbd5e1 !important;
+  box-shadow: inset 0 0 0 1px #94a3b8;
+}
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-indigo-600,
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-blue-600,
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-cyan-600,
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-sky-600 {
+  background-color: #0969da !important;
+  box-shadow: inset 0 0 0 1px #0969da;
+}
+.theme-light-mode input.peer:checked ~ div.peer-checked\:bg-emerald-600 {
+  background-color: #1a7f37 !important;
+  box-shadow: inset 0 0 0 1px #1a7f37;
+}
+.theme-light-mode [class^="bg-black/"],
+.theme-light-mode [class*=" bg-black/"] {
+  background-color: rgba(15, 23, 42, 0.36) !important;
+}
+/* 2. Exhaustive light border overrides (all opacity suffixes) */
+.theme-light-mode [class^="border-slate-8"],
+.theme-light-mode [class*=" border-slate-8"],
+.theme-light-mode [class^="border-slate-7"],
+.theme-light-mode [class*=" border-slate-7"],
+.theme-light-mode [class^="border-cyan-8"],
+.theme-light-mode [class*=" border-cyan-8"],
+.theme-light-mode [class^="border-cyan-7"],
+.theme-light-mode [class*=" border-cyan-7"],
+.theme-light-mode [class^="border-blue-9"],
+.theme-light-mode [class*=" border-blue-9"],
+.theme-light-mode [class^="border-blue-8"],
+.theme-light-mode [class*=" border-blue-8"],
+.theme-light-mode [class^="border-indigo-7"],
+.theme-light-mode [class*=" border-indigo-7"],
+.theme-light-mode [class^="border-indigo-8"],
+.theme-light-mode [class*=" border-indigo-8"],
+.theme-light-mode [class^="border-indigo-9"],
+.theme-light-mode [class*=" border-indigo-9"],
+.theme-light-mode [class^="border-emerald-7"],
+.theme-light-mode [class*=" border-emerald-7"],
+.theme-light-mode [class^="border-emerald-8"],
+.theme-light-mode [class*=" border-emerald-8"],
+.theme-light-mode [class^="border-amber-8"],
+.theme-light-mode [class*=" border-amber-8"],
+.theme-light-mode [class^="border-rose-7"],
+.theme-light-mode [class*=" border-rose-7"],
+.theme-light-mode [class^="border-rose-8"],
+.theme-light-mode [class*=" border-rose-8"] {
+  border-color: var(--border-color, #d0d7de) !important;
+}
+/* 3. High-contrast text overrides across ALL opacity variants (WCAG AA >= 4.5:1) */
+.theme-light-mode [class^="text-slate-100"],
+.theme-light-mode [class*=" text-slate-100"],
+.theme-light-mode [class^="text-slate-200"],
+.theme-light-mode [class*=" text-slate-200"],
+.theme-light-mode .text-white {
+  color: #1f2328 !important;
+}
+.theme-light-mode [class^="text-slate-300"],
+.theme-light-mode [class*=" text-slate-300"] {
+  color: #334155 !important;
+}
+.theme-light-mode [class^="text-slate-400"],
+.theme-light-mode [class*=" text-slate-400"],
+.theme-light-mode [class^="text-slate-500"],
+.theme-light-mode [class*=" text-slate-500"] {
+  color: #57606a !important;
+}
+.theme-light-mode [class^="text-cyan-200"],
+.theme-light-mode [class*=" text-cyan-200"],
+.theme-light-mode [class^="text-cyan-300"],
+.theme-light-mode [class*=" text-cyan-300"],
+.theme-light-mode [class^="text-cyan-400"],
+.theme-light-mode [class*=" text-cyan-400"] {
+  color: #0e7490 !important;
+}
+.theme-light-mode [class^="text-sky-100"],
+.theme-light-mode [class*=" text-sky-100"],
+.theme-light-mode [class^="text-sky-200"],
+.theme-light-mode [class*=" text-sky-200"],
+.theme-light-mode [class^="text-sky-300"],
+.theme-light-mode [class*=" text-sky-300"],
+.theme-light-mode [class^="text-sky-400"],
+.theme-light-mode [class*=" text-sky-400"] {
+  color: #0369a1 !important;
+}
+.theme-light-mode [class^="text-emerald-100"],
+.theme-light-mode [class*=" text-emerald-100"],
+.theme-light-mode [class^="text-emerald-200"],
+.theme-light-mode [class*=" text-emerald-200"],
+.theme-light-mode [class^="text-emerald-300"],
+.theme-light-mode [class*=" text-emerald-300"],
+.theme-light-mode [class^="text-emerald-400"],
+.theme-light-mode [class*=" text-emerald-400"] {
+  color: #116329 !important;
+}
+.theme-light-mode [class^="text-teal-300"],
+.theme-light-mode [class*=" text-teal-300"] {
+  color: #0f766e !important;
+}
+.theme-light-mode [class^="text-amber-100"],
+.theme-light-mode [class*=" text-amber-100"],
+.theme-light-mode [class^="text-amber-200"],
+.theme-light-mode [class*=" text-amber-200"],
+.theme-light-mode [class^="text-amber-300"],
+.theme-light-mode [class*=" text-amber-300"],
+.theme-light-mode [class^="text-amber-400"],
+.theme-light-mode [class*=" text-amber-400"] {
+  color: #9a6700 !important;
+}
+.theme-light-mode [class^="text-orange-300"],
+.theme-light-mode [class*=" text-orange-300"],
+.theme-light-mode [class^="text-orange-400"],
+.theme-light-mode [class*=" text-orange-400"] {
+  color: #c2410c !important;
+}
+.theme-light-mode [class^="text-rose-200"],
+.theme-light-mode [class*=" text-rose-200"],
+.theme-light-mode [class^="text-rose-300"],
+.theme-light-mode [class*=" text-rose-300"],
+.theme-light-mode [class^="text-rose-400"],
+.theme-light-mode [class*=" text-rose-400"],
+.theme-light-mode [class^="text-pink-400"],
+.theme-light-mode [class*=" text-pink-400"] {
+  color: #cf222e !important;
+}
+.theme-light-mode [class^="text-indigo-100"],
+.theme-light-mode [class*=" text-indigo-100"],
+.theme-light-mode [class^="text-indigo-200"],
+.theme-light-mode [class*=" text-indigo-200"],
+.theme-light-mode [class^="text-indigo-300"],
+.theme-light-mode [class*=" text-indigo-300"],
+.theme-light-mode [class^="text-indigo-400"],
+.theme-light-mode [class*=" text-indigo-400"],
+.theme-light-mode [class^="text-purple-200"],
+.theme-light-mode [class*=" text-purple-200"],
+.theme-light-mode [class^="text-purple-300"],
+.theme-light-mode [class*=" text-purple-300"],
+.theme-light-mode [class^="text-purple-400"],
+.theme-light-mode [class*=" text-purple-400"],
+.theme-light-mode [class^="text-violet-300"],
+.theme-light-mode [class*=" text-violet-300"],
+.theme-light-mode [class^="text-violet-400"],
+.theme-light-mode [class*=" text-violet-400"],
+.theme-light-mode [class^="text-fuchsia-300"],
+.theme-light-mode [class*=" text-fuchsia-300"],
+.theme-light-mode [class^="text-fuchsia-400"],
+.theme-light-mode [class*=" text-fuchsia-400"],
+.theme-light-mode [class^="text-blue-200"],
+.theme-light-mode [class*=" text-blue-200"],
+.theme-light-mode [class^="text-blue-300"],
+.theme-light-mode [class*=" text-blue-300"],
+.theme-light-mode [class^="text-blue-400"],
+.theme-light-mode [class*=" text-blue-400"] {
+  color: #0969da !important;
+}
+/* 4. Preserve crisp white text & icons strictly on SOLID filled accent/CTA buttons (never translucent tints) */
+.theme-light-mode .bg-indigo-600.text-white,
+.theme-light-mode .bg-indigo-600\/90.text-white,
+.theme-light-mode .bg-indigo-500.text-white,
+.theme-light-mode .bg-blue-600.text-white,
+.theme-light-mode .bg-blue-600\/90.text-white,
+.theme-light-mode .bg-blue-500.text-white,
+.theme-light-mode .bg-sky-600.text-white,
+.theme-light-mode .bg-emerald-600.text-white,
+.theme-light-mode .bg-emerald-600\/90.text-white,
+.theme-light-mode .bg-emerald-700.text-white,
+.theme-light-mode .bg-emerald-500.text-white,
+.theme-light-mode .bg-rose-600.text-white,
+.theme-light-mode .bg-red-600.text-white,
+.theme-light-mode .bg-amber-600.text-white,
+.theme-light-mode .bg-purple-600.text-white,
+.theme-light-mode .bg-\[\#0969da\].text-white,
+.theme-light-mode button[class*="bg-gradient-to-"].text-white {
+  color: #ffffff !important;
+}
+.theme-light-mode .bg-indigo-600.text-white svg,
+.theme-light-mode .bg-indigo-600\/90.text-white svg,
+.theme-light-mode .bg-blue-600.text-white svg,
+.theme-light-mode .bg-emerald-600.text-white svg,
+.theme-light-mode .bg-emerald-600\/90.text-white svg,
+.theme-light-mode .bg-emerald-700.text-white svg,
+.theme-light-mode .bg-rose-600.text-white svg,
+.theme-light-mode .bg-red-600.text-white svg,
+.theme-light-mode .bg-\[\#0969da\].text-white svg,
+.theme-light-mode button[class*="bg-gradient-to-"].text-white svg {
+  color: #ffffff !important;
+}
+/* 5. Clean light hover states */
+.theme-light-mode [class*="hover:bg-slate-8"]:hover,
+.theme-light-mode [class*="hover:bg-slate-7"]:hover,
+.theme-light-mode [class*="hover:bg-slate-9"]:hover {
+  background-color: #e6ebf1 !important;
+}
+.theme-light-mode [class*="hover:text-white"]:hover,
+.theme-light-mode [class*="hover:text-slate-100"]:hover,
+.theme-light-mode [class*="hover:text-slate-200"]:hover {
+  color: #1f2328 !important;
+}
+.theme-light-mode .hover\:bg-indigo-600:hover,
+.theme-light-mode .hover\:bg-blue-600:hover,
+.theme-light-mode .hover\:bg-rose-600:hover,
+.theme-light-mode .bg-indigo-600.text-white:hover,
+.theme-light-mode .bg-indigo-600\/90.text-white:hover,
+.theme-light-mode .bg-blue-600.text-white:hover,
+.theme-light-mode .bg-emerald-600.text-white:hover,
+.theme-light-mode .bg-emerald-700.text-white:hover,
+.theme-light-mode .bg-rose-600.text-white:hover,
+.theme-light-mode .bg-\[\#0969da\].text-white:hover {
+  color: #ffffff !important;
+}
+/* 6. Calm monochrome icons in dropdowns, context menus, and Settings left navigation */
+.theme-light-mode [data-industrial-menu="true"] button svg:not([data-keep-color="true"]) {
+  color: #57606a !important;
+}
+.theme-light-mode [data-industrial-menu="true"] button:hover svg:not([data-keep-color="true"]) {
+  color: #1f2328 !important;
+}
+.theme-light-mode [data-industrial-menu="true"] button.hover\:bg-indigo-600:hover svg:not([data-keep-color="true"]),
+.theme-light-mode [data-industrial-menu="true"] button.hover\:bg-rose-600:hover svg:not([data-keep-color="true"]) {
+  color: #ffffff !important;
+}
+.theme-light-mode [data-industrial-menu="true"] button[class*="text-rose-"] svg:not([data-keep-color="true"]) {
+  color: #cf222e !important;
+}
+.theme-light-mode [data-settings-nav="true"] button svg {
+  color: currentColor !important;
+}
+.theme-light-mode *::-webkit-scrollbar-thumb,
+.theme-light-mode ::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+}
+.theme-light-mode *::-webkit-scrollbar-thumb:hover,
+.theme-light-mode ::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+pre, code, .font-mono {
+  font-family: "JetBrainsMonoNL NFM", "JetBrainsMonoNL NFM Regular", "JetBrainsMonoNL Nerd Font Mono", "JetBrainsMonoNL Nerd Font", "JetBrainsMono NFM", "JetBrainsMono Nerd Font", "CaskaydiaCove Nerd Font", "Cascadia Code NF", "Cascadia Mono NF", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "Cascadia Code", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, "Courier New", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "Atermio CJK Fallback", "Segoe UI Emoji", "Segoe UI Symbol", monospace !important;
+  tab-size: 8;
+  -moz-tab-size: 8;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+.xterm {
+  height: 100% !important;
+  width: 100% !important;
+  padding: 0;
+}
+
+.xterm-viewport {
+  overflow-y: auto !important;
+}
+
+.xterm-screen {
+  width: 100% !important;
+}
+
+/* Custom scrollbars */
+*::-webkit-scrollbar,
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+  cursor: default;
+}
+*::-webkit-scrollbar-track,
+::-webkit-scrollbar-track {
+  background: transparent;
+  cursor: default;
+}
+*::-webkit-scrollbar-thumb,
+::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 3px;
+  cursor: default;
+}
+*::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+  cursor: default;
+}
+/* Smart structured table scrollbars: invisible when idle/unhovered (zero layout jitter),
+   revealed cleanly on hover or active scroll with pointer cursor */
+.structured-card-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.structured-card-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+  cursor: default;
+}
+.structured-card-scroll::-webkit-scrollbar-track {
+  background: transparent;
+  cursor: default;
+}
+.structured-card-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 4px;
+  cursor: default;
+}
+.structured-card-scroll:hover,
+.structured-card-scroll.is-scrolling {
+  scrollbar-color: rgba(100, 116, 139, 0.55) transparent;
+}
+.structured-card-scroll:hover::-webkit-scrollbar-thumb,
+.structured-card-scroll.is-scrolling::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.55);
+}
+.structured-card-scroll:hover::-webkit-scrollbar-thumb:hover,
+.structured-card-scroll.is-scrolling::-webkit-scrollbar-thumb:hover {
+  background: rgba(96, 165, 250, 0.72);
+  cursor: default;
+}
+*::-webkit-scrollbar-corner,
+::-webkit-scrollbar-corner {
+  background: transparent !important;
+}
+
+/* xterm decoration container & interactive embedded cards */
+.xterm-decoration-container {
+  pointer-events: none !important;
+  z-index: 10 !important;
+  width: 100% !important;
+}
+
+.xterm-decoration-container > * {
+  pointer-events: auto !important;
+  width: 100% !important;
+}
+
+/* Flow Canvas XtermBlock instances: hug content height and transparent viewport */
+.xterm,
+.xterm .xterm-viewport,
+.xterm .xterm-screen {
+  background-color: transparent !important;
+}
+
+.xterm-block-canvas .xterm {
+  height: auto !important;
+}
+
+.xterm-block-canvas .xterm-viewport,
+.xterm-block-canvas .xterm-screen,
+.xterm-block-canvas .xterm-screen canvas {
+  overflow-y: hidden !important;
+  background-color: transparent !important;
+}
+
+/* Terminal blinking caret animation */
+@keyframes terminal-caret-blink {
+  0%, 100% {
+    caret-color: var(--cursor-color, #38bdf8);
+  }
+  50% {
+    caret-color: transparent;
+  }
+}
+
+.terminal-active-input {
+  caret-color: var(--cursor-color, #38bdf8) !important;
+  animation: terminal-caret-blink 1s step-end infinite;
+}
+
+/* Terminal hardware-accelerated blinking cursor block: guaranteed continuous 1Hz blinking in WebView2 */
+@keyframes terminal-cursor-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.terminal-cursor-blink {
+  animation: terminal-cursor-blink 1s steps(1, start) infinite !important;
+}
+
+/* Hide native Edge / WebView2 password reveal and clear controls to prevent duplicate eye icons */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
+
+/* High-contrast rrweb replay pointer & click ripple for dark UI themes */
+.replayer-wrapper {
+  position: relative;
+  display: block;
+}
+
+.replayer-wrapper iframe {
+  border: none !important;
+  display: block;
+  background-color: var(--app-bg, #090d16);
+}
+
+.replayer-mouse {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M4 2.5L4 20.5L9.2 15.6L13.1 22.4L15.7 21L11.8 14.3L18.8 14.3L4 2.5Z' fill='%23f8fafc' stroke='%230f172a' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E") !important;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.75));
+  width: 22px !important;
+  height: 22px !important;
+  z-index: 9999;
+}
+
+.replayer-mouse::after {
+  background: rgba(96, 165, 250, 0.72) !important;
+  box-shadow: 0 0 12px rgba(96, 165, 250, 0.78);
+}
+
+/* Hide scrollbars cleanly for compact single-row strips (e.g. pinned quick commands bar) */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+
+
+

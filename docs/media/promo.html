@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Atermio — Official 9-Scene Product Showcase</title>
+<style>
+  :root {
+    --bg: #050914;
+    --surface: #0b1224;
+    --border: rgba(148, 163, 184, 0.17);
+    --sky: #38bdf8;
+    --indigo: #6366f1;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --font-sans: 'Inter', 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', system-ui, -apple-system, sans-serif;
+    --font-mono: 'Cascadia Code', 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background: #03060d;
+    color: var(--text);
+    font-family: var(--font-sans);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Absolute-centered fixed 1200x675 canvas: NEVER shrinks inside narrow iframes! */
+  #stage-wrap {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 1200px;
+    height: 675px;
+    transform-origin: center center;
+    transform: translate(-50%, -50%) scale(1);
+    box-shadow: 0 32px 96px rgba(0, 0, 0, 0.78);
+    border-radius: 14px;
+    overflow: hidden;
+  }
+  body.render-mode #stage-wrap {
+    left: 0; top: 0;
+    transform: none !important;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  #stage {
+    position: relative;
+    width: 1200px;
+    height: 675px;
+    background: radial-gradient(circle at 50% 24%, #0f1d3d 0%, #070c1a 56%, #040710 100%);
+    overflow: hidden;
+  }
+
+  .bg-grid {
+    position: absolute; inset: -40px;
+    background-image:
+      linear-gradient(to right, rgba(56, 189, 248, 0.042) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(56, 189, 248, 0.042) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 82% 76% at 50% 48%, rgba(0,0,0,0.92) 25%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 82% 76% at 50% 48%, rgba(0,0,0,0.92) 25%, transparent 100%);
+    pointer-events: none;
+  }
+  .aura { position: absolute; border-radius: 50%; filter: blur(95px); pointer-events: none; }
+  .aura-1 { width: 560px; height: 560px; background: radial-gradient(circle, rgba(56, 189, 248, 0.22), transparent 70%); top: -180px; left: 260px; }
+  .aura-2 { width: 520px; height: 520px; background: radial-gradient(circle, rgba(99, 102, 241, 0.2), transparent 70%); bottom: -190px; right: 140px; }
+
+  .scene { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+  .scene-pad { padding: 26px 40px 54px; display: flex; flex-direction: column; gap: 14px; }
+  body.render-mode .scene-pad { padding: 26px 40px 28px; }
+
+  .scene-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .scene-badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 13px; border-radius: 999px; font-size: 12.5px; font-weight: 700;
+    background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.34); color: #7dd3fc; white-space: nowrap;
+  }
+  .scene-badge.green { background: rgba(16, 185, 129, 0.13); border-color: rgba(52, 211, 153, 0.36); color: #6ee7b7; }
+  .scene-badge.amber { background: rgba(245, 158, 11, 0.13); border-color: rgba(251, 191, 36, 0.38); color: #fde68a; }
+  .scene-badge.purple { background: rgba(139, 92, 246, 0.16); border-color: rgba(167, 139, 250, 0.42); color: #ddd6fe; }
+  .scene-heading { font-size: 24px; font-weight: 800; letter-spacing: -0.015em; color: #f8fafc; margin-top: 4px; }
+  .scene-heading span { color: #38bdf8; }
+
+  /* ==================== SCENE 1: HERO ==================== */
+  #scene-1 { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; text-align: center; padding: 0 40px 24px; }
+  .hero-logo-wrap {
+    position: relative; width: 124px; height: 124px; border-radius: 28px; padding: 4px;
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.7), rgba(99, 102, 241, 0.6), rgba(56, 189, 248, 0.16));
+    box-shadow: 0 24px 64px rgba(56, 189, 248, 0.3), 0 0 0 1px rgba(255,255,255,0.08) inset; overflow: hidden;
+  }
+  .hero-logo-wrap img { width: 100%; height: 100%; border-radius: 24px; display: block; object-fit: cover; background: #0a1020; }
+  .hero-sheen { position: absolute; top: -30%; left: -120%; width: 75%; height: 160%; background: linear-gradient(105deg, transparent 20%, rgba(255,255,255,0.48) 50%, transparent 80%); transform: skewX(-22deg); }
+  .hero-kicker { display: inline-flex; align-items: center; gap: 8px; padding: 6px 16px; border-radius: 999px; background: rgba(56, 189, 248, 0.11); border: 1px solid rgba(56, 189, 248, 0.32); color: #7dd3fc; font-size: 13px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  .dot-pulse { width: 7px; height: 7px; border-radius: 50%; background: #38bdf8; box-shadow: 0 0 10px #38bdf8; }
+  .hero-title { font-size: 72px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.04; background: linear-gradient(180deg, #ffffff 15%, #bae6fd 70%, #7dd3fc 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .hero-subtitle { font-size: 21px; font-weight: 500; color: #cbd5e1; max-width: 880px; }
+  .hero-subtitle em { font-style: normal; color: #38bdf8; font-weight: 700; }
+  .hero-pills { display: flex; gap: 10px; margin-top: 6px; flex-wrap: wrap; justify-content: center; }
+  .hero-pill { display: inline-flex; align-items: center; gap: 7px; padding: 8px 14px; border-radius: 12px; background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(148, 163, 184, 0.22); color: #e2e8f0; font-size: 13px; font-weight: 500; }
+  .hero-pill b { color: #38bdf8; font-weight: 700; }
+
+  /* ==================== SCENE 2: AI SMART BLOCK STREAM ==================== */
+  .term-window { flex: 1; border-radius: 15px; background: rgba(9, 14, 26, 0.95); border: 1px solid rgba(56, 189, 248, 0.26); box-shadow: 0 24px 72px rgba(0, 0, 0, 0.65); display: flex; flex-direction: column; overflow: hidden; }
+  .term-bar { height: 38px; padding: 0 16px; background: #0d1527; border-bottom: 1px solid rgba(148, 163, 184, 0.14); display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; }
+  .term-bar-left { display: flex; align-items: center; gap: 10px; }
+  .win-dots { display: flex; gap: 7px; margin-right: 4px; }
+  .win-dots i { width: 10px; height: 10px; border-radius: 50%; display: block; }
+  .win-dots i:nth-child(1) { background: #ef4444; }
+  .win-dots i:nth-child(2) { background: #f59e0b; }
+  .win-dots i:nth-child(3) { background: #10b981; }
+  .tab-chip { display: inline-flex; align-items: center; gap: 7px; padding: 3px 11px; border-radius: 8px; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.35); color: #f1f5f9; font-weight: 600; }
+  .tab-dot { width: 7px; height: 7px; border-radius: 50%; background: #34d399; box-shadow: 0 0 8px #34d399; }
+  .mode-pill { padding: 3px 11px; border-radius: 8px; background: linear-gradient(135deg, #2563eb, #0284c7); color: #fff; font-weight: 700; font-size: 11.5px; }
+  .term-body { flex: 1; padding: 14px 18px; display: flex; flex-direction: column; gap: 11px; overflow: hidden; }
+  .prompt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 14px; border-radius: 10px; background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(56, 189, 248, 0.3); font-family: var(--font-mono); font-size: 14px; }
+  .prompt-prefix { color: #34d399; font-weight: 700; margin-right: 8px; }
+  .prompt-text { color: #f8fafc; }
+  .ghost-text { color: #64748b; }
+  .caret { display: inline-block; width: 8px; height: 16px; background: #38bdf8; vertical-align: -3px; margin-left: 1px; }
+  .intent-pill { padding: 3px 11px; border-radius: 8px; font-family: var(--font-sans); font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+  .intent-cli { background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.3); color: #cbd5e1; }
+  .intent-ai { background: linear-gradient(135deg, rgba(14, 165, 233, 0.25), rgba(99, 102, 241, 0.3)); border: 1px solid rgba(56, 189, 248, 0.65); color: #7dd3fc; box-shadow: 0 0 18px rgba(56, 189, 248, 0.28); }
+  .ai-plan-card { border-radius: 10px; background: rgba(15, 24, 46, 0.88); border: 1px solid rgba(56, 189, 248, 0.24); padding: 10px 14px; display: flex; flex-direction: column; gap: 7px; }
+  .plan-top { display: flex; align-items: center; justify-content: space-between; font-size: 12px; gap: 8px; }
+  .plan-cmd { font-family: var(--font-mono); font-size: 14px; font-weight: 700; color: #7dd3fc; background: rgba(2, 6, 23, 0.76); padding: 6px 13px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.14); display: flex; align-items: center; justify-content: space-between; }
+  .tag-ok { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; background: rgba(16, 185, 129, 0.16); border: 1px solid rgba(52, 211, 153, 0.45); color: #6ee7b7; white-space: nowrap; }
+  .tag-shield { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.35); color: #7dd3fc; white-space: nowrap; }
+  .tag-purple { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; background: rgba(139, 92, 246, 0.18); border: 1px solid rgba(167, 139, 250, 0.45); color: #ddd6fe; white-space: nowrap; }
+  .review-card { border-radius: 10px; background: linear-gradient(180deg, rgba(16, 28, 54, 0.94), rgba(11, 18, 36, 0.96)); border: 1px solid rgba(56, 189, 248, 0.3); padding: 11px 15px; display: flex; flex-direction: column; gap: 8px; }
+  .review-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 700; color: #7dd3fc; }
+  .review-summary { font-size: 12.5px; color: #e2e8f0; }
+  .metrics-grid { width: 100%; border-collapse: collapse; font-size: 12px; border-radius: 8px; overflow: hidden; border: 1px solid rgba(148, 163, 184, 0.18); }
+  .metrics-grid th { background: rgba(30, 41, 59, 0.85); color: #94a3b8; font-weight: 600; text-align: left; padding: 5px 10px; border-bottom: 1px solid rgba(148, 163, 184, 0.18); }
+  .metrics-grid td { padding: 6px 10px; color: #e2e8f0; border-bottom: 1px solid rgba(148, 163, 184, 0.1); font-family: var(--font-mono); }
+  .metrics-grid td:first-child { font-family: var(--font-sans); font-weight: 600; color: #f8fafc; }
+  .bar-track { width: 104px; height: 7px; border-radius: 999px; background: rgba(148, 163, 184, 0.18); display: inline-block; vertical-align: middle; margin-right: 8px; overflow: hidden; }
+  .bar-fill { display: block; height: 100%; border-radius: 999px; }
+  .term-footer { height: 31px; padding: 0 16px; background: #0b1120; border-top: 1px solid rgba(148, 163, 184, 0.14); display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: #94a3b8; font-family: var(--font-mono); }
+  .term-footer b { color: #38bdf8; } .term-footer .ok { color: #34d399; }
+
+  /* ==================== SCENE 3: SMART TABLES ==================== */
+  .smart-table-layout { flex: 1; display: grid; grid-template-columns: 1.54fr 0.74fr; gap: 16px; min-height: 0; }
+  .real-shot-card { position: relative; border-radius: 14px; overflow: hidden; border: 1px solid rgba(56, 189, 248, 0.36); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68); background: #090d16; }
+  .real-shot-card img { width: 100%; height: 100%; object-fit: cover; object-position: 80% 42%; display: block; }
+  .shot-ribbon { position: absolute; left: 12px; bottom: 10px; padding: 5px 12px; border-radius: 8px; background: rgba(7, 12, 26, 0.9); border: 1px solid rgba(56, 189, 248, 0.45); color: #e0f2fe; font-size: 11.5px; font-weight: 700; }
+  .callout-stack { display: flex; flex-direction: column; gap: 9px; justify-content: space-between; }
+  .callout-item { padding: 11px 13px; border-radius: 11px; background: rgba(13, 21, 40, 0.88); border: 1px solid rgba(148, 163, 184, 0.18); display: flex; flex-direction: column; gap: 3px; }
+  .callout-item.lit { border-color: rgba(56, 189, 248, 0.58); background: rgba(14, 52, 86, 0.38); box-shadow: 0 0 20px rgba(56, 189, 248, 0.16); }
+  .callout-title { font-size: 13.5px; font-weight: 700; color: #f8fafc; }
+  .callout-desc { font-size: 11.8px; color: #94a3b8; line-height: 1.4; }
+
+  /* ==================== SCENE 4: SMART COMPLETION + BIDIRECTIONAL MCP ==================== */
+  .split-2 { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; min-height: 0; }
+  .feature-panel { border-radius: 16px; padding: 18px 20px; display: flex; flex-direction: column; gap: 11px; position: relative; overflow: hidden; }
+  .panel-comp { background: linear-gradient(160deg, rgba(14, 42, 66, 0.78), rgba(10, 15, 29, 0.96) 58%); border: 1px solid rgba(56, 189, 248, 0.36); box-shadow: 0 20px 54px rgba(0,0,0,0.52); }
+  .panel-mcp { background: linear-gradient(160deg, rgba(38, 22, 68, 0.78), rgba(10, 15, 29, 0.96) 58%); border: 1px solid rgba(167, 139, 250, 0.4); box-shadow: 0 20px 54px rgba(0,0,0,0.52); }
+  .panel-risk { background: linear-gradient(160deg, rgba(46, 16, 28, 0.74), rgba(11, 16, 30, 0.95) 55%); border: 1px solid rgba(251, 113, 133, 0.38); box-shadow: 0 20px 54px rgba(0,0,0,0.52); }
+  .panel-shield { background: linear-gradient(160deg, rgba(12, 34, 58, 0.78), rgba(11, 16, 30, 0.95) 55%); border: 1px solid rgba(56, 189, 248, 0.34); box-shadow: 0 20px 54px rgba(0,0,0,0.52); }
+  .panel-title { font-size: 17.5px; font-weight: 800; color: #f8fafc; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+  .comp-dropdown {
+    border-radius: 10px; background: rgba(4, 8, 20, 0.94); border: 1px solid rgba(56, 189, 248, 0.34);
+    overflow: hidden; font-family: var(--font-mono); font-size: 12.5px;
+  }
+  .comp-item {
+    padding: 7px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.1); color: #cbd5e1;
+  }
+  .comp-item:last-child { border-bottom: none; }
+  .comp-item.sel { background: rgba(56, 189, 248, 0.18); color: #f8fafc; font-weight: 700; }
+  .comp-src { font-family: var(--font-sans); font-size: 10.5px; padding: 2px 7px; border-radius: 6px; font-weight: 700; background: rgba(148, 163, 184, 0.16); color: #94a3b8; white-space: nowrap; }
+  .comp-src.hist { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }
+  .comp-src.pack { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+  .comp-src.snip { background: rgba(251, 191, 36, 0.18); color: #fde68a; }
+  .typo-fix-pill {
+    margin-top: auto; padding: 9px 12px; border-radius: 10px;
+    background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(52, 211, 153, 0.36);
+    font-size: 12px; color: #a7f3d0; line-height: 1.45;
+  }
+
+  .mcp-flow-box {
+    border-radius: 11px; padding: 11px 14px; background: rgba(6, 10, 24, 0.85);
+    border: 1px solid rgba(167, 139, 250, 0.3); display: flex; flex-direction: column; gap: 6px;
+  }
+  .mcp-flow-box.lit { border-color: rgba(167, 139, 250, 0.72); box-shadow: 0 0 22px rgba(139, 92, 246, 0.22); }
+  .mcp-flow-head { display: flex; align-items: center; justify-content: space-between; font-size: 13.5px; font-weight: 800; color: #f5f3ff; }
+  .mcp-flow-desc { font-size: 12px; color: #cbd5e1; line-height: 1.45; }
+  .mcp-tools-strip { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+  .mcp-tool { font-family: var(--font-mono); font-size: 11px; padding: 2px 8px; border-radius: 6px; background: rgba(139, 92, 246, 0.18); border: 1px solid rgba(167, 139, 250, 0.36); color: #ddd6fe; }
+
+  /* ==================== SCENE 5: SAFETY ==================== */
+  .risk-pill-red { padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 800; background: rgba(244, 63, 94, 0.22); border: 1px solid rgba(251, 113, 133, 0.65); color: #fda4af; white-space: nowrap; }
+  .risk-cmd-box { font-family: var(--font-mono); font-size: 13px; line-height: 1.5; padding: 12px 14px; border-radius: 10px; background: rgba(2, 6, 23, 0.86); border: 1px solid rgba(251, 113, 133, 0.36); color: #fecdd3; }
+  .risk-alert { padding: 10px 13px; border-radius: 10px; background: rgba(244, 63, 94, 0.14); border: 1px solid rgba(244, 63, 94, 0.35); color: #fda4af; font-size: 12.5px; line-height: 1.5; }
+  .risk-actions { display: flex; gap: 9px; margin-top: auto; }
+  .btn-mock { padding: 7px 14px; border-radius: 9px; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px; }
+  .btn-approve { background: linear-gradient(135deg, #2563eb, #0284c7); color: #fff; }
+  .btn-edit { background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.28); color: #e2e8f0; }
+  .btn-reject { background: rgba(244, 63, 94, 0.14); border: 1px solid rgba(251, 113, 133, 0.35); color: #fda4af; }
+  .shield-stack { display: flex; flex-direction: column; gap: 9px; flex: 1; justify-content: space-between; }
+  .shield-row { padding: 10px 13px; border-radius: 10px; background: rgba(15, 23, 42, 0.84); border: 1px solid rgba(148, 163, 184, 0.18); display: flex; align-items: flex-start; gap: 11px; }
+  .shield-row.lit { border-color: rgba(52, 211, 153, 0.55); background: rgba(16, 185, 129, 0.12); }
+  .shield-icon { font-size: 19px; line-height: 1.2; flex-shrink: 0; }
+  .shield-row h4 { font-size: 13.5px; font-weight: 700; color: #f8fafc; margin-bottom: 2px; }
+  .shield-row p { font-size: 11.8px; color: #94a3b8; line-height: 1.4; }
+
+  /* ==================== SCENE 6: 10 PROTOCOLS ==================== */
+  .proto-split { flex: 1; display: grid; grid-template-columns: 1.12fr 0.96fr; gap: 18px; min-height: 0; }
+  .proto-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px; }
+  .proto-chip { padding: 11px 12px; border-radius: 10px; background: rgba(15, 23, 42, 0.84); border: 1px solid rgba(148, 163, 184, 0.18); display: flex; align-items: center; justify-content: space-between; gap: 7px; font-size: 12.5px; font-weight: 700; color: #e2e8f0; white-space: nowrap; }
+  .proto-chip span { font-size: 10.5px; font-family: var(--font-mono); padding: 2px 7px; border-radius: 6px; background: rgba(56, 189, 248, 0.15); color: #7dd3fc; white-space: nowrap; flex-shrink: 0; }
+  .proto-chip.lit { border-color: rgba(56, 189, 248, 0.58); background: rgba(14, 116, 144, 0.24); box-shadow: 0 0 16px rgba(56, 189, 248, 0.2); }
+  .sftp-note { margin-top: auto; padding: 11px 13px; border-radius: 10px; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); color: #bae6fd; font-size: 12px; line-height: 1.48; }
+
+  /* ==================== SCENE 7: BENTO ==================== */
+  .bento-2x2 { flex: 1; display: grid; grid-template-columns: repeat(2, 1fr); grid-template-rows: repeat(2, 1fr); gap: 15px; min-height: 0; }
+  .bento-card { border-radius: 15px; padding: 18px 20px; background: linear-gradient(155deg, rgba(16, 27, 52, 0.9), rgba(9, 14, 28, 0.96)); border: 1px solid rgba(148, 163, 184, 0.2); display: flex; flex-direction: column; gap: 9px; box-shadow: 0 18px 46px rgba(0, 0, 0, 0.45); }
+  .bento-card.lit { border-color: rgba(56, 189, 248, 0.55); box-shadow: 0 0 26px rgba(56, 189, 248, 0.16); }
+  .bento-top { display: flex; align-items: center; justify-content: space-between; }
+  .bento-title { font-size: 16.5px; font-weight: 800; color: #f8fafc; }
+  .bento-desc { font-size: 12.5px; color: #cbd5e1; line-height: 1.52; }
+  .bento-tags { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; }
+  .mini-tag { padding: 3px 8px; border-radius: 7px; font-size: 11px; font-family: var(--font-mono); font-weight: 600; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.28); color: #7dd3fc; }
+  .mini-tag.green { background: rgba(16, 185, 129, 0.12); border-color: rgba(52, 211, 153, 0.3); color: #6ee7b7; }
+  .mini-tag.purple { background: rgba(139, 92, 246, 0.15); border-color: rgba(167, 139, 250, 0.34); color: #ddd6fe; }
+  .mini-tag.amber { background: rgba(245, 158, 11, 0.13); border-color: rgba(251, 191, 36, 0.34); color: #fde68a; }
+
+  /* ==================== SCENE 8: THEMES ==================== */
+  .theme-stage-frame { position: relative; flex: 1; border-radius: 15px; overflow: hidden; border: 1px solid rgba(56, 189, 248, 0.35); box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72); background: #090d16; }
+  .theme-layer { position: absolute; inset: 0; }
+  .theme-layer img { width: 100%; height: 100%; object-fit: cover; object-position: top left; display: block; }
+  .wipe-blade { position: absolute; top: -10%; bottom: -10%; width: 4px; background: linear-gradient(180deg, transparent, #38bdf8, #ffffff, #38bdf8, transparent); box-shadow: 0 0 24px 6px rgba(56, 189, 248, 0.78); transform: skewX(-12deg); pointer-events: none; opacity: 0; }
+  .theme-pills-bar { display: flex; gap: 8px; }
+  .theme-tag { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; background: rgba(15, 23, 42, 0.78); border: 1px solid rgba(148, 163, 184, 0.25); color: #94a3b8; }
+  .theme-tag.active { background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.65); color: #f8fafc; box-shadow: 0 0 18px rgba(56, 189, 248, 0.25); }
+  .swatch { width: 9px; height: 9px; border-radius: 50%; display: inline-block; border: 1px solid rgba(255,255,255,0.35); }
+
+  /* ==================== SCENE 9: OUTRO ==================== */
+  #scene-9 { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; text-align: center; padding: 0 40px 24px; }
+  .outro-logo { width: 104px; height: 104px; border-radius: 25px; padding: 3px; background: linear-gradient(135deg, #38bdf8, #6366f1); box-shadow: 0 20px 60px rgba(56, 189, 248, 0.36); }
+  .outro-logo img { width: 100%; height: 100%; border-radius: 22px; display: block; }
+  .outro-title { font-size: 56px; font-weight: 800; letter-spacing: -0.025em; background: linear-gradient(180deg, #ffffff 20%, #7dd3fc 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .outro-slogan { font-size: 22px; color: #cbd5e1; font-weight: 500; }
+  .outro-cta { display: inline-flex; align-items: center; gap: 13px; padding: 12px 24px; border-radius: 14px; background: linear-gradient(135deg, rgba(14, 165, 233, 0.24), rgba(99, 102, 241, 0.26)); border: 1px solid rgba(56, 189, 248, 0.54); color: #e0f2fe; font-size: 15.5px; font-weight: 700; box-shadow: 0 12px 36px rgba(14, 165, 233, 0.24); }
+  .outro-meta { font-size: 13.5px; color: #94a3b8; font-family: var(--font-mono); }
+
+  /* Timeline & interactive HUD */
+  #timeline-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(148, 163, 184, 0.14); z-index: 30; }
+  #timeline-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #818cf8, #34d399); }
+  #hud {
+    position: absolute; left: 14px; right: 14px; bottom: 10px; z-index: 40;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 10px; border-radius: 999px;
+    background: rgba(10, 17, 34, 0.88); border: 1px solid rgba(148, 163, 184, 0.24);
+    backdrop-filter: blur(10px); font-size: 11px; color: #cbd5e1;
+  }
+  #hud .hud-group { display: flex; align-items: center; gap: 4px; }
+  #hud button {
+    border: 1px solid rgba(148, 163, 184, 0.22); background: rgba(15, 23, 42, 0.75); color: #cbd5e1;
+    padding: 3px 8px; border-radius: 999px; cursor: pointer; font-weight: 700; font-size: 11px; white-space: nowrap;
+  }
+  #hud button.active, #hud button.primary { background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.6); color: #7dd3fc; }
+  body.render-mode #hud { display: none; }
+</style>
+</head>
+<body>
+<div id="stage-wrap">
+  <div id="stage">
+    <div class="bg-grid"></div>
+    <div class="aura aura-1"></div>
+    <div class="aura aura-2"></div>
+
+    <!-- SCENE 1: BRAND HERO -->
+    <section class="scene" id="scene-1">
+      <div class="hero-logo-wrap" id="hero-logo">
+        <img src="./icon.png" alt="Atermio Logo" />
+        <div class="hero-sheen" id="hero-sheen"></div>
+      </div>
+      <div class="hero-kicker" id="hero-kicker"><span class="dot-pulse"></span><span data-i18n="s1_kicker"></span></div>
+      <h1 class="hero-title" id="hero-title">Atermio</h1>
+      <p class="hero-subtitle" id="hero-sub" data-i18n-html="s1_sub"></p>
+      <div class="hero-pills" id="hero-pills">
+        <div class="hero-pill" data-i18n-html="s1_p1"></div>
+        <div class="hero-pill" data-i18n-html="s1_p2"></div>
+        <div class="hero-pill" data-i18n-html="s1_p3"></div>
+        <div class="hero-pill" data-i18n-html="s1_p4"></div>
+      </div>
+    </section>
+
+    <!-- SCENE 2: AI SMART BLOCK STREAM -->
+    <section class="scene scene-pad" id="scene-2">
+      <div class="scene-head">
+        <div>
+          <div class="scene-badge" data-i18n="s2_badge"></div>
+          <h2 class="scene-heading" data-i18n-html="s2_title"></h2>
+        </div>
+        <div class="scene-badge green" data-i18n="s2_shield"></div>
+      </div>
+      <div class="term-window">
+        <div class="term-bar">
+          <div class="term-bar-left">
+            <div class="win-dots"><i></i><i></i><i></i></div>
+            <div class="tab-chip"><span class="tab-dot"></span> Prod-Web-01 · 10.10.20.11</div>
+            <span style="color:#64748b;font-family:var(--font-mono);font-size:11.5px;">Rocky Linux 9.4 · /opt/apps/gateway</span>
+          </div>
+          <div class="mode-pill" data-i18n="s2_mode"></div>
+        </div>
+        <div class="term-body">
+          <div class="prompt-row">
+            <div><span class="prompt-prefix">[opsadmin@prod-web-01 gateway]$</span><span class="prompt-text" id="s2-typed"></span><span class="caret" id="s2-caret"></span></div>
+            <span class="intent-pill intent-cli" id="s2-intent-pill">CLI</span>
+          </div>
+          <div class="ai-plan-card" id="s2-plan-card" style="opacity:0;transform:translateY(14px);">
+            <div class="plan-top">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span style="font-weight:700;color:#e2e8f0;" data-i18n="s2_plan_title"></span>
+                <span class="tag-shield" data-i18n="s2_mask_tag"></span>
+                <span class="tag-shield">✨ skill: linux-memory-diagnose</span>
+              </div>
+              <span class="tag-ok" data-i18n="s2_safe_tag"></span>
+            </div>
+            <div class="plan-cmd"><span>$ free -h</span><span style="font-size:12px;color:#34d399;font-weight:600;">exit 0 · 42ms</span></div>
+          </div>
+          <div class="review-card" id="s2-review-card" style="opacity:0;transform:translateY(16px);">
+            <div class="review-head"><span data-i18n="s2_rev_head"></span><span style="font-size:11.5px;color:#94a3b8;">Agent Step 1 / 5</span></div>
+            <div class="review-summary" data-i18n-html="s2_rev_sum"></div>
+            <table class="metrics-grid">
+              <thead><tr><th data-i18n="s2_th1"></th><th data-i18n="s2_th2"></th><th data-i18n="s2_th3"></th><th data-i18n="s2_th4"></th><th data-i18n="s2_th5"></th></tr></thead>
+              <tbody>
+                <tr id="s2-row-1" style="opacity:0;"><td data-i18n="s2_r1"></td><td>15Gi</td><td>7.2Gi</td><td style="color:#34d399;">7.9Gi</td><td><span class="bar-track"><span class="bar-fill" id="bar-mem" style="width:0%;background:linear-gradient(90deg,#38bdf8,#6366f1);"></span></span>48.0%</td></tr>
+                <tr id="s2-row-2" style="opacity:0;"><td data-i18n="s2_r2"></td><td>15Gi</td><td>6.3Gi</td><td style="color:#7dd3fc;" data-i18n="s2_reclaim"></td><td><span class="bar-track"><span class="bar-fill" id="bar-cache" style="width:0%;background:linear-gradient(90deg,#34d399,#38bdf8);"></span></span>42.0%</td></tr>
+                <tr id="s2-row-3" style="opacity:0;"><td data-i18n="s2_r3"></td><td>8.0Gi</td><td>256Mi</td><td>7.7Gi</td><td><span class="bar-track"><span class="bar-fill" id="bar-swap" style="width:0%;background:#34d399;"></span></span>3.1%</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="term-footer">
+          <div>🐧 <b>Rocky Linux 9.4</b> | CPU <b>24.8%</b> [8C] | RAM <b>7.2G / 16G</b> | Disk <b>42.3%</b></div>
+          <div>Net <span class="ok">↑1.8 MB/s ↓4.6 MB/s</span> | <b data-i18n="s2_footer_mode"></b></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 3: SMART INTERACTIVE TABLES (LANGUAGE-MATCHED REAL UI!) -->
+    <section class="scene scene-pad" id="scene-3">
+      <div class="scene-head">
+        <div>
+          <div class="scene-badge amber" data-i18n="s3_badge"></div>
+          <h2 class="scene-heading" data-i18n-html="s3_title"></h2>
+        </div>
+        <div class="scene-badge" data-i18n="s3_count"></div>
+      </div>
+      <div class="smart-table-layout">
+        <div class="real-shot-card" id="s3-shot">
+          <img id="img-smart-table" src="./en/smart-table.png" alt="Smart Interactive Tables" />
+          <div class="shot-ribbon" data-i18n="s3_ribbon"></div>
+        </div>
+        <div class="callout-stack" id="s3-callouts">
+          <div class="callout-item"><div class="callout-title" data-i18n="s3_c1_t"></div><div class="callout-desc" data-i18n="s3_c1_d"></div></div>
+          <div class="callout-item"><div class="callout-title" data-i18n="s3_c2_t"></div><div class="callout-desc" data-i18n="s3_c2_d"></div></div>
+          <div class="callout-item"><div class="callout-title" data-i18n="s3_c3_t"></div><div class="callout-desc" data-i18n="s3_c3_d"></div></div>
+          <div class="callout-item"><div class="callout-title" data-i18n="s3_c4_t"></div><div class="callout-desc" data-i18n="s3_c4_d"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 4 (NEW!): ZERO-LATENCY SMART COMPLETION + BIDIRECTIONAL MCP -->
+    <section class="scene scene-pad" id="scene-4">
+      <div class="scene-head">
+        <div>
+          <div class="scene-badge purple" data-i18n="s4m_badge"></div>
+          <h2 class="scene-heading" data-i18n-html="s4m_title"></h2>
+        </div>
+        <div class="scene-badge green">&lt;2ms · 0 Token Cost + JSON-RPC 2.0</div>
+      </div>
+
+      <div class="split-2">
+        <!-- Left: Smart Completion + Ghost Text + Auto-Correction -->
+        <div class="feature-panel panel-comp" id="s4m-left">
+          <div class="panel-title">
+            <span data-i18n="s4m_c_title"></span>
+            <span class="tag-shield">&lt;2ms Local</span>
+          </div>
+          <div class="prompt-row" style="font-size:13.5px;padding:8px 12px;">
+            <div>
+              <span class="prompt-prefix">$</span><span class="prompt-text" id="s4m-typed">systemctl st</span><span class="ghost-text" id="s4m-ghost">atus nginx --no-pager</span>
+            </div>
+            <span class="tag-ok" style="font-size:10.5px;">→ Accept</span>
+          </div>
+          <div class="comp-dropdown" id="s4m-list">
+            <div class="comp-item sel"><span><b>systemctl st</b>atus nginx --no-pager</span><span class="comp-src hist" data-i18n="src_hist"></span></div>
+            <div class="comp-item"><span><b>systemctl st</b>op docker.service</span><span class="comp-src pack">TLDR Pack</span></div>
+            <div class="comp-item"><span><b>systemctl</b> --failed --type=service</span><span class="comp-src snip" data-i18n="src_snip"></span></div>
+            <div class="comp-item"><span>dis int br &nbsp;/&nbsp; ? live switch tree</span><span class="comp-src pack">Switch Tab</span></div>
+          </div>
+          <div class="typo-fix-pill" data-i18n-html="s4m_typo"></div>
+        </div>
+
+        <!-- Right: Bidirectional MCP Server & Client -->
+        <div class="feature-panel panel-mcp" id="s4m-right">
+          <div class="panel-title">
+            <span data-i18n="s4m_m_title"></span>
+            <span class="tag-purple">Bidirectional MCP</span>
+          </div>
+
+          <div class="mcp-flow-box" id="mcp-box-1">
+            <div class="mcp-flow-head">
+              <span data-i18n="mcp_in_t"></span>
+              <span class="tag-ok">10 Audited Tools</span>
+            </div>
+            <div class="mcp-flow-desc" data-i18n="mcp_in_d"></div>
+            <div class="mcp-tools-strip">
+              <span class="mcp-tool">list_terminal_sessions</span>
+              <span class="mcp-tool">execute_session_command</span>
+              <span class="mcp-tool">probe_switch_cli_help</span>
+              <span class="mcp-tool">search_ops_knowledge_base</span>
+            </div>
+          </div>
+
+          <div class="mcp-flow-box" id="mcp-box-2">
+            <div class="mcp-flow-head">
+              <span data-i18n="mcp_out_t"></span>
+              <span class="tag-purple">stdio Pool + HTTP</span>
+            </div>
+            <div class="mcp-flow-desc" data-i18n="mcp_out_d"></div>
+            <div class="mcp-tools-strip">
+              <span class="mcp-tool">npx / uvx stdio</span>
+              <span class="mcp-tool">Streamable HTTP / SSE</span>
+              <span class="mcp-tool">DB / Jira / Cloud APIs</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 5: ENTERPRISE SAFETY & RISK GUARD -->
+    <section class="scene scene-pad" id="scene-5">
+      <div class="scene-head">
+        <div>
+          <div class="scene-badge" data-i18n="s5s_badge"></div>
+          <h2 class="scene-heading" data-i18n-html="s5s_title"></h2>
+        </div>
+      </div>
+      <div class="split-2">
+        <div class="feature-panel panel-risk" id="s5s-left">
+          <div class="panel-title">
+            <span data-i18n="s5s_risk_title"></span>
+            <span class="risk-pill-red" data-i18n="s5s_risk_pill"></span>
+          </div>
+          <div style="font-size:12.5px;color:#cbd5e1;" data-i18n-html="s5s_user_ask"></div>
+          <div class="risk-cmd-box">find /var/log/nginx -name '*.log' -mtime +30 <b style="color:#fb7185;">-delete</b> &amp;&amp; <b style="color:#fbbf24;">systemctl restart nginx</b></div>
+          <div class="risk-alert" data-i18n-html="s5s_risk_msg"></div>
+          <div class="risk-actions">
+            <div class="btn-mock btn-approve" data-i18n="s5s_btn1"></div>
+            <div class="btn-mock btn-edit" data-i18n="s5s_btn2"></div>
+            <div class="btn-mock btn-reject" data-i18n="s5s_btn3"></div>
+          </div>
+        </div>
+        <div class="feature-panel panel-shield" id="s5s-right">
+          <div class="panel-title"><span data-i18n="s5s_sec_title"></span><span class="tag-shield">Local-First</span></div>
+          <div class="shield-stack" id="s5s-shields">
+            <div class="shield-row"><div class="shield-icon">🛡️</div><div><h4 data-i18n="s5s_l1_t"></h4><p data-i18n="s5s_l1_d"></p></div></div>
+            <div class="shield-row"><div class="shield-icon">🔑</div><div><h4 data-i18n="s5s_l2_t"></h4><p data-i18n="s5s_l2_d"></p></div></div>
+            <div class="shield-row"><div class="shield-icon">🎥</div><div><h4 data-i18n="s5s_l3_t"></h4><p data-i18n="s5s_l3_d"></p></div></div>
+            <div class="shield-row"><div class="shield-icon">🧠</div><div><h4 data-i18n="s5s_l4_t"></h4><p data-i18n="s5s_l4_d"></p></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 6: 10 PROTOCOLS + SFTP (LANGUAGE-MATCHED REAL UI!) -->
+    <section class="scene scene-pad" id="scene-6">
+      <div class="scene-head">
+        <div>
+          <div class="scene-badge" data-i18n="s6p_badge"></div>
+          <h2 class="scene-heading" data-i18n-html="s6p_title"></h2>
+        </div>
+        <div class="scene-badge green">Rust Native Engine</div>
+      </div>
+      <div class="proto-split">
+        <div class="real-shot-card" id="s6p-shot">
+          <img id="img-ai-exec" src="./en/ai-execution.png" style="object-position: left center;" alt="Atermio SFTP & AI Execution" />
+          <div class="shot-ribbon" data-i18n="s6p_ribbon"></div>
+        </div>
+        <div class="feature-panel panel-shield" id="s6p-right" style="padding:16px 18px;">
+          <div class="panel-title" style="font-size:17px;"><span data-i18n="s6p_grid_title"></span><span class="tag-shield">All-in-One</span></div>
+          <div class="proto-grid" id="s6p-protos">
+            <div class="proto-chip">SSH / ProxyJump <span>2FA·SOCKS5</span></div>
+            <div class="proto-chip">SFTP / SCP / FTP <span>Auto-Sync</span></div>
+            <div class="proto-chip">RDP / VNC / SPICE <span>Embedded</span></div>
+            <div class="proto-chip">Telnet / Serial <span>BT·COM</span></div>
+            <div class="proto-chip">Built-in X11 <span>Zero Deps</span></div>
+            <div class="proto-chip">Local PTY <span>PS/Bash/Zsh</span></div>
+          </div>
+          <div class="sftp-note" data-i18n-html="s6p_note"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 7: SWITCHES / BASTIONS / CLOUD SYNC / WORKSPACE -->
+    <section class="scene scene-pad" id="scene-7">
+      <div class="scene-head">
+        <div>
+          <div class="scene-badge" data-i18n="s7b_badge"></div>
+          <h2 class="scene-heading" data-i18n-html="s7b_title"></h2>
+        </div>
+      </div>
+      <div class="bento-2x2" id="s7b-bento">
+        <div class="bento-card">
+          <div class="bento-top"><div class="bento-title" data-i18n="s7b_b1_t"></div><span class="tag-shield">NetOps</span></div>
+          <div class="bento-desc" data-i18n="s7b_b1_d"></div>
+          <div class="bento-tags"><span class="mini-tag">H3C Comware</span><span class="mini-tag">Huawei VRP</span><span class="mini-tag">Cisco IOS</span><span class="mini-tag">Ruijie</span></div>
+        </div>
+        <div class="bento-card">
+          <div class="bento-top"><div class="bento-title" data-i18n="s7b_b2_t"></div><span class="tag-ok">Bastion</span></div>
+          <div class="bento-desc" data-i18n="s7b_b2_d"></div>
+          <div class="bento-tags"><span class="mini-tag green">JumpServer API</span><span class="mini-tag green">[GateShell]</span><span class="mini-tag green">URL Takeover</span></div>
+        </div>
+        <div class="bento-card">
+          <div class="bento-top"><div class="bento-title" data-i18n="s7b_b3_t"></div><span class="tag-purple">Cloud Sync</span></div>
+          <div class="bento-desc" data-i18n="s7b_b3_d"></div>
+          <div class="bento-tags"><span class="mini-tag purple">WebDAV</span><span class="mini-tag purple">S3 / OSS / COS</span><span class="mini-tag purple">GitHub / Gitee</span></div>
+        </div>
+        <div class="bento-card">
+          <div class="bento-top"><div class="bento-title" data-i18n="s7b_b4_t"></div><span class="tag-shield" style="color:#fde68a;border-color:rgba(251,191,36,0.4);">Efficiency</span></div>
+          <div class="bento-desc" data-i18n="s7b_b4_d"></div>
+          <div class="bento-tags"><span class="mini-tag amber">Split &amp; Broadcast</span><span class="mini-tag amber">Ctrl+F Search</span><span class="mini-tag amber">Pinned Snippets</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 8: 3 REAL BUILT-IN THEMES WIPE (LANGUAGE-MATCHED!) -->
+    <section class="scene scene-pad" id="scene-8">
+      <div class="scene-head">
+        <div>
+          <div class="scene-badge" data-i18n="s8t_badge"></div>
+          <h2 class="scene-heading" data-i18n-html="s8t_title"></h2>
+        </div>
+        <div class="theme-pills-bar">
+          <div class="theme-tag active" id="th-pill-1"><span class="swatch" style="background:#0c1428;"></span> <span data-i18n="s8t_t1"></span></div>
+          <div class="theme-tag" id="th-pill-2"><span class="swatch" style="background:#1c1c20;"></span> <span data-i18n="s8t_t2"></span></div>
+          <div class="theme-tag" id="th-pill-3"><span class="swatch" style="background:#f8fafc;"></span> <span data-i18n="s8t_t3"></span></div>
+        </div>
+      </div>
+      <div class="theme-stage-frame">
+        <div class="theme-layer"><img id="img-th-1" src="./en/theme-midnight.png" alt="Midnight Navy" /></div>
+        <div class="theme-layer" id="th-layer-2" style="clip-path:polygon(120% 0, 120% 0, 108% 100%, 108% 100%);"><img id="img-th-2" src="./en/theme-dark.png" alt="Standard Dark" /></div>
+        <div class="theme-layer" id="th-layer-3" style="clip-path:polygon(120% 0, 120% 0, 108% 100%, 108% 100%);"><img id="img-th-3" src="./en/theme-light.png" alt="Standard Light" /></div>
+        <div class="wipe-blade" id="blade-1"></div>
+        <div class="wipe-blade" id="blade-2"></div>
+      </div>
+    </section>
+
+    <!-- SCENE 9: OUTRO -->
+    <section class="scene" id="scene-9">
+      <div class="outro-logo" id="outro-logo"><img src="./icon.png" alt="Atermio Logo" /></div>
+      <div class="outro-title" id="outro-title">Atermio</div>
+      <div class="outro-slogan" id="outro-slogan" data-i18n="s9_slogan"></div>
+      <div class="outro-cta" id="outro-cta" data-i18n-html="s9_cta"></div>
+      <div class="outro-meta" id="outro-meta" data-i18n="s9_meta"></div>
+    </section>
+
+    <div id="timeline-bar"><div id="timeline-fill"></div></div>
+    <div id="hud">
+      <div class="hud-group">
+        <button id="btn-toggle" class="primary">Pause</button>
+        <span id="hud-time" style="font-family:var(--font-mono);min-width:78px;">0.0s/28.8s</span>
+      </div>
+      <div class="hud-group" id="hud-chapters"></div>
+      <div class="hud-group"><button id="btn-lang">EN / 中文</button></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const TOTAL = 28.8;
+  const params = new URLSearchParams(window.location.search);
+  const isRender = params.get('render') === '1';
+  let lang = (params.get('lang') || 'en').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  if (isRender) document.body.classList.add('render-mode');
+
+  const I18N = {
+    en: {
+      s1_kicker: 'NEXT-GEN AI-NATIVE OPERATIONS TERMINAL',
+      s1_sub: 'Beyond AI Sidebars · <em>AI-Native Smart Block Stream</em> for Modern Ops',
+      s1_p1: '<b>⚡ Tauri v2 + Rust</b> Native Speed',
+      s1_p2: '<b>📊 26 Smart Tables</b> Instant Visual UI',
+      s1_p3: '<b>🔌 Bidirectional MCP</b> &amp; &lt;2ms Completion',
+      s1_p4: '<b>📜 Apache 2.0</b> 100% Free &amp; Open',
+      s2_badge: '✨ AI-IN-THE-LOOP · NOT JUST A SIDEBAR CHAT',
+      s2_title: 'One Prompt: <span>Intent Routing · Safe Exec · Structured Review</span>',
+      s2_shield: '🛡️ Local Privacy Masker Active',
+      s2_mode: '✨ Smart Block Stream',
+      s2_prompt: 'Check server memory usage and diagnose bottlenecks',
+      s2_cli: 'CLI Direct', s2_ai: '✨ AI Parse',
+      s2_plan_title: '⚡ AI Plan & Approval', s2_mask_tag: '🛡️ privacy_masker redacted', s2_safe_tag: '✓ Safe · Auto-Approved',
+      s2_rev_head: '🤖 AI Diagnosis & Recommendation (✓ Goal Met)',
+      s2_rev_sum: 'Memory is healthy: 15 GiB total with <b style="color:#34d399;">7.9 GiB available (52.7%)</b>. Swap is minimal at 256 MiB — zero bottleneck.',
+      s2_th1: 'Category / Metric', s2_th2: 'Total', s2_th3: 'Used', s2_th4: 'Free / Avail', s2_th5: 'Utilization',
+      s2_r1: 'Physical Memory', s2_r2: 'Page Cache', s2_r3: 'Swap Space', s2_reclaim: 'Reclaimable', s2_footer_mode: 'Approval: Safe Auto',
+      s3_badge: '📊 SIGNATURE FEATURE · SMART INTERACTIVE TABLES',
+      s3_title: 'Raw CLI Output Instantly Becomes <span>Actionable Visual Tables</span>',
+      s3_count: '26 Built-in Parsers',
+      s3_ribbon: 'Real English UI Capture · df -h & docker ps -a auto-parsed into Smart Tables',
+      s3_c1_t: '📊 Auto Alert Bars & Health Pills', s3_c1_d: 'Highlights 89% disk warnings and Exited (137) containers at a glance.',
+      s3_c2_t: '🔍 Filter, Sort & Toggle Raw', s3_c2_d: 'Live search, "Alerts Only" filter, size-aware sorting, and 1-click Raw mode.',
+      s3_c3_t: '▷ One-Click Row Actions & AI Fix', s3_c3_d: 'Jump straight to Container Logs, Shell Exec, Top Space, or AI Diagnosis.',
+      s3_c4_t: '🌐 26 DevOps & NetOps Parsers', s3_c4_d: 'Linux (df/free/ps/ss/systemctl) · Docker · K8s · Helm · Switches · SQL.',
+      s4m_badge: '⚡ ZERO-LATENCY SMART COMPLETION & BIDIRECTIONAL MCP',
+      s4m_title: '5-Source <span>Ghost Autocomplete</span> + Full <span>MCP Server &amp; Client</span>',
+      s4m_c_title: '⚡ Smart Completion & Auto-Fix',
+      src_hist: 'Host History', src_snip: 'Snippet',
+      s4m_typo: '<b>✨ Inline Typo &amp; thefuck-Style Auto-Correction (&lt;2ms, 0 LLM tokens):</b><br/>Detects typos inline and offers risk-classified 1-click fixes on failed Linux &amp; Switch commands.',
+      s4m_m_title: '🔌 Bidirectional MCP Ecosystem',
+      mcp_in_t: '📥 Built-in Inbound MCP Server (Bearer Gated)',
+      mcp_in_d: 'Let Claude Desktop, Cursor, Windsurf, Cline or Antigravity safely inspect sessions & run audited commands on your SSH/Switch hosts.',
+      mcp_out_t: '📤 Persistent Outbound MCP Client Pool',
+      mcp_out_d: 'Connect external stdio (npx/uvx) & Streamable HTTP MCP servers so Atermio Agent calls DBs, GitHub, Jira & Cloud APIs.',
+      s5s_badge: '🛡️ PRODUCTION SAFETY & PRIVACY ARCHITECTURE',
+      s5s_title: 'Human-in-the-Loop <span>High-Risk Guard</span> &amp; Zero-Trust Local Privacy',
+      s5s_risk_title: '🚨 High-Risk Command Intercepted', s5s_risk_pill: 'CRITICAL · Awaiting Approval',
+      s5s_user_ask: 'Prompt: <b style="color:#fff;">"Purge logs older than 30 days and restart Nginx"</b>',
+      s5s_risk_msg: '<b>⚠️ Risk Guard Paused Execution:</b><br/>Detected irreversible file deletion (<code>-delete</code>) and live service restart (<code>systemctl restart</code>). Review, edit, or reject first.',
+      s5s_btn1: '✓ Approve ↵', s5s_btn2: '✎ Modify', s5s_btn3: '× Reject',
+      s5s_sec_title: '🔐 4-Layer Security Stack',
+      s5s_l1_t: 'Local Privacy Masker', s5s_l1_d: 'Redacts API keys, tokens, passwords & private IPs before any LLM call.',
+      s5s_l2_t: '2FA / TOTP Authenticator Vault', s5s_l2_d: 'QR import + automatic OTP fill for SSH & enterprise bastions.',
+      s5s_l3_t: 'Isolated Audit Logs & Replay', s5s_l3_d: 'Per-session logs ([AI PROMPT]/[AI PLAN]/[AI REVIEW]) + full screen replay.',
+      s5s_l4_t: 'Bring Any LLM or Local Ollama', s5s_l4_d: 'DeepSeek, Qwen, OpenAI, Claude, Gemini, or 100% offline Ollama.',
+      s6p_badge: '🌐 10 PROTOCOLS · UNIFIED WORKSPACE',
+      s6p_title: 'One Lightweight Desktop App for <span>Terminal, Files &amp; Desktops</span>',
+      s6p_ribbon: 'Real English UI Capture · Live SFTP synced with terminal cd + AI Block Stream',
+      s6p_grid_title: '⚡ 10-Protocol Native Stack',
+      s6p_note: '<b>Seamless File &amp; GUI Workflow:</b> SFTP follows terminal <code>cd</code> automatically with built-in syntax-highlighted editor, Legacy SCP/FTP fallback, plus embedded RDP, VNC (UTF-8 clipboard) &amp; SPICE.',
+      s7b_badge: '🚀 BUILT FOR REAL NETWORK & ENTERPRISE OPS',
+      s7b_title: 'Network Switches, <span>Bastions</span>, Cloud Sync &amp; Pro Productivity',
+      s7b_b1_t: '🔌 Native Network Switch Engine', s7b_b1_d: 'Live `?` command-tree probing, smart Tab spacing, automatic `--More--` paging, and 80-column wrapped echo deduplication.',
+      s7b_b2_t: '🏰 Enterprise Bastion Ready', s7b_b2_d: 'JumpServer API asset discovery & 1-click token launch (SSH/RDP/Telnet/SFTP), DAS-Security [GateShell] & URL takeover.',
+      s7b_b3_t: '☁️ 6-Backend Auto Cloud Sync', s7b_b3_d: 'Encrypted sync with isolated configs + multi-source session import from Xshell, MobaXterm, SecureCRT & FinalShell.',
+      s7b_b4_t: '⚡ Power-User Workspace', s7b_b4_d: 'Quad split panes with multi-session broadcast input, built-in Ctrl+F search, pinned Alt+1~9 snippets & GitHub/Gitee updater.',
+      s8t_badge: '🎨 THREE HANDCRAFTED THEMES · LIVE HOT-SWITCH',
+      s8t_title: 'Real English UI Captures: <span>Midnight Navy · Standard Dark · Standard Light</span>',
+      s8t_t1: 'Midnight Navy', s8t_t2: 'Standard Dark', s8t_t3: 'Standard Light',
+      s9_slogan: 'Operate Faster, Safer, and Smarter — Every Single Day',
+      s9_cta: '<span>🚀 Free &amp; Open Source</span><span style="opacity:0.4;">|</span><span>Apache 2.0</span><span style="opacity:0.4;">|</span><span>Windows · macOS · Linux</span>',
+      s9_meta: 'Bring Any Model: DeepSeek · Qwen · OpenAI · Claude · Gemini · Local Ollama · Bidirectional MCP',
+      chapters: ['1.Hero', '2.AI', '3.Tables', '4.Complete&MCP', '5.Safety', '6.Protocols', '7.Ops', '8.Themes', '9.Apache'],
+    },
+    zh: {
+      s1_kicker: 'NEXT-GEN AI-NATIVE OPERATIONS TERMINAL',
+      s1_sub: '不止于 AI 副驾驶 · <em>原生一体化</em>的下一代智能运维终端',
+      s1_p1: '<b>⚡ Tauri v2 + Rust</b> 原生轻量高性能',
+      s1_p2: '<b>📊 26 种智能表格</b> 命令行秒变可视化卡片',
+      s1_p3: '<b>🔌 双向 MCP 生态</b> &amp; &lt;2ms 智能补全',
+      s1_p4: '<b>📜 Apache 2.0 协议</b> 免费开源开放',
+      s2_badge: '✨ 核心突破 · AI 原生直连终端（非传统侧边栏问答）',
+      s2_title: '一句自然语言：<span>意图识别 · 安全执行 · 5 列结构化复盘</span>',
+      s2_shield: '🛡️ Privacy Masker 本地敏感脱敏已开启',
+      s2_mode: '✨ 智能块流 (Smart Block Stream)',
+      s2_prompt: '查看服务器当前内存使用情况并分析是否存在瓶颈',
+      s2_cli: 'CLI 直执', s2_ai: '✨ AI 解析',
+      s2_plan_title: '⚡ AI 智能规划与执行审批', s2_mask_tag: '🛡️ 已调用 privacy_masker 脱敏', s2_safe_tag: '✓ 安全命令 · 已自动授权执行',
+      s2_rev_head: '🤖 诊断结论与建议（✓ 目标已达成）',
+      s2_rev_sum: '内存整体运行健康：总物理内存 15 GiB，实际可用达 <b style="color:#34d399;">7.9 GiB（52.7%）</b>，Swap 仅使用 256 MiB，无内存瓶颈。',
+      s2_th1: '分类 / 指标项', s2_th2: '总量', s2_th3: '已用', s2_th4: '空闲 / 可用', s2_th5: '使用率可视化',
+      s2_r1: '物理内存 (Mem)', s2_r2: '页面缓存 (Cache)', s2_r3: '交换分区 (Swap)', s2_reclaim: '按需自动回收', s2_footer_mode: '审批: 安全免审批',
+      s3_badge: '📊 杀手级亮点 · 26 种智能交互表格',
+      s3_title: '杂乱原始终端输出，秒变<span>可筛选、可排序、可一键操作的智能表格</span>',
+      s3_count: '26 种内置解析器',
+      s3_ribbon: '真实中文界面实拍 · df -h 与 docker ps -a 自动转为智能交互表格',
+      s3_c1_t: '📊 容量进度条 & 健康状态徽章', s3_c1_d: '自动标红 89% 高占用磁盘与 Exited (137) 异常容器，告警一眼定位。',
+      s3_c2_t: '🔍 实时检索、排序与原文本切换', s3_c2_d: '支持「仅异常」筛选、单位感知排序、Markdown/CSV 复制与原始文本互切。',
+      s3_c3_t: '▷ 行级快捷操作 & 一键 AI 排查', s3_c3_d: '每行直达「查占用 / 看日志 / 进容器」，表头一键唤醒 AI 排查异常。',
+      s3_c4_t: '🌐 覆盖全栈 26 类高频命令', s3_c4_d: 'Linux 系统 · Docker · K8s · Helm · 交换机接口/路由/VLAN · SQL 表格。',
+      s4m_badge: '⚡ 零延迟多源智能补全 & 双向 MCP 协议生态',
+      s4m_title: '5 源 <span>Ghost 幽灵补全</span> + 完整 <span>MCP 服务端 / 客户端</span>',
+      s4m_c_title: '⚡ 多源智能补全 & 即时纠错',
+      src_hist: '主机历史', src_snip: '代码片段',
+      s4m_typo: '<b>✨ 实时拼写检测 &amp; thefuck 式一键纠错（&lt;2ms · 0 Token）：</b><br/>输入时即时标出拼写错误，Linux 与交换机报错后自动给出分级一键修复建议。',
+      s4m_m_title: '🔌 双向 MCP 协议中枢',
+      mcp_in_t: '📥 内置安全鉴权 MCP 服务端（10 个受控工具）',
+      mcp_in_d: '让 Claude Desktop、Cursor、Windsurf、Cline、Antigravity 安全连接你当前的 SSH / 交换机 / 堡垒机会话并受控执行。',
+      mcp_out_t: '📤 持久化出站 MCP 客户端池',
+      mcp_out_d: '接入外部 stdio（npx/uvx）与 Streamable HTTP MCP 服务，让终端 AI 直接调用数据库、GitHub、Jira 与云 API。',
+      s5s_badge: '🛡️ 生产级安全护栏 & 本地隐私优先',
+      s5s_title: '高危指令<span>强制拦截人工审批</span> · 四重安全防线守护生产',
+      s5s_risk_title: '🚨 高危命令拦截护栏', s5s_risk_pill: 'CRITICAL · 待人工审批',
+      s5s_user_ask: '用户指令：<b style="color:#fff;">“清理 30 天前旧日志并强制重启 Nginx”</b>',
+      s5s_risk_msg: '<b>⚠️ 风险识别引擎已拦截：</b><br/>检测到永久删除（<code>-delete</code>）及重启核心服务（<code>systemctl restart</code>），已强制挂起，等待工程师批准、修改或拒绝。',
+      s5s_btn1: '✓ 立即执行 ↵', s5s_btn2: '✎ 修改命令', s5s_btn3: '× 拒绝拦截',
+      s5s_sec_title: '🔐 四重企业级安全架构',
+      s5s_l1_t: '本地 Privacy Masker 自动脱敏', s5s_l1_d: '发送给大模型前本地自动打码密钥、密码、Token 与私网敏感凭据。',
+      s5s_l2_t: '2FA / TOTP 身份验证器保险库', s5s_l2_d: '支持二维码导入与动态 6 位码自动填充 SSH / 堡垒机二次验证。',
+      s5s_l3_t: '会话隔离审计日志与录屏回放', s5s_l3_d: '按会话独立落盘（含 [AI PROMPT]/[AI PLAN]/[AI REVIEW] 前缀）+ 全程录屏。',
+      s5s_l4_t: '零云端绑定 · 任意模型自由接入', s5s_l4_d: '自由接入 DeepSeek / 通义千问 / OpenAI / Claude / Gemini 或离线 Ollama。',
+      s6p_badge: '🌐 10 大运维协议 · 一站式融合工作台',
+      s6p_title: '一套轻量 Rust 桌面应用，统管<span>终端、文件传输与远程桌面</span>',
+      s6p_ribbon: '真实中文界面实拍 · SFTP 自动跟随终端目录 + AI 智能块流并行协作',
+      s6p_grid_title: '⚡ 10 协议全栈原生引擎',
+      s6p_note: '<b>无缝文件与图形协同：</b>SFTP 自动同步当前终端目录并内置语法高亮编辑器，老旧主机自动回退 Legacy SCP/FTP，同时内嵌 RDP / VNC（UTF-8 剪切板）与 SPICE 桌面。',
+      s7b_badge: '🚀 为真实网络运维与企业场景深度打磨',
+      s7b_title: '交换机原生引擎 · <span>堡垒机接管</span> · 多端云同步 · 极致效率',
+      s7b_b1_t: '🔌 网络交换机原生深度引擎', s7b_b1_d: '支持 `?` 实时命令树探测、Tab 自动补空格、自动 `--More--` 分页与 80 列折行回显去重。',
+      s7b_b2_t: '🏰 企业级堡垒机无缝接入', s7b_b2_d: 'JumpServer 资产直连与令牌一键拉起（SSH/RDP/Telnet/SFTP）、安恒 [GateShell] 适配与 URL 协议接管。',
+      s7b_b3_t: '☁️ 六大后端自动云同步 & 导入', s7b_b3_d: '多云配置独立隔离且支持加密自动同步，一键导入 Xshell / MobaXterm / SecureCRT / FinalShell 会话。',
+      s7b_b4_t: '⚡ 极客效率工作台', s7b_b4_d: '四分屏与多端同步广播输入、内置 Ctrl+F 终端查找、Alt+1~9 Pin 快捷指令与真实版本更新检查。',
+      s8t_badge: '🎨 三套高颜值主题 · 实时无缝热切换',
+      s8t_title: '真实中文界面实拍：<span>午夜深蓝 · 标准暗色 · 标准亮色</span>',
+      s8t_t1: '午夜深蓝', s8t_t2: '标准暗色', s8t_t3: '标准亮色',
+      s9_slogan: '让每一次运维，都更安全、更高效、更优雅',
+      s9_cta: '<span>🚀 免费开源发布</span><span style="opacity:0.4;">|</span><span>Apache 2.0</span><span style="opacity:0.4;">|</span><span>Windows · macOS · Linux</span>',
+      s9_meta: '自由接入主流与本地模型：DeepSeek · Qwen · OpenAI · Claude · Gemini · Ollama · 双向 MCP',
+      chapters: ['1.品牌', '2.AI', '3.表格', '4.补全&MCP', '5.安全', '6.10协议', '7.运维', '8.主题', '9.开源'],
+    },
+  };
+
+  const CHAPTER_STARTS = [0.4, 3.3, 6.8, 10.1, 13.7, 16.9, 20.1, 23.3, 26.7];
+
+  function applyLang() {
+    const dict = I18N[lang];
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      const k = el.getAttribute('data-i18n');
+      if (dict[k] !== undefined) el.textContent = dict[k];
+    });
+    document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+      const k = el.getAttribute('data-i18n-html');
+      if (dict[k] !== undefined) el.innerHTML = dict[k];
+    });
+    // Swap real screenshots to match active language (English UI vs Chinese UI)!
+    const pfx = lang === 'en' ? './en/' : './';
+    document.getElementById('img-smart-table').src = pfx + 'smart-table.png';
+    document.getElementById('img-ai-exec').src = pfx + 'ai-execution.png';
+    document.getElementById('img-th-1').src = pfx + 'theme-midnight.png';
+    document.getElementById('img-th-2').src = pfx + 'theme-dark.png';
+    document.getElementById('img-th-3').src = pfx + 'theme-light.png';
+
+    const chWrap = document.getElementById('hud-chapters');
+    if (chWrap) {
+      chWrap.innerHTML = '';
+      dict.chapters.forEach((label, idx) => {
+        const b = document.createElement('button');
+        b.textContent = label;
+        b.onclick = () => { elapsed = CHAPTER_STARTS[idx]; seekTo(elapsed); };
+        chWrap.appendChild(b);
+      });
+    }
+  }
+
+  const stageWrap = document.getElementById('stage-wrap');
+  function fitStage() {
+    if (isRender) return;
+    const scale = Math.min(window.innerWidth / 1200, window.innerHeight / 675);
+    stageWrap.style.transform = `translate(-50%, -50%) scale(${scale})`;
+  }
+  window.addEventListener('resize', fitStage);
+  fitStage();
+
+  const clamp = (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const prog = (t, a, b) => clamp((t - a) / (b - a));
+  const easeOutCubic = (x) => 1 - Math.pow(1 - clamp(x), 3);
+  const easeInOutCubic = (x) => { const t = clamp(x); return t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t + 2, 3) / 2; };
+  const sceneOpacity = (t, start, end, fade = 0.3) => (t < start || t > end) ? 0 : Math.min(clamp((t - start) / fade), clamp((end - t) / fade));
+
+  const els = {
+    s1: document.getElementById('scene-1'), heroLogo: document.getElementById('hero-logo'), heroSheen: document.getElementById('hero-sheen'),
+    heroKicker: document.getElementById('hero-kicker'), heroTitle: document.getElementById('hero-title'), heroSub: document.getElementById('hero-sub'), heroPills: document.getElementById('hero-pills'),
+    s2: document.getElementById('scene-2'), s2Typed: document.getElementById('s2-typed'), s2Caret: document.getElementById('s2-caret'), s2Intent: document.getElementById('s2-intent-pill'),
+    s2Plan: document.getElementById('s2-plan-card'), s2Review: document.getElementById('s2-review-card'),
+    s2Row1: document.getElementById('s2-row-1'), s2Row2: document.getElementById('s2-row-2'), s2Row3: document.getElementById('s2-row-3'),
+    barMem: document.getElementById('bar-mem'), barCache: document.getElementById('bar-cache'), barSwap: document.getElementById('bar-swap'),
+    s3: document.getElementById('scene-3'), s3Shot: document.getElementById('s3-shot'), s3Callouts: Array.from(document.querySelectorAll('#s3-callouts .callout-item')),
+    s4: document.getElementById('scene-4'), s4Left: document.getElementById('s4m-left'), s4Right: document.getElementById('s4m-right'),
+    s4CompItems: Array.from(document.querySelectorAll('#s4m-list .comp-item')), mcp1: document.getElementById('mcp-box-1'), mcp2: document.getElementById('mcp-box-2'),
+    s5: document.getElementById('scene-5'), s5Left: document.getElementById('s5s-left'), s5Right: document.getElementById('s5s-right'), s5Shields: Array.from(document.querySelectorAll('#s5s-shields .shield-row')),
+    s6: document.getElementById('scene-6'), s6Shot: document.getElementById('s6p-shot'), s6Right: document.getElementById('s6p-right'), s6Protos: Array.from(document.querySelectorAll('#s6p-protos .proto-chip')),
+    s7: document.getElementById('scene-7'), s7Cards: Array.from(document.querySelectorAll('#s7b-bento .bento-card')),
+    s8: document.getElementById('scene-8'), thLayer2: document.getElementById('th-layer-2'), thLayer3: document.getElementById('th-layer-3'),
+    blade1: document.getElementById('blade-1'), blade2: document.getElementById('blade-2'),
+    thPill1: document.getElementById('th-pill-1'), thPill2: document.getElementById('th-pill-2'), thPill3: document.getElementById('th-pill-3'),
+    s9: document.getElementById('scene-9'), outroLogo: document.getElementById('outro-logo'), outroTitle: document.getElementById('outro-title'),
+    outroSlogan: document.getElementById('outro-slogan'), outroCta: document.getElementById('outro-cta'), outroMeta: document.getElementById('outro-meta'),
+    fill: document.getElementById('timeline-fill'), hudTime: document.getElementById('hud-time'),
+  };
+
+  function seekTo(rawT) {
+    const t = ((rawT % TOTAL) + TOTAL) % TOTAL;
+    const dict = I18N[lang];
+    els.fill.style.width = `${(t / TOTAL) * 100}%`;
+    if (els.hudTime) els.hudTime.textContent = `${t.toFixed(1)}s/${TOTAL.toFixed(1)}s`;
+
+    // 1. Hero (0.0 - 3.0s)
+    const o1 = sceneOpacity(t, 0.0, 3.05, 0.32); els.s1.style.opacity = o1;
+    if (o1 > 0) {
+      const pL = easeOutCubic(prog(t, 0.0, 0.6)); els.heroLogo.style.opacity = pL; els.heroLogo.style.transform = `translateY(${lerp(20,0,pL)}px) scale(${lerp(0.86,1,pL)})`;
+      els.heroSheen.style.left = `${lerp(-120, 165, easeInOutCubic(prog(t, 0.55, 1.55)))}%`;
+      const pK = easeOutCubic(prog(t, 0.2, 0.7)); els.heroKicker.style.opacity = pK;
+      const pT = easeOutCubic(prog(t, 0.3, 0.85)); els.heroTitle.style.opacity = pT;
+      const pS = easeOutCubic(prog(t, 0.5, 1.05)); els.heroSub.style.opacity = pS;
+      const pP = easeOutCubic(prog(t, 0.75, 1.35)); els.heroPills.style.opacity = pP;
+    }
+
+    // 2. AI Stream (2.9 - 6.5s)
+    const o2 = sceneOpacity(t, 2.9, 6.55, 0.3); els.s2.style.opacity = o2;
+    if (o2 > 0) {
+      const fullPrompt = dict.s2_prompt;
+      const count = Math.round(fullPrompt.length * prog(t, 3.1, 4.05));
+      els.s2Typed.textContent = fullPrompt.slice(0, count);
+      els.s2Caret.style.opacity = (t < 4.2 && Math.floor(t * 6) % 2 === 0) ? '1' : '0';
+      if (count >= 4) { els.s2Intent.className = 'intent-pill intent-ai'; els.s2Intent.textContent = dict.s2_ai; }
+      else { els.s2Intent.className = 'intent-pill intent-cli'; els.s2Intent.textContent = dict.s2_cli; }
+      const pPlan = easeOutCubic(prog(t, 4.15, 4.55)); els.s2Plan.style.opacity = pPlan; els.s2Plan.style.transform = `translateY(${lerp(14,0,pPlan)}px)`;
+      const pRev = easeOutCubic(prog(t, 4.6, 5.05)); els.s2Review.style.opacity = pRev; els.s2Review.style.transform = `translateY(${lerp(16,0,pRev)}px)`;
+      els.s2Row1.style.opacity = easeOutCubic(prog(t, 4.8, 5.15));
+      els.s2Row2.style.opacity = easeOutCubic(prog(t, 4.95, 5.3));
+      els.s2Row3.style.opacity = easeOutCubic(prog(t, 5.1, 5.45));
+      const pBar = easeOutCubic(prog(t, 4.9, 5.7));
+      els.barMem.style.width = `${(48 * pBar).toFixed(1)}%`;
+      els.barCache.style.width = `${(42 * pBar).toFixed(1)}%`;
+      els.barSwap.style.width = `${(6 * pBar).toFixed(1)}%`;
+    }
+
+    // 3. Smart Tables (6.4 - 9.9s)
+    const o3 = sceneOpacity(t, 6.4, 9.95, 0.3); els.s3.style.opacity = o3;
+    if (o3 > 0) {
+      const pS = easeOutCubic(prog(t, 6.45, 7.0)); els.s3Shot.style.transform = `scale(${lerp(0.95,1,pS)})`;
+      const litIdx = Math.floor(prog(t, 6.85, 9.5) * 4);
+      els.s3Callouts.forEach((c, i) => {
+        const p = easeOutCubic(prog(t, 6.55 + i*0.14, 7.0 + i*0.14));
+        c.style.opacity = p; c.style.transform = `translateX(${lerp(18,0,p)}px)`; c.classList.toggle('lit', i === litIdx);
+      });
+    }
+
+    // 4. Smart Completion & Bidirectional MCP (9.8 - 13.5s)
+    const o4 = sceneOpacity(t, 9.8, 13.55, 0.3); els.s4.style.opacity = o4;
+    if (o4 > 0) {
+      const pL = easeOutCubic(prog(t, 9.85, 10.35)); els.s4Left.style.opacity = pL; els.s4Left.style.transform = `translateX(${lerp(-22,0,pL)}px)`;
+      const pR = easeOutCubic(prog(t, 10.0, 10.5)); els.s4Right.style.opacity = pR; els.s4Right.style.transform = `translateX(${lerp(22,0,pR)}px)`;
+      const selIdx = Math.floor(prog(t, 10.4, 13.0) * 4) % 4;
+      els.s4CompItems.forEach((it, i) => it.classList.toggle('sel', i === selIdx));
+      const mcpPhase = prog(t, 10.4, 13.2);
+      els.mcp1.classList.toggle('lit', mcpPhase < 0.55);
+      els.mcp2.classList.toggle('lit', mcpPhase >= 0.45);
+    }
+
+    // 5. Safety & Risk Guard (13.4 - 16.7s)
+    const o5 = sceneOpacity(t, 13.4, 16.75, 0.3); els.s5.style.opacity = o5;
+    if (o5 > 0) {
+      const pL = easeOutCubic(prog(t, 13.45, 13.95)); els.s5Left.style.opacity = pL; els.s5Left.style.transform = `translateX(${lerp(-22,0,pL)}px)`;
+      const pR = easeOutCubic(prog(t, 13.6, 14.1)); els.s5Right.style.opacity = pR; els.s5Right.style.transform = `translateX(${lerp(22,0,pR)}px)`;
+      const lit = Math.floor(prog(t, 13.9, 16.3) * 5);
+      els.s5Shields.forEach((row, i) => row.classList.toggle('lit', i < lit));
+    }
+
+    // 6. 10 Protocols + SFTP (16.6 - 19.9s)
+    const o6 = sceneOpacity(t, 16.6, 19.95, 0.3); els.s6.style.opacity = o6;
+    if (o6 > 0) {
+      const pL = easeOutCubic(prog(t, 16.65, 17.15)); els.s6Shot.style.opacity = pL; els.s6Shot.style.transform = `translateY(${lerp(16,0,pL)}px)`;
+      const pR = easeOutCubic(prog(t, 16.8, 17.3)); els.s6Right.style.opacity = pR; els.s6Right.style.transform = `translateY(${lerp(16,0,pR)}px)`;
+      const lit = Math.floor(prog(t, 17.05, 19.4) * 7);
+      els.s6Protos.forEach((chip, i) => chip.classList.toggle('lit', i < lit));
+    }
+
+    // 7. Switches / Bastion / Cloud Sync / Efficiency (19.8 - 23.1s)
+    const o7 = sceneOpacity(t, 19.8, 23.15, 0.3); els.s7.style.opacity = o7;
+    if (o7 > 0) {
+      const litIdx = Math.floor(prog(t, 20.2, 22.8) * 4);
+      els.s7Cards.forEach((card, i) => {
+        const p = easeOutCubic(prog(t, 19.85 + i*0.12, 20.3 + i*0.12));
+        card.style.opacity = p; card.style.transform = `translateY(${lerp(16,0,p)}px)`; card.classList.toggle('lit', i === litIdx);
+      });
+    }
+
+    // 8. 3 Themes Diagonal Wipe (23.0 - 26.5s)
+    const o8 = sceneOpacity(t, 23.0, 26.55, 0.3); els.s8.style.opacity = o8;
+    if (o8 > 0) {
+      const w1 = easeInOutCubic(prog(t, 23.9, 24.5));
+      const x1 = lerp(115, -15, w1);
+      els.thLayer2.style.clipPath = `polygon(${x1+10}% 0, 120% 0, 120% 100%, ${x1-2}% 100%)`;
+      els.blade1.style.left = `${x1+4}%`; els.blade1.style.opacity = (w1 > 0.01 && w1 < 0.99) ? 1 : 0;
+
+      const w2 = easeInOutCubic(prog(t, 25.05, 25.65));
+      const x2 = lerp(115, -15, w2);
+      els.thLayer3.style.clipPath = `polygon(${x2+10}% 0, 120% 0, 120% 100%, ${x2-2}% 100%)`;
+      els.blade2.style.left = `${x2+4}%`; els.blade2.style.opacity = (w2 > 0.01 && w2 < 0.99) ? 1 : 0;
+
+      const activeTheme = t < 24.2 ? 1 : (t < 25.35 ? 2 : 3);
+      els.thPill1.classList.toggle('active', activeTheme === 1);
+      els.thPill2.classList.toggle('active', activeTheme === 2);
+      els.thPill3.classList.toggle('active', activeTheme === 3);
+    }
+
+    // 9. Outro (26.4 - 28.8s)
+    const o9 = sceneOpacity(t, 26.4, 28.8, 0.3); els.s9.style.opacity = o9;
+    if (o9 > 0) {
+      const p9 = easeOutCubic(prog(t, 26.45, 27.0));
+      els.outroLogo.style.transform = `scale(${lerp(0.86,1,p9)})`;
+      els.outroTitle.style.transform = `translateY(${lerp(14,0,p9)}px)`;
+      els.outroSlogan.style.opacity = easeOutCubic(prog(t, 26.6, 27.15));
+      els.outroCta.style.opacity = easeOutCubic(prog(t, 26.75, 27.3));
+      els.outroMeta.style.opacity = easeOutCubic(prog(t, 26.9, 27.45));
+    }
+
+    // Active chapter HUD highlight
+    const chBtns = document.querySelectorAll('#hud-chapters button');
+    if (chBtns.length === 9) {
+      let activeCh = 0;
+      const bounds = [0, 2.95, 6.45, 9.85, 13.45, 16.65, 19.85, 23.05, 26.45];
+      for (let i = bounds.length - 1; i >= 0; i--) { if (t >= bounds[i]) { activeCh = i; break; } }
+      chBtns.forEach((b, i) => b.classList.toggle('active', i === activeCh));
+    }
+  }
+
+  applyLang();
+  window.__PROMO_DURATION = TOTAL;
+  window.__seekTo = seekTo;
+
+  if (isRender) { seekTo(0); return; }
+
+  let playing = true, elapsed = 0, lastTs = performance.now();
+  const btn = document.getElementById('btn-toggle');
+  btn.addEventListener('click', () => {
+    playing = !playing;
+    btn.textContent = playing ? (lang === 'zh' ? '暂停' : 'Pause') : (lang === 'zh' ? '播放' : 'Play');
+    lastTs = performance.now();
+  });
+  document.getElementById('btn-lang').addEventListener('click', () => {
+    lang = lang === 'en' ? 'zh' : 'en';
+    applyLang();
+    btn.textContent = playing ? (lang === 'zh' ? '暂停' : 'Pause') : (lang === 'zh' ? '播放' : 'Play');
+    seekTo(elapsed);
+  });
+
+  function tick(now) {
+    const dt = (now - lastTs) / 1000; lastTs = now;
+    if (playing) { elapsed = (elapsed + dt) % TOTAL; seekTo(elapsed); }
+    requestAnimationFrame(tick);
+  }
+  seekTo(0);
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

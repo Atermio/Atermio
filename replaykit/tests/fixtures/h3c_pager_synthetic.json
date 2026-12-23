@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "id": "h3c-comware7-display-pager-synthetic",
+  "meta": {
+    "vendor": "h3c",
+    "os": "comware7",
+    "transport": "ssh-pty",
+    "cols": 80,
+    "rows": 24,
+    "sanitized": true,
+    "synthetic": true,
+    "notes": "TRANSCRIBED from a hand-written sample, NOT a device capture. Some Comware builds erase the pager prompt with ESC[16D ESC[K instead of CR + 16 spaces + CR. Replace with a real capture (see README)."
+  },
+  "setup": { "hostname": "SW-TEST-01", "state": "IDLE" },
+  "events": [
+    { "t": 0, "dir": "tx", "text": "display current-configuration\r" },
+    { "t": 35, "dir": "rx", "text": "display current-configuration\r\n" },
+    {
+      "t": 60,
+      "dir": "rx",
+      "text": "vlan 5\r\n description VM\r\n#\r\n---- More ----",
+      "expect": {
+        "state": "PAGING",
+        "cursor_line": "---- More ----",
+        "committed": ["vlan 5", " description VM", "#"]
+      }
+    },
+    { "t": 900, "dir": "tx", "text": " " },
+    {
+      "t": 930,
+      "dir": "rx",
+      "text": "\r                \r#\r\nvlan 6 to 7\r\n<SW-TEST-01>",
+      "expect": {
+        "state": "IDLE",
+        "prompt": "<SW-TEST-01>",
+        "committed": ["#", "vlan 6 to 7"]
+      }
+    }
+  ],
+  "final": {
+    "output_lines": ["vlan 5", " description VM", "#", "#", "vlan 6 to 7"],
+    "forbid_substrings": ["---- More", "\b"],
+    "exit_state": "IDLE"
+  }
+}
