@@ -3435,6 +3435,8 @@ pub fn generate_rdp_profile_content(
         "compression:i:1".to_string(),
         "authentication level:i:2".to_string(),
         "enablecredsspsupport:i:1".to_string(),
+        // Apply Windows key combinations (Win, Win+R, Win+E, etc.) on the remote computer even in windowed mode
+        "keyboardhook:i:1".to_string(),
         format!("redirectclipboard:i:{}", if clipboard { 1 } else { 0 }),
         format!("audiomode:i:{}", audio_mode.min(2)),
         format!(

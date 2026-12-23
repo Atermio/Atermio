@@ -18,6 +18,7 @@ pub mod pty_shell;
 pub mod rdp_embed;
 pub mod recorder;
 pub mod remote;
+pub mod remote_key_hook;
 pub mod repl_dialect;
 pub mod session_import;
 pub mod session_logs;
@@ -53,20 +54,24 @@ fn spawn_pty(
     state.spawn(app, opts)
 }
 
-#[tauri::command]
-fn log_debug(msg: String) {
+pub(crate) fn write_debug_log(msg: String) {
     #[cfg(debug_assertions)]
     {
         use std::io::Write;
         let path = std::env::temp_dir().join("atermio_debug.log");
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{}", msg);
+            let _ = writeln!(file, "{} {}", chrono::Local::now().format("%H:%M:%S%.3f"), msg);
         }
     }
     #[cfg(not(debug_assertions))]
     {
         let _ = msg;
     }
+}
+
+#[tauri::command]
+fn log_debug(msg: String) {
+    write_debug_log(msg);
 }
 
 #[tauri::command]
@@ -1048,7 +1053,7 @@ impl WindowBehaviorState {
         if window.label() != "main" {
             return;
         }
-        if window.is_minimized().unwrap_or(false) {
+        if window.is_minimized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) {
             return;
         }
         let is_max = window.is_maximized().unwrap_or(false);
@@ -1081,6 +1086,14 @@ fn set_close_to_tray(
     state.close_to_tray.store(enabled, Ordering::Relaxed);
     state.persist_to_disk(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn set_window_fullscreen(window: tauri::WebviewWindow, fullscreen: bool) -> Result<bool, String> {
+    window
+        .set_fullscreen(fullscreen)
+        .map_err(|e| format!("Failed toggling window fullscreen: {}", e))?;
+    Ok(window.is_fullscreen().unwrap_or(fullscreen))
 }
 
 #[tauri::command]
@@ -2364,6 +2377,7 @@ pub fn run() {
     let serial_manager = RawSerialManager::new();
     let graphical_manager = GraphicalSessionManager::new();
     let rdp_embed_manager = rdp_embed::EmbeddedRdpManager::new();
+    let remote_key_hook_manager = remote_key_hook::RemoteKeyHookManager::new();
     let x11_manager = X11ServerManager::new();
 
     // Sweep stale temporary SSH askpass directories & pre-warm local persistent shell + Tab completion
@@ -2416,6 +2430,11 @@ pub fn run() {
                         rdp_mgr.sync_owner_window_geometry(window);
                     }
                 }
+                tauri::WindowEvent::Focused(false) => {
+                    if let Some(kh) = window.try_state::<remote_key_hook::RemoteKeyHookManager>() {
+                        kh.release_held_keys();
+                    }
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if window.label() == "main" {
                         if let Some(wb) = window.try_state::<WindowBehaviorState>() {
@@ -2433,11 +2452,17 @@ pub fn run() {
                     if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
                         rdp_mgr.close_all_on_window(window);
                     }
+                    if let Some(kh) = window.try_state::<remote_key_hook::RemoteKeyHookManager>() {
+                        kh.shutdown();
+                    }
                     cleanup_all_runtime_processes(window.app_handle());
                 }
                 tauri::WindowEvent::Destroyed => {
                     if let Some(rdp_mgr) = window.try_state::<rdp_embed::EmbeddedRdpManager>() {
                         rdp_mgr.close_all_on_window(window);
+                    }
+                    if let Some(kh) = window.try_state::<remote_key_hook::RemoteKeyHookManager>() {
+                        kh.shutdown();
                     }
                     cleanup_all_runtime_processes(window.app_handle());
                 }
@@ -2730,6 +2755,7 @@ pub fn run() {
         .manage(serial_manager)
         .manage(graphical_manager)
         .manage(rdp_embed_manager)
+        .manage(remote_key_hook_manager)
         .manage(x11_manager)
         .manage(mcp::InboundMcpServerManager::new())
         .manage(file_manager::FileManagerState::new())
@@ -2862,8 +2888,11 @@ pub fn run() {
             rdp_embed::connect_embedded_rdp,
             rdp_embed::update_embedded_rdp_bounds,
             rdp_embed::capture_embedded_rdp_screenshot,
+            rdp_embed::send_embedded_rdp_action,
             rdp_embed::disconnect_embedded_rdp,
             rdp_embed::check_embedded_rdp_status,
+            remote_key_hook::set_remote_keyboard_capture,
+            set_window_fullscreen,
             graphical::probe_spice_endpoint,
             graphical::launch_spice_session,
             graphical::parse_spice_vv_content,

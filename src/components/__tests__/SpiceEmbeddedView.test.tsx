@@ -5,18 +5,26 @@ import { SpiceEmbeddedView } from '../SpiceEmbeddedView';
 import type { AiConfig, Session } from '../../types';
 
 const mockInvoke = vi.fn();
+const mockListen = vi.fn((..._args: unknown[]) => Promise.resolve(() => {}));
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
 }));
 
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (...args: unknown[]) => mockListen(...args),
+}));
+
 const mockStop = vi.fn();
 const mockSendCad = vi.fn(() => true);
+const mockSendLock = vi.fn(() => true);
+const mockSendScancode = vi.fn(() => true);
 let capturedSpiceOpts: {
   wsUrl: string;
   screenId: string;
   password?: string;
   onConnected?: () => void;
+  onCanvasFocusChange?: (focused: boolean) => void;
   onSurfaceResize?: (w: number, h: number, canvas: HTMLCanvasElement) => void;
   onError?: (msg: string, kind: 'auth' | 'tls' | 'network' | 'protocol') => void;
 } | null = null;
@@ -28,6 +36,8 @@ vi.mock('../../utils/spiceClient', () => ({
     }
     stop = mockStop;
     sendCtrlAltDel = mockSendCad;
+    sendLockScreen = mockSendLock;
+    sendAtScancode = mockSendScancode;
     isAgentConnected = () => false;
     hasClipboardSupport = () => false;
     syncHostClipboard = () => false;
@@ -58,8 +68,12 @@ const baseSession: Session = {
 describe('SpiceEmbeddedView', () => {
   beforeEach(() => {
     mockInvoke.mockReset();
+    mockInvoke.mockResolvedValue(null);
+    mockListen.mockClear();
     mockStop.mockReset();
     mockSendCad.mockClear();
+    mockSendLock.mockClear();
+    mockSendScancode.mockClear();
     capturedSpiceOpts = null;
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
       cb(0);
@@ -164,8 +178,13 @@ describe('SpiceEmbeddedView', () => {
       via_tunnel: true,
     });
 
+    const onToggleFullscreen = vi.fn();
     const { container } = render(
-      <SpiceEmbeddedView session={baseSession} aiConfig={baseAiConfig} />
+      <SpiceEmbeddedView
+        session={baseSession}
+        aiConfig={baseAiConfig}
+        onToggleTabFullscreen={onToggleFullscreen}
+      />
     );
 
     await waitFor(() => {
@@ -180,7 +199,7 @@ describe('SpiceEmbeddedView', () => {
     });
 
     const buttons = Array.from(actionBar.querySelectorAll('button'));
-    expect(buttons.length).toBeGreaterThanOrEqual(10);
+    expect(buttons.length).toBeGreaterThanOrEqual(12);
     for (const btn of buttons) {
       expect(btn.className).toContain('h-6');
       const icon = btn.querySelector('svg');
@@ -189,5 +208,15 @@ describe('SpiceEmbeddedView', () => {
       expect(cls).toContain('w-3.5');
       expect(cls).toContain('h-3.5');
     }
+
+    // Verify Lock Screen and Fullscreen toolbar actions invoke their respective handlers
+    const lockBtn = buttons.find((b) => (b.getAttribute('title') || '').includes('Win+L'));
+    expect(lockBtn).toBeDefined();
+    fireEvent.click(lockBtn!);
+    expect(mockSendLock).toHaveBeenCalledTimes(1);
+
+    const fsBtn = buttons[buttons.length - 2];
+    fireEvent.click(fsBtn);
+    expect(onToggleFullscreen).toHaveBeenCalledTimes(1);
   });
 });

@@ -12,6 +12,8 @@ import {
   Camera,
   AppWindow,
   X,
+  Maximize,
+  Minimize,
   Maximize2,
   Minimize2,
   ExternalLink,
@@ -21,6 +23,11 @@ import { Session, X11ServerStatus, X11WindowSummary } from '../types';
 import { useI18n } from '../utils/i18n';
 import { requestCopilotAsk } from '../utils/copilotBridge';
 import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
+import {
+  RemoteHookKeyPayload,
+  setRemoteKeyboardCapture,
+  vkToX11Keysym,
+} from '../utils/remoteKeyboard';
 
 interface X11WindowLayer {
   id: number;
@@ -48,6 +55,8 @@ interface X11ServerViewProps {
   session: Session;
   isActive?: boolean;
   isSplitMode?: boolean;
+  isTabFullscreen?: boolean;
+  onToggleTabFullscreen?: () => void;
   onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
   onOpenCopilot?: () => void;
 }
@@ -80,6 +89,14 @@ function domKeyToX11Keysym(e: React.KeyboardEvent): number | null {
       return 0xff56;
     case 'End':
       return 0xff57;
+    case 'Shift':
+      return e.location === 2 ? 0xffe2 : 0xffe1;
+    case 'Control':
+      return e.location === 2 ? 0xffe4 : 0xffe3;
+    case 'Alt':
+      return e.location === 2 ? 0xffea : 0xffe9;
+    case 'Meta':
+      return e.location === 2 ? 0xffec : 0xffeb;
     default:
       break;
   }
@@ -97,12 +114,16 @@ function domKeyModifiersToX11Mask(e: React.KeyboardEvent): number {
   if (e.shiftKey) mask |= 1; // ShiftMask
   if (e.ctrlKey) mask |= 4; // ControlMask
   if (e.altKey) mask |= 8; // Mod1Mask
+  if (e.metaKey) mask |= 64; // Mod4Mask (Super / Win)
   return mask;
 }
 
 export const X11ServerView: React.FC<X11ServerViewProps> = ({
   session,
+  isActive = true,
   isSplitMode = false,
+  isTabFullscreen = false,
+  onToggleTabFullscreen,
   onUpdateSessionStatus,
   onOpenCopilot,
 }) => {
@@ -121,6 +142,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [hasReceivedFrame, setHasReceivedFrame] = useState(false);
   const [layerCount, setLayerCount] = useState(0);
+  const [viewportFocused, setViewportFocused] = useState(false);
 
   const lastMoveSentRef = useRef<number>(0);
   const lastRequestedSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -496,6 +518,7 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
       lastMoveSentRef.current = now;
     } else if (kind === 'down') {
       viewportRef.current?.focus();
+      setViewportFocused(true);
     }
     const { x, y } = mapCanvasCoordinates(e);
     const button = kind === 'move' ? 0 : mapMouseButton(e.button);
@@ -631,6 +654,43 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
   const windows = status?.windows || [];
   const isEmbeddedMode = (status?.mode || selectedMode) === 'embedded';
   const canInteractEmbedded = isRunning && status?.mode === 'embedded';
+
+  useEffect(() => {
+    const shouldCapture = Boolean(isActive && canInteractEmbedded && viewportFocused);
+    setRemoteKeyboardCapture(session.id, 'x11', shouldCapture);
+    return () => {
+      setRemoteKeyboardCapture(session.id, 'x11', false);
+    };
+  }, [session.id, isActive, canInteractEmbedded, viewportFocused]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<RemoteHookKeyPayload>('remote-hook-key', (ev) => {
+      if (disposed || !canInteractEmbedded) return;
+      const p = ev.payload;
+      if (!p || p.session_id !== session.id || p.protocol !== 'x11') return;
+      const keysym = vkToX11Keysym(p.vk, p.shift);
+      if (keysym !== null) {
+        const modifiers = (p.shift ? 1 : 0) | 64; // Mod4Mask
+        invoke('x11_key_event', { keysym, pressed: p.down, modifiers }).catch(
+          ignoreNonFatal('X11ServerView')
+        );
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(ignoreNonFatal('X11ServerView'));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [session.id, canInteractEmbedded]);
   const compactToolbar = isSplitMode || (viewportSize.w > 0 && viewportSize.w < 860);
   const ultraCompactToolbar = viewportSize.w > 0 && viewportSize.w < 540;
   const hideDisplayPill = viewportSize.w > 0 && viewportSize.w < 380;
@@ -774,6 +834,30 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
             <RefreshCw className="w-3.5 h-3.5 shrink-0" />
           </button>
 
+          {onToggleTabFullscreen && (
+            <button
+              type="button"
+              onClick={onToggleTabFullscreen}
+              className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                compactToolbar && !isTabFullscreen ? 'w-6 px-0' : 'px-2'
+              } rounded border text-[11px] leading-none transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                isTabFullscreen
+                  ? 'bg-indigo-600/30 hover:bg-indigo-600/45 border-indigo-400/50 text-indigo-100'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
+              }`}
+              title={isTabFullscreen ? t('tab_exit_fullscreen_tip') : t('tab_fullscreen_tip')}
+            >
+              {isTabFullscreen ? (
+                <Minimize className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Maximize className="w-3.5 h-3.5 shrink-0" />
+              )}
+              {(!compactToolbar || isTabFullscreen) && (
+                <span>{isTabFullscreen ? t('tab_exit_fullscreen') : t('tab_fullscreen')}</span>
+              )}
+            </button>
+          )}
+
           {isRunning ? (
             <button
               type="button"
@@ -819,6 +903,8 @@ export const X11ServerView: React.FC<X11ServerViewProps> = ({
       <div
         ref={viewportRef}
         tabIndex={0}
+        onFocus={() => setViewportFocused(true)}
+        onBlur={() => setViewportFocused(false)}
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
         onContextMenu={(e) => e.preventDefault()}

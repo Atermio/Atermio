@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import {
   Activity,
   AlertTriangle,
@@ -14,6 +15,8 @@ import {
   Keyboard,
   Loader2,
   Lock,
+  Maximize,
+  Minimize,
   Maximize2,
   Minimize2,
   Monitor,
@@ -38,12 +41,15 @@ import {
   SpiceCompressionMode,
   SpiceDiagnosticsSnapshot,
 } from '../utils/spiceClient';
+import { RemoteHookKeyPayload, setRemoteKeyboardCapture } from '../utils/remoteKeyboard';
 
 interface SpiceEmbeddedViewProps {
   session: Session;
   aiConfig: AiConfig;
   isActive?: boolean;
   isSplitMode?: boolean;
+  isTabFullscreen?: boolean;
+  onToggleTabFullscreen?: () => void;
   onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
   onOpenCopilot?: () => void;
 }
@@ -79,6 +85,8 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   aiConfig,
   isActive = true,
   isSplitMode = false,
+  isTabFullscreen = false,
+  onToggleTabFullscreen,
   onUpdateSessionStatus,
   onOpenCopilot,
 }) => {
@@ -106,6 +114,7 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
   const syncHostClipboardToSpiceRef = useRef<(force: boolean) => Promise<boolean>>(async () => false);
   const [scaleMode, setScaleMode] = useState<'fit' | 'actual'>(session.spiceScaling || 'fit');
   const [viewOnly, setViewOnly] = useState<boolean>(false);
+  const [canvasFocused, setCanvasFocused] = useState<boolean>(false);
   const viewOnlyRef = useRef<boolean>(false);
   viewOnlyRef.current = viewOnly;
   useEffect(() => {
@@ -325,6 +334,10 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           onCanvasFocusOrRightClick: () => {
             if (connectSeqRef.current !== seq || viewOnlyRef.current) return;
             void syncHostClipboardToSpiceRef.current(false);
+          },
+          onCanvasFocusChange: (focused) => {
+            if (connectSeqRef.current !== seq) return;
+            setCanvasFocused(focused);
           },
           onSurfaceResize: (width, height) => {
             if (connectSeqRef.current !== seq) return;
@@ -687,6 +700,56 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
     }
   };
 
+  const handleSendLockScreen = () => {
+    if (spiceRef.current?.sendLockScreen()) {
+      showToast(t('remote_lock_screen_sent'));
+    }
+  };
+
+  // Auto-focus SPICE canvas on connect & tab activation so Win-key passthrough arms immediately
+  useEffect(() => {
+    if (!isActive || runtimeMode !== 'embedded' || spiceState !== 'connected' || viewOnly) return;
+    const id = requestAnimationFrame(() => {
+      spiceRef.current?.focusCanvas();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [isActive, runtimeMode, spiceState, viewOnly]);
+
+  // Scoped Windows WH_KEYBOARD_LL hook forwarding Win / Win+R / Win+E / Win+D to focused SPICE canvas
+  useEffect(() => {
+    const shouldCapture = Boolean(
+      isActive && runtimeMode === 'embedded' && spiceState === 'connected' && !viewOnly && canvasFocused
+    );
+    setRemoteKeyboardCapture(session.id, 'spice', shouldCapture);
+    return () => {
+      setRemoteKeyboardCapture(session.id, 'spice', false);
+    };
+  }, [session.id, isActive, runtimeMode, spiceState, viewOnly, canvasFocused]);
+
+  useEffect(() => {
+    if (runtimeMode !== 'embedded') return;
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+    listen<RemoteHookKeyPayload>('remote-hook-key', (ev) => {
+      if (disposed || viewOnlyRef.current) return;
+      const p = ev.payload;
+      if (!p || p.session_id !== session.id || p.protocol !== 'spice') return;
+      spiceRef.current?.sendAtScancode(p.scan_code, p.extended, p.down);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(ignoreNonFatal('SpiceEmbeddedView'));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [session.id, runtimeMode]);
+
   const handleFitGuestResolution = () => {
     if (!spiceRef.current || viewportSize.w < 320 || viewportSize.h < 240) return;
     if (spiceRef.current.resizeGuest(viewportSize.w, viewportSize.h)) {
@@ -847,6 +910,29 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
               <Monitor className="w-3.5 h-3.5 shrink-0" />
               {!isSplitMode && <span>{t('spice_mode_embedded')}</span>}
             </button>
+            {onToggleTabFullscreen && (
+              <button
+                type="button"
+                onClick={onToggleTabFullscreen}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isSplitMode && !isTabFullscreen ? 'w-6 px-0' : 'px-2'
+                } rounded border text-[11px] leading-none cursor-pointer whitespace-nowrap shrink-0 ${
+                  isTabFullscreen
+                    ? 'bg-indigo-600/30 hover:bg-indigo-600/45 border-indigo-400/50 text-indigo-100'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                }`}
+                title={isTabFullscreen ? t('tab_exit_fullscreen_tip') : t('tab_fullscreen_tip')}
+              >
+                {isTabFullscreen ? (
+                  <Minimize className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Maximize className="w-3.5 h-3.5 shrink-0" />
+                )}
+                {(!isSplitMode || isTabFullscreen) && (
+                  <span>{isTabFullscreen ? t('tab_exit_fullscreen') : t('tab_fullscreen')}</span>
+                )}
+              </button>
+            )}
           </div>
         </div>
         {activeWebUrl.trim() ? (
@@ -1087,6 +1173,19 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
 
               <button
                 type="button"
+                onClick={handleSendLockScreen}
+                disabled={!isConnectedNow || viewOnly}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isNarrow ? 'w-6 px-0' : 'px-2'
+                } rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-amber-300 text-[11px] leading-none cursor-pointer transition-colors whitespace-nowrap shrink-0`}
+                title={t('remote_lock_screen_tip')}
+              >
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                {!isNarrow && <span>{t('remote_lock_screen')}</span>}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   void syncHostClipboardToSpice(true);
                 }}
@@ -1182,6 +1281,30 @@ export const SpiceEmbeddedView: React.FC<SpiceEmbeddedViewProps> = ({
           >
             <Download className="w-3.5 h-3.5 shrink-0" />
           </button>
+
+          {onToggleTabFullscreen && (
+            <button
+              type="button"
+              onClick={onToggleTabFullscreen}
+              className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                isNarrow && !isTabFullscreen ? 'w-6 px-0' : 'px-2'
+              } rounded border text-[11px] leading-none transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                isTabFullscreen
+                  ? 'bg-indigo-600/30 hover:bg-indigo-600/45 border-indigo-400/50 text-indigo-100'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
+              }`}
+              title={isTabFullscreen ? t('tab_exit_fullscreen_tip') : t('tab_fullscreen_tip')}
+            >
+              {isTabFullscreen ? (
+                <Minimize className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Maximize className="w-3.5 h-3.5 shrink-0" />
+              )}
+              {(!isNarrow || isTabFullscreen) && (
+                <span>{isTabFullscreen ? t('tab_exit_fullscreen') : t('tab_fullscreen')}</span>
+              )}
+            </button>
+          )}
 
           {isConnectedNow && (
             <button

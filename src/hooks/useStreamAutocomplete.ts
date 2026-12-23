@@ -183,13 +183,24 @@ export function useStreamAutocomplete(opts: UseStreamAutocompleteOptions) {
 
   // Adaptive debounced query for Ghost Autocomplete so rapid typing or holding Backspace never stalls
   // the input textarea: 0ms on clear (<2 chars), 120ms while deleting, 35ms while typing forward.
+  // Special case: instant 0ms activation for `@` / `@a` / `@ai` inline AI prefix ghost completion.
   const [ghostQueryInput, setGhostQueryInput] = useState<string>('');
   const prevGhostInputLenRef = useRef<number>(0);
   useEffect(() => {
     const prevLen = prevGhostInputLenRef.current;
     prevGhostInputLenRef.current = input.length;
 
-    if (!input || input.length < 2 || input.includes('\n')) {
+    if (!input || input.includes('\n')) {
+      setGhostQueryInput('');
+      return;
+    }
+
+    if (isAgentActive && /^@(?:a|ai)?$/i.test(input)) {
+      setGhostQueryInput(input);
+      return;
+    }
+
+    if (input.length < 2) {
       setGhostQueryInput('');
       return;
     }
@@ -200,12 +211,13 @@ export function useStreamAutocomplete(opts: UseStreamAutocompleteOptions) {
       setGhostQueryInput(input);
     }, delayMs);
     return () => clearTimeout(timer);
-  }, [input]);
+  }, [input, isAgentActive]);
+
+  const isAtAiGhostPrefix = isAgentActive && /^@(?:a|ai)?$/i.test(input);
 
   const ghostCandidates = useMemo<GhostCandidate[]>(() => {
     if (
       !ghostQueryInput ||
-      liveWillUseAi ||
       isBusy ||
       isInputDisabled ||
       isRemoteNotConnected ||
@@ -224,10 +236,27 @@ export function useStreamAutocomplete(opts: UseStreamAutocompleteOptions) {
     ) {
       return [];
     }
+    // Instant `@` / `@a` / `@ai` -> `@ai ` Ghost-Text completion in Agent mode
+    if (isAgentActive && /^@(?:a|ai)?$/i.test(ghostQueryInput)) {
+      const fullText = '@ai ';
+      return [
+        {
+          fullText,
+          suffix: fullText.slice(ghostQueryInput.length),
+          source: 'template',
+          matchKind: 'prefix',
+          matchRanges: [[0, ghostQueryInput.length]],
+        },
+      ];
+    }
+    if (liveWillUseAi) {
+      return [];
+    }
     const historySnapshot = historyRevision >= 0 ? historyRef.current : [];
     return computeGhostSuggestions(ghostQueryInput, historySnapshot, isSwitch, ghostExtraSources, 12);
   }, [
     ghostQueryInput,
+    isAgentActive,
     liveWillUseAi,
     isBusy,
     isInputDisabled,
@@ -251,7 +280,7 @@ export function useStreamAutocomplete(opts: UseStreamAutocompleteOptions) {
   ]);
 
   const ghostSuggestion = useMemo<GhostCandidate | null>(() => {
-    if (ghostCandidates.length === 0 || !input || input.length < 2) return null;
+    if (ghostCandidates.length === 0 || !input || (!isAtAiGhostPrefix && input.length < 2)) return null;
     const candidate =
       ghostListIdx >= 0 && ghostListIdx < ghostCandidates.length
         ? ghostCandidates[ghostListIdx].matchKind === 'prefix'
@@ -270,7 +299,7 @@ export function useStreamAutocomplete(opts: UseStreamAutocompleteOptions) {
       ...candidate,
       suffix: candidate.fullText.slice(input.length),
     };
-  }, [ghostCandidates, ghostListIdx, input]);
+  }, [ghostCandidates, ghostListIdx, input, isAtAiGhostPrefix]);
 
   const inlineTypoHint = useMemo(() => {
     if (

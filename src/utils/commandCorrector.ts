@@ -143,7 +143,7 @@ const SWITCH_EXACT_SWAPS: Record<string, string> = {
 
 const SWITCH_SUBCOMMANDS: Record<string, string[]> = {
   display: [
-    'version', 'current-configuration', 'saved-configuration', 'interface', 'ip', 'vlan',
+    'this', 'version', 'current-configuration', 'saved-configuration', 'interface', 'ip', 'vlan',
     'mac-address', 'arp', 'logbuffer', 'device', 'cpu-usage', 'memory', 'memory-usage',
     'lldp', 'stp', 'ospf', 'bgp', 'acl', 'dhcp', 'vrrp', 'clock', 'alarm', 'trapbuffer',
     'users', 'power', 'fan', 'environment', 'transceiver', 'link-aggregation', 'eth-trunk',

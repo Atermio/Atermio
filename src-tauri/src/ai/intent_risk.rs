@@ -786,7 +786,23 @@ impl AiEngine {
                 // Post-first-word English prose, trouble phrases, and conceptual topics
                 if !has_cli_flags && !is_path_or_exec && !is_powershell && words.len() >= 2 {
                     let rest = &words[1..];
-                    if rest.iter().any(|w| STRONG_PROSE_WORDS.contains(w)) {
+                    // Huawei VRP / H3C Comware `display this` / `dis this` / `dis th` is a core switch CLI command.
+                    let is_display_this = matches!(first_word.as_str(), "dis" | "disp" | "display")
+                        && matches!(words[1], "this" | "th")
+                        && (words.len() == 2
+                            || (words.len() == 3
+                                && matches!(
+                                    words[2],
+                                    "include-default"
+                                        | "interface"
+                                        | "slot"
+                                        | "all"
+                                        | "verbose"
+                                        | "brief"
+                                        | "configuration"
+                                        | "section"
+                                )));
+                    if !is_display_this && rest.iter().any(|w| STRONG_PROSE_WORDS.contains(w)) {
                         return true;
                     }
                     // Indefinite article `a`/`an` before >=3-char alpha word (keeps `cmp a b` CLI)
@@ -1502,6 +1518,25 @@ impl AiEngine {
                 name, name, sql_hint
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod ai_intent_unit_tests {
+    use super::AiEngine;
+
+    #[test]
+    fn test_switch_display_this_is_cli() {
+        for cmd in [
+            "dis this",
+            "display this",
+            "dis th",
+            "display this include-default",
+            "dis this interface",
+        ] {
+            assert!(!AiEngine::is_ai_intent(cmd), "Expected CLI for: {}", cmd);
+        }
+        assert!(AiEngine::is_ai_intent("display this error message please"));
     }
 }
 

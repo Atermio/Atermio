@@ -3147,6 +3147,8 @@ fn handle_x11_client(
                                 136 => (0xFFE1, 0xFFE1), // Shift_L
                                 137 => (0xFFE3, 0xFFE3), // Control_L
                                 138 => (0xFFE9, 0xFFE9), // Alt_L
+                                139 => (0xFFEB, 0xFFEB), // Super_L (Win)
+                                140 => (0xFFEC, 0xFFEC), // Super_R (Win)
                                 _ => (0, 0),
                             }
                         };
@@ -3875,6 +3877,11 @@ impl X11ServerManager {
                 0xFF55 => 133, // Page_Up
                 0xFF56 => 134, // Page_Down
                 0xFF57 => 135, // End
+                0xFFE1 | 0xFFE2 => 136, // Shift_L / Shift_R
+                0xFFE3 | 0xFFE4 => 137, // Control_L / Control_R
+                0xFFE9 | 0xFFEA => 138, // Alt_L / Alt_R
+                0xFFEB => 139,          // Super_L (Win)
+                0xFFEC => 140,          // Super_R (Win)
                 _ => return,
             }
         };

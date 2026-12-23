@@ -25,6 +25,7 @@ import {
   SpiceClipboardController,
   VDAgentMessageAssembler,
 } from './spiceClipboard';
+import { domExtendedKeyToSpiceScancode, encodeSpiceAtScancode } from './remoteKeyboard';
 import type {
   SpiceConn,
   SpiceConnOptions,
@@ -226,6 +227,7 @@ export interface EmbeddedSpiceOptions {
   onRemoteClipboardText?: (text: string) => void;
   onBeforePasteShortcut?: () => Promise<void> | void;
   onCanvasFocusOrRightClick?: () => void;
+  onCanvasFocusChange?: (focused: boolean) => void;
   onSurfaceResize?: (width: number, height: number, canvas: HTMLCanvasElement) => void;
   onError?: (message: string, kind: 'auth' | 'tls' | 'network' | 'protocol') => void;
 }
@@ -242,6 +244,7 @@ type SurfaceCanvas = HTMLCanvasElement & {
     keydown: (e: KeyboardEvent) => void;
     keyup: (e: KeyboardEvent) => void;
     focus: () => void;
+    blur: () => void;
     wheel: (e: WheelEvent) => void;
     mouseout: (e: MouseEvent) => void;
   };
@@ -1952,6 +1955,28 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
       return null;
     };
 
+    const sendDomKeyDirect = (ev: KeyboardEvent, down: boolean): boolean => {
+      const ext = domExtendedKeyToSpiceScancode(ev.keyCode);
+      if (!ext) return false;
+      const inputs = parent.inputs;
+      if (!inputs || inputs.state !== 'ready') return true;
+      const wireCode = encodeSpiceAtScancode(ext.scanCode, ext.extended, down);
+      if (wireCode === 0) return true;
+      const msg = new Messages.SpiceMiniData();
+      if (down) {
+        const key = new Messages.SpiceMsgcKeyDown();
+        key.code = wireCode;
+        msg.build_msg(Constants.SPICE_MSGC_INPUTS_KEY_DOWN, key);
+        parent.__aitDiag.keyTx++;
+      } else {
+        const key = new Messages.SpiceMsgcKeyUp();
+        key.code = wireCode;
+        msg.build_msg(Constants.SPICE_MSGC_INPUTS_KEY_UP, key);
+      }
+      inputs.send_msg(msg);
+      return true;
+    };
+
     const handlers: NonNullable<SurfaceCanvas['__aitHandlers']> = {
       mousemove: (e: MouseEvent) => mouseCtrl.handleMouseMove(e),
       mousedown: (e: MouseEvent) => {
@@ -1959,6 +1984,9 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
           parent.__aitOpts.onCanvasFocusOrRightClick?.();
         }
         mouseCtrl.handleMouseDown(e);
+        if (document.activeElement === canvas) {
+          parent.__aitOpts.onCanvasFocusChange?.(true);
+        }
       },
       contextmenu: (e: MouseEvent) => {
         e.preventDefault();
@@ -1995,9 +2023,11 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
               pendingPasteCount = Math.max(0, pendingPasteCount - 1);
             }
             if (!allowInput()) return;
-            Inputs.handle_keydown.call(canvas, snapshot);
-            if (parent.inputs?.state === 'ready') {
-              parent.__aitDiag.keyTx++;
+            if (!sendDomKeyDirect(snapshot, true)) {
+              Inputs.handle_keydown.call(canvas, snapshot);
+              if (parent.inputs?.state === 'ready') {
+                parent.__aitDiag.keyTx++;
+              }
             }
           });
           return;
@@ -2015,14 +2045,20 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
           } as unknown as KeyboardEvent;
           keyChain = keyChain.then(() => {
             if (!allowInput()) return;
-            Inputs.handle_keydown.call(canvas, snapshot);
-            if (parent.inputs?.state === 'ready') {
-              parent.__aitDiag.keyTx++;
+            if (!sendDomKeyDirect(snapshot, true)) {
+              Inputs.handle_keydown.call(canvas, snapshot);
+              if (parent.inputs?.state === 'ready') {
+                parent.__aitDiag.keyTx++;
+              }
             }
           });
           return;
         }
 
+        if (sendDomKeyDirect(effective, true)) {
+          e.preventDefault();
+          return;
+        }
         Inputs.handle_keydown.call(canvas, effective);
         if (parent.inputs?.state === 'ready') {
           parent.__aitDiag.keyTx++;
@@ -2044,14 +2080,24 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
           } as unknown as KeyboardEvent;
           keyChain = keyChain.then(() => {
             if (!allowInput()) return;
-            Inputs.handle_keyup.call(canvas, snapshot);
+            if (!sendDomKeyDirect(snapshot, false)) {
+              Inputs.handle_keyup.call(canvas, snapshot);
+            }
           });
+          return;
+        }
+        if (sendDomKeyDirect(effective, false)) {
+          e.preventDefault();
           return;
         }
         Inputs.handle_keyup.call(canvas, effective);
       },
       focus: () => {
         parent.__aitOpts.onCanvasFocusOrRightClick?.();
+        parent.__aitOpts.onCanvasFocusChange?.(true);
+      },
+      blur: () => {
+        parent.__aitOpts.onCanvasFocusChange?.(false);
       },
       wheel: (e: WheelEvent) => mouseCtrl.handleWheel(e),
       mouseout: () => {
@@ -2071,8 +2117,14 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     canvas.addEventListener('keydown', handlers.keydown);
     canvas.addEventListener('keyup', handlers.keyup);
     canvas.addEventListener('focus', handlers.focus);
+    canvas.addEventListener('blur', handlers.blur);
     canvas.addEventListener('wheel', handlers.wheel, { passive: false });
     canvas.addEventListener('mouseout', handlers.mouseout);
+
+    // If the canvas was already focused before hook_events attached, report focus immediately
+    if (document.activeElement === canvas) {
+      parent.__aitOpts.onCanvasFocusChange?.(true);
+    }
   };
 
   display.unhook_events = function (this: SpiceDisplayConnType) {
@@ -2093,6 +2145,7 @@ export function createPatchedDisplayConn(connOpts: SpiceConnOptions): PatchedDis
     canvas.removeEventListener('keydown', handlers.keydown);
     canvas.removeEventListener('keyup', handlers.keyup);
     canvas.removeEventListener('focus', handlers.focus);
+    canvas.removeEventListener('blur', handlers.blur);
     canvas.removeEventListener('wheel', handlers.wheel);
     canvas.removeEventListener('mouseout', handlers.mouseout);
     canvas.__aitHandlers = undefined;
@@ -3659,33 +3712,49 @@ export class EmbeddedSpiceSession {
     this.conn?.__aitPrimaryCanvas?.focus();
   }
 
+  public sendAtScancode(scanCode: number, extended: boolean, down: boolean): boolean {
+    const inputs = this.conn?.inputs;
+    if (!inputs || inputs.state !== 'ready') return false;
+    const wireCode = encodeSpiceAtScancode(scanCode, extended, down);
+    if (wireCode === 0) return false;
+    const msg = new Messages.SpiceMiniData();
+    if (down) {
+      const key = new Messages.SpiceMsgcKeyDown();
+      key.code = wireCode;
+      msg.build_msg(Constants.SPICE_MSGC_INPUTS_KEY_DOWN, key);
+      if (this.conn?.__aitDiag) {
+        this.conn.__aitDiag.keyTx++;
+      }
+    } else {
+      const key = new Messages.SpiceMsgcKeyUp();
+      key.code = wireCode;
+      msg.build_msg(Constants.SPICE_MSGC_INPUTS_KEY_UP, key);
+    }
+    inputs.send_msg(msg);
+    return true;
+  }
+
+  public sendLockScreen(): boolean {
+    const inputs = this.conn?.inputs;
+    if (!inputs || inputs.state !== 'ready') return false;
+    // Win+L: Left Win (AT Set-1 extended 0xE0 0x5B) + L (0x26)
+    this.sendAtScancode(0x5b, true, true);
+    this.sendAtScancode(KeyNames.KEY_L, false, true);
+    this.sendAtScancode(KeyNames.KEY_L, false, false);
+    this.sendAtScancode(0x5b, true, false);
+    return true;
+  }
+
   public sendCtrlAltDel(): boolean {
     const inputs = this.conn?.inputs;
     if (!inputs || inputs.state !== 'ready') return false;
 
-    const sendKey = (down: boolean, code: number) => {
-      const msg = new Messages.SpiceMiniData();
-      if (down) {
-        const key = new Messages.SpiceMsgcKeyDown();
-        key.code = code;
-        msg.build_msg(Constants.SPICE_MSGC_INPUTS_KEY_DOWN, key);
-      } else {
-        const key = new Messages.SpiceMsgcKeyUp();
-        key.code = 0x80 | code;
-        msg.build_msg(Constants.SPICE_MSGC_INPUTS_KEY_UP, key);
-      }
-      inputs.send_msg(msg);
-    };
-
-    sendKey(true, KeyNames.KEY_LCtrl);
-    sendKey(true, KeyNames.KEY_Alt);
-    sendKey(true, KeyNames.KEY_KP_Decimal);
-    sendKey(false, KeyNames.KEY_KP_Decimal);
-    sendKey(false, KeyNames.KEY_Alt);
-    sendKey(false, KeyNames.KEY_LCtrl);
-    if (this.conn?.__aitDiag) {
-      this.conn.__aitDiag.keyTx += 3;
-    }
+    this.sendAtScancode(KeyNames.KEY_LCtrl, false, true);
+    this.sendAtScancode(KeyNames.KEY_Alt, false, true);
+    this.sendAtScancode(KeyNames.KEY_KP_Decimal, true, true);
+    this.sendAtScancode(KeyNames.KEY_KP_Decimal, true, false);
+    this.sendAtScancode(KeyNames.KEY_Alt, false, false);
+    this.sendAtScancode(KeyNames.KEY_LCtrl, false, false);
     return true;
   }
 

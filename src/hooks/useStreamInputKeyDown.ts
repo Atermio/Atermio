@@ -1,7 +1,12 @@
 import type React from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { Session, StreamBlock } from '../types';
-import { isAiIntent } from '../utils/aiIntent';
+import {
+  resolveEffectiveAiIntent,
+  recordLearnedIntentRoute,
+  detectSubCliKind,
+} from '../utils/aiIntent';
+import { replDialectToSubCli } from '../utils/unifiedPty';
 import type { GhostCandidate } from '../utils/commandCorrector';
 import { ignoreNonFatal } from '../utils/errorHandling';
 import { replCompletionCandidates } from '../utils/replSession';
@@ -218,7 +223,8 @@ export function useStreamInputKeyDown(
     ) {
       const isAi =
         intentRouteOverride === 'force_ai' ||
-        (intentRouteOverride !== 'force_cli' && isAiIntent(input, session.type, isSwitch));
+        (intentRouteOverride !== 'force_cli' &&
+          resolveEffectiveAiIntent(input, session.type, isSwitch));
       if (!isAi) {
         e.preventDefault();
         handleSwitchHelpPress();
@@ -391,6 +397,20 @@ export function useStreamInputKeyDown(
         e.preventDefault();
         return;
       }
+      // Accept `@` / `@a` / `@ai` -> `@ai ` ghost completion on Tab as well as ArrowRight
+      if (
+        isAgentActive &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        ghostSuggestion &&
+        /^@(?:a|ai)?$/i.test(input)
+      ) {
+        e.preventDefault();
+        applyGhostCandidate(ghostSuggestion);
+        return;
+      }
       if (isReplIdle && replSessionRef.current) {
         // Smart REPL: dialect keyword / identifier completion (never host-shell file completion)
         e.preventDefault();
@@ -427,11 +447,28 @@ export function useStreamInputKeyDown(
 
     if (e.key === 'Enter') {
       if (e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && isAgentActive) {
-        // Alt+Enter: Cycle deterministic route override (Auto -> Force CLI -> Force AI -> Auto)
+        // Alt+Enter: Toggle deterministic CLI Direct / AI Parse route & persist preference for this input
         e.preventDefault();
-        setIntentRouteOverride((prev) =>
-          prev === 'auto' ? 'force_cli' : prev === 'force_cli' ? 'force_ai' : 'auto'
-        );
+        const trimmed = input.trim();
+        const subCli = replSessionRef.current
+          ? replDialectToSubCli(replSessionRef.current.dialect)
+          : detectSubCliKind(undefined, undefined);
+        const currentlyAi =
+          intentRouteOverride === 'force_ai'
+            ? true
+            : intentRouteOverride === 'force_cli'
+            ? false
+            : resolveEffectiveAiIntent(trimmed, session.type, isSwitch, subCli);
+        const nextOverride: 'force_cli' | 'force_ai' = currentlyAi ? 'force_cli' : 'force_ai';
+        if (trimmed) {
+          recordLearnedIntentRoute(
+            trimmed,
+            nextOverride === 'force_ai' ? 'ai' : 'cli',
+            isSwitch,
+            subCli
+          );
+        }
+        setIntentRouteOverride(nextOverride);
         return;
       }
       if (e.shiftKey) {

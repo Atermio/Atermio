@@ -2,7 +2,7 @@ import React, { useEffect, useState, useRef, useCallback, lazy, Suspense } from 
 import { invoke } from '@tauri-apps/api/core';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
-import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow, Circle, Square, Bookmark, FolderOpen } from 'lucide-react';
+import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow, Circle, Square, Bookmark, FolderOpen, Maximize, Minimize } from 'lucide-react';
 import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
 const NativeTerminal = lazy(() =>
@@ -43,6 +43,8 @@ interface TerminalViewProps {
   onAutoOpenFileManager?: () => void;
   isFileManagerFullscreen?: boolean;
   onToggleFileManagerFullscreen?: () => void;
+  isTabFullscreen?: boolean;
+  onToggleTabFullscreen?: () => void;
   onCwdChange?: (cwd: string) => void;
   onOpenCopilot?: () => void;
 }
@@ -68,6 +70,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   onAutoOpenFileManager,
   isFileManagerFullscreen = false,
   onToggleFileManagerFullscreen,
+  isTabFullscreen = false,
+  onToggleTabFullscreen,
   onCwdChange,
   onOpenCopilot,
 }) => {
@@ -267,7 +271,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       className="relative w-full h-full flex flex-col overflow-hidden"
       style={{ backgroundColor: theme.terminal.background, color: theme.terminal.foreground }}
     >
-      {/* Top Toolbar */}
+      {/* Top Toolbar (hidden in fullscreen for graphical tabs since each graphical view owns its action bar) */}
+      {!(isTabFullscreen && isGraphicalSession) && (
       <div
         onContextMenu={(e) => {
           e.preventDefault();
@@ -438,8 +443,34 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           </div>
           </div>
           )}
+
+          {onToggleTabFullscreen && !isGraphicalSession && (
+            <button
+              type="button"
+              onClick={onToggleTabFullscreen}
+              className={`inline-flex items-center justify-center gap-1 h-6 ${
+                isTabFullscreen ? 'px-2' : 'w-6 px-0'
+              } rounded-lg border text-[11px] leading-none transition-colors cursor-pointer shrink-0 ${
+                isTabFullscreen
+                  ? 'bg-indigo-600/25 border-indigo-400/50 text-indigo-200 hover:bg-indigo-600/40'
+                  : 'bg-[#070b14] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+              }`}
+              title={isTabFullscreen ? t('tab_exit_fullscreen_tip') : t('tab_fullscreen_tip')}
+              aria-label={isTabFullscreen ? t('tab_exit_fullscreen') : t('tab_fullscreen')}
+            >
+              {isTabFullscreen ? (
+                <>
+                  <Minimize className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t('tab_exit_fullscreen')}</span>
+                </>
+              ) : (
+                <Maximize className="w-3.5 h-3.5 shrink-0" />
+              )}
+            </button>
+          )}
         </div>
       </div>
+      )}
 
       {/* Unified Terminal / Graphical Remote Desktop / X11 / Standalone SFTP Viewport */}
       <div className="flex-1 min-h-0 relative overflow-hidden flex flex-col">
@@ -463,6 +494,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               session={session}
               isActive={isActive}
               isSplitMode={isSplitMode}
+              isTabFullscreen={isTabFullscreen}
+              onToggleTabFullscreen={onToggleTabFullscreen}
               onUpdateSessionStatus={onUpdateSessionStatus}
               onOpenCopilot={onOpenCopilot}
             />
@@ -474,6 +507,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               aiConfig={aiConfig}
               isActive={isActive}
               isSplitMode={isSplitMode}
+              isTabFullscreen={isTabFullscreen}
+              onToggleTabFullscreen={onToggleTabFullscreen}
               onUpdateSessionStatus={onUpdateSessionStatus}
               onOpenCopilot={onOpenCopilot}
             />

@@ -13,6 +13,10 @@ import type { PaneContextSnapshot } from './components/AiCopilotDrawer';
 import { ignoreNonFatal, reportNonFatalError } from './utils/errorHandling';
 import { Z_LAYER } from './utils/zIndex';
 import { buildJumpHostAuthPayload, buildSshProxyPayload } from './utils/sshProxy';
+import {
+  lockBrowserKeyboardShortcuts,
+  unlockBrowserKeyboardShortcuts,
+} from './utils/remoteKeyboard';
 
 // Lazy-load secondary modals & drawers on first open to cut cold-start bundle parsing time
 const SessionManagerModal = lazy(() =>
@@ -85,6 +89,8 @@ import {
   LayoutGrid,
   Square,
   Layers,
+  Maximize,
+  Minimize,
   Maximize2,
   Minimize2,
   ChevronDown,
@@ -325,6 +331,7 @@ export function App() {
   const [isFileManagerOpen, setIsFileManagerOpen] = useState(false);
   const [showLocalFiles, setShowLocalFiles] = useState(false);
   const [isFileManagerFullscreen, setIsFileManagerFullscreen] = useState(false);
+  const [fullscreenTabSessionId, setFullscreenTabSessionId] = useState<string | null>(null);
   const [terminalCwd, setTerminalCwd] = useState('~');
 
   // Tab width mode ('auto' | 'compact' | 'standard' | 'wide')
@@ -1508,6 +1515,11 @@ export function App() {
 
   // Close active tab
   const handleCloseActiveSession = (id: string) => {
+    if (fullscreenTabSessionId === id) {
+      setFullscreenTabSessionId(null);
+      invoke('set_window_fullscreen', { fullscreen: false }).catch(ignoreNonFatal('App'));
+      unlockBrowserKeyboardShortcuts();
+    }
     // Prune closed pane snapshot cache to avoid unbounded memory growth
     delete paneTextMapRef.current[id];
 
@@ -2119,6 +2131,48 @@ export function App() {
     }
   };
 
+  const isTabFullscreen = Boolean(
+    fullscreenTabSessionId && activeSessions.some((s) => s.id === fullscreenTabSessionId)
+  );
+
+  const handleToggleTabFullscreen = useCallback(
+    (targetSessionId?: string) => {
+      const sid = targetSessionId || activeSessionId;
+      if (!sid) return;
+      setFullscreenTabSessionId((prev) => {
+        const entering = prev !== sid;
+        if (entering) {
+          setActiveSessionId(sid);
+          setOpenMenu(null);
+          setIsSplitDropdownOpen(false);
+          setTabListPopover(null);
+          setTabContextMenu(null);
+          invoke('set_window_fullscreen', { fullscreen: true }).catch(ignoreNonFatal('App'));
+          const targetSess = activeSessions.find((s) => s.id === sid);
+          if (
+            targetSess &&
+            (targetSess.type === 'vnc' || targetSess.type === 'spice' || targetSess.type === 'x11')
+          ) {
+            lockBrowserKeyboardShortcuts();
+          }
+          return sid;
+        }
+        invoke('set_window_fullscreen', { fullscreen: false }).catch(ignoreNonFatal('App'));
+        unlockBrowserKeyboardShortcuts();
+        return null;
+      });
+    },
+    [activeSessionId, activeSessions]
+  );
+
+  useEffect(() => {
+    if (fullscreenTabSessionId && !activeSessions.some((s) => s.id === fullscreenTabSessionId)) {
+      setFullscreenTabSessionId(null);
+      invoke('set_window_fullscreen', { fullscreen: false }).catch(ignoreNonFatal('App'));
+      unlockBrowserKeyboardShortcuts();
+    }
+  }, [fullscreenTabSessionId, activeSessions]);
+
   return (
     <div
       className="flex flex-col h-screen w-screen font-sans overflow-hidden"
@@ -2133,7 +2187,7 @@ export function App() {
         onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
         className={`relative h-8 border-b flex items-center justify-between pl-1.5 pr-3 select-none flex-shrink-0 ${
           openMenu || isSplitDropdownOpen ? 'z-50' : 'z-40'
-        }`}
+        } ${isTabFullscreen ? 'hidden' : ''}`}
         style={{
           backgroundColor: theme.ui.topbarBg,
           borderColor: theme.ui.borderColor,
@@ -2378,6 +2432,24 @@ export function App() {
                   })}
                 </div>
                 <div className="h-px bg-slate-800/80 my-1.5" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleToggleTabFullscreen(activeSessionId);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    {isTabFullscreen ? (
+                      <Minimize className="w-3.5 h-3.5 text-sky-400" />
+                    ) : (
+                      <Maximize className="w-3.5 h-3.5 text-sky-400" />
+                    )}
+                    <span>{isTabFullscreen ? t('tab_exit_fullscreen') : t('tab_fullscreen')}</span>
+                  </div>
+                  {isTabFullscreen && <Check className="w-3.5 h-3.5 text-sky-400" />}
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -2964,6 +3036,7 @@ export function App() {
       {/* Main workspace: Left sidebar + Right workspace */}
       <div className="flex-1 flex overflow-hidden">
         {/* Left sidebar: multi-group session tree */}
+        <div className={isTabFullscreen ? 'hidden' : 'flex h-full shrink-0'}>
         <Sidebar
           activeSessions={activeSessions}
           activeSessionId={activeSessionId}
@@ -3017,6 +3090,7 @@ export function App() {
           onToggleFileManagerFullscreen={() => setIsFileManagerFullscreen((prev) => !prev)}
           terminalCwd={terminalCwd}
         />
+        </div>
 
         {/* Right main workspace */}
         <div className="flex-1 flex flex-col h-full overflow-hidden">
@@ -3024,7 +3098,9 @@ export function App() {
           <div
             data-tab-bar="true"
             onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
-            className="h-9 border-b flex items-center select-none flex-shrink-0"
+            className={`h-9 border-b flex items-center select-none flex-shrink-0 ${
+              isTabFullscreen ? 'hidden' : ''
+            }`}
             style={{
               backgroundColor: theme.ui.sidebarBg,
               borderColor: theme.ui.borderColor,
@@ -3412,7 +3488,7 @@ export function App() {
 
           {/* Unified command broadcast bar */}
           <UnifiedCommandBar
-            isOpen={isUnifiedCommandOpen}
+            isOpen={isUnifiedCommandOpen && !isTabFullscreen}
             onClose={() => setIsUnifiedCommandOpen(false)}
             activeSessions={activeSessions}
             visibleSessionIds={visibleSessionIds}
@@ -3423,20 +3499,26 @@ export function App() {
           <div
             ref={splitContainerRef}
             className={`flex-1 relative overflow-hidden ${
-              splitLayout === 'single' ? '' : 'bg-slate-950'
+              isTabFullscreen || splitLayout === 'single' ? '' : 'bg-slate-950'
             }`}
           >
             {activeSessions.map((sess) => {
-              const paneIndex =
-                splitLayout === 'single'
-                  ? sess.id === activeSessionId
-                    ? 0
-                    : -1
-                  : visibleSessionIds.indexOf(sess.id);
+              const effectiveSingle = isTabFullscreen || splitLayout === 'single';
+              const paneIndex = isTabFullscreen
+                ? sess.id === fullscreenTabSessionId
+                  ? 0
+                  : -1
+                : splitLayout === 'single'
+                ? sess.id === activeSessionId
+                  ? 0
+                  : -1
+                : visibleSessionIds.indexOf(sess.id);
               const isVisible = paneIndex >= 0;
-              const isFocused = sess.id === activeSessionId;
+              const isFocused = isTabFullscreen
+                ? sess.id === fullscreenTabSessionId
+                : sess.id === activeSessionId;
               const rect =
-                isVisible && splitLayout !== 'single' ? computeSplitPaneRect(paneIndex) : null;
+                isVisible && !effectiveSingle ? computeSplitPaneRect(paneIndex) : null;
 
               const panePositionStyle: React.CSSProperties | undefined = rect
                 ? {
@@ -3460,7 +3542,7 @@ export function App() {
                   className={
                     !isVisible
                       ? 'hidden'
-                      : splitLayout === 'single'
+                      : effectiveSingle
                       ? 'w-full h-full flex flex-col overflow-hidden'
                       : `min-w-0 min-h-0 flex flex-col overflow-hidden rounded-md border transition-colors ${
                           isFocused
@@ -3470,7 +3552,7 @@ export function App() {
                   }
                 >
                   {/* Fast switch control bar atop each split pane */}
-                  {splitLayout !== 'single' && isVisible && (
+                  {!effectiveSingle && isVisible && (
                     <div
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -3551,7 +3633,9 @@ export function App() {
                       session={sess}
                       aiConfig={aiConfig}
                       isActive={isFocused}
-                      isSplitMode={splitLayout !== 'single'}
+                      isSplitMode={!effectiveSingle}
+                      isTabFullscreen={isTabFullscreen && fullscreenTabSessionId === sess.id}
+                      onToggleTabFullscreen={() => handleToggleTabFullscreen(sess.id)}
                       onSplitScreen={(dir) => handleDirectionalSplit(sess.id, dir)}
                       onCloseSplit={() => handleCloseSplitPane(sess.id)}
                       onCloseSession={() => handleCloseActiveSession(sess.id)}
@@ -3586,9 +3670,10 @@ export function App() {
             })}
 
             {/* Independent Per-Pane Split Resizer Handles */}
-            {(splitLayout === 'split-h' ||
-              splitLayout === 'split-3-l' ||
-              splitLayout === 'split-3-r') && (
+            {!isTabFullscreen &&
+              (splitLayout === 'split-h' ||
+                splitLayout === 'split-3-l' ||
+                splitLayout === 'split-3-r') && (
               <div
                 style={{
                   position: 'absolute',
@@ -3607,9 +3692,10 @@ export function App() {
               </div>
             )}
 
-            {(splitLayout === 'split-v' ||
-              splitLayout === 'split-3-t' ||
-              splitLayout === 'split-3-b') && (
+            {!isTabFullscreen &&
+              (splitLayout === 'split-v' ||
+                splitLayout === 'split-3-t' ||
+                splitLayout === 'split-3-b') && (
               <div
                 style={{
                   position: 'absolute',
@@ -3629,7 +3715,7 @@ export function App() {
             )}
 
             {/* 3-Pane Secondary Independent Resizers */}
-            {splitLayout === 'split-3-l' && (
+            {!isTabFullscreen && splitLayout === 'split-3-l' && (
               <div
                 style={{
                   position: 'absolute',
@@ -3648,7 +3734,7 @@ export function App() {
               </div>
             )}
 
-            {splitLayout === 'split-3-r' && (
+            {!isTabFullscreen && splitLayout === 'split-3-r' && (
               <div
                 style={{
                   position: 'absolute',
@@ -3667,7 +3753,7 @@ export function App() {
               </div>
             )}
 
-            {splitLayout === 'split-3-t' && (
+            {!isTabFullscreen && splitLayout === 'split-3-t' && (
               <div
                 style={{
                   position: 'absolute',
@@ -3686,7 +3772,7 @@ export function App() {
               </div>
             )}
 
-            {splitLayout === 'split-3-b' && (
+            {!isTabFullscreen && splitLayout === 'split-3-b' && (
               <div
                 style={{
                   position: 'absolute',
@@ -3706,7 +3792,7 @@ export function App() {
             )}
 
             {/* 4-Quadrant Independent Segment Resizers (#1|#2, #3|#4, #1/#3, #2/#4 + Center) */}
-            {splitLayout === 'grid-4' && (
+            {!isTabFullscreen && splitLayout === 'grid-4' && (
               <>
                 {/* Top Vertical Bar: independently resizes Pane #1 vs Pane #2 */}
                 <div
@@ -3821,7 +3907,7 @@ export function App() {
           </div>
 
           {/* Split-screen mode global single-row pinned snippets quick-command bar */}
-          {splitLayout !== 'single' && (
+          {!isTabFullscreen && splitLayout !== 'single' && (
             <PinnedSnippetsBar
               targetSessionId={activeSessionId}
               snippets={pinnedSnippets}
@@ -4227,6 +4313,7 @@ export function App() {
       <AppGlobalOverlays
         tabContextMenu={tabContextMenu}
         activeSessions={activeSessions}
+        fullscreenTabSessionId={fullscreenTabSessionId}
         tabWidthMode={tabWidthMode}
         isLightTheme={Boolean(theme.isLight)}
         borderColor={theme.ui.borderColor}
@@ -4241,6 +4328,7 @@ export function App() {
         onDuplicateTab={handleDuplicateActiveTab}
         onOpenTabInRightSplit={handleOpenTabInRightSplit}
         onOpenTabInDownSplit={handleOpenTabInDownSplit}
+        onToggleTabFullscreen={handleToggleTabFullscreen}
         onViewSessionLogs={(sess) => setSessionLogsState({ isOpen: true, session: sess })}
         onChangeTabWidthMode={handleChangeTabWidthMode}
         onCloseActiveSession={handleCloseActiveSession}

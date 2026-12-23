@@ -3,7 +3,12 @@ import { Paperclip, AlertCircle, ShieldCheck, Lock, X } from 'lucide-react';
 import { Session, AiConfig, AiSuggestion, ExecutionReview, StreamBlock, CommandOutputResult, ApprovalMode, RiskLevel, RemoteSessionPayload, TotpEntrySummary } from '../types';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { TerminalSearchBar } from './TerminalSearchBar';
-import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
+import {
+  resolveEffectiveAiIntent,
+  recordLearnedIntentRoute,
+  INTENT_ROUTE_MEMORY_UPDATED_EVENT,
+  detectSubCliKind,
+} from '../utils/aiIntent';
 import {
   suggestCommandFix,
   CommandFixSuggestion,
@@ -1341,9 +1346,21 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
   const [activeTabCandidates, setActiveTabCandidates] = useState<string[]>([]);
   const [selectedCandidateIndex, setSelectedCandidateIndex] = useState<number>(-1);
+  const [intentMemoryRevision, setIntentMemoryRevision] = useState<number>(0);
+
+  useEffect(() => {
+    const bump = () => setIntentMemoryRevision((v) => v + 1);
+    window.addEventListener(INTENT_ROUTE_MEMORY_UPDATED_EVENT, bump);
+    window.addEventListener('storage', bump);
+    return () => {
+      window.removeEventListener(INTENT_ROUTE_MEMORY_UPDATED_EVENT, bump);
+      window.removeEventListener('storage', bump);
+    };
+  }, []);
 
   // Shared live intent route + conflict-free Ghost-Text autocomplete + pre-execution typo hint
   const liveWillUseAi = useMemo(() => {
+    void intentMemoryRevision;
     const trimmedLive = input.trim();
     if (!isAgentActive || !trimmedLive) return false;
     const activeSubCliLive = replSession
@@ -1361,8 +1378,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     if (explicitAiLive) return true;
     if (intentRouteOverride === 'force_ai') return true;
     if (intentRouteOverride === 'force_cli') return false;
-    return isAiIntent(trimmedLive, session.type, isSwitch, activeSubCliLive);
-  }, [input, isAgentActive, savedSkills, pendingAttachments.length, intentRouteOverride, session.type, isSwitch, replSession]);
+    return resolveEffectiveAiIntent(trimmedLive, session.type, isSwitch, activeSubCliLive);
+  }, [
+    input,
+    isAgentActive,
+    savedSkills,
+    pendingAttachments.length,
+    intentRouteOverride,
+    session.type,
+    isSwitch,
+    replSession,
+    intentMemoryRevision,
+  ]);
 
   const activeSubCliKind = useMemo(
     () =>
@@ -4291,6 +4318,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         Boolean(replSkill) ||
         (isAgentActive && pendingAttachments.length > 0);
       const routeOverride = intentRouteOverride;
+      const replSubCli = replDialectToSubCli(replNow.dialect);
       const wantsAi =
         Boolean(trimmedRepl) &&
         !replNow.inContinuation &&
@@ -4299,7 +4327,16 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           (isAgentActive && routeOverride === 'force_ai') ||
           (isAgentActive &&
             routeOverride !== 'force_cli' &&
-            isAiIntent(trimmedRepl, session.type, isSwitch, replDialectToSubCli(replNow.dialect))));
+            resolveEffectiveAiIntent(trimmedRepl, session.type, isSwitch, replSubCli)));
+      // Persist any manual CLI / AI toggle so next execution recalls this intent automatically
+      if (isAgentActive && trimmedRepl && !explicitReplAi && routeOverride !== 'auto') {
+        recordLearnedIntentRoute(
+          trimmedRepl,
+          routeOverride === 'force_ai' ? 'ai' : 'cli',
+          isSwitch,
+          replSubCli
+        );
+      }
       if (!wantsAi) {
         if (routeOverride !== 'auto') setIntentRouteOverride('auto');
         setInput('');
@@ -5283,7 +5320,8 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           activeSubshellRef.current?.prompt || ''
         );
     const isExplicitAi = /^[@\/]ai(?:\s|$)/i.test(raw) || /^\?\s+/i.test(raw) || Boolean(matchedSkill) || pendingAttachments.length > 0;
-    const isNaturalQuestion = isAgentActive && isAiIntent(raw, session.type, isSwitch, activeSubCliKind);
+    const isNaturalQuestion =
+      isAgentActive && resolveEffectiveAiIntent(raw, session.type, isSwitch, activeSubCliKind);
     const isAi =
       forceAi ||
       isExplicitAi ||
@@ -5292,6 +5330,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         : intentRouteOverride === 'force_cli'
         ? false
         : isNaturalQuestion);
+    // Persist user's manual CLI / AI route choice so future runs execute with the last chosen intent
+    if (isAgentActive && !isExplicitAi && intentRouteOverride !== 'auto') {
+      recordLearnedIntentRoute(
+        raw,
+        intentRouteOverride === 'force_ai' ? 'ai' : 'cli',
+        isSwitch,
+        activeSubCliKind
+      );
+    }
     // Reset one-shot override after dispatching
     if (intentRouteOverride !== 'auto') {
       setIntentRouteOverride('auto');
@@ -6448,6 +6495,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       }}
       onTextChange={(val) => {
         setInput(val);
+        setIntentRouteOverride('auto');
         setSlashPaletteDismissed(false);
         setSlashMenuIdx(0);
         setIsHistoryBrowsing(false);
@@ -6491,11 +6539,23 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         invoke('unified_pty_enter_native_canvas', { sessionId: session.id }).catch(ignoreNonFatal('AgentStreamView'));
       }}
       onCycleIntentRoute={() => {
-        setIntentRouteOverride((prev) => {
-          if (prev === 'auto') return liveWillUseAi ? 'force_cli' : 'force_ai';
-          if (prev === 'force_cli') return 'force_ai';
-          return 'auto';
-        });
+        const nextOverride: 'force_cli' | 'force_ai' = liveWillUseAi ? 'force_cli' : 'force_ai';
+        const trimmedInput = input.trim();
+        if (trimmedInput && isAgentActive) {
+          const activeSubCliLive = replSession
+            ? replDialectToSubCli(replSession.dialect)
+            : detectSubCliKind(
+                activeSubshellRef.current?.command || '',
+                activeSubshellRef.current?.prompt || ''
+              );
+          recordLearnedIntentRoute(
+            trimmedInput,
+            nextOverride === 'force_ai' ? 'ai' : 'cli',
+            isSwitch,
+            activeSubCliLive
+          );
+        }
+        setIntentRouteOverride(nextOverride);
         inputRef.current?.focus({ preventScroll: true });
       }}
     />

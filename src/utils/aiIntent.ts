@@ -29,7 +29,7 @@ const NETWORK_DEVICE_CLI_COMMANDS = new Set([
   'ftp', 'tftp', 'info-center', 'logging', 'traffic-filter', 'traffic-policy', 'ip', 'ipv6', 'arp', 'mac',
   'mac-address', 'mac-address-table', 'description', 'desc', 'shutdown', 'shut', 'ping', 'telnet', 'ssh',
   'sftp', 'do', 'clear', 'area', 'network', 'peer', 'neighbor', 'channel-group', 'transport', 'login',
-  'authentication-mode', 'protocol', 'service-type',
+  'authentication-mode', 'protocol', 'service-type', 'this',
 ]);
 
 // Comprehensive OS, DevOps, virtualization, storage, network, bus, and language CLI binaries
@@ -486,6 +486,20 @@ function hasEnglishProseAfterCommand(
   }
   const rest = words.slice(1);
   const first = words[0];
+
+  // Huawei VRP / H3C Comware `display this` (and abbreviations `dis th`, `dis this`, `display this include-default`,
+  // `dis this interface`) is a core switch view command — `this` is a real CLI keyword, never English prose.
+  const isDisplayThisCommand =
+    (first === 'dis' || first === 'disp' || first === 'display') &&
+    (words[1] === 'this' || words[1] === 'th') &&
+    (words.length === 2 ||
+      (words.length === 3 &&
+        ['include-default', 'interface', 'slot', 'all', 'verbose', 'brief', 'configuration', 'section'].includes(
+          words[2]
+        )));
+  if (isDisplayThisCommand) {
+    return false;
+  }
 
   // 1. Strong English articles / pronouns / auxiliaries / modals / sentence adverbs
   if (rest.some((w) => STRONG_PROSE_WORDS.has(w))) {
@@ -1125,4 +1139,164 @@ export function isAiIntent(
   }
 
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent User Manual CLI / AI Intent Route Override Memory
+// ---------------------------------------------------------------------------
+
+export type LearnedIntentRoute = 'cli' | 'ai';
+
+export interface LearnedIntentEntry {
+  route: LearnedIntentRoute;
+  updatedAt: number;
+}
+
+const STORAGE_KEY_INTENT_OVERRIDES = 'atermio_intent_route_memory';
+const MAX_LEARNED_INTENT_ENTRIES = 500;
+export const INTENT_ROUTE_MEMORY_UPDATED_EVENT = 'atermio_intent_route_memory_updated';
+
+function readLearnedIntentMap(): Record<string, LearnedIntentEntry> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(STORAGE_KEY_INTENT_OVERRIDES);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, LearnedIntentEntry> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (
+        v &&
+        typeof v === 'object' &&
+        ((v as { route?: unknown }).route === 'cli' || (v as { route?: unknown }).route === 'ai')
+      ) {
+        const ts = (v as { updatedAt?: unknown }).updatedAt;
+        out[k] = {
+          route: (v as { route: LearnedIntentRoute }).route,
+          updatedAt: typeof ts === 'number' && Number.isFinite(ts) ? ts : 0,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeLearnedIntentMap(map: Record<string, LearnedIntentEntry>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const entries = Object.entries(map);
+    let trimmed = map;
+    if (entries.length > MAX_LEARNED_INTENT_ENTRIES) {
+      entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+      trimmed = Object.fromEntries(entries.slice(0, MAX_LEARNED_INTENT_ENTRIES));
+    }
+    localStorage.setItem(STORAGE_KEY_INTENT_OVERRIDES, JSON.stringify(trimmed));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(INTENT_ROUTE_MEMORY_UPDATED_EVENT));
+    }
+  } catch {
+    // Non-fatal storage quota / privacy mode guard
+  }
+}
+
+/**
+ * Normalizes a user input + execution lane (`switch` vs `shell` vs specific REPL) into a stable
+ * memory lookup key so repeated inputs recall the user's last manual CLI / AI toggle accurately.
+ */
+export function normalizeIntentMemoryKey(
+  input: string,
+  isSwitch?: boolean,
+  subCli?: SubCliKind
+): string | null {
+  const normalized = (input || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!normalized || normalized.length > 300) return null;
+  // Never store explicit AI prefix directives or inline credentials/secrets
+  if (/^[@/]ai(?:\s|$)/i.test(normalized) || normalized.startsWith('? ')) return null;
+  if (
+    /(?:--password(?:=|\s+)|-p\s*\S+|bearer\s+\S+|api[_-]?key[=:]\s*\S+|token[=:]\s*\S+|secret[=:]\s*\S+)/i.test(
+      normalized
+    )
+  ) {
+    return null;
+  }
+  const lane = subCli ? `repl:${subCli}` : isSwitch ? 'switch' : 'shell';
+  return `${lane}::${normalized}`;
+}
+
+/**
+ * Returns the user's previously learned manual CLI / AI route for this input in the current lane,
+ * or `null` if no manual preference has been recorded.
+ */
+export function lookupLearnedIntentRoute(
+  input: string,
+  isSwitch?: boolean,
+  subCli?: SubCliKind
+): LearnedIntentRoute | null {
+  const key = normalizeIntentMemoryKey(input, isSwitch, subCli);
+  if (!key) return null;
+  const map = readLearnedIntentMap();
+  return map[key]?.route ?? null;
+}
+
+/**
+ * Persists a user's manual CLI Direct / AI Parse route choice for `input` so subsequent entries
+ * automatically default to the last chosen intent across sessions and restarts.
+ */
+export function recordLearnedIntentRoute(
+  input: string,
+  route: LearnedIntentRoute,
+  isSwitch?: boolean,
+  subCli?: SubCliKind
+): void {
+  const key = normalizeIntentMemoryKey(input, isSwitch, subCli);
+  if (!key) return;
+  const map = readLearnedIntentMap();
+  map[key] = { route, updatedAt: Date.now() };
+  writeLearnedIntentMap(map);
+}
+
+/**
+ * Removes any learned manual intent override for `input` so built-in heuristics apply again.
+ */
+export function clearLearnedIntentRoute(
+  input: string,
+  isSwitch?: boolean,
+  subCli?: SubCliKind
+): void {
+  const key = normalizeIntentMemoryKey(input, isSwitch, subCli);
+  if (!key) return;
+  const map = readLearnedIntentMap();
+  if (key in map) {
+    delete map[key];
+    writeLearnedIntentMap(map);
+  }
+}
+
+/**
+ * Unified intent resolver combining built-in heuristics with persistent user manual overrides.
+ * Explicit AI prefixes (`@ai`, `/ai`, `? `) always win; otherwise a learned manual override
+ * takes precedence over the heuristic classifier.
+ */
+export function resolveEffectiveAiIntent(
+  input: string,
+  sessionType?: string,
+  isSwitch?: boolean,
+  subCli?: SubCliKind
+): boolean {
+  const trimmed = input.trim();
+  if (!trimmed) return false;
+  if (
+    /^@ai(?:\s|$)/i.test(trimmed) ||
+    /^\/ai(?:\s|$)/i.test(trimmed) ||
+    /^\?\s+\S/i.test(trimmed)
+  ) {
+    return true;
+  }
+  const learned = lookupLearnedIntentRoute(trimmed, isSwitch, subCli);
+  if (learned !== null) {
+    return learned === 'ai';
+  }
+  return isAiIntent(trimmed, sessionType, isSwitch, subCli);
 }

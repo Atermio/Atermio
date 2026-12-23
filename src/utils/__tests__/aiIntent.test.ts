@@ -1,5 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { isAiIntent } from '../aiIntent';
+// @vitest-environment happy-dom
+import { describe, expect, it, beforeEach } from 'vitest';
+import {
+  isAiIntent,
+  resolveEffectiveAiIntent,
+  recordLearnedIntentRoute,
+  lookupLearnedIntentRoute,
+  clearLearnedIntentRoute,
+} from '../aiIntent';
 
 describe('isAiIntent (Scheme 1 structured NL/CLI router)', () => {
   it('catches English prose, conceptual topics, and unquoted CJK after known DevOps binaries', () => {
@@ -76,6 +83,11 @@ describe('isAiIntent (Scheme 1 structured NL/CLI router)', () => {
   it('guards switch mode against English natural-language traps while preserving H3C/Cisco/abbrev CLI', () => {
     const switchCli = [
       'dis cu',
+      'dis this',
+      'display this',
+      'dis th',
+      'display this include-default',
+      'dis this interface',
       'dis int br',
       'dis acl all',
       'dis ?',
@@ -132,5 +144,50 @@ describe('isAiIntent (Scheme 1 structured NL/CLI router)', () => {
     expect(isAiIntent('HGETALL user:1001', 'ssh', false, 'redis')).toBe(false);
     expect(isAiIntent('find all keys starting with cache', 'ssh', false, 'redis')).toBe(true);
     expect(isAiIntent('db.users.find({active: true})', 'ssh', false, 'mongo')).toBe(false);
+  });
+
+  describe('persistent manual CLI/AI intent route memory', () => {
+    beforeEach(() => {
+      localStorage.clear();
+    });
+
+    it('recalls user manual CLI / AI toggle on subsequent inputs and isolates switch vs shell lanes', () => {
+      expect(lookupLearnedIntentRoute('check port 80', false)).toBeNull();
+      expect(resolveEffectiveAiIntent('check port 80', 'ssh', false)).toBe(true);
+
+      // User manually switches to CLI Direct
+      recordLearnedIntentRoute('check port 80', 'cli', false);
+      expect(lookupLearnedIntentRoute('check port 80', false)).toBe('cli');
+      expect(resolveEffectiveAiIntent('  CHECK   PORT  80 ', 'ssh', false)).toBe(false);
+
+      // Switch lane remains independent
+      expect(lookupLearnedIntentRoute('check port 80', true)).toBeNull();
+      expect(resolveEffectiveAiIntent('check port 80', 'ssh', true)).toBe(true);
+
+      // User toggles back to AI Parse -> last manual toggle wins
+      recordLearnedIntentRoute('check port 80', 'ai', false);
+      expect(resolveEffectiveAiIntent('check port 80', 'ssh', false)).toBe(true);
+
+      // Switch CLI command manually forced to AI and then back to CLI
+      expect(resolveEffectiveAiIntent('dis this', 'ssh', true)).toBe(false);
+      recordLearnedIntentRoute('dis this', 'ai', true);
+      expect(resolveEffectiveAiIntent('dis this', 'ssh', true)).toBe(true);
+      recordLearnedIntentRoute('dis this', 'cli', true);
+      expect(resolveEffectiveAiIntent('dis this', 'ssh', true)).toBe(false);
+
+      // Explicit @ai prefix always resolves to AI regardless of learned CLI entries
+      expect(resolveEffectiveAiIntent('@ai dis this', 'ssh', true)).toBe(true);
+
+      // Clearing memory restores heuristic defaults
+      clearLearnedIntentRoute('check port 80', false);
+      expect(lookupLearnedIntentRoute('check port 80', false)).toBeNull();
+    });
+
+    it('never persists credentials or explicit AI prefixes in intent memory', () => {
+      recordLearnedIntentRoute('@ai check memory', 'cli', false);
+      expect(lookupLearnedIntentRoute('@ai check memory', false)).toBeNull();
+      recordLearnedIntentRoute('mysql -u root --password=secret', 'ai', false);
+      expect(lookupLearnedIntentRoute('mysql -u root --password=secret', false)).toBeNull();
+    });
   });
 });

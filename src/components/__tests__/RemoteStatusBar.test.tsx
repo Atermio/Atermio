@@ -151,4 +151,24 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
     expect(screen.getByText('[10 Cores]')).toBeTruthy();
     expect(screen.getByText('2d 5h')).toBeTruthy();
   });
+
+  it('reserves fixed tabular monospace width slots for upload and download speeds to prevent status bar jitter', async () => {
+    setLanguage('en-US');
+    const { container } = render(<RemoteStatusBar session={SSH_SESSION} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('12 KB/s')).toBeTruthy();
+    });
+
+    const uploadEl = container.querySelector('[data-metric="net-upload"]');
+    const downloadEl = container.querySelector('[data-metric="net-download"]');
+    expect(uploadEl).not.toBeNull();
+    expect(downloadEl).not.toBeNull();
+    expect(uploadEl?.className).toContain('min-w-[10ch]');
+    expect(uploadEl?.className).toContain('tabular-nums');
+    expect(uploadEl?.className).toContain('text-right');
+    expect(downloadEl?.className).toContain('min-w-[10ch]');
+    expect(downloadEl?.className).toContain('tabular-nums');
+    expect(downloadEl?.className).toContain('text-right');
+  });
 });

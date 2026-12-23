@@ -373,6 +373,8 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     }
   }, []);
 
+  const isSwitchMetrics = metrics?.os_name === 'Network Switch CLI';
+
   useEffect(() => {
     const isEphemeralJmsToken =
       session.type === 'ssh' &&
@@ -382,7 +384,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     if (
       session.type === 'telnet' ||
       session.type === 'serial' ||
-      metrics?.os_name === 'Network Switch CLI' ||
+      isSwitchMetrics ||
       Boolean(session.totpEntryId) ||
       isEphemeralJmsToken ||
       metricsDisabledFor2fa
@@ -406,7 +408,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       clearTimeout(startTimer);
       if (interval) clearInterval(interval);
     };
-  }, [session.id, session.type, session.host, session.user, session.connectionStatus, session.connectNonce, session.totpEntryId, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics, metrics?.os_name, metricsDisabledFor2fa]);
+  }, [session.id, session.type, session.host, session.user, session.connectionStatus, session.connectNonce, session.totpEntryId, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics, isSwitchMetrics, metricsDisabledFor2fa]);
 
   // Completely disable bottom status bar for switch (telnet / switch SSH), serial, 2FA, and ephemeral JumpServer SSH hosts
   if (
@@ -509,7 +511,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         >
           <Cpu className={`w-3.5 h-3.5 ${cpuColorStyle.text}`} />
           <span className="text-slate-400">{t('cpu_label')}:</span>
-          <span className="text-slate-200 font-semibold group-hover:text-cyan-300 transition-colors">
+          <span className="text-slate-200 font-semibold group-hover:text-cyan-300 transition-colors inline-block min-w-[6ch] text-right tabular-nums">
             {metrics.cpu_usage.toFixed(1)}%
           </span>
           <span className="text-slate-500 text-[10px]">[{metrics.cpu_cores} {t('status_cores_short')}]</span>
@@ -557,7 +559,9 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           <span className="text-slate-200 font-medium transition-all duration-500">
             {(metrics.memory_used_mb / 1024).toFixed(1)}G / {(metrics.memory_total_mb / 1024).toFixed(1)}G
           </span>
-          <span className="text-slate-400 text-[10px]">({metrics.memory_percent}%)</span>
+          <span className="text-slate-400 text-[10px] inline-block min-w-[7ch] text-right tabular-nums">
+            ({metrics.memory_percent}%)
+          </span>
           <div className="w-10 h-1.5 bg-slate-800 rounded-full overflow-hidden inline-flex ml-0.5">
             <div
               className={`${memColor} h-full transition-all duration-700 ease-out`}
@@ -579,7 +583,9 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           <span className="text-slate-200 font-medium group-hover:text-cyan-300 transition-colors">
             {metrics.disk_used_gb}G / {metrics.disk_total_gb}G
           </span>
-          <span className="text-slate-400 text-[10px]">({metrics.disk_percent}%)</span>
+          <span className="text-slate-400 text-[10px] inline-block min-w-[7ch] text-right tabular-nums">
+            ({metrics.disk_percent}%)
+          </span>
           <div className="w-10 h-1.5 bg-slate-800 rounded-full overflow-hidden inline-flex ml-0.5">
             <div
               className={`${diskColor} h-full transition-all duration-700 ease-out`}
@@ -589,16 +595,35 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         </div>
 
         {/* 5. Real-time network upload & download */}
-        <div className="flex items-center gap-2 flex-shrink-0" title={`${t('status_network_host')}: ${metrics.ip}`}>
+        <div
+          className="flex items-center gap-2 flex-shrink-0 tabular-nums"
+          title={`${t('status_network_host')}: ${metrics.ip}`}
+        >
           <span className="text-slate-400">{t('net_label')}:</span>
-          <div className="flex items-center gap-1.5 text-slate-200">
-            <span className="flex items-center gap-0.5 text-cyan-400 font-semibold" title={t('status_upload_tooltip')}>
-              <ArrowUp className="w-3 h-3 text-cyan-400" />
-              <span className="text-[11px]">{metrics.net_upload_speed}</span>
+          <div className="flex items-center gap-2 text-slate-200">
+            <span
+              className="inline-flex items-center gap-0.5 text-cyan-400 font-semibold tabular-nums"
+              title={t('status_upload_tooltip')}
+            >
+              <ArrowUp className="w-3 h-3 flex-shrink-0 text-cyan-400" />
+              <span
+                data-metric="net-upload"
+                className="text-[11px] inline-block min-w-[10ch] text-right tabular-nums"
+              >
+                {metrics.net_upload_speed}
+              </span>
             </span>
-            <span className="flex items-center gap-0.5 text-emerald-400 font-semibold" title={t('status_download_tooltip')}>
-              <ArrowDown className="w-3 h-3 text-emerald-400" />
-              <span className="text-[11px]">{metrics.net_download_speed}</span>
+            <span
+              className="inline-flex items-center gap-0.5 text-emerald-400 font-semibold tabular-nums"
+              title={t('status_download_tooltip')}
+            >
+              <ArrowDown className="w-3 h-3 flex-shrink-0 text-emerald-400" />
+              <span
+                data-metric="net-download"
+                className="text-[11px] inline-block min-w-[10ch] text-right tabular-nums"
+              >
+                {metrics.net_download_speed}
+              </span>
             </span>
           </div>
         </div>

@@ -5,6 +5,8 @@ import {
   Copy,
   Edit2,
   FileText,
+  Maximize,
+  Minimize,
   Rows,
   Server,
   ShieldCheck,
@@ -37,6 +39,7 @@ export interface TabContextMenuState {
 export interface AppGlobalOverlaysProps {
   tabContextMenu: TabContextMenuState | null;
   activeSessions: Session[];
+  fullscreenTabSessionId?: string | null;
   tabWidthMode: 'auto' | 'compact' | 'standard' | 'wide';
   isLightTheme: boolean;
   borderColor: string;
@@ -48,6 +51,7 @@ export interface AppGlobalOverlaysProps {
   onDuplicateTab: (session: Session) => void;
   onOpenTabInRightSplit: (sessionId: string) => void;
   onOpenTabInDownSplit: (sessionId: string) => void;
+  onToggleTabFullscreen?: (sessionId: string) => void;
   onViewSessionLogs: (session: Session) => void;
   onChangeTabWidthMode: (mode: 'auto' | 'compact' | 'standard' | 'wide') => void;
   onCloseActiveSession: (sessionId: string) => void;
@@ -66,6 +70,7 @@ export interface AppGlobalOverlaysProps {
 export const AppGlobalOverlays: React.FC<AppGlobalOverlaysProps> = ({
   tabContextMenu,
   activeSessions,
+  fullscreenTabSessionId,
   tabWidthMode,
   isLightTheme,
   borderColor,
@@ -77,6 +82,7 @@ export const AppGlobalOverlays: React.FC<AppGlobalOverlaysProps> = ({
   onDuplicateTab,
   onOpenTabInRightSplit,
   onOpenTabInDownSplit,
+  onToggleTabFullscreen,
   onViewSessionLogs,
   onChangeTabWidthMode,
   onCloseActiveSession,
@@ -165,6 +171,29 @@ export const AppGlobalOverlays: React.FC<AppGlobalOverlaysProps> = ({
               <Rows className="w-3.5 h-3.5 text-cyan-400" />
               <span>{t('tab_menu_split_down')}</span>
             </button>
+
+            {onToggleTabFullscreen && (
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleTabFullscreen(tabContextMenu.session.id);
+                  onCloseTabMenu();
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+              >
+                {fullscreenTabSessionId === tabContextMenu.session.id ? (
+                  <>
+                    <Minimize className="w-3.5 h-3.5 text-sky-400" />
+                    <span>{t('tab_exit_fullscreen')}</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize className="w-3.5 h-3.5 text-sky-400" />
+                    <span>{t('tab_fullscreen')}</span>
+                  </>
+                )}
+              </button>
+            )}
 
             <button
               type="button"

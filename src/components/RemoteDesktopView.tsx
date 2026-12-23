@@ -12,6 +12,8 @@ import {
   ShieldCheck,
   Sparkles,
   ExternalLink,
+  Maximize,
+  Minimize,
   Maximize2,
   Minimize2,
   PowerOff,
@@ -36,6 +38,11 @@ import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/e
 import { exportTextFileWithDialog } from '../utils/exportTextFile';
 import { requestCopilotAsk } from '../utils/copilotBridge';
 import { readHostClipboardText, writeHostClipboardText } from '../utils/systemClipboard';
+import {
+  RemoteHookKeyPayload,
+  setRemoteKeyboardCapture,
+  vkToX11Keysym,
+} from '../utils/remoteKeyboard';
 
 const SpiceEmbeddedView = lazy(() =>
   import('./SpiceEmbeddedView').then((m) => ({ default: m.SpiceEmbeddedView }))
@@ -46,6 +53,8 @@ interface RemoteDesktopViewProps {
   aiConfig: AiConfig;
   isActive?: boolean;
   isSplitMode?: boolean;
+  isTabFullscreen?: boolean;
+  onToggleTabFullscreen?: () => void;
   onUpdateSessionStatus?: (status: Session['connectionStatus']) => void;
   onOpenCopilot?: () => void;
 }
@@ -201,6 +210,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = (props) => {
           aiConfig={props.aiConfig}
           isActive={props.isActive}
           isSplitMode={props.isSplitMode}
+          isTabFullscreen={props.isTabFullscreen}
+          onToggleTabFullscreen={props.onToggleTabFullscreen}
           onUpdateSessionStatus={props.onUpdateSessionStatus}
           onOpenCopilot={props.onOpenCopilot}
         />
@@ -215,6 +226,8 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
   aiConfig,
   isActive = true,
   isSplitMode = false,
+  isTabFullscreen = false,
+  onToggleTabFullscreen,
   onUpdateSessionStatus,
   onOpenCopilot,
 }) => {
@@ -261,6 +274,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const vncViewportSizeRef = useRef<{ w: number; h: number }>(vncViewportSize);
   vncViewportSizeRef.current = vncViewportSize;
   const [vncViewOnly, setVncViewOnly] = useState<boolean>(Boolean(session.vncViewOnly));
+  const [vncCanvasFocused, setVncCanvasFocused] = useState<boolean>(false);
   const [clipboardBanner, setClipboardBanner] = useState<string | null>(null);
   const lastSyncedVncClipRef = useRef<string>('');
   const vncKeyChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -1129,6 +1143,36 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }).catch(ignoreNonFatal('RemoteDesktopView'));
   }, [session.id, session.type, rdpRuntimeMode, isActive, isModalObscured, rdpSaveDialogOpen, rdpEmbeddedState, measureRdpBounds]);
 
+  // Re-sync native RDP HWND & dynamic desktop display size when toggling tab fullscreen
+  useEffect(() => {
+    if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded' || rdpEmbeddedState !== 'connected' || !isActive) {
+      return;
+    }
+    const t1 = setTimeout(() => handleFitRdpDisplay(), 90);
+    const t2 = setTimeout(() => handleFitRdpDisplay(), 320);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [isTabFullscreen, session.type, rdpRuntimeMode, rdpEmbeddedState, isActive, handleFitRdpDisplay]);
+
+  const handleSendRdpAction = useCallback(
+    async (action: 'ctrl_alt_del' | 'lock_screen') => {
+      if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded' || rdpEmbeddedState !== 'connected') {
+        return;
+      }
+      try {
+        await invoke('send_embedded_rdp_action', { sessionId: session.id, action });
+        setRdpToast(action === 'ctrl_alt_del' ? t('rdp_action_sent_cad') : t('rdp_action_sent_lock'));
+        setTimeout(() => setRdpToast(null), 2200);
+      } catch (err: unknown) {
+        setRdpToast(t('rdp_action_failed', { error: getErrorMessage(err) }));
+        setTimeout(() => setRdpToast(null), 3500);
+      }
+    },
+    [session.id, session.type, rdpRuntimeMode, rdpEmbeddedState, t]
+  );
+
   const handleRdpScreenshot = useCallback(async () => {
     if (session.type !== 'rdp' || rdpRuntimeMode !== 'embedded' || rdpCapturing) return;
     setRdpCapturing(true);
@@ -1361,6 +1405,7 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const handleVncMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     canvasRef.current?.focus();
+    setVncCanvasFocused(true);
     if (!vncConnected || vncViewOnly) return;
     if (e.button === 2 || e.button === 1) {
       // Right-click (context menu Paste) or middle-click (X11 paste): push latest host clipboard first
@@ -1438,16 +1483,78 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }).catch(ignoreNonFatal('RemoteDesktopView'));
   };
 
-  const enqueueVncKeyEvent = (down: boolean, keysym: number, syncBefore = false) => {
-    vncKeyChainRef.current = vncKeyChainRef.current.then(async () => {
-      if (syncBefore) {
-        await syncHostClipboardToVnc(false);
+  const enqueueVncKeyEvent = useCallback(
+    (down: boolean, keysym: number, syncBefore = false) => {
+      vncKeyChainRef.current = vncKeyChainRef.current.then(async () => {
+        if (syncBefore) {
+          await syncHostClipboardToVnc(false);
+        }
+        await invoke('vnc_key_event', { sessionId: session.id, down, keysym }).catch(
+          ignoreNonFatal('RemoteDesktopView')
+        );
+      });
+    },
+    [session.id, syncHostClipboardToVnc]
+  );
+
+  // Auto-focus VNC canvas when connected & active so keyboard & Win-key passthrough work immediately
+  useEffect(() => {
+    if (session.type !== 'vnc' || !isActive || !vncConnected || vncViewOnly) return;
+    const id = requestAnimationFrame(() => {
+      canvasRef.current?.focus();
+      if (document.activeElement === canvasRef.current) {
+        setVncCanvasFocused(true);
       }
-      await invoke('vnc_key_event', { sessionId: session.id, down, keysym }).catch(
-        ignoreNonFatal('RemoteDesktopView')
-      );
     });
-  };
+    const onWinFocus = () => {
+      if (document.activeElement === canvasRef.current) {
+        setVncCanvasFocused(true);
+        setRemoteKeyboardCapture(session.id, 'vnc', true);
+      }
+    };
+    window.addEventListener('focus', onWinFocus);
+    return () => {
+      cancelAnimationFrame(id);
+      window.removeEventListener('focus', onWinFocus);
+    };
+  }, [session.id, session.type, isActive, vncConnected, vncViewOnly]);
+
+  // Scoped Windows WH_KEYBOARD_LL hook forwarding Win / Win+R / Win+E / Win+D to focused VNC canvas
+  useEffect(() => {
+    if (session.type !== 'vnc') return;
+    const shouldCapture = Boolean(isActive && vncConnected && !vncViewOnly && vncCanvasFocused);
+    setRemoteKeyboardCapture(session.id, 'vnc', shouldCapture);
+    return () => {
+      setRemoteKeyboardCapture(session.id, 'vnc', false);
+    };
+  }, [session.id, session.type, isActive, vncConnected, vncViewOnly, vncCanvasFocused]);
+
+  useEffect(() => {
+    if (session.type !== 'vnc') return;
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+    listen<RemoteHookKeyPayload>('remote-hook-key', (ev) => {
+      if (disposed || !vncConnected || vncViewOnly) return;
+      const p = ev.payload;
+      if (!p || p.session_id !== session.id || p.protocol !== 'vnc') return;
+      const sym = vkToX11Keysym(p.vk, p.shift);
+      if (sym !== null) {
+        enqueueVncKeyEvent(p.down, sym, false);
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(ignoreNonFatal('RemoteDesktopView'));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [session.id, session.type, vncConnected, vncViewOnly, enqueueVncKeyEvent]);
 
   const handleVncKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (!vncConnected || vncViewOnly) return;
@@ -1481,6 +1588,20 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
     for (const k of [...keys].reverse()) {
       await invoke('vnc_key_event', { sessionId: session.id, down: false, keysym: k }).catch(ignoreNonFatal('RemoteDesktopView'));
     }
+  };
+
+  const handleSendVncLockScreen = async () => {
+    if (!vncConnected || vncViewOnly) return;
+    // Super_L (0xFFEB) + 'l' (0x006C)
+    const keys = [0xffeb, 0x006c];
+    for (const k of keys) {
+      await invoke('vnc_key_event', { sessionId: session.id, down: true, keysym: k }).catch(ignoreNonFatal('RemoteDesktopView'));
+    }
+    for (const k of [...keys].reverse()) {
+      await invoke('vnc_key_event', { sessionId: session.id, down: false, keysym: k }).catch(ignoreNonFatal('RemoteDesktopView'));
+    }
+    setClipboardBanner(t('remote_lock_screen_sent'));
+    setTimeout(() => setClipboardBanner(null), 2000);
   };
 
   const handleSyncClipboardToRemote = async () => {
@@ -1942,6 +2063,19 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
 
             <button
               type="button"
+              onClick={handleSendVncLockScreen}
+              disabled={!vncConnected || vncViewOnly}
+              className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                isNarrowVnc ? 'w-6 px-0' : 'px-2'
+              } rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-amber-300 text-[11px] leading-none cursor-pointer transition-colors whitespace-nowrap shrink-0`}
+              title={t('remote_lock_screen_tip')}
+            >
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              {!isNarrowVnc && <span>{t('remote_lock_screen')}</span>}
+            </button>
+
+            <button
+              type="button"
               onClick={handleSyncClipboardToRemote}
               disabled={!vncConnected || vncViewOnly}
               className={`inline-flex items-center justify-center gap-1.5 h-6 ${
@@ -2003,6 +2137,30 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
             >
               <ExternalLink className="w-3.5 h-3.5 shrink-0" />
             </button>
+
+            {onToggleTabFullscreen && (
+              <button
+                type="button"
+                onClick={onToggleTabFullscreen}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isNarrowVnc && !isTabFullscreen ? 'w-6 px-0' : 'px-2'
+                } rounded border text-[11px] leading-none cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                  isTabFullscreen
+                    ? 'bg-indigo-600/30 hover:bg-indigo-600/45 border-indigo-400/50 text-indigo-100'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
+                }`}
+                title={isTabFullscreen ? t('tab_exit_fullscreen_tip') : t('tab_fullscreen_tip')}
+              >
+                {isTabFullscreen ? (
+                  <Minimize className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Maximize className="w-3.5 h-3.5 shrink-0" />
+                )}
+                {(!isNarrowVnc || isTabFullscreen) && (
+                  <span>{isTabFullscreen ? t('tab_exit_fullscreen') : t('tab_fullscreen')}</span>
+                )}
+              </button>
+            )}
           </div>
         </div>
 
@@ -2066,7 +2224,11 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
                 tabIndex={0}
                 style={canvasStyle}
                 onFocus={() => {
+                  setVncCanvasFocused(true);
                   void syncHostClipboardToVnc(false);
+                }}
+                onBlur={() => {
+                  setVncCanvasFocused(false);
                 }}
                 onContextMenu={(e) => e.preventDefault()}
                 onMouseDown={handleVncMouseDown}
@@ -2356,6 +2518,30 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
               <>
                 <button
                   type="button"
+                  onClick={() => void handleSendRdpAction('ctrl_alt_del')}
+                  className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                    isSplitMode ? 'w-6 px-0' : 'px-2'
+                  } rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-rose-300 text-[11px] leading-none transition-colors cursor-pointer whitespace-nowrap shrink-0`}
+                  title={t('vnc_send_cad')}
+                >
+                  <Keyboard className="w-3.5 h-3.5 shrink-0" />
+                  {!isSplitMode && <span>{t('remote_send_cad_short')}</span>}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleSendRdpAction('lock_screen')}
+                  className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                    isSplitMode ? 'w-6 px-0' : 'px-2'
+                  } rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-amber-300 text-[11px] leading-none transition-colors cursor-pointer whitespace-nowrap shrink-0`}
+                  title={t('remote_lock_screen_tip')}
+                >
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  {!isSplitMode && <span>{t('remote_lock_screen')}</span>}
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleFitRdpDisplay}
                   className={`inline-flex items-center justify-center gap-1.5 h-6 ${
                     isSplitMode ? 'w-6 px-0' : 'px-2'
@@ -2393,6 +2579,30 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
                   {!isSplitMode && <span>{t('vnc_ask_ai_screen')}</span>}
                 </button>
               </>
+            )}
+
+            {onToggleTabFullscreen && (
+              <button
+                type="button"
+                onClick={onToggleTabFullscreen}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isSplitMode && !isTabFullscreen ? 'w-6 px-0' : 'px-2'
+                } rounded border text-[11px] leading-none transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  isTabFullscreen
+                    ? 'bg-indigo-600/30 hover:bg-indigo-600/45 border-indigo-400/50 text-indigo-100'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+                }`}
+                title={isTabFullscreen ? t('tab_exit_fullscreen_tip') : t('tab_fullscreen_tip')}
+              >
+                {isTabFullscreen ? (
+                  <Minimize className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Maximize className="w-3.5 h-3.5 shrink-0" />
+                )}
+                {(!isSplitMode || isTabFullscreen) && (
+                  <span>{isTabFullscreen ? t('tab_exit_fullscreen') : t('tab_fullscreen')}</span>
+                )}
+              </button>
             )}
 
             <button
@@ -2692,6 +2902,29 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
               <Bot className="w-3.5 h-3.5 shrink-0" />
               {!isSplitMode && <span>{t('copilot_toggle_btn')}</span>}
             </button>
+            {onToggleTabFullscreen && (
+              <button
+                type="button"
+                onClick={onToggleTabFullscreen}
+                className={`inline-flex items-center justify-center gap-1.5 h-6 ${
+                  isSplitMode && !isTabFullscreen ? 'w-6 px-0' : 'px-2'
+                } rounded border text-[11px] leading-none transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  isTabFullscreen
+                    ? 'bg-indigo-600/30 hover:bg-indigo-600/45 border-indigo-400/50 text-indigo-100'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                }`}
+                title={isTabFullscreen ? t('tab_exit_fullscreen_tip') : t('tab_fullscreen_tip')}
+              >
+                {isTabFullscreen ? (
+                  <Minimize className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Maximize className="w-3.5 h-3.5 shrink-0" />
+                )}
+                {(!isSplitMode || isTabFullscreen) && (
+                  <span>{isTabFullscreen ? t('tab_exit_fullscreen') : t('tab_fullscreen')}</span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setActiveWebUrl('')}
