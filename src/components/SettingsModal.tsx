@@ -45,6 +45,7 @@ import {
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { exportTextFileWithDialog } from '../utils/exportTextFile';
+import { CURRENT_APP_VERSION, getCurrentAppVersion } from '../utils/updater';
 import {
   SettingsAppearanceTab,
   SettingsUpdaterTab,
@@ -150,6 +151,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenLogs,
 }) => {
   const { lang, t } = useI18n();
+  const [appVersion, setAppVersion] = useState(CURRENT_APP_VERSION);
+
+  React.useEffect(() => {
+    let active = true;
+    void getCurrentAppVersion().then((v) => {
+      if (active && v) setAppVersion(v);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
 
   const [formData, setFormData] = useState<AiConfig>({ ...config });
   const [activeProviderId, setActiveProviderId] = useState<string>(() => resolveProviderId(config));
@@ -445,7 +457,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_deepseek_name'),
       baseUrl: 'https://api.deepseek.com/v1',
-      model: 'deepseek-chat',
+      model: 'deepseek-v4.1-flash-1214',
       desc: t('preset_deepseek_desc'),
     },
     {
@@ -453,7 +465,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_qwen_name'),
       baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-      model: 'qwen-plus',
+      model: 'qwen4-max',
       desc: t('preset_qwen_desc'),
     },
     {
@@ -461,7 +473,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_zhipu_name'),
       baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-      model: 'glm-4-plus',
+      model: 'glm-5.4',
       desc: t('preset_zhipu_desc'),
     },
     {
@@ -469,7 +481,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_kimi_name'),
       baseUrl: 'https://api.moonshot.cn/v1',
-      model: 'kimi-k2-0711-preview',
+      model: 'kimi-k3.2-flash',
       desc: t('preset_kimi_desc'),
     },
     {
@@ -477,7 +489,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_doubao_name'),
       baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
-      model: 'doubao-seed-1-6-250615',
+      model: 'doubao-seed-2-2-turbo-261215',
       desc: t('preset_doubao_desc'),
     },
     {
@@ -485,7 +497,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_siliconflow_name'),
       baseUrl: 'https://api.siliconflow.cn/v1',
-      model: 'deepseek-ai/DeepSeek-V3',
+      model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
       desc: t('preset_siliconflow_desc'),
     },
     {
@@ -493,7 +505,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_hunyuan_name'),
       baseUrl: 'https://api.hunyuan.cloud.tencent.com/v1',
-      model: 'hunyuan-turbos-latest',
+      model: 'hy4.1-flash',
       desc: t('preset_hunyuan_desc'),
     },
     {
@@ -501,7 +513,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_minimax_name'),
       baseUrl: 'https://api.minimaxi.com/v1',
-      model: 'MiniMax-Text-01',
+      model: 'MiniMax-M4',
       desc: t('preset_minimax_desc'),
     },
     {
@@ -509,7 +521,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_qianfan_name'),
       baseUrl: 'https://qianfan.baidubce.com/v2',
-      model: 'ernie-4.5-turbo-128k',
+      model: 'ernie-5.5-flash-preview',
       desc: t('preset_qianfan_desc'),
     },
     // Global & Gateways
@@ -518,7 +530,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'global',
       name: t('preset_openai_name'),
       baseUrl: 'https://api.openai.com/v1',
-      model: 'gpt-4o-mini',
+      model: 'gpt-6.3-astra',
       desc: t('preset_openai_desc'),
     },
     {
@@ -526,7 +538,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'global',
       name: t('preset_anthropic_name'),
       baseUrl: 'https://api.anthropic.com/v1',
-      model: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-5-6',
       desc: t('preset_anthropic_desc'),
     },
     {
@@ -534,7 +546,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'global',
       name: t('preset_gemini_name'),
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-helium',
       desc: t('preset_gemini_desc'),
     },
     {
@@ -542,7 +554,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'global',
       name: t('preset_openrouter_name'),
       baseUrl: 'https://openrouter.ai/api/v1',
-      model: 'anthropic/claude-sonnet-4',
+      model: 'deepseek/deepseek-v4.1-flash-1214',
       desc: t('preset_openrouter_desc'),
     },
     {
@@ -550,7 +562,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'global',
       name: t('preset_xai_name'),
       baseUrl: 'https://api.x.ai/v1',
-      model: 'grok-3-mini',
+      model: 'grok-4.7',
       desc: t('preset_xai_desc'),
     },
     {
@@ -558,7 +570,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'global',
       name: t('preset_groq_name'),
       baseUrl: 'https://api.groq.com/openai/v1',
-      model: 'llama-3.3-70b-versatile',
+      model: 'qwen/qwen3.8-27b',
       desc: t('preset_groq_desc'),
     },
     // Local Offline & Custom
@@ -1302,7 +1314,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="text"
                   value={formData.model}
                   onChange={(e) => updateCurrentProviderField({ model: e.target.value })}
-                  placeholder="gpt-4o-mini / deepseek-chat / claude-sonnet-4-5 / glm-4-plus"
+                  placeholder="gpt-6.3-astra / deepseek-v4.1-flash-1214 / claude-sonnet-5-6 / glm-5.4"
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
                 {fetchModelsError && (
@@ -3246,7 +3258,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               ) : (
                 <div className="text-[11px] text-slate-500 font-mono">
-                  Atermio v0.1.0 · {t('settings_live_effect_note')}
+                  Atermio v{appVersion} · {t('settings_live_effect_note')}
                 </div>
               )}
 

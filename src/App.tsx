@@ -280,13 +280,16 @@ export function App() {
     };
   }, []);
 
-  // Hydrate & continuously mirror sessions.json + preferences.json, and keep native tray language synced
+  // Hydrate & continuously mirror sessions.json, preferences.json, and ai_config.json
   useStorageMirrors({
     themeId: theme.id,
     lang,
     onSessionsReloaded: () => {
       setGroups(getSavedGroups());
       setSavedSessions(getSavedSessions());
+    },
+    onAiConfigReloaded: () => {
+      setAiConfig(loadAiConfigFromStorage());
     },
   });
 
@@ -1383,7 +1386,7 @@ export function App() {
       enabled: true,
       apiKey: '',
       baseUrl: 'https://api.openai.com/v1',
-      model: 'gpt-4o-mini',
+      model: 'gpt-6.3-astra',
       autoReviewResult: true,
       agentMode: true,
       maxAgentSteps: 8,

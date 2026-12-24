@@ -2892,6 +2892,8 @@ pub fn run() {
             storage_prefs::load_portable_sessions_file,
             storage_prefs::save_portable_preferences_file,
             storage_prefs::load_portable_preferences_file,
+            storage_prefs::save_portable_ai_config_file,
+            storage_prefs::load_portable_ai_config_file,
             storage_prefs::get_portable_preferences_path,
             session_logs::pick_directory,
             set_ssh_host_key_policy,
