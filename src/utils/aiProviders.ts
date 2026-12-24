@@ -1,10 +1,12 @@
 import { AiConfig } from '../types';
 import { encryptSecret, decryptSecret } from './sessionStorage';
-import { ENC_V2_PREFIX, isVaultHydrated } from './vault';
+import { ENC_V2_PREFIX, hydrateVaultSecretsFromStorage, isVaultHydrated } from './vault';
 import { reportNonFatalError } from './errorHandling';
 
+export const STORAGE_KEY_AI_CONFIG = 'atermio_ai_config';
 export const STORAGE_KEY_AI_PROVIDER_PROFILES = 'atermio_ai_provider_profiles';
 export const AI_PROVIDER_PROFILES_UPDATED_EVENT = 'atermio_ai_provider_profiles_updated';
+export const AI_CONFIG_STORAGE_SYNCED_EVENT = 'atermio_ai_config_storage_synced';
 
 export interface AiProviderPreset {
   id: string;
@@ -35,8 +37,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_deepseek_name',
     descKey: 'preset_deepseek_desc',
     baseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-chat',
-    suggestedModels: ['deepseek-chat', 'deepseek-reasoner'],
+    defaultModel: 'deepseek-v4.1-flash-1214',
+    suggestedModels: ['deepseek-v4.1-flash-1214'],
   },
   {
     id: 'qwen',
@@ -44,8 +46,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_qwen_name',
     descKey: 'preset_qwen_desc',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    defaultModel: 'qwen-plus',
-    suggestedModels: ['qwen-plus', 'qwen-max', 'qwen-turbo', 'qwen3-coder-plus'],
+    defaultModel: 'qwen4-max',
+    suggestedModels: ['qwen4-max'],
   },
   {
     id: 'zhipu',
@@ -53,8 +55,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_zhipu_name',
     descKey: 'preset_zhipu_desc',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-    defaultModel: 'glm-4-plus',
-    suggestedModels: ['glm-4-plus', 'glm-4-air', 'glm-4-flash'],
+    defaultModel: 'glm-5.4',
+    suggestedModels: ['glm-5.4'],
   },
   {
     id: 'kimi',
@@ -62,8 +64,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_kimi_name',
     descKey: 'preset_kimi_desc',
     baseUrl: 'https://api.moonshot.cn/v1',
-    defaultModel: 'kimi-k2-0711-preview',
-    suggestedModels: ['kimi-k2-0711-preview', 'moonshot-v1-32k', 'moonshot-v1-128k'],
+    defaultModel: 'kimi-k3.2-flash',
+    suggestedModels: ['kimi-k3.2-flash'],
   },
   {
     id: 'doubao',
@@ -71,8 +73,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_doubao_name',
     descKey: 'preset_doubao_desc',
     baseUrl: 'https://ark.cn-beijing.volces.com/v3',
-    defaultModel: 'doubao-seed-1-6-250615',
-    suggestedModels: ['doubao-seed-1-6-250615', 'doubao-1-5-pro-32k-250115'],
+    defaultModel: 'doubao-seed-2-2-turbo-261215',
+    suggestedModels: ['doubao-seed-2-2-turbo-261215'],
   },
   {
     id: 'siliconflow',
@@ -80,8 +82,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_siliconflow_name',
     descKey: 'preset_siliconflow_desc',
     baseUrl: 'https://api.siliconflow.cn/v1',
-    defaultModel: 'deepseek-ai/DeepSeek-V3',
-    suggestedModels: ['deepseek-ai/DeepSeek-V3', 'deepseek-ai/DeepSeek-R1', 'Qwen/Qwen2.5-72B-Instruct'],
+    defaultModel: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
+    suggestedModels: ['deepseek-ai/DeepSeek-V4.1-Flash-1214'],
   },
   {
     id: 'hunyuan',
@@ -89,8 +91,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_hunyuan_name',
     descKey: 'preset_hunyuan_desc',
     baseUrl: 'https://api.hunyuan.cloud.tencent.com/v1',
-    defaultModel: 'hunyuan-turbos-latest',
-    suggestedModels: ['hunyuan-turbos-latest', 'hunyuan-t1-latest'],
+    defaultModel: 'hy4.1-flash',
+    suggestedModels: ['hy4.1-flash'],
   },
   {
     id: 'minimax',
@@ -98,8 +100,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_minimax_name',
     descKey: 'preset_minimax_desc',
     baseUrl: 'https://api.minimaxi.com/v1',
-    defaultModel: 'MiniMax-Text-01',
-    suggestedModels: ['MiniMax-Text-01', 'MiniMax-M1'],
+    defaultModel: 'MiniMax-M4',
+    suggestedModels: ['MiniMax-M4'],
   },
   {
     id: 'qianfan',
@@ -107,8 +109,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_qianfan_name',
     descKey: 'preset_qianfan_desc',
     baseUrl: 'https://qianfan.baidubce.com/v2',
-    defaultModel: 'ernie-4.5-turbo-128k',
-    suggestedModels: ['ernie-4.5-turbo-128k', 'ernie-x1-turbo-32k'],
+    defaultModel: 'ernie-5.5-flash-preview',
+    suggestedModels: ['ernie-5.5-flash-preview'],
   },
   // Global & Gateways
   {
@@ -117,8 +119,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_openai_name',
     descKey: 'preset_openai_desc',
     baseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-4o-mini',
-    suggestedModels: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1', 'o4-mini'],
+    defaultModel: 'gpt-6.3-astra',
+    suggestedModels: ['gpt-6.3-astra'],
   },
   {
     id: 'anthropic',
@@ -126,8 +128,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_anthropic_name',
     descKey: 'preset_anthropic_desc',
     baseUrl: 'https://api.anthropic.com/v1',
-    defaultModel: 'claude-sonnet-4-5',
-    suggestedModels: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-3-7-sonnet-latest'],
+    defaultModel: 'claude-sonnet-5-6',
+    suggestedModels: ['claude-sonnet-5-6'],
   },
   {
     id: 'gemini',
@@ -135,8 +137,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_gemini_name',
     descKey: 'preset_gemini_desc',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    defaultModel: 'gemini-2.5-flash',
-    suggestedModels: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    defaultModel: 'gemini-helium',
+    suggestedModels: ['gemini-helium'],
   },
   {
     id: 'openrouter',
@@ -144,8 +146,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_openrouter_name',
     descKey: 'preset_openrouter_desc',
     baseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'anthropic/claude-sonnet-4',
-    suggestedModels: ['anthropic/claude-sonnet-4', 'openai/gpt-4o', 'deepseek/deepseek-chat-v3-0324'],
+    defaultModel: 'deepseek/deepseek-v4.1-flash-1214',
+    suggestedModels: ['deepseek/deepseek-v4.1-flash-1214'],
   },
   {
     id: 'xai',
@@ -153,8 +155,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_xai_name',
     descKey: 'preset_xai_desc',
     baseUrl: 'https://api.x.ai/v1',
-    defaultModel: 'grok-3-mini',
-    suggestedModels: ['grok-3-mini', 'grok-3'],
+    defaultModel: 'grok-4.7',
+    suggestedModels: ['grok-4.7'],
   },
   {
     id: 'groq',
@@ -162,8 +164,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_groq_name',
     descKey: 'preset_groq_desc',
     baseUrl: 'https://api.groq.com/openai/v1',
-    defaultModel: 'llama-3.3-70b-versatile',
-    suggestedModels: ['llama-3.3-70b-versatile', 'qwen-qwq-32b'],
+    defaultModel: 'qwen/qwen3.8-27b',
+    suggestedModels: ['qwen/qwen3.8-27b'],
   },
   // Local Offline & Custom (never guess uninstalled local models)
   {
@@ -277,6 +279,7 @@ export function saveAllProviderProfiles(profiles: Record<string, AiProviderProfi
       };
     }
     localStorage.setItem(STORAGE_KEY_AI_PROVIDER_PROFILES, JSON.stringify(encrypted));
+    scheduleAiConfigMirrorSync();
   } catch (nonFatalErr) {
     reportNonFatalError('aiProviders', nonFatalErr);
   }
@@ -332,4 +335,132 @@ export function isProviderProfileConfigured(
     return profile.configured === true;
   }
   return false;
+}
+
+interface PortableAiConfigFile {
+  version: number;
+  updatedAt: number;
+  aiConfig?: Record<string, unknown> | null;
+  providerProfiles?: Record<string, Partial<AiProviderProfile>> | null;
+}
+
+let aiConfigMirrorTimer: ReturnType<typeof setTimeout> | null = null;
+
+function readRawJsonObject(key: string): Record<string, unknown> | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasAnyConfiguredRawAiState(
+  aiCfg: Record<string, unknown> | null,
+  profiles: Record<string, unknown> | null
+): boolean {
+  if (aiCfg && typeof aiCfg.apiKey === 'string' && aiCfg.apiKey.trim().length > 0) {
+    return true;
+  }
+  if (profiles) {
+    for (const val of Object.values(profiles)) {
+      if (!val || typeof val !== 'object') continue;
+      const p = val as Partial<AiProviderProfile>;
+      if (typeof p.apiKey === 'string' && p.apiKey.trim().length > 0) return true;
+      if (p.configured === true) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Mirrors Vault-encrypted `atermio_ai_config` and `atermio_ai_provider_profiles` from localStorage
+ * to `<active_data_dir>/ai_config.json` so AI settings survive portable-to-setup upgrades.
+ */
+export async function syncAiConfigToDiskMirrorNow(): Promise<string | null> {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return null;
+  try {
+    const aiConfig = readRawJsonObject(STORAGE_KEY_AI_CONFIG);
+    const providerProfiles = readRawJsonObject(STORAGE_KEY_AI_PROVIDER_PROFILES) as Record<
+      string,
+      Partial<AiProviderProfile>
+    > | null;
+    if (!aiConfig && !providerProfiles) return null;
+    const payload: PortableAiConfigFile = {
+      version: 1,
+      updatedAt: Date.now(),
+      aiConfig,
+      providerProfiles,
+    };
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<string>('save_portable_ai_config_file', {
+      json: JSON.stringify(payload, null, 2),
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function scheduleAiConfigMirrorSync(delayMs: number = 400): void {
+  if (typeof window === 'undefined') return;
+  if (aiConfigMirrorTimer) {
+    clearTimeout(aiConfigMirrorTimer);
+  }
+  aiConfigMirrorTimer = setTimeout(() => {
+    aiConfigMirrorTimer = null;
+    void syncAiConfigToDiskMirrorNow();
+  }, delayMs);
+}
+
+/**
+ * Restores `atermio_ai_config` and `atermio_ai_provider_profiles` from `<active_data_dir>/ai_config.json`
+ * when localStorage has no configured AI channel (e.g. fresh install or portable-to-setup switch).
+ */
+export async function initAiConfigDiskMirror(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
+  try {
+    const localCfg = readRawJsonObject(STORAGE_KEY_AI_CONFIG);
+    const localProfiles = readRawJsonObject(STORAGE_KEY_AI_PROVIDER_PROFILES);
+    if (!hasAnyConfiguredRawAiState(localCfg, localProfiles)) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const raw = await invoke<string | null>('load_portable_ai_config_file');
+      if (raw && raw.trim()) {
+        const parsed = JSON.parse(raw) as Partial<PortableAiConfigFile>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          let restored = false;
+          if (parsed.aiConfig && typeof parsed.aiConfig === 'object' && !Array.isArray(parsed.aiConfig)) {
+            localStorage.setItem(STORAGE_KEY_AI_CONFIG, JSON.stringify(parsed.aiConfig));
+            restored = true;
+          }
+          if (
+            parsed.providerProfiles &&
+            typeof parsed.providerProfiles === 'object' &&
+            !Array.isArray(parsed.providerProfiles)
+          ) {
+            localStorage.setItem(
+              STORAGE_KEY_AI_PROVIDER_PROFILES,
+              JSON.stringify(parsed.providerProfiles)
+            );
+            restored = true;
+          }
+          if (restored) {
+            await hydrateVaultSecretsFromStorage();
+            window.dispatchEvent(new CustomEvent(AI_CONFIG_STORAGE_SYNCED_EVENT));
+            window.dispatchEvent(new CustomEvent(AI_PROVIDER_PROFILES_UPDATED_EVENT));
+            return true;
+          }
+        }
+      }
+    }
+    if (hasAnyConfiguredRawAiState(localCfg, localProfiles)) {
+      await syncAiConfigToDiskMirrorNow();
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }

@@ -1585,7 +1585,7 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       `- **Generated At**: ${nowIso}`,
       `- **Target Environment**: ${hostHeader}`,
       `- **Approval Policy**: ${approvalMode.toUpperCase()}`,
-      `- **AI Model**: ${aiConfig.model || 'gpt-4o-mini'}`,
+      `- **AI Model**: ${aiConfig.model || 'gpt-6.3-astra'}`,
       ``,
       `## 1. Diagnostic Conversation & Action Timeline`,
       ``,

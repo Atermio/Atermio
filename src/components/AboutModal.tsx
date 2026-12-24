@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { X, Cpu, ShieldCheck, Zap, Layers, RefreshCw } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
-import { CURRENT_APP_VERSION } from '../utils/updater';
+import { CURRENT_APP_VERSION, getCurrentAppVersion } from '../utils/updater';
 
 interface AboutModalProps {
   isOpen: boolean;
@@ -15,6 +15,17 @@ export const AboutModal: React.FC<AboutModalProps> = ({
   onCheckUpdate,
 }) => {
   const { t } = useI18n();
+  const [appVersion, setAppVersion] = useState(CURRENT_APP_VERSION);
+
+  useEffect(() => {
+    let active = true;
+    void getCurrentAppVersion().then((v) => {
+      if (active && v) setAppVersion(v);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -63,7 +74,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
               <div className="flex items-center gap-2">
                 <h1 className="text-xl font-bold text-slate-100 tracking-tight">Atermio</h1>
                 <span className="px-2 py-0.5 rounded-full bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 text-xs font-mono font-semibold">
-                  v{CURRENT_APP_VERSION}
+                  v{appVersion}
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1">

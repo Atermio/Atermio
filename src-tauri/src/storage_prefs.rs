@@ -166,6 +166,10 @@ fn portable_sessions_path(app: &AppHandle) -> PathBuf {
     active_data_dir(app).join("sessions.json")
 }
 
+fn portable_ai_config_path(app: &AppHandle) -> PathBuf {
+    active_data_dir(app).join("ai_config.json")
+}
+
 /// Returns active and default persistent data directory details (`sessions.json` + `preferences.json`).
 #[tauri::command]
 pub fn get_data_storage_info(app: AppHandle) -> DataStorageInfo {
@@ -227,6 +231,26 @@ pub fn load_portable_preferences_file(app: AppHandle) -> Result<Option<String>, 
 #[tauri::command]
 pub fn get_portable_preferences_path(app: AppHandle) -> String {
     normalize_display_path(&portable_preferences_path(&app))
+}
+
+/// Atomically mirrors encrypted AI configuration (`atermio_ai_config` and
+/// `atermio_ai_provider_profiles`) as UTF-8 (no BOM) pretty JSON to `<active_data_dir>/ai_config.json`.
+#[tauri::command]
+pub fn save_portable_ai_config_file(app: AppHandle, json: String) -> Result<String, String> {
+    let target = portable_ai_config_path(&app);
+    atomic_write_pretty_json(&target, &json, "ai_config.json")
+}
+
+/// Loads `<active_data_dir>/ai_config.json` if present.
+#[tauri::command]
+pub fn load_portable_ai_config_file(app: AppHandle) -> Result<Option<String>, String> {
+    let target = portable_ai_config_path(&app);
+    if !target.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&target)
+        .map_err(|e| format!("Failed to read ai_config.json: {}", e))?;
+    Ok(Some(content))
 }
 
 #[cfg(test)]
