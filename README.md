@@ -229,11 +229,11 @@ Configure any cloud or local model in **`Settings (O) → AI Configuration`** (a
 
 | Provider | Example Models | Highlights |
 | :--- | :--- | :--- |
-| **DeepSeek** | `deepseek-chat` / `deepseek-reasoner` | High accuracy, low latency, exceptional cost efficiency |
-| **OpenAI** | `gpt-4.1` / `gpt-4o` / `o3-mini` | Flagship general & systems reasoning |
-| **Anthropic Claude** | `claude-sonnet-4` / `claude-3-7-sonnet` | Deep troubleshooting & script generation |
-| **Google Gemini** | `gemini-2.5-pro` / `gemini-2.5-flash` | Massive context windows for long log audits |
-| **Alibaba Qwen** | `qwen-plus` / `qwen-max` / `qwen-coder` | Strong bilingual DevOps & NetOps fluency |
+| **DeepSeek** | `deepseek-v4.1-flash-1214` / `deepseek-v4-pro` | High accuracy, low latency, exceptional cost efficiency |
+| **OpenAI** | `gpt-6.3-astra` | Flagship general & systems reasoning |
+| **Anthropic Claude** | `claude-sonnet-5-6` | Deep troubleshooting & script generation |
+| **Google Gemini** | `gemini-helium` | Massive context windows for long log audits |
+| **Alibaba Qwen** | `qwen4-max` | Strong bilingual DevOps & NetOps fluency |
 | **Local LLMs (Ollama / vLLM / LM Studio)** | `qwen2.5-coder` / `deepseek-r1` | **100% air-gapped offline privacy** — zero data leaves your network |
 | **Any OpenAI-Compatible API** | Custom Base URL + Model | Works with OneAPI, NewAPI, OpenRouter, or enterprise gateways |
 

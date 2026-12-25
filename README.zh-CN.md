@@ -229,11 +229,11 @@ npm run tauri build                                  # 打包原生桌面发行�
 
 | 模型提供商 | 推荐模型示例 | 亮点 |
 | :--- | :--- | :--- |
-| **DeepSeek** | `deepseek-chat` / `deepseek-reasoner` | 性价比极高，中文运维诊断与命令规划表现卓越 |
-| **通义千问（Qwen）** | `qwen-plus` / `qwen-max` / `qwen-coder` | 国内直连低延迟，中英文运维与数通命令流畅 |
-| **OpenAI** | `gpt-4.1` / `gpt-4o` / `o3-mini` | 全球旗舰综合推理能力 |
-| **Anthropic Claude** | `claude-sonnet-4` / `claude-3-7-sonnet` | 复杂排障分析与脚本重构表现出色 |
-| **Google Gemini** | `gemini-2.5-pro` / `gemini-2.5-flash` | 超长上下文日志排查利器 |
+| **DeepSeek** | `deepseek-v4.1-flash-1214` / `deepseek-v4-pro` | 性价比极高，中文运维诊断与命令规划表现卓越 |
+| **通义千问（Qwen）** | `qwen4-max` | 国内直连低延迟，中英文运维与数通命令流畅 |
+| **OpenAI** | `gpt-6.3-astra` | 全球旗舰综合推理能力 |
+| **Anthropic Claude** | `claude-sonnet-5-6` | 复杂排障分析与脚本重构表现出色 |
+| **Google Gemini** | `gemini-helium` | 超长上下文日志排查利器 |
 | **本地私有部署（Ollama / vLLM / LM Studio）** | `qwen2.5-coder` / `deepseek-r1` | **纯内网零数据出域**，满足政企/金融涉密要求 |
 | **任意 OpenAI 兼容网关** | 自定义 Base URL + Model | 兼容 OneAPI、NewAPI、硅基流动、火山引擎与企业自建网关 |
 
