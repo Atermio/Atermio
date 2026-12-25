@@ -3,7 +3,8 @@
 
 use base64::Engine;
 use super::{
-    build_nested_posix_loader_cmd, build_nested_zsh_loader_cmd,
+    build_exec_bash_loader_cmd, build_exec_env_shell_loader_cmd, build_nested_posix_loader_cmd,
+    build_nested_zsh_loader_cmd, build_nested_zsh_loader_cmd_opts,
     is_aitm_protocol_or_bootstrap_line, strip_ansi_simple, DeferredHook, ShellKind, VtTuiSignals,
 };
 
@@ -539,6 +540,13 @@ pub enum LauncherPlan {
         inner_nonce: String,
         allow_raw_fallback: bool,
     },
+    /// In-place POSIX shell replacement (`exec zsh -l`, `exec bash -l`, `exec $SHELL -l`, or a chained
+    /// command ending with `... && exec zsh -l`) rewritten to keep Atermio's Hook active and refresh
+    /// the current shell stack frame in-place without incrementing `nesting_depth`.
+    HookedReplace {
+        rewritten: String,
+        inner_nonce: String,
+    },
 }
 
 /// Runtime classification of an idle cursor line (`cursor_col > 0` with no trailing `\n` after PTY silence).
@@ -768,9 +776,10 @@ pub fn is_repl_continuation_prompt(cursor_line: &str, primary_prompt: &str) -> b
     false
 }
 
-/// Strict POSIX shell prompt detector used ONLY after a deterministic shell launcher
-/// (`user@host:~$ `, `[user@host dir]# `, `bash-5.1$ `, `sh-4.4# `, `/ # `, `~ $ `, `/app # `).
-/// Deliberately excludes REPL (`>`, `=#`) and network-device (`<X>`, `[X]`, `Router#`) prompts.
+/// Strict POSIX shell prompt detector used for runtime Hook injection & unhooked-shell recovery
+/// (`user@host:~$ `, `[user@host dir]# `, `aestro@AestrodeiMac ~ % `, `bash-5.1$ `, `/ # `, `~ $ `).
+/// Deliberately excludes REPL (`>`, `=#`), network-device (`<X>`, `[X]`, `Router#`), and
+/// percentage progress lines (`Downloading pkg@1.2 50%`, `user@host: file 100%`).
 pub fn looks_like_strict_posix_prompt(cursor_line: &str) -> bool {
     let cur = cursor_line.trim_end();
     if cur.is_empty() || cur.len() > 160 {
@@ -780,14 +789,22 @@ pub fn looks_like_strict_posix_prompt(cursor_line: &str) -> bool {
     if last != '$' && last != '#' && last != '%' {
         return false;
     }
+    // Reject percentage progress indicators like `50%`, `99.5%`, `(42%)`, `user@host 100%`
+    // while still allowing `zsh-5.9%` and `user@host ~ %`.
+    if last == '%' {
+        let last_tok = cur.split_whitespace().last().unwrap_or("");
+        let pct_stem = last_tok
+            .trim_start_matches(['(', '['])
+            .trim_end_matches(['%', ')', ']']);
+        if !pct_stem.is_empty()
+            && pct_stem.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return false;
+        }
+    }
     let body = cur[..cur.len() - 1].trim_end();
     if body.is_empty() || body.ends_with('=') || body.ends_with('-') {
         return false;
-    }
-    // user@host[:path] or [user@host dir]
-    if body.contains('@') {
-        let at = body.find('@').unwrap_or(0);
-        return at > 0 && !body.starts_with('<');
     }
     // bash-5.1 / sh-4.4 / zsh-5.8
     if let Some((name, ver)) = body.split_once('-') {
@@ -798,11 +815,128 @@ pub fn looks_like_strict_posix_prompt(cursor_line: &str) -> bool {
             return true;
         }
     }
+    // user@host[:path] or [user@host dir] or (venv) user@host ~ %
+    if body.contains('@') {
+        if body.starts_with('<') || body.contains("://") || body.contains("...") {
+            return false;
+        }
+        let words: Vec<&str> = body.split_whitespace().collect();
+        if words.is_empty() || words.len() > 6 {
+            return false;
+        }
+        // `user@host` must appear in the first 2 tokens (allowing an optional `(venv)` / `[time]` prefix)
+        let has_valid_user_host = words.iter().take(2).any(|w| {
+            let Some((u_raw, h_raw)) = w.split_once('@') else {
+                return false;
+            };
+            let u = u_raw.trim_start_matches(['[', '(', '{']);
+            !u.is_empty()
+                && !h_raw.is_empty()
+                && u.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        });
+        return has_valid_user_host;
+    }
     // BusyBox / container prompts: `/ #`, `~ $`, `/app #`, `/var/www/html #`
     let body_trim = body.trim();
     (body_trim.starts_with('/') || body_trim.starts_with('~'))
         && !body_trim.contains(' ')
         && cur.ends_with(&format!(" {}", last))
+}
+
+/// Returns true when an idle strict POSIX prompt matches the currently active shell frame's own
+/// identity (`user@host` or previous captured prompt), strongly indicating that the current shell
+/// lost Atermio's hooks in-place (e.g. via `exec zsh -l` inside a script, `source ~/.zshrc`
+/// clobbering `precmd_functions`, or `PROMPT_COMMAND=` reset).
+pub fn prompt_matches_current_shell(
+    cursor_line: &str,
+    user: &str,
+    hostname: &str,
+    prev_prompt: &str,
+) -> bool {
+    let cur = cursor_line.trim();
+    if cur.is_empty() {
+        return false;
+    }
+    let prev = prev_prompt.trim();
+    if !prev.is_empty() && cur == prev {
+        return true;
+    }
+    let u = user.trim();
+    let h = hostname.trim();
+    if !u.is_empty() && !h.is_empty() {
+        let short_h = h.split('.').next().unwrap_or(h);
+        let needle = format!("{}@{}", u, short_h).to_ascii_lowercase();
+        if cur.to_ascii_lowercase().contains(&needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when `raw_command` explicitly references shell replacement or shell rc/hook
+/// reloading (`exec ...`, `source ~/.zshrc`, `. ~/.bashrc`, `PROMPT_COMMAND`, `precmd_functions`),
+/// making an idle strict POSIX prompt a high-confidence in-place hook-loss signal.
+pub fn command_may_reload_or_replace_shell(raw_command: &str) -> bool {
+    let lower = raw_command.to_ascii_lowercase();
+    let has_word = |haystack: &str, word: &str| -> bool {
+        let bytes = haystack.as_bytes();
+        let wlen = word.len();
+        let mut off = 0usize;
+        while let Some(rel) = haystack[off..].find(word) {
+            let start = off + rel;
+            let end = start + wlen;
+            let left_ok = start == 0
+                || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_';
+            let right_ok = end == bytes.len()
+                || !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_';
+            if left_ok && right_ok {
+                return true;
+            }
+            off = start + 1;
+        }
+        false
+    };
+    let has_shell_exec_builtin = {
+        let mut prev_tok = "";
+        let mut found = false;
+        for raw_tok in lower.split_whitespace() {
+            let tok = raw_tok.trim_start_matches(['(', '{', ';', '&', '|']);
+            if tok == "exec" {
+                let preceded_by_container_or_flag = matches!(
+                    prev_tok,
+                    "docker" | "podman" | "kubectl" | "nerdctl" | "compose" | "lxc" | "incus" | "oc" | "crictl" | "find"
+                ) || prev_tok.starts_with('-');
+                let preceded_by_boundary = prev_tok.is_empty()
+                    || prev_tok.ends_with(';')
+                    || prev_tok.ends_with("&&")
+                    || prev_tok.ends_with("||")
+                    || matches!(prev_tok, "then" | "do" | "else" | "elif")
+                    || (prev_tok.contains('=') && !prev_tok.starts_with('-'));
+                if preceded_by_boundary && !preceded_by_container_or_flag {
+                    found = true;
+                    break;
+                }
+            }
+            prev_tok = raw_tok;
+        }
+        found
+    };
+    if has_shell_exec_builtin
+        || lower.contains("prompt_command")
+        || lower.contains("precmd_functions")
+        || lower.contains("preexec_functions")
+    {
+        return true;
+    }
+    let touches_rc = lower.contains(".zshrc")
+        || lower.contains(".zprofile")
+        || lower.contains(".bashrc")
+        || lower.contains(".bash_profile")
+        || lower.contains(".profile")
+        || lower.contains("oh-my-zsh")
+        || lower.contains("p10k");
+    touches_rc && (has_word(&lower, "source") || lower.contains(" . ") || lower.starts_with(". "))
 }
 
 /// Detects genuine post-login-menu shell prompts (standard POSIX prompts plus Unix/ERP custom
@@ -1556,9 +1690,282 @@ pub(super) fn parse_interactive_ssh_args(rest: &[&str]) -> Option<(bool, String)
     dest.map(|d| (has_tty_flag, d))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExecShellTarget {
+    Zsh(Option<String>),
+    Bash(Option<String>),
+    PosixSh(String),
+    EnvShell,
+}
+
+/// Splits a single-line POSIX command at the LAST top-level unquoted `;`, `&&`, or `||` chain
+/// operator (strictly ignoring operators inside `'...'`, `"..."`, backticks, `(...)`, `{...}`, or
+/// backslash escapes). Returns `(prefix_including_operator, trailing_clause)`.
+fn split_trailing_chain_clause(raw: &str) -> (&str, &str) {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut paren_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut last_sep_end: Option<usize> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' if paren_depth == 0 && brace_depth == 0 => {
+                last_sep_end = Some(i + 1);
+                i += 1;
+            }
+            b'&' if paren_depth == 0 && brace_depth == 0 && i + 1 < len && bytes[i + 1] == b'&' => {
+                last_sep_end = Some(i + 2);
+                i += 2;
+            }
+            b'|' if paren_depth == 0 && brace_depth == 0 && i + 1 < len && bytes[i + 1] == b'|' => {
+                last_sep_end = Some(i + 2);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    match last_sep_end {
+        Some(pos) => (&raw[..pos], &raw[pos..]),
+        None => ("", raw),
+    }
+}
+
+/// Checks whether a shell command snippet contains unquoted pipes, redirections, backgrounding, or
+/// newlines that disqualify safe `exec <shell>` rewriting.
+fn clause_has_unsafe_shell_ops(clause: &str) -> bool {
+    let bytes = clause.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'|' | b'>' | b'<' | b'&' | b'\n' | b'\r' | b';' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    in_single || in_double
+}
+
+/// Attempts to parse a standalone or trailing-chain `exec <shell> [-l|-i|--login]` clause and
+/// rewrite it into a hooked in-place shell replacement (`LauncherPlan::HookedReplace`).
+fn try_rewrite_exec_shell_command(
+    raw: &str,
+    shell_kind: ShellKind,
+    inner_nonce: &str,
+    cols: u16,
+    rows: u16,
+) -> Option<LauncherPlan> {
+    if shell_kind == ShellKind::PowerShell || shell_kind.is_native_osc133() || raw.contains('\n') {
+        return None;
+    }
+    let (prefix_raw, tail_raw) = split_trailing_chain_clause(raw);
+    let tail = tail_raw.trim();
+    if tail.is_empty() || clause_has_unsafe_shell_ops(tail) {
+        return None;
+    }
+    let tokens = split_shell_words_preserving_quotes(tail);
+    if tokens.len() < 2 {
+        return None;
+    }
+
+    // Preserve any leading KEY=VALUE env assignments on the `exec` clause itself
+    let mut idx = 0usize;
+    while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('-') {
+        idx += 1;
+    }
+    if idx >= tokens.len() || tokens[idx] != "exec" {
+        return None;
+    }
+    idx += 1;
+
+    // Parse `exec` options (`-l` login, `-a <arg0>`, `--`); reject `-c` (clean env)
+    let mut is_login = false;
+    while idx < tokens.len() && tokens[idx].starts_with('-') {
+        let flag = tokens[idx];
+        if flag == "--" {
+            idx += 1;
+            break;
+        }
+        if flag == "-l" {
+            is_login = true;
+            idx += 1;
+            continue;
+        }
+        if flag == "-a" {
+            if idx + 1 >= tokens.len() {
+                return None;
+            }
+            if tokens[idx + 1].starts_with('-') {
+                is_login = true;
+            }
+            idx += 2;
+            continue;
+        }
+        return None;
+    }
+    if idx >= tokens.len() {
+        return None;
+    }
+
+    let env_prefix = if idx > 1 && tokens[0].contains('=') {
+        let env_end = tokens.iter().take_while(|t| t.contains('=') && !t.starts_with('-')).count();
+        format!("{} ", tokens[..env_end].join(" "))
+    } else {
+        String::new()
+    };
+
+    let shell_tok = tokens[idx];
+    let rest = &tokens[idx + 1..];
+
+    // Validate shell flags: only allow interactive/login flags (`-l`, `-i`, `-li`, `-il`, `--login`)
+    for &arg in rest {
+        match arg {
+            "-l" | "--login" | "-li" | "-il" => is_login = true,
+            "-i" => {}
+            _ => return None,
+        }
+    }
+
+    let is_safe_path = |p: &str| -> bool {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
+    };
+
+    let target = if matches!(shell_tok, "$SHELL" | "\"$SHELL\"" | "${SHELL}" | "\"${SHELL}\"") {
+        ExecShellTarget::EnvShell
+    } else {
+        let stripped = shell_tok.trim_matches(['"', '\'']);
+        if !is_safe_path(stripped) {
+            return None;
+        }
+        let base = stripped.rsplit('/').next().unwrap_or(stripped).to_ascii_lowercase();
+        let explicit_bin = if stripped.contains('/') {
+            Some(stripped.to_string())
+        } else {
+            None
+        };
+        match base.as_str() {
+            "zsh" => ExecShellTarget::Zsh(explicit_bin),
+            "bash" => ExecShellTarget::Bash(explicit_bin),
+            "sh" | "dash" | "ash" | "ksh" => ExecShellTarget::PosixSh(stripped.to_string()),
+            _ => return None,
+        }
+    };
+
+    let lead_ws = &tail_raw[..tail_raw.len() - tail_raw.trim_start().len()];
+    let rewritten = match target {
+        ExecShellTarget::EnvShell => {
+            let loader = build_exec_env_shell_loader_cmd(inner_nonce, cols, rows, is_login);
+            format!("{}{}{}exec sh -c '{}'", prefix_raw, lead_ws, env_prefix, loader)
+        }
+        ExecShellTarget::Zsh(ref bin) => {
+            let loader =
+                build_nested_zsh_loader_cmd_opts(inner_nonce, cols, rows, bin.as_deref(), is_login);
+            format!("{}{}{}exec sh -c \"{}\"", prefix_raw, lead_ws, env_prefix, loader)
+        }
+        ExecShellTarget::Bash(ref bin) => {
+            let loader =
+                build_exec_bash_loader_cmd(inner_nonce, cols, rows, bin.as_deref(), is_login);
+            format!("{}{}{}exec sh -c \"{}\"", prefix_raw, lead_ws, env_prefix, loader)
+        }
+        ExecShellTarget::PosixSh(ref _bin) => {
+            let loader = build_nested_posix_loader_cmd(inner_nonce, cols, rows, is_login);
+            format!("{}{}{}exec sh -c \"{}\"", prefix_raw, lead_ws, env_prefix, loader)
+        }
+    };
+    Some(LauncherPlan::HookedReplace {
+        rewritten,
+        inner_nonce: inner_nonce.to_string(),
+    })
+}
+
 /// Deterministically classifies and optionally rewrites a launcher command (`su`, `sudo -i/-s/su`,
-/// `ssh host`, `docker/podman/kubectl exec -it ... bash|sh`, bare `bash`/`zsh`) so the nested shell
-/// carries our in-memory Hook from process birth — zero prompt-guessing, zero temp files on disk.
+/// `ssh host`, `docker/podman/kubectl exec -it ... bash|sh`, bare `bash`/`zsh`, and standalone or
+/// trailing-chain `exec zsh|bash|sh|$SHELL [-l]`) so the new shell carries our in-memory Hook from
+/// process birth — zero prompt-guessing, zero temp files left on disk.
 pub fn classify_and_rewrite_command(
     command: &str,
     shell_kind: ShellKind,
@@ -1570,8 +1977,16 @@ pub fn classify_and_rewrite_command(
     if shell_kind.is_native_osc133() {
         return LauncherPlan::Normal;
     }
-    if raw.is_empty()
-        || raw.contains('\n')
+    if raw.is_empty() {
+        return LauncherPlan::Normal;
+    }
+
+    // 0. Standalone or trailing-chain in-place shell replacement (`exec zsh -l`, `... && exec $SHELL -l`)
+    if let Some(plan) = try_rewrite_exec_shell_command(raw, shell_kind, inner_nonce, cols, rows) {
+        return plan;
+    }
+
+    if raw.contains('\n')
         || raw.contains('|')
         || raw.contains("&&")
         || raw.contains("||")
@@ -1885,12 +2300,20 @@ pub fn classify_and_rewrite_command(
         return LauncherPlan::Normal;
     }
 
-    // 5. Bare POSIX subshell (`bash`, `bash -l`, `zsh`, `sh`) -> spawn child `sh -c "<loader>"` (never `exec` in parent!)
-    if matches!(first.as_str(), "bash" | "zsh" | "sh" | "dash" | "ash" | "ksh") {
+    // 5. Bare POSIX subshell (`bash`, `bash -l`, `zsh`, `zsh -l`, `sh`) -> spawn child `sh -c "<loader>"` (never `exec` in parent!)
+    let first_base = first.rsplit('/').next().unwrap_or(&first);
+    if matches!(first_base, "bash" | "zsh" | "sh" | "dash" | "ash" | "ksh") {
         let has_cmd_or_script = rest.iter().any(|t| *t == "-c" || !t.starts_with('-'));
         if !has_cmd_or_script {
-            let effective_loader = if first == "zsh" {
-                build_nested_zsh_loader_cmd(inner_nonce, cols, rows)
+            let is_login = rest
+                .iter()
+                .any(|t| matches!(*t, "-l" | "--login" | "-li" | "-il"));
+            let effective_loader = if first_base == "zsh" {
+                let explicit_bin = if first.contains('/') { Some(tokens[idx]) } else { None };
+                build_nested_zsh_loader_cmd_opts(inner_nonce, cols, rows, explicit_bin, is_login)
+            } else if first_base == "bash" && is_login {
+                let explicit_bin = if first.contains('/') { Some(tokens[idx]) } else { None };
+                build_exec_bash_loader_cmd(inner_nonce, cols, rows, explicit_bin, true)
             } else {
                 loader
             };

@@ -105,6 +105,8 @@ impl UnifiedPtyManager {
                             "rm -rf '{}' 2>/dev/null\n\
 if [ -n \"${{_AIT_ORIG_ZDOTDIR:-}}\" ]; then export ZDOTDIR=\"$_AIT_ORIG_ZDOTDIR\"; else unset ZDOTDIR; fi\n\
 unset _AIT_ORIG_ZDOTDIR\n\
+case \"${{HISTFILE:-}}\" in *\".ait_local_z_\"*|*\"/.ait_z_\"*) HISTFILE=\"${{ZDOTDIR:-$HOME}}/.zsh_history\";; esac\n\
+case \"${{SHELL_SESSION_DIR:-}}\" in *\".ait_local_z_\"*|*\"/.ait_z_\"*) unset SHELL_SESSION_DIR;; esac\n\
 _ait_zd=\"${{ZDOTDIR:-$HOME}}\"\n\
 [ -r \"$_ait_zd/.zshrc\" ] && . \"$_ait_zd/.zshrc\" 2>/dev/null\n\
 unset _ait_zd\n\

@@ -111,12 +111,13 @@ use vt::STREAM_SNAPSHOT_MAX_BYTES;
 #[cfg(test)]
 use vt::VT_MAX_SCROLLBACK;
 pub use protocol::{
-    classify_and_rewrite_command, classify_idle_cursor_line, detect_explicit_osc133_shell_banner,
-    is_osc133_shell_launcher, is_repl_continuation_prompt, line_looks_like_password_prompt,
-    looks_like_interactive_login_menu, looks_like_loose_repl_prompt,
-    looks_like_network_switch_banner, looks_like_non_posix_bootstrap_error,
-    looks_like_post_menu_shell_prompt, looks_like_primary_pager_prompt,
-    looks_like_strict_posix_prompt, is_meaningful_idle_async_output, parse_protocol_frame,
+    classify_and_rewrite_command, classify_idle_cursor_line, command_may_reload_or_replace_shell,
+    detect_explicit_osc133_shell_banner, is_osc133_shell_launcher, is_repl_continuation_prompt,
+    line_looks_like_password_prompt, looks_like_interactive_login_menu,
+    looks_like_loose_repl_prompt, looks_like_network_switch_banner,
+    looks_like_non_posix_bootstrap_error, looks_like_post_menu_shell_prompt,
+    looks_like_primary_pager_prompt, looks_like_strict_posix_prompt,
+    is_meaningful_idle_async_output, parse_protocol_frame, prompt_matches_current_shell,
     repl_program_key, IdleCursorKind, LauncherPlan, ProtocolFrame,
 };
 use protocol::{classify_deferred_hook, looks_like_launcher_exec_rejection};
@@ -133,7 +134,8 @@ use protocol::{
 
 mod bootstrap;
 use bootstrap::{
-    build_nested_posix_loader_cmd, build_nested_zsh_loader_cmd, build_posix_bootstrap_chunks,
+    build_exec_bash_loader_cmd, build_exec_env_shell_loader_cmd, build_nested_posix_loader_cmd,
+    build_nested_zsh_loader_cmd, build_nested_zsh_loader_cmd_opts, build_posix_bootstrap_chunks,
 };
 
 // ---------------------------------------------------------------------------
@@ -847,6 +849,7 @@ impl UnifiedPtyManager {
                     false,
                     false,
                     false,
+                    false,
                 )?;
 
                 // Deterministic fallback: if remote switch/bastion or strict sudoers rejected the
@@ -872,6 +875,7 @@ impl UnifiedPtyManager {
                         fallback_exec.as_deref().unwrap_or(command),
                         shell_kind,
                         None,
+                        false,
                         true,
                         true,
                         false,
@@ -879,6 +883,23 @@ impl UnifiedPtyManager {
                 }
                 Ok(first_res)
             }
+            LauncherPlan::HookedReplace {
+                rewritten,
+                inner_nonce,
+            } => self.run_single_attempt(
+                &app,
+                &sess,
+                session_id,
+                execution_id,
+                command,
+                &rewritten,
+                shell_kind,
+                Some(inner_nonce),
+                true,
+                false,
+                false,
+                false,
+            ),
             LauncherPlan::Normal => {
                 let utf8_exec = inject_container_utf8_locale(command);
                 self.run_single_attempt(
@@ -890,6 +911,7 @@ impl UnifiedPtyManager {
                     utf8_exec.as_deref().unwrap_or(command),
                     shell_kind,
                     None,
+                    false,
                     false,
                     false,
                     false,
@@ -909,6 +931,7 @@ impl UnifiedPtyManager {
         exec_command: &str,
         shell_kind: ShellKind,
         pending_nest_nonce: Option<String>,
+        pending_nest_replace: bool,
         open_native_canvas: bool,
         allow_hook_inject: bool,
         silent_internal: bool,
@@ -956,6 +979,7 @@ impl UnifiedPtyManager {
             let cur_vp_col = rt.vt.cursor_col;
             let pending_nest_nonce_is_some = pending_nest_nonce.is_some();
             rt.pending_nest_nonce = pending_nest_nonce;
+            rt.pending_nest_replace = pending_nest_replace;
             rt.nested_osc133_saw_prompt_start = false;
             if !silent_internal {
                 rt.repl = None;
@@ -1073,6 +1097,7 @@ impl UnifiedPtyManager {
             let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.active_cmd.phase = ActiveCmdPhase::Idle;
             rt.pending_nest_nonce = None;
+            rt.pending_nest_replace = false;
             rt.pending_native_canvas = None;
             rt.in_conpty_repaint_burst = false;
             rt.in_native_canvas = false;
@@ -1168,6 +1193,7 @@ impl UnifiedPtyManager {
                 if let Some(at) = rt.active_cmd.hook_injected_at {
                     if rt.pending_nest_nonce.is_some() && at.elapsed() >= Duration::from_millis(3500) {
                         rt.pending_nest_nonce = None;
+                        rt.pending_nest_replace = false;
                         rt.active_cmd.hook_injected_at = None;
                         rt.active_cmd.hook_failed = true;
                         let stuck_ps2 = rt.vt.current_cursor_line_plain().trim() == ">";
@@ -1189,7 +1215,9 @@ impl UnifiedPtyManager {
                     let cur_line = rt.vt.current_cursor_line_plain();
 
                     // 1. Runtime shell Hook for launchers that cannot be rewritten (`docker run -it img`,
-                    //    `vagrant ssh`, ...). Never writes into a process that is not verified to be a shell.
+                    //    `vagrant ssh`, ...), plus defense-in-depth anti-hang recovery when a command
+                    //    replaces the shell (`exec` inside a script/alias) or clobbers shell hooks
+                    //    (`source ~/.zshrc` overwriting `precmd_functions` / `PROMPT_COMMAND`).
                     if !rt.active_cmd.runtime_hook_attempted
                         && !rt.active_cmd.hook_failed
                         && idle_ms >= 500
@@ -1201,7 +1229,7 @@ impl UnifiedPtyManager {
                             DeferredHook::Deterministic => {
                                 rt.active_cmd.runtime_hook_attempted = true;
                                 drop(rt);
-                                Self::inject_runtime_hook(sess, None);
+                                Self::inject_runtime_hook(sess, None, false);
                                 last_flush = Instant::now();
                                 rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 continue;
@@ -1233,7 +1261,48 @@ impl UnifiedPtyManager {
                                 rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 continue;
                             }
-                            DeferredHook::None => {}
+                            DeferredHook::None => {
+                                let is_hooked_posix = matches!(
+                                    rt.shell_kind,
+                                    ShellKind::Bash | ShellKind::Zsh | ShellKind::Sh
+                                );
+                                let same_shell_hook_lost = is_hooked_posix
+                                    && idle_ms >= 1200
+                                    && (prompt_matches_current_shell(
+                                        &cur_line,
+                                        &rt.user,
+                                        &rt.hostname,
+                                        &rt.prompt,
+                                    ) || command_may_reload_or_replace_shell(
+                                        &rt.active_cmd.raw_command,
+                                    ));
+                                if same_shell_hook_lost {
+                                    // Current shell lost Atermio's hooks in-place (e.g. script ran `exec zsh -l`
+                                    // or `source ~/.zshrc` clobbered `precmd_functions` / `PROMPT_COMMAND`).
+                                    // Re-inject the eval-only hook in-place so the command completes cleanly!
+                                    rt.active_cmd.runtime_hook_attempted = true;
+                                    drop(rt);
+                                    Self::inject_runtime_hook(sess, None, true);
+                                    last_flush = Instant::now();
+                                    rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                                    continue;
+                                } else if idle_ms >= 1500 {
+                                    // Unknown command landed on a different strict POSIX shell prompt
+                                    // (e.g. custom SSH/container wrapper): surface one-click Smart Blocks
+                                    // offer and pause the streaming spinner instead of hanging silently.
+                                    rt.active_cmd.runtime_hook_attempted = true;
+                                    rt.active_cmd.waiting_for_input = true;
+                                    let ev = UnifiedShellOfferEvent {
+                                        session_id: session_id.to_string(),
+                                        prompt: cur_line.trim_end().to_string(),
+                                    };
+                                    drop(rt);
+                                    let _ = app.emit("unified-pty-shell-offer", ev);
+                                    last_flush = Instant::now();
+                                    rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                                    continue;
+                                }
+                            }
                         }
                     }
 
@@ -1262,7 +1331,9 @@ impl UnifiedPtyManager {
                             rt.active_cmd.waiting_for_input = true;
                         }
                         IdleCursorKind::Streaming => {
-                            rt.active_cmd.waiting_for_input = false;
+                            if !looks_like_strict_posix_prompt(&cur_line) {
+                                rt.active_cmd.waiting_for_input = false;
+                            }
                         }
                     }
                 } else if rt.pending_nest_nonce.is_some() && idle_ms >= 250 {
@@ -1277,8 +1348,9 @@ impl UnifiedPtyManager {
                         // the launcher is a known shell launcher, so rescue it with the eval-only bootstrap.
                         rt.active_cmd.runtime_hook_attempted = true;
                         let existing = rt.pending_nest_nonce.clone();
+                        let replace = rt.pending_nest_replace;
                         drop(rt);
-                        Self::inject_runtime_hook(sess, existing);
+                        Self::inject_runtime_hook(sess, existing, replace);
                         last_flush = Instant::now();
                         rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         continue;
@@ -1570,6 +1642,7 @@ impl UnifiedPtyManager {
             }
             let nonce = format!("{:x}", uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF);
             rt.pending_nest_nonce = Some(nonce.clone());
+            rt.pending_nest_replace = false;
             rt.hook_inject_in_progress = true;
             (nonce, rt.vt.cols as u16, rt.vt.rows as u16)
         };
@@ -1652,6 +1725,7 @@ impl UnifiedPtyManager {
             hist_cmd,
             shell_kind,
             None,
+            false,
             false,
             false,
             true,

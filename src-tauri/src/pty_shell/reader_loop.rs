@@ -324,6 +324,7 @@ impl UnifiedPtyManager {
                     last_d_seq: 0,
                 }],
                 pending_nest_nonce: None,
+                pending_nest_replace: false,
                 in_native_canvas: false,
                 pending_native_canvas: None,
                 active_cmd: ActiveCommandState::default(),
@@ -973,6 +974,18 @@ impl UnifiedPtyManager {
                                                     rt.active_cmd.promoted_primary_tui = false;
                                                     rt.active_cmd.promoted_fullscreen_tui = false;
                                                     rt.active_cmd.fullscreen_tui_drew_frame = false;
+                                                } else if rt.pending_nest_replace {
+                                                    let prev_is_local = rt
+                                                        .shell_stack
+                                                        .last()
+                                                        .map_or(!sess_reader.is_ssh, |f| f.is_local);
+                                                    let mut replaced = new_frame;
+                                                    replaced.is_local = prev_is_local;
+                                                    if let Some(top) = rt.shell_stack.last_mut() {
+                                                        *top = replaced;
+                                                    } else {
+                                                        rt.shell_stack.push(replaced);
+                                                    }
                                                 } else {
                                                     rt.shell_stack.push(new_frame);
                                                 }
@@ -984,6 +997,7 @@ impl UnifiedPtyManager {
                                                 rt.prompt = next_prompt;
                                                 rt.shell_kind = shell_kind;
                                                 rt.pending_nest_nonce = None;
+                                                rt.pending_nest_replace = false;
                                                 rt.hook_inject_in_progress = false;
                                                 rt.raw_marker_tail.clear();
                                                 rt.last_marker_scan_row = marker_end_abs + 1;
@@ -1224,6 +1238,7 @@ impl UnifiedPtyManager {
                                                     rt.os_kernel = rt.shell_stack[frame_idx].os_kernel.clone();
                                                 }
                                                 rt.pending_nest_nonce = None;
+                                                rt.pending_nest_replace = false;
 
                                                 if !cwd.is_empty() {
                                                     rt.cwd = cwd.clone();

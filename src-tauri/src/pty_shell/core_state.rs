@@ -341,6 +341,9 @@ pub(super) struct SessionRuntime {
     pub(super) shell_stack: Vec<ShellFrame>,
     /// Nonce attached to the launch-time nested loader currently starting (cleared on READY or command exit)
     pub(super) pending_nest_nonce: Option<String>,
+    /// True when `pending_nest_nonce` replaces the current shell frame in-place (`exec zsh -l`,
+    /// `exec bash -l`, or in-place unhooked-shell recovery) rather than pushing a nested child level.
+    pub(super) pending_nest_replace: bool,
     /// True when the same-PTY embedded `xterm.js` canvas is active for an unhookable interactive CLI (`telnet`/`mysql`/`python`/manual)
     pub(super) in_native_canvas: bool,
     /// Deferred NativeCanvas activation waiting for confirmation that the CLI actually started/connected
@@ -1058,6 +1061,7 @@ mod core_state_tests {
                 last_d_seq: 0,
             }],
             pending_nest_nonce: None,
+            pending_nest_replace: false,
             in_native_canvas: false,
             pending_native_canvas: None,
             active_cmd: ActiveCommandState::default(),
