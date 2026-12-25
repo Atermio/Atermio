@@ -805,7 +805,7 @@ fn repl_prompt_shapes_continuation_and_strict_shell_detection() {
 fn launcher_rewrites_and_deferred_hook_classification() {
     let nonce = "cafebabe";
     let hooked = |cmd: &str, kind: ShellKind| match classify_and_rewrite_command(cmd, kind, nonce, 120, 36) {
-        LauncherPlan::HookedNested { rewritten, .. } => Some(rewritten),
+        LauncherPlan::HookedNested { rewritten, .. } | LauncherPlan::HookedReplace { rewritten, .. } => Some(rewritten),
         LauncherPlan::Normal => None,
     };
     let r = hooked("docker compose exec web bash", ShellKind::Bash).expect("compose exec");
@@ -1814,6 +1814,7 @@ fn make_test_runtime(kind: ShellKind, native_osc133: bool) -> SessionRuntime {
             last_d_seq: 0,
         }],
         pending_nest_nonce: None,
+        pending_nest_replace: false,
         in_native_canvas: false,
         pending_native_canvas: None,
         active_cmd: ActiveCommandState::default(),
@@ -2500,4 +2501,172 @@ fn alt_screen_self_heal_ignores_command_start_and_recovers_chunk_split_command_e
         parse_protocol_frame(&rt.raw_marker_tail[off..], nonce),
         Some(ProtocolFrame::CommandEnd { seq: Some(5), .. })
     ));
+}
+
+#[test]
+fn exec_shell_in_place_replacement_and_zsh_histfile_repair() {
+    use base64::Engine;
+
+    let nonce = "cafebabe";
+
+    // 1. Exact chained macOS NVM + `exec zsh -l` command must rewrite ONLY the trailing `exec zsh -l`
+    //    into `LauncherPlan::HookedReplace` while leaving single-quoted `&&` untouched.
+    let nvm_cmd = r#"cp -p ~/.zshrc ~/.zshrc.bak_$(date +%Y%m%d%H%M%S) 2>/dev/null; printf '\nexport NVM_DIR="$HOME/.nvm"\n[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"\n[ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"\n' >> ~/.zshrc && tail -4 ~/.zshrc && exec zsh -l"#;
+    match classify_and_rewrite_command(nvm_cmd, ShellKind::Zsh, nonce, 120, 36) {
+        LauncherPlan::HookedReplace {
+            rewritten,
+            inner_nonce,
+        } => {
+            assert_eq!(inner_nonce, nonce);
+            let expected_prefix = r#"cp -p ~/.zshrc ~/.zshrc.bak_$(date +%Y%m%d%H%M%S) 2>/dev/null; printf '\nexport NVM_DIR="$HOME/.nvm"\n[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"\n[ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"\n' >> ~/.zshrc && tail -4 ~/.zshrc && exec sh -c ""#;
+            assert!(
+                rewritten.starts_with(expected_prefix),
+                "unexpected rewritten prefix: {}",
+                rewritten
+            );
+            assert!(rewritten.contains("ZDOTDIR=/tmp/.ait_z_cafebabe exec zsh -l -i"));
+            assert!(rewritten.contains("/tmp/.ait_z_cafebabe/.zprofile"));
+            assert!(rewritten.ends_with('"'));
+        }
+        other => panic!("expected HookedReplace for chained exec zsh -l, got {:?}", other),
+    }
+
+    // 2. Zsh loader base64 payload must repair poisoned temp HISTFILE & SHELL_SESSION_DIR
+    let zsh_login_loader = build_nested_zsh_loader_cmd_opts(nonce, 120, 36, None, true);
+    assert!(!zsh_login_loader.contains('$'));
+    assert!(!zsh_login_loader.contains('"'));
+    assert!(
+        zsh_login_loader.len() < 3900,
+        "zsh login loader too long: {}",
+        zsh_login_loader.len()
+    );
+    let b64_token = zsh_login_loader
+        .split("printf %s ")
+        .nth(1)
+        .and_then(|s| s.split([' ', '|']).next())
+        .expect("b64 payload");
+    let decoded = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(b64_token)
+            .expect("valid base64"),
+    )
+    .expect("utf8");
+    assert!(
+        decoded.contains(".ait_local_z_") && decoded.contains("HISTFILE=\"$HOME/.zsh_history\""),
+        "decoded zshrc must repair poisoned HISTFILE: {}",
+        decoded
+    );
+    assert!(
+        decoded.contains("SHELL_SESSION_DIR"),
+        "decoded zshrc must sanitize poisoned SHELL_SESSION_DIR"
+    );
+
+    // 3. Standalone and variant `exec` forms: `exec -l zsh`, custom path, `exec bash -l`, `exec $SHELL -l`
+    for cmd in [
+        "exec zsh",
+        "exec zsh -l",
+        "exec -l zsh",
+        "exec /opt/homebrew/bin/zsh -l",
+        "exec bash -l",
+        "exec bash",
+        "exec sh -l",
+        "exec $SHELL -l",
+        "exec \"$SHELL\" -l",
+        "FOO=1 exec zsh -l",
+        "echo ready; exec $SHELL -l",
+        "false || exec bash -l",
+    ] {
+        match classify_and_rewrite_command(cmd, ShellKind::Zsh, nonce, 120, 36) {
+            LauncherPlan::HookedReplace { rewritten, .. } => {
+                assert!(
+                    rewritten.contains("exec sh -c \"") || rewritten.contains("exec sh -c '"),
+                    "cmd={} -> {}",
+                    cmd,
+                    rewritten
+                );
+                if cmd.contains("/opt/homebrew/bin/zsh") {
+                    assert!(rewritten.contains("exec /opt/homebrew/bin/zsh -l -i"));
+                }
+            }
+            other => panic!("expected HookedReplace for {:?}, got {:?}", cmd, other),
+        }
+    }
+
+    // Universal `$SHELL` loader must be zero-`'` (safe inside `exec sh -c '...'`) and stay under Linux N_TTY_BUF_SIZE
+    let env_loader = build_exec_env_shell_loader_cmd(nonce, 120, 36, true);
+    assert!(!env_loader.contains('\''));
+    assert!(
+        env_loader.len() < 3900,
+        "env shell loader too long: {}",
+        env_loader.len()
+    );
+
+    // 4. Negative guards: quoted strings, `-c`, scripts, pipes, redirections, non-shell exec must remain Normal
+    for cmd in [
+        "echo \"foo && exec zsh -l\"",
+        "echo 'exec bash -l'",
+        "exec zsh -c \"echo hi\"",
+        "exec zsh ./script.sh",
+        "exec 3>&1",
+        "exec >/tmp/out.log",
+        "cat file | exec zsh -l",
+        "exec /usr/bin/python3",
+        "exec zsh -l &",
+        "(cd /tmp && exec zsh -l)",
+        "if true; then exec zsh -l; fi",
+    ] {
+        assert_eq!(
+            classify_and_rewrite_command(cmd, ShellKind::Zsh, nonce, 120, 36),
+            LauncherPlan::Normal,
+            "must NOT rewrite {:?}",
+            cmd
+        );
+    }
+}
+
+#[test]
+fn strict_posix_prompt_rejects_percentages_and_detects_same_shell_hook_loss() {
+    // Real macOS / Linux POSIX prompts must pass
+    for p in [
+        "aestro@AestrodeiMac ~ % ",
+        "aestro@AestrodeiMac ~/Projects %",
+        "(base) aestro@AestrodeiMac ~ % ",
+        "zsh-5.9% ",
+        "root@server-01:/etc# ",
+        "[dev@prod-web ~]$ ",
+    ] {
+        assert!(looks_like_strict_posix_prompt(p), "should accept {:?}", p);
+    }
+
+    // Percentage progress bars & prose sentences must NEVER trigger POSIX prompt recovery
+    for p in [
+        "Downloading package@1.2.3 50%",
+        "user@10.0.0.1:/tmp/archive.tar.gz   100%",
+        "Cloning user@github.com:org/repo... 45%",
+        "Sending notification email to alice@example.com $",
+        "https://user@example.com/path %",
+    ] {
+        assert!(!looks_like_strict_posix_prompt(p), "should reject {:?}", p);
+    }
+
+    // Same-shell identity & shell-reload heuristics for defense-in-depth anti-hang recovery
+    assert!(prompt_matches_current_shell(
+        "aestro@AestrodeiMac ~ % ",
+        "aestro",
+        "AestrodeiMac.local",
+        "aestro@AestrodeiMac ~/work %"
+    ));
+    assert!(!prompt_matches_current_shell(
+        "ops@prod-db-01:~$ ",
+        "aestro",
+        "AestrodeiMac.local",
+        "aestro@AestrodeiMac ~ %"
+    ));
+
+    assert!(command_may_reload_or_replace_shell("source ~/.zshrc"));
+    assert!(command_may_reload_or_replace_shell(". ~/.bashrc"));
+    assert!(command_may_reload_or_replace_shell("PROMPT_COMMAND=''"));
+    assert!(command_may_reload_or_replace_shell("if true; then exec zsh -l; fi"));
+    assert!(!command_may_reload_or_replace_shell("cat ~/.zshrc"));
+    assert!(!command_may_reload_or_replace_shell("docker exec -it web ls"));
 }

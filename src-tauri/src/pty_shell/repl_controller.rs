@@ -370,7 +370,11 @@ impl UnifiedPtyManager {
     /// verified interactive shell and arms the nested-frame READY handshake.
     /// Sends the bootstrap in <=540-byte chunks so shells with small line buffers (e.g. BusyBox `ash`)
     /// never truncate the command mid-quote.
-    pub(super) fn inject_runtime_hook(sess: &Arc<UnifiedPtySession>, existing_nonce: Option<String>) {
+    pub(super) fn inject_runtime_hook(
+        sess: &Arc<UnifiedPtySession>,
+        existing_nonce: Option<String>,
+        replace_current: bool,
+    ) {
         let (nonce, cols, rows) = {
             let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if !rt.alive || rt.active_cmd.phase != ActiveCmdPhase::Running {
@@ -379,6 +383,7 @@ impl UnifiedPtyManager {
             let nonce = existing_nonce
                 .unwrap_or_else(|| format!("{:x}", uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF));
             rt.pending_nest_nonce = Some(nonce.clone());
+            rt.pending_nest_replace = replace_current;
             rt.active_cmd.hook_injected_at_abs = Some(rt.vt.abs_cursor_row());
             rt.active_cmd.hook_injected_at = Some(Instant::now());
             rt.active_cmd.runtime_hook_attempted = true;
@@ -459,7 +464,7 @@ impl UnifiedPtyManager {
                 return;
             }
             match verdict {
-                Some(true) => Self::inject_runtime_hook(&sess, None),
+                Some(true) => Self::inject_runtime_hook(&sess, None, false),
                 Some(false) => {}
                 None => {
                     let _ = sess.app.emit(
