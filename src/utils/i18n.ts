@@ -11,16 +11,68 @@ export const translations = {
   'en-US': enUS,
 };
 
+export function detectSystemLanguage(locales?: readonly string[] | string | null): Language {
+  const candidates: string[] = [];
+  if (typeof locales === 'string') {
+    if (locales.trim()) candidates.push(locales.trim());
+  } else if (Array.isArray(locales)) {
+    for (const item of locales) {
+      if (typeof item === 'string' && item.trim()) {
+        candidates.push(item.trim());
+      }
+    }
+  } else {
+    if (typeof navigator !== 'undefined') {
+      if (Array.isArray(navigator.languages)) {
+        for (const item of navigator.languages) {
+          if (typeof item === 'string' && item.trim()) {
+            candidates.push(item.trim());
+          }
+        }
+      }
+      if (typeof navigator.language === 'string' && navigator.language.trim()) {
+        candidates.push(navigator.language.trim());
+      }
+    }
+    if (candidates.length === 0 && typeof Intl !== 'undefined') {
+      try {
+        const resolved = Intl.DateTimeFormat().resolvedOptions().locale;
+        if (typeof resolved === 'string' && resolved.trim()) {
+          candidates.push(resolved.trim());
+        }
+      } catch {
+        // Ignore Intl resolution errors in restricted environments
+      }
+    }
+  }
+
+  const primary = (candidates[0] || '').toLowerCase();
+  return primary === 'zh' || primary.startsWith('zh-') || primary.startsWith('zh_')
+    ? 'zh-CN'
+    : 'en-US';
+}
+
+function syncDocumentLang(lang: Language) {
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = lang;
+  }
+}
+
 let currentLanguage: Language = (() => {
+  let resolved: Language | null = null;
   try {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem('atermio_language');
-      if (saved === 'zh-CN' || saved === 'en-US') return saved;
+      if (saved === 'zh-CN' || saved === 'en-US') {
+        resolved = saved;
+      }
     }
   } catch (nonFatalErr) {
     reportNonFatalError('i18n', nonFatalErr);
   }
-  return 'zh-CN';
+  const initial = resolved ?? detectSystemLanguage();
+  syncDocumentLang(initial);
+  return initial;
 })();
 const listeners = new Set<(lang: Language) => void>();
 
@@ -30,6 +82,7 @@ export function getLanguage(): Language {
 
 export function setLanguage(lang: Language) {
   currentLanguage = lang;
+  syncDocumentLang(lang);
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('atermio_language', lang);

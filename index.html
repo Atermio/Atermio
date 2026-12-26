@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" style="background-color: #090d16;">
+<html lang="en" style="background-color: #090d16;">
   <head>
     <meta charset="UTF-8" />
     <meta name="color-scheme" content="dark" />
@@ -119,12 +119,24 @@
       </div>
       <div class="splash-title">Atermio</div>
       <div class="splash-subtitle">
-        <span>正在初始化终端工作区...</span>
+        <span id="splash-subtitle-text">Initializing terminal workspace...</span>
       </div>
       <div class="splash-bar-bg">
         <div class="splash-bar-fill"></div>
       </div>
     </div>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('atermio_language');
+          var sys = ((navigator.languages && navigator.languages[0]) || navigator.language || '').toLowerCase();
+          var isZh = saved === 'zh-CN' || (saved !== 'en-US' && (sys === 'zh' || sys.indexOf('zh-') === 0 || sys.indexOf('zh_') === 0));
+          document.documentElement.lang = isZh ? 'zh-CN' : 'en-US';
+          var el = document.getElementById('splash-subtitle-text');
+          if (el) el.textContent = isZh ? '正在初始化终端工作区...' : 'Initializing terminal workspace...';
+        } catch (e) {}
+      })();
+    </script>
     <div id="root" style="background-color: #090d16;"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
