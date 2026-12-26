@@ -3,7 +3,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { getErrorMessage } from './errorHandling';
 
-export const CURRENT_APP_VERSION = '0.1.3';
+export const CURRENT_APP_VERSION = '0.1.4';
 export const DEFAULT_UPDATE_SERVER_URL =
   'https://api.github.com/repos/Atermio/Atermio/releases/latest';
 export const GITEE_UPDATE_URL_TEMPLATE =

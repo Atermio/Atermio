@@ -1089,8 +1089,87 @@ fn default_close_to_tray() -> bool {
     true
 }
 
+fn is_chinese_locale_tag(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first = trimmed.split(':').next().unwrap_or("");
+    let base = first.split(['.', '@']).next().unwrap_or("");
+    base == "zh" || base.starts_with("zh-") || base.starts_with("zh_")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_apple_languages_first(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim().trim_end_matches(',').trim();
+        if trimmed.is_empty() || trimmed == "(" || trimmed == ")" {
+            continue;
+        }
+        let cleaned = trimmed.trim_matches(|c| c == '"' || c == '\'').trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
 fn default_tray_language() -> String {
-    "zh-CN".to_string()
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // Win32 primary language ID: LANG_CHINESE == 0x0004
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        if (lang_id & 0x03FF) == 0x0004 {
+            return "zh-CN".to_string();
+        }
+        return "en-US".to_string();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("c")
+                    && !trimmed.eq_ignore_ascii_case("posix")
+                    && !trimmed.to_ascii_lowercase().starts_with("c.")
+                {
+                    return if is_chinese_locale_tag(trimmed) {
+                        "zh-CN".to_string()
+                    } else {
+                        "en-US".to_string()
+                    };
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+                .args(["read", "-g", "AppleLanguages"])
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(first) = parse_macos_apple_languages_first(&stdout) {
+                        return if is_chinese_locale_tag(&first) {
+                            "zh-CN".to_string()
+                        } else {
+                            "en-US".to_string()
+                        };
+                    }
+                }
+            }
+        }
+        "en-US".to_string()
+    }
 }
 
 impl Default for SavedWindowState {
@@ -1110,9 +1189,9 @@ impl Default for SavedWindowState {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn build_tray_menu(app: &tauri::AppHandle, language: &str) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{MenuBuilder, MenuItemBuilder};
-    let is_en = language.trim().to_lowercase().starts_with("en");
-    let show_label = if is_en { "Show Atermio" } else { "显示主窗口" };
-    let quit_label = if is_en { "Quit Atermio" } else { "退出 Atermio" };
+    let is_zh = is_chinese_locale_tag(language);
+    let show_label = if is_zh { "显示主窗口" } else { "Show Atermio" };
+    let quit_label = if is_zh { "退出 Atermio" } else { "Quit Atermio" };
     let show_item = MenuItemBuilder::with_id("tray_show", show_label).build(app)?;
     let quit_item = MenuItemBuilder::with_id("tray_quit", quit_label).build(app)?;
     MenuBuilder::new(app)
@@ -3161,7 +3240,25 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_work_area_fit;
+    use super::{compute_work_area_fit, is_chinese_locale_tag, parse_macos_apple_languages_first};
+
+    #[test]
+    fn test_locale_tag_detection_defaults_non_chinese_to_english() {
+        for tag in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-TW", "zh-HK", "zh-Hans-CN", "zh_CN:en_US"] {
+            assert!(is_chinese_locale_tag(tag), "expected Chinese for {}", tag);
+        }
+        for tag in ["", "en", "en-US", "en_US.UTF-8", "ja_JP.UTF-8", "de-DE", "fr-FR", "C.UTF-8", "en_US:zh_CN"] {
+            assert!(!is_chinese_locale_tag(tag), "expected non-Chinese for {}", tag);
+        }
+        assert_eq!(
+            parse_macos_apple_languages_first("(\n    \"zh-Hans-CN\",\n    \"en-US\"\n)\n").as_deref(),
+            Some("zh-Hans-CN")
+        );
+        assert_eq!(
+            parse_macos_apple_languages_first("(\n    \"ja-JP\",\n    \"zh-Hans-CN\"\n)\n").as_deref(),
+            Some("ja-JP")
+        );
+    }
 
     #[test]
     fn test_compute_work_area_fit_clamps_high_dpi_1080p_above_taskbar() {
