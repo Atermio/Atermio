@@ -1117,6 +1117,40 @@ fn parse_macos_apple_languages_first(output: &str) -> Option<String> {
     None
 }
 
+fn resolve_startup_window_theme(
+    saved_theme_id: Option<&str>,
+    os_lang: &str,
+) -> (Option<tauri::Theme>, Option<tauri::window::Color>) {
+    if let Some(raw) = saved_theme_id {
+        let val = raw.trim().to_ascii_lowercase();
+        if !val.is_empty() {
+            return match val.as_str() {
+                "system" => (None, None),
+                "light" | "github-light" | "solarized-light" => (
+                    Some(tauri::Theme::Light),
+                    Some(tauri::window::Color(255, 255, 255, 255)),
+                ),
+                "dark" | "one-dark" | "tokyo-night" | "dracula" | "monokai" | "nord" => (
+                    Some(tauri::Theme::Dark),
+                    Some(tauri::window::Color(24, 24, 27, 255)),
+                ),
+                _ => (
+                    Some(tauri::Theme::Dark),
+                    Some(tauri::window::Color(9, 13, 22, 255)),
+                ),
+            };
+        }
+    }
+    if is_chinese_locale_tag(os_lang) {
+        (
+            Some(tauri::Theme::Dark),
+            Some(tauri::window::Color(9, 13, 22, 255)),
+        )
+    } else {
+        (None, None)
+    }
+}
+
 fn default_tray_language() -> String {
     #[cfg(target_os = "windows")]
     {
@@ -2704,6 +2738,29 @@ pub fn run() {
                     bastion_state.handle_incoming_argv(app.handle(), &startup_args, true);
                 }
 
+                // Apply initial native titlebar theme & backing color BEFORE the window is ever
+                // shown (`on_page_load`) so dark themes never flash a white Win32 titlebar on launch.
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let saved_theme_id = storage_prefs::load_portable_preferences_file(app.handle().clone())
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .and_then(|v| {
+                            v.get("themeId")
+                                .and_then(|t| t.as_str())
+                                .map(|s| s.to_string())
+                        });
+                    let os_lang = default_tray_language();
+                    let (init_theme, init_bg) =
+                        resolve_startup_window_theme(saved_theme_id.as_deref(), &os_lang);
+                    if init_theme.is_some() {
+                        let _ = main_win.set_theme(init_theme);
+                    }
+                    if let Some(bg) = init_bg {
+                        let _ = main_win.set_background_color(Some(bg));
+                    }
+                }
+
                 // Restore persisted main window size, position, and close-to-tray preference
                 let (saved_state, has_file) = WindowBehaviorState::load_from_disk(app.handle());
                 let wb_state = WindowBehaviorState {
@@ -3240,7 +3297,35 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_work_area_fit, is_chinese_locale_tag, parse_macos_apple_languages_first};
+    use super::{
+        compute_work_area_fit, is_chinese_locale_tag, parse_macos_apple_languages_first,
+        resolve_startup_window_theme,
+    };
+
+    #[test]
+    fn test_resolve_startup_window_theme_prevents_titlebar_flash() {
+        // Fresh install: Chinese OS defaults to dark Midnight Navy; non-Chinese follows OS (None)
+        assert_eq!(
+            resolve_startup_window_theme(None, "zh-CN"),
+            (Some(tauri::Theme::Dark), Some(tauri::window::Color(9, 13, 22, 255)))
+        );
+        assert_eq!(resolve_startup_window_theme(None, "en-US"), (None, None));
+
+        // Explicit user preferences override OS default
+        assert_eq!(resolve_startup_window_theme(Some("system"), "zh-CN"), (None, None));
+        assert_eq!(
+            resolve_startup_window_theme(Some("light"), "zh-CN"),
+            (Some(tauri::Theme::Light), Some(tauri::window::Color(255, 255, 255, 255)))
+        );
+        assert_eq!(
+            resolve_startup_window_theme(Some("dark"), "en-US"),
+            (Some(tauri::Theme::Dark), Some(tauri::window::Color(24, 24, 27, 255)))
+        );
+        assert_eq!(
+            resolve_startup_window_theme(Some("default"), "en-US"),
+            (Some(tauri::Theme::Dark), Some(tauri::window::Color(9, 13, 22, 255)))
+        );
+    }
 
     #[test]
     fn test_locale_tag_detection_defaults_non_chinese_to_english() {

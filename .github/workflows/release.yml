@@ -60,7 +60,7 @@ jobs:
           sudo apt-get install -y \
             build-essential curl wget file pkg-config \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
-            patchelf libudev-dev libsecret-1-dev libssl-dev libxdo-dev rpm
+            patchelf libudev-dev libsecret-1-dev libssl-dev libxdo-dev rpm zsync
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -78,12 +78,66 @@ jobs:
       - name: Build Tauri Linux bundles (.deb / .rpm / .AppImage)
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          UPDATE_INFORMATION: 'gh-releases-zsync|Atermio|Atermio|latest|Atermio_*_amd64.AppImage.zsync'
         run: pnpm tauri build
+
+      - name: Embed AppImage update information and generate .zsync
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          UPDATE_INFORMATION: 'gh-releases-zsync|Atermio|Atermio|latest|Atermio_*_amd64.AppImage.zsync'
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="$(pwd)/src-tauri/target/release/bundle/appimage"
+          APPIMAGE="$(find "$BUNDLE_DIR" -maxdepth 1 -type f -name '*.AppImage' | head -n 1)"
+          if [ -z "$APPIMAGE" ]; then
+            echo "ERROR: No .AppImage found in $BUNDLE_DIR"
+            exit 1
+          fi
+          APPIMAGE_BASE="$(basename "$APPIMAGE")"
+          ZSYNC_FILE="${APPIMAGE}.zsync"
+
+          HAS_UPD_INFO=0
+          if readelf -p .upd_info "$APPIMAGE" 2>/dev/null | grep -Fq "$UPDATE_INFORMATION"; then
+            HAS_UPD_INFO=1
+          fi
+
+          if [ "$HAS_UPD_INFO" -ne 1 ] || [ ! -s "$ZSYNC_FILE" ]; then
+            echo "Repacking $APPIMAGE_BASE with appimagetool -u to embed update info and generate .zsync..."
+            TOOL_BIN="$(mktemp -d)/appimagetool-x86_64.AppImage"
+            curl -fSL -o "$TOOL_BIN" \
+              "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+            chmod +x "$TOOL_BIN"
+
+            APPDIR="$(find "$BUNDLE_DIR" -maxdepth 1 -type d -name '*.AppDir' | head -n 1 || true)"
+            TEMP_EXTRACT=""
+            if [ -z "$APPDIR" ]; then
+              TEMP_EXTRACT="$(mktemp -d)"
+              (cd "$TEMP_EXTRACT" && "$APPIMAGE" --appimage-extract >/dev/null)
+              APPDIR="$TEMP_EXTRACT/squashfs-root"
+            fi
+
+            (
+              cd "$BUNDLE_DIR"
+              ARCH=x86_64 "$TOOL_BIN" -u "$UPDATE_INFORMATION" "$APPDIR" "$APPIMAGE_BASE"
+            )
+
+            if [ -n "$TEMP_EXTRACT" ]; then
+              rm -rf "$TEMP_EXTRACT"
+            fi
+            rm -rf "$(dirname "$TOOL_BIN")"
+          fi
+
+          echo "Verifying embedded .upd_info section and companion .zsync file..."
+          readelf -p .upd_info "$APPIMAGE"
+          readelf -p .upd_info "$APPIMAGE" | grep -Fq "$UPDATE_INFORMATION"
+          test -s "$ZSYNC_FILE"
+          head -n 6 "$ZSYNC_FILE"
+          grep -Fq "Filename: $APPIMAGE_BASE" "$ZSYNC_FILE"
 
       - name: Collect Linux artifacts
         run: |
           mkdir -p release-artifacts
-          find src-tauri/target/release/bundle -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec cp -v {} release-artifacts/ \;
+          find src-tauri/target/release/bundle -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.AppImage.zsync' \) -exec cp -v {} release-artifacts/ \;
           ls -lh release-artifacts/
 
       - name: Upload Linux test artifacts

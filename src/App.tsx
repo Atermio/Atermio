@@ -136,7 +136,7 @@ import {
   decryptSecret,
 } from './utils/sessionStorage';
 import { useI18n } from './utils/i18n';
-import { isIndustrialTheme, useTheme } from './utils/theme';
+import { isIndustrialTheme, syncCurrentWindowTheme, useTheme } from './utils/theme';
 import {
   setPinnedBarCollapsed,
   unpinSnippet,
@@ -154,8 +154,8 @@ import { formatLocalizedSessionName, getDefaultLocalSessionName } from './utils/
 import './App.css';
 
 export function App() {
-  const { lang, setLanguage, t } = useI18n();
-  const { theme, setTheme, allThemes } = useTheme();
+  const { lang, langPreference, setLanguage, t } = useI18n();
+  const { theme, themePreference, setTheme, allThemes } = useTheme();
   const industrial = isIndustrialTheme(theme);
 
   // Persistent groups and saved sessions state
@@ -282,8 +282,9 @@ export function App() {
 
   // Hydrate & continuously mirror sessions.json, preferences.json, and ai_config.json
   useStorageMirrors({
-    themeId: theme.id,
+    themeId: themePreference,
     lang,
+    langPreference,
     onSessionsReloaded: () => {
       setGroups(getSavedGroups());
       setSavedSessions(getSavedSessions());
@@ -450,8 +451,12 @@ export function App() {
   // Splash transition: show splash on ready, smoothly fade out
   useEffect(() => {
     invoke('log_debug', { msg: '[FRONTEND STARTUP] App component mounted successfully!' }).catch(ignoreNonFatal('App'));
-    // Ensure main window visibility
-    invoke('show_main_window').catch(ignoreNonFatal('App'));
+    // Sync native OS titlebar theme before showing main window, then re-sync once visible so Windows DWM repaints cleanly
+    void syncCurrentWindowTheme()
+      .finally(() => invoke('show_main_window').catch(ignoreNonFatal('App')))
+      .finally(() => {
+        void syncCurrentWindowTheme();
+      });
 
     const timer = setTimeout(() => {
       const splash = document.getElementById('splash-screen');
@@ -2500,8 +2505,26 @@ export function App() {
                 <div className="px-3 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
                   {t('menu_theme_select')}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTheme('system');
+                    setOpenMenu(null);
+                  }}
+                  className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
+                    themePreference === 'system'
+                      ? 'bg-indigo-500/12 text-indigo-100 font-medium'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 truncate">
+                    <Monitor className="w-3 h-3 text-indigo-400 flex-shrink-0" />
+                    <span className="truncate">{t('settings_follow_system')}</span>
+                  </div>
+                  {themePreference === 'system' && <Check className="w-3 h-3 text-indigo-400 flex-shrink-0" />}
+                </button>
                 {allThemes.map((thm) => {
-                  const isCurrent = theme.id === thm.id;
+                  const isCurrent = themePreference === thm.id;
                   return (
                     <button
                       type="button"
@@ -2534,18 +2557,56 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    setLanguage(lang === 'zh-CN' ? 'en-US' : 'zh-CN');
+                    setLanguage('system');
                     setOpenMenu(null);
                   }}
-                  className="w-full px-3 py-1.5 flex items-center justify-between text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                  className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
+                    langPreference === 'system'
+                      ? 'bg-indigo-500/12 text-indigo-100 font-medium'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 truncate">
+                    <Monitor className="w-3 h-3 text-sky-400 flex-shrink-0" />
+                    <span className="truncate">{t('settings_follow_system')}</span>
+                  </div>
+                  {langPreference === 'system' && <Check className="w-3 h-3 text-indigo-400 flex-shrink-0" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLanguage('zh-CN');
+                    setOpenMenu(null);
+                  }}
+                  className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
+                    langPreference === 'zh-CN'
+                      ? 'bg-indigo-500/12 text-indigo-100 font-medium'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }`}
                 >
                   <div className="flex items-center gap-2">
                     <Globe className="w-3.5 h-3.5 text-sky-400" />
-                    <span>{t('lang_switch_label')}</span>
+                    <span>简体中文</span>
                   </div>
-                  <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400 font-mono">
-                    {lang === 'zh-CN' ? 'zh-CN' : 'en-US'}
-                  </span>
+                  {langPreference === 'zh-CN' && <Check className="w-3 h-3 text-indigo-400 flex-shrink-0" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLanguage('en-US');
+                    setOpenMenu(null);
+                  }}
+                  className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
+                    langPreference === 'en-US'
+                      ? 'bg-indigo-500/12 text-indigo-100 font-medium'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <Globe className="w-3.5 h-3.5 text-sky-400" />
+                    <span>English</span>
+                  </div>
+                  {langPreference === 'en-US' && <Check className="w-3 h-3 text-indigo-400 flex-shrink-0" />}
                 </button>
               </div>
             )}

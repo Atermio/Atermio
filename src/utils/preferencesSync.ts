@@ -1,8 +1,8 @@
 import { AiConfig } from '../types';
 import { AiProviderProfile, getSavedProviderProfiles, saveAllProviderProfiles } from './aiProviders';
 import { decryptSecret, encryptSecret } from './sessionStorage';
-import { setLanguage, type Language } from './i18n';
-import { normalizeThemeId, setTheme, type ThemeId } from './theme';
+import { setLanguage, type LanguagePreference } from './i18n';
+import { normalizeThemeId, setTheme, type ThemePreference } from './theme';
 import { STRUCTURED_CARD_PREFS_EVENT, STRUCTURED_CARD_PREFS_KEY } from './structuredOutput';
 import { TERMINAL_PREFS_UPDATED_EVENT } from './terminalProgressBar';
 import { UI_TIMINGS } from './timings';
@@ -177,7 +177,11 @@ export function collectPortablePreferences(): PortablePreferences {
   const rawTheme = readRawString('atermio_theme');
   const prefs: PortablePreferences = {
     version: 1,
-    themeId: rawTheme ? normalizeThemeId(rawTheme) : undefined,
+    themeId: rawTheme
+      ? rawTheme.trim().toLowerCase() === 'system'
+        ? 'system'
+        : normalizeThemeId(rawTheme)
+      : undefined,
     language: readRawString('atermio_language'),
     sshHostKeyPolicy: getSshHostKeyPolicy(),
     rightClickAction,
@@ -239,7 +243,10 @@ export function mergePortablePreferences(
     ...(local || {}),
   };
   if (typeof merged.themeId === 'string' && merged.themeId.trim()) {
-    merged.themeId = normalizeThemeId(merged.themeId);
+    merged.themeId =
+      merged.themeId.trim().toLowerCase() === 'system'
+        ? 'system'
+        : normalizeThemeId(merged.themeId);
   }
 
   if (isPlainObject(remote?.structuredCardPrefs) || isPlainObject(local?.structuredCardPrefs)) {
@@ -311,10 +318,14 @@ export function applyPortablePreferences(
   };
 
   if (typeof prefs.themeId === 'string' && prefs.themeId.trim()) {
-    setTheme(normalizeThemeId(prefs.themeId) as ThemeId);
+    const targetTheme: ThemePreference =
+      prefs.themeId.trim().toLowerCase() === 'system'
+        ? 'system'
+        : normalizeThemeId(prefs.themeId);
+    setTheme(targetTheme);
   }
-  if (prefs.language === 'zh-CN' || prefs.language === 'en-US') {
-    setLanguage(prefs.language as Language);
+  if (prefs.language === 'zh-CN' || prefs.language === 'en-US' || prefs.language === 'system') {
+    setLanguage(prefs.language as LanguagePreference);
   }
   if (prefs.sshHostKeyPolicy !== undefined) {
     const normalized = normalizeSshHostKeyPolicy(prefs.sshHostKeyPolicy);

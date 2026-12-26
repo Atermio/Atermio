@@ -22,6 +22,7 @@ import { TERMINAL_PREFS_UPDATED_EVENT } from '../utils/terminalProgressBar';
 interface UseStorageMirrorsOptions {
   themeId: string;
   lang: string;
+  langPreference?: string;
   onSessionsReloaded: () => void;
   onAiConfigReloaded?: () => void;
 }
@@ -34,6 +35,7 @@ interface UseStorageMirrorsOptions {
 export function useStorageMirrors({
   themeId,
   lang,
+  langPreference,
   onSessionsReloaded,
   onAiConfigReloaded,
 }: UseStorageMirrorsOptions): void {
@@ -111,5 +113,5 @@ export function useStorageMirrors({
   useEffect(() => {
     if (!prefsMirrorReadyRef.current) return;
     schedulePreferencesMirrorSync();
-  }, [themeId, lang]);
+  }, [themeId, lang, langPreference]);
 }
