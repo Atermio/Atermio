@@ -1,17 +1,36 @@
 <!doctype html>
-<html lang="en" style="background-color: #090d16;">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#090d16" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#090d16" media="(prefers-color-scheme: dark)" />
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
     <link rel="icon" type="image/png" href="/icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Atermio</title>
     <style>
+      :root {
+        --splash-bg: #ffffff;
+        --splash-fg: #1f2328;
+        --splash-sub: #57606a;
+        --splash-bar-bg: rgba(208, 215, 222, 0.85);
+      }
+      html.splash-dark {
+        --splash-bg: #090d16;
+        --splash-fg: #f8fafc;
+        --splash-sub: #94a3b8;
+        --splash-bar-bg: rgba(30, 41, 59, 0.8);
+      }
+      html.splash-standard-dark {
+        --splash-bg: #18181b;
+        --splash-fg: #e4e4e7;
+        --splash-sub: #a1a1aa;
+        --splash-bar-bg: rgba(39, 39, 42, 0.85);
+      }
       html, body, #root {
-        background-color: #090d16 !important;
-        color: #f8fafc;
+        background-color: var(--app-bg, var(--splash-bg));
+        color: var(--text-color, var(--splash-fg));
         margin: 0;
         padding: 0;
         width: 100%;
@@ -22,7 +41,7 @@
         position: fixed;
         inset: 0;
         z-index: 99999;
-        background-color: #090d16;
+        background-color: var(--app-bg, var(--splash-bg));
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -72,7 +91,7 @@
       }
       .splash-subtitle {
         font-size: 12px;
-        color: #94a3b8;
+        color: var(--splash-sub);
         font-family: "Cascadia Mono", Consolas, monospace;
         margin-bottom: 24px;
         display: flex;
@@ -82,7 +101,7 @@
       .splash-bar-bg {
         width: 180px;
         height: 3px;
-        background: rgba(30, 41, 59, 0.8);
+        background: var(--splash-bar-bg);
         border-radius: 3px;
         overflow: hidden;
         position: relative;
@@ -109,7 +128,48 @@
     </style>
   </head>
 
-  <body style="background-color: #090d16;">
+  <body>
+    <script>
+      (function () {
+        try {
+          var savedTheme = (localStorage.getItem('atermio_theme') || '').trim().toLowerCase();
+          var resolved = '';
+          if (savedTheme === 'light' || savedTheme === 'github-light' || savedTheme === 'solarized-light') {
+            resolved = 'light';
+          } else if (
+            savedTheme === 'dark' ||
+            savedTheme === 'one-dark' ||
+            savedTheme === 'tokyo-night' ||
+            savedTheme === 'dracula' ||
+            savedTheme === 'monokai' ||
+            savedTheme === 'nord'
+          ) {
+            resolved = 'dark';
+          } else if (savedTheme === 'default' || savedTheme === 'cyber') {
+            resolved = 'default';
+          } else if (savedTheme === 'system') {
+            var sysDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+            resolved = sysDark ? 'default' : 'light';
+          } else {
+            var sysLang = ((navigator.languages && navigator.languages[0]) || navigator.language || '').toLowerCase();
+            var isZhEnv = sysLang === 'zh' || sysLang.indexOf('zh-') === 0 || sysLang.indexOf('zh_') === 0;
+            if (isZhEnv) {
+              resolved = 'default';
+            } else {
+              var prefersDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+              resolved = prefersDark ? 'default' : 'light';
+            }
+          }
+          if (resolved === 'dark') {
+            document.documentElement.classList.add('splash-standard-dark');
+          } else if (resolved === 'default') {
+            document.documentElement.classList.add('splash-dark');
+          } else {
+            document.documentElement.classList.add('theme-light-mode');
+          }
+        } catch (e) {}
+      })();
+    </script>
     <div id="splash-screen">
       <div class="splash-logo-wrap">
         <div class="splash-pulse-ring"></div>
@@ -137,7 +197,7 @@
         } catch (e) {}
       })();
     </script>
-    <div id="root" style="background-color: #090d16;"></div>
+    <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowUpCircle, Check, Languages, Palette } from 'lucide-react';
+import { ArrowUpCircle, Check, Languages, Monitor, Palette } from 'lucide-react';
 import { useI18n } from '../../utils/i18n';
 import { useTheme } from '../../utils/theme';
 import {
@@ -12,8 +12,10 @@ import {
 } from '../../utils/updater';
 
 export const SettingsAppearanceTab: React.FC = () => {
-  const { t, lang, setLanguage } = useI18n();
-  const { theme, setTheme, allThemes } = useTheme();
+  const { t, lang, langPreference, setLanguage } = useI18n();
+  const { themePreference, setTheme, allThemes } = useTheme();
+  const lightPreview = allThemes.find((item) => item.id === 'light') || allThemes[0];
+  const darkPreview = allThemes.find((item) => item.id === 'default') || allThemes[0];
 
   return (
     <div className="space-y-4 animate-in fade-in-50 duration-150">
@@ -27,19 +29,38 @@ export const SettingsAppearanceTab: React.FC = () => {
           <p className="text-[11px] text-slate-400">{t('settings_lang_desc')}</p>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <button
             type="button"
-            onClick={() => setLanguage('zh-CN')}
+            onClick={() => setLanguage('system')}
             className={`p-3 rounded-lg border text-left transition-all cursor-pointer ${
-              lang === 'zh-CN'
+              langPreference === 'system'
                 ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
                 : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
             }`}
           >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-200">简体中文 (zh-CN)</span>
-              {lang === 'zh-CN' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5 truncate">
+                <Monitor className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+                <span className="truncate">{t('settings_follow_system')}</span>
+              </span>
+              {langPreference === 'system' && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+            </div>
+            <p className="text-[10px] text-slate-400 mt-1">{t('settings_lang_system_desc')}</p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLanguage('zh-CN')}
+            className={`p-3 rounded-lg border text-left transition-all cursor-pointer ${
+              langPreference === 'zh-CN'
+                ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-xs font-bold text-slate-200 truncate">简体中文 (zh-CN)</span>
+              {langPreference === 'zh-CN' && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
             </div>
             <p className="text-[10px] text-slate-400 mt-1">{t('settings_lang_zh_desc')}</p>
           </button>
@@ -48,14 +69,14 @@ export const SettingsAppearanceTab: React.FC = () => {
             type="button"
             onClick={() => setLanguage('en-US')}
             className={`p-3 rounded-lg border text-left transition-all cursor-pointer ${
-              lang === 'en-US'
+              langPreference === 'en-US'
                 ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
                 : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
             }`}
           >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-200">English (en-US)</span>
-              {lang === 'en-US' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-xs font-bold text-slate-200 truncate">English (en-US)</span>
+              {langPreference === 'en-US' && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
             </div>
             <p className="text-[10px] text-slate-400 mt-1">{t('settings_lang_en_desc')}</p>
           </button>
@@ -72,9 +93,76 @@ export const SettingsAppearanceTab: React.FC = () => {
           <p className="text-[11px] text-slate-400">{t('settings_theme_desc')}</p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {/* Follow System Theme Card */}
+          <button
+            type="button"
+            onClick={() => setTheme('system')}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
+              themePreference === 'system'
+                ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-indigo-500/40 hover:text-slate-200'
+            }`}
+          >
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5 truncate">
+                  <Monitor className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+                  <span className="truncate">{t('settings_follow_system')}</span>
+                </span>
+                {themePreference === 'system' && (
+                  <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+                )}
+              </div>
+              <p className="text-[10px] leading-relaxed text-slate-400 line-clamp-2">
+                {t('settings_theme_system_desc')}
+              </p>
+            </div>
+
+            {/* Split Light / Dark Terminal Preview */}
+            <div
+              aria-hidden="true"
+              className="rounded-lg border border-slate-400/40 overflow-hidden grid grid-cols-2 font-mono text-[10px] leading-tight"
+            >
+              <div
+                className="px-2 py-1.5 space-y-1"
+                style={{
+                  backgroundColor: lightPreview.terminal.background,
+                  color: lightPreview.terminal.foreground,
+                }}
+              >
+                <div className="flex items-center gap-1 truncate">
+                  <span style={{ color: lightPreview.terminal.green }}>ops</span>
+                  <span style={{ color: lightPreview.terminal.foreground }}>$ ls</span>
+                </div>
+                <div className="flex items-center gap-1 pt-0.5">
+                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: lightPreview.terminal.red }} />
+                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: lightPreview.terminal.green }} />
+                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: lightPreview.terminal.blue }} />
+                </div>
+              </div>
+              <div
+                className="px-2 py-1.5 space-y-1 border-l border-slate-400/30"
+                style={{
+                  backgroundColor: darkPreview.terminal.background,
+                  color: darkPreview.terminal.foreground,
+                }}
+              >
+                <div className="flex items-center gap-1 truncate">
+                  <span style={{ color: darkPreview.terminal.green }}>ops</span>
+                  <span style={{ color: darkPreview.terminal.foreground }}>$ ls</span>
+                </div>
+                <div className="flex items-center gap-1 pt-0.5">
+                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: darkPreview.terminal.red }} />
+                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: darkPreview.terminal.green }} />
+                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: darkPreview.terminal.blue }} />
+                </div>
+              </div>
+            </div>
+          </button>
+
           {allThemes.map((thm) => {
-            const isCurrent = theme.id === thm.id;
+            const isCurrent = themePreference === thm.id;
             return (
               <button
                 type="button"

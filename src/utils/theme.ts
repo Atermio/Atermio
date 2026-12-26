@@ -1,7 +1,9 @@
 import { useState, useEffect } from 'react';
 import { reportNonFatalError } from './errorHandling';
+import { detectSystemLanguage, type Language } from './i18n';
 
 export type ThemeId = 'default' | 'dark' | 'light';
+export type ThemePreference = ThemeId | 'system';
 
 export interface ThemeConfig {
   id: ThemeId;
@@ -48,10 +50,10 @@ export interface ThemeConfig {
 export const THEMES: ThemeConfig[] = [
   {
     id: 'default',
-    name: '午夜深蓝（默认）',
-    enName: 'Midnight Navy (Default)',
-    desc: '沉稳深蓝基底与清晰冷色高亮，默认护眼运维体验',
-    enDesc: 'Deep navy foundation with crisp accents for extended ops sessions',
+    name: '午夜深蓝',
+    enName: 'Midnight Navy',
+    desc: '沉稳深蓝基底与清晰冷色高亮，深色系统默认护眼运维体验',
+    enDesc: 'Deep navy foundation with crisp accents for dark-mode ops sessions',
     terminal: {
       background: '#090d16',
       foreground: '#e2e8f0',
@@ -195,35 +197,184 @@ export function normalizeThemeId(raw: string | null | undefined): ThemeId {
   return 'default';
 }
 
-let currentThemeId: ThemeId = (() => {
+/**
+ * Detects the OS color-scheme preference. Defaults to `'light'` unless the
+ * system is explicitly configured for dark mode (`prefers-color-scheme: dark`).
+ */
+export function detectSystemTheme(prefersDark?: boolean): ThemeId {
+  if (typeof prefersDark === 'boolean') {
+    return prefersDark ? 'default' : 'light';
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    try {
+      if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
+        return 'default';
+      }
+    } catch {
+      // Fall back to light mode when matchMedia is unavailable
+    }
+  }
+  return 'light';
+}
+
+function readSavedThemePreference(): ThemePreference | null {
   try {
     if (typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem('atermio_theme');
-      const normalized = normalizeThemeId(raw);
-      if (raw && raw !== normalized) {
-        localStorage.setItem('atermio_theme', normalized);
+      if (raw && raw.trim()) {
+        const trimmed = raw.trim().toLowerCase();
+        if (trimmed === 'system') {
+          return 'system';
+        }
+        const normalized = normalizeThemeId(raw);
+        if (raw !== normalized) {
+          localStorage.setItem('atermio_theme', normalized);
+        }
+        return normalized;
       }
-      return normalized;
     }
   } catch (nonFatalErr) {
     reportNonFatalError('theme', nonFatalErr);
   }
-  return 'default';
-})();
-const listeners = new Set<(theme: ThemeConfig) => void>();
+  return null;
+}
+
+/**
+ * Resolves the active theme preference (`'system'` or a pinned `ThemeId`).
+ * When no preference is persisted yet:
+ * - Chinese OS defaults to `'default'` (Midnight Navy).
+ * - Non-Chinese OS defaults to `'system'` (follows OS light/dark mode).
+ */
+export function resolveInitialThemePreference(systemLang?: Language): ThemePreference {
+  const saved = readSavedThemePreference();
+  if (saved) return saved;
+  const effectiveSysLang = systemLang ?? detectSystemLanguage();
+  return effectiveSysLang === 'zh-CN' ? 'default' : 'system';
+}
+
+/**
+ * Resolves the initial concrete theme on startup:
+ * 1. Explicit user choice persisted in `atermio_theme` always wins (`'system'` follows OS light/dark).
+ * 2. In Chinese OS environments (`zh-CN`), defaults to `'default'` (Midnight Navy).
+ * 3. In all other OS environments, follows the OS light/dark preference (light by default,
+ *    dark when the system is configured for dark mode).
+ */
+export function resolveInitialThemeId(prefersDark?: boolean, systemLang?: Language): ThemeId {
+  const pref = resolveInitialThemePreference(systemLang);
+  if (pref === 'system') {
+    return detectSystemTheme(prefersDark);
+  }
+  return pref;
+}
+
+let currentThemePreference: ThemePreference = resolveInitialThemePreference();
+let currentThemeId: ThemeId =
+  currentThemePreference === 'system' ? detectSystemTheme() : currentThemePreference;
+const listeners = new Set<(theme: ThemeConfig, pref: ThemePreference) => void>();
+let systemThemeListenersAttached = false;
 
 export function isIndustrialTheme(theme: ThemeConfig): boolean {
   return theme.id === 'dark' || theme.id === 'light';
+}
+
+export function getThemePreference(): ThemePreference {
+  return currentThemePreference;
 }
 
 export function getActiveTheme(): ThemeConfig {
   return THEMES.find((t) => t.id === currentThemeId) || THEMES[0];
 }
 
+function applyNonPersistedTheme(themeId: ThemeId) {
+  if (currentThemeId === themeId) return;
+  currentThemeId = themeId;
+  const theme = getActiveTheme();
+  applyThemeToDom(theme);
+  listeners.forEach((fn) => fn(theme, currentThemePreference));
+}
+
+function syncNativeWindowTheme(theme: ThemeConfig | null): Promise<void> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    return Promise.resolve();
+  }
+  return import('@tauri-apps/api/window')
+    .then(({ getCurrentWindow }) =>
+      getCurrentWindow().setTheme(theme === null ? null : theme.isLight ? 'light' : 'dark')
+    )
+    .catch(() => {
+      // Non-fatal outside Tauri runtime or on unsupported window managers
+    });
+}
+
+/**
+ * Aligns the native OS window titlebar theme with the active theme preference
+ * (`null` to follow system in `'system'` mode, `'light'` or `'dark'` otherwise).
+ */
+export function syncCurrentWindowTheme(): Promise<void> {
+  if (currentThemePreference === 'system') {
+    return syncNativeWindowTheme(null);
+  }
+  return syncNativeWindowTheme(getActiveTheme());
+}
+
+function syncFromNativeSystemTheme() {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+  import('@tauri-apps/api/window')
+    .then(async ({ getCurrentWindow }) => {
+      const win = getCurrentWindow();
+      if (currentThemePreference !== 'system') return;
+      const sysTheme = await win.theme().catch(() => null);
+      if (currentThemePreference === 'system' && (sysTheme === 'dark' || sysTheme === 'light')) {
+        applyNonPersistedTheme(sysTheme === 'dark' ? 'default' : 'light');
+      }
+    })
+    .catch(() => {
+      // Non-fatal outside Tauri runtime
+    });
+}
+
+function ensureSystemThemeListeners() {
+  if (systemThemeListenersAttached || typeof window === 'undefined') return;
+  systemThemeListenersAttached = true;
+
+  if (typeof window.matchMedia === 'function') {
+    try {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      const onSchemeChange = (ev: MediaQueryListEvent) => {
+        if (currentThemePreference === 'system') {
+          applyNonPersistedTheme(ev.matches ? 'default' : 'light');
+        }
+      };
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', onSchemeChange);
+      }
+    } catch {
+      // Ignore matchMedia listener errors in restricted runtimes
+    }
+  }
+
+  // Native GTK/Qt/Win32/macOS system theme live listener via Tauri Window API
+  if ('__TAURI_INTERNALS__' in window) {
+    import('@tauri-apps/api/window')
+      .then(async ({ getCurrentWindow }) => {
+        const win = getCurrentWindow();
+        await win.onThemeChanged(({ payload }) => {
+          if (currentThemePreference === 'system') {
+            applyNonPersistedTheme(payload === 'dark' ? 'default' : 'light');
+          }
+        });
+      })
+      .catch(() => {
+        // Non-fatal outside Tauri runtime
+      });
+  }
+}
+
 export function applyThemeToDom(theme: ThemeConfig) {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   root.setAttribute('data-theme', theme.id);
+  root.classList.remove('splash-dark', 'splash-standard-dark');
   if (theme.isLight) {
     root.classList.add('theme-light-mode');
     root.classList.remove('theme-standard-dark');
@@ -247,8 +398,29 @@ export function applyThemeToDom(theme: ThemeConfig) {
   root.style.setProperty('--selection-bg', theme.terminal.selectionBackground);
 }
 
-export function setTheme(themeId: ThemeId | string) {
+export function setTheme(themeId: ThemePreference | string) {
+  const isSystem = typeof themeId === 'string' && themeId.trim().toLowerCase() === 'system';
+  if (isSystem) {
+    currentThemePreference = 'system';
+    currentThemeId = detectSystemTheme();
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('atermio_theme', 'system');
+      }
+    } catch (nonFatalErr) {
+      reportNonFatalError('theme', nonFatalErr);
+    }
+    const theme = getActiveTheme();
+    applyThemeToDom(theme);
+    syncNativeWindowTheme(null);
+    ensureSystemThemeListeners();
+    syncFromNativeSystemTheme();
+    listeners.forEach((fn) => fn(theme, 'system'));
+    return;
+  }
+
   const normalized = normalizeThemeId(themeId);
+  currentThemePreference = normalized;
   currentThemeId = normalized;
   try {
     if (typeof localStorage !== 'undefined') {
@@ -259,29 +431,43 @@ export function setTheme(themeId: ThemeId | string) {
   }
   const theme = getActiveTheme();
   applyThemeToDom(theme);
-  listeners.forEach((fn) => fn(theme));
+  syncNativeWindowTheme(theme);
+  listeners.forEach((fn) => fn(theme, normalized));
 }
 
-// Initialize active theme on startup
+// Initialize active theme on startup.
+// - Explicit pinned preference or Chinese OS default (`default` Midnight Navy): sync native window titlebar.
+// - System preference (explicit `'system'` or non-Chinese OS default): follow live OS light/dark changes.
 if (typeof document !== 'undefined') {
   const initialTheme = getActiveTheme();
   applyThemeToDom(initialTheme);
+
+  if (currentThemePreference === 'system') {
+    ensureSystemThemeListeners();
+    syncFromNativeSystemTheme();
+  } else {
+    syncNativeWindowTheme(initialTheme);
+  }
 }
 
 export function useTheme() {
   const [theme, setThemeState] = useState<ThemeConfig>(getActiveTheme());
+  const [themePreference, setThemePreferenceState] = useState<ThemePreference>(getThemePreference());
 
   useEffect(() => {
-    const handler = (newTheme: ThemeConfig) => setThemeState(newTheme);
+    const handler = (newTheme: ThemeConfig, newPref: ThemePreference) => {
+      setThemeState(newTheme);
+      setThemePreferenceState(newPref);
+    };
     listeners.add(handler);
     return () => {
       listeners.delete(handler);
     };
   }, []);
 
-  const changeTheme = (themeId: ThemeId) => {
+  const changeTheme = (themeId: ThemePreference) => {
     setTheme(themeId);
   };
 
-  return { theme, setTheme: changeTheme, allThemes: THEMES };
+  return { theme, themePreference, setTheme: changeTheme, allThemes: THEMES };
 }

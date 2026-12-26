@@ -1,5 +1,6 @@
+// @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
-import { detectSystemLanguage } from '../i18n';
+import { detectSystemLanguage, getLanguagePreference, setLanguage } from '../i18n';
 
 describe('detectSystemLanguage', () => {
   it('returns zh-CN for Chinese OS locales', () => {
@@ -25,5 +26,16 @@ describe('detectSystemLanguage', () => {
     expect(detectSystemLanguage(['en-US', 'zh-CN'])).toBe('en-US');
     expect(detectSystemLanguage([])).toBe('en-US');
     expect(detectSystemLanguage('')).toBe('en-US');
+  });
+
+  it('supports switching between pinned languages and Follow System preference', () => {
+    localStorage.clear();
+    setLanguage('en-US');
+    expect(getLanguagePreference()).toBe('en-US');
+    expect(localStorage.getItem('atermio_language')).toBe('en-US');
+
+    setLanguage('system');
+    expect(getLanguagePreference()).toBe('system');
+    expect(localStorage.getItem('atermio_language')).toBe('system');
   });
 });

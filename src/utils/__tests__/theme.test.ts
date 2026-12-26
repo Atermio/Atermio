@@ -3,9 +3,13 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   THEMES,
   applyThemeToDom,
+  detectSystemTheme,
   getActiveTheme,
+  getThemePreference,
   isIndustrialTheme,
   normalizeThemeId,
+  resolveInitialThemeId,
+  resolveInitialThemePreference,
   setTheme,
   type ThemeConfig,
 } from '../theme';
@@ -177,5 +181,39 @@ describe('Round 54: Three-theme consolidation & terminal WCAG color adaptation',
 
     const lineAnsi = colorizeLineToAnsi('ops@prod:~$ uname -a');
     expect(lineAnsi).not.toContain('38;2;226;232;240');
+  });
+
+  it('uses Midnight Navy by default on Chinese OS and follows OS light/dark mode on non-Chinese OS', () => {
+    localStorage.clear();
+    expect(detectSystemTheme(false)).toBe('light');
+    expect(detectSystemTheme(true)).toBe('default');
+
+    // Chinese OS defaults to Midnight Navy even when OS is in light mode
+    expect(resolveInitialThemeId(false, 'zh-CN')).toBe('default');
+    expect(resolveInitialThemeId(true, 'zh-CN')).toBe('default');
+
+    // Non-Chinese OS follows OS theme (light by default, dark when OS is dark)
+    expect(resolveInitialThemeId(false, 'en-US')).toBe('light');
+    expect(resolveInitialThemeId(true, 'en-US')).toBe('default');
+
+    // Explicit user preference in localStorage always overrides both locale and OS theme
+    localStorage.setItem('atermio_theme', 'dark');
+    expect(resolveInitialThemeId(false, 'en-US')).toBe('dark');
+    expect(resolveInitialThemeId(false, 'zh-CN')).toBe('dark');
+
+    localStorage.setItem('atermio_theme', 'light');
+    expect(resolveInitialThemeId(true, 'zh-CN')).toBe('light');
+    expect(resolveInitialThemeId(true, 'en-US')).toBe('light');
+
+    localStorage.setItem('atermio_theme', 'default');
+    expect(resolveInitialThemeId(false, 'en-US')).toBe('default');
+
+    // Explicit 'system' preference follows OS light/dark even on Chinese OS
+    setTheme('system');
+    expect(getThemePreference()).toBe('system');
+    expect(localStorage.getItem('atermio_theme')).toBe('system');
+    expect(resolveInitialThemePreference('zh-CN')).toBe('system');
+    expect(resolveInitialThemeId(false, 'zh-CN')).toBe('light');
+    expect(resolveInitialThemeId(true, 'zh-CN')).toBe('default');
   });
 });

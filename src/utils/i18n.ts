@@ -5,6 +5,7 @@ import { reportNonFatalError } from './errorHandling';
 
 export type { I18nKey } from './i18n/zh-CN';
 export type Language = 'zh-CN' | 'en-US';
+export type LanguagePreference = Language | 'system';
 
 export const translations = {
   'zh-CN': zhCN,
@@ -58,39 +59,50 @@ function syncDocumentLang(lang: Language) {
   }
 }
 
-let currentLanguage: Language = (() => {
-  let resolved: Language | null = null;
+function readSavedLanguagePreference(): LanguagePreference {
   try {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem('atermio_language');
-      if (saved === 'zh-CN' || saved === 'en-US') {
-        resolved = saved;
+      if (saved === 'zh-CN' || saved === 'en-US' || saved === 'system') {
+        return saved;
       }
     }
   } catch (nonFatalErr) {
     reportNonFatalError('i18n', nonFatalErr);
   }
-  const initial = resolved ?? detectSystemLanguage();
+  return 'system';
+}
+
+let currentLanguagePreference: LanguagePreference = readSavedLanguagePreference();
+let currentLanguage: Language = (() => {
+  const initial =
+    currentLanguagePreference === 'system' ? detectSystemLanguage() : currentLanguagePreference;
   syncDocumentLang(initial);
   return initial;
 })();
-const listeners = new Set<(lang: Language) => void>();
+const listeners = new Set<(lang: Language, pref: LanguagePreference) => void>();
 
 export function getLanguage(): Language {
   return currentLanguage;
 }
 
-export function setLanguage(lang: Language) {
-  currentLanguage = lang;
-  syncDocumentLang(lang);
+export function getLanguagePreference(): LanguagePreference {
+  return currentLanguagePreference;
+}
+
+export function setLanguage(pref: LanguagePreference) {
+  currentLanguagePreference = pref;
+  const resolved = pref === 'system' ? detectSystemLanguage() : pref;
+  currentLanguage = resolved;
+  syncDocumentLang(resolved);
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('atermio_language', lang);
+      localStorage.setItem('atermio_language', pref);
     }
   } catch (nonFatalErr) {
     reportNonFatalError('i18n', nonFatalErr);
   }
-  listeners.forEach((fn) => fn(lang));
+  listeners.forEach((fn) => fn(resolved, pref));
 }
 
 export function t(key: keyof typeof translations['zh-CN'], params?: Record<string, string | number>): string {
@@ -107,17 +119,23 @@ export function t(key: keyof typeof translations['zh-CN'], params?: Record<strin
 
 export function useI18n() {
   const [lang, setLangState] = useState<Language>(currentLanguage);
+  const [langPreference, setLangPreferenceState] = useState<LanguagePreference>(
+    currentLanguagePreference
+  );
 
   useEffect(() => {
-    const handler = (newLang: Language) => setLangState(newLang);
+    const handler = (newLang: Language, newPref: LanguagePreference) => {
+      setLangState(newLang);
+      setLangPreferenceState(newPref);
+    };
     listeners.add(handler);
     return () => {
       listeners.delete(handler);
     };
   }, []);
 
-  const changeLanguage = useCallback((newLang: Language) => {
-    setLanguage(newLang);
+  const changeLanguage = useCallback((newPref: LanguagePreference) => {
+    setLanguage(newPref);
   }, []);
 
   const translate = useCallback(
@@ -135,6 +153,6 @@ export function useI18n() {
     [lang]
   );
 
-  return { lang, setLanguage: changeLanguage, t: translate };
+  return { lang, langPreference, setLanguage: changeLanguage, t: translate };
 }
 
