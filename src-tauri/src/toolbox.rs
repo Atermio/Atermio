@@ -1030,10 +1030,15 @@ impl ToolboxManager {
             "-o",
             "ServerAliveCountMax=3",
             "-o",
-            "ConnectTimeout=10",
-            "-o",
             "GSSAPIAuthentication=no",
+            "-o",
+            "VerifyHostKeyDNS=no",
+            "-o",
+            "UpdateHostKeys=no",
         ]);
+        for arg in crate::remote::build_connect_timeout_args(10) {
+            cmd.arg(arg);
+        }
 
         let bind_host = if spec.bind_host.trim().is_empty() {
             "127.0.0.1"

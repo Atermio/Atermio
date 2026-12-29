@@ -1,8 +1,166 @@
 //! OpenSSH host key verification policy, legacy algorithm profiles,
 //! and shell-free internal `SSH_ASKPASS` / OTP credential provisioning.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
+
+/// Detected capabilities of the local OpenSSH client binary (`ssh -V` and `ssh -Q`).
+/// Probed once per process so older Windows 10 builds (`OpenSSH_for_Windows_8.1p1` / `7.7p1`,
+/// which reject `PubkeyAcceptedAlgorithms` and crash before connecting) and newer OpenSSH 9.8+/10.x
+/// builds (which drop `ssh-dss` / legacy ciphers) never fail with `Bad configuration option`.
+#[derive(Debug, Clone, Default)]
+pub struct SshClientCapabilities {
+    pub version: Option<(u16, u16)>,
+    pub supported_keys: Option<HashSet<String>>,
+    pub supported_kex: Option<HashSet<String>>,
+    pub supported_ciphers: Option<HashSet<String>>,
+    pub supported_macs: Option<HashSet<String>>,
+}
+
+impl SshClientCapabilities {
+    pub fn supports_pubkey_accepted_algorithms(&self) -> bool {
+        matches!(self.version, Some((maj, min)) if maj > 8 || (maj == 8 && min >= 5))
+    }
+
+    pub fn supports_askpass_require(&self) -> bool {
+        matches!(self.version, Some((maj, min)) if maj > 8 || (maj == 8 && min >= 4))
+    }
+
+    /// Win32-OpenSSH 7.7p1–8.1p1 (Windows 10 inbox `ssh.exe`) suffers from a well-known
+    /// `w32posix_poll` non-blocking connect bug (`PowerShell/Win32-OpenSSH#1352`) where passing
+    /// `-o ConnectTimeout=N` causes `ssh.exe` to stall for the full `N` seconds even when TCP
+    /// connect succeeds in 1ms. Omit `-o ConnectTimeout` on those legacy Windows builds (Atermio's
+    /// own Rust handshake deadline still enforces timeouts safely).
+    pub fn supports_safe_connect_timeout_for_os(&self, is_windows: bool) -> bool {
+        if !is_windows {
+            return true;
+        }
+        match self.version {
+            Some((maj, min)) => maj > 8 || (maj == 8 && min >= 5),
+            None => true,
+        }
+    }
+
+    pub fn supports_safe_connect_timeout(&self) -> bool {
+        self.supports_safe_connect_timeout_for_os(cfg!(target_os = "windows"))
+    }
+
+    pub fn supports_accept_new_host_key(&self) -> bool {
+        match self.version {
+            Some((maj, min)) => maj > 7 || (maj == 7 && min >= 6),
+            None => true,
+        }
+    }
+}
+
+/// Parses OpenSSH version tuples like `(8, 1)` or `(9, 5)` from `ssh -V` output
+/// (e.g. `OpenSSH_for_Windows_8.1p1, LibreSSL 3.0.2` or `OpenSSH_9.6p1 Ubuntu-3ubuntu13`).
+pub fn parse_openssh_version(version_output: &str) -> Option<(u16, u16)> {
+    let idx = version_output.find("OpenSSH")?;
+    let rest = &version_output[idx + "OpenSSH".len()..];
+    // Skip prefixes like `_for_Windows_` or `_` until the first ASCII digit
+    let digit_start = rest.find(|c: char| c.is_ascii_digit())?;
+    let ver_part = &rest[digit_start..];
+    let mut parts = ver_part.split('.');
+    let major_str = parts.next()?;
+    let minor_raw = parts.next()?;
+    let minor_str: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if minor_str.is_empty() {
+        return None;
+    }
+    let major = major_str.parse::<u16>().ok()?;
+    let minor = minor_str.parse::<u16>().ok()?;
+    Some((major, minor))
+}
+
+fn run_ssh_probe(ssh_bin: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(ssh_bin);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    Some(combined)
+}
+
+fn query_ssh_algo_set(ssh_bin: &str, kind: &str) -> Option<HashSet<String>> {
+    let out = run_ssh_probe(ssh_bin, &["-Q", kind])?;
+    let set: HashSet<String> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains(' '))
+        .map(|l| l.to_string())
+        .collect();
+    if set.is_empty() {
+        None
+    } else {
+        Some(set)
+    }
+}
+
+static SSH_CLIENT_CAPS: OnceLock<SshClientCapabilities> = OnceLock::new();
+
+pub fn get_ssh_client_capabilities() -> &'static SshClientCapabilities {
+    SSH_CLIENT_CAPS.get_or_init(|| {
+        let ssh_bin = crate::resolve_ssh_binary();
+        // Run all 5 OpenSSH capability probes concurrently (~5x faster than serial spawns on Windows)
+        std::thread::scope(|s| {
+            let h_ver = s.spawn(|| {
+                run_ssh_probe(&ssh_bin, &["-V"]).and_then(|o| parse_openssh_version(&o))
+            });
+            let h_key = s.spawn(|| query_ssh_algo_set(&ssh_bin, "key"));
+            let h_kex = s.spawn(|| query_ssh_algo_set(&ssh_bin, "kex"));
+            let h_cip = s.spawn(|| query_ssh_algo_set(&ssh_bin, "cipher"));
+            let h_mac = s.spawn(|| query_ssh_algo_set(&ssh_bin, "mac"));
+            SshClientCapabilities {
+                version: h_ver.join().ok().flatten(),
+                supported_keys: h_key.join().ok().flatten(),
+                supported_kex: h_kex.join().ok().flatten(),
+                supported_ciphers: h_cip.join().ok().flatten(),
+                supported_macs: h_mac.join().ok().flatten(),
+            }
+        })
+    })
+}
+
+/// Pre-warms `SSH_CLIENT_CAPS` on a background thread during app startup so the first SSH
+/// session connect incurs 0ms of local OpenSSH probing latency.
+pub fn prewarm_ssh_client_capabilities() {
+    std::thread::spawn(|| {
+        let _ = get_ssh_client_capabilities();
+    });
+}
+
+fn filter_supported_algos<'a>(
+    candidates: &[&'a str],
+    supported: Option<&HashSet<String>>,
+) -> Vec<&'a str> {
+    match supported {
+        Some(set) => candidates
+            .iter()
+            .copied()
+            .filter(|c| set.contains(*c))
+            .collect(),
+        None => candidates.to_vec(),
+    }
+}
 
 /// Global configurable SSH host key verification policy:
 /// - `0`: `accept-new` (Trust on First Use / TOFU — default)
@@ -63,6 +221,12 @@ pub fn get_ssh_host_key_args_for_policy(policy: &str) -> Vec<String> {
             format!("UserKnownHostsFile={}", null_host),
         ],
         _ => {
+            if !get_ssh_client_capabilities().supports_accept_new_host_key() {
+                return vec![
+                    "-o".to_string(),
+                    "StrictHostKeyChecking=no".to_string(),
+                ];
+            }
             ensure_user_ssh_dir_exists();
             vec![
                 "-o".to_string(),
@@ -91,40 +255,95 @@ pub fn get_nested_ssh_host_key_opts(trimmed_cmd: &str) -> String {
     out
 }
 
-pub fn get_ssh_algorithm_args(mode: Option<&str>) -> Vec<String> {
+pub fn build_ssh_algorithm_args_for_caps(
+    mode: Option<&str>,
+    caps: &SshClientCapabilities,
+) -> Vec<String> {
     let mode_str = mode.unwrap_or("legacy");
-    match mode_str {
-        "standard" => Vec::new(),
-        "all" => vec![
-            "-o".into(),
-            "HostKeyAlgorithms=+ssh-rsa,ssh-dss".into(),
-            "-o".into(),
-            "PubkeyAcceptedKeyTypes=+ssh-rsa,ssh-dss".into(),
-            "-o".into(),
-            "PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-dss".into(),
-            "-o".into(),
-            "KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1,diffie-hellman-group-exchange-sha256".into(),
-            "-o".into(),
-            "Ciphers=+3des-cbc,aes128-cbc,aes192-cbc,aes256-cbc,aes128-ctr,aes192-ctr,aes256-ctr".into(),
-            "-o".into(),
-            "MACs=+hmac-sha1,hmac-sha1-96,hmac-md5,hmac-md5-96,hmac-sha2-256,hmac-sha2-512".into(),
-        ],
-        _ => vec![
-            // "legacy" (default compatible)
-            "-o".into(),
-            "HostKeyAlgorithms=+ssh-rsa".into(),
-            "-o".into(),
-            "PubkeyAcceptedKeyTypes=+ssh-rsa".into(),
-            "-o".into(),
-            "PubkeyAcceptedAlgorithms=+ssh-rsa".into(),
-            "-o".into(),
-            "KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1,diffie-hellman-group-exchange-sha256".into(),
-            "-o".into(),
-            "Ciphers=+aes128-cbc,3des-cbc,aes192-cbc,aes256-cbc,aes128-ctr,aes192-ctr,aes256-ctr".into(),
-            "-o".into(),
-            "MACs=+hmac-sha1,hmac-sha1-96,hmac-md5,hmac-md5-96,hmac-sha2-256,hmac-sha2-512".into(),
-        ],
+    if mode_str == "standard" {
+        return Vec::new();
     }
+
+    let (key_candidates, cipher_candidates): (&[&str], &[&str]) = if mode_str == "all" {
+        (
+            &["ssh-rsa", "ssh-dss"],
+            &[
+                "3des-cbc",
+                "aes128-cbc",
+                "aes192-cbc",
+                "aes256-cbc",
+                "aes128-ctr",
+                "aes192-ctr",
+                "aes256-ctr",
+            ],
+        )
+    } else {
+        (
+            &["ssh-rsa"],
+            &[
+                "aes128-cbc",
+                "3des-cbc",
+                "aes192-cbc",
+                "aes256-cbc",
+                "aes128-ctr",
+                "aes192-ctr",
+                "aes256-ctr",
+            ],
+        )
+    };
+    let kex_candidates: &[&str] = &[
+        "diffie-hellman-group1-sha1",
+        "diffie-hellman-group14-sha1",
+        "diffie-hellman-group-exchange-sha1",
+        "diffie-hellman-group-exchange-sha256",
+    ];
+    let mac_candidates: &[&str] = &[
+        "hmac-sha1",
+        "hmac-sha1-96",
+        "hmac-md5",
+        "hmac-md5-96",
+        "hmac-sha2-256",
+        "hmac-sha2-512",
+    ];
+
+    let mut args = Vec::new();
+
+    let keys = filter_supported_algos(key_candidates, caps.supported_keys.as_ref());
+    if !keys.is_empty() {
+        let joined = keys.join(",");
+        args.push("-o".into());
+        args.push(format!("HostKeyAlgorithms=+{}", joined));
+        args.push("-o".into());
+        if caps.supports_pubkey_accepted_algorithms() {
+            args.push(format!("PubkeyAcceptedAlgorithms=+{}", joined));
+        } else {
+            args.push(format!("PubkeyAcceptedKeyTypes=+{}", joined));
+        }
+    }
+
+    let kex = filter_supported_algos(kex_candidates, caps.supported_kex.as_ref());
+    if !kex.is_empty() {
+        args.push("-o".into());
+        args.push(format!("KexAlgorithms=+{}", kex.join(",")));
+    }
+
+    let ciphers = filter_supported_algos(cipher_candidates, caps.supported_ciphers.as_ref());
+    if !ciphers.is_empty() {
+        args.push("-o".into());
+        args.push(format!("Ciphers=+{}", ciphers.join(",")));
+    }
+
+    let macs = filter_supported_algos(mac_candidates, caps.supported_macs.as_ref());
+    if !macs.is_empty() {
+        args.push("-o".into());
+        args.push(format!("MACs=+{}", macs.join(",")));
+    }
+
+    args
+}
+
+pub fn get_ssh_algorithm_args(mode: Option<&str>) -> Vec<String> {
+    build_ssh_algorithm_args_for_caps(mode, get_ssh_client_capabilities())
 }
 
 /// Shared OpenSSH transport tuning parameters used as the single source of truth
@@ -145,6 +364,17 @@ pub struct SshTransportOptions<'a> {
     pub algorithms: Option<&'a str>,
 }
 
+/// Emits `["-o", "ConnectTimeout=<secs>"]` except on legacy Win32-OpenSSH (< 8.5, e.g. Windows 10
+/// `OpenSSH_for_Windows_8.1p1`), where `-o ConnectTimeout=N` triggers a fixed `N`-second `poll()`
+/// stall on every connect (`PowerShell/Win32-OpenSSH#1352`).
+pub fn build_connect_timeout_args(secs: u16) -> Vec<String> {
+    if get_ssh_client_capabilities().supports_safe_connect_timeout() {
+        vec!["-o".into(), format!("ConnectTimeout={}", secs)]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Assembles canonical OpenSSH transport CLI arguments (host-key policy, keepalive,
 /// timeouts, GSSAPI disable, algorithm compatibility) with guaranteed dual-stack
 /// IPv4/IPv6 support (never injects `AddressFamily=inet`).
@@ -154,8 +384,7 @@ pub fn build_common_ssh_transport_args(opts: &SshTransportOptions<'_>) -> Vec<St
         args.push("-o".into());
         args.push("LogLevel=ERROR".into());
     }
-    args.push("-o".into());
-    args.push(format!("ConnectTimeout={}", opts.connect_timeout_secs));
+    args.extend(build_connect_timeout_args(opts.connect_timeout_secs));
     args.push("-o".into());
     args.push(format!("ServerAliveInterval={}", opts.server_alive_interval_secs));
     if let Some(count) = opts.server_alive_count_max {
@@ -164,6 +393,10 @@ pub fn build_common_ssh_transport_args(opts: &SshTransportOptions<'_>) -> Vec<St
     }
     args.push("-o".into());
     args.push("GSSAPIAuthentication=no".into());
+    args.push("-o".into());
+    args.push("VerifyHostKeyDNS=no".into());
+    args.push("-o".into());
+    args.push("UpdateHostKeys=no".into());
     args.push("-o".into());
     args.push(format!("NumberOfPasswordPrompts={}", opts.num_password_prompts));
     if opts.batch_mode_no {
@@ -175,8 +408,10 @@ pub fn build_common_ssh_transport_args(opts: &SshTransportOptions<'_>) -> Vec<St
         args.push("TCPKeepAlive=yes".into());
     }
     if opts.low_delay_qos {
+        // Use standard best-effort DSCP (`none`) instead of `lowdelay` / `af21` to prevent
+        // packet throttling or drops on corporate firewalls, Wi-Fi WMM drivers, and Win10 OpenSSH.
         args.push("-o".into());
-        args.push("IPQoS=lowdelay".into());
+        args.push("IPQoS=none".into());
     }
     if opts.disable_compression {
         args.push("-o".into());
@@ -192,6 +427,109 @@ pub fn build_common_ssh_transport_args(opts: &SshTransportOptions<'_>) -> Vec<St
     }
     args.extend(get_ssh_algorithm_args(opts.algorithms));
     args
+}
+
+/// Deterministic FNV-1a 64-bit hash used to build compact, collision-free Unix socket filenames
+/// for OpenSSH `ControlPath` multiplexing (guaranteed well under macOS's 104-byte `SUN_LEN`).
+#[cfg(any(unix, test))]
+fn fnv1a_64_hash(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for &b in part.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Builds OpenSSH `ControlMaster` channel-multiplexing arguments on Unix (macOS / Linux) so
+/// cloned tabs, SFTP, and interactive commands reuse an active authenticated SSH transport
+/// channel instantaneously (matching Xshell's channel multiplexing with zero re-auth/2FA).
+///
+/// Safety guards:
+/// - Disabled on Windows: Microsoft's Win32 OpenSSH (`ssh.exe`) does not support Unix-socket
+///   `ControlMaster` fd-passing (`ControlPath` fails at runtime).
+/// - Skipped for network switches/routers (often limit a TCP connection to 1 SSH channel),
+///   single-use JumpServer KoKo tokens (`JMS-*`), and X11-forwarded sessions.
+pub fn build_ssh_control_master_args(
+    sess: &super::RemoteSessionConfig,
+    endpoint_host: &str,
+    endpoint_port: u16,
+    effective_jump_host: Option<&str>,
+    uses_proxy_bridge: bool,
+) -> Vec<String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (sess, endpoint_host, endpoint_port, effective_jump_host, uses_proxy_bridge);
+        Vec::new()
+    }
+    #[cfg(unix)]
+    {
+        build_ssh_control_master_args_unix_impl(
+            sess,
+            endpoint_host,
+            endpoint_port,
+            effective_jump_host,
+            uses_proxy_bridge,
+        )
+    }
+}
+
+#[cfg(any(unix, test))]
+fn build_ssh_control_master_args_unix_impl(
+    sess: &super::RemoteSessionConfig,
+    endpoint_host: &str,
+    endpoint_port: u16,
+    effective_jump_host: Option<&str>,
+    uses_proxy_bridge: bool,
+) -> Vec<String> {
+    if super::is_network_device_session(sess) {
+        return Vec::new();
+    }
+    if sess.x11_forwarding == Some(true) {
+        return Vec::new();
+    }
+    let user = sess.user.as_deref().map(str::trim).unwrap_or("");
+    if user.to_ascii_uppercase().starts_with("JMS-") {
+        return Vec::new();
+    }
+    let port_str = endpoint_port.to_string();
+    let proxy_port_str = sess.proxy_port.map(|p| p.to_string()).unwrap_or_default();
+    let bridge_flag = if uses_proxy_bridge { "1" } else { "0" };
+    let hash = fnv1a_64_hash(&[
+        endpoint_host.trim(),
+        &port_str,
+        user,
+        sess.key_path.as_deref().map(str::trim).unwrap_or(""),
+        sess.managed_key_id.as_deref().map(str::trim).unwrap_or(""),
+        effective_jump_host.map(str::trim).unwrap_or(""),
+        sess.proxy_command.as_deref().map(str::trim).unwrap_or(""),
+        sess.proxy_type.as_deref().map(str::trim).unwrap_or(""),
+        sess.proxy_host.as_deref().map(str::trim).unwrap_or(""),
+        &proxy_port_str,
+        bridge_flag,
+    ]);
+    let base_dir = {
+        let tmp = std::env::temp_dir();
+        let tmp_str = tmp.to_string_lossy();
+        if tmp_str.len() <= 50 {
+            tmp
+        } else {
+            std::path::PathBuf::from("/tmp")
+        }
+    };
+    let sock_path = base_dir.join(format!("atm_cm_{:016x}.sock", hash));
+    vec![
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        format!("ControlPath={}", sock_path.to_string_lossy()),
+        "-o".into(),
+        "ControlPersist=120".into(),
+    ]
 }
 
 #[cfg(test)]
@@ -216,11 +554,86 @@ mod ssh_transport_tests {
         });
         assert!(args.iter().all(|a| !a.contains("AddressFamily=inet")));
         assert!(args.iter().any(|a| a.starts_with("StrictHostKeyChecking=")));
-        assert!(args.iter().any(|a| a == "ConnectTimeout=10"));
+        if get_ssh_client_capabilities().supports_safe_connect_timeout() {
+            assert!(args.iter().any(|a| a == "ConnectTimeout=10"));
+        }
         assert!(args.iter().any(|a| a == "ServerAliveInterval=15"));
         assert!(args.iter().any(|a| a == "ServerAliveCountMax=3"));
         assert!(args.iter().any(|a| a == "GSSAPIAuthentication=no"));
+        assert!(args.iter().any(|a| a == "VerifyHostKeyDNS=no"));
+        assert!(args.iter().any(|a| a == "UpdateHostKeys=no"));
+        assert!(args.iter().any(|a| a == "IPQoS=none"));
         assert!(args.iter().any(|a| a == "HostKeyAlgorithms=+ssh-rsa"));
+    }
+
+    #[test]
+    fn control_master_unix_impl_skips_switches_jms_and_x11_and_keeps_short_path() {
+        let mut normal = crate::remote::RemoteSessionConfig::default();
+        normal.session_type = "ssh".into();
+        normal.user = Some("root".into());
+        normal.host = Some("10.0.2.200".into());
+        let args = build_ssh_control_master_args_unix_impl(&normal, "10.0.2.200", 22, None, false);
+        assert!(args.iter().any(|a| a == "ControlMaster=auto"));
+        assert!(args.iter().any(|a| a == "ControlPersist=120"));
+        let cp = args.iter().find(|a| a.starts_with("ControlPath=")).unwrap();
+        assert!(cp.len() < 96, "ControlPath must stay under SUN_LEN: {}", cp);
+
+        let mut jms = normal.clone();
+        jms.user = Some("JMS-abcdef1234".into());
+        assert!(build_ssh_control_master_args_unix_impl(&jms, "10.0.2.200", 2222, None, false).is_empty());
+
+        let mut sw = normal.clone();
+        sw.device_type = Some("switch".into());
+        assert!(build_ssh_control_master_args_unix_impl(&sw, "10.0.2.200", 22, None, false).is_empty());
+
+        let mut x11 = normal.clone();
+        x11.x11_forwarding = Some(true);
+        assert!(build_ssh_control_master_args_unix_impl(&x11, "10.0.2.200", 22, None, false).is_empty());
+    }
+
+    #[test]
+    fn openshh_version_parser_and_algorithm_compat_avoid_win10_8_1_crash() {
+        assert_eq!(
+            parse_openssh_version("OpenSSH_for_Windows_8.1p1, LibreSSL 3.0.2"),
+            Some((8, 1))
+        );
+        assert_eq!(
+            parse_openssh_version("OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2"),
+            Some((9, 5))
+        );
+        assert_eq!(
+            parse_openssh_version("OpenSSH_7.4p1, OpenSSL 1.0.2k-fips"),
+            Some((7, 4))
+        );
+
+        let win10_caps = SshClientCapabilities {
+            version: Some((8, 1)),
+            ..Default::default()
+        };
+        assert!(
+            !win10_caps.supports_safe_connect_timeout_for_os(true),
+            "Win32-OpenSSH 8.1p1 must omit ConnectTimeout to avoid 10s poll() stall"
+        );
+        assert!(win10_caps.supports_safe_connect_timeout_for_os(false));
+        let win10_args = build_ssh_algorithm_args_for_caps(Some("legacy"), &win10_caps);
+        assert!(win10_args.iter().any(|a| a == "PubkeyAcceptedKeyTypes=+ssh-rsa"));
+        assert!(
+            win10_args.iter().all(|a| !a.starts_with("PubkeyAcceptedAlgorithms=")),
+            "OpenSSH 8.1 rejects PubkeyAcceptedAlgorithms"
+        );
+
+        let win11_caps = SshClientCapabilities {
+            version: Some((9, 5)),
+            supported_keys: Some(["ssh-rsa", "ssh-ed25519"].into_iter().map(String::from).collect()),
+            ..Default::default()
+        };
+        assert!(win11_caps.supports_safe_connect_timeout_for_os(true));
+        let win11_all = build_ssh_algorithm_args_for_caps(Some("all"), &win11_caps);
+        assert!(win11_all.iter().any(|a| a == "PubkeyAcceptedAlgorithms=+ssh-rsa"));
+        assert!(
+            win11_all.iter().all(|a| !a.contains("ssh-dss")),
+            "Unsupported ssh-dss must be filtered out"
+        );
     }
 }
 

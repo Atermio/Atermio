@@ -10,6 +10,7 @@ import {
   ArrowLeft,
   ArrowUp,
   Maximize2,
+  X,
   Eye,
   EyeOff,
   FoldVertical,
@@ -30,6 +31,7 @@ interface TerminalContextMenuProps {
   isSplitMode?: boolean;
   onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
   onCloseSplit?: () => void;
+  onRestoreSingle?: () => void;
   onCopy: () => void;
   onPaste: () => void;
   onClear: () => void;
@@ -55,6 +57,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
   isSplitMode = false,
   onSplitScreen,
   onCloseSplit,
+  onRestoreSingle,
   onCopy,
   onPaste,
   onClear,
@@ -304,6 +307,22 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
               type="button"
               onClick={() => {
                 onCloseSplit();
+                onClose();
+              }}
+              className="w-full px-3 py-1.5 flex items-center justify-between gap-3 text-left hover:bg-indigo-600 hover:text-white transition-colors cursor-pointer text-rose-300 hover:text-white"
+            >
+              <div className="flex items-center gap-2">
+                <X className="w-3.5 h-3.5 text-rose-400" />
+                <span>{t('terminal_close_split_pane')}</span>
+              </div>
+            </button>
+          )}
+
+          {isSplitMode && onRestoreSingle && (
+            <button
+              type="button"
+              onClick={() => {
+                onRestoreSingle();
                 onClose();
               }}
               className="w-full px-3 py-1.5 flex items-center justify-between gap-3 text-left hover:bg-indigo-600 hover:text-white transition-colors cursor-pointer text-amber-300 hover:text-white"

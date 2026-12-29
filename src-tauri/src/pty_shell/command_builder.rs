@@ -545,6 +545,13 @@ pub(super) fn build_unified_ssh_args_and_envs(
         endpoint.effective_jump_host.as_deref(),
         endpoint.uses_proxy_bridge,
     ));
+    args.extend(remote::build_ssh_control_master_args(
+        &resolved,
+        host,
+        port,
+        endpoint.effective_jump_host.as_deref(),
+        endpoint.uses_proxy_bridge,
+    ));
 
     let resolved_x11_display = if resolved.x11_forwarding == Some(true) {
         args.push("-Y".into());
@@ -587,8 +594,22 @@ pub(super) fn build_unified_ssh_args_and_envs(
             .is_some_and(|s| !s.is_empty());
     let defer_jump_to_interactive_pty =
         has_jump_host && jump_pass.is_none() && !jump_uses_key;
+    // Older OpenSSH (< 8.4, e.g. Windows 10 OpenSSH 8.1p1) ignores `SSH_ASKPASS_REQUIRE=force`
+    // inside a PTY and prompts directly on the TTY (answered immediately by `session_open.rs`).
+    // Skipping temp askpass setup for simple password-only connects avoids wasted disk/process I/O.
+    let skip_askpass_for_legacy_pty_password = !remote::get_ssh_client_capabilities()
+        .supports_askpass_require()
+        && !has_jump_host
+        && otp_code.is_none()
+        && resolved
+            .totp_entry_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
 
     if !defer_jump_to_interactive_pty
+        && !skip_askpass_for_legacy_pty_password
         && (target_pass.is_some()
             || otp_code.is_some()
             || jump_pass.is_some()

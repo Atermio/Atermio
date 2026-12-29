@@ -128,11 +128,34 @@ fn set_serial_dtr_rts(
 }
 
 #[tauri::command]
+fn set_pty_raw_mode(
+    pty_state: State<'_, PtyManager>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    pty_state.set_raw_mode(&id, enabled)
+}
+
+#[tauri::command]
 fn save_zmodem_file(
     filename: String,
     data: Vec<u8>,
     target_dir: Option<String>,
+    full_path: Option<String>,
 ) -> Result<String, String> {
+    if let Some(explicit) = full_path.filter(|s| !s.trim().is_empty()) {
+        let dest_path = std::path::PathBuf::from(explicit);
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create download directory: {}", e))?;
+            }
+        }
+        std::fs::write(&dest_path, &data)
+            .map_err(|e| format!("Failed to write downloaded file: {}", e))?;
+        return Ok(dest_path.to_string_lossy().to_string());
+    }
+
     let dest_dir = if let Some(d) = target_dir.filter(|s| !s.trim().is_empty()) {
         std::path::PathBuf::from(d)
     } else {
@@ -246,6 +269,13 @@ pub fn build_ssh_pty_args_and_envs(
     }
     args.extend(remote::build_proxy_jump_or_command_args(
         sess,
+        endpoint.effective_jump_host.as_deref(),
+        endpoint.uses_proxy_bridge,
+    ));
+    args.extend(remote::build_ssh_control_master_args(
+        sess,
+        &host,
+        port,
         endpoint.effective_jump_host.as_deref(),
         endpoint.uses_proxy_bridge,
     ));
@@ -364,6 +394,134 @@ pub fn build_ssh_pty_args_and_envs(
         args.push(remote_cmd.to_string());
     }
 
+    Ok((resolve_ssh_binary(), args, envs, cleanup))
+}
+
+/// Returns true when the command invokes a ZMODEM file transfer utility (`rz`, `sz`, `rc`, `zc`).
+fn is_zmodem_command(trimmed_cmd: &str) -> bool {
+    let first = trimmed_cmd
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(first.as_str(), "rz" | "sz" | "rc" | "zc")
+}
+
+/// Builds 8-bit clean binary SSH pipe arguments (`-T`, no remote PTY) for ZMODEM transfers
+/// so Windows ConPTY never corrupts arbitrary `0x80..0xFF` ZMODEM binary frames.
+fn build_ssh_raw_pipe_args_and_envs(
+    sess: &remote::RemoteSessionConfig,
+    remote_cmd: &str,
+) -> Result<(String, Vec<String>, Vec<(String, String)>, Option<std::path::PathBuf>), String> {
+    let endpoint = proxy_bridge::resolve_ssh_proxy_endpoint(sess)?;
+    let host = endpoint.connect_host;
+    let port = endpoint.connect_port;
+    let target = match sess.user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        Some(u) => format!("{}@{}", u, host),
+        None => host.clone(),
+    };
+
+    let mut envs: Vec<(String, String)> = vec![("TERM".to_string(), "xterm-256color".to_string())];
+
+    let has_jump_host = endpoint.effective_jump_host.is_some();
+    let has_proxy_command = !endpoint.uses_proxy_bridge
+        && sess
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"));
+
+    let mut args: Vec<String> = vec![
+        "-T".into(),
+        "-e".into(),
+        "none".into(),
+        "-p".into(),
+        port.to_string(),
+    ];
+    args.extend(remote::build_common_ssh_transport_args(
+        &remote::SshTransportOptions {
+            connect_timeout_secs: if has_jump_host || has_proxy_command { 30 } else { 10 },
+            server_alive_interval_secs: 15,
+            server_alive_count_max: None,
+            num_password_prompts: 1,
+            log_level_error: true,
+            batch_mode_no: false,
+            low_delay_qos: true,
+            disable_compression: true,
+            canonicalize_hostname_no: true,
+            check_host_ip_no: true,
+            tcp_keepalive: true,
+            algorithms: sess.ssh_algorithms.as_deref(),
+        },
+    ));
+    if sess.key_path.is_some() || has_jump_host {
+        args.push("-o".into());
+        args.push("PreferredAuthentications=publickey,keyboard-interactive,password".into());
+    } else if sess.password.is_some() {
+        args.push("-o".into());
+        args.push("PreferredAuthentications=keyboard-interactive,password".into());
+    }
+    for extra in &endpoint.extra_ssh_args {
+        args.push(extra.clone());
+    }
+    args.extend(remote::build_proxy_jump_or_command_args(
+        sess,
+        endpoint.effective_jump_host.as_deref(),
+        endpoint.uses_proxy_bridge,
+    ));
+    args.extend(remote::build_ssh_control_master_args(
+        sess,
+        &host,
+        port,
+        endpoint.effective_jump_host.as_deref(),
+        endpoint.uses_proxy_bridge,
+    ));
+    if let Some(k) = sess.key_path.as_deref().filter(|k| !k.is_empty()) {
+        args.push("-i".into());
+        args.push(vault::expand_portable_key_path(k));
+    }
+
+    let mut cleanup: Option<std::path::PathBuf> = None;
+    let otp_code = sess
+        .one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jump_pass = sess
+        .jump_host_password
+        .as_deref()
+        .filter(|p| !p.is_empty());
+    let jump_otp = sess
+        .jump_host_one_time_otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_pass = sess.password.as_deref().filter(|p| !p.is_empty());
+
+    if target_pass.is_some() || otp_code.is_some() || jump_pass.is_some() || jump_otp.is_some() {
+        let jump_cfg = endpoint.effective_jump_host.as_deref().map(|jh| {
+            remote::AskpassJumpConfig {
+                host: jh,
+                password: jump_pass,
+                otp: jump_otp,
+            }
+        });
+        if let Some((script_path, auth_dir)) = remote::create_ssh_askpass_dir_with_jump(
+            target_pass.unwrap_or(""),
+            otp_code,
+            jump_cfg,
+            "zmodem",
+        ) {
+            envs.push(("SSH_ASKPASS".into(), script_path.to_string_lossy().to_string()));
+            envs.push(("ATERMIO_ASKPASS_DIR".into(), auth_dir.to_string_lossy().to_string()));
+            envs.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
+            envs.push(("DISPLAY".into(), "1".into()));
+            cleanup = Some(auth_dir);
+        }
+    }
+
+    args.push(target);
+    args.push(remote_cmd.to_string());
     Ok((resolve_ssh_binary(), args, envs, cleanup))
 }
 
@@ -509,9 +667,11 @@ fn spawn_interactive_command(
             || trimmed_cmd.starts_with("sudo -s ")
             || trimmed_cmd.starts_with("sudo ssh ");
 
+        let is_zmodem = is_zmodem_command(trimmed_cmd);
+
         // Acquire warmed SSH PTY channel if available for instant startup
-        // Isolation: do not reuse warmed channel for login shells or nested ssh/telnet/su sessions; create dedicated clean channel
-        if !trimmed_cmd.is_empty() && !is_nested_session && state.try_claim_standby_pty(
+        // Isolation: do not reuse warmed channel for login shells, nested ssh/telnet/su sessions, or ZMODEM binary transfers
+        if !trimmed_cmd.is_empty() && !is_nested_session && !is_zmodem && state.try_claim_standby_pty(
             app.clone(),
             &session_key,
             &id,
@@ -661,6 +821,65 @@ fn spawn_interactive_command(
                 }
             }
         }
+        if is_zmodem {
+            let has_jump_host = resolved_sess
+                .jump_host
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let jump_pass = resolved_sess
+                .jump_host_password
+                .as_deref()
+                .filter(|p| !p.is_empty());
+            let jump_uses_key = resolved_sess
+                .jump_host_auth_type
+                .as_deref()
+                .map(|m| m.eq_ignore_ascii_case("key"))
+                .unwrap_or(false)
+                || resolved_sess
+                    .jump_host_key_path
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+            let defer_jump_to_interactive_pty =
+                has_jump_host && jump_pass.is_none() && !jump_uses_key;
+            let defer_native_totp_to_pty = resolved_sess
+                .one_time_otp
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && resolved_sess
+                    .totp_entry_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some()
+                && resolved_sess.totp_auto_fill != Some(true);
+
+            if !defer_jump_to_interactive_pty && !defer_native_totp_to_pty {
+                let cd_part = match cwd.as_deref().map(str::trim) {
+                    Some(d) if !d.is_empty() && d != "~" => {
+                        format!("cd {} 2>/dev/null; ", sh_single_quote(d))
+                    }
+                    _ => String::new(),
+                };
+                let zmodem_remote_cmd = format!("{}exec {}", cd_part, trimmed_cmd);
+                let (program, args, envs, cleanup) =
+                    build_ssh_raw_pipe_args_and_envs(&resolved_sess, &zmodem_remote_cmd)?;
+                return state.spawn_raw_pipe_program(
+                    app,
+                    id,
+                    program,
+                    args,
+                    envs,
+                    None,
+                    cleanup,
+                    resolved_sess.encoding,
+                );
+            }
+        }
+
         let (program, args, envs, cleanup) = build_ssh_pty_args_and_envs(&resolved_sess, &remote_cmd)?;
         return state.spawn_program(
             app,
@@ -1398,20 +1617,28 @@ fn cleanup_all_runtime_processes(app: &tauri::AppHandle) {
     pty::cleanup_stale_auth_dirs();
 }
 
-#[tauri::command]
-fn quit_app(app: AppHandle, state: tauri::State<'_, WindowBehaviorState>) {
+pub(crate) fn graceful_shutdown_and_exit(app: &AppHandle) {
     use tauri::Manager;
-    if let Some(w) = app.get_webview_window("main") {
-        let win = w.as_ref().window();
-        state.capture_from_window(&win);
-        if let Some(rdp_mgr) = app.try_state::<rdp_embed::EmbeddedRdpManager>() {
-            rdp_mgr.close_all_on_window(&win);
+    if let Some(state) = app.try_state::<WindowBehaviorState>() {
+        if let Some(w) = app.get_webview_window("main") {
+            let win = w.as_ref().window();
+            state.capture_from_window(&win);
+            if let Some(rdp_mgr) = app.try_state::<rdp_embed::EmbeddedRdpManager>() {
+                rdp_mgr.close_all_on_window(&win);
+            }
         }
+        state.persist_to_disk(app);
+        cleanup_all_runtime_processes(app);
+        state.quitting.store(true, Ordering::SeqCst);
+    } else {
+        cleanup_all_runtime_processes(app);
     }
-    state.persist_to_disk(&app);
-    cleanup_all_runtime_processes(&app);
-    state.quitting.store(true, Ordering::SeqCst);
     app.exit(0);
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    graceful_shutdown_and_exit(&app);
 }
 
 #[derive(Default, Clone)]
@@ -1703,10 +1930,14 @@ async fn get_tab_completions(
             let sess_id = sess.id.clone();
             let input_clone = input.clone();
             return tokio::task::spawn_blocking(move || {
-                let cursor = cursor_pos.min(input_clone.len());
+                let cursor = completion::utf16_offset_to_utf8_byte_index(&input_clone, cursor_pos);
                 let before_cursor = &input_clone[..cursor];
-                let replace_start = before_cursor.rfind(' ').map(|idx| idx + 1).unwrap_or(0);
-                let raw_token = &before_cursor[replace_start..];
+                let replace_start_utf8 = before_cursor.rfind(' ').map(|idx| idx + 1).unwrap_or(0);
+                let raw_token = &before_cursor[replace_start_utf8..];
+                let replace_start =
+                    completion::utf8_byte_index_to_utf16_offset(&input_clone, replace_start_utf8);
+                let replace_end =
+                    completion::utf8_byte_index_to_utf16_offset(&input_clone, before_cursor.len());
 
                 let help_output = match remote::probe_switch_help(&sess_id, before_cursor) {
                     Ok(out) => out,
@@ -1714,7 +1945,7 @@ async fn get_tab_completions(
                         return completion::TabCompletionResult {
                             token: raw_token.to_string(),
                             replace_start,
-                            replace_end: before_cursor.len(),
+                            replace_end,
                             candidates: Vec::new(),
                         };
                     }
@@ -1724,7 +1955,7 @@ async fn get_tab_completions(
                 completion::TabCompletionResult {
                     token: raw_token.to_string(),
                     replace_start,
-                    replace_end: before_cursor.len(),
+                    replace_end,
                     candidates,
                 }
             })
@@ -2726,6 +2957,9 @@ pub fn run() {
         })
         .setup(|app| {
             log_debug("[RUST SETUP] Entered setup hook!".to_string());
+            // Pre-warm local OpenSSH version & supported algorithm capabilities asynchronously
+            // so the first SSH session connect has 0ms probe overhead.
+            remote::prewarm_ssh_client_capabilities();
             {
                 use tauri::Manager;
                 if let Some(tb) = app.try_state::<toolbox::ToolboxManager>() {
@@ -3039,6 +3273,7 @@ pub fn run() {
             spawn_pty,
             write_pty,
             write_pty_raw,
+            set_pty_raw_mode,
             unified_pty_open_local,
             unified_pty_open_ssh,
             unified_pty_run_command,
@@ -3289,7 +3524,9 @@ pub fn run() {
             hub::hub_probe_remote_host,
             updater::get_runtime_arch,
             updater::fetch_update_manifest,
-            updater::download_update_installer
+            updater::download_update_installer,
+            updater::get_update_download_state,
+            updater::launch_update_installer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

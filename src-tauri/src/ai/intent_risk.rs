@@ -634,7 +634,7 @@ impl AiEngine {
             "pm2", "supervisorctl", "systemctl", "journalctl", "service", "timedatectl", "hostnamectl", "loginctl",
             "nmcli", "virsh", "qm", "pct", "zfs", "zpool", "lvdisplay", "vgdisplay", "pvdisplay", "lsblk", "blkid",
             "fdisk", "parted", "mount", "umount", "ollama", "nginx", "httpd", "apachectl",
-            "ssh", "scp", "rsync", "rclone", "sftp", "ping", "traceroute", "mtr", "telnet", "nc", "netcat", "socat",
+            "ssh", "scp", "rsync", "rclone", "sftp", "rz", "sz", "rc", "zc", "lrz", "lsz", "sx", "rx", "sb", "rb", "ping", "traceroute", "mtr", "telnet", "nc", "netcat", "socat",
             "netstat", "ss", "ip", "ifconfig", "iptables", "nft", "firewall-cmd", "ufw", "ethtool", "arp", "bridge",
             "ls", "ll", "la", "dir", "cd", "pwd", "cat", "tac", "more", "less", "head", "tail", "grep", "egrep",
             "fgrep", "rg", "awk", "sed", "cut", "sort", "uniq", "wc", "tr", "xargs", "tee", "find", "fd",
@@ -664,7 +664,8 @@ impl AiEngine {
         const FILE_ARG_COMMANDS: &[&str] = &[
             "ls", "ll", "la", "dir", "cd", "cat", "tac", "head", "tail", "less", "more", "mkdir",
             "rmdir", "touch", "cp", "mv", "rm", "ln", "chmod", "chown", "chgrp", "stat", "file",
-            "tar", "gzip", "gunzip", "zip", "unzip", "7z", "scp", "rsync", "rclone", "grep",
+            "tar", "gzip", "gunzip", "zip", "unzip", "7z", "scp", "rsync", "rclone",
+            "rz", "sz", "rc", "zc", "lrz", "lsz", "sx", "rx", "sb", "rb", "grep",
             "egrep", "fgrep", "rg", "awk", "sed", "find", "fd", "diff", "cmp", "echo", "printf",
             "vim", "vi", "nvim", "nano", "open", "git", "python", "python3", "node", "bash", "sh",
             "del", "copy", "move", "ren", "description", "desc",
@@ -742,9 +743,46 @@ impl AiEngine {
 
         if is_known || is_path_or_exec || has_cli_flags || has_shell_operators {
             if !has_shell_operators {
+                let is_file_path_args = FILE_ARG_COMMANDS.contains(&first_word.as_str())
+                    && raw_tokens.len() >= 2
+                    && !unquoted_no_tpl.contains("怎么")
+                    && !unquoted_no_tpl.contains("如何")
+                    && !unquoted_no_tpl.contains("怎样")
+                    && !unquoted_no_tpl.contains("为什么")
+                    && !unquoted_no_tpl.contains("为啥")
+                    && !unquoted_no_tpl.contains("啥意思")
+                    && !unquoted_no_tpl.contains("什么意思")
+                    && !unquoted_no_tpl.contains("请问")
+                    && !unquoted_no_tpl.contains("帮我")
+                    && !unquoted_no_tpl.contains("用法")
+                    && !unquoted_no_tpl.contains('？')
+                    && !unquoted_no_tpl.contains('：')
+                    && !unquoted_no_tpl.contains('?')
+                    && {
+                        let non_flag_args: Vec<&str> = raw_tokens[1..]
+                            .iter()
+                            .copied()
+                            .filter(|t| !t.starts_with('-'))
+                            .collect();
+                        !non_flag_args.is_empty()
+                            && non_flag_args.iter().all(|tok| {
+                                tok.contains('/')
+                                    || tok.contains('\\')
+                                    || tok
+                                        .rsplit_once('.')
+                                        .map(|(stem, ext)| {
+                                            !stem.is_empty()
+                                                && !ext.is_empty()
+                                                && ext.len() <= 8
+                                                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                                        })
+                                        .unwrap_or(false)
+                            })
+                    };
+
                 // Unquoted CJK prose after a known CLI binary
                 let has_unquoted_intl = unquoted_no_tpl.chars().any(Self::is_international_script_char);
-                if has_unquoted_intl && !is_path_or_exec && !has_cli_flags {
+                if has_unquoted_intl && !is_path_or_exec && !has_cli_flags && !is_file_path_args {
                     let has_cjk_cue = unquoted_no_tpl.contains("怎么")
                         || unquoted_no_tpl.contains("如何")
                         || unquoted_no_tpl.contains("怎样")
@@ -773,12 +811,13 @@ impl AiEngine {
                 }
 
                 // Check if user wrote a natural-language question about the command (outside quotes)
-                let is_question = lower.contains("how to")
-                    || lower.contains("how do")
-                    || lower.contains("usage")
-                    || lower.contains("what is")
-                    || unquoted_trimmed.ends_with('?')
-                    || unquoted_trimmed.ends_with('？');
+                let is_question = !is_file_path_args
+                    && (lower.contains("how to")
+                        || lower.contains("how do")
+                        || lower.contains("usage")
+                        || lower.contains("what is")
+                        || unquoted_trimmed.ends_with('?')
+                        || unquoted_trimmed.ends_with('？'));
                 if is_question {
                     return true;
                 }
@@ -1537,6 +1576,24 @@ mod ai_intent_unit_tests {
             assert!(!AiEngine::is_ai_intent(cmd), "Expected CLI for: {}", cmd);
         }
         assert!(AiEngine::is_ai_intent("display this error message please"));
+    }
+
+    #[test]
+    fn test_zmodem_sz_rz_with_cjk_filenames_stays_cli() {
+        for cmd in [
+            "sz 思科服务器维修报告.pdf",
+            "sz -y 思科服务器维修报告.pdf",
+            "sz 故障排查报告.pdf",
+            "sz test.txt",
+            "rz",
+            "rz -be",
+            "rc 报表.xlsx",
+            "cat 报错日志.log",
+        ] {
+            assert!(!AiEngine::is_ai_intent(cmd), "Expected CLI for: {}", cmd);
+        }
+        assert!(AiEngine::is_ai_intent("sz 怎么下载文件"));
+        assert!(AiEngine::is_ai_intent("rz 为什么卡住了"));
     }
 }
 

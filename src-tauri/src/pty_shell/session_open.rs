@@ -15,12 +15,55 @@ use super::command_builder::build_unified_ssh_args_and_envs;
 use super::output_clean::build_clean_output;
 use super::protocol::{
     detect_explicit_osc133_shell_banner, detect_non_posix_raw_shell,
-    looks_like_interactive_login_menu, looks_like_network_switch_banner,
-    looks_like_non_posix_bootstrap_error, looks_like_ssh_auth_error,
-    looks_like_strict_posix_prompt, should_fallback_to_switch_on_handshake_timeout,
+    extract_ssh_premature_close_detail, line_looks_like_password_prompt,
+    looks_like_angle_path_prompt, looks_like_interactive_login_menu,
+    looks_like_network_switch_banner, looks_like_non_posix_bootstrap_error,
+    looks_like_ssh_auth_error, looks_like_strict_posix_prompt,
+    should_fallback_to_switch_on_handshake_timeout,
 };
 use super::types::{next_canvas_epoch, ShellKind, UnifiedAltScreenEvent, UnifiedSessionInfo};
 use super::{emit_unified_state_frame, UnifiedPtyManager};
+
+/// Evaluates whether `open_ssh` should auto-answer an interactive TTY `password:` prompt
+/// (emitted by older Windows 10 OpenSSH < 8.4 which ignores `SSH_ASKPASS_REQUIRE=force`).
+/// Uses non-empty line count (NOT raw byte length) so `ssh.exe`'s echoed `\r\n` after password
+/// submission NEVER triggers a second password write into the freshly logged-in remote shell
+/// (which would both leak the password and trigger RHEL/Rocky `PackageKit-command-not-found`
+/// D-Bus stalls for 5-10 seconds!).
+pub(super) fn should_answer_pty_password_prompt(
+    pre_ready_plain: &str,
+    last_non_empty: &str,
+    has_jump_pass: bool,
+    has_target_pass: bool,
+    pty_password_sent: u8,
+    last_pty_pass_non_empty_lines: usize,
+) -> (bool, usize, bool) {
+    let is_pwd_line = !last_non_empty.is_empty()
+        && line_looks_like_password_prompt(last_non_empty)
+        && !remote::is_ssh_otp_prompt(last_non_empty);
+    if !is_pwd_line {
+        return (false, 0, false);
+    }
+    let non_empty_lines = pre_ready_plain
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    let max_sends: u8 = if has_jump_pass && has_target_pass {
+        2
+    } else if has_jump_pass || has_target_pass {
+        1
+    } else {
+        0
+    };
+    let should_send = max_sends > 0
+        && pty_password_sent < max_sends
+        && non_empty_lines > last_pty_pass_non_empty_lines;
+    // Stay in waiting-for-auth mode whenever a saved password is present (either about to be sent
+    // or already sent while sshd PAM verifies it) so `password:` is NEVER misclassified as an
+    // interactive login menu or fed the POSIX bootstrap script.
+    let waiting_on_pwd = max_sends > 0;
+    (should_send, non_empty_lines, waiting_on_pwd)
+}
 
 impl UnifiedPtyManager {
     /// Opens (or re-opens) a persistent Unified Real PTY for a local PowerShell / Bash / Zsh session.
@@ -318,7 +361,7 @@ unset _AIT_ORIG_ENV ENV\n\
             }
             let (guard, _) = sess
                 .notify
-                .wait_timeout(rt, rem.min(Duration::from_millis(100)))
+                .wait_timeout(rt, rem.min(Duration::from_millis(25)))
                 .unwrap_or_else(|e| e.into_inner());
             rt = guard;
         }
@@ -369,7 +412,9 @@ unset _AIT_ORIG_ENV ENV\n\
         let r = rows.max(12);
         let nonce = format!("{:x}", uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF);
 
+        let open_started_at = Instant::now();
         let (program, args, envs, cleanup) = build_unified_ssh_args_and_envs(&app, &sess_cfg)?;
+        let t_args_ms = open_started_at.elapsed().as_millis();
         let askpass_dir_for_otp = cleanup.clone();
         let sess = self.spawn_unified_pty(
             app.clone(),
@@ -386,6 +431,10 @@ unset _AIT_ORIG_ENV ENV\n\
             r,
             Some(sess_cfg.clone()),
         )?;
+        let t_spawn_ms = open_started_at.elapsed().as_millis();
+        let mut t_first_byte_ms: Option<u128> = None;
+        let mut t_pass_sent_ms: Option<u128> = None;
+        let mut t_injected_ms: Option<u128> = None;
 
         // Phase A: wait briefly for initial SSH handshake & remote prompt/banner (detecting auth
         // errors, switch prompts, native OSC 133 non-POSIX shells, or interactive login menus).
@@ -404,6 +453,18 @@ unset _AIT_ORIG_ENV ENV\n\
         let mut injected_at: Option<Instant> = None;
         let mut last_len = 0usize;
         let mut quiet_since: Option<Instant> = None;
+        let mut pty_password_sent: u8 = 0;
+        let mut last_pty_pass_non_empty_lines: usize = 0;
+        let fallback_target_pass = sess_cfg
+            .password
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let fallback_jump_pass = sess_cfg
+            .jump_host_password
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
 
         {
             let mut rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -421,6 +482,9 @@ unset _AIT_ORIG_ENV ENV\n\
                 }
                 let cur_len = rt.pre_ready_plain.len();
                 if cur_len > last_len {
+                    if t_first_byte_ms.is_none() {
+                        t_first_byte_ms = Some(open_started_at.elapsed().as_millis());
+                    }
                     last_len = cur_len;
                     quiet_since = Some(Instant::now());
                 }
@@ -565,7 +629,64 @@ unset _AIT_ORIG_ENV ENV\n\
                         self.close_session(&session_id);
                         return Err(format!("SSH_2FA_REQUIRED::{}", otp_prompt));
                     }
-                    let is_strict_shell = looks_like_strict_posix_prompt(last_non_empty);
+                    // Compatibility fallback for older Windows 10 OpenSSH (< 8.4, e.g. 8.1p1 / 7.7p1)
+                    // which ignores `SSH_ASKPASS_REQUIRE=force` inside a ConPTY and prints a direct
+                    // TTY `password:` prompt instead: auto-answer ONCE per unique non-empty prompt
+                    // line and stay in waiting-for-auth mode until post-auth output arrives.
+                    let (should_send_pwd, non_empty_lines, waiting_on_pwd) =
+                        should_answer_pty_password_prompt(
+                            &rt.pre_ready_plain,
+                            last_non_empty,
+                            fallback_jump_pass.is_some(),
+                            fallback_target_pass.is_some(),
+                            pty_password_sent,
+                            last_pty_pass_non_empty_lines,
+                        );
+                    if should_send_pwd
+                        && quiet_since
+                            .map(|t| t.elapsed() >= Duration::from_millis(10))
+                            .unwrap_or(false)
+                    {
+                        let chosen_pass = if pty_password_sent == 0 && fallback_jump_pass.is_some() {
+                            fallback_jump_pass.as_deref()
+                        } else {
+                            fallback_target_pass.as_deref()
+                        };
+                        if let Some(pwd) = chosen_pass {
+                            pty_password_sent += 1;
+                            last_pty_pass_non_empty_lines = non_empty_lines;
+                            quiet_since = None;
+                            if t_pass_sent_ms.is_none() {
+                                t_pass_sent_ms = Some(open_started_at.elapsed().as_millis());
+                            }
+                            drop(rt);
+                            let mut payload = pwd.as_bytes().to_vec();
+                            payload.push(b'\r');
+                            if let Err(e) = sess.write_raw(&payload) {
+                                self.close_session(&session_id);
+                                return Err(e);
+                            }
+                            rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                    }
+                    if waiting_on_pwd {
+                        // Still sitting on `user@host's password:` while sshd verifies the
+                        // password; never misclassify this as an interactive login menu or inject
+                        // POSIX bootstrap before the remote shell prompt appears.
+                        let (guard, _) = sess
+                            .notify
+                            .wait_timeout(rt, Duration::from_millis(20))
+                            .unwrap_or_else(|e| e.into_inner());
+                        rt = guard;
+                        continue;
+                    }
+                    let is_strict_shell = looks_like_strict_posix_prompt(last_non_empty)
+                        || looks_like_angle_path_prompt(last_non_empty)
+                        || (last_non_empty.len() <= 80
+                            && (last_non_empty.ends_with('❯')
+                                || last_non_empty.ends_with('➜')
+                                || last_non_empty.ends_with('λ')));
                     let is_login_menu = !is_strict_shell
                         && !last_non_empty.is_empty()
                         && (rt.pre_ready_saw_tui
@@ -576,15 +697,15 @@ unset _AIT_ORIG_ENV ENV\n\
                     let is_bastion_connecting = !is_strict_shell
                         && (last_non_empty.to_ascii_lowercase().starts_with("connecting to ")
                             || last_non_empty.starts_with("正在连接"));
-                    // Fast settle (120ms) when a genuine POSIX shell prompt is already visible;
-                    // 180ms when an interactive login menu is visible; 1500ms when only `Last login:`
+                    // Fast settle (45ms) when a genuine POSIX/custom shell prompt is already visible;
+                    // 150ms when an interactive login menu is visible; 650ms when only `Last login:`
                     // or MOTD arrived so slow `.profile` scripts finish printing before we decide.
                     let required_quiet = if is_strict_shell {
-                        Duration::from_millis(120)
+                        Duration::from_millis(45)
                     } else if is_login_menu {
-                        Duration::from_millis(180)
+                        Duration::from_millis(150)
                     } else {
-                        Duration::from_millis(1500)
+                        Duration::from_millis(650)
                     };
                     let settled = !is_bastion_connecting
                         && quiet_since
@@ -631,6 +752,7 @@ unset _AIT_ORIG_ENV ENV\n\
                         }
                         injected = true;
                         injected_at = Some(Instant::now());
+                        t_injected_ms = Some(open_started_at.elapsed().as_millis());
                         drop(rt);
                         // Suppress remote PTY echo before streaming chunked bootstrap lines
                         // (<= 540 bytes each) so zero base64 characters ever leak into scrollback
@@ -640,7 +762,7 @@ unset _AIT_ORIG_ENV ENV\n\
                             self.close_session(&session_id);
                             return Err(e);
                         }
-                        std::thread::sleep(Duration::from_millis(15));
+                        std::thread::sleep(Duration::from_millis(6));
                         let chunks = build_posix_bootstrap_chunks(&nonce, c, r);
                         for (i, chunk) in chunks.iter().enumerate() {
                             if let Err(e) = sess.write_raw(chunk.as_bytes()) {
@@ -648,7 +770,7 @@ unset _AIT_ORIG_ENV ENV\n\
                                 return Err(e);
                             }
                             if i + 1 < chunks.len() {
-                                std::thread::sleep(Duration::from_millis(12));
+                                std::thread::sleep(Duration::from_millis(4));
                             }
                         }
                         rt = sess.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -658,7 +780,7 @@ unset _AIT_ORIG_ENV ENV\n\
 
                 let (guard, _) = sess
                     .notify
-                    .wait_timeout(rt, Duration::from_millis(80))
+                    .wait_timeout(rt, Duration::from_millis(20))
                     .unwrap_or_else(|e| e.into_inner());
                 rt = guard;
             }
@@ -751,6 +873,16 @@ unset _AIT_ORIG_ENV ENV\n\
                 if used_2fa {
                     remote::mark_ssh_2fa_session(&session_id, true);
                 }
+                crate::log_debug(format!(
+                    "[SSH TIMING] ready host={} total={}ms args={}ms spawn={}ms first_byte={:?}ms pass_sent={:?}ms inject={:?}ms",
+                    sess_cfg.host.as_deref().unwrap_or(""),
+                    open_started_at.elapsed().as_millis(),
+                    t_args_ms,
+                    t_spawn_ms,
+                    t_first_byte_ms,
+                    t_pass_sent_ms,
+                    t_injected_ms
+                ));
                 return Ok(info);
             }
 
@@ -781,8 +913,15 @@ unset _AIT_ORIG_ENV ENV\n\
             }
 
             if !rt.alive {
-                let err = looks_like_ssh_auth_error(&rt.pre_ready_plain)
-                    .unwrap_or_else(|| "SSH connection closed before shell became ready".to_string());
+                let err = looks_like_ssh_auth_error(&rt.pre_ready_plain).unwrap_or_else(|| {
+                    match extract_ssh_premature_close_detail(&rt.pre_ready_plain) {
+                        Some(detail) => format!(
+                            "SSH connection closed before shell became ready ({})",
+                            detail
+                        ),
+                        None => "SSH connection closed before shell became ready".to_string(),
+                    }
+                });
                 drop(rt);
                 self.close_session(&session_id);
                 if let Some(trace) = askpass_trace {
@@ -925,5 +1064,52 @@ unset _AIT_ORIG_ENV ENV\n\
             None,
         );
         info
+    }
+}
+
+#[cfg(test)]
+mod session_open_tests {
+    use super::should_answer_pty_password_prompt;
+
+    #[test]
+    fn pty_password_fallback_sends_once_and_never_retriggers_on_echoed_newline() {
+        // 1. Initial Win10 OpenSSH 8.1p1 password prompt -> sends once
+        let (send1, lines1, wait1) = should_answer_pty_password_prompt(
+            "root@10.0.2.200's password:",
+            "root@10.0.2.200's password:",
+            false,
+            true,
+            0,
+            0,
+        );
+        assert!(send1);
+        assert_eq!(lines1, 1);
+        assert!(wait1);
+
+        // 2. OpenSSH echoes `\r\n` after Enter (byte length grows, non-empty line count stays 1):
+        // MUST NOT send password a second time (would leak into bash / trigger PackageKit stall),
+        // and MUST stay in waiting_on_pwd so it is never misclassified as an interactive login menu!
+        let (send2, _, wait2) = should_answer_pty_password_prompt(
+            "root@10.0.2.200's password:\n",
+            "root@10.0.2.200's password:",
+            false,
+            true,
+            1,
+            lines1,
+        );
+        assert!(!send2);
+        assert!(wait2);
+
+        // 3. Post-auth banner & shell prompt arrives -> exits waiting_on_pwd cleanly
+        let (send3, _, wait3) = should_answer_pty_password_prompt(
+            "root@10.0.2.200's password:\nActivate the web console...\n[root@ks ~]#",
+            "[root@ks ~]#",
+            false,
+            true,
+            1,
+            lines1,
+        );
+        assert!(!send3);
+        assert!(!wait3);
     }
 }

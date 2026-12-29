@@ -12,7 +12,7 @@ import { TerminalContextMenu } from './TerminalContextMenu';
 import { TerminalSearchBar } from './TerminalSearchBar';
 import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { useXtermSearch } from '../hooks/useXtermSearch';
-import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
+import { ZmodemHandler, ZmodemTransferState, base64ToUint8Array } from '../utils/zmodem';
 import { detectTotpChallenge } from '../utils/totpDetector';
 import { generateSingleTotpCode, listTotpEntries } from '../utils/vault';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
@@ -31,6 +31,7 @@ interface NativeTerminalProps {
   onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
   isSplitMode?: boolean;
   onCloseSplit?: () => void;
+  onRestoreSingle?: () => void;
 }
 
 export const NativeTerminal: React.FC<NativeTerminalProps> = ({
@@ -42,6 +43,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   onSplitScreen,
   isSplitMode = false,
   onCloseSplit,
+  onRestoreSingle,
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
@@ -394,6 +396,20 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
         }
       );
 
+      // 0. Listen for lossless raw binary PTY events (ZMODEM on Unix PTY)
+      const uRaw = await listen<string>(`pty-raw-${ptyId}`, (event) => {
+        if (disposed) return;
+        const b64 = event.payload;
+        if (!b64) return;
+        const bytes = base64ToUint8Array(b64);
+        if (zmodemHandlerRef.current) {
+          zmodemHandlerRef.current.consume(bytes);
+        } else {
+          term.write(bytes);
+        }
+      });
+      sessionUnlisteners.push(uRaw);
+
       // 1. Listen for PTY output
       outputTailRef.current = '';
       expectStepIndexRef.current = 0;
@@ -721,12 +737,21 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
               {zmodemState.status === 'completed' ? (
                 <span className="text-emerald-400 font-medium">{t('zmodem_transfer_complete')}</span>
               ) : zmodemState.status === 'error' ? (
-                <span className="text-rose-400 font-medium">{zmodemState.error || t('zmodem_transfer_failed')}</span>
+                <span className="text-rose-400 font-medium">
+                  {zmodemState.conptyCorrupted
+                    ? t('zmodem_conpty_hint')
+                    : zmodemState.error || t('zmodem_transfer_failed')}
+                </span>
               ) : (
                 <span>{(zmodemState.transferredBytes / 1024).toFixed(0)} KB / {(zmodemState.fileSize / 1024).toFixed(0)} KB</span>
               )}
             </span>
           </div>
+          {zmodemState.savedPath && (
+            <div className="text-[10px] text-emerald-300/90 font-mono break-all leading-snug">
+              {t('zmodem_saved_to')}: {zmodemState.savedPath}
+            </div>
+          )}
         </div>
       )}
 
@@ -876,6 +901,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
           isSplitMode={isSplitMode}
           onSplitScreen={onSplitScreen}
           onCloseSplit={onCloseSplit}
+          onRestoreSingle={onRestoreSingle}
           showAiProcess={false}
           onToggleAiProcess={() => {}}
           onCopy={() => {

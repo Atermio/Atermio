@@ -1,9 +1,52 @@
+use base64::Engine as _;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize, Child};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
+
+/// Detects ZMODEM binary protocol headers (`**\x18B` or `*\x18B`) and 5x CAN cancel frames
+/// across streaming byte-chunk boundaries so Unix PTY readers can switch to lossless Base64
+/// `pty-raw-{id}` delivery before UTF-8/GB18030 decoding corrupts 8-bit ZMODEM bytes.
+pub(crate) struct ZmodemRawDetector {
+    tail: [u8; 4],
+    tail_len: usize,
+}
+
+impl ZmodemRawDetector {
+    pub(crate) fn new() -> Self {
+        Self {
+            tail: [0; 4],
+            tail_len: 0,
+        }
+    }
+
+    /// Scans `chunk` (chained with up to 4 trailing bytes from the previous read) for a
+    /// ZMODEM frame header (`**\x18B` or `*\x18B`).
+    pub(crate) fn feed_detect_start(&mut self, chunk: &[u8]) -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        let mut window = Vec::with_capacity(self.tail_len + chunk.len());
+        window.extend_from_slice(&self.tail[..self.tail_len]);
+        window.extend_from_slice(chunk);
+
+        let detected = window.windows(4).any(|w| w == b"**\x18B")
+            || window.windows(3).any(|w| w == b"*\x18B");
+
+        let keep = window.len().min(4);
+        self.tail[..keep].copy_from_slice(&window[window.len() - keep..]);
+        self.tail_len = keep;
+        detected
+    }
+
+    pub(crate) fn contains_cancel_or_oo(chunk: &[u8]) -> bool {
+        chunk.windows(5).any(|w| w == [0x18, 0x18, 0x18, 0x18, 0x18])
+    }
+}
 
 fn safe_remove_path(p: std::path::PathBuf) {
     if p.is_dir() {
@@ -226,14 +269,37 @@ pub fn cleanup_stale_auth_dirs() {
     }
 }
 
+pub enum PtyChild {
+    Portable(Box<dyn Child + Send>),
+    RawPipe(std::process::Child),
+}
+
+impl PtyChild {
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Portable(c) => c.kill(),
+            Self::RawPipe(c) => c.kill(),
+        }
+    }
+
+    pub fn try_wait_code(&mut self) -> std::io::Result<Option<i32>> {
+        match self {
+            Self::Portable(c) => Ok(c.try_wait()?.map(|s| s.exit_code() as i32)),
+            Self::RawPipe(c) => Ok(c.try_wait()?.map(|s| s.code().unwrap_or(0))),
+        }
+    }
+}
+
 pub struct PtySession {
-    pub master: Box<dyn MasterPty + Send>,
+    pub master: Option<Box<dyn MasterPty + Send>>,
     pub writer: Box<dyn Write + Send>,
-    pub child: Box<dyn Child + Send>,
+    pub child: PtyChild,
     /// Temporary files to clean up on session exit
     pub cleanup_file: Option<std::path::PathBuf>,
     /// Live output tap channel for AI Copilot / Inbound MCP foreground sub-CLI execution
     pub broadcast_tx: tokio::sync::broadcast::Sender<String>,
+    /// When true, PTY output bypasses UTF-8/GB18030 decoding and emits lossless Base64 `pty-raw-{id}`
+    pub raw_mode: Arc<AtomicBool>,
 }
 
 struct StandbyPty {
@@ -316,8 +382,11 @@ impl PtyManager {
         let session_id = opts.id.clone();
         let rec_session_id = session_id.clone();
         let event_name = format!("pty-data-{}", session_id);
+        let raw_event_name = format!("pty-raw-{}", session_id);
         let (broadcast_tx, _) = tokio::sync::broadcast::channel::<String>(256);
         let broadcast_tx_reader = broadcast_tx.clone();
+        let raw_mode = Arc::new(AtomicBool::new(false));
+        let raw_mode_reader = Arc::clone(&raw_mode);
 
         // Spawn background reader thread
         std::thread::spawn(move || {
@@ -326,11 +395,31 @@ impl PtyManager {
             // Carry incomplete trailing UTF-8 sequences across reads so multi-byte
             // characters (e.g. CJK) split between two reads are not decoded as U+FFFD.
             let mut carry: Vec<u8> = Vec::new();
+            let mut zdet = ZmodemRawDetector::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break, // EOF
                     Ok(n) => {
-                        carry.extend_from_slice(&buf[..n]);
+                        let raw_slice = &buf[..n];
+                        let is_raw = raw_mode_reader.load(Ordering::Acquire)
+                            || zdet.feed_detect_start(raw_slice);
+                        if is_raw {
+                            raw_mode_reader.store(true, Ordering::Release);
+                            if !carry.is_empty() {
+                                let flushed = decode_pty_bytes_smart(&carry);
+                                carry.clear();
+                                if !flushed.is_empty() {
+                                    let _ = app.emit(&event_name, flushed);
+                                }
+                            }
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(raw_slice);
+                            let _ = app.emit(&raw_event_name, b64);
+                            if ZmodemRawDetector::contains_cancel_or_oo(raw_slice) {
+                                raw_mode_reader.store(false, Ordering::Release);
+                            }
+                            continue;
+                        }
+                        carry.extend_from_slice(raw_slice);
                         let valid_up_to = utf8_complete_prefix_len(&carry);
                         if valid_up_to > 0 {
                             let chunk: Vec<u8> = carry.drain(..valid_up_to).collect();
@@ -359,11 +448,12 @@ impl PtyManager {
         sessions.insert(
             session_id,
             PtySession {
-                master: pair.master,
+                master: Some(pair.master),
                 writer,
-                child,
+                child: PtyChild::Portable(child),
                 cleanup_file: None,
                 broadcast_tx,
+                raw_mode,
             },
         );
 
@@ -433,6 +523,7 @@ impl PtyManager {
             .map_err(|e| format!("Failed to write to PTY: {}", e))?;
 
         let data_event = format!("pty-data-{}", id);
+        let raw_event = format!("pty-raw-{}", id);
         let exit_event = format!("pty-exit-{}", id);
         let app_reader = app.clone();
         let sessions_arc = Arc::clone(&self.sessions);
@@ -441,16 +532,35 @@ impl PtyManager {
         let exit_event_reader = exit_event.clone();
         let (broadcast_tx, _) = tokio::sync::broadcast::channel::<String>(256);
         let broadcast_tx_reader = broadcast_tx.clone();
+        let raw_mode = Arc::new(AtomicBool::new(false));
+        let raw_mode_reader = Arc::clone(&raw_mode);
 
         std::thread::spawn(move || {
             use tauri::Manager;
             let mut buf = [0u8; 8192];
             let mut decoder = PtyStreamDecoder::new(encoding.as_deref());
+            let mut zdet = ZmodemRawDetector::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let text = decoder.decode_chunk(&buf[..n]);
+                        let raw_slice = &buf[..n];
+                        let is_raw = raw_mode_reader.load(Ordering::Acquire)
+                            || zdet.feed_detect_start(raw_slice);
+                        if is_raw {
+                            raw_mode_reader.store(true, Ordering::Release);
+                            let pending = decoder.finish();
+                            if !pending.is_empty() {
+                                let _ = app_reader.emit(&data_event, pending);
+                            }
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(raw_slice);
+                            let _ = app_reader.emit(&raw_event, b64);
+                            if ZmodemRawDetector::contains_cancel_or_oo(raw_slice) {
+                                raw_mode_reader.store(false, Ordering::Release);
+                            }
+                            continue;
+                        }
+                        let text = decoder.decode_chunk(raw_slice);
                         if !text.is_empty() {
                             if let Some(rec) =
                                 app_reader.try_state::<crate::recorder::SessionRecorderManager>()
@@ -480,7 +590,7 @@ impl PtyManager {
             std::thread::sleep(std::time::Duration::from_millis(120));
             let mut guard = sessions_arc_reader.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut sess) = guard.remove(&id_reader) {
-                let code = sess.child.try_wait().ok().flatten().map(|s| s.exit_code() as i32).unwrap_or(0);
+                let code = sess.child.try_wait_code().ok().flatten().unwrap_or(0);
                 let _ = sess.child.kill();
                 drop(guard);
                 if let Some(p) = sess.cleanup_file {
@@ -493,11 +603,12 @@ impl PtyManager {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
             id.clone(),
             PtySession {
-                master: pair.master,
+                master: Some(pair.master),
                 writer,
-                child,
+                child: PtyChild::Portable(child),
                 cleanup_file,
                 broadcast_tx,
+                raw_mode,
             },
         );
 
@@ -507,17 +618,17 @@ impl PtyManager {
             let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
             let status = match guard.get_mut(&id) {
                 None => break, // Already closed by close()
-                Some(s) => s.child.try_wait(),
+                Some(s) => s.child.try_wait_code(),
             };
             match status {
-                Ok(Some(st)) => {
+                Ok(Some(code)) => {
                     let removed = guard.remove(&id);
                     drop(guard);
                     if let Some(p) = removed.and_then(|s| s.cleanup_file) {
                         safe_remove_path(p);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(120));
-                    let _ = app.emit(&exit_event, st.exit_code() as i32);
+                    let _ = app.emit(&exit_event, code);
                     break;
                 }
                 Ok(None) => continue,
@@ -534,6 +645,175 @@ impl PtyManager {
         });
 
         Ok(())
+    }
+
+    /// Spawns a program over 8-bit clean binary stdio pipes (NO PTY / NO Windows ConPTY).
+    /// Used for SSH ZMODEM (`rz`/`sz`) so arbitrary 0x80..0xFF bytes survive Windows without
+    /// ConPTY UTF-16 console corruption:
+    /// - stdout raw bytes -> Base64 `pty-raw-{id}` events
+    /// - stderr text -> UTF-8 `pty-data-{id}` events (errors like `rz: command not found`)
+    /// - stdin -> `write_raw()` writes raw bytes directly to the pipe
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_raw_pipe_program(
+        &self,
+        app: AppHandle,
+        id: String,
+        program: String,
+        args: Vec<String>,
+        envs: Vec<(String, String)>,
+        cwd: Option<String>,
+        cleanup_file: Option<std::path::PathBuf>,
+        encoding: Option<String>,
+    ) -> Result<(), String> {
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if sessions.contains_key(&id) {
+                return Err(format!("PTY session {} already exists", id));
+            }
+        }
+
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in &envs {
+            cmd.env(k, v);
+        }
+        if let Some(dir) = cwd.as_ref().filter(|d| !d.trim().is_empty()) {
+            if std::path::Path::new(dir).is_dir() {
+                cmd.current_dir(dir);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start raw binary transfer ({}): {}", program, e))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to acquire stdin pipe for raw binary transfer".to_string())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to acquire stdout pipe for raw binary transfer".to_string())?;
+        let stderr = child.stderr.take();
+
+        let raw_event = format!("pty-raw-{}", id);
+        let data_event = format!("pty-data-{}", id);
+        let exit_event = format!("pty-exit-{}", id);
+        let (broadcast_tx, _) = tokio::sync::broadcast::channel::<String>(256);
+        let broadcast_tx_err = broadcast_tx.clone();
+        let raw_mode = Arc::new(AtomicBool::new(true));
+
+        let app_stdout = app.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
+                        let _ = app_stdout.emit(&raw_event, b64);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        if let Some(mut err_pipe) = stderr {
+            let app_stderr = app.clone();
+            let err_event = data_event.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut decoder = PtyStreamDecoder::new(encoding.as_deref());
+                loop {
+                    match err_pipe.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let text = decoder.decode_chunk(&buf[..n]);
+                            if !text.is_empty() {
+                                let _ = broadcast_tx_err.send(text.clone());
+                                let _ = app_stderr.emit(&err_event, text);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let tail = decoder.finish();
+                if !tail.is_empty() {
+                    let _ = broadcast_tx_err.send(tail.clone());
+                    let _ = app_stderr.emit(&err_event, tail);
+                }
+            });
+        }
+
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            id.clone(),
+            PtySession {
+                master: None,
+                writer: Box::new(stdin),
+                child: PtyChild::RawPipe(child),
+                cleanup_file,
+                broadcast_tx,
+                raw_mode,
+            },
+        );
+
+        let sessions_arc = Arc::clone(&self.sessions);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let status = match guard.get_mut(&id) {
+                None => break,
+                Some(s) => s.child.try_wait_code(),
+            };
+            match status {
+                Ok(Some(code)) => {
+                    let removed = guard.remove(&id);
+                    drop(guard);
+                    if let Some(p) = removed.and_then(|s| s.cleanup_file) {
+                        safe_remove_path(p);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    let _ = app.emit(&exit_event, code);
+                    break;
+                }
+                Ok(None) => continue,
+                Err(_) => {
+                    let removed = guard.remove(&id);
+                    drop(guard);
+                    if let Some(p) = removed.and_then(|s| s.cleanup_file) {
+                        safe_remove_path(p);
+                    }
+                    let _ = app.emit(&exit_event, -1i32);
+                    break;
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Toggles lossless Base64 `pty-raw-{id}` mode for a running PTY session (used by ZMODEM).
+    pub fn set_raw_mode(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = sessions.get(id) {
+            // RawPipe sessions always stay in raw mode on stdout
+            if session.master.is_some() {
+                session.raw_mode.store(enabled, Ordering::Release);
+            }
+            Ok(())
+        } else {
+            Ok(())
+        }
     }
 
     /// Pre-warms an interactive PTY channel with the remote SSH host
@@ -768,11 +1048,12 @@ impl PtyManager {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
             target_id.to_string(),
             PtySession {
-                master: standby.master,
+                master: Some(standby.master),
                 writer: standby.writer,
-                child: standby.child,
+                child: PtyChild::Portable(standby.child),
                 cleanup_file: standby.cleanup_file,
                 broadcast_tx: standby.broadcast_tx,
+                raw_mode: Arc::new(AtomicBool::new(false)),
             },
         );
 
@@ -785,17 +1066,17 @@ impl PtyManager {
             let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
             let status = match guard.get_mut(&id_str) {
                 None => break,
-                Some(s) => s.child.try_wait(),
+                Some(s) => s.child.try_wait_code(),
             };
             match status {
-                Ok(Some(st)) => {
+                Ok(Some(code)) => {
                     let removed = guard.remove(&id_str);
                     drop(guard);
                     if let Some(p) = removed.and_then(|s| s.cleanup_file) {
                         safe_remove_path(p);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(120));
-                    let _ = app.emit(&exit_event, st.exit_code() as i32);
+                    let _ = app.emit(&exit_event, code);
                     break;
                 }
                 Ok(None) => continue,
@@ -862,15 +1143,16 @@ impl PtyManager {
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = sessions.get(id) {
-            session
-                .master
-                .resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|e| format!("Resize failed: {}", e))?;
+            if let Some(master) = session.master.as_ref() {
+                master
+                    .resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .map_err(|e| format!("Resize failed: {}", e))?;
+            }
             Ok(())
         } else {
             Err(format!("Session {} not found", id))
@@ -914,7 +1196,7 @@ impl PtyManager {
         let mut matched: Option<String> = None;
         for (k, sess) in guard.iter_mut() {
             if (k.starts_with(&fg_prefix) || k.starts_with(&sub_prefix))
-                && sess.child.try_wait().ok().flatten().is_none()
+                && sess.child.try_wait_code().ok().flatten().is_none()
             {
                 matched = Some(k.clone());
                 break;
@@ -1148,5 +1430,16 @@ mod pty_tests {
             normalize_conpty_soft_wraps(s2),
             "LISTEN     0      128    :::*     users:((\"sshd\",pid=1258,fd=4))\r\n"
         );
+    }
+
+    #[test]
+    fn test_zmodem_raw_detector_handles_split_chunks_and_cancel() {
+        let mut det = super::ZmodemRawDetector::new();
+        assert!(!det.feed_detect_start(b"rz waiting to receive.**"));
+        assert!(det.feed_detect_start(b"\x18B0100000023be50\r\x8a"));
+        assert!(super::ZmodemRawDetector::contains_cancel_or_oo(
+            b"\x18\x18\x18\x18\x18\x08\x08"
+        ));
+        assert!(!super::ZmodemRawDetector::contains_cancel_or_oo(b"\x18\x18\x18\x18"));
     }
 }

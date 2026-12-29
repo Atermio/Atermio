@@ -12,7 +12,7 @@ import { checkVersions, computeNextVersion, normalizeSemver, syncVersions } from
 
 function createFixtureRepo(initialVersion: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atermio-ver-test-'));
-  fs.mkdirSync(path.join(dir, 'src-tauri'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'src-tauri', 'linux'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'replaykit'), { recursive: true });
 
   fs.writeFileSync(
@@ -67,6 +67,11 @@ function createFixtureRepo(initialVersion: string) {
     ].join('\n'),
     'utf8'
   );
+  fs.writeFileSync(
+    path.join(dir, 'src-tauri', 'linux', 'Atermio.appdata.xml'),
+    `<?xml version="1.0" encoding="UTF-8"?>\n<component type="desktop-application">\n  <releases>\n    <release version="${initialVersion}" date="2026-12-29" />\n  </releases>\n</component>\n`,
+    'utf8'
+  );
 
   return dir;
 }
@@ -102,7 +107,7 @@ describe('Single-source version management', () => {
       // Dry run must not mutate files on disk
       const dryRes = syncVersions(dir, 'patch', { dryRun: true });
       expect(dryRes.version).toBe('0.1.7');
-      expect(dryRes.updatedFiles.length).toBe(6);
+      expect(dryRes.updatedFiles.length).toBe(7);
       expect(checkVersions(dir).version).toBe('0.1.6');
 
       // Real bump to 0.1.7

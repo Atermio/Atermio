@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X,
+  Minus,
   RefreshCw,
   CheckCircle2,
   Download,
@@ -9,11 +10,13 @@ import {
   AlertTriangle,
   ExternalLink,
   FolderOpen,
+  Play,
   RotateCcw,
 } from 'lucide-react';
 import { useI18n } from '../utils/i18n';
 import { useTauriEvent } from '../hooks/useTauriEvent';
 import { getErrorMessage } from '../utils/errorHandling';
+import { MarkdownRenderer } from './MarkdownRenderer';
 import {
   CURRENT_APP_VERSION,
   DEFAULT_UPDATE_SERVER_URL,
@@ -23,16 +26,20 @@ import {
   getUpdateServerUrl,
   setUpdateServerUrl,
   checkForUpdates,
+  getUpdateDownloadState,
   downloadUpdatePackage,
   launchDownloadedInstaller,
+  revealDownloadedInstallerFolder,
   openReleasePageInBrowser,
   UpdateInfo,
   UpdateDownloadProgressPayload,
+  UpdateDownloadSnapshot,
 } from '../utils/updater';
 
 interface UpdateModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onMinimize?: () => void;
   initialUpdateInfo?: UpdateInfo | null;
   onUpdateResult?: (info: UpdateInfo) => void;
 }
@@ -47,6 +54,7 @@ function formatByteSize(bytes: number): string {
 export const UpdateModal: React.FC<UpdateModalProps> = ({
   isOpen,
   onClose,
+  onMinimize,
   initialUpdateInfo = null,
   onUpdateResult,
 }) => {
@@ -68,47 +76,94 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   );
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadedFilePath, setDownloadedFilePath] = useState<string | null>(null);
-  const simTimerRef = useRef<number | null>(null);
+  const [isLaunchingInstaller, setIsLaunchingInstaller] = useState(false);
 
-  const clearSimTimer = useCallback(() => {
-    if (simTimerRef.current !== null) {
-      window.clearInterval(simTimerRef.current);
-      simTimerRef.current = null;
-    }
-  }, []);
+  const applyDownloadSnapshot = useCallback(
+    (snap: UpdateDownloadSnapshot, targetUrl?: string) => {
+      if (snap.status === 'idle') return false;
+      // Only hydrate when URL matches current release asset (or current release URL not loaded yet)
+      if (targetUrl && snap.url && snap.url !== targetUrl) {
+        return false;
+      }
+      if (snap.status === 'downloading') {
+        setDownloadStatus('downloading');
+        setDownloadProgress(Math.max(0, Math.min(100, snap.percent || 0)));
+        setDownloadBytes({
+          downloaded: snap.downloaded || 0,
+          total: snap.total ?? null,
+        });
+        setDownloadError(null);
+        setDownloadedFilePath(null);
+        return true;
+      }
+      if (snap.status === 'completed' && snap.filePath) {
+        setDownloadStatus('completed');
+        setDownloadProgress(100);
+        setDownloadBytes({
+          downloaded: snap.downloaded || 0,
+          total: snap.total ?? snap.downloaded ?? null,
+        });
+        setDownloadError(null);
+        setDownloadedFilePath(snap.filePath);
+        return true;
+      }
+      if (snap.status === 'error' && snap.error) {
+        setDownloadStatus('error');
+        setDownloadError(snap.error);
+        return true;
+      }
+      return false;
+    },
+    []
+  );
 
   useTauriEvent<UpdateDownloadProgressPayload>(
     'update-download-progress',
     (payload) => {
       if (!payload) return;
+      if (updateInfo?.downloadUrl && payload.url && payload.url !== updateInfo.downloadUrl) {
+        return;
+      }
       setDownloadBytes({
         downloaded: payload.downloaded || 0,
         total: payload.total ?? null,
       });
       if (typeof payload.percent === 'number') {
-        setDownloadProgress(Math.max(0, Math.min(100, payload.percent)));
+        const clamped = Math.max(0, Math.min(100, payload.percent));
+        setDownloadProgress(clamped);
+        if (clamped >= 100) {
+          void getUpdateDownloadState().then((snap) => {
+            applyDownloadSnapshot(snap, updateInfo?.downloadUrl);
+          });
+        } else {
+          setDownloadStatus('downloading');
+        }
       }
     },
-    { enabled: isOpen && downloadStatus === 'downloading', scope: 'UpdateModal' }
+    { enabled: isOpen, scope: 'UpdateModal' }
   );
 
   const handleCheck = useCallback(
-    async (simulate: boolean = false, urlOverride?: string) => {
-      clearSimTimer();
+    async (urlOverride?: string) => {
       setIsChecking(true);
-      setDownloadProgress(0);
-      setDownloadBytes({ downloaded: 0, total: null });
-      setDownloadStatus('idle');
-      setDownloadError(null);
-      setDownloadedFilePath(null);
       const targetUrl = urlOverride ?? serverUrlRef.current;
       try {
-        const info = await checkForUpdates(targetUrl, simulate);
+        const [info, snap] = await Promise.all([
+          checkForUpdates(targetUrl, false),
+          getUpdateDownloadState(),
+        ]);
         setAppVersion(info.currentVersion);
         setUpdateInfo(info);
-        if (!simulate) {
-          onUpdateResult?.(info);
+        if (applyDownloadSnapshot(snap, info.downloadUrl)) {
+          // Preserved active/completed download for this release asset
+        } else {
+          setDownloadProgress(0);
+          setDownloadBytes({ downloaded: 0, total: null });
+          setDownloadStatus('idle');
+          setDownloadError(null);
+          setDownloadedFilePath(null);
         }
+        onUpdateResult?.(info);
       } catch (err) {
         const ver = await getCurrentAppVersion();
         setAppVersion(ver);
@@ -123,7 +178,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         setIsChecking(false);
       }
     },
-    [clearSimTimer, onUpdateResult, t]
+    [applyDownloadSnapshot, onUpdateResult, t]
   );
 
   const initialUpdateInfoRef = useRef<UpdateInfo | null>(initialUpdateInfo);
@@ -131,27 +186,41 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) {
-      clearSimTimer();
       return;
     }
+    let cancelled = false;
     const freshUrl = getUpdateServerUrl();
     setServerUrlState(freshUrl);
     setIsEditingUrl(false);
-    setDownloadProgress(0);
-    setDownloadBytes({ downloaded: 0, total: null });
-    setDownloadStatus('idle');
-    setDownloadError(null);
-    setDownloadedFilePath(null);
+
     const cached = initialUpdateInfoRef.current;
     if (cached && cached.hasUpdate && !cached.isSimulated) {
       setAppVersion(cached.currentVersion);
       setUpdateInfo(cached);
       setIsChecking(false);
-      return;
+      void getUpdateDownloadState().then((snap) => {
+        if (cancelled) return;
+        if (!applyDownloadSnapshot(snap, cached.downloadUrl)) {
+          setDownloadProgress(0);
+          setDownloadBytes({ downloaded: 0, total: null });
+          setDownloadStatus('idle');
+          setDownloadError(null);
+          setDownloadedFilePath(null);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
     }
-    void getCurrentAppVersion().then(setAppVersion);
-    void handleCheck(false, freshUrl);
-  }, [isOpen, handleCheck, clearSimTimer]);
+
+    void getCurrentAppVersion().then((v) => {
+      if (!cancelled) setAppVersion(v);
+    });
+    void handleCheck(freshUrl);
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, handleCheck, applyDownloadSnapshot]);
 
   if (!isOpen) return null;
 
@@ -160,31 +229,13 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     setServerUrlState(trimmed);
     setUpdateServerUrl(trimmed);
     setIsEditingUrl(false);
-    void handleCheck(false, trimmed);
+    void handleCheck(trimmed);
   };
 
   const handleStartDownload = async () => {
-    if (!updateInfo) return;
+    if (!updateInfo || downloadStatus === 'downloading') return;
     setDownloadError(null);
     setDownloadedFilePath(null);
-
-    if (updateInfo.isSimulated) {
-      clearSimTimer();
-      setDownloadStatus('downloading');
-      setDownloadProgress(0);
-      let progress = 0;
-      simTimerRef.current = window.setInterval(() => {
-        progress += Math.floor(Math.random() * 18) + 12;
-        if (progress >= 100) {
-          clearSimTimer();
-          setDownloadProgress(100);
-          setDownloadStatus('completed');
-        } else {
-          setDownloadProgress(progress);
-        }
-      }, 180);
-      return;
-    }
 
     if (!updateInfo.downloadUrl) {
       if (updateInfo.releasePageUrl) {
@@ -208,9 +259,21 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   };
 
   const handleLaunchInstaller = async () => {
-    if (!downloadedFilePath) return;
+    if (!downloadedFilePath || isLaunchingInstaller) return;
+    setIsLaunchingInstaller(true);
+    setDownloadError(null);
     try {
       await launchDownloadedInstaller(downloadedFilePath);
+    } catch (err) {
+      setDownloadError(getErrorMessage(err));
+      setIsLaunchingInstaller(false);
+    }
+  };
+
+  const handleRevealInstallerFolder = async () => {
+    if (!downloadedFilePath) return;
+    try {
+      await revealDownloadedInstallerFolder(downloadedFilePath);
     } catch (err) {
       setDownloadError(getErrorMessage(err));
     }
@@ -230,13 +293,29 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <p className="text-[11px] text-slate-400">{t('update_subtitle')}</p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1">
+            {onMinimize && (
+              <button
+                type="button"
+                onClick={onMinimize}
+                title={t('update_minimize_btn')}
+                aria-label={t('update_minimize_btn')}
+                data-testid="update-modal-minimize"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 transition-colors cursor-pointer"
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              title={t('close')}
+              aria-label={t('close')}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Content Area */}
@@ -313,14 +392,17 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 )}
               </div>
 
-              {/* Release Notes */}
+              {/* Release Notes (rendered as GitHub-Flavored Markdown) */}
               {updateInfo.releaseNotes && (
                 <div>
                   <span className="text-slate-400 text-[11px] font-medium">
                     {t('release_notes')}:
                   </span>
-                  <div className="mt-1 p-3 rounded-xl bg-[#070b14] border border-slate-800/90 text-slate-300 font-mono text-[11px] whitespace-pre-wrap max-h-36 overflow-y-auto custom-scrollbar">
-                    {updateInfo.releaseNotes}
+                  <div
+                    data-testid="update-release-notes-md"
+                    className="mt-1 p-3.5 rounded-xl bg-[#070b14] border border-slate-800/90 text-slate-300 text-xs max-h-56 overflow-y-auto custom-scrollbar"
+                  >
+                    <MarkdownRenderer content={updateInfo.releaseNotes} />
                   </div>
                 </div>
               )}
@@ -465,22 +547,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="h-14 px-6 border-t border-slate-800/80 flex items-center justify-between bg-[#080d18] select-none flex-shrink-0">
-          <button
-            type="button"
-            onClick={() => void handleCheck(true)}
-            disabled={isChecking || downloadStatus === 'downloading'}
-            className="text-[11px] text-slate-500 hover:text-indigo-400 transition-colors disabled:opacity-50 cursor-pointer"
-            title={t('simulate_update_btn')}
-          >
-            {t('simulate_update_btn')}
-          </button>
-
+        <div className="h-14 px-6 border-t border-slate-800/80 flex items-center justify-end bg-[#080d18] select-none flex-shrink-0">
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => void handleCheck(false)}
-              disabled={isChecking || downloadStatus === 'downloading'}
+              onClick={() => void handleCheck()}
+              disabled={isChecking || downloadStatus === 'downloading' || isLaunchingInstaller}
               className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw className={`w-3 h-3 ${isChecking ? 'animate-spin' : ''}`} />
@@ -488,17 +560,30 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             </button>
 
             {downloadStatus === 'completed' && downloadedFilePath ? (
-              <button
-                type="button"
-                onClick={() => void handleLaunchInstaller()}
-                className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer"
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>{t('update_launch_installer')}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleRevealInstallerFolder()}
+                  title={t('update_reveal_installer_folder')}
+                  aria-label={t('update_reveal_installer_folder')}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs transition-colors flex items-center gap-1 cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLaunchInstaller()}
+                  disabled={isLaunchingInstaller}
+                  data-testid="update-launch-installer-btn"
+                  className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-medium transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>{t('update_launch_installer')}</span>
+                </button>
+              </>
             ) : updateInfo?.hasUpdate &&
               (downloadStatus === 'idle' || downloadStatus === 'error') &&
-              (updateInfo.downloadUrl || updateInfo.isSimulated) ? (
+              updateInfo.downloadUrl ? (
               <button
                 type="button"
                 onClick={() => void handleStartDownload()}
@@ -507,7 +592,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <Download className="w-3.5 h-3.5" />
                 <span>{t('download_and_install')}</span>
               </button>
-            ) : updateInfo?.hasUpdate && updateInfo.releasePageUrl && !updateInfo.isSimulated ? (
+            ) : updateInfo?.hasUpdate && updateInfo.releasePageUrl ? (
               <button
                 type="button"
                 onClick={() => void openReleasePageInBrowser(updateInfo.releasePageUrl!)}
