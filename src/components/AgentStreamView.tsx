@@ -41,6 +41,8 @@ import { extractPartialJsonString, extractPartialJsonStringArray } from '../util
 import { setAiToolsEnabled, resolveSlashSkillFromInput } from '../utils/aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, getApprovalMode, setGlobalApprovalMode } from '../utils/aiEcosystem';
 import { useTheme } from '../utils/theme';
+import { useTerminalBackgroundUrl } from '../utils/appearance';
+import { isLightBackgroundHex } from '../utils/terminalColorSchemes';
 import { useI18n, type I18nKey } from '../utils/i18n';
 import { buildJumpHostAuthPayload, buildSshProxyPayload } from '../utils/sshProxy';
 import { fetchVaultStatus, listTotpEntries, generateSingleTotpCode } from '../utils/vault';
@@ -138,6 +140,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 }) => {
   const { theme } = useTheme();
   const { t, lang } = useI18n();
+  const bgImageUrl = useTerminalBackgroundUrl();
+  const hasBgImage = Boolean(bgImageUrl);
+  const isLightTerminalBg = isLightBackgroundHex(theme.terminal.background);
   const isEffectivelyActiveRef = useRef<boolean>(isActive && isViewSelected);
   isEffectivelyActiveRef.current = isActive && isViewSelected;
   const pendingFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -6602,9 +6607,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       data-drop-zone-id={session.id}
       data-drop-active={isViewSelected ? 'true' : 'false'}
       data-drop-priority="10"
+      data-terminal-surface={isLightTerminalBg ? 'light' : 'dark'}
       className="flex-1 min-h-0 flex flex-col overflow-hidden font-mono select-text relative"
       style={{
-        backgroundColor: theme.terminal.background,
+        backgroundColor: hasBgImage ? 'transparent' : theme.terminal.background,
         color: theme.terminal.foreground,
       }}
       onClick={handleContainerClick}
@@ -6690,7 +6696,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         onScroll={handleScroll}
         onWheel={handleWheel}
         onClick={handleContainerClick}
-        className={`flex-1 overflow-y-auto [overflow-anchor:none] px-4 pt-3 pb-2 custom-scrollbar cursor-text ${
+        className={`atermio-terminal-flow flex-1 overflow-y-auto [overflow-anchor:none] px-4 pt-3 pb-2 custom-scrollbar cursor-text ${
           activeInteractiveSession || unifiedAltScreen.active ? 'hidden' : ''
         }`}
       >
@@ -6914,7 +6920,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         isViewSelected={isViewSelected}
         isAgentActive={isAgentActive}
         approvalMode={approvalMode}
-        terminalBackground={theme.terminal.background || '#0c1220'}
+        terminalBackground={hasBgImage ? 'transparent' : (theme.terminal.background || '#0c1220')}
         environmentDescription={getEnvironmentDescription()}
         unifiedAltScreen={unifiedAltScreen}
         nativeCanvasHistorySeed={nativeCanvasHistorySeed}

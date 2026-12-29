@@ -1043,7 +1043,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm animate-in fade-in">
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden text-slate-100 h-[600px] max-h-[90vh] flex flex-col">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden text-slate-100 h-[720px] max-h-[90vh] flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 flex-shrink-0 bg-[#070b14]/50">
           <div className="flex items-center gap-2.5">
@@ -1205,6 +1205,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {/* Right settings form */}
           <form onSubmit={handleSave} className="flex-1 flex flex-col overflow-hidden bg-slate-900/60">
+            {activeTab === 'appearance' ? (
+              <SettingsAppearanceTab />
+            ) : (
             <div className="flex-1 p-6 space-y-4 overflow-y-auto custom-scrollbar">
           {/* ==================== Tab 1: AI Provider ==================== */}
           {activeTab === 'provider' && (
@@ -3198,9 +3201,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* ==================== Tab 5: Theme & Language ==================== */}
-          {activeTab === 'appearance' && <SettingsAppearanceTab />}
-
           {/* ==================== Tab 6: Backup & Credentials ==================== */}
           {activeTab === 'backup' && (
             <SettingsBackupStorageTab
@@ -3239,6 +3239,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
 
             </div>
+            )}
 
             {/* Footer */}
             <div className="px-6 py-3.5 border-t border-slate-800 bg-[#070b14]/70 flex items-center justify-between flex-shrink-0">

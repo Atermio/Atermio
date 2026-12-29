@@ -1,10 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowUpCircle, Check, Languages, Monitor, Palette, Terminal } from 'lucide-react';
 import { useI18n } from '../../utils/i18n';
-import { useTheme } from '../../utils/theme';
+import { useTheme, type ThemeId } from '../../utils/theme';
+import { isLightBackgroundHex } from '../../utils/terminalColorSchemes';
 import { usePromptStyle, type PromptStyle } from '../../utils/promptStyle';
 import { schedulePreferencesMirrorSync } from '../../utils/preferencesSync';
 import { TerminalPromptBadge } from '../TerminalPromptBadge';
+import {
+  TerminalAppearanceEditor,
+  TerminalLivePreview,
+} from './TerminalAppearanceEditor';
 import {
   UPDATE_PREFS_UPDATED_EVENT,
   getLastUpdateCheckedAt,
@@ -40,8 +45,21 @@ export const SettingsAppearanceTab: React.FC = () => {
     { id: 'classic', nameKey: 'prompt_style_classic_name', descKey: 'prompt_style_classic_desc' },
   ];
 
+  const promptThemeId: ThemeId = isLightBackgroundHex(theme.terminal.background)
+    ? 'light'
+    : theme.id === 'light'
+      ? 'default'
+      : theme.id;
+
   return (
-    <div className="space-y-4 animate-in fade-in-50 duration-150">
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden animate-in fade-in-50 duration-150">
+      {/* Pinned Top Live Terminal Preview (non-scrolling header: zero top gap or bleed-through) */}
+      <div className="shrink-0 px-6 pt-3.5 pb-3 border-b border-slate-800/80 bg-[#090d16]/75">
+        <TerminalLivePreview />
+      </div>
+
+      {/* Scrollable Appearance Settings Body */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4 space-y-4 custom-scrollbar">
       {/* UI Language Switcher */}
       <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
         <div className="space-y-0.5">
@@ -256,64 +274,68 @@ export const SettingsAppearanceTab: React.FC = () => {
         </div>
       </div>
 
-      {/* Terminal Prompt Style Switcher */}
-      <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
-        <div className="space-y-0.5">
-          <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-            <Terminal className="w-4 h-4 text-indigo-400" />
-            <span>{t('settings_prompt_style_title')}</span>
+      {/* Decoupled Accent Color, Window Opacity, Fonts, Color Schemes, Background Image & Prompt Style */}
+      <TerminalAppearanceEditor>
+        {/* Terminal Prompt Style Switcher */}
+        <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-3">
+          <div className="space-y-0.5">
+            <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-indigo-400" />
+              <span>{t('settings_prompt_style_title')}</span>
+            </div>
+            <p className="text-[11px] text-slate-400">{t('settings_prompt_style_desc')}</p>
           </div>
-          <p className="text-[11px] text-slate-400">{t('settings_prompt_style_desc')}</p>
-        </div>
 
-        <div className="grid grid-cols-1 gap-2.5">
-          {promptStyleOptions.map((opt) => {
-            const isCurrent = promptStyle === opt.id;
-            return (
-              <button
-                type="button"
-                key={opt.id}
-                data-prompt-style-option={opt.id}
-                onClick={() => {
-                  setPromptStyle(opt.id);
-                  schedulePreferencesMirrorSync();
-                }}
-                className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-2 ${
-                  isCurrent
-                    ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-indigo-500/40 hover:text-slate-200'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="space-y-0.5 min-w-0">
-                    <div className="text-xs font-bold text-slate-200">{t(opt.nameKey)}</div>
-                    <p className="text-[10px] text-slate-400">{t(opt.descKey)}</p>
-                  </div>
-                  {isCurrent && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
-                </div>
-
-                {/* Live Theme-Matched Prompt Preview */}
-                <div
-                  aria-hidden="true"
-                  className="rounded-lg border border-slate-400/35 px-2.5 py-2 font-mono text-xs overflow-hidden flex items-center gap-1.5"
-                  style={{
-                    backgroundColor: theme.terminal.background,
-                    color: theme.terminal.foreground,
+          <div className="grid grid-cols-1 gap-2.5">
+            {promptStyleOptions.map((opt) => {
+              const isCurrent = promptStyle === opt.id;
+              return (
+                <button
+                  type="button"
+                  key={opt.id}
+                  data-prompt-style-option={opt.id}
+                  onClick={() => {
+                    setPromptStyle(opt.id);
+                    schedulePreferencesMirrorSync();
                   }}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-2 ${
+                    isCurrent
+                      ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-xs'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-indigo-500/40 hover:text-slate-200'
+                  }`}
                 >
-                  <TerminalPromptBadge
-                    promptText="[ops@prod-01 ~/app]$"
-                    styleMode={opt.id}
-                    themeId={theme.id}
-                    gitStatus={promptPreviewGit}
-                    isRemote
-                  />
-                  <span className="truncate opacity-90">git status</span>
-                </div>
-              </button>
-            );
-          })}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-xs font-bold text-slate-200">{t(opt.nameKey)}</div>
+                      <p className="text-[10px] text-slate-400">{t(opt.descKey)}</p>
+                    </div>
+                    {isCurrent && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+                  </div>
+
+                  {/* Live Theme-Matched Prompt Preview */}
+                  <div
+                    aria-hidden="true"
+                    className="rounded-lg border border-slate-400/35 px-2.5 py-2 font-mono text-xs overflow-hidden flex items-center gap-1.5"
+                    style={{
+                      backgroundColor: theme.terminal.background,
+                      color: theme.terminal.foreground,
+                    }}
+                  >
+                    <TerminalPromptBadge
+                      promptText="[ops@prod-01 ~/app]$"
+                      styleMode={opt.id}
+                      themeId={promptThemeId}
+                      gitStatus={promptPreviewGit}
+                      isRemote
+                    />
+                    <span className="truncate opacity-90">git status</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
+      </TerminalAppearanceEditor>
       </div>
     </div>
   );

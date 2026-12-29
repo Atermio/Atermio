@@ -1,6 +1,12 @@
 import { useState, useEffect } from 'react';
 import { reportNonFatalError } from './errorHandling';
 import { detectSystemLanguage, type Language } from './i18n';
+import {
+  getAppearance,
+  resolveTerminalScheme,
+  subscribeAppearance,
+} from './appearance';
+import { buildAccentColorScale } from './terminalColorSchemes';
 
 export type ThemeId = 'default' | 'dark' | 'light';
 export type ThemePreference = ThemeId | 'system';
@@ -281,8 +287,31 @@ export function getThemePreference(): ThemePreference {
   return currentThemePreference;
 }
 
+export function getBaseTheme(themeId: ThemeId = currentThemeId): ThemeConfig {
+  return THEMES.find((t) => t.id === themeId) || THEMES[0];
+}
+
 export function getActiveTheme(): ThemeConfig {
-  return THEMES.find((t) => t.id === currentThemeId) || THEMES[0];
+  const base = getBaseTheme(currentThemeId);
+  const appearance = getAppearance();
+  const customScheme = resolveTerminalScheme(appearance);
+  const accentOverride = appearance.accentColor;
+
+  if (!customScheme && !accentOverride) {
+    return base;
+  }
+
+  return {
+    ...base,
+    terminal: customScheme ? customScheme.colors : base.terminal,
+    ui: accentOverride ? { ...base.ui, accentColor: accentOverride } : base.ui,
+  };
+}
+
+export function refreshActiveTheme() {
+  const theme = getActiveTheme();
+  applyThemeToDom(theme);
+  listeners.forEach((fn) => fn(theme, currentThemePreference));
 }
 
 function applyNonPersistedTheme(themeId: ThemeId) {
@@ -396,6 +425,21 @@ export function applyThemeToDom(theme: ThemeConfig) {
   root.style.setProperty('--terminal-fg', theme.terminal.foreground);
   root.style.setProperty('--cursor-color', theme.terminal.cursor);
   root.style.setProperty('--selection-bg', theme.terminal.selectionBackground);
+
+  const customAccent = getAppearance().accentColor;
+  const accentScale = customAccent ? buildAccentColorScale(customAccent) : null;
+  const scaleSteps = ['50', '100', '200', '300', '400', '500', '600', '700', '800', '900', '950'];
+  if (accentScale) {
+    root.style.setProperty('accent-color', accentScale['500']);
+    for (const step of scaleSteps) {
+      root.style.setProperty(`--color-indigo-${step}`, accentScale[step]);
+    }
+  } else {
+    root.style.removeProperty('accent-color');
+    for (const step of scaleSteps) {
+      root.style.removeProperty(`--color-indigo-${step}`);
+    }
+  }
 }
 
 export function setTheme(themeId: ThemePreference | string) {
@@ -449,6 +493,11 @@ if (typeof document !== 'undefined') {
     syncNativeWindowTheme(initialTheme);
   }
 }
+
+// Re-compose and broadcast active theme whenever decoupled appearance settings change
+subscribeAppearance(() => {
+  refreshActiveTheme();
+});
 
 export function useTheme() {
   const [theme, setThemeState] = useState<ThemeConfig>(getActiveTheme());

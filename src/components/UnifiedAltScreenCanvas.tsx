@@ -15,7 +15,12 @@ import {
 } from '../utils/canvasBufferSync';
 import { UI_TIMINGS } from '../utils/timings';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
-import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
+import {
+  getAppearance,
+  getEffectiveTerminalFontFamily,
+  useAppearance,
+  useTerminalBackgroundUrl,
+} from '../utils/appearance';
 import { TerminalContextMenu } from './TerminalContextMenu';
 import { TerminalSearchBar } from './TerminalSearchBar';
 import { useXtermSearch } from '../hooks/useXtermSearch';
@@ -74,6 +79,11 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
   const { theme } = useTheme();
   const { t } = useI18n();
+  const { appearance, terminalFontFamily } = useAppearance();
+  const bgImageUrl = useTerminalBackgroundUrl();
+  const hasBgImage = Boolean(bgImageUrl);
+  const hasBgImageRef = useRef(hasBgImage);
+  hasBgImageRef.current = hasBgImage;
   const xtermSearch = useXtermSearch({ termRef, isActive });
 
   const pasteToTerminal = (text: string) => {
@@ -124,16 +134,20 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       terminalTheme: initTheme,
     } = initialCanvasOptsRef.current;
 
+    const initAppearance = getAppearance();
+
     const term = new Terminal({
-      cursorBlink: true,
+      cursorBlink: initAppearance.cursorBlink,
+      cursorStyle: initAppearance.cursorStyle,
+      allowTransparency: true,
       scrollback: initMode === 'native' ? 5000 : 0,
-      fontSize: 12,
-      lineHeight: 1.2,
-      fontFamily: TERMINAL_FONT_FAMILY,
+      fontSize: initAppearance.terminalFontSize,
+      lineHeight: initAppearance.terminalLineHeight,
+      fontFamily: getEffectiveTerminalFontFamily(initAppearance),
       drawBoldTextInBrightColors: true,
       minimumContrastRatio: 4.5,
       theme: {
-        background: initTheme.background,
+        background: hasBgImageRef.current ? 'rgba(0, 0, 0, 0)' : initTheme.background,
         foreground: initTheme.foreground,
         cursor: initTheme.cursor,
         cursorAccent: initTheme.cursorAccent,
@@ -514,11 +528,11 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
     };
   }, [sessionId]);
 
-  // Keep theme synced dynamically
+  // Keep theme & background transparency synced dynamically
   useEffect(() => {
     if (!termRef.current) return;
     termRef.current.options.theme = {
-      background: theme.terminal.background,
+      background: hasBgImage ? 'rgba(0, 0, 0, 0)' : theme.terminal.background,
       foreground: theme.terminal.foreground,
       cursor: theme.terminal.cursor,
       cursorAccent: theme.terminal.cursorAccent,
@@ -541,7 +555,25 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
       brightCyan: theme.terminal.brightCyan,
       brightWhite: theme.terminal.brightWhite,
     };
-  }, [theme]);
+  }, [theme, hasBgImage]);
+
+  // Keep typography & cursor appearance synced dynamically and re-measure PTY cols/rows
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontFamily = terminalFontFamily;
+    term.options.fontSize = appearance.terminalFontSize;
+    term.options.lineHeight = appearance.terminalLineHeight;
+    term.options.cursorStyle = appearance.cursorStyle;
+    term.options.cursorBlink = appearance.cursorBlink;
+    syncResizeRef.current?.(false);
+  }, [
+    terminalFontFamily,
+    appearance.terminalFontSize,
+    appearance.terminalLineHeight,
+    appearance.cursorStyle,
+    appearance.cursorBlink,
+  ]);
 
   // Re-focus, safely re-fit after layout paints, and resync full-screen TUIs (`top`) when returning to this tab
   useEffect(() => {
@@ -596,7 +628,7 @@ export const UnifiedAltScreenCanvas: React.FC<UnifiedAltScreenCanvasProps> = ({
     <div
       ref={rootRef}
       className="relative flex-1 min-h-0 flex flex-col overflow-hidden"
-      style={{ backgroundColor: theme.terminal.background }}
+      style={{ backgroundColor: hasBgImage ? 'transparent' : theme.terminal.background }}
       onClick={(e) => {
         e.stopPropagation();
         if (contextMenu) setContextMenu(null);

@@ -9,7 +9,9 @@ import {
 } from '../utils/streamPromptFormatter';
 import { replDialectLabel } from '../utils/unifiedPty';
 import { useI18n } from '../utils/i18n';
-import { useTheme } from '../utils/theme';
+import { useTheme, type ThemeId } from '../utils/theme';
+import { useAppearance } from '../utils/appearance';
+import { isLightBackgroundHex } from '../utils/terminalColorSchemes';
 import { usePromptStyle } from '../utils/promptStyle';
 import { TerminalPromptBadge } from './TerminalPromptBadge';
 import { StreamPromptHelperBanners } from './StreamPromptHelperBanners';
@@ -140,7 +142,14 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
+  const { appearance } = useAppearance();
   const { promptStyle } = usePromptStyle();
+  const isLightTerminalSurface = isLightBackgroundHex(theme.terminal.background);
+  const promptThemeId: ThemeId = isLightTerminalSurface
+    ? 'light'
+    : theme.id === 'light'
+      ? 'default'
+      : theme.id;
 
   const isPasswordMode =
     loginPromptStage === 'need_password' ||
@@ -343,11 +352,17 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
       )}
 
       <div className="flex flex-wrap items-start gap-x-1.5 gap-y-0.5 min-w-0">
-        <div className="inline-block max-w-full min-h-5 leading-5 font-mono text-xs select-text">
+        <div
+          className="inline-block max-w-full min-h-5 font-mono select-text"
+          style={{
+            fontSize: 'var(--terminal-font-size, 12px)',
+            lineHeight: 'var(--terminal-line-height, 1.4)',
+          }}
+        >
           <TerminalPromptBadge
             promptText={effectivePromptText}
             styleMode={promptStyle}
-            themeId={theme.id}
+            themeId={promptThemeId}
             gitStatus={showInlineGitPrompt ? localGitStatus : null}
             gitTooltip={gitTooltip}
             isSwitch={isSwitch}
@@ -396,10 +411,14 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
               {ghostSuggestion && (
                 <div
                   aria-hidden="true"
-                  className="absolute inset-0 pointer-events-none select-none font-mono text-xs leading-5 whitespace-pre-wrap break-all overflow-hidden"
+                  className="absolute inset-0 pointer-events-none select-none font-mono whitespace-pre-wrap break-all overflow-hidden"
+                  style={{
+                    fontSize: 'var(--terminal-font-size, 12px)',
+                    lineHeight: 'var(--terminal-line-height, 1.4)',
+                  }}
                 >
                   <span className="invisible">{input}</span>
-                  <span className={isLightTheme ? 'text-slate-400' : 'text-slate-500/75'}>
+                  <span style={{ color: theme.terminal.brightBlack, opacity: 0.8 }}>
                     {ghostSuggestion.suffix}
                   </span>
                   <span
@@ -449,22 +468,22 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                   onTextChange(e.target.value);
                 }}
                 onKeyDown={onKeyDown}
-                className={`relative z-10 w-full bg-transparent border-none outline-none font-mono text-xs text-slate-100 p-0 m-0 ${
-                  input === ''
-                    ? 'caret-transparent'
-                    : isLightTheme
-                    ? 'caret-sky-600'
-                    : 'caret-cyan-400'
-                } ${
-                  isLightTheme ? 'selection:bg-sky-200/80' : 'selection:bg-cyan-900/60'
-                } resize-none h-5 min-h-5 max-h-48 overflow-y-auto leading-5 whitespace-pre-wrap break-all ${
+                style={{
+                  color: theme.terminal.foreground,
+                  caretColor: input === '' ? 'transparent' : theme.terminal.cursor,
+                  fontSize: 'var(--terminal-font-size, 12px)',
+                  lineHeight: 'var(--terminal-line-height, 1.4)',
+                }}
+                className={`relative z-10 w-full bg-transparent border-none outline-none font-mono p-0 m-0 ${
+                  isLightTerminalSurface ? 'selection:bg-sky-200/80' : 'selection:bg-cyan-900/60'
+                } resize-none min-h-5 max-h-48 overflow-y-auto whitespace-pre-wrap break-all ${
                   isInputDisabled ? 'cursor-not-allowed opacity-50' : ''
                 }`}
                 placeholder={placeholderText}
                 autoFocus={!isInputDisabled}
                 spellCheck={false}
               />
-              {/* Dedicated hardware-accelerated blinking terminal cursor bar when input is empty and focused */}
+              {/* Dedicated hardware-accelerated terminal cursor indicator when input is empty and focused */}
               {input === '' &&
                 !isInputDisabled &&
                 isInputFocused &&
@@ -474,11 +493,25 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                   loginPromptStage === 'need_user' ||
                   loginPromptStage === 'need_totp') && (
                   <span
-                    className={`absolute left-0 top-[2px] w-[2px] h-[15px] terminal-cursor-blink pointer-events-none select-none z-10 ${
-                      isLightTheme
-                        ? 'bg-sky-600 shadow-[0_0_3px_rgba(9,105,218,0.45)]'
-                        : 'bg-cyan-400 shadow-[0_0_4px_rgba(6,182,212,0.8)]'
+                    className={`absolute left-0 pointer-events-none select-none z-10 ${
+                      appearance.cursorBlink ? 'terminal-cursor-blink' : ''
+                    } ${
+                      appearance.cursorStyle === 'underline'
+                        ? 'bottom-[2px] h-[2px]'
+                        : 'top-[2px]'
                     }`}
+                    style={{
+                      backgroundColor: theme.terminal.cursor,
+                      width:
+                        appearance.cursorStyle === 'bar'
+                          ? '2px'
+                          : `${Math.max(7, Math.round(appearance.terminalFontSize * 0.6))}px`,
+                      height:
+                        appearance.cursorStyle === 'underline'
+                          ? '2px'
+                          : `${Math.max(13, Math.round(appearance.terminalFontSize * 1.25))}px`,
+                      opacity: appearance.cursorStyle === 'block' ? 0.8 : 1,
+                    }}
                     aria-hidden="true"
                   />
                 )}

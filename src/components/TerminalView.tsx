@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef, useCallback, lazy, Suspense } from 
 import { invoke } from '@tauri-apps/api/core';
 import { Session, AiConfig } from '../types';
 import { AgentStreamView } from './AgentStreamView';
+import { TerminalBackgroundLayer } from './TerminalBackgroundLayer';
 import { Terminal as TerminalIcon, Sparkles, Blocks, Monitor, AppWindow, Circle, Square, Bookmark, FolderOpen, Maximize, Minimize } from 'lucide-react';
 import { ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 
@@ -531,9 +532,11 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             />
           </Suspense>
         ) : (
-        <div className={`w-full flex-1 min-h-0 relative flex flex-col ${isActive && isFileManagerOpen && showLocalFiles && isFileManagerFullscreen ? 'hidden' : ''}`}>
+        <div className={`w-full flex-1 min-h-0 relative flex flex-col overflow-hidden ${isActive && isFileManagerOpen && showLocalFiles && isFileManagerFullscreen ? 'hidden' : ''}`}>
+          {/* Terminal-only solid background + optional custom background image layer */}
+          <TerminalBackgroundLayer />
           {nativeActivated && (
-            <div className={`w-full h-full flex-1 flex flex-col ${activeMode === 'native' ? '' : 'hidden'}`}>
+            <div className={`relative z-10 w-full h-full flex-1 flex flex-col ${activeMode === 'native' ? '' : 'hidden'}`}>
               <Suspense fallback={null}>
                 <NativeTerminal
                   session={session.type === 'serial' ? { ...session, connectNonce: (session.connectNonce || 0) + serialHandoffNonce } : session}
@@ -555,7 +558,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             </div>
           )}
           {streamActivated && (
-            <div className={`w-full h-full flex-1 flex flex-col ${activeMode !== 'native' ? '' : 'hidden'}`}>
+            <div className={`relative z-10 w-full h-full flex-1 flex flex-col ${activeMode !== 'native' ? '' : 'hidden'}`}>
               <AgentStreamView
                 session={session.type === 'serial' ? { ...session, connectNonce: (session.connectNonce || 0) + serialHandoffNonce } : session}
                 aiConfig={aiConfig}

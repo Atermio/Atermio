@@ -1,5 +1,6 @@
 import React from 'react';
 import { getActiveTheme, ThemeConfig } from './theme';
+import { isLightBackgroundHex } from './terminalColorSchemes';
 import { parseStrictProgressBarLine, ParsedProgressBarLine } from './terminalProgressBar';
 import { charCellWidth, stringCellWidth } from './cellWidth';
 import { openTerminalExternalUrl } from './xtermLinks';
@@ -564,7 +565,7 @@ function buildAnsiSpanProps(
   state: AnsiState,
   theme: ThemeConfig
 ): { className: string; style: React.CSSProperties | undefined; hasExplicitColor: boolean } {
-  const isLight = Boolean(theme.isLight);
+  const isLight = isLightBackgroundHex(theme.terminal.background);
   let fg = state.fg;
   let bg = state.bg;
 
@@ -583,9 +584,6 @@ function buildAnsiSpanProps(
   }
 
   const classes: string[] = [];
-  if (!fg && !bg) {
-    classes.push('text-slate-200');
-  }
   if (state.bold) classes.push('font-bold');
   if (state.dim) classes.push('opacity-65');
   if (state.italic) classes.push('italic');
@@ -2427,16 +2425,20 @@ export function renderTerminalColorizedOutput(
       <div
         className={
           noWrap
-            ? 'font-mono text-xs select-text leading-4 whitespace-pre overflow-x-auto'
-            : 'font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all'
+            ? 'terminal-flow-text font-mono text-xs select-text leading-4 whitespace-pre overflow-x-auto'
+            : 'terminal-flow-text font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all'
         }
+        style={{ color: ctx.theme.terminal.foreground }}
       >
         {linesToRender.map((line, idx) => colorizeLine(line, idx, ctx))}
       </div>
     );
   } catch (_err) {
     return (
-      <div className="font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all">
+      <div
+        className="terminal-flow-text font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all"
+        style={{ color: (activeTheme || getActiveTheme()).terminal.foreground }}
+      >
         {output}
       </div>
     );

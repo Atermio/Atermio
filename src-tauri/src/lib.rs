@@ -25,6 +25,7 @@ pub mod session_logs;
 pub mod sftp_client;
 pub mod ssh_config;
 pub mod storage_prefs;
+pub mod system_appearance;
 pub mod toolbox;
 pub mod totp;
 pub mod updater;
@@ -3448,6 +3449,10 @@ pub fn run() {
             toolbox::toolbox_get_default_dir,
             toolbox::toolbox_pick_directory,
             toolbox::toolbox_list_dir_files,
+            system_appearance::list_system_fonts,
+            system_appearance::set_window_opacity,
+            system_appearance::pick_terminal_background_image,
+            system_appearance::load_terminal_background_image,
             toolbox::toolbox_get_summary,
             toolbox::toolbox_tftp_start,
             toolbox::toolbox_tftp_stop,
