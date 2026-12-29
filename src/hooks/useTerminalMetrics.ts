@@ -1,5 +1,9 @@
 import React, { useCallback, useEffect, useRef } from 'react';
-import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
+import {
+  getAppearance,
+  getEffectiveTerminalFontFamily,
+  subscribeAppearance,
+} from '../utils/appearance';
 
 export interface GlyphMetrics {
   charW: number;
@@ -33,18 +37,25 @@ export function useTerminalMetrics(
           console.debug('Font readiness observer unavailable:', err);
         });
     }
+    return subscribeAppearance(() => {
+      measuredGlyphMetricsRef.current = null;
+      measuredCanvasSizeRef.current = null;
+    });
   }, []);
 
   const measureMonoGlyphMetrics = useCallback((): GlyphMetrics => {
     if (measuredGlyphMetricsRef.current) {
       return measuredGlyphMetricsRef.current;
     }
+    const app = getAppearance();
+    const fontSize = app.terminalFontSize || 12;
+    const lineHeight = app.terminalLineHeight || 1.4;
     if (scrollContainerRef.current && typeof document !== 'undefined') {
       try {
         const probe = document.createElement('span');
-        probe.style.fontFamily = TERMINAL_FONT_FAMILY;
-        probe.style.fontSize = '12px';
-        probe.style.lineHeight = '1.2';
+        probe.style.fontFamily = getEffectiveTerminalFontFamily(app);
+        probe.style.fontSize = `${fontSize}px`;
+        probe.style.lineHeight = String(lineHeight);
         probe.style.position = 'absolute';
         probe.style.visibility = 'hidden';
         probe.style.whiteSpace = 'pre';
@@ -56,7 +67,7 @@ export function useTerminalMetrics(
         probe.remove();
         const charW = rect.width / 20;
         const lineH = rect.height;
-        if (charW >= 5 && charW <= 14 && lineH >= 10 && lineH <= 32) {
+        if (charW >= 4 && charW <= 24 && lineH >= 8 && lineH <= 56) {
           const metrics = { charW, lineH };
           measuredGlyphMetricsRef.current = metrics;
           return metrics;
@@ -65,7 +76,7 @@ export function useTerminalMetrics(
         console.debug('Fallback to default terminal glyph metrics:', err);
       }
     }
-    return { charW: 7.22, lineH: 14.4 };
+    return { charW: fontSize * 0.602, lineH: fontSize * lineHeight };
   }, [scrollContainerRef]);
 
   // Cache the exact measured xterm.js canvas (cols, rows) for the current viewport size so

@@ -16,7 +16,12 @@ import { ZmodemHandler, ZmodemTransferState, base64ToUint8Array } from '../utils
 import { detectTotpChallenge } from '../utils/totpDetector';
 import { generateSingleTotpCode, listTotpEntries } from '../utils/vault';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
-import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
+import {
+  getAppearance,
+  getEffectiveTerminalFontFamily,
+  useAppearance,
+  useTerminalBackgroundUrl,
+} from '../utils/appearance';
 import { Upload, Download, X, KeyRound, Send } from 'lucide-react';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 import { getSavedTerminalContextBudget } from '../utils/aiContextBudget';
@@ -47,6 +52,11 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
 }) => {
   const { t } = useI18n();
   const { theme } = useTheme();
+  const { appearance, terminalFontFamily } = useAppearance();
+  const bgImageUrl = useTerminalBackgroundUrl();
+  const hasBgImage = Boolean(bgImageUrl);
+  const hasBgImageRef = useRef(hasBgImage);
+  hasBgImageRef.current = hasBgImage;
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -157,13 +167,6 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
     }, 450);
   }, [publishNativeSnapshot]);
 
-  // Sync theme changes
-  useEffect(() => {
-    if (termRef.current) {
-      termRef.current.options.theme = theme.terminal;
-    }
-  }, [theme]);
-
   // Fit terminal safely
   const safeFit = useCallback(() => {
     const host = hostRef.current;
@@ -175,6 +178,35 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       reportNonFatalError('NativeTerminal', nonFatalErr);
     }
   }, []);
+
+  // Sync theme & background transparency changes
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = {
+        ...theme.terminal,
+        background: hasBgImage ? 'rgba(0, 0, 0, 0)' : (theme.terminal.background || '#0c1220'),
+      };
+    }
+  }, [theme, hasBgImage]);
+
+  // Sync typography & cursor appearance changes dynamically and refit PTY geometry
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontFamily = terminalFontFamily;
+    term.options.fontSize = appearance.terminalFontSize;
+    term.options.lineHeight = appearance.terminalLineHeight;
+    term.options.cursorStyle = appearance.cursorStyle;
+    term.options.cursorBlink = appearance.cursorBlink;
+    safeFit();
+  }, [
+    terminalFontFamily,
+    appearance.terminalFontSize,
+    appearance.terminalLineHeight,
+    appearance.cursorStyle,
+    appearance.cursorBlink,
+    safeFit,
+  ]);
 
   // Window and container resize handler
   useEffect(() => {
@@ -228,12 +260,15 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
     const unlisteners: UnlistenFn[] = [];
     const ptyId = ptyIdRef.current;
     const activeTerminalTheme = getActiveTheme().terminal;
+    const initAppearance = getAppearance();
 
     const term = new Terminal({
-      fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: 12,
-      lineHeight: 1.4,
-      cursorBlink: true,
+      fontFamily: getEffectiveTerminalFontFamily(initAppearance),
+      fontSize: initAppearance.terminalFontSize,
+      lineHeight: initAppearance.terminalLineHeight,
+      cursorStyle: initAppearance.cursorStyle,
+      cursorBlink: initAppearance.cursorBlink,
+      allowTransparency: true,
       allowProposedApi: true,
       scrollback: 10000,
       scrollSensitivity: 1.5,
@@ -244,7 +279,9 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
       minimumContrastRatio: 4.5,
       theme: {
         ...activeTerminalTheme,
-        background: activeTerminalTheme.background || '#0c1220',
+        background: hasBgImageRef.current
+          ? 'rgba(0, 0, 0, 0)'
+          : (activeTerminalTheme.background || '#0c1220'),
       },
       linkHandler: createXtermLinkHandler(),
     });
@@ -675,7 +712,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   return (
     <div
       className="relative w-full h-full flex-1 flex flex-col overflow-hidden select-text"
-      style={{ backgroundColor: theme.terminal.background || '#0c1220' }}
+      style={{ backgroundColor: hasBgImage ? 'transparent' : (theme.terminal.background || '#0c1220') }}
       onContextMenu={(e) => {
         e.preventDefault();
         const sel = termRef.current?.hasSelection() ?? false;

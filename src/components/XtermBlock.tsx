@@ -6,7 +6,12 @@ import { useTheme } from '../utils/theme';
 import { useI18n } from '../utils/i18n';
 import { Copy, Check, ChevronDown, ChevronRight } from 'lucide-react';
 import { reportNonFatalError } from '../utils/errorHandling';
-import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
+import {
+  getAppearance,
+  getEffectiveTerminalFontFamily,
+  useAppearance,
+  useTerminalBackgroundUrl,
+} from '../utils/appearance';
 
 interface XtermBlockProps {
   prompt?: string;
@@ -29,6 +34,11 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
 }) => {
   const { theme } = useTheme();
   const { t } = useI18n();
+  const { appearance, terminalFontFamily } = useAppearance();
+  const bgImageUrl = useTerminalBackgroundUrl();
+  const hasBgImage = Boolean(bgImageUrl);
+  const hasBgImageRef = useRef(hasBgImage);
+  hasBgImageRef.current = hasBgImage;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -101,23 +111,24 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
     if (!containerRef.current) return;
     const initStatus = initialStatusRef.current;
     const initTermTheme = initialThemeRef.current;
+    const initAppearance = getAppearance();
 
     const term = new Terminal({
       cols: 100,
       rows: 1,
-      cursorBlink: initStatus === 'running',
-      cursorStyle: initStatus === 'running' ? 'block' : 'underline',
+      cursorBlink: initStatus === 'running' && initAppearance.cursorBlink,
+      cursorStyle: initStatus === 'running' ? initAppearance.cursorStyle : 'underline',
       disableStdin: true,
       convertEol: true,
-      allowTransparency: false,
+      allowTransparency: true,
       scrollback: 5000,
-      fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: 12,
-      lineHeight: 1.25,
+      fontFamily: getEffectiveTerminalFontFamily(initAppearance),
+      fontSize: initAppearance.terminalFontSize,
+      lineHeight: Math.max(1.0, Math.min(2.0, initAppearance.terminalLineHeight)),
       drawBoldTextInBrightColors: true,
       minimumContrastRatio: 4.5,
       theme: {
-        background: initTermTheme.background || '#090d16',
+        background: hasBgImageRef.current ? 'rgba(0, 0, 0, 0)' : (initTermTheme.background || '#090d16'),
         foreground: initTermTheme.foreground || '#e2e8f0',
         cursor: initStatus === 'running' ? (initTermTheme.cursor || '#38bdf8') : 'transparent',
         cursorAccent: initTermTheme.cursorAccent,
@@ -197,7 +208,7 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
     if (!termRef.current) return;
     termRef.current.options.theme = {
       ...termRef.current.options.theme,
-      background: theme.terminal.background || '#090d16',
+      background: hasBgImage ? 'rgba(0, 0, 0, 0)' : (theme.terminal.background || '#090d16'),
       foreground: theme.terminal.foreground || '#e2e8f0',
       cursor: status === 'running' ? theme.terminal.cursor : 'transparent',
       cursorAccent: theme.terminal.cursorAccent,
@@ -220,7 +231,27 @@ export const XtermBlock: React.FC<XtermBlockProps> = ({
       brightCyan: theme.terminal.brightCyan,
       brightWhite: theme.terminal.brightWhite,
     };
-  }, [theme, status]);
+  }, [theme, status, hasBgImage]);
+
+  // Update typography & cursor options dynamically
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontFamily = terminalFontFamily;
+    term.options.fontSize = appearance.terminalFontSize;
+    term.options.lineHeight = appearance.terminalLineHeight;
+    term.options.cursorStyle = status === 'running' ? appearance.cursorStyle : 'underline';
+    term.options.cursorBlink = status === 'running' && appearance.cursorBlink;
+    adjustTerminalHeight(term);
+  }, [
+    terminalFontFamily,
+    appearance.terminalFontSize,
+    appearance.terminalLineHeight,
+    appearance.cursorStyle,
+    appearance.cursorBlink,
+    status,
+    adjustTerminalHeight,
+  ]);
 
   // Copy raw output
   const handleCopy = useCallback(async (e: React.MouseEvent) => {

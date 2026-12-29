@@ -13,7 +13,8 @@ import type { StreamSearchHighlight } from '../hooks/useStreamBlockSearch';
 import { stripTrailingDuplicatePromptLine } from '../utils/streamHelpers';
 import { isCommandNotFoundOutput } from '../utils/streamExecutionHelpers';
 import { useI18n } from '../utils/i18n';
-import { useTheme } from '../utils/theme';
+import { useTheme, type ThemeId } from '../utils/theme';
+import { isLightBackgroundHex } from '../utils/terminalColorSchemes';
 import { usePromptStyle } from '../utils/promptStyle';
 import { TerminalPromptBadge } from './TerminalPromptBadge';
 import { AiApprovalBlock } from './AiApprovalBlock';
@@ -249,12 +250,18 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
                 )
               : basePromptNode;
 
+          const promptThemeId: ThemeId = isLightBackgroundHex(theme.terminal.background)
+            ? 'light'
+            : theme.id === 'light'
+              ? 'default'
+              : theme.id;
+
           return (
             <div
               key={block.id}
               data-search-block-id={block.id}
               ref={bindHeightRef}
-              className={`relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-5 whitespace-pre-wrap break-all ${
+              className={`terminal-flow-text relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-5 whitespace-pre-wrap break-all ${
                 block.data.replStatement ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
               } ${
                 isActiveSearchBlock ? 'ring-1 ring-amber-400/50 bg-amber-500/[0.05] rounded-md px-1 -mx-1' : ''
@@ -264,7 +271,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
                 <TerminalPromptBadge
                   promptText={prefixText}
                   styleMode={promptStyle}
-                  themeId={theme.id}
+                  themeId={promptThemeId}
                   isSwitch={isSwitch}
                   isRemote={session.type === 'ssh'}
                   isRepl={Boolean(block.data.replStatement)}
@@ -272,7 +279,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
                   trailingSpace
                 />
               )}
-              <span className="text-slate-100 font-medium">{promptNode}</span>
+              <span className="font-medium" style={{ color: theme.terminal.foreground }}>{promptNode}</span>
               {block.data.replOrigin && block.data.replOrigin !== 'user' && (
                 <span className="ml-2 inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 text-[10px] font-sans align-middle select-none">
                   <Bot className="w-2.5 h-2.5" />

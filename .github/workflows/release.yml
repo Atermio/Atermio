@@ -139,16 +139,35 @@ jobs:
             cp src-tauri/linux/com.atermio.app.appdata.xml "$APPDIR/usr/share/metainfo/com.atermio.app.appdata.xml"
             rm -f "$APPDIR/usr/share/metainfo/Atermio.appdata.xml"
 
-            # Align AppDir desktop entry filename with reverse-DNS component ID (`com.atermio.app`)
-            # so appimagetool's built-in `appstreamcli validate-tree` passes with zero warnings or errors.
-            if [ -f "$APPDIR/Atermio.desktop" ] && [ ! -f "$APPDIR/com.atermio.app.desktop" ]; then
-              mv "$APPDIR/Atermio.desktop" "$APPDIR/com.atermio.app.desktop"
+            # Materialize desktop entry cleanly as reverse-DNS `com.atermio.app.desktop`
+            # (handle Tauri/linuxdeploy's root symlink `Atermio.desktop -> usr/share/applications/Atermio.desktop`
+            # without leaving a dangling symlink that causes appimagetool to abort).
+            DESKTOP_SRC=""
+            if [ -f "$APPDIR/usr/share/applications/com.atermio.app.desktop" ]; then
+              DESKTOP_SRC="$APPDIR/usr/share/applications/com.atermio.app.desktop"
+            elif [ -f "$APPDIR/usr/share/applications/Atermio.desktop" ]; then
+              DESKTOP_SRC="$APPDIR/usr/share/applications/Atermio.desktop"
+            elif [ -f "$APPDIR/com.atermio.app.desktop" ]; then
+              DESKTOP_SRC="$APPDIR/com.atermio.app.desktop"
+            elif [ -f "$APPDIR/Atermio.desktop" ]; then
+              DESKTOP_SRC="$APPDIR/Atermio.desktop"
+            else
+              DESKTOP_SRC="$(find "$APPDIR" -maxdepth 4 -name '*.desktop' | head -n 1 || true)"
             fi
-            if [ -f "$APPDIR/usr/share/applications/Atermio.desktop" ] && [ ! -f "$APPDIR/usr/share/applications/com.atermio.app.desktop" ]; then
-              mv "$APPDIR/usr/share/applications/Atermio.desktop" "$APPDIR/usr/share/applications/com.atermio.app.desktop"
-            elif [ -f "$APPDIR/com.atermio.app.desktop" ] && [ ! -f "$APPDIR/usr/share/applications/com.atermio.app.desktop" ]; then
-              cp "$APPDIR/com.atermio.app.desktop" "$APPDIR/usr/share/applications/com.atermio.app.desktop"
+            if [ -z "$DESKTOP_SRC" ] || [ ! -f "$DESKTOP_SRC" ]; then
+              echo "ERROR: Could not locate source .desktop file inside $APPDIR"
+              find "$APPDIR" -maxdepth 4 -ls
+              exit 1
             fi
+            TMP_DESKTOP="$(mktemp)"
+            cp -L "$DESKTOP_SRC" "$TMP_DESKTOP"
+            rm -f "$APPDIR/Atermio.desktop" "$APPDIR/com.atermio.app.desktop" \
+                  "$APPDIR/usr/share/applications/Atermio.desktop" "$APPDIR/usr/share/applications/com.atermio.app.desktop"
+            cp "$TMP_DESKTOP" "$APPDIR/usr/share/applications/com.atermio.app.desktop"
+            ln -s "usr/share/applications/com.atermio.app.desktop" "$APPDIR/com.atermio.app.desktop"
+            rm -f "$TMP_DESKTOP"
+            test -f "$APPDIR/com.atermio.app.desktop"
+            test -f "$APPDIR/usr/share/applications/com.atermio.app.desktop"
             sed -i 's|<launchable type="desktop-id">Atermio.desktop</launchable>|<launchable type="desktop-id">com.atermio.app.desktop</launchable>|g' \
               "$APPDIR/usr/share/metainfo/com.atermio.app.appdata.xml"
             appstreamcli validate-tree --no-net --explain "$APPDIR"

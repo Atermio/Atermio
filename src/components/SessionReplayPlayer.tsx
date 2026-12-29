@@ -35,7 +35,11 @@ import {
 import { AiConfig, CastPlaybackData, RecordingMeta } from '../types';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
-import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
+import {
+  getAppearance,
+  getEffectiveTerminalFontFamily,
+  useAppearance,
+} from '../utils/appearance';
 import { stripAnsi } from '../utils/logging';
 import { getSavedAiSkills, parseSkillMarkdown, saveAiSkills } from '../utils/aiSkills';
 import { PrivacyMasker, isPrivacyMaskingEnabled } from '../utils/privacyMasker';
@@ -54,6 +58,7 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
 }) => {
   const { t, lang } = useI18n();
   const { theme } = useTheme();
+  const { appearance, terminalFontFamily } = useAppearance();
 
   // Terminal (.cast) refs
   const termContainerRef = useRef<HTMLDivElement>(null);
@@ -344,13 +349,14 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
     setCurrentTime(0);
     setPlaying(false);
 
+    const initAppearance = getAppearance();
     const term = new Terminal({
       cursorBlink: false,
       disableStdin: true,
       convertEol: true,
-      fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: 13,
-      lineHeight: 1.35,
+      fontFamily: getEffectiveTerminalFontFamily(initAppearance),
+      fontSize: Math.max(11, initAppearance.terminalFontSize),
+      lineHeight: initAppearance.terminalLineHeight,
       theme: initialTerminalThemeRef.current,
       cols: Math.max(60, cast.width || 100),
       rows: Math.max(18, cast.height || 30),
@@ -401,12 +407,31 @@ export const SessionReplayPlayer: React.FC<SessionReplayPlayerProps> = ({
     };
   }, [viewMode, cast]);
 
-  // Keep xterm theme synced without remounting Terminal instance
+  // Keep xterm theme & typography synced without remounting Terminal instance
   useEffect(() => {
     if (termRef.current) {
       termRef.current.options.theme = theme.terminal;
     }
   }, [theme.terminal]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontFamily = terminalFontFamily;
+    term.options.fontSize = Math.max(11, appearance.terminalFontSize);
+    term.options.lineHeight = appearance.terminalLineHeight;
+    try {
+      if (
+        termContainerRef.current &&
+        termContainerRef.current.clientWidth > 0 &&
+        termContainerRef.current.clientHeight > 0
+      ) {
+        fitRef.current?.fit();
+      }
+    } catch (nonFatalErr) {
+      reportNonFatalError('SessionReplayPlayer', nonFatalErr);
+    }
+  }, [terminalFontFamily, appearance.terminalFontSize, appearance.terminalLineHeight]);
 
   const resetToStart = useCallback(() => {
     if (timerRef.current) {

@@ -4,6 +4,12 @@ import { decryptSecret, encryptSecret } from './sessionStorage';
 import { setLanguage, type LanguagePreference } from './i18n';
 import { normalizeThemeId, setTheme, type ThemePreference } from './theme';
 import {
+  APPEARANCE_STORAGE_KEY,
+  normalizeAppearanceSettings,
+  setAppearance,
+  type AppearanceSettings,
+} from './appearance';
+import {
   PROMPT_STYLE_STORAGE_KEY,
   normalizePromptStyle,
   setPromptStyle,
@@ -30,6 +36,7 @@ export interface PortablePreferences {
   version: number;
   themeId?: string;
   promptStyle?: PromptStyle;
+  appearance?: AppearanceSettings;
   language?: string;
   sshHostKeyPolicy?: SshHostKeyPolicy;
   rightClickAction?: 'smart' | 'paste' | 'menu';
@@ -192,6 +199,9 @@ export function collectPortablePreferences(): PortablePreferences {
     promptStyle: readRawString(PROMPT_STYLE_STORAGE_KEY)
       ? normalizePromptStyle(readRawString(PROMPT_STYLE_STORAGE_KEY))
       : undefined,
+    appearance: readJsonPref<AppearanceSettings>(APPEARANCE_STORAGE_KEY)
+      ? normalizeAppearanceSettings(readJsonPref<AppearanceSettings>(APPEARANCE_STORAGE_KEY))
+      : undefined,
     language: readRawString('atermio_language'),
     sshHostKeyPolicy: getSshHostKeyPolicy(),
     rightClickAction,
@@ -336,6 +346,9 @@ export function applyPortablePreferences(
   }
   if (prefs.promptStyle === 'ribbon' || prefs.promptStyle === 'pills' || prefs.promptStyle === 'classic') {
     setPromptStyle(prefs.promptStyle);
+  }
+  if (isPlainObject(prefs.appearance)) {
+    setAppearance(normalizeAppearanceSettings(prefs.appearance));
   }
   if (prefs.language === 'zh-CN' || prefs.language === 'en-US' || prefs.language === 'system') {
     setLanguage(prefs.language as LanguagePreference);

@@ -12,7 +12,12 @@ import { Upload, Download, X, Sparkles, Send, Play, CornerDownLeft, Loader2 } fr
 import { AiConfig, AiSuggestion, RemoteSessionPayload } from '../types';
 import { getKbConfig, getSavedMcpServers } from '../utils/aiEcosystem';
 import { createXtermLinkHandler, registerXtermUrlLinkProvider } from '../utils/xtermLinks';
-import { TERMINAL_FONT_FAMILY } from '../utils/terminalFonts';
+import {
+  getAppearance,
+  getEffectiveTerminalFontFamily,
+  useAppearance,
+  useTerminalBackgroundUrl,
+} from '../utils/appearance';
 import { getErrorMessage, ignoreNonFatal, reportNonFatalError } from '../utils/errorHandling';
 import { TerminalSearchBar } from './TerminalSearchBar';
 import { useXtermSearch } from '../hooks/useXtermSearch';
@@ -124,6 +129,11 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   isAgentActiveRef.current = isAgentActive;
 
   const { theme } = useTheme();
+  const { appearance, terminalFontFamily } = useAppearance();
+  const bgImageUrl = useTerminalBackgroundUrl();
+  const hasBgImage = Boolean(bgImageUrl);
+  const hasBgImageRef = useRef(hasBgImage);
+  hasBgImageRef.current = hasBgImage;
 
   // Helper to extract buffer context for AI reasoning & live snapshots
   const getBufferContext = (maxLines = 60): string => {
@@ -231,9 +241,36 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
 
   useEffect(() => {
     if (termRef.current) {
-      termRef.current.options.theme = theme.terminal;
+      termRef.current.options.theme = {
+        ...theme.terminal,
+        background: hasBgImage ? 'rgba(0, 0, 0, 0)' : (theme.terminal.background || '#0c1220'),
+      };
     }
-  }, [theme]);
+  }, [theme, hasBgImage]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontFamily = terminalFontFamily;
+    term.options.fontSize = appearance.terminalFontSize;
+    term.options.lineHeight = appearance.terminalLineHeight;
+    term.options.cursorStyle = appearance.cursorStyle;
+    term.options.cursorBlink = appearance.cursorBlink;
+    try {
+      const host = hostRef.current;
+      if (host && host.clientWidth > 0 && host.clientHeight > 0) {
+        fitRef.current?.fit();
+      }
+    } catch (nonFatalErr) {
+      reportNonFatalError('InteractiveTerminal', nonFatalErr);
+    }
+  }, [
+    terminalFontFamily,
+    appearance.terminalFontSize,
+    appearance.terminalLineHeight,
+    appearance.cursorStyle,
+    appearance.cursorBlink,
+  ]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -245,12 +282,15 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     const transcriptChunks: string[] = [];
 
     const activeTerminalTheme = getActiveTheme().terminal;
+    const initAppearance = getAppearance();
 
     const term = new Terminal({
-      fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: 12,
-      lineHeight: 1.4,
-      cursorBlink: true,
+      fontFamily: getEffectiveTerminalFontFamily(initAppearance),
+      fontSize: initAppearance.terminalFontSize,
+      lineHeight: initAppearance.terminalLineHeight,
+      cursorStyle: initAppearance.cursorStyle,
+      cursorBlink: initAppearance.cursorBlink,
+      allowTransparency: true,
       allowProposedApi: true,
       scrollback: 10000,
       scrollSensitivity: 1.5,
@@ -261,7 +301,9 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       minimumContrastRatio: 4.5,
       theme: {
         ...activeTerminalTheme,
-        background: activeTerminalTheme.background || '#0c1220',
+        background: hasBgImageRef.current
+          ? 'rgba(0, 0, 0, 0)'
+          : (activeTerminalTheme.background || '#0c1220'),
       },
       linkHandler: createXtermLinkHandler(),
     });
@@ -703,7 +745,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     <div
       className="w-full h-full relative overflow-hidden select-text px-4 py-2 cursor-text"
       style={{
-        backgroundColor: theme.terminal.background || '#0c1220',
+        backgroundColor: hasBgImage ? 'transparent' : (theme.terminal.background || '#0c1220'),
       }}
       onWheel={(e) => {
         if (isTop && termRef.current) {
