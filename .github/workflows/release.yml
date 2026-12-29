@@ -164,6 +164,8 @@ jobs:
             rm -f "$APPDIR/Atermio.desktop" "$APPDIR/com.atermio.app.desktop" \
                   "$APPDIR/usr/share/applications/Atermio.desktop" "$APPDIR/usr/share/applications/com.atermio.app.desktop"
             cp "$TMP_DESKTOP" "$APPDIR/usr/share/applications/com.atermio.app.desktop"
+            chmod 0644 "$APPDIR/usr/share/applications/com.atermio.app.desktop"
+            chmod 0644 "$APPDIR/usr/share/metainfo/com.atermio.app.appdata.xml"
             ln -s "usr/share/applications/com.atermio.app.desktop" "$APPDIR/com.atermio.app.desktop"
             rm -f "$TMP_DESKTOP"
             test -f "$APPDIR/com.atermio.app.desktop"
