@@ -22,6 +22,14 @@ pub struct DiskMountInfo {
     pub percent: f32,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct NetworkInterfaceMetric {
+    pub ip: String,
+    pub interface_name: String,
+    pub upload_speed: String,
+    pub download_speed: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SystemMetrics {
     pub os_name: String,
@@ -38,6 +46,10 @@ pub struct SystemMetrics {
     pub disks: Vec<DiskMountInfo>,
     pub uptime: String,
     pub ip: String,
+    #[serde(default)]
+    pub ips: Vec<String>,
+    #[serde(default)]
+    pub net_interfaces: Vec<NetworkInterfaceMetric>,
     pub net_upload_speed: String,
     pub net_download_speed: String,
     pub welcome_banner: Option<String>,
@@ -48,6 +60,8 @@ pub struct SystemMetrics {
 struct HostTrackedStats {
     last_rx_bytes: u64,
     last_tx_bytes: u64,
+    last_iface_bytes: HashMap<String, (u64, u64)>,
+    last_net_interfaces: Vec<NetworkInterfaceMetric>,
     last_cpu_idle: u64,
     last_cpu_total: u64,
     last_mem_used_mb: u64,
@@ -63,6 +77,147 @@ static STATS_TRACKER: Mutex<Option<HashMap<String, HostTrackedStats>>> = Mutex::
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static LOCAL_DISK_CACHE: Mutex<Option<(Instant, f32, f32, f32, Vec<DiskMountInfo>)>> =
     Mutex::new(None);
+
+#[derive(Clone)]
+struct LocalIpEntry {
+    ip: String,
+    interface_key: Option<String>,
+    interface_name: Option<String>,
+}
+
+#[derive(Clone)]
+struct LocalIpsSnapshot {
+    primary: String,
+    ips: Vec<String>,
+    entries: Vec<LocalIpEntry>,
+}
+
+static LOCAL_IPS_CACHE: Mutex<Option<(Instant, LocalIpsSnapshot)>> = Mutex::new(None);
+
+/// Validates and normalizes an IP candidate string (stripping optional `/prefix` or `addr:`),
+/// rejecting loopback, unspecified, link-local (169.254.x.x / fe80::), and multicast addresses.
+fn parse_usable_ip(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("addr:")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('%')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let parsed: std::net::IpAddr = cleaned.parse().ok()?;
+    match parsed {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+            {
+                return None;
+            }
+            Some(v4.to_string())
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_link_local_v6 = (seg0 & 0xffc0) == 0xfe80;
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_link_local_v6 {
+                return None;
+            }
+            Some(v6.to_string())
+        }
+    }
+}
+
+/// Deduplicates and orders host IP addresses with `primary` first, followed by all unique
+/// addresses from `candidates` and `fallback_host` (when it is a valid IP).
+fn normalize_ip_list(
+    primary: Option<&str>,
+    candidates: &[String],
+    fallback_host: Option<&str>,
+) -> (String, Vec<String>) {
+    let mut ordered: Vec<String> = Vec::new();
+    let mut push_unique = |ip: String| {
+        if !ordered.iter().any(|existing| existing == &ip) {
+            ordered.push(ip);
+        }
+    };
+
+    if let Some(p) = primary.and_then(parse_usable_ip) {
+        push_unique(p);
+    }
+    for cand in candidates {
+        for tok in cand.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+            if let Some(ip) = parse_usable_ip(tok) {
+                push_unique(ip);
+            }
+        }
+    }
+    if let Some(fh) = fallback_host.and_then(parse_usable_ip) {
+        push_unique(fh);
+    }
+
+    if let Some(first) = ordered.first().cloned() {
+        (first, ordered)
+    } else {
+        let fallback = fallback_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1")
+            .to_string();
+        (fallback.clone(), vec![fallback])
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn parse_ifconfig_iface_ips(output: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut current_iface = String::new();
+    for line in output.lines() {
+        if !line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
+            if let Some(first) = line.split_whitespace().next() {
+                let raw_name = first.trim_end_matches(':');
+                // Strip Linux IP alias suffix (e.g. `eth0:0` -> `eth0`) to match `/proc/net/dev`
+                current_iface = raw_name.split(':').next().unwrap_or(raw_name).to_string();
+            }
+            continue;
+        }
+        let trim = line.trim();
+        let rest = if let Some(r) = trim.strip_prefix("inet ") {
+            r
+        } else {
+            continue;
+        };
+        if let Some(tok) = rest.split_whitespace().next() {
+            if let Some(ip) = parse_usable_ip(tok) {
+                if !current_iface.is_empty()
+                    && !out
+                        .iter()
+                        .any(|(existing_if, existing_ip)| existing_if == &current_iface && existing_ip == &ip)
+                {
+                    out.push((current_iface.clone(), ip));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn parse_ifconfig_inet_ips(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (_, ip) in parse_ifconfig_iface_ips(output) {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
 
 /// Formats a duration in seconds into a concise human-readable uptime string (`2d 4h`, `3h 12m`, `18m`).
 fn format_uptime_seconds(secs: f64) -> String {
@@ -304,13 +459,16 @@ fn parse_linux_meminfo(content: &str) -> Option<(u64, u64)> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_net_dev(content: &str) -> (Option<u64>, Option<u64>) {
+fn parse_linux_net_dev_detailed(
+    content: &str,
+) -> ((Option<u64>, Option<u64>), HashMap<String, (u64, u64)>) {
     let mut phys_rx: u64 = 0;
     let mut phys_tx: u64 = 0;
     let mut has_phys = false;
     let mut all_rx: u64 = 0;
     let mut all_tx: u64 = 0;
     let mut has_any = false;
+    let mut per_iface: HashMap<String, (u64, u64)> = HashMap::new();
 
     for line in content.lines().skip(2) {
         let Some((name_raw, rest)) = line.split_once(':') else {
@@ -327,6 +485,7 @@ fn parse_linux_net_dev(content: &str) -> (Option<u64>, Option<u64>) {
         let Ok(rx) = fields[0].parse::<u64>() else { continue };
         let Ok(tx) = fields[8].parse::<u64>() else { continue };
 
+        per_iface.insert(iface.to_string(), (rx, tx));
         all_rx = all_rx.saturating_add(rx);
         all_tx = all_tx.saturating_add(tx);
         has_any = true;
@@ -352,13 +511,19 @@ fn parse_linux_net_dev(content: &str) -> (Option<u64>, Option<u64>) {
         }
     }
 
-    if has_phys && (phys_rx > 0 || phys_tx > 0) {
+    let totals = if has_phys && (phys_rx > 0 || phys_tx > 0) {
         (Some(phys_rx), Some(phys_tx))
     } else if has_any {
         (Some(all_rx), Some(all_tx))
     } else {
         (None, None)
-    }
+    };
+    (totals, per_iface)
+}
+
+#[cfg(test)]
+fn parse_linux_net_dev(content: &str) -> (Option<u64>, Option<u64>) {
+    parse_linux_net_dev_detailed(content).0
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -452,13 +617,16 @@ fn parse_macos_boottime(content: &str, now_unix_secs: u64) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_macos_netstat_ibn(content: &str) -> (Option<u64>, Option<u64>) {
+fn parse_macos_netstat_ibn_detailed(
+    content: &str,
+) -> ((Option<u64>, Option<u64>), HashMap<String, (u64, u64)>) {
     use std::collections::HashSet;
 
     let mut seen = HashSet::new();
     let mut total_rx: u64 = 0;
     let mut total_tx: u64 = 0;
     let mut has_any = false;
+    let mut per_iface: HashMap<String, (u64, u64)> = HashMap::new();
 
     for line in content.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -469,18 +637,7 @@ fn parse_macos_netstat_ibn(content: &str) -> (Option<u64>, Option<u64>) {
         if !parts[2].starts_with("<Link#") {
             continue;
         }
-        if iface.is_empty()
-            || iface.starts_with("lo")
-            || iface.starts_with("gif")
-            || iface.starts_with("stf")
-            || iface.starts_with("awdl")
-            || iface.starts_with("llw")
-            || iface.starts_with("utun")
-            || iface.starts_with("bridge")
-            || iface.starts_with("ap")
-            || iface.starts_with("anpi")
-            || iface.starts_with("XHC")
-        {
+        if iface.is_empty() || iface.starts_with("lo") {
             continue;
         }
         if !seen.insert(iface.to_string()) {
@@ -492,16 +649,36 @@ fn parse_macos_netstat_ibn(content: &str) -> (Option<u64>, Option<u64>) {
         let (Ok(rx), Ok(tx)) = (parts[rx_idx].parse::<u64>(), parts[tx_idx].parse::<u64>()) else {
             continue;
         };
+        per_iface.insert(iface.to_string(), (rx, tx));
+
+        let skip_for_aggregate = iface.starts_with("gif")
+            || iface.starts_with("stf")
+            || iface.starts_with("awdl")
+            || iface.starts_with("llw")
+            || iface.starts_with("utun")
+            || iface.starts_with("bridge")
+            || iface.starts_with("ap")
+            || iface.starts_with("anpi")
+            || iface.starts_with("XHC");
+        if skip_for_aggregate {
+            continue;
+        }
         total_rx = total_rx.saturating_add(rx);
         total_tx = total_tx.saturating_add(tx);
         has_any = true;
     }
 
-    if has_any {
+    let totals = if has_any {
         (Some(total_rx), Some(total_tx))
     } else {
         (None, None)
-    }
+    };
+    (totals, per_iface)
+}
+
+#[cfg(test)]
+fn parse_macos_netstat_ibn(content: &str) -> (Option<u64>, Option<u64>) {
+    parse_macos_netstat_ibn_detailed(content).0
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -622,9 +799,12 @@ fn build_smoothed_unix_local_metrics(
     read_cpu: impl Fn() -> Option<(u64, u64)>,
     raw_mem: Option<(u64, u64)>,
     net_bytes: (Option<u64>, Option<u64>),
+    cur_iface_bytes: HashMap<String, (u64, u64)>,
 ) -> SystemMetrics {
     let (disk_used_gb, disk_total_gb, disk_percent, disks) = read_local_unix_disks();
-    let local_ip = get_local_primary_ip();
+    let local_ips_snap = get_local_ips_snapshot();
+    let local_ip = local_ips_snap.primary;
+    let local_ips = local_ips_snap.ips;
     let cores = num_cpus();
 
     let prev_opt = {
@@ -659,6 +839,8 @@ fn build_smoothed_unix_local_metrics(
                 disks,
                 uptime,
                 ip: local_ip,
+                ips: local_ips,
+                net_interfaces: prev.last_net_interfaces.clone(),
                 net_upload_speed: prev.last_net_up.clone(),
                 net_download_speed: prev.last_net_down.clone(),
                 welcome_banner: None,
@@ -721,6 +903,10 @@ fn build_smoothed_unix_local_metrics(
         (0, 0, 0.0)
     };
 
+    let elapsed_secs = prev_opt
+        .as_ref()
+        .map(|p| p.last_time.elapsed().as_secs_f32().max(0.5))
+        .unwrap_or(1.0);
     let mut net_upload_speed = "0 B/s".to_string();
     let mut net_download_speed = "0 B/s".to_string();
     let mut next_rx = prev_opt.as_ref().map(|p| p.last_rx_bytes).unwrap_or(0);
@@ -728,7 +914,6 @@ fn build_smoothed_unix_local_metrics(
 
     if let (Some(cur_rx), Some(cur_tx)) = net_bytes {
         if let Some(ref prev) = prev_opt {
-            let elapsed_secs = prev.last_time.elapsed().as_secs_f32().max(0.5);
             let rx_diff = cur_rx.saturating_sub(prev.last_rx_bytes);
             let tx_diff = cur_tx.saturating_sub(prev.last_tx_bytes);
             net_download_speed = format_network_speed(rx_diff as f32 / elapsed_secs);
@@ -738,6 +923,24 @@ fn build_smoothed_unix_local_metrics(
         next_tx = cur_tx;
     }
 
+    let mut ip_to_iface: HashMap<String, (String, String)> = HashMap::new();
+    for entry in &local_ips_snap.entries {
+        if let Some(ref key) = entry.interface_key {
+            let name = entry
+                .interface_name
+                .clone()
+                .unwrap_or_else(|| key.clone());
+            ip_to_iface.entry(entry.ip.clone()).or_insert((key.clone(), name));
+        }
+    }
+    let net_interfaces = build_net_interface_metrics(
+        &local_ips,
+        &ip_to_iface,
+        &cur_iface_bytes,
+        prev_opt.as_ref().map(|p| &p.last_iface_bytes),
+        elapsed_secs,
+    );
+
     {
         let mut guard = STATS_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
@@ -746,6 +949,8 @@ fn build_smoothed_unix_local_metrics(
             HostTrackedStats {
                 last_rx_bytes: next_rx,
                 last_tx_bytes: next_tx,
+                last_iface_bytes: cur_iface_bytes,
+                last_net_interfaces: net_interfaces.clone(),
                 last_cpu_idle: cur_cpu_idle,
                 last_cpu_total: cur_cpu_total,
                 last_mem_used_mb: memory_used_mb,
@@ -772,6 +977,8 @@ fn build_smoothed_unix_local_metrics(
         disks,
         uptime,
         ip: local_ip,
+        ips: local_ips,
+        net_interfaces,
         net_upload_speed,
         net_download_speed,
         welcome_banner: None,
@@ -780,12 +987,61 @@ fn build_smoothed_unix_local_metrics(
 
 pub fn format_network_speed(bytes_per_sec: f32) -> String {
     if bytes_per_sec >= 1024.0 * 1024.0 {
-        format!("{:.1} MB/s", bytes_per_sec / (1024.0 * 1024.0))
+        let mb = bytes_per_sec / (1024.0 * 1024.0);
+        if mb >= 100.0 {
+            format!("{:.0} MB/s", mb)
+        } else {
+            format!("{:.1} MB/s", mb)
+        }
     } else if bytes_per_sec >= 1024.0 {
-        format!("{:.1} KB/s", bytes_per_sec / 1024.0)
+        let kb = bytes_per_sec / 1024.0;
+        if kb >= 100.0 {
+            format!("{:.0} KB/s", kb)
+        } else {
+            format!("{:.1} KB/s", kb)
+        }
     } else {
         format!("{:.0} B/s", bytes_per_sec)
     }
+}
+
+fn build_net_interface_metrics(
+    ips: &[String],
+    ip_to_iface: &HashMap<String, (String, String)>,
+    cur_iface_bytes: &HashMap<String, (u64, u64)>,
+    prev_iface_bytes: Option<&HashMap<String, (u64, u64)>>,
+    elapsed_secs: f32,
+) -> Vec<NetworkInterfaceMetric> {
+    let mut out = Vec::new();
+    for ip in ips {
+        let Some((counter_key, display_name)) = ip_to_iface.get(ip) else {
+            continue;
+        };
+        let Some(&(cur_rx, cur_tx)) = cur_iface_bytes.get(counter_key) else {
+            continue;
+        };
+        let (upload_speed, download_speed) = if let Some(prev_map) = prev_iface_bytes {
+            if let Some(&(prev_rx, prev_tx)) = prev_map.get(counter_key) {
+                let rx_diff = cur_rx.saturating_sub(prev_rx);
+                let tx_diff = cur_tx.saturating_sub(prev_tx);
+                (
+                    format_network_speed(tx_diff as f32 / elapsed_secs),
+                    format_network_speed(rx_diff as f32 / elapsed_secs),
+                )
+            } else {
+                ("0 B/s".to_string(), "0 B/s".to_string())
+            }
+        } else {
+            ("0 B/s".to_string(), "0 B/s".to_string())
+        };
+        out.push(NetworkInterfaceMetric {
+            ip: ip.clone(),
+            interface_name: display_name.clone(),
+            upload_speed,
+            download_speed,
+        });
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -799,6 +1055,7 @@ pub struct SessionMonitorHandle {
 
 static ACTIVE_MONITORS: Mutex<Option<HashMap<String, SessionMonitorHandle>>> = Mutex::new(None);
 
+#[allow(clippy::too_many_arguments)]
 fn parse_metrics_block(
     block_lines: &[String],
     host: &str,
@@ -808,6 +1065,7 @@ fn parse_metrics_block(
     cpu_cores: usize,
     last_rx: &mut Option<u64>,
     last_tx: &mut Option<u64>,
+    last_iface_bytes: &mut HashMap<String, (u64, u64)>,
     last_cpu_idle: &mut Option<u64>,
     last_cpu_total: &mut Option<u64>,
     last_time: &mut Instant,
@@ -815,6 +1073,8 @@ fn parse_metrics_block(
     let mut uptime = "Running".to_string();
     let mut cur_rx: Option<u64> = None;
     let mut cur_tx: Option<u64> = None;
+    let mut cur_iface_bytes: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut ip_to_iface: HashMap<String, (String, String)> = HashMap::new();
     let mut parsed_cpu_idle: Option<u64> = None;
     let mut parsed_cpu_total: Option<u64> = None;
     let mut memory_used_mb = 0u64;
@@ -824,6 +1084,7 @@ fn parse_metrics_block(
     let mut disks: Vec<DiskMountInfo> = Vec::new();
     let mut dynamic_hostname: Option<String> = hostname.map(|s| s.to_string());
     let mut dynamic_ip: Option<String> = None;
+    let mut dynamic_ips: Vec<String> = Vec::new();
 
     for line in block_lines {
         let trim = line.trim();
@@ -843,6 +1104,46 @@ fn parse_metrics_block(
             let ip_clean = raw_ip.trim();
             if !ip_clean.is_empty() && ip_clean != "127.0.0.1" && ip_clean != "localhost" {
                 dynamic_ip = Some(ip_clean.to_string());
+            }
+            continue;
+        }
+
+        if let Some(raw_ifips) = trim.strip_prefix("IFIPS=") {
+            for pair in raw_ifips.split_whitespace() {
+                if let Some((iface_raw, ip_raw)) = pair.split_once('|') {
+                    let iface = iface_raw.trim().split('@').next().unwrap_or("").trim();
+                    if let Some(ip) = parse_usable_ip(ip_raw) {
+                        if !iface.is_empty() {
+                            ip_to_iface
+                                .entry(ip.clone())
+                                .or_insert_with(|| (iface.to_string(), iface.to_string()));
+                        }
+                        dynamic_ips.push(ip);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(raw_ips) = trim.strip_prefix("IPS=") {
+            let ips_clean = raw_ips.trim();
+            if !ips_clean.is_empty() {
+                dynamic_ips.push(ips_clean.to_string());
+            }
+            continue;
+        }
+
+        if let Some(raw_netif) = trim.strip_prefix("NETIF=") {
+            let parts: Vec<&str> = raw_netif.split('|').collect();
+            if parts.len() >= 3 {
+                let iface = parts[0].trim();
+                if !iface.is_empty() {
+                    if let (Ok(rx), Ok(tx)) =
+                        (parts[1].trim().parse::<u64>(), parts[2].trim().parse::<u64>())
+                    {
+                        cur_iface_bytes.insert(iface.to_string(), (rx, tx));
+                    }
+                }
             }
             continue;
         }
@@ -1005,6 +1306,25 @@ fn parse_metrics_block(
         *last_cpu_total = Some(total);
     }
 
+    let (resolved_ip, resolved_ips) =
+        normalize_ip_list(dynamic_ip.as_deref(), &dynamic_ips, Some(host));
+
+    let prev_iface_opt = if last_iface_bytes.is_empty() {
+        None
+    } else {
+        Some(&*last_iface_bytes)
+    };
+    let net_interfaces = build_net_interface_metrics(
+        &resolved_ips,
+        &ip_to_iface,
+        &cur_iface_bytes,
+        prev_iface_opt,
+        elapsed_secs,
+    );
+    if !cur_iface_bytes.is_empty() {
+        *last_iface_bytes = cur_iface_bytes;
+    }
+
     SystemMetrics {
         os_name: os_name.to_string(),
         os_kernel: os_kernel.map(|s| s.to_string()),
@@ -1019,13 +1339,9 @@ fn parse_metrics_block(
         disk_percent,
         disks,
         uptime,
-        ip: dynamic_ip.unwrap_or_else(|| {
-            if host != "127.0.0.1" && host != "localhost" {
-                host.to_string()
-            } else {
-                "127.0.0.1".to_string()
-            }
-        }),
+        ip: resolved_ip,
+        ips: resolved_ips,
+        net_interfaces,
         net_upload_speed,
         net_download_speed,
         welcome_banner: None,
@@ -1066,6 +1382,8 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
                         disks: Vec::new(),
                         uptime: "Connected".to_string(),
                         ip: host.to_string(),
+                        ips: vec![host.to_string()],
+                        net_interfaces: Vec::new(),
                         net_upload_speed: "0.0 KB/s".to_string(),
                         net_download_speed: "0.0 KB/s".to_string(),
                         welcome_banner: shell.welcome_banner.clone(),
@@ -1102,7 +1420,7 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
     // Smart traffic probing: excludes loopback (lo), container bridges (docker0, br-*),
     // veth pairs, VM interfaces (virbr*, vnet*), K8s overlays, and VPN tunnels so that
     // only real physical/business NIC network traffic is counted.
-    let continuous_script = "bash -c 'echo \"===OS_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; uname -srm; cat /etc/os-release 2>/dev/null; grep -c processor /proc/cpuinfo 2>/dev/null; echo \"===OS_END===\"; while true; do echo \"===BLOCK_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; echo \"IP=$(ip route get 1.1.1.1 2>/dev/null | awk \"{for(i=1;i<=NF;i++)if(\\$i==\\\"src\\\"){print \\$(i+1);exit}}\" || hostname -I 2>/dev/null | awk \"{print \\$1}\")\"; cat /proc/uptime 2>/dev/null; awk -F: \"NR>2 {ifname=\\$1; gsub(/^[ \\t]+|[ \\t]+$/, \\\"\\\", ifname); split(\\$2, f, \\\" \\\"); if (ifname==\\\"lo\\\") next; all_rx+=f[1]; all_tx+=f[9]; if (ifname !~ /^(lo|docker[0-9]*|veth[0-9a-zA-Z]*|br-[0-9a-f]+|virbr[0-9]*|vnet[0-9]*|tun[0-9]*|tap[0-9]*|cni[0-9]*|flannel[0-9.]*|cali[0-9a-zA-Z]*|dummy[0-9]*|kube[0-9a-zA-Z-]*|wg[0-9]*|sit[0-9]*)/) {rx+=f[1]; tx+=f[9]; matched++}} END {if (matched > 0) print (rx?rx:0), (tx?tx:0); else print (all_rx?all_rx:0), (all_tx?all_tx:0)}\" /proc/net/dev 2>/dev/null; grep \"^cpu \" /proc/stat 2>/dev/null; cat /proc/meminfo 2>/dev/null | grep -E \"^(MemTotal|MemAvailable|MemFree|Buffers|Cached):\" 2>/dev/null; df -Pm 2>/dev/null | awk \"NR>1 && \\$1 !~ /^(tmpfs|devtmpfs|squashfs|overlay|efivarfs|none|udev|cgroup)/ && \\$6 !~ /^\\/(dev|proc|sys|run)/ {print \\\"DISK=\\\" \\$1 \\\"|\\\" \\$6 \\\"|\\\" \\$2 \\\"|\\\" \\$3}\"; echo \"===BLOCK_END===\"; sleep 1.5; done'";
+    let continuous_script = "bash -c 'echo \"===OS_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; uname -srm; cat /etc/os-release 2>/dev/null; grep -c processor /proc/cpuinfo 2>/dev/null; echo \"===OS_END===\"; while true; do echo \"===BLOCK_START===\"; echo \"HOSTNAME=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)\"; echo \"IP=$(ip route get 1.1.1.1 2>/dev/null | awk \"{for(i=1;i<=NF;i++)if(\\$i==\\\"src\\\"){print \\$(i+1);exit}}\" || hostname -I 2>/dev/null | awk \"{print \\$1}\")\"; echo \"IFIPS=$(if command -v ip >/dev/null 2>&1; then ip -o -4 addr show up scope global 2>/dev/null | awk \"{iface=\\$2; sub(/@.*/,\\\"\\\",iface); split(\\$4,a,\\\"/\\\"); print iface \\\"|\\\" a[1]}\" | tr \"\\n\" \" \"; elif command -v ifconfig >/dev/null 2>&1; then ifconfig 2>/dev/null | awk \"/^[^ \\t]/{iface=\\$1; sub(/:.*/,\\\"\\\",iface)} /inet /{ip=\\$2; sub(/^addr:/,\\\"\\\",ip); if(iface!=\\\"lo\\\" && iface!=\\\"\\\") print iface \\\"|\\\" ip}\" | tr \"\\n\" \" \"; fi)\"; echo \"IPS=$(if command -v ip >/dev/null 2>&1; then ip -o -4 addr show up scope global 2>/dev/null | awk \"{split(\\$4,a,\\\"/\\\");print a[1]}\" | tr \"\\n\" \" \"; elif command -v hostname >/dev/null 2>&1; then hostname -I 2>/dev/null; else ifconfig 2>/dev/null | awk \"/inet /{print \\$2}\" | sed \"s/addr://\" | tr \"\\n\" \" \"; fi)\"; cat /proc/uptime 2>/dev/null; awk -F: \"NR>2 {ifname=\\$1; gsub(/^[ \\t]+|[ \\t]+$/, \\\"\\\", ifname); split(\\$2, f, \\\" \\\"); if (ifname==\\\"lo\\\") next; if (ifname !~ /^veth/) print \\\"NETIF=\\\" ifname \\\"|\\\" f[1] \\\"|\\\" f[9]; all_rx+=f[1]; all_tx+=f[9]; if (ifname !~ /^(lo|docker[0-9]*|veth[0-9a-zA-Z]*|br-[0-9a-f]+|virbr[0-9]*|vnet[0-9]*|tun[0-9]*|tap[0-9]*|cni[0-9]*|flannel[0-9.]*|cali[0-9a-zA-Z]*|dummy[0-9]*|kube[0-9a-zA-Z-]*|wg[0-9]*|sit[0-9]*)/) {rx+=f[1]; tx+=f[9]; matched++}} END {if (matched > 0) print (rx?rx:0), (tx?tx:0); else print (all_rx?all_rx:0), (all_tx?all_tx:0)}\" /proc/net/dev 2>/dev/null; grep \"^cpu \" /proc/stat 2>/dev/null; cat /proc/meminfo 2>/dev/null | grep -E \"^(MemTotal|MemAvailable|MemFree|Buffers|Cached):\" 2>/dev/null; df -Pm 2>/dev/null | awk \"NR>1 && \\$1 !~ /^(tmpfs|devtmpfs|squashfs|overlay|efivarfs|none|udev|cgroup)/ && \\$6 !~ /^\\/(dev|proc|sys|run)/ {print \\\"DISK=\\\" \\$1 \\\"|\\\" \\$6 \\\"|\\\" \\$2 \\\"|\\\" \\$3}\"; echo \"===BLOCK_END===\"; sleep 1.5; done'";
 
     let (mut child, temp_askpass) = spawn_ssh_child_for_session(sess, continuous_script)?;
     let child_pid = child.id();
@@ -1158,6 +1476,7 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
         let mut cpu_cores = 1usize;
         let mut last_rx: Option<u64> = None;
         let mut last_tx: Option<u64> = None;
+        let mut last_iface_bytes: HashMap<String, (u64, u64)> = HashMap::new();
         let mut last_cpu_idle: Option<u64> = None;
         let mut last_cpu_total: Option<u64> = None;
         let mut last_time = Instant::now();
@@ -1217,6 +1536,7 @@ pub fn get_or_create_session_metrics(sess: &RemoteSessionConfig) -> Result<Syste
                     cpu_cores,
                     &mut last_rx,
                     &mut last_tx,
+                    &mut last_iface_bytes,
                     &mut last_cpu_idle,
                     &mut last_cpu_total,
                     &mut last_time,
@@ -1482,7 +1802,9 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             map.get(&local_key).cloned()
         };
 
-        let local_ip = get_local_primary_ip();
+        let local_ips_snap = get_local_ips_snapshot();
+        let local_ip = local_ips_snap.primary;
+        let local_ips = local_ips_snap.ips;
 
         // Use smoothed metrics if last sample was <1.2s ago
         if let Some(ref prev) = prev_opt {
@@ -1507,6 +1829,8 @@ pub fn get_local_system_metrics() -> SystemMetrics {
                     disks,
                     uptime: local_uptime,
                     ip: local_ip.clone(),
+                    ips: local_ips,
+                    net_interfaces: prev.last_net_interfaces.clone(),
                     net_upload_speed: prev.last_net_up.clone(),
                     net_download_speed: prev.last_net_down.clone(),
                     welcome_banner: None,
@@ -1552,7 +1876,11 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             8.5
         };
 
-        let (rx_bytes, tx_bytes) = get_windows_net_bytes();
+        let elapsed_secs = prev_opt
+            .as_ref()
+            .map(|p| p.last_time.elapsed().as_secs_f32().max(0.5))
+            .unwrap_or(1.0);
+        let ((rx_bytes, tx_bytes), win_ifaces) = get_windows_net_snapshot();
         let mut net_upload_speed = "0.0 KB/s".to_string();
         let mut net_download_speed = "0.0 KB/s".to_string();
         let mut next_rx = prev_opt.as_ref().map(|p| p.last_rx_bytes).unwrap_or(0);
@@ -1560,9 +1888,8 @@ pub fn get_local_system_metrics() -> SystemMetrics {
 
         if let (Some(cur_rx), Some(cur_tx)) = (rx_bytes, tx_bytes) {
             if let Some(ref prev) = prev_opt {
-                let elapsed_secs = prev.last_time.elapsed().as_secs_f32().max(0.5);
-                let rx_diff = if cur_rx >= prev.last_rx_bytes { cur_rx - prev.last_rx_bytes } else { 0 };
-                let tx_diff = if cur_tx >= prev.last_tx_bytes { cur_tx - prev.last_tx_bytes } else { 0 };
+                let rx_diff = cur_rx.saturating_sub(prev.last_rx_bytes);
+                let tx_diff = cur_tx.saturating_sub(prev.last_tx_bytes);
 
                 net_download_speed = format_network_speed(rx_diff as f32 / elapsed_secs);
                 net_upload_speed = format_network_speed(tx_diff as f32 / elapsed_secs);
@@ -1571,12 +1898,39 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             next_tx = cur_tx;
         }
 
+        let mut cur_iface_bytes: HashMap<String, (u64, u64)> = HashMap::new();
+        for (idx, info) in &win_ifaces {
+            cur_iface_bytes.insert(format!("if:{}", idx), (info.rx_bytes, info.tx_bytes));
+        }
+        let mut ip_to_iface: HashMap<String, (String, String)> = HashMap::new();
+        for entry in &local_ips_snap.entries {
+            if let Some(ref key) = entry.interface_key {
+                let idx_opt = key.strip_prefix("if:").and_then(|s| s.parse::<u32>().ok());
+                let name = idx_opt
+                    .and_then(|idx| win_ifaces.get(&idx).map(|w| w.name.clone()))
+                    .or_else(|| entry.interface_name.clone())
+                    .unwrap_or_else(|| key.clone());
+                ip_to_iface
+                    .entry(entry.ip.clone())
+                    .or_insert((key.clone(), name));
+            }
+        }
+        let net_interfaces = build_net_interface_metrics(
+            &local_ips,
+            &ip_to_iface,
+            &cur_iface_bytes,
+            prev_opt.as_ref().map(|p| &p.last_iface_bytes),
+            elapsed_secs,
+        );
+
         {
             let mut tracker_guard = STATS_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
             let map = tracker_guard.get_or_insert_with(HashMap::new);
             map.insert(local_key, HostTrackedStats {
                 last_rx_bytes: next_rx,
                 last_tx_bytes: next_tx,
+                last_iface_bytes: cur_iface_bytes,
+                last_net_interfaces: net_interfaces.clone(),
                 last_cpu_idle: cur_cpu_idle,
                 last_cpu_total: cur_cpu_total,
                 last_mem_used_mb: memory_used_mb,
@@ -1602,6 +1956,8 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             disks,
             uptime: local_uptime,
             ip: local_ip,
+            ips: local_ips,
+            net_interfaces,
             net_upload_speed,
             net_download_speed,
             welcome_banner: None,
@@ -1636,10 +1992,10 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             .ok()
             .and_then(|s| parse_linux_meminfo(&s));
 
-        let net_bytes = std::fs::read_to_string("/proc/net/dev")
+        let (net_bytes, cur_iface_bytes) = std::fs::read_to_string("/proc/net/dev")
             .ok()
-            .map(|s| parse_linux_net_dev(&s))
-            .unwrap_or((None, None));
+            .map(|s| parse_linux_net_dev_detailed(&s))
+            .unwrap_or(((None, None), HashMap::new()));
 
         build_smoothed_unix_local_metrics(
             "local_linux",
@@ -1654,6 +2010,7 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             },
             raw_mem,
             net_bytes,
+            cur_iface_bytes,
         )
     }
     #[cfg(target_os = "macos")]
@@ -1713,15 +2070,15 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             .filter(|o| o.status.success())
             .and_then(|o| parse_macos_vm_stat(&String::from_utf8_lossy(&o.stdout), total_mem_bytes));
 
-        let net_bytes = std::process::Command::new("netstat")
+        let (net_bytes, cur_iface_bytes) = std::process::Command::new("netstat")
             .arg("-ibn")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| parse_macos_netstat_ibn(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or((None, None));
+            .map(|o| parse_macos_netstat_ibn_detailed(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or(((None, None), HashMap::new()));
 
         build_smoothed_unix_local_metrics(
             "local_macos",
@@ -1732,10 +2089,12 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             read_macos_cpu_ticks,
             raw_mem,
             net_bytes,
+            cur_iface_bytes,
         )
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
+        let (local_ip, local_ips) = get_local_ips();
         SystemMetrics {
             os_name: std::env::consts::OS.to_string(),
             os_kernel: Some(std::env::consts::ARCH.to_string()),
@@ -1750,12 +2109,143 @@ pub fn get_local_system_metrics() -> SystemMetrics {
             disk_percent: 0.0,
             disks: Vec::new(),
             uptime: "Running".to_string(),
-            ip: get_local_primary_ip(),
+            ip: local_ip,
+            ips: local_ips,
+            net_interfaces: Vec::new(),
             net_upload_speed: "0 B/s".to_string(),
             net_download_speed: "0 B/s".to_string(),
             welcome_banner: None,
         }
     }
+}
+
+fn get_local_ips_snapshot() -> LocalIpsSnapshot {
+    {
+        let guard = LOCAL_IPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(10) {
+                return cached.clone();
+            }
+        }
+    }
+
+    let primary = get_local_primary_ip();
+    let mut candidates: Vec<String> = Vec::new();
+    let mut entries: Vec<LocalIpEntry> = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        for (dw_index, ip) in get_windows_local_ipv4_entries() {
+            candidates.push(ip.clone());
+            if !entries.iter().any(|e| e.ip == ip) {
+                entries.push(LocalIpEntry {
+                    ip,
+                    interface_key: Some(format!("if:{}", dw_index)),
+                    interface_name: None,
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("ip")
+            .args(["-o", "-4", "addr", "show", "up", "scope", "global"])
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 4 {
+                        let iface = parts[1].trim_end_matches(':').split('@').next().unwrap_or("").to_string();
+                        if let Some(ip) = parse_usable_ip(parts[3]) {
+                            candidates.push(ip.clone());
+                            if !iface.is_empty() && !entries.iter().any(|e| e.ip == ip) {
+                                entries.push(LocalIpEntry {
+                                    ip,
+                                    interface_key: Some(iface.clone()),
+                                    interface_name: Some(iface),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            if let Ok(out) = std::process::Command::new("ifconfig").output() {
+                if out.status.success() {
+                    for (iface, ip) in parse_ifconfig_iface_ips(&String::from_utf8_lossy(&out.stdout)) {
+                        candidates.push(ip.clone());
+                        if !entries.iter().any(|e| e.ip == ip) {
+                            entries.push(LocalIpEntry {
+                                ip,
+                                interface_key: Some(iface.clone()),
+                                interface_name: Some(iface),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            if let Ok(out) = std::process::Command::new("hostname").arg("-I").output() {
+                if out.status.success() {
+                    candidates.push(String::from_utf8_lossy(&out.stdout).to_string());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/sbin/ifconfig").output() {
+            if out.status.success() {
+                for (iface, ip) in parse_ifconfig_iface_ips(&String::from_utf8_lossy(&out.stdout)) {
+                    candidates.push(ip.clone());
+                    if !entries.iter().any(|e| e.ip == ip) {
+                        entries.push(LocalIpEntry {
+                            ip,
+                            interface_key: Some(iface.clone()),
+                            interface_name: Some(iface),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: DNS resolution of local hostname (catches multi-homed hosts if OS tools unavailable)
+    if let Ok(hostname) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        use std::net::ToSocketAddrs;
+        if let Ok(addrs) = (hostname.as_str(), 0).to_socket_addrs() {
+            for addr in addrs {
+                if addr.is_ipv4() {
+                    candidates.push(addr.ip().to_string());
+                }
+            }
+        }
+    }
+
+    let (resolved_primary, resolved_ips) =
+        normalize_ip_list(Some(&primary), &candidates, Some("127.0.0.1"));
+    let snapshot = LocalIpsSnapshot {
+        primary: resolved_primary,
+        ips: resolved_ips,
+        entries,
+    };
+    {
+        let mut guard = LOCAL_IPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), snapshot.clone()));
+    }
+    snapshot
+}
+
+/// Resolves the primary outbound IP plus all usable non-loopback local IP addresses (cached 10s).
+#[allow(dead_code)]
+pub fn get_local_ips() -> (String, Vec<String>) {
+    let snap = get_local_ips_snapshot();
+    (snap.primary, snap.ips)
 }
 
 /// Resolves the primary outbound business LAN/WAN IP address (skipping loopback 127.0.0.1)
@@ -1842,15 +2332,81 @@ struct MIB_IF_TABLE2 {
 }
 
 #[cfg(target_os = "windows")]
+#[repr(C)]
+#[allow(non_snake_case)]
+struct MIB_IPADDRROW {
+    dwAddr: u32,
+    dwIndex: u32,
+    dwMask: u32,
+    dwBCastAddr: u32,
+    dwReasmSize: u32,
+    unused1: u16,
+    wType: u16,
+}
+
+#[cfg(target_os = "windows")]
 #[link(name = "iphlpapi")]
 unsafe extern "system" {
     fn GetIfTable2(Table: *mut *mut MIB_IF_TABLE2) -> u32;
     fn FreeMibTable(Memory: *mut std::ffi::c_void);
+    fn GetIpAddrTable(pIpAddrTable: *mut u8, pdwSize: *mut u32, bOrder: i32) -> u32;
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn get_windows_net_bytes() -> (Option<u64>, Option<u64>) {
+struct WindowsIfCounter {
+    name: String,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    connected: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn get_windows_local_ipv4_entries() -> Vec<(u32, String)> {
+    const MIB_IPADDR_DISCONNECTED: u16 = 0x0008;
+    const MIB_IPADDR_DELETED: u16 = 0x0040;
+    const MIB_IPADDR_TRANSIENT: u16 = 0x0080;
+
+    let mut out = Vec::new();
+    unsafe {
+        let mut size: u32 = 0;
+        let _ = GetIpAddrTable(std::ptr::null_mut(), &mut size, 1);
+        if size < 4 {
+            return out;
+        }
+        let words = (size as usize).div_ceil(4);
+        let mut buf: Vec<u32> = vec![0u32; words];
+        if GetIpAddrTable(buf.as_mut_ptr() as *mut u8, &mut size, 1) == 0 {
+            let num_entries = buf[0] as usize;
+            let max_entries =
+                (size as usize).saturating_sub(4) / std::mem::size_of::<MIB_IPADDRROW>();
+            let count = num_entries.min(max_entries);
+            let rows_ptr = buf.as_ptr().add(1) as *const MIB_IPADDRROW;
+            let rows = std::slice::from_raw_parts(rows_ptr, count);
+            for row in rows {
+                if (row.wType & (MIB_IPADDR_DISCONNECTED | MIB_IPADDR_DELETED | MIB_IPADDR_TRANSIENT))
+                    != 0
+                {
+                    continue;
+                }
+                let octets = row.dwAddr.to_ne_bytes();
+                let ip = std::net::Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+                if let Some(usable) = parse_usable_ip(&ip.to_string()) {
+                    if !out.iter().any(|(_, existing)| existing == &usable) {
+                        out.push((row.dwIndex, usable));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn get_windows_net_snapshot() -> ((Option<u64>, Option<u64>), HashMap<u32, WindowsIfCounter>) {
+    let mut per_iface: HashMap<u32, WindowsIfCounter> = HashMap::new();
+
     // 1. Try Windows Win32 API GetIfTable2 to strictly filter out loopback (127.0.0.1) and non-business virtual NICs
+    // while simultaneously recording per-InterfaceIndex byte counters so switching primary IP matches exact NIC traffic.
     unsafe {
         let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         if GetIfTable2(&mut table_ptr) == 0 && !table_ptr.is_null() {
@@ -1871,9 +2427,46 @@ pub(super) fn get_windows_net_bytes() -> (Option<u64>, Option<u64>) {
                     continue;
                 }
 
+                let alias_len = row.Alias.iter().position(|&c| c == 0).unwrap_or(row.Alias.len());
+                let alias = String::from_utf16_lossy(&row.Alias[..alias_len]).trim().to_string();
+
                 // Check description for known virtual / VPN / container adapters
                 let desc_len = row.Description.iter().position(|&c| c == 0).unwrap_or(row.Description.len());
-                let desc = String::from_utf16_lossy(&row.Description[..desc_len]).to_lowercase();
+                let desc_orig = String::from_utf16_lossy(&row.Description[..desc_len]).trim().to_string();
+                let desc = desc_orig.to_lowercase();
+
+                let display_name = if !alias.is_empty() {
+                    alias
+                } else if !desc_orig.is_empty() {
+                    desc_orig
+                } else {
+                    format!("NIC #{}", row.InterfaceIndex)
+                };
+
+                // Connected status: OperStatus 1 (Up) and MediaConnectState 1 (Connected)
+                let is_connected = row.OperStatus == 1 && row.MediaConnectState == 1;
+
+                // Record per-interface counter keyed by InterfaceIndex (matches MIB_IPADDRROW.dwIndex)
+                let replace_existing = match per_iface.get(&row.InterfaceIndex) {
+                    None => true,
+                    Some(existing) => {
+                        (is_connected && !existing.connected)
+                            || (is_connected == existing.connected
+                                && row.InOctets.saturating_add(row.OutOctets)
+                                    > existing.rx_bytes.saturating_add(existing.tx_bytes))
+                    }
+                };
+                if replace_existing {
+                    per_iface.insert(
+                        row.InterfaceIndex,
+                        WindowsIfCounter {
+                            name: display_name,
+                            rx_bytes: row.InOctets,
+                            tx_bytes: row.OutOctets,
+                            connected: is_connected,
+                        },
+                    );
+                }
 
                 let is_virtual = desc.contains("loopback")
                     || desc.contains("virtual")
@@ -1889,9 +2482,6 @@ pub(super) fn get_windows_net_bytes() -> (Option<u64>, Option<u64>) {
                     || desc.contains("sangfor")
                     || desc.contains("bridge")
                     || desc.contains("bluetooth");
-
-                // Connected status: OperStatus 1 (Up) and MediaConnectState 1 (Connected)
-                let is_connected = row.OperStatus == 1 && row.MediaConnectState == 1;
 
                 if is_connected && !is_virtual {
                     // Check HardwareInterface bit (Bit 0 of InterfaceAndOperStatusFlags)
@@ -1913,9 +2503,9 @@ pub(super) fn get_windows_net_bytes() -> (Option<u64>, Option<u64>) {
             FreeMibTable(table_ptr as *mut std::ffi::c_void);
 
             if has_hardware {
-                return (Some(hardware_rx), Some(hardware_tx));
+                return ((Some(hardware_rx), Some(hardware_tx)), per_iface);
             } else if has_non_loopback {
-                return (Some(non_loopback_rx), Some(non_loopback_tx));
+                return ((Some(non_loopback_rx), Some(non_loopback_tx)), per_iface);
             }
         }
     }
@@ -1935,13 +2525,19 @@ pub(super) fn get_windows_net_bytes() -> (Option<u64>, Option<u64>) {
             if parts.len() >= 3 {
                 // Find line with 2 numeric values (e.g. English "Bytes 123 456" or Chinese "字节 123 456")
                 if let (Ok(rx), Ok(tx)) = (parts[1].parse::<u64>(), parts[2].parse::<u64>()) {
-                    return (Some(rx), Some(tx));
+                    return ((Some(rx), Some(tx)), per_iface);
                 }
             }
         }
     }
 
-    (None, None)
+    ((None, None), per_iface)
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub(super) fn get_windows_net_bytes() -> (Option<u64>, Option<u64>) {
+    get_windows_net_snapshot().0
 }
 
 fn num_cpus() -> usize {
@@ -2112,6 +2708,132 @@ awdl0*     1500  <Link#11>     aa:bb:cc:dd:ee:ff    100     0      40000      10
             parse_macos_netstat_ibn(sample),
             (Some(12345 + 1000), Some(6789 + 500))
         );
+    }
+
+    #[test]
+    fn normalize_ip_list_deduplicates_orders_primary_first_and_filters_unusable() {
+        let raw = vec![
+            "127.0.0.1 10.0.2.200/24 192.168.10.5 169.254.1.2 10.0.2.200 172.16.0.8".to_string(),
+            "fe80::1::bad, 10.0.3.15".to_string(),
+        ];
+        let (primary, ips) = normalize_ip_list(Some("192.168.10.5"), &raw, Some("203.0.113.9"));
+        assert_eq!(primary, "192.168.10.5");
+        assert_eq!(
+            ips,
+            vec![
+                "192.168.10.5",
+                "10.0.2.200",
+                "172.16.0.8",
+                "10.0.3.15",
+                "203.0.113.9"
+            ]
+        );
+
+        let ifcfg = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING>
+\tinet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING>
+\tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING>
+\tinet 10.8.0.12 netmask 0xffffff00 broadcast 10.8.0.255
+utun0: flags=8051<UP,POINTOPOINT,RUNNING>
+\tinet 169.254.20.1 netmask 0xffff0000
+";
+        assert_eq!(parse_ifconfig_inet_ips(ifcfg), vec!["192.168.1.42", "10.8.0.12"]);
+    }
+
+    #[test]
+    fn parse_metrics_block_extracts_multiple_ips_and_per_interface_traffic() {
+        let block1: Vec<String> = vec![
+            "HOSTNAME=edge-node-01",
+            "IP=10.0.2.200",
+            "IFIPS=eth0|10.0.2.200 eth1|192.168.50.10 docker0|172.17.0.1",
+            "IPS=10.0.2.200 192.168.50.10 172.17.0.1 127.0.0.1",
+            "12345.6 0.0",
+            "NETIF=eth0|1000|2000",
+            "NETIF=eth1|5000|1000",
+            "NETIF=docker0|100|100",
+            "6000 3000",
+            "cpu  100 0 50 850 0 0 0 0 0 0",
+            "MemTotal:        8192000 kB",
+            "MemAvailable:    4096000 kB",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut last_rx = None;
+        let mut last_tx = None;
+        let mut last_iface_bytes = HashMap::new();
+        let mut last_idle = None;
+        let mut last_total = None;
+        let mut last_time = Instant::now() - Duration::from_secs(2);
+        let m1 = parse_metrics_block(
+            &block1,
+            "10.0.2.200",
+            "Rocky Linux 9",
+            Some("5.14.0"),
+            Some("edge-node-01"),
+            4,
+            &mut last_rx,
+            &mut last_tx,
+            &mut last_iface_bytes,
+            &mut last_idle,
+            &mut last_total,
+            &mut last_time,
+        );
+        assert_eq!(m1.ip, "10.0.2.200");
+        assert_eq!(m1.ips, vec!["10.0.2.200", "192.168.50.10", "172.17.0.1"]);
+        assert_eq!(m1.net_interfaces.len(), 3);
+        assert_eq!(m1.net_interfaces[0].interface_name, "eth0");
+        assert_eq!(m1.net_interfaces[1].interface_name, "eth1");
+        assert_eq!(m1.net_interfaces[2].interface_name, "docker0");
+
+        // Second sample 2 seconds later: eth0 has 20480B rx / 4096B tx -> ~10.0 KB/s down, ~2.0 KB/s up
+        // eth1 has 4194304B rx / 1048576B tx -> ~2.0 MB/s down, ~512.0 KB/s up
+        // docker0 has 0 delta -> 0 B/s
+        last_time = Instant::now() - Duration::from_secs(2);
+        let block2: Vec<String> = vec![
+            "HOSTNAME=edge-node-01",
+            "IP=10.0.2.200",
+            "IFIPS=eth0|10.0.2.200 eth1|192.168.50.10 docker0|172.17.0.1",
+            "IPS=10.0.2.200 192.168.50.10 172.17.0.1",
+            "12347.6 0.0",
+            "NETIF=eth0|21480|6096",
+            "NETIF=eth1|4199304|1049576",
+            "NETIF=docker0|100|100",
+            "4220784 1055672",
+            "cpu  120 0 60 920 0 0 0 0 0 0",
+            "MemTotal:        8192000 kB",
+            "MemAvailable:    4096000 kB",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let m2 = parse_metrics_block(
+            &block2,
+            "10.0.2.200",
+            "Rocky Linux 9",
+            Some("5.14.0"),
+            Some("edge-node-01"),
+            4,
+            &mut last_rx,
+            &mut last_tx,
+            &mut last_iface_bytes,
+            &mut last_idle,
+            &mut last_total,
+            &mut last_time,
+        );
+        let eth0 = m2.net_interfaces.iter().find(|n| n.ip == "10.0.2.200").unwrap();
+        let eth1 = m2.net_interfaces.iter().find(|n| n.ip == "192.168.50.10").unwrap();
+        let docker0 = m2.net_interfaces.iter().find(|n| n.ip == "172.17.0.1").unwrap();
+        assert_eq!(eth0.interface_name, "eth0");
+        assert!(eth0.download_speed.contains("KB/s"), "eth0 dl={}", eth0.download_speed);
+        assert!(eth0.upload_speed.contains("KB/s"), "eth0 ul={}", eth0.upload_speed);
+        assert_eq!(eth1.interface_name, "eth1");
+        assert!(eth1.download_speed.contains("MB/s"), "eth1 dl={}", eth1.download_speed);
+        assert!(eth1.upload_speed.contains("KB/s"), "eth1 ul={}", eth1.upload_speed);
+        assert_eq!(docker0.download_speed, "0 B/s");
+        assert_eq!(docker0.upload_speed, "0 B/s");
     }
 }
 

@@ -457,7 +457,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       category: 'cn',
       name: t('preset_deepseek_name'),
       baseUrl: 'https://api.deepseek.com/v1',
-      model: 'deepseek-v4.1-flash-1214',
+      model: 'deepseek-flash',
       desc: t('preset_deepseek_desc'),
     },
     {
@@ -1314,7 +1314,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="text"
                   value={formData.model}
                   onChange={(e) => updateCurrentProviderField({ model: e.target.value })}
-                  placeholder="gpt-6.3-astra / deepseek-v4.1-flash-1214 / claude-sonnet-5-6 / glm-5.4"
+                  placeholder="gpt-6.3-astra / deepseek-flash / claude-sonnet-5-6 / glm-5.4"
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                 />
                 {fetchModelsError && (

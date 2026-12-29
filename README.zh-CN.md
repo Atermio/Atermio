@@ -229,7 +229,7 @@ npm run tauri build                                  # 打包原生桌面发行�
 
 | 模型提供商 | 推荐模型示例 | 亮点 |
 | :--- | :--- | :--- |
-| **DeepSeek** | `deepseek-v4.1-flash-1214` / `deepseek-v4-pro` | 性价比极高，中文运维诊断与命令规划表现卓越 |
+| **DeepSeek** | `deepseek-flash` / `deepseek-v4-pro` | 性价比极高，中文运维诊断与命令规划表现卓越 |
 | **通义千问（Qwen）** | `qwen4-max` | 国内直连低延迟，中英文运维与数通命令流畅 |
 | **OpenAI** | `gpt-6.3-astra` | 全球旗舰综合推理能力 |
 | **Anthropic Claude** | `claude-sonnet-5-6` | 复杂排障分析与脚本重构表现出色 |

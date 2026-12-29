@@ -14,6 +14,8 @@ import {
   ArrowDown,
   Copy,
   Check,
+  Network,
+  Star,
 } from 'lucide-react';
 
 interface RemoteStatusBarProps {
@@ -34,6 +36,13 @@ interface DiskMountInfo {
   percent: number;
 }
 
+interface NetworkInterfaceMetric {
+  ip: string;
+  interface_name: string;
+  upload_speed: string;
+  download_speed: string;
+}
+
 interface SystemMetrics {
   os_name: string;
   os_kernel?: string;
@@ -49,8 +58,75 @@ interface SystemMetrics {
   disks?: DiskMountInfo[];
   uptime: string;
   ip: string;
+  ips?: string[];
+  net_interfaces?: NetworkInterfaceMetric[];
   net_upload_speed: string;
   net_download_speed: string;
+}
+
+const PRIMARY_IP_STORAGE_KEY = 'atermio_telemetry_primary_ips';
+
+function getSessionIpPrefKey(session: Session): string {
+  if (session.type === 'local') return 'local';
+  return session.savedId || session.host || session.id;
+}
+
+function readPreferredPrimaryIp(prefKey: string): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(PRIMARY_IP_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const val = parsed?.[prefKey];
+    return typeof val === 'string' && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePreferredPrimaryIp(prefKey: string, ip: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    let map: Record<string, string> = {};
+    const raw = localStorage.getItem(PRIMARY_IP_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && v.trim()) {
+            map[k] = v.trim();
+          }
+        }
+      }
+    }
+    map[prefKey] = ip;
+    localStorage.setItem(PRIMARY_IP_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage write errors in restricted environments
+  }
+}
+
+function resolveMetricsIpList(metrics: SystemMetrics, sessionHost?: string): string[] {
+  const out: string[] = [];
+  const pushUnique = (raw?: string | null) => {
+    const val = (raw || '').trim();
+    if (val && !out.includes(val)) {
+      out.push(val);
+    }
+  };
+  pushUnique(metrics.ip);
+  if (Array.isArray(metrics.ips)) {
+    for (const item of metrics.ips) {
+      pushUnique(item);
+    }
+  }
+  if (out.length === 0) {
+    pushUnique(sessionHost);
+  }
+  if (out.length === 0) {
+    out.push('127.0.0.1');
+  }
+  return out;
 }
 
 // Render native branded OS icon based on detected OS
@@ -187,15 +263,21 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
   const [showOsTooltip, setShowOsTooltip] = useState<boolean>(false);
   const [showCpuTooltip, setShowCpuTooltip] = useState<boolean>(false);
   const [showDiskTooltip, setShowDiskTooltip] = useState<boolean>(false);
+  const [showNetTooltip, setShowNetTooltip] = useState<boolean>(false);
   const [osPopupLeft, setOsPopupLeft] = useState<number>(12);
   const [cpuPopupLeft, setCpuPopupLeft] = useState<number>(120);
   const [diskPopupLeft, setDiskPopupLeft] = useState<number>(320);
+  const [netPopupLeft, setNetPopupLeft] = useState<number>(480);
+  const [preferredIp, setPreferredIp] = useState<string | null>(() =>
+    readPreferredPrimaryIp(getSessionIpPrefKey(session))
+  );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const outerBarRef = useRef<HTMLDivElement>(null);
   const osCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cpuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const diskCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const netCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const computePopupLeft = (triggerEl: HTMLElement | null, popupWidth: number): number => {
     if (!triggerEl || !outerBarRef.current) return 12;
@@ -242,6 +324,25 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     diskCloseTimerRef.current = setTimeout(() => setShowDiskTooltip(false), 220);
   };
 
+  const openNetPopup = (e?: React.MouseEvent<HTMLElement>) => {
+    if (netCloseTimerRef.current) clearTimeout(netCloseTimerRef.current);
+    if (e?.currentTarget && e.currentTarget.dataset.trigger === 'net') {
+      setNetPopupLeft(computePopupLeft(e.currentTarget, 350));
+    }
+    setShowNetTooltip(true);
+  };
+  const closeNetPopupDelayed = () => {
+    if (netCloseTimerRef.current) clearTimeout(netCloseTimerRef.current);
+    netCloseTimerRef.current = setTimeout(() => setShowNetTooltip(false), 220);
+  };
+
+  const handleSelectPrimaryIp = (ip: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const prefKey = getSessionIpPrefKey(session);
+    setPreferredIp(ip);
+    writePreferredPrimaryIp(prefKey, ip);
+  };
+
   const handleCopyText = (key: string, text: string, e: React.MouseEvent) => {
     e.stopPropagation();
     navigator.clipboard.writeText(text);
@@ -267,14 +368,16 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     onDisconnectedRef.current = onSessionDisconnected;
   }, [session, runtimeUser, runtimePassword, onUpdateSessionStatus, onHostnameDetected, onSessionDisconnected]);
 
-  // Reset metrics and sparkline history on session switch
+  // Reset metrics, sparkline history, and preferred primary IP on session switch
   useEffect(() => {
     setMetrics(null);
     setCpuHistory([]);
     setFetchError(null);
+    setShowNetTooltip(false);
+    setPreferredIp(readPreferredPrimaryIp(getSessionIpPrefKey(session)));
     hadConnectedOnceRef.current = false;
     setMetricsDisabledFor2fa(Boolean(session.totpEntryId));
-  }, [session.id, session.connectNonce, session.totpEntryId]);
+  }, [session.id, session.savedId, session.host, session.type, session.connectNonce, session.totpEntryId]);
 
   const fetchMetrics = useCallback(async () => {
     const curSession = sessionRef.current;
@@ -462,6 +565,22 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       ? 'bg-amber-500'
       : 'bg-emerald-500';
 
+  // Resolve all detected IP addresses, active primary IP, and matched per-interface traffic
+  const ipList = resolveMetricsIpList(metrics, session.host);
+  const activePrimaryIp =
+    preferredIp && ipList.includes(preferredIp) ? preferredIp : ipList[0];
+  const netInterfaceMap = new Map<string, NetworkInterfaceMetric>();
+  if (Array.isArray(metrics.net_interfaces)) {
+    for (const item of metrics.net_interfaces) {
+      if (item?.ip && !netInterfaceMap.has(item.ip)) {
+        netInterfaceMap.set(item.ip, item);
+      }
+    }
+  }
+  const activeInterfaceMetric = netInterfaceMap.get(activePrimaryIp);
+  const displayUploadSpeed = activeInterfaceMetric?.upload_speed ?? metrics.net_upload_speed;
+  const displayDownloadSpeed = activeInterfaceMetric?.download_speed ?? metrics.net_download_speed;
+
   // Disk color thresholds
   const diskColor =
     metrics.disk_percent > 85
@@ -594,13 +713,23 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
           </div>
         </div>
 
-        {/* 5. Real-time network upload & download */}
+        {/* 5. Real-time network upload & download (hover to inspect/switch IP & interface traffic) */}
         <div
-          className="flex items-center gap-2 flex-shrink-0 tabular-nums"
-          title={`${t('status_network_host')}: ${metrics.ip}`}
+          data-trigger="net"
+          className="flex items-center gap-1.5 flex-shrink-0 tabular-nums cursor-pointer group py-0.5"
+          onMouseEnter={openNetPopup}
+          onMouseLeave={closeNetPopupDelayed}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (showNetTooltip) {
+              setShowNetTooltip(false);
+            } else {
+              openNetPopup(e);
+            }
+          }}
         >
-          <span className="text-slate-400">{t('net_label')}:</span>
-          <div className="flex items-center gap-2 text-slate-200">
+          <span className="text-slate-400 group-hover:text-indigo-300 transition-colors">{t('net_label')}:</span>
+          <div className="flex items-center gap-1.5 text-slate-200">
             <span
               className="inline-flex items-center gap-0.5 text-cyan-400 font-semibold tabular-nums"
               title={t('status_upload_tooltip')}
@@ -608,9 +737,9 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
               <ArrowUp className="w-3 h-3 flex-shrink-0 text-cyan-400" />
               <span
                 data-metric="net-upload"
-                className="text-[11px] inline-block min-w-[10ch] text-right tabular-nums"
+                className="text-[11px] inline-block min-w-[9ch] text-left tabular-nums"
               >
-                {metrics.net_upload_speed}
+                {displayUploadSpeed}
               </span>
             </span>
             <span
@@ -620,9 +749,9 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
               <ArrowDown className="w-3 h-3 flex-shrink-0 text-emerald-400" />
               <span
                 data-metric="net-download"
-                className="text-[11px] inline-block min-w-[10ch] text-right tabular-nums"
+                className="text-[11px] inline-block min-w-[9ch] text-left tabular-nums"
               >
-                {metrics.net_download_speed}
+                {displayDownloadSpeed}
               </span>
             </span>
           </div>
@@ -665,7 +794,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                 onClick={(e) =>
                   handleCopyText(
                     'os',
-                    `${t('status_os_version_label')} ${metrics.os_name}\n${t('status_os_kernel_label')} ${metrics.os_kernel || 'Linux Kernel'}\n${t('status_os_hostname_label')} ${metrics.hostname || '-'}\n${t('status_os_ip_label')} ${metrics.ip || session.host || '127.0.0.1'}`,
+                    `${t('status_os_version_label')} ${metrics.os_name}\n${t('status_os_kernel_label')} ${metrics.os_kernel || 'Linux Kernel'}\n${t('status_os_hostname_label')} ${metrics.hostname || '-'}\n${t('status_os_ip_label')} ${ipList.join(', ')}`,
                     e
                   )
                 }
@@ -704,10 +833,13 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                   <span className="text-cyan-300 font-medium select-text">{metrics.hostname}</span>
                 </div>
               )}
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex items-start justify-between gap-3">
                 <span className="text-slate-400 flex-shrink-0 select-none">{t('status_os_ip_label')}</span>
-                <span className="text-amber-300 font-medium select-text">
-                  {metrics.ip || session.host || '127.0.0.1'}
+                <span className="text-amber-300 font-medium text-right break-all select-text">
+                  {activePrimaryIp}
+                  {ipList.length > 1 && (
+                    <span className="text-slate-400 ml-1">({ipList.length})</span>
+                  )}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-3">
@@ -797,6 +929,155 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
                 <div className="font-semibold text-cyan-300 mt-0.5">{cpuAvg.toFixed(1)}%</div>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {showNetTooltip && (
+        <div
+          data-popover="net"
+          style={{ left: `${netPopupLeft}px` }}
+          onMouseEnter={() => openNetPopup()}
+          onMouseLeave={closeNetPopupDelayed}
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-full pb-2 z-50 pointer-events-auto cursor-auto select-text"
+        >
+          <div className="p-3 bg-[#0b101c] border border-slate-700/90 rounded-lg shadow-2xl text-[11px] font-mono text-slate-200 min-w-[330px] backdrop-blur-md">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5 mb-2 font-semibold text-indigo-300">
+              <div className="flex items-center gap-1.5">
+                <Network className="w-3.5 h-3.5 text-indigo-400" />
+                <span>{t('status_net_details_title')}</span>
+                <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 font-normal">
+                  {t('status_net_ips_count').replace('{count}', String(ipList.length))}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={(e) => handleCopyText('net-all', ipList.join('\n'), e)}
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-normal cursor-pointer transition-colors flex-shrink-0"
+                title={t('status_net_copy_all_ips')}
+              >
+                {copiedKey === 'net-all' ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-400" />
+                    <span className="text-emerald-400">{t('copied')}</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3 text-indigo-400" />
+                    <span>{t('copy')}</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="mb-2 text-[10px] bg-slate-900/60 p-2 rounded border border-slate-800/80 space-y-1.5 tabular-nums">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-slate-400 flex-shrink-0">{t('status_network_host')}:</span>
+                  <span data-metric="net-popover-active-ip" className="text-indigo-300 font-semibold truncate select-text">
+                    {activePrimaryIp}
+                  </span>
+                </div>
+                {activeInterfaceMetric?.interface_name && (
+                  <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 text-[9.5px] truncate max-w-[120px]">
+                    {activeInterfaceMetric.interface_name}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-800/80">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-slate-400">{t('status_upload_tooltip')}</span>
+                  <span className="text-cyan-400 font-semibold">{displayUploadSpeed}</span>
+                </div>
+                <div className="flex items-center justify-between px-1 border-l border-slate-800">
+                  <span className="text-slate-400">{t('status_download_tooltip')}</span>
+                  <span className="text-emerald-400 font-semibold">{displayDownloadSpeed}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-1 max-h-56 overflow-y-auto pr-0.5 custom-scrollbar">
+              {ipList.map((addr) => {
+                const isPrimary = addr === activePrimaryIp;
+                const ifaceMetric = netInterfaceMap.get(addr);
+                const copyId = `ip-${addr}`;
+                return (
+                  <div
+                    key={addr}
+                    data-ip-row={addr}
+                    data-selected={isPrimary ? 'true' : 'false'}
+                    onClick={(e) => handleSelectPrimaryIp(addr, e)}
+                    className={`px-2 py-1.5 rounded border text-[10.5px] transition-colors cursor-pointer space-y-1 ${
+                      isPrimary
+                        ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-100'
+                        : 'bg-slate-900/60 border-slate-800/80 text-slate-300 hover:border-indigo-500/40 hover:bg-slate-800/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Star
+                          className={`w-3 h-3 flex-shrink-0 ${
+                            isPrimary ? 'text-indigo-400 fill-indigo-400' : 'text-slate-500'
+                          }`}
+                        />
+                        <span className="font-semibold truncate select-text">{addr}</span>
+                        {ifaceMetric?.interface_name && (
+                          <span className="px-1 py-0.2 rounded bg-slate-800/90 text-slate-400 text-[9.5px] truncate max-w-[96px]">
+                            {ifaceMetric.interface_name}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        {isPrimary ? (
+                          <span className="px-1.5 py-0.2 rounded bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-[9.5px] font-medium">
+                            {t('status_net_primary_badge')}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => handleSelectPrimaryIp(addr, e)}
+                            className="px-1.5 py-0.2 rounded bg-slate-800 hover:bg-indigo-500/25 text-slate-300 hover:text-indigo-200 text-[9.5px] transition-colors cursor-pointer"
+                          >
+                            {t('status_net_set_primary')}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => handleCopyText(copyId, addr, e)}
+                          className="p-1 rounded bg-slate-800/90 hover:bg-slate-700 text-slate-400 hover:text-white transition-colors cursor-pointer"
+                          title={t('copy')}
+                        >
+                          {copiedKey === copyId ? (
+                            <Check className="w-3 h-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    {ifaceMetric && (
+                      <div className="flex items-center gap-3 pl-4.5 text-[9.5px] tabular-nums">
+                        <span className="inline-flex items-center gap-0.5 text-cyan-400/90">
+                          <ArrowUp className="w-2.5 h-2.5" />
+                          <span>{ifaceMetric.upload_speed}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 text-emerald-400/90">
+                          <ArrowDown className="w-2.5 h-2.5" />
+                          <span>{ifaceMetric.download_speed}</span>
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {ipList.length > 1 && (
+              <div className="mt-2 pt-1.5 border-t border-slate-800/80 text-[9.5px] text-slate-400">
+                {t('status_net_switch_ip_hint')}
+              </div>
+            )}
           </div>
         </div>
       )}

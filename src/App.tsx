@@ -115,6 +115,8 @@ import {
   List,
   Search,
   ArrowUpCircle,
+  ChevronsLeft,
+  ChevronsRight,
 } from 'lucide-react';
 import { useBackgroundUpdater } from './hooks/useBackgroundUpdater';
 import {
@@ -446,6 +448,27 @@ export function App() {
 
   const [isUnifiedCommandOpen, setIsUnifiedCommandOpen] = useState<boolean>(false);
   const [isSplitDropdownOpen, setIsSplitDropdownOpen] = useState<boolean>(false);
+  const [topbarActionsCollapsed, setTopbarActionsCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('atermio_topbar_actions_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const toggleTopbarActionsCollapsed = useCallback(() => {
+    setTopbarActionsCollapsed((prev) => {
+      const next = !prev;
+      if (next) {
+        setIsSplitDropdownOpen(false);
+      }
+      try {
+        localStorage.setItem('atermio_topbar_actions_collapsed', next ? 'true' : 'false');
+      } catch {
+        // Ignore storage write errors in restricted runtimes
+      }
+      return next;
+    });
+  }, []);
   const splitDropdownRef = useRef<HTMLDivElement>(null);
 
   // Splash transition: show splash on ready, smoothly fade out
@@ -2793,9 +2816,11 @@ export function App() {
           )}
         </div>
 
-        {/* Right: X11 Server, Snippets, Toolbox | Split dropdown, Broadcast | AI Copilot */}
+        {/* Right: X11 Server, Snippets, Toolbox | Split dropdown, Broadcast | AI Copilot + Collapse toggle */}
         <div className="flex items-center gap-1.5">
-          {/* X11 (X Server) Display Workbench quick-launch button */}
+          {!topbarActionsCollapsed && (
+            <>
+              {/* X11 (X Server) Display Workbench quick-launch button */}
           <button
             type="button"
             onClick={handleOpenX11Workbench}
@@ -3093,6 +3118,34 @@ export function App() {
           >
             <Bot className={`w-3.5 h-3.5 shrink-0 ${industrial ? 'opacity-85' : ''}`} />
             <span>{t('copilot_toggle_btn')}</span>
+          </button>
+            </>
+          )}
+
+          {/* Rightmost collapse/expand toggle for topbar action buttons */}
+          <button
+            type="button"
+            data-testid="topbar-actions-collapse-toggle"
+            onClick={toggleTopbarActionsCollapsed}
+            aria-label={topbarActionsCollapsed ? t('topbar_actions_expand_tip') : t('topbar_actions_collapse_tip')}
+            aria-expanded={!topbarActionsCollapsed}
+            title={topbarActionsCollapsed ? t('topbar_actions_expand_tip') : t('topbar_actions_collapse_tip')}
+            className={`relative h-6 w-6 flex items-center justify-center rounded border shrink-0 transition-all cursor-pointer ${
+              industrial
+                ? theme.isLight
+                  ? 'bg-white text-slate-600 border-[#d0d7de] hover:bg-[#f3f4f6] hover:text-slate-900'
+                  : 'bg-[#1e1e22] text-zinc-400 border-[#2e2e34] hover:bg-[#27272c] hover:text-zinc-100'
+                : 'bg-[#0b0f19] text-slate-400 border-slate-800 hover:border-indigo-500/50 hover:text-slate-100 hover:bg-slate-800/70'
+            }`}
+          >
+            {topbarActionsCollapsed ? (
+              <ChevronsLeft className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <ChevronsRight className="w-3.5 h-3.5 shrink-0" />
+            )}
+            {topbarActionsCollapsed && (toolboxActiveCount > 0 || isCopilotOpen || splitLayout !== 'single' || isUnifiedCommandOpen) && (
+              <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-indigo-400" />
+            )}
           </button>
         </div>
       </div>

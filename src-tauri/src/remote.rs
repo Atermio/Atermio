@@ -1563,6 +1563,8 @@ pub fn reconnect_ssh_session(sess: &RemoteSessionConfig, cwd: Option<&str>) -> R
         disks: Vec::new(),
         uptime: "Ready".to_string(),
         ip: host.to_string(),
+        ips: vec![host.to_string()],
+        net_interfaces: Vec::new(),
         net_upload_speed: "0.0 KB/s".to_string(),
         net_download_speed: "0.0 KB/s".to_string(),
         welcome_banner,
