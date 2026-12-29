@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Session, SessionGroup, SavedSession } from '../types';
 import { Z_LAYER } from '../utils/zIndex';
 import { formatLocalizedSessionName } from '../utils/localShell';
+import { compareSessionNaturalTieBreak, scoreSessionSearch } from '../utils/sessionSearch';
 import {
   Terminal,
   Server,
@@ -334,22 +335,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const matchedSessions = useMemo(() => {
     if (!isSearching) return [];
-    return savedSessions.filter((session) => {
-      const name = (session.name || '').toLowerCase();
-      const host = (session.host || '').toLowerCase();
-      const user = (session.user || '').toLowerCase();
-      const type = (session.type || '').toLowerCase();
-      const port = session.port ? String(session.port) : '';
-      const serial = (session.serialPort || '').toLowerCase();
-      return (
-        name.includes(normalizedQuery) ||
-        host.includes(normalizedQuery) ||
-        user.includes(normalizedQuery) ||
-        type.includes(normalizedQuery) ||
-        port.includes(normalizedQuery) ||
-        serial.includes(normalizedQuery)
-      );
-    });
+    const scored = savedSessions
+      .map((session) => ({
+        session,
+        score: scoreSessionSearch(
+          {
+            name: session.name,
+            host: session.host,
+            user: session.user,
+            port: session.port,
+            type: session.type,
+            serialPort: session.serialPort,
+            jumpHost: session.jumpHost,
+            tags: session.tags,
+          },
+          normalizedQuery
+        ),
+      }))
+      .filter((item) => item.score > 0);
+    scored.sort(
+      (a, b) => b.score - a.score || compareSessionNaturalTieBreak(a.session, b.session)
+    );
+    return scored.map((item) => item.session);
   }, [savedSessions, isSearching, normalizedQuery]);
 
   useEffect(() => {

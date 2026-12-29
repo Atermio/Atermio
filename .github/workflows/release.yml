@@ -32,7 +32,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   verify-version:
@@ -79,7 +79,7 @@ jobs:
             patchelf libudev-dev libsecret-1-dev libssl-dev libxdo-dev rpm zsync appstream
 
       - name: Validate Linux AppStream metadata
-        run: appstreamcli validate --no-net src-tauri/linux/Atermio.appdata.xml
+        run: appstreamcli validate --no-net src-tauri/linux/com.atermio.app.appdata.xml
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -135,10 +135,22 @@ jobs:
               APPDIR="$TEMP_EXTRACT/squashfs-root"
             fi
 
-            if [ ! -f "$APPDIR/usr/share/metainfo/Atermio.appdata.xml" ]; then
-              mkdir -p "$APPDIR/usr/share/metainfo"
-              cp src-tauri/linux/Atermio.appdata.xml "$APPDIR/usr/share/metainfo/Atermio.appdata.xml"
+            mkdir -p "$APPDIR/usr/share/metainfo" "$APPDIR/usr/share/applications"
+            cp src-tauri/linux/com.atermio.app.appdata.xml "$APPDIR/usr/share/metainfo/com.atermio.app.appdata.xml"
+            rm -f "$APPDIR/usr/share/metainfo/Atermio.appdata.xml"
+
+            # Align AppDir desktop entry filename with reverse-DNS component ID (`com.atermio.app`)
+            # so appimagetool's built-in `appstreamcli validate-tree` passes with zero warnings or errors.
+            if [ -f "$APPDIR/Atermio.desktop" ] && [ ! -f "$APPDIR/com.atermio.app.desktop" ]; then
+              mv "$APPDIR/Atermio.desktop" "$APPDIR/com.atermio.app.desktop"
             fi
+            if [ -f "$APPDIR/usr/share/applications/Atermio.desktop" ] && [ ! -f "$APPDIR/usr/share/applications/com.atermio.app.desktop" ]; then
+              mv "$APPDIR/usr/share/applications/Atermio.desktop" "$APPDIR/usr/share/applications/com.atermio.app.desktop"
+            elif [ -f "$APPDIR/com.atermio.app.desktop" ] && [ ! -f "$APPDIR/usr/share/applications/com.atermio.app.desktop" ]; then
+              cp "$APPDIR/com.atermio.app.desktop" "$APPDIR/usr/share/applications/com.atermio.app.desktop"
+            fi
+            sed -i 's|<launchable type="desktop-id">Atermio.desktop</launchable>|<launchable type="desktop-id">com.atermio.app.desktop</launchable>|g' \
+              "$APPDIR/usr/share/metainfo/com.atermio.app.appdata.xml"
 
             (
               cd "$BUNDLE_DIR"
