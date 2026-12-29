@@ -37,8 +37,8 @@ export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     nameKey: 'preset_deepseek_name',
     descKey: 'preset_deepseek_desc',
     baseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-v4.1-flash-1214',
-    suggestedModels: ['deepseek-v4.1-flash-1214'],
+    defaultModel: 'deepseek-flash',
+    suggestedModels: ['deepseek-flash'],
   },
   {
     id: 'qwen',

@@ -164,11 +164,62 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
     const downloadEl = container.querySelector('[data-metric="net-download"]');
     expect(uploadEl).not.toBeNull();
     expect(downloadEl).not.toBeNull();
-    expect(uploadEl?.className).toContain('min-w-[10ch]');
+    expect(uploadEl?.className).toContain('min-w-[9ch]');
     expect(uploadEl?.className).toContain('tabular-nums');
-    expect(uploadEl?.className).toContain('text-right');
-    expect(downloadEl?.className).toContain('min-w-[10ch]');
+    expect(uploadEl?.className).toContain('text-left');
+    expect(downloadEl?.className).toContain('min-w-[9ch]');
     expect(downloadEl?.className).toContain('tabular-nums');
-    expect(downloadEl?.className).toContain('text-right');
+    expect(downloadEl?.className).toContain('text-left');
+  });
+
+  it('keeps the status bar compact without inline IP, reveals multi-IP details on hover, and matches traffic speeds when switching IP', async () => {
+    setLanguage('en-US');
+    invokeMock.mockResolvedValue({
+      ...MOCK_METRICS,
+      ip: '10.0.2.200',
+      ips: ['10.0.2.200', '192.168.50.10', '172.16.8.4'],
+      net_upload_speed: '99 KB/s',
+      net_download_speed: '999 KB/s',
+      net_interfaces: [
+        { ip: '10.0.2.200', interface_name: 'eth0', upload_speed: '18.5 KB/s', download_speed: '142.0 KB/s' },
+        { ip: '192.168.50.10', interface_name: 'eth1', upload_speed: '2.4 MB/s', download_speed: '9.8 MB/s' },
+        { ip: '172.16.8.4', interface_name: 'docker0', upload_speed: '0 B/s', download_speed: '128 B/s' },
+      ],
+    });
+
+    const { container, unmount } = render(<RemoteStatusBar session={SSH_SESSION} />);
+
+    // Status bar stays compact: no inline IP text, displays matched speed for default primary IP (eth0)
+    await waitFor(() => {
+      expect(container.querySelector('[data-metric="net-upload"]')?.textContent).toBe('18.5 KB/s');
+    });
+    expect(container.querySelector('[data-metric="net-download"]')?.textContent).toBe('142.0 KB/s');
+    expect(container.querySelector('[data-metric="net-primary-ip"]')).toBeNull();
+    expect(screen.queryByText('10.0.2.200')).toBeNull();
+
+    // Hover over network telemetry to reveal multi-IP & per-interface traffic popover
+    const netTrigger = container.querySelector('[data-trigger="net"]');
+    expect(netTrigger).not.toBeNull();
+    fireEvent.mouseEnter(netTrigger!);
+    expect(screen.getByText('Network & IP Addresses')).toBeTruthy();
+    expect(screen.getByText('3 IPs')).toBeTruthy();
+    expect(container.querySelector('[data-metric="net-popover-active-ip"]')?.textContent).toBe('10.0.2.200');
+
+    // Switch primary IP to 192.168.50.10 (eth1) and verify traffic stats immediately match eth1
+    const secondIpRow = container.querySelector('[data-ip-row="192.168.50.10"]');
+    expect(secondIpRow).not.toBeNull();
+    fireEvent.click(secondIpRow!);
+
+    expect(container.querySelector('[data-metric="net-popover-active-ip"]')?.textContent).toBe('192.168.50.10');
+    expect(container.querySelector('[data-metric="net-upload"]')?.textContent).toBe('2.4 MB/s');
+    expect(container.querySelector('[data-metric="net-download"]')?.textContent).toBe('9.8 MB/s');
+
+    // Verify persisted IP selection & matched traffic survive remount
+    unmount();
+    const remounted = render(<RemoteStatusBar session={SSH_SESSION} />);
+    await waitFor(() => {
+      expect(remounted.container.querySelector('[data-metric="net-upload"]')?.textContent).toBe('2.4 MB/s');
+    });
+    expect(remounted.container.querySelector('[data-metric="net-download"]')?.textContent).toBe('9.8 MB/s');
   });
 });

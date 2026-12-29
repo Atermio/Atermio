@@ -229,7 +229,7 @@ Configure any cloud or local model in **`Settings (O) → AI Configuration`** (a
 
 | Provider | Example Models | Highlights |
 | :--- | :--- | :--- |
-| **DeepSeek** | `deepseek-v4.1-flash-1214` / `deepseek-v4-pro` | High accuracy, low latency, exceptional cost efficiency |
+| **DeepSeek** | `deepseek-flash` / `deepseek-v4-pro` | High accuracy, low latency, exceptional cost efficiency |
 | **OpenAI** | `gpt-6.3-astra` | Flagship general & systems reasoning |
 | **Anthropic Claude** | `claude-sonnet-5-6` | Deep troubleshooting & script generation |
 | **Google Gemini** | `gemini-helium` | Massive context windows for long log audits |
