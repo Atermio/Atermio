@@ -500,9 +500,9 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       return;
     }
     setFetchError(null);
-    // Slightly stagger initial remote metrics probe (400ms) after SSH connects so SFTP and
-    // terminal bootstrap do not compete on first-time TOFU known_hosts or sshd MaxStartups.
-    const startDelay = session.type === 'ssh' ? 400 : 0;
+    // Stagger initial remote metrics probe (1000ms) after SSH connects so SFTP and
+    // terminal bootstrap do not compete on Windows Defender scans, TOFU known_hosts, or sshd MaxStartups.
+    const startDelay = session.type === 'ssh' ? 1000 : 0;
     let interval: ReturnType<typeof setInterval> | null = null;
     const startTimer = setTimeout(() => {
       fetchMetrics();

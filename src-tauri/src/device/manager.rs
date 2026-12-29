@@ -1478,10 +1478,14 @@ impl DeviceSessionManager {
         input: &str,
         cursor_pos: usize,
     ) -> crate::completion::TabCompletionResult {
-        let cursor = cursor_pos.min(input.len());
+        let cursor = crate::completion::utf16_offset_to_utf8_byte_index(input, cursor_pos);
         let before_cursor = &input[..cursor];
-        let replace_start = before_cursor.rfind(' ').map(|idx| idx + 1).unwrap_or(0);
-        let raw_token = &before_cursor[replace_start..];
+        let replace_start_utf8 = before_cursor.rfind(' ').map(|idx| idx + 1).unwrap_or(0);
+        let raw_token = &before_cursor[replace_start_utf8..];
+        let replace_start =
+            crate::completion::utf8_byte_index_to_utf16_offset(input, replace_start_utf8);
+        let replace_end =
+            crate::completion::utf8_byte_index_to_utf16_offset(input, before_cursor.len());
 
         let help_output = match self
             .probe_help(None, session_id, before_cursor, None, || false)
@@ -1492,7 +1496,7 @@ impl DeviceSessionManager {
                 return crate::completion::TabCompletionResult {
                     token: raw_token.to_string(),
                     replace_start,
-                    replace_end: before_cursor.len(),
+                    replace_end,
                     candidates: Vec::new(),
                 };
             }
@@ -1503,7 +1507,7 @@ impl DeviceSessionManager {
         crate::completion::TabCompletionResult {
             token: raw_token.to_string(),
             replace_start,
-            replace_end: before_cursor.len(),
+            replace_end,
             candidates,
         }
     }

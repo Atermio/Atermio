@@ -193,11 +193,7 @@ pub fn spawn_sftp_ssh_cmd(
 
     let has_hop_gateway = endpoint.effective_jump_host.is_some()
         || sess.proxy_command.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
-    let connect_timeout_opt = if has_hop_gateway {
-        "ConnectTimeout=30"
-    } else {
-        "ConnectTimeout=10"
-    };
+    let connect_timeout_secs = if has_hop_gateway { 30 } else { 10 };
 
     let mut cmd = std::process::Command::new(crate::resolve_ssh_binary());
     let mut args = vec![
@@ -205,11 +201,13 @@ pub fn spawn_sftp_ssh_cmd(
         port.to_string(),
     ];
     args.extend(crate::remote::get_ssh_host_key_args());
+    args.extend(["-o".into(), "LogLevel=ERROR".into()]);
+    args.extend(crate::remote::build_connect_timeout_args(connect_timeout_secs));
     args.extend([
         "-o".into(),
-        "LogLevel=ERROR".into(),
+        "VerifyHostKeyDNS=no".into(),
         "-o".into(),
-        connect_timeout_opt.into(),
+        "UpdateHostKeys=no".into(),
         "-o".into(),
         "CanonicalizeHostname=no".into(),
         "-o".into(),
@@ -460,11 +458,15 @@ fn run_native_sftp_batch(sess: &RemoteSessionConfig, batch_commands: &str, timeo
     for arg in crate::remote::get_ssh_host_key_args() {
         cmd.arg(arg);
     }
+    cmd.args(["-o", "LogLevel=ERROR"]);
+    for arg in crate::remote::build_connect_timeout_args(10) {
+        cmd.arg(arg);
+    }
     cmd.args([
         "-o",
-        "LogLevel=ERROR",
+        "VerifyHostKeyDNS=no",
         "-o",
-        "ConnectTimeout=10",
+        "UpdateHostKeys=no",
         "-o",
         "NumberOfPasswordPrompts=1",
         "-o",

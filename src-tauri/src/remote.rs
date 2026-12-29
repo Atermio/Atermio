@@ -201,8 +201,15 @@ fn spawn_ssh_child_impl(
     cmd.args([
         "-o",
         "LogLevel=ERROR",
+    ]);
+    for arg in build_connect_timeout_args(6) {
+        cmd.arg(arg);
+    }
+    cmd.args([
         "-o",
-        "ConnectTimeout=6",
+        "VerifyHostKeyDNS=no",
+        "-o",
+        "UpdateHostKeys=no",
         "-o",
         "NumberOfPasswordPrompts=1",
         "-o",
@@ -532,15 +539,11 @@ fn spawn_ssh_child_process(
             .as_deref()
             .map(str::trim)
             .is_some_and(|pc| !pc.is_empty() && !pc.eq_ignore_ascii_case("none"));
+    cmd.args(["-o", "LogLevel=ERROR"]);
+    for arg in build_connect_timeout_args(if has_jump_or_proxy { 30 } else { 5 }) {
+        cmd.arg(arg);
+    }
     cmd.args([
-        "-o",
-        "LogLevel=ERROR",
-        "-o",
-        if has_jump_or_proxy {
-            "ConnectTimeout=30"
-        } else {
-            "ConnectTimeout=5"
-        },
         "-o",
         "ServerAliveInterval=15",
         "-o",
@@ -548,9 +551,13 @@ fn spawn_ssh_child_process(
         "-o",
         "GSSAPIAuthentication=no",
         "-o",
+        "VerifyHostKeyDNS=no",
+        "-o",
+        "UpdateHostKeys=no",
+        "-o",
         "TCPKeepAlive=yes",
         "-o",
-        "IPQoS=lowdelay",
+        "IPQoS=none",
         "-o",
         "CheckHostIP=no",
         "-o",

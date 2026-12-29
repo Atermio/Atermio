@@ -52,7 +52,8 @@ const CORE_CLI_BINARIES = [
   'ack', 'ag', 'find', 'locate', 'awk', 'sed', 'sort', 'uniq', 'wc', 'cut', 'tr', 'xargs', 'tee', 'diff',
   'patch', 'touch', 'stat', 'file', 'tree', 'realpath', 'basename', 'dirname', 'column', 'split', 'shuf',
   'mkdir', 'rmdir', 'rm', 'cp', 'mv', 'ln', 'chmod', 'chown', 'chgrp', 'chattr', 'lsattr', 'getfacl', 'setfacl',
-  'tar', 'gzip', 'gunzip', 'bzip2', 'xz', 'pigz', 'zip', 'unzip', '7z', 'unrar', 'zcat', 'cpio', 'dd',
+  'tar', 'gzip', 'gunzip', 'bzip2', 'bunzip2', 'xz', 'unxz', 'zstd', 'pigz', 'zip', 'unzip', '7z', 'unrar', 'zcat', 'cpio', 'dd',
+  'rz', 'sz', 'rc', 'zc', 'lrz', 'lsz', 'sx', 'rx', 'sb', 'rb',
   'ps', 'top', 'htop', 'atop', 'iotop', 'iftop', 'nethogs', 'slabtop', 'pstree', 'pidof', 'pgrep', 'pkill',
   'kill', 'killall', 'fuser', 'lsof', 'pmap', 'strace', 'ltrace', 'nice', 'renice', 'nohup', 'timeout', 'watch',
   'free', 'df', 'du', 'ncdu', 'lsblk', 'blkid', 'blockdev', 'fdisk', 'parted', 'partprobe', 'mkfs', 'fsck',
@@ -65,7 +66,7 @@ const CORE_CLI_BINARIES = [
   'lsb_release', 'ldd', 'ldconfig', 'ulimit', 'logrotate', 'logger', 'getenforce', 'setenforce', 'semanage', 'restorecon', 'getsebool', 'setsebool',
   'firewall-cmd', 'ufw', 'iptables', 'iptables-save', 'iptables-restore', 'ip6tables', 'ipset', 'nft',
   'ip', 'ifconfig', 'netplan', 'nmcli', 'nmtui', 'route', 'ss', 'netstat', 'ping', 'fping', 'arping',
-  'traceroute', 'tracepath', 'mtr', 'curl', 'wget', 'axel', 'ssh', 'scp', 'rsync', 'sftp', 'ssh-keygen', 'ssh-copy-id', 'ssh-keyscan', 'sshpass',
+  'traceroute', 'tracepath', 'mtr', 'curl', 'wget', 'axel', 'ssh', 'scp', 'rsync', 'rclone', 'sftp', 'ftp', 'lftp', 'tftp', 'telnet', 'ssh-keygen', 'ssh-copy-id', 'ssh-keyscan', 'sshpass',
   'nslookup', 'dig', 'host', 'whois', 'tcpdump', 'ngrep', 'nmap', 'hping3', 'nc', 'socat', 'iperf', 'iperf3', 'ab', 'ethtool', 'arp', 'ipcalc', 'dhclient', 'wg',
   'exportfs', 'showmount', 'nfsstat', 'iscsiadm', 'smbclient',
   'iostat', 'vmstat', 'mpstat', 'pidstat', 'sar', 'dstat',
@@ -73,7 +74,7 @@ const CORE_CLI_BINARIES = [
   'apt', 'apt-get', 'dnf', 'yum', 'pacman', 'apk', 'brew', 'rpm', 'dpkg', 'winget', 'choco',
   'python', 'python3', 'pip', 'pip3', 'uv', 'node', 'npm', 'pnpm', 'yarn', 'npx', 'cargo', 'rustc', 'go',
   'nvidia-smi', 'rocm-smi', 'amd-smi', 'ollama', 'vllm',
-  'vim', 'nvim', 'nano', 'tmux', 'screen', 'clear', 'cls', 'history', 'echo', 'env', 'export', 'source', 'which', 'whereis', 'base64', 'md5sum', 'sha256sum', 'iconv', 'dos2unix', 'bc',
+  'vim', 'vi', 'nvim', 'nano', 'tmux', 'screen', 'bash', 'sh', 'zsh', 'fish', 'fd', 'bat', 'eza', 'fzf', 'nl', 'od', 'cmp', 'readlink', 'printf', 'sleep', 'date', 'type', 'alias', 'unalias', 'set', 'unset', 'reset', 'clear', 'cls', 'history', 'echo', 'env', 'export', 'source', 'which', 'whereis', 'base64', 'md5sum', 'sha256sum', 'iconv', 'dos2unix', 'bc',
   'mysql', 'mysqldump', 'psql', 'redis-cli', 'mongosh', 'sqlite3', 'nginx', 'apachectl', 'openssl', 'gpg', 'htpasswd', 'mkcert', 'jq', 'yq', 'pm2', 'virsh', 'supervisord',
   'reboot', 'shutdown', 'poweroff', 'grub2-mkconfig',
   'ipconfig', 'tasklist', 'taskkill', 'netsh', 'systeminfo', 'powershell', 'pwsh',
@@ -1678,6 +1679,13 @@ export function computeInlineTypoHint(input: string, isSwitch: boolean): InlineT
   }
   // On switches, valid abbreviations (e.g. `dis`, `sh`, `int`, `conf`, `sys`) are NOT typos
   if (isSwitch && SWITCH_CLI_VERBS.some((v) => v.startsWith(firstLower))) {
+    return null;
+  }
+
+  // Skip generic fuzzy matching on 2-char tokens in pre-execution hints: 1-char substitution changes
+  // 50% of the command and triggers false positives on short tools / user aliases (e.g. `sz -> xz`).
+  // Well-known 2-char typos like `sl -> ls` are handled explicitly via EXACT_COMMAND_SWAPS above.
+  if (firstLower.length < 3) {
     return null;
   }
 

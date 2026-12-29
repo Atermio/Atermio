@@ -76,7 +76,10 @@ jobs:
           sudo apt-get install -y \
             build-essential curl wget file pkg-config \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
-            patchelf libudev-dev libsecret-1-dev libssl-dev libxdo-dev rpm zsync
+            patchelf libudev-dev libsecret-1-dev libssl-dev libxdo-dev rpm zsync appstream
+
+      - name: Validate Linux AppStream metadata
+        run: appstreamcli validate --no-net src-tauri/linux/Atermio.appdata.xml
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -130,6 +133,11 @@ jobs:
               TEMP_EXTRACT="$(mktemp -d)"
               (cd "$TEMP_EXTRACT" && "$APPIMAGE" --appimage-extract >/dev/null)
               APPDIR="$TEMP_EXTRACT/squashfs-root"
+            fi
+
+            if [ ! -f "$APPDIR/usr/share/metainfo/Atermio.appdata.xml" ]; then
+              mkdir -p "$APPDIR/usr/share/metainfo"
+              cp src-tauri/linux/Atermio.appdata.xml "$APPDIR/usr/share/metainfo/Atermio.appdata.xml"
             fi
 
             (

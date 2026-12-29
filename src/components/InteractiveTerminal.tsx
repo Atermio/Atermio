@@ -6,7 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { getActiveTheme, useTheme } from '../utils/theme';
 import { isAiIntent, detectSubCliKind } from '../utils/aiIntent';
-import { ZmodemHandler, ZmodemTransferState } from '../utils/zmodem';
+import { ZmodemHandler, ZmodemTransferState, base64ToUint8Array } from '../utils/zmodem';
 import { useI18n } from '../utils/i18n';
 import { Upload, Download, X, Sparkles, Send, Play, CornerDownLeft, Loader2 } from 'lucide-react';
 import { AiConfig, AiSuggestion, RemoteSessionPayload } from '../types';
@@ -95,6 +95,8 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   const isInlinePromptRef = useRef<boolean>(false);
   const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { t, lang } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const zmodemHandlerRef = useRef<ZmodemHandler | null>(null);
   const [zmodemState, setZmodemState] = useState<ZmodemTransferState | null>(null);
 
@@ -481,7 +483,31 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         },
         (state) => {
           setZmodemState(state);
+        },
+        (summary) => {
+          if (disposed) return;
+          const sizeKb = (summary.fileSize / 1024).toFixed(1);
+          const line =
+            summary.type === 'download' && summary.savedPath
+              ? `[ZMODEM] ${summary.fileName} (${sizeKb} KB) -> ${summary.savedPath}`
+              : `[ZMODEM] ${summary.fileName} (${sizeKb} KB)`;
+          transcriptChunks.push(`${line}\n`);
+          term.write(`\r\n\x1b[32m${line}\x1b[0m\r\n`);
         }
+      );
+
+      unlisteners.push(
+        await listen<string>(`pty-raw-${id}`, (event) => {
+          if (exited || disposed) return;
+          const b64 = event.payload;
+          if (!b64) return;
+          const bytes = base64ToUint8Array(b64);
+          if (zmodemHandlerRef.current) {
+            zmodemHandlerRef.current.consume(bytes);
+          } else {
+            term.write(bytes);
+          }
+        })
       );
 
       unlisteners.push(
@@ -574,9 +600,26 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         })
       );
 
+      const isZmodemCmd = /^(rz|sz|rc|zc)\b/i.test(command.trim());
       unlisteners.push(
         await listen<number | { exit_code?: number }>(`pty-exit-${id}`, (event) => {
           const code = typeof event.payload === 'number' ? event.payload : (event.payload?.exit_code ?? 0);
+          if (isZmodemCmd && code !== 0) {
+            const joined = transcriptChunks.join('');
+            const lowerJoined = joined.toLowerCase();
+            const isMissingLrzsz =
+              code === 127 ||
+              lowerJoined.includes('command not found') ||
+              lowerJoined.includes('not found') ||
+              lowerJoined.includes('no such file or directory') ||
+              joined.includes('未找到命令') ||
+              joined.includes('找不到命令');
+            if (isMissingLrzsz) {
+              const hint = tRef.current('zmodem_missing_lrzsz_hint');
+              transcriptChunks.push(`\n${hint}\n`);
+              term.write(`\r\n\x1b[33m${hint}\x1b[0m\r\n`);
+            }
+          }
           finish(code);
         })
       );
@@ -846,7 +889,11 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
               {zmodemState.status === 'completed' ? (
                 <span className="text-emerald-400 font-medium">{t('zmodem_transfer_complete')}</span>
               ) : zmodemState.status === 'error' ? (
-                <span className="text-rose-400 font-medium">{zmodemState.error || t('zmodem_transfer_failed')}</span>
+                <span className="text-rose-400 font-medium">
+                  {zmodemState.conptyCorrupted
+                    ? t('zmodem_conpty_hint')
+                    : zmodemState.error || t('zmodem_transfer_failed')}
+                </span>
               ) : (
                 <span>
                   {(zmodemState.transferredBytes / 1024).toFixed(0)} KB / {(zmodemState.fileSize / 1024).toFixed(0)} KB
@@ -854,6 +901,11 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
               )}
             </span>
           </div>
+          {zmodemState.savedPath && (
+            <div className="text-[10px] text-emerald-300/90 font-mono break-all leading-snug">
+              {t('zmodem_saved_to')}: {zmodemState.savedPath}
+            </div>
+          )}
         </div>
       )}
 

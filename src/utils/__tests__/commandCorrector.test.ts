@@ -105,6 +105,19 @@ describe('commandCorrector', () => {
       // Valid switch abbreviations must never trigger false typo hints
       expect(computeInlineTypoHint('dis vlan', true)).toBeNull();
       expect(computeInlineTypoHint('sh int', true)).toBeNull();
+      // ZMODEM and short 2-char UNIX tools must never trigger false hints (e.g. `sz -> xz`)
+      expect(computeInlineTypoHint('sz test.txt', false)).toBeNull();
+      expect(computeInlineTypoHint('sz 思科服务器维修报告.pdf', false)).toBeNull();
+      expect(computeInlineTypoHint('rz -be', false)).toBeNull();
+      expect(computeInlineTypoHint('vi /etc/hosts', false)).toBeNull();
+      expect(computeInlineTypoHint('sh script.sh', false)).toBeNull();
+      // Explicit 2-char exact swaps like `sl -> ls` still work
+      expect(computeInlineTypoHint('sl -la', false)?.correctedInput).toBe('ls -la');
+    });
+
+    it('never suggests `xz` when `sz` is missing on a remote server', () => {
+      expect(suggestCommandFix('sz test.txt', 'bash: sz: command not found', 127)).toBeNull();
+      expect(suggestCommandFix('rz', 'bash: rz: command not found', 127)).toBeNull();
     });
   });
 });

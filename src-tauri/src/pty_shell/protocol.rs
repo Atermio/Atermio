@@ -478,7 +478,8 @@ pub fn looks_like_interactive_login_menu(text: &str) -> bool {
     has_numbered_choices && has_menu_keyword
 }
 
-/// Detects SSH authentication failure text emitted by OpenSSH before reaching a remote shell.
+/// Detects SSH authentication, configuration, crypto, or transport failure text emitted by
+/// OpenSSH before reaching a remote shell so the UI shows the real underlying error.
 pub(super) fn looks_like_ssh_auth_error(text: &str) -> Option<String> {
     for line in text.lines() {
         let t = line.trim();
@@ -492,11 +493,59 @@ pub(super) fn looks_like_ssh_auth_error(text: &str) -> Option<String> {
             || lower.contains("could not resolve hostname")
             || lower.contains("host key verification failed")
             || lower.contains("kex_exchange_identification")
+            || lower.contains("ssh_exchange_identification")
+            || lower.contains("bad configuration option")
+            || lower.contains("bad ssh2")
+            || lower.contains("no matching key exchange")
+            || lower.contains("no matching host key")
+            || lower.contains("no matching cipher")
+            || lower.contains("no matching mac")
+            || lower.contains("unable to negotiate")
+            || lower.contains("connection reset")
+            || lower.contains("connection closed by")
+            || lower.contains("network is unreachable")
+            || lower.contains("no route to host")
+            || lower.contains("banner exchange")
+            || lower.contains("corrupted mac")
         {
             return Some(t.to_string());
         }
     }
     None
+}
+
+/// Extracts the last meaningful diagnostic line(s) emitted by OpenSSH prior to premature exit
+/// when `looks_like_ssh_auth_error` did not match a known pattern.
+pub(super) fn extract_ssh_premature_close_detail(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.contains("__AITM_")
+                && !l.starts_with("stty ")
+                && !l.to_ascii_lowercase().contains("password:")
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let tail = lines
+        .iter()
+        .rev()
+        .take(2)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let clipped: String = tail.chars().take(240).collect();
+    if clipped.is_empty() {
+        None
+    } else {
+        Some(clipped)
+    }
 }
 
 /// Detects whether a visible prompt line is likely requesting a password/secret (zero-latency UI hint).

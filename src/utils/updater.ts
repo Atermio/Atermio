@@ -30,9 +30,21 @@ export type UpdateArch = 'x64' | 'x86' | 'arm64';
 export type UpdatePlatformArchKey = `${UpdatePlatform}-${UpdateArch}`;
 
 export interface UpdateDownloadProgressPayload {
+  url?: string;
   downloaded: number;
   total?: number | null;
   percent: number;
+}
+
+export interface UpdateDownloadSnapshot {
+  status: 'idle' | 'downloading' | 'completed' | 'error';
+  url?: string | null;
+  fileName?: string | null;
+  downloaded: number;
+  total?: number | null;
+  percent: number;
+  filePath?: string | null;
+  error?: string | null;
 }
 
 export interface UpdateInfo {
@@ -619,6 +631,35 @@ export async function checkForUpdates(
   return runCheck;
 }
 
+export async function getUpdateDownloadState(): Promise<UpdateDownloadSnapshot> {
+  if (!isTauriEnvironment()) {
+    return {
+      status: 'idle',
+      url: null,
+      fileName: null,
+      downloaded: 0,
+      total: null,
+      percent: 0,
+      filePath: null,
+      error: null,
+    };
+  }
+  try {
+    return await invoke<UpdateDownloadSnapshot>('get_update_download_state');
+  } catch {
+    return {
+      status: 'idle',
+      url: null,
+      fileName: null,
+      downloaded: 0,
+      total: null,
+      percent: 0,
+      filePath: null,
+      error: null,
+    };
+  }
+}
+
 export async function downloadUpdatePackage(
   downloadUrl: string,
   fileName?: string
@@ -630,6 +671,10 @@ export async function downloadUpdatePackage(
 }
 
 export async function launchDownloadedInstaller(filePath: string): Promise<void> {
+  await invoke('launch_update_installer', { path: filePath });
+}
+
+export async function revealDownloadedInstallerFolder(filePath: string): Promise<void> {
   await invoke('open_path_in_os', { path: filePath });
 }
 

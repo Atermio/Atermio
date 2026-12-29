@@ -113,6 +113,7 @@ interface AgentStreamViewProps {
   onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
   isSplitMode?: boolean;
   onCloseSplit?: () => void;
+  onRestoreSingle?: () => void;
   onCloseSession?: () => void;
   onCwdChange?: (cwd: string) => void;
 }
@@ -131,6 +132,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   onSplitScreen,
   isSplitMode,
   onCloseSplit,
+  onRestoreSingle,
   onCloseSession,
   onCwdChange,
 }) => {
@@ -694,71 +696,85 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       let cancelled = false;
       const probeNonce = session.connectNonce;
 
-      invoke<boolean>('check_host_port_reachable', {
-        host,
-        port,
-        timeoutMs: 3000,
-        jumpHost: curSess.jumpHost || null,
-        proxyType: curSess.proxyType && curSess.proxyType !== 'none' ? curSess.proxyType : null,
-        proxyHost: curSess.proxyHost?.trim() || null,
-        proxyPort: curSess.proxyPort || null,
-        proxyCommand: curSess.proxyCommand?.trim() || null,
-        language: curLang,
-      })
-        .then((reachable) => {
-          if (cancelled || lastConnectNonceRef.current !== probeNonce) return;
-          if (!reachable) {
-            throw new Error(`Host '${host}:${port}' is unreachable.`);
-          }
+      // Fast path for pre-configured SSH sessions: connect directly without a throwaway
+      // pre-flight TCP probe (eliminates an extra TCP round-trip AND avoids triggering
+      // OpenSSH 9.8+/9.9 `PerSourcePenalties` `noauth` strikes on the target sshd!).
+      const sshHasReadyCredentials =
+        curSess.type === 'ssh' &&
+        Boolean(initialUser) &&
+        (curSess.authType === 'key' || Boolean(initialPass));
+      if (sshHasReadyCredentials) {
+        if (!hasConnectedOnceRef.current) {
+          hasConnectedOnceRef.current = true;
+          connectBootstrapRef.current.connectWithCredentials(initialUser, initialPass);
+        }
+      } else {
+        invoke<boolean>('check_host_port_reachable', {
+          host,
+          port,
+          timeoutMs: 3000,
+          jumpHost: curSess.jumpHost || null,
+          proxyType: curSess.proxyType && curSess.proxyType !== 'none' ? curSess.proxyType : null,
+          proxyHost: curSess.proxyHost?.trim() || null,
+          proxyPort: curSess.proxyPort || null,
+          proxyCommand: curSess.proxyCommand?.trim() || null,
+          language: curLang,
+        })
+          .then((reachable) => {
+            if (cancelled || lastConnectNonceRef.current !== probeNonce) return;
+            if (!reachable) {
+              throw new Error(`Host '${host}:${port}' is unreachable.`);
+            }
 
-          // Telnet appliances provide interactive login prompts over the channel
-          if (curSess.type === 'telnet') {
+            // Telnet appliances provide interactive login prompts over the channel
+            if (curSess.type === 'telnet') {
+              if (!hasConnectedOnceRef.current) {
+                hasConnectedOnceRef.current = true;
+                connectBootstrapRef.current.handleConnectTelnetSession(initialUser || '', initialPass || '');
+              }
+              return;
+            }
+
+            // Reachability confirmed! Now check whether username or password is required
+            if (!initialUser) {
+              setLoginPromptStage('need_user');
+              return;
+            }
+
+            const needsPass = curSess.authType !== 'key' && !initialPass;
+            if (needsPass) {
+              setLoginPromptStage('need_password');
+              return;
+            }
+
+            // Auto-connect configured sessions on open
             if (!hasConnectedOnceRef.current) {
               hasConnectedOnceRef.current = true;
-              connectBootstrapRef.current.handleConnectTelnetSession(initialUser || '', initialPass || '');
+              connectBootstrapRef.current.connectWithCredentials(initialUser, initialPass);
             }
-            return;
-          }
-
-          // Reachability confirmed! Now check whether username or password is required
-          if (!initialUser) {
-            setLoginPromptStage('need_user');
-            return;
-          }
-
-          const needsPass = curSess.authType !== 'key' && !initialPass;
-          if (needsPass) {
-            setLoginPromptStage('need_password');
-            return;
-          }
-
-          // Auto-connect configured sessions on open
-          if (!hasConnectedOnceRef.current) {
-            hasConnectedOnceRef.current = true;
-            connectBootstrapRef.current.connectWithCredentials(initialUser, initialPass);
-          }
-        })
-        .catch((err) => {
-          if (cancelled || lastConnectNonceRef.current !== probeNonce) return;
-          const errMsg = typeof err === 'string' ? err : err?.message || String(err);
-          setLoginPromptStage('idle');
-          setDisconnectReason(errMsg);
-          connectBootstrapRef.current.onUpdateSessionStatus?.('error');
-          setBlocks((prev) => [
-            ...prev,
-            {
-              id: `probe-fail-${Date.now()}`,
-              type: 'command_output',
-              timestamp: Date.now(),
-              data: {
-                command: '',
-                output: `${curSess.type}: ${errMsg}`,
-                status: 'error',
+          })
+          .catch((err) => {
+            if (cancelled || lastConnectNonceRef.current !== probeNonce) return;
+            const errMsg = typeof err === 'string' ? err : err?.message || String(err);
+            setLoginPromptStage('idle');
+            setDisconnectReason(errMsg);
+            connectBootstrapRef.current.onUpdateSessionStatus?.('error');
+            setBlocks((prev) => [
+              ...prev,
+              {
+                id: `probe-fail-${Date.now()}`,
+                type: 'command_output',
+                timestamp: Date.now(),
+                data: {
+                  command: '',
+                  output: `${curSess.type}: ${errMsg}`,
+                  status: 'error',
+                },
               },
-            },
-          ]);
-          scrollFn(true);
-        });
+            ]);
+            scrollFn(true);
+          });
+      }
 
       return () => {
         cancelled = true;
@@ -2419,7 +2435,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (used2faThisConnect) {
           setSessionUsed2fa(true);
         } else {
-          loadNativeCommandHistory(remoteSession);
+          // Defer background history fetch so it never competes with SFTP or sshd MaxStartups
+          // immediately after connect (especially noticeable on Windows 10 OpenSSH / AV).
+          window.setTimeout(() => {
+            loadNativeCommandHistory(remoteSession);
+          }, 2000);
         }
 
         const targetStr = `${userToUse}@${session.host || '127.0.0.1'}:${session.port || 22}`;
@@ -2857,7 +2877,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         if (used2faThisReconnect) {
           setSessionUsed2fa(true);
         } else {
-          loadNativeCommandHistory(remoteSession);
+          window.setTimeout(() => {
+            loadNativeCommandHistory(remoteSession);
+          }, 2000);
         }
 
         const targetStr = `${effectiveUser || 'root'}@${session.host || '127.0.0.1'}:${session.port || 22}`;
@@ -6941,6 +6963,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           isSplitMode={isSplitMode}
           onSplitScreen={onSplitScreen}
           onCloseSplit={onCloseSplit}
+          onRestoreSingle={onRestoreSingle}
           showAiProcess={showAiProcess}
           onToggleAiProcess={toggleAiProcessVisibility}
           hasCollapsibleOutputs={foldableOutputBlockIds.length > 0}

@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>Atermio.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Atermio</name>
+  <summary>AI-native cross-platform terminal and operations workspace</summary>
+  <developer_name>Atermio</developer_name>
+
+  <description>
+    <p>
+      Atermio is an open-source, local-first AI-native operations terminal built with Tauri v2 and Rust.
+      It combines a structured Smart Block Stream with native full-screen terminal support, multi-protocol
+      remote access, and privacy-first AI assistance.
+    </p>
+    <ul>
+      <li>Unified support for Local Shell, SSH, SFTP, Telnet, Serial, RDP, VNC, SPICE, and built-in X11 Server</li>
+      <li>Interactive Smart Tables for structured command outputs, multi-pane split workspace, and real-time host telemetry</li>
+      <li>Risk-tiered AI command approval, sensitive credential masking, and local offline LLM support via Ollama or LM Studio</li>
+      <li>Adaptive Midnight Navy, Standard Dark, Standard Light, and Follow System themes with automatic OS language detection</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">Atermio.desktop</launchable>
+
+  <url type="homepage">https://atermio.com</url>
+  <url type="bugtracker">https://github.com/Atermio/Atermio/issues</url>
+  <url type="vcs-browser">https://github.com/Atermio/Atermio</url>
+
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+    <category>Utility</category>
+  </categories>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Atermio dark operations workspace with AI-assisted terminal</caption>
+      <image>https://atermio.com/media/en/theme-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Atermio light theme with clean engineering contrast</caption>
+      <image>https://atermio.com/media/en/theme-light.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Interactive smart tables for structured system outputs</caption>
+      <image>https://atermio.com/media/en/smart-table.png</image>
+    </screenshot>
+  </screenshots>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.8" date="2026-12-29" />
+  </releases>
+</component>

@@ -39,6 +39,7 @@ const NETWORK_DEVICE_CLI_COMMANDS = new Set([
 const KNOWN_CLI_COMMANDS = new Set([
   // Network & HTTP
   'curl', 'wget', 'http', 'ssh', 'scp', 'rsync', 'rclone', 'sftp', 'ftp', 'lftp', 'ping', 'ping6',
+  'rz', 'sz', 'rc', 'zc', 'lrz', 'lsz', 'sx', 'rx', 'sb', 'rb',
   'traceroute', 'tracert', 'tracepath', 'mtr', 'telnet', 'nc', 'ncat', 'netcat', 'socat', 'netstat', 'ss',
   'ip', 'ifconfig', 'iwconfig', 'iw', 'route', 'arp', 'ethtool', 'tc', 'bridge', 'nmcli', 'nmtui',
   'networkctl', 'resolvectl', 'nslookup', 'dig', 'host', 'whois', 'tcpdump', 'tshark', 'nmap',
@@ -97,11 +98,12 @@ const KNOWN_CLI_COMMANDS = new Set([
   'del', 'copy', 'move', 'ren', 'choice', 'getmac', 'attrib', 'assoc', 'ftype', 'findstr',
 ]);
 
-// Commands that legitimately accept unquoted CJK filenames/patterns/arguments (e.g. `mkdir 备份目录`, `cp 配置.yml /tmp/`)
+// Commands that legitimately accept unquoted CJK filenames/patterns/arguments (e.g. `mkdir 备份目录`, `cp 配置.yml /tmp/`, `sz 报告.pdf`)
 const FILE_ARG_CLI_COMMANDS = new Set([
   'ls', 'll', 'la', 'dir', 'cd', 'cat', 'tac', 'head', 'tail', 'less', 'more', 'mkdir', 'rmdir',
   'touch', 'cp', 'mv', 'rm', 'ln', 'chmod', 'chown', 'chgrp', 'stat', 'file', 'readlink', 'realpath',
   'tar', 'gzip', 'gunzip', 'bzip2', 'xz', 'zip', 'unzip', '7z', 'scp', 'rsync', 'rclone',
+  'rz', 'sz', 'rc', 'zc', 'lrz', 'lsz', 'sx', 'rx', 'sb', 'rb',
   'grep', 'egrep', 'fgrep', 'rg', 'ag', 'awk', 'sed', 'find', 'fd', 'diff', 'cmp', 'wc', 'sort',
   'echo', 'printf', 'vim', 'vi', 'nvim', 'nano', 'code', 'open', 'bat', 'tree', 'du',
   'git', 'python', 'python3', 'node', 'bash', 'sh', 'del', 'copy', 'move', 'ren', 'xcopy', 'robocopy', 'type',
@@ -381,6 +383,32 @@ const NON_LATIN_START_REGEX = /^(?!\p{Script=Latin})\p{Letter}/u;
 
 const QUESTION_ABOUT_CMD_REGEX =
   /(?:怎么|如何|怎样|为什么|为啥|啥意思|什么意思|请问|用法|使用方法|报错|失败|卡住|进不去|打不开|查看|查询|帮我|排查|定位|解决|统计|列出)|(?:\b(?:how to|how do|how can|what is|what does|why is|why does|why did|cannot|can't|won't|doesn't|failed to|not working|keeps|timed out)\b)/i;
+
+const STRICT_QUESTION_ABOUT_CMD_REGEX =
+  /(?:怎么|如何|怎样|为什么|为啥|啥意思|什么意思|请问|帮我|用法|使用方法|[？：。，?])|(?:\b(?:how to|how do|how can|what is|what does|why is|why does|why did|cannot|can't|won't|doesn't|failed to|not working|keeps|timed out)\b)/i;
+
+/**
+ * Recognizes file-argument CLI commands whose non-flag arguments all look like paths or files with
+ * extensions (e.g. `sz 故障排查报告.pdf`, `cat /var/log/报错.log`), preventing filenames that happen
+ * to contain words like `排查` or `报错` from being misrouted as AI questions.
+ */
+function isLikelyFilePathInvocation(
+  firstWord: string,
+  rawTokens: string[],
+  unquotedNoTemplates: string
+): boolean {
+  if (!FILE_ARG_CLI_COMMANDS.has(firstWord) || rawTokens.length < 2) {
+    return false;
+  }
+  if (STRICT_QUESTION_ABOUT_CMD_REGEX.test(unquotedNoTemplates)) {
+    return false;
+  }
+  const nonFlagArgs = rawTokens.slice(1).filter((tok) => !tok.startsWith('-'));
+  if (nonFlagArgs.length === 0) {
+    return false;
+  }
+  return nonFlagArgs.every((tok) => /[/\\]/.test(tok) || /\.[a-zA-Z0-9]{1,8}$/.test(tok));
+}
 
 /**
  * Strips quoted string literals ("...", '...', `...`) so Chinese/prose inside CLI arguments
@@ -978,8 +1006,10 @@ export function isAiIntent(
   if (isKnownCommand || isPathOrExecutable || hasCliFlags || hasShellOperators) {
     // Allow genuine questions or unquoted CJK instructions about a known command
     if (!hasShellOperators) {
+      const isFilePathArgs = isLikelyFilePathInvocation(firstWord, rawTokens, unquotedNoTemplates);
+
       // Unquoted CJK prose after a known CLI binary (e.g. `kubectl 查看崩溃的 pod 日志`, `Ping 主機：`, `mysql在哪里？`)
-      if (hasUnquotedIntl && !isPathOrExecutable && !hasCliFlags) {
+      if (hasUnquotedIntl && !isPathOrExecutable && !hasCliFlags && !isFilePathArgs) {
         const hasCjkSentenceCue =
           /(?:查看|查询|怎么|如何|怎样|为什么|为啥|啥意思|什么意思|请问|帮我|列出|统计|排查|定位|解决|一直|报错|失败|哪些|什么|哪里|[：？。，])/.test(
             unquotedNoTemplates
@@ -989,7 +1019,7 @@ export function isAiIntent(
         }
       }
 
-      if (QUESTION_ABOUT_CMD_REGEX.test(unquoted)) {
+      if (!isFilePathArgs && QUESTION_ABOUT_CMD_REGEX.test(unquoted)) {
         if (
           (firstWord === 'grep' || firstWord === 'egrep' || firstWord === 'rg' || firstWord === 'find' || firstWord === 'echo' || firstWord === 'printf' || firstWord === 'git') &&
           !/[?？]$/.test(unquoted) &&

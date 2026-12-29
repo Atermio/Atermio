@@ -96,9 +96,11 @@ export const DEFAULT_GROUPS: SessionGroup[] = [
   { id: 'serial-consoles', name: 'Serial Console Direct', isDefault: false, collapsed: false },
 ];
 
+export const DEFAULT_LOCAL_SAVED_SESSION_ID = 'saved-local-powershell';
+
 export const DEFAULT_SAVED_SESSIONS: SavedSession[] = [
   {
-    id: 'saved-local-powershell',
+    id: DEFAULT_LOCAL_SAVED_SESSION_ID,
     name: getDefaultLocalSessionName(),
     type: 'local',
     groupId: 'default',
@@ -342,6 +344,24 @@ export function getSavedSessions(): SavedSession[] {
   }
   saveAllSessions(DEFAULT_SAVED_SESSIONS);
   return DEFAULT_SAVED_SESSIONS;
+}
+
+/**
+ * Resolves the configured default terminal mode for local terminals (`type === 'local'`).
+ * Checks the canonical saved local session (`saved-local-powershell`) first, then falls back
+ * to the first saved local session carrying an explicit `defaultMode`.
+ * Multi-host protocols (SSH / Telnet / Serial) remain strictly per-session.
+ */
+export function resolveDefaultLocalMode(
+  sessions?: SavedSession[]
+): SavedSession['defaultMode'] {
+  const list = sessions ?? getSavedSessions();
+  const primary = list.find(
+    (s) => s.id === DEFAULT_LOCAL_SAVED_SESSION_ID && s.type === 'local'
+  );
+  if (primary?.defaultMode) return primary.defaultMode;
+  const fallbackLocal = list.find((s) => s.type === 'local' && s.defaultMode);
+  return fallbackLocal?.defaultMode;
 }
 
 export function saveAllSessions(sessions: SavedSession[]): void {

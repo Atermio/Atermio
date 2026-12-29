@@ -17,6 +17,26 @@ import {
   lockBrowserKeyboardShortcuts,
   unlockBrowserKeyboardShortcuts,
 } from './utils/remoteKeyboard';
+import {
+  type SplitDirection,
+  type SplitDivider,
+  type SplitNode,
+  type SplitPresetLayout,
+  assignSessionToLeaf,
+  clampSplitRatio,
+  computeSessionCloseTransition,
+  computeSplitLayout,
+  createPresetSplitTree,
+  describeSplitTree,
+  equalizeSplitTree,
+  getAutoSplitDirection,
+  getSplitTreeSessionIds,
+  pruneSplitTree,
+  replaceSessionInTree,
+  splitLeafBySessionId,
+  treeContainsSession,
+  updateBranchRatio,
+} from './utils/splitTree';
 
 // Lazy-load secondary modals & drawers on first open to cut cold-start bundle parsing time
 const SessionManagerModal = lazy(() =>
@@ -115,13 +135,24 @@ import {
   List,
   Search,
   ArrowUpCircle,
+  ArrowLeft,
+  ArrowUp,
+  RotateCcw,
   ChevronsLeft,
   ChevronsRight,
 } from 'lucide-react';
 import { useBackgroundUpdater } from './hooks/useBackgroundUpdater';
 import {
+  getUpdateDownloadState,
+  UpdateDownloadProgressPayload,
+  UpdateDownloadSnapshot,
+} from './utils/updater';
+import { getSavedJumpServers } from './utils/bastionStorage';
+import {
+  DEFAULT_LOCAL_SAVED_SESSION_ID,
   getSavedGroups,
   getSavedSessions,
+  resolveDefaultLocalMode,
   addGroup,
   renameGroup,
   updateGroupColor,
@@ -164,18 +195,45 @@ export function App() {
   const [groups, setGroups] = useState<SessionGroup[]>(() => getSavedGroups());
   const [savedSessions, setSavedSessions] = useState<SavedSession[]>(() => getSavedSessions());
 
-  // Active workspace session tabs
-  const [activeSessions, setActiveSessions] = useState<Session[]>([
-    {
-      id: 'local-1',
-      savedId: 'saved-local-powershell',
-      name: getDefaultLocalSessionName(),
-      type: 'local',
-      groupId: 'default',
-      active: true,
-      connectionStatus: 'connected',
+  // Construct a local terminal tab inheriting the saved local terminal's defaultMode
+  // (SSH / Telnet / Serial sessions stay strictly per-session).
+  const buildLocalTabSession = useCallback(
+    (id: string, name: string, sourceSessions: SavedSession[] = savedSessions): Session => {
+      const defaultMode = resolveDefaultLocalMode(sourceSessions);
+      const hasPrimaryLocal = sourceSessions.some(
+        (s) => s.id === DEFAULT_LOCAL_SAVED_SESSION_ID && s.type === 'local'
+      );
+      return {
+        id,
+        savedId: hasPrimaryLocal ? DEFAULT_LOCAL_SAVED_SESSION_ID : undefined,
+        name,
+        type: 'local',
+        groupId: 'default',
+        active: true,
+        connectionStatus: 'connected',
+        ...(defaultMode ? { defaultMode } : {}),
+      };
     },
-  ]);
+    [savedSessions]
+  );
+
+  // Active workspace session tabs
+  const [activeSessions, setActiveSessions] = useState<Session[]>(() => {
+    const initialSaved = getSavedSessions();
+    const defaultMode = resolveDefaultLocalMode(initialSaved);
+    return [
+      {
+        id: 'local-1',
+        savedId: DEFAULT_LOCAL_SAVED_SESSION_ID,
+        name: getDefaultLocalSessionName(),
+        type: 'local',
+        groupId: 'default',
+        active: true,
+        connectionStatus: 'connected',
+        ...(defaultMode ? { defaultMode } : {}),
+      },
+    ];
+  });
   const [activeSessionId, setActiveSessionId] = useState<string>('local-1');
 
   // Session modal state
@@ -223,6 +281,45 @@ export function App() {
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isAboutOpen, setIsAboutOpen] = useState(false);
   const [isUpdateOpen, setIsUpdateOpen] = useState(false);
+  const [isUpdateMinimized, setIsUpdateMinimized] = useState(false);
+  const [bgUpdateDownload, setBgUpdateDownload] = useState<UpdateDownloadSnapshot>({
+    status: 'idle',
+    url: null,
+    fileName: null,
+    downloaded: 0,
+    total: null,
+    percent: 0,
+    filePath: null,
+    error: null,
+  });
+  const [bgUpdatePillDismissed, setBgUpdatePillDismissed] = useState(false);
+
+  // Sync background update download progress so minimizing or closing UpdateModal keeps live status
+  useEffect(() => {
+    void getUpdateDownloadState().then((snap) => {
+      setBgUpdateDownload(snap);
+    });
+  }, []);
+
+  useTauriEvent<UpdateDownloadProgressPayload>(
+    'update-download-progress',
+    (payload) => {
+      if (!payload) return;
+      const pct = Math.max(0, Math.min(100, payload.percent || 0));
+      setBgUpdateDownload((prev) => ({
+        ...prev,
+        status: pct >= 100 ? 'completed' : 'downloading',
+        url: payload.url ?? prev.url,
+        downloaded: payload.downloaded || 0,
+        total: payload.total ?? prev.total,
+        percent: pct,
+      }));
+      if (pct >= 100) {
+        void getUpdateDownloadState().then((snap) => setBgUpdateDownload(snap));
+      }
+    },
+    { enabled: true, scope: 'App' }
+  );
   const {
     availableUpdate,
     showToast: showUpdateToast,
@@ -289,7 +386,18 @@ export function App() {
     langPreference,
     onSessionsReloaded: () => {
       setGroups(getSavedGroups());
-      setSavedSessions(getSavedSessions());
+      const reloaded = getSavedSessions();
+      setSavedSessions(reloaded);
+      const localMode = resolveDefaultLocalMode(reloaded);
+      if (localMode) {
+        setActiveSessions((prev) =>
+          prev.map((s) =>
+            s.id === 'local-1' && s.type === 'local' && !s.defaultMode
+              ? { ...s, defaultMode: localMode }
+              : s
+          )
+        );
+      }
     },
     onAiConfigReloaded: () => {
       setAiConfig(loadAiConfigFromStorage());
@@ -366,65 +474,30 @@ export function App() {
     isDragging: boolean;
   } | null>(null);
 
-  // Split screen layout, independent per-pane ratios, and broadcast command bar state
-  type SplitLayoutMode =
-    | 'single'
-    | 'split-h'
-    | 'split-v'
-    | 'split-3-l'
-    | 'split-3-r'
-    | 'split-3-t'
-    | 'split-3-b'
-    | 'grid-4';
-  type SplitResizeHandleKind =
-    | 'mainCol'
-    | 'mainRow'
-    | 'topCol'
-    | 'bottomCol'
-    | 'leftRow'
-    | 'rightRow'
-    | 'center';
-
-  const loadSavedRatio = (key: string, fallback = 50): number => {
-    try {
-      const v = Number(localStorage.getItem(key));
-      if (Number.isFinite(v) && v >= 15 && v <= 85) return v;
-    } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
-    return fallback;
-  };
-
-  const [splitLayout, setSplitLayout] = useState<SplitLayoutMode>('single');
-  const [splitPaneIds, setSplitPaneIds] = useState<string[]>(['local-1']);
-  const [splitColRatio, setSplitColRatio] = useState<number>(() =>
-    loadSavedRatio('atermio_split_col_ratio')
-  );
-  const [splitRowRatio, setSplitRowRatio] = useState<number>(() =>
-    loadSavedRatio('atermio_split_row_ratio')
-  );
-  const [topColRatio, setTopColRatio] = useState<number>(() =>
-    loadSavedRatio('atermio_split_top_col')
-  );
-  const [bottomColRatio, setBottomColRatio] = useState<number>(() =>
-    loadSavedRatio('atermio_split_bottom_col')
-  );
-  const [leftRowRatio, setLeftRowRatio] = useState<number>(() =>
-    loadSavedRatio('atermio_split_left_row')
-  );
-  const [rightRowRatio, setRightRowRatio] = useState<number>(() =>
-    loadSavedRatio('atermio_split_right_row')
-  );
-  const [gridPrimaryAxis, setGridPrimaryAxis] = useState<'row' | 'col'>(() => {
-    try {
-      return localStorage.getItem('atermio_split_grid_axis') === 'col' ? 'col' : 'row';
-    } catch {
-      return 'row';
-    }
-  });
+  // Recursive BSP split-pane tree (`null` = single-pane mode; unlimited nested splits in all 4 directions)
+  const [splitTree, setSplitTree] = useState<SplitNode | null>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const activeSessionIdRef = useRef<string>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const anyOverlayModalOpenRef = useRef<boolean>(anyOverlayModalOpen);
+  anyOverlayModalOpenRef.current = anyOverlayModalOpen;
   const isFileManagerOpenRef = useRef<boolean>(isFileManagerOpen);
   isFileManagerOpenRef.current = isFileManagerOpen;
+
+  const scheduleViewportResize = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+  }, []);
+
+  const splitLayoutInfo = useMemo(
+    () => (splitTree ? computeSplitLayout(splitTree) : null),
+    [splitTree]
+  );
+  const splitLayoutSummary = useMemo(() => describeSplitTree(splitTree), [splitTree]);
+  const isSplitMode = Boolean(splitLayoutInfo && splitLayoutInfo.leaves.length > 1);
+  const isSplitModeRef = useRef<boolean>(isSplitMode);
+  isSplitModeRef.current = isSplitMode;
 
   const fallbackFileManagerToSessionTree = useCallback(() => {
     setIsFileManagerOpen(false);
@@ -758,56 +831,36 @@ export function App() {
     };
   }, [openMenu, isSplitDropdownOpen]);
 
-  // Quickly create new local terminal session
-  const handleCreateLocalSession = (assignToPaneIndex?: number) => {
+  // Quickly create new local terminal session (optionally replacing a specific split leaf)
+  const handleCreateLocalSession = (assignToPaneId?: string) => {
     const localCount = activeSessions.filter((s) => s.type === 'local').length + 1;
     const newId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-    const newLocal: Session = {
-      id: newId,
-      name: `Local Terminal #${localCount}`,
-      type: 'local',
-      groupId: 'default',
-      active: true,
-      connectionStatus: 'connected',
-    };
+    const newLocal = buildLocalTabSession(newId, `Local Terminal #${localCount}`);
     setActiveSessions((prev) => [...prev, newLocal]);
     setActiveSessionId(newId);
-    if (assignToPaneIndex !== undefined) {
-      setSplitPaneIds((prev) => {
-        const next = [...prev];
-        next[assignToPaneIndex] = newId;
-        return next;
-      });
-    } else if (splitLayout !== 'single') {
-      setSplitPaneIds((prev) => {
-        const focusedIdx = prev.indexOf(activeSessionId);
-        const next = [...prev];
-        if (focusedIdx >= 0) {
-          next[focusedIdx] = newId;
-        } else {
-          next[next.length - 1] = newId;
-        }
-        return next;
-      });
+    if (assignToPaneId) {
+      setSplitTree((prev) => assignSessionToLeaf(prev, assignToPaneId, newId));
+    } else if (splitTree) {
+      setSplitTree((prev) => replaceSessionInTree(prev, activeSessionId, newId));
     }
   };
 
-  // Switch split mode, auto-filling empty slots with local terminals
-  const handleChangeSplitLayout = (mode: SplitLayoutMode) => {
-    setSplitLayout(mode);
+  // Switch to a quick preset layout (`single`, `split-h`, `split-v`, `grid-4`), auto-filling empty slots with local terminals
+  const handleChangeSplitLayout = (mode: SplitPresetLayout) => {
     if (mode === 'single') {
-      setSplitPaneIds([activeSessionId]);
+      setSplitTree(null);
+      scheduleViewportResize();
       return;
     }
 
-    const targetCount = mode === 'grid-4' ? 4 : mode.startsWith('split-3-') ? 3 : 2;
+    const targetCount = mode === 'grid-4' ? 4 : 2;
     const chosenIds: string[] = [];
 
-    // Retain active session and valid sessions in existing panes
+    // Retain active session and valid sessions currently visible in split panes
     if (activeSessions.some((s) => s.id === activeSessionId)) {
       chosenIds.push(activeSessionId);
     }
-    for (const id of splitPaneIds) {
+    for (const id of getSplitTreeSessionIds(splitTree)) {
       if (chosenIds.length < targetCount && !chosenIds.includes(id) && activeSessions.some((s) => s.id === id)) {
         chosenIds.push(id);
       }
@@ -818,44 +871,28 @@ export function App() {
       }
     }
 
-    // If open sessions fewer than grid slots, auto-create local terminals to fill
+    // If open sessions fewer than preset slots, auto-create local terminals to fill
     if (chosenIds.length < targetCount) {
       const missingCount = targetCount - chosenIds.length;
       const baseLocalCount = activeSessions.filter((s) => s.type === 'local').length;
       const newLocals: Session[] = [];
       for (let i = 0; i < missingCount; i++) {
         const newId = `local-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`;
-        newLocals.push({
-          id: newId,
-          name: `Local Terminal #${baseLocalCount + i + 1}`,
-          type: 'local',
-          groupId: 'default',
-          active: true,
-          connectionStatus: 'connected',
-        });
+        newLocals.push(buildLocalTabSession(newId, `Local Terminal #${baseLocalCount + i + 1}`));
         chosenIds.push(newId);
       }
       setActiveSessions((prev) => [...prev, ...newLocals]);
     }
 
-    setSplitPaneIds(chosenIds.slice(0, targetCount));
+    setSplitTree(createPresetSplitTree(mode, chosenIds.slice(0, targetCount)));
     setIsUnifiedCommandOpen(true);
+    scheduleViewportResize();
   };
 
   // Select or focus session in split layout
   const handleFocusOrAssignSession = (sessionId: string) => {
-    if (splitLayout !== 'single') {
-      setSplitPaneIds((prev) => {
-        if (prev.includes(sessionId)) return prev;
-        const next = [...prev];
-        const currentFocusIdx = next.indexOf(activeSessionId);
-        if (currentFocusIdx >= 0) {
-          next[currentFocusIdx] = sessionId;
-        } else {
-          next[next.length - 1] = sessionId;
-        }
-        return next;
-      });
+    if (splitTree && !treeContainsSession(splitTree, sessionId)) {
+      setSplitTree((prev) => replaceSessionInTree(prev, activeSessionId, sessionId));
     }
     setActiveSessionId(sessionId);
   };
@@ -959,13 +996,16 @@ export function App() {
     return () => window.cancelAnimationFrame(rafId);
   }, [activeSessionId, activeSessions.length]);
 
-  // List of session IDs currently visible in split viewport
+  // List of session IDs currently visible in split viewport (visual top-left to bottom-right order)
   const visibleSessionIds = useMemo(() => {
-    if (splitLayout === 'single') {
+    if (!splitLayoutInfo || splitLayoutInfo.leaves.length <= 1) {
       return [activeSessionId];
     }
-    return splitPaneIds.filter((id) => activeSessions.some((s) => s.id === id));
-  }, [splitLayout, activeSessionId, splitPaneIds, activeSessions]);
+    const valid = splitLayoutInfo.leaves
+      .map((leaf) => leaf.sessionId)
+      .filter((id) => activeSessions.some((s) => s.id === id));
+    return valid.length > 0 ? valid : [activeSessionId];
+  }, [splitLayoutInfo, activeSessionId, activeSessions]);
 
   const visiblePaneSnapshots = useMemo<PaneContextSnapshot[]>(() => {
     const snapshots: PaneContextSnapshot[] = [];
@@ -984,105 +1024,52 @@ export function App() {
     return snapshots;
   }, [visibleSessionIds, activeSessions]);
 
-  // Split screen triggered from terminal context menu (supports 2-pane, independent 3-pane, and 4-pane splits)
-  const handleDirectionalSplit = (fromSessionId: string, direction: 'right' | 'down' | 'left' | 'up') => {
+  // Unlimited recursive directional split (Windows-Terminal-style: every split halves the target pane)
+  const handleDirectionalSplit = (fromSessionId: string, direction: SplitDirection) => {
     const localCount = activeSessions.filter((s) => s.type === 'local').length + 1;
     const newId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-    const newLocal: Session = {
-      id: newId,
-      name: `Local Terminal #${localCount}`,
-      type: 'local',
-      groupId: 'default',
-      active: true,
-      connectionStatus: 'connected',
-    };
+    const newLocal = buildLocalTabSession(newId, `Local Terminal #${localCount}`);
     setActiveSessions((prev) => [...prev, newLocal]);
-
-    if (splitLayout === 'single') {
-      if (direction === 'right') {
-        setSplitLayout('split-h');
-        setSplitPaneIds([fromSessionId, newId]);
-      } else if (direction === 'left') {
-        setSplitLayout('split-h');
-        setSplitPaneIds([newId, fromSessionId]);
-      } else if (direction === 'down') {
-        setSplitLayout('split-v');
-        setSplitPaneIds([fromSessionId, newId]);
-      } else {
-        setSplitLayout('split-v');
-        setSplitPaneIds([newId, fromSessionId]);
-      }
-    } else if (splitLayout === 'split-h') {
-      const leftId = splitPaneIds[0] || fromSessionId;
-      const rightId = splitPaneIds[1] || fromSessionId;
-      if (direction === 'down' || direction === 'up') {
-        if (fromSessionId === rightId) {
-          setSplitLayout('split-3-l');
-          setSplitPaneIds(
-            direction === 'down' ? [leftId, rightId, newId] : [leftId, newId, rightId]
-          );
-        } else {
-          setSplitLayout('split-3-r');
-          setSplitPaneIds(
-            direction === 'down' ? [leftId, rightId, newId] : [newId, rightId, leftId]
-          );
-        }
-      } else {
-        setSplitLayout('grid-4');
-        setSplitPaneIds([leftId, rightId, newId, fromSessionId].slice(0, 4));
-      }
-    } else if (splitLayout === 'split-v') {
-      const topId = splitPaneIds[0] || fromSessionId;
-      const bottomId = splitPaneIds[1] || fromSessionId;
-      if (direction === 'right' || direction === 'left') {
-        if (fromSessionId === bottomId) {
-          setSplitLayout('split-3-t');
-          setSplitPaneIds(
-            direction === 'right' ? [topId, bottomId, newId] : [topId, newId, bottomId]
-          );
-        } else {
-          setSplitLayout('split-3-b');
-          setSplitPaneIds(
-            direction === 'right' ? [topId, newId, bottomId] : [newId, topId, bottomId]
-          );
-        }
-      } else {
-        setSplitLayout('grid-4');
-        setSplitPaneIds([topId, bottomId, newId, fromSessionId].slice(0, 4));
-      }
-    } else {
-      setSplitLayout('grid-4');
-      setSplitPaneIds((prev) => {
-        const base = prev.filter((id) => id !== newId);
-        return [...base.slice(0, 3), newId];
-      });
-    }
-
+    setSplitTree((prev) => splitLeafBySessionId(prev, fromSessionId, newId, direction));
     setActiveSessionId(newId);
     setIsUnifiedCommandOpen(true);
+    scheduleViewportResize();
   };
 
+  // Auto-split the active pane along its longer pixel dimension (`Alt+Shift+D`, matching Windows Terminal)
+  const handleAutoSplitActivePane = () => {
+    const container = splitContainerRef.current;
+    const rect = container?.getBoundingClientRect();
+    const activePaneRect = splitLayoutInfo?.paneRectBySessionId.get(activeSessionId);
+    const direction = getAutoSplitDirection(
+      activePaneRect,
+      rect?.width || window.innerWidth,
+      rect?.height || window.innerHeight
+    );
+    handleDirectionalSplit(activeSessionId, direction);
+  };
+
+  // Close a split pane together with its session tab and full backend resource teardown
   const handleCloseSplitPane = (sessionId: string) => {
-    const remaining = visibleSessionIds.filter((id) => id !== sessionId);
-    if (remaining.length <= 1) {
-      const keep = remaining[0] || sessionId;
-      setSplitLayout('single');
-      setActiveSessionId(keep);
-      setSplitPaneIds([keep]);
-    } else if (remaining.length === 2) {
-      setSplitLayout('split-h');
-      setSplitPaneIds(remaining);
-      if (activeSessionId === sessionId) setActiveSessionId(remaining[0]);
-    } else {
-      setSplitLayout('split-3-l');
-      setSplitPaneIds(remaining.slice(0, 3));
-      if (activeSessionId === sessionId) setActiveSessionId(remaining[0]);
-    }
+    handleCloseActiveSession(sessionId);
   };
 
-  // Independent per-pane pointer drag resizer across split-h, split-v, split-3-*, and grid-4
-  const handleSplitResizePointerDown = (
-    handle: SplitResizeHandleKind,
+  // Exit split mode and maximize the chosen session to full viewport
+  const handleRestoreSinglePane = (sessionId: string) => {
+    setActiveSessionId(sessionId);
+    setSplitTree(null);
+    scheduleViewportResize();
+  };
+
+  // Reset every branch divider in the active split tree to 50/50
+  const handleEqualizeSplitPanes = () => {
+    setSplitTree((prev) => equalizeSplitTree(prev));
+    scheduleViewportResize();
+  };
+
+  // Independent pointer drag resizer for ANY branch divider at ANY nesting depth
+  const handleSplitDividerPointerDown = (
+    divider: SplitDivider,
     e: React.PointerEvent<HTMLDivElement>
   ) => {
     if (e.button !== 0) return;
@@ -1097,41 +1084,11 @@ export function App() {
       targetEl.setPointerCapture(e.pointerId);
     } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
 
-    const isColHandle =
-      handle === 'mainCol' || handle === 'topCol' || handle === 'bottomCol';
-    document.body.style.cursor =
-      handle === 'center' ? 'move' : isColHandle ? 'col-resize' : 'row-resize';
+    const isHorizontal = divider.axis === 'horizontal';
+    document.body.style.cursor = isHorizontal ? 'col-resize' : 'row-resize';
     document.body.style.userSelect = 'none';
 
-    // When switching independent quadrant axis in grid-4, align the orthogonal seam smoothly once at drag start
-    let effectiveAxis = gridPrimaryAxis;
-    let curTopCol = topColRatio;
-    let curBottomCol = bottomColRatio;
-    let curLeftRow = leftRowRatio;
-    let curRightRow = rightRowRatio;
-    let curMainCol = splitColRatio;
-    let curMainRow = splitRowRatio;
-
-    if (splitLayout === 'grid-4') {
-      if ((handle === 'topCol' || handle === 'bottomCol') && effectiveAxis === 'col') {
-        const sharedY = handle === 'topCol' ? curLeftRow : curRightRow;
-        curLeftRow = sharedY;
-        curRightRow = sharedY;
-        effectiveAxis = 'row';
-        setLeftRowRatio(sharedY);
-        setRightRowRatio(sharedY);
-        setGridPrimaryAxis('row');
-      } else if ((handle === 'leftRow' || handle === 'rightRow') && effectiveAxis === 'row') {
-        const sharedX = handle === 'leftRow' ? curTopCol : curBottomCol;
-        curTopCol = sharedX;
-        curBottomCol = sharedX;
-        effectiveAxis = 'col';
-        setTopColRatio(sharedX);
-        setBottomColRatio(sharedX);
-        setGridPrimaryAxis('col');
-      }
-    }
-
+    const { branchId, branchRect } = divider;
     let rafId: number | null = null;
     const triggerTerminalRefit = () => {
       if (rafId !== null) return;
@@ -1141,50 +1098,20 @@ export function App() {
       });
     };
 
-    const clampPct = (v: number) => Math.min(85, Math.max(15, Math.round(v * 10) / 10));
-
     const onMove = (ev: PointerEvent) => {
       const rect = container.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const pctX = clampPct(((ev.clientX - rect.left) / rect.width) * 100);
-      const pctY = clampPct(((ev.clientY - rect.top) / rect.height) * 100);
-
-      switch (handle) {
-        case 'mainCol':
-          curMainCol = pctX;
-          setSplitColRatio(pctX);
-          break;
-        case 'mainRow':
-          curMainRow = pctY;
-          setSplitRowRatio(pctY);
-          break;
-        case 'topCol':
-          curTopCol = pctX;
-          setTopColRatio(pctX);
-          break;
-        case 'bottomCol':
-          curBottomCol = pctX;
-          setBottomColRatio(pctX);
-          break;
-        case 'leftRow':
-          curLeftRow = pctY;
-          setLeftRowRatio(pctY);
-          break;
-        case 'rightRow':
-          curRightRow = pctY;
-          setRightRowRatio(pctY);
-          break;
-        case 'center':
-          curTopCol = pctX;
-          curBottomCol = pctX;
-          curLeftRow = pctY;
-          curRightRow = pctY;
-          setTopColRatio(pctX);
-          setBottomColRatio(pctX);
-          setLeftRowRatio(pctY);
-          setRightRowRatio(pctY);
-          break;
+      let nextRatio: number;
+      if (isHorizontal) {
+        if (branchRect.w <= 0) return;
+        const pctX = ((ev.clientX - rect.left) / rect.width) * 100;
+        nextRatio = clampSplitRatio(((pctX - branchRect.x) / branchRect.w) * 100);
+      } else {
+        if (branchRect.h <= 0) return;
+        const pctY = ((ev.clientY - rect.top) / rect.height) * 100;
+        nextRatio = clampSplitRatio(((pctY - branchRect.y) / branchRect.h) * 100);
       }
+      setSplitTree((prev) => updateBranchRatio(prev, branchId, nextRatio));
       triggerTerminalRefit();
     };
 
@@ -1197,15 +1124,6 @@ export function App() {
       } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      try {
-        localStorage.setItem('atermio_split_col_ratio', String(curMainCol));
-        localStorage.setItem('atermio_split_row_ratio', String(curMainRow));
-        localStorage.setItem('atermio_split_top_col', String(curTopCol));
-        localStorage.setItem('atermio_split_bottom_col', String(curBottomCol));
-        localStorage.setItem('atermio_split_left_row', String(curLeftRow));
-        localStorage.setItem('atermio_split_right_row', String(curRightRow));
-        localStorage.setItem('atermio_split_grid_axis', effectiveAxis);
-      } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
       window.dispatchEvent(new Event('resize'));
     };
 
@@ -1214,121 +1132,55 @@ export function App() {
     window.addEventListener('pointercancel', onUp);
   };
 
-  const handleResetSplitRatio = (handle: SplitResizeHandleKind) => {
-    try {
-      switch (handle) {
-        case 'mainCol':
-          setSplitColRatio(50);
-          localStorage.setItem('atermio_split_col_ratio', '50');
-          break;
-        case 'mainRow':
-          setSplitRowRatio(50);
-          localStorage.setItem('atermio_split_row_ratio', '50');
-          break;
-        case 'topCol':
-          setTopColRatio(50);
-          localStorage.setItem('atermio_split_top_col', '50');
-          break;
-        case 'bottomCol':
-          setBottomColRatio(50);
-          localStorage.setItem('atermio_split_bottom_col', '50');
-          break;
-        case 'leftRow':
-          setLeftRowRatio(50);
-          localStorage.setItem('atermio_split_left_row', '50');
-          break;
-        case 'rightRow':
-          setRightRowRatio(50);
-          localStorage.setItem('atermio_split_right_row', '50');
-          break;
-        case 'center':
-          setTopColRatio(50);
-          setBottomColRatio(50);
-          setLeftRowRatio(50);
-          setRightRowRatio(50);
-          localStorage.setItem('atermio_split_top_col', '50');
-          localStorage.setItem('atermio_split_bottom_col', '50');
-          localStorage.setItem('atermio_split_left_row', '50');
-          localStorage.setItem('atermio_split_right_row', '50');
-          break;
-      }
-    } catch (nonFatalErr) { reportNonFatalError('App', nonFatalErr); }
-    setTimeout(() => window.dispatchEvent(new Event('resize')), 20);
+  const handleResetBranchRatio = (branchId: string) => {
+    setSplitTree((prev) => updateBranchRatio(prev, branchId, 50));
+    scheduleViewportResize();
   };
 
-  // Computes exact percentage bounding box for each visible split pane without unmounting DOM nodes
-  const computeSplitPaneRect = (
-    paneIdx: number
-  ): { x: number; y: number; w: number; h: number } | null => {
-    if (paneIdx < 0) return null;
-    switch (splitLayout) {
-      case 'split-h':
-        return paneIdx === 0
-          ? { x: 0, y: 0, w: splitColRatio, h: 100 }
-          : { x: splitColRatio, y: 0, w: 100 - splitColRatio, h: 100 };
-      case 'split-v':
-        return paneIdx === 0
-          ? { x: 0, y: 0, w: 100, h: splitRowRatio }
-          : { x: 0, y: splitRowRatio, w: 100, h: 100 - splitRowRatio };
-      case 'split-3-l':
-        if (paneIdx === 0) return { x: 0, y: 0, w: splitColRatio, h: 100 };
-        if (paneIdx === 1)
-          return { x: splitColRatio, y: 0, w: 100 - splitColRatio, h: rightRowRatio };
-        return {
-          x: splitColRatio,
-          y: rightRowRatio,
-          w: 100 - splitColRatio,
-          h: 100 - rightRowRatio,
-        };
-      case 'split-3-r':
-        if (paneIdx === 0) return { x: 0, y: 0, w: splitColRatio, h: leftRowRatio };
-        if (paneIdx === 1) return { x: splitColRatio, y: 0, w: 100 - splitColRatio, h: 100 };
-        return { x: 0, y: leftRowRatio, w: splitColRatio, h: 100 - leftRowRatio };
-      case 'split-3-t':
-        if (paneIdx === 0) return { x: 0, y: 0, w: 100, h: splitRowRatio };
-        if (paneIdx === 1)
-          return { x: 0, y: splitRowRatio, w: bottomColRatio, h: 100 - splitRowRatio };
-        return {
-          x: bottomColRatio,
-          y: splitRowRatio,
-          w: 100 - bottomColRatio,
-          h: 100 - splitRowRatio,
-        };
-      case 'split-3-b':
-        if (paneIdx === 0) return { x: 0, y: 0, w: topColRatio, h: splitRowRatio };
-        if (paneIdx === 1)
-          return { x: topColRatio, y: 0, w: 100 - topColRatio, h: splitRowRatio };
-        return { x: 0, y: splitRowRatio, w: 100, h: 100 - splitRowRatio };
-      case 'grid-4':
-        if (gridPrimaryAxis === 'row') {
-          if (paneIdx === 0) return { x: 0, y: 0, w: topColRatio, h: leftRowRatio };
-          if (paneIdx === 1)
-            return { x: topColRatio, y: 0, w: 100 - topColRatio, h: leftRowRatio };
-          if (paneIdx === 2)
-            return { x: 0, y: leftRowRatio, w: bottomColRatio, h: 100 - leftRowRatio };
-          return {
-            x: bottomColRatio,
-            y: leftRowRatio,
-            w: 100 - bottomColRatio,
-            h: 100 - leftRowRatio,
-          };
-        } else {
-          if (paneIdx === 0) return { x: 0, y: 0, w: topColRatio, h: leftRowRatio };
-          if (paneIdx === 1)
-            return { x: topColRatio, y: 0, w: 100 - topColRatio, h: rightRowRatio };
-          if (paneIdx === 2)
-            return { x: 0, y: leftRowRatio, w: topColRatio, h: 100 - leftRowRatio };
-          return {
-            x: topColRatio,
-            y: rightRowRatio,
-            w: 100 - topColRatio,
-            h: 100 - rightRowRatio,
-          };
+  // Global Windows-Terminal-compatible split pane shortcuts (`Alt+Shift++`, `Alt+Shift+-`, `Alt+Shift+D`, `Ctrl+Shift+W`)
+  const directionalSplitRef = useRef(handleDirectionalSplit);
+  directionalSplitRef.current = handleDirectionalSplit;
+  const autoSplitRef = useRef(handleAutoSplitActivePane);
+  autoSplitRef.current = handleAutoSplitActivePane;
+  const closeSplitPaneRef = useRef(handleCloseSplitPane);
+  closeSplitPaneRef.current = handleCloseSplitPane;
+  const fullscreenTabIdRef = useRef(fullscreenTabSessionId);
+  fullscreenTabIdRef.current = fullscreenTabSessionId;
+
+  useEffect(() => {
+    const onSplitHotkey = (e: KeyboardEvent) => {
+      if (anyOverlayModalOpenRef.current || fullscreenTabIdRef.current) return;
+      if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        if (e.code === 'Equal' || e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          directionalSplitRef.current(activeSessionIdRef.current, 'right');
+          return;
         }
-      default:
-        return { x: 0, y: 0, w: 100, h: 100 };
-    }
-  };
+        if (e.code === 'Minus' || e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          directionalSplitRef.current(activeSessionIdRef.current, 'down');
+          return;
+        }
+        if (e.code === 'KeyD' || e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          autoSplitRef.current();
+          return;
+        }
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.code === 'KeyW' || e.key === 'w' || e.key === 'W') &&
+        isSplitModeRef.current
+      ) {
+        e.preventDefault();
+        closeSplitPaneRef.current(activeSessionIdRef.current);
+      }
+    };
+    window.addEventListener('keydown', onSplitHotkey, true);
+    return () => window.removeEventListener('keydown', onSplitHotkey, true);
+  }, []);
 
   // Quick-open or focus Built-in X11 (X Server) Display Workbench tab
   const handleOpenX11Workbench = () => {
@@ -1483,10 +1335,10 @@ export function App() {
     handleFocusOrAssignSession(newActiveId);
   };
 
-  // Switch session in specified split pane
-  const handleSwitchPaneSession = (paneIndex: number, targetValue: string) => {
+  // Switch session in specified split pane leaf (by stable leaf ID)
+  const handleSwitchPaneSession = (paneId: string, targetValue: string) => {
     if (targetValue === '__NEW_LOCAL__') {
-      handleCreateLocalSession(paneIndex);
+      handleCreateLocalSession(paneId);
       return;
     }
     if (targetValue.startsWith('saved:')) {
@@ -1503,28 +1355,13 @@ export function App() {
         connectNonce: Date.now(),
       };
       setActiveSessions((prev) => [...prev, newActiveSession]);
-      setSplitPaneIds((prev) => {
-        const next = [...prev];
-        next[paneIndex] = newActiveId;
-        return next;
-      });
+      setSplitTree((prev) => assignSessionToLeaf(prev, paneId, newActiveId));
       setActiveSessionId(newActiveId);
       return;
     }
 
-    // Switch to open session (swap positions if already in another pane)
-    setSplitPaneIds((prev) => {
-      const next = [...prev];
-      const existingIdx = next.indexOf(targetValue);
-      if (existingIdx >= 0 && existingIdx !== paneIndex) {
-        const temp = next[paneIndex];
-        next[paneIndex] = targetValue;
-        next[existingIdx] = temp;
-      } else {
-        next[paneIndex] = targetValue;
-      }
-      return next;
-    });
+    // Switch to open session (swap positions cleanly if already shown in another pane)
+    setSplitTree((prev) => assignSessionToLeaf(prev, paneId, targetValue));
     setActiveSessionId(targetValue);
   };
 
@@ -1544,55 +1381,64 @@ export function App() {
     setSavedSessions(getSavedSessions());
   };
 
-  // Close active tab
+  // Tear down all backend resources (PTY, SSH shell, SFTP pool, monitor, serial/telnet, RDP/VNC/SPICE, logs) for a session
+  const cleanupSessionResources = (id: string) => {
+    delete paneTextMapRef.current[id];
+    invoke('stop_session_monitor', { sessionId: id }).catch((err) => {
+      console.warn('Failed to stop session backend resources:', err);
+    });
+    invoke('disconnect_embedded_rdp', { sessionId: id }).catch(ignoreNonFatal('App'));
+  };
+
+  // Close active tab (and collapse its split pane if currently displayed in split view)
   const handleCloseActiveSession = (id: string) => {
     if (fullscreenTabSessionId === id) {
       setFullscreenTabSessionId(null);
       invoke('set_window_fullscreen', { fullscreen: false }).catch(ignoreNonFatal('App'));
       unlockBrowserKeyboardShortcuts();
     }
-    // Prune closed pane snapshot cache to avoid unbounded memory growth
-    delete paneTextMapRef.current[id];
+    if (editingTabId === id) {
+      setEditingTabId(null);
+    }
+    if (tabContextMenu?.session.id === id) {
+      setTabContextMenu(null);
+    }
 
-    // Terminate background monitor child process and any embedded native RDP HWND for this session
-    invoke('stop_session_monitor', { sessionId: id }).catch((err) => {
-      console.warn('Failed to stop monitor child process:', err);
-    });
-    invoke('disconnect_embedded_rdp', { sessionId: id }).catch(ignoreNonFatal('App'));
+    cleanupSessionResources(id);
 
     // Requirement: when the active session ends while FTP/SFTP is open, automatically fall back to Session Management
     if (isFileManagerOpen && (activeSessionId === id || activeSessions.length <= 1)) {
       fallbackFileManagerToSessionTree();
     }
 
-    if (activeSessions.length <= 1) {
+    const transition = computeSessionCloseTransition(
+      activeSessions.map((s) => s.id),
+      splitTree,
+      activeSessionId,
+      id
+    );
+
+    if (transition.shouldResetToDefaultLocal) {
       // Reset to default local terminal if last session exited
-      const defaultLocal: Session = {
-        id: `local-${Date.now()}`,
-        name: getDefaultLocalSessionName(),
-        type: 'local',
-        groupId: 'default',
-        active: true,
-        connectionStatus: 'connected',
-      };
+      const defaultLocal = buildLocalTabSession(
+        `local-${Date.now()}`,
+        getDefaultLocalSessionName()
+      );
       setActiveSessions([defaultLocal]);
       setActiveSessionId(defaultLocal.id);
-      setSplitPaneIds([defaultLocal.id]);
-      setSplitLayout('single');
+      setSplitTree(null);
       return;
     }
 
-    const filtered = activeSessions.filter((s) => s.id !== id);
-    setActiveSessions(filtered);
-    if (activeSessionId === id) {
-      setActiveSessionId(filtered[0].id);
+    const remainingSet = new Set(transition.remainingSessionIds);
+    setActiveSessions((prev) => prev.filter((s) => remainingSet.has(s.id)));
+    setSplitTree(transition.nextSplitTree);
+    if (transition.nextActiveSessionId) {
+      setActiveSessionId(transition.nextActiveSessionId);
     }
-    setSplitPaneIds((prev) => {
-      if (!prev.includes(id)) return prev;
-      const replacement = filtered.find((s) => !prev.includes(s.id))?.id || filtered[0].id;
-      const next = prev.map((item) => (item === id ? replacement : item));
-      return Array.from(new Set(next));
-    });
+    if (splitTree) {
+      scheduleViewportResize();
+    }
   };
 
   // Close other tabs except active
@@ -1602,16 +1448,14 @@ export function App() {
     }
     activeSessions.forEach((s) => {
       if (s.id !== keepId) {
-        delete paneTextMapRef.current[s.id];
-        invoke('stop_session_monitor', { sessionId: s.id }).catch(ignoreNonFatal('App'));
+        cleanupSessionResources(s.id);
       }
     });
     const kept = activeSessions.filter((s) => s.id === keepId);
     if (kept.length > 0) {
       setActiveSessions(kept);
       setActiveSessionId(keepId);
-      setSplitPaneIds([keepId]);
-      setSplitLayout('single');
+      setSplitTree(null);
     }
   };
 
@@ -1625,107 +1469,92 @@ export function App() {
       fallbackFileManagerToSessionTree();
     }
     toRemove.forEach((s) => {
-      invoke('stop_session_monitor', { sessionId: s.id }).catch(ignoreNonFatal('App'));
+      cleanupSessionResources(s.id);
     });
+    const keptSet = new Set(kept.map((s) => s.id));
     setActiveSessions(kept);
     if (!kept.some((s) => s.id === activeSessionId)) {
       setActiveSessionId(targetId);
     }
-    setSplitPaneIds((prev) => {
-      const next = prev.filter((id) => kept.some((s) => s.id === id));
-      return next.length > 0 ? next : [targetId];
-    });
+    setSplitTree((prev) => pruneSplitTree(prev, keptSet));
   };
 
-  // Clone tab session
-  const handleDuplicateActiveTab = (session: Session) => {
+  // Clone tab session (re-mints fresh JumpServer API token when cloning a bastion session)
+  const handleDuplicateActiveTab = async (session: Session) => {
     if (session.type === 'local') {
       handleCreateLocalSession();
-    } else {
-      const newActiveId = `active-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const newActiveSession: Session = {
-        ...session,
-        id: newActiveId,
-        name: `${session.name} (${t('edit')})`,
-        active: true,
-        connectionStatus: 'connecting',
-        connectNonce: Date.now(),
-      };
-      setActiveSessions((prev) => [...prev, newActiveSession]);
-      handleFocusOrAssignSession(newActiveId);
+      return;
     }
+
+    let clonedHost = session.host;
+    let clonedPort = session.port;
+    let clonedUser = session.user;
+    let clonedPassword = session.password;
+
+    if (session.jumpServerMeta) {
+      try {
+        const cfg = getSavedJumpServers().find((c) => c.id === session.jumpServerMeta?.configId);
+        if (cfg) {
+          const req = await invoke<ExternalLaunchRequest>('bastion_jumpserver_connect_token', {
+            config: cfg,
+            assetId: session.jumpServerMeta.assetId,
+            assetName: session.jumpServerMeta.assetName,
+            account: session.jumpServerMeta.account,
+            protocol: session.sftpOnly ? 'sftp' : 'ssh',
+            orgId: session.jumpServerMeta.orgId || null,
+            accountLabel: session.jumpServerMeta.accountLabel || null,
+          });
+          if (req.host && req.user) {
+            clonedHost = req.host;
+            clonedPort = req.port || clonedPort;
+            clonedUser = req.user;
+            clonedPassword = req.password || '';
+          }
+        }
+      } catch (mintErr) {
+        reportNonFatalError('App', mintErr);
+      }
+    }
+
+    const newActiveId = `active-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newActiveSession: Session = {
+      ...session,
+      id: newActiveId,
+      name: `${session.name} ${t('session_copy_suffix')}`,
+      host: clonedHost,
+      port: clonedPort,
+      user: clonedUser,
+      password: clonedPassword,
+      active: true,
+      connectionStatus: 'connecting',
+      connectNonce: Date.now(),
+    };
+    setActiveSessions((prev) => [...prev, newActiveSession]);
+    handleFocusOrAssignSession(newActiveId);
   };
 
-  // Open session in right split pane
+  // Open tab session in a new right/down split pane (recursively halves active pane without count limit)
+  const handleOpenTabInSplitDirection = (sessionId: string, direction: 'right' | 'down') => {
+    if (sessionId === activeSessionId) {
+      handleDirectionalSplit(sessionId, direction);
+      return;
+    }
+    if (splitTree && treeContainsSession(splitTree, sessionId)) {
+      setActiveSessionId(sessionId);
+      return;
+    }
+    setSplitTree((prev) => splitLeafBySessionId(prev, activeSessionId, sessionId, direction));
+    setActiveSessionId(sessionId);
+    setIsUnifiedCommandOpen(true);
+    scheduleViewportResize();
+  };
+
   const handleOpenTabInRightSplit = (sessionId: string) => {
-    if (splitLayout === 'single') {
-      const other = activeSessions.find((s) => s.id !== sessionId);
-      if (other) {
-        setSplitLayout('split-h');
-        setSplitPaneIds([activeSessionId === sessionId ? other.id : activeSessionId, sessionId]);
-      } else {
-        const localCount = activeSessions.filter((s) => s.type === 'local').length + 1;
-        const newId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-        const newLocal: Session = {
-          id: newId,
-          name: `Local Terminal #${localCount}`,
-          type: 'local',
-          groupId: 'default',
-          active: true,
-          connectionStatus: 'connected',
-        };
-        setActiveSessions((prev) => [...prev, newLocal]);
-        setSplitLayout('split-h');
-        setSplitPaneIds([sessionId, newId]);
-      }
-    } else {
-      setSplitPaneIds((prev) => {
-        const next = [...prev];
-        if (next.length > 1) {
-          next[1] = sessionId;
-        } else {
-          next.push(sessionId);
-        }
-        return next;
-      });
-    }
-    setActiveSessionId(sessionId);
+    handleOpenTabInSplitDirection(sessionId, 'right');
   };
 
-  // Open session in bottom split pane
   const handleOpenTabInDownSplit = (sessionId: string) => {
-    if (splitLayout === 'single') {
-      const other = activeSessions.find((s) => s.id !== sessionId);
-      if (other) {
-        setSplitLayout('split-v');
-        setSplitPaneIds([activeSessionId === sessionId ? other.id : activeSessionId, sessionId]);
-      } else {
-        const localCount = activeSessions.filter((s) => s.type === 'local').length + 1;
-        const newId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-        const newLocal: Session = {
-          id: newId,
-          name: `Local Terminal #${localCount}`,
-          type: 'local',
-          groupId: 'default',
-          active: true,
-          connectionStatus: 'connected',
-        };
-        setActiveSessions((prev) => [...prev, newLocal]);
-        setSplitLayout('split-v');
-        setSplitPaneIds([sessionId, newId]);
-      }
-    } else {
-      setSplitPaneIds((prev) => {
-        const next = [...prev];
-        if (next.length > 1) {
-          next[1] = sessionId;
-        } else {
-          next.push(sessionId);
-        }
-        return next;
-      });
-    }
-    setActiveSessionId(sessionId);
+    handleOpenTabInSplitDirection(sessionId, 'down');
   };
 
   // Save tab rename
@@ -2430,17 +2259,43 @@ export function App() {
                 }}
               >
                 <div className="px-3 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                  {t('menu_split_layout')}
+                  {t('split_current_pane_section')}
                 </div>
                 <div className="grid grid-cols-4 gap-1 px-2.5 py-1">
                   {[
-                    { mode: 'single' as SplitLayoutMode, label: t('single_screen'), icon: Square },
-                    { mode: 'split-h' as SplitLayoutMode, label: t('split_h'), icon: Columns },
-                    { mode: 'split-v' as SplitLayoutMode, label: t('split_v'), icon: Rows },
-                    { mode: 'grid-4' as SplitLayoutMode, label: t('grid_4'), icon: LayoutGrid },
+                    { dir: 'right' as SplitDirection, label: t('terminal_split_right'), shortLabel: t('split_dir_right_short'), icon: Columns },
+                    { dir: 'down' as SplitDirection, label: t('terminal_split_down'), shortLabel: t('split_dir_down_short'), icon: Rows },
+                    { dir: 'left' as SplitDirection, label: t('terminal_split_left'), shortLabel: t('split_dir_left_short'), icon: ArrowLeft },
+                    { dir: 'up' as SplitDirection, label: t('terminal_split_up'), shortLabel: t('split_dir_up_short'), icon: ArrowUp },
                   ].map((item) => {
                     const Icon = item.icon;
-                    const isCur = splitLayout === item.mode;
+                    return (
+                      <button
+                        key={item.dir}
+                        type="button"
+                        onClick={() => {
+                          handleDirectionalSplit(activeSessionId, item.dir);
+                          setOpenMenu(null);
+                        }}
+                        className="flex flex-col items-center py-1.5 px-1 rounded border text-[10px] bg-slate-900 border-slate-800 text-slate-300 hover:bg-indigo-500/14 hover:border-indigo-400/40 hover:text-indigo-100 transition-colors cursor-pointer"
+                        title={item.label}
+                      >
+                        <Icon className="w-3 h-3 mb-0.5 text-indigo-400" />
+                        <span className="truncate">{item.shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="px-3 pt-1 pb-0.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                  {t('split_presets_section')}
+                </div>
+                <div className="grid grid-cols-2 gap-1 px-2.5 py-1">
+                  {[
+                    { mode: 'single' as SplitPresetLayout, label: t('single_screen'), icon: Square },
+                    { mode: 'grid-4' as SplitPresetLayout, label: t('grid_4'), icon: LayoutGrid },
+                  ].map((item) => {
+                    const Icon = item.icon;
+                    const isCur = splitLayoutSummary.kind === item.mode;
                     return (
                       <button
                         key={item.mode}
@@ -2449,19 +2304,45 @@ export function App() {
                           handleChangeSplitLayout(item.mode);
                           setOpenMenu(null);
                         }}
-                        className={`flex flex-col items-center py-1.5 px-1 rounded border text-[10px] transition-colors cursor-pointer ${
+                        className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded border text-[11px] transition-colors cursor-pointer ${
                           isCur
                             ? 'bg-indigo-500/14 border-indigo-400/40 text-indigo-100 font-medium'
                             : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                         }`}
                         title={item.label}
                       >
-                        <Icon className="w-3 h-3 mb-0.5" />
-                        <span className="truncate">{item.label.slice(0, 2)}</span>
+                        <Icon className="w-3 h-3 shrink-0" />
+                        <span className="truncate">{item.label}</span>
                       </button>
                     );
                   })}
                 </div>
+                {isSplitMode && (
+                  <div className="grid grid-cols-2 gap-1 px-2.5 pb-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleEqualizeSplitPanes();
+                        setOpenMenu(null);
+                      }}
+                      className="flex items-center justify-center gap-1 py-1 px-2 rounded border text-[10px] bg-slate-900 border-slate-800 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3 text-sky-400 shrink-0" />
+                      <span className="truncate">{t('split_equalize')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleCloseSplitPane(activeSessionId);
+                        setOpenMenu(null);
+                      }}
+                      className="flex items-center justify-center gap-1 py-1 px-2 rounded border text-[10px] bg-slate-900 border-slate-800 text-rose-300 hover:text-white transition-colors cursor-pointer"
+                    >
+                      <X className="w-3 h-3 text-rose-400 shrink-0" />
+                      <span className="truncate">{t('terminal_close_split_pane')}</span>
+                    </button>
+                  </div>
+                )}
                 <div className="h-px bg-slate-800/80 my-1.5" />
                 <button
                   type="button"
@@ -2817,61 +2698,47 @@ export function App() {
         </div>
 
         {/* Right: X11 Server, Snippets, Toolbox | Split dropdown, Broadcast | AI Copilot + Collapse toggle */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-0.5">
           {!topbarActionsCollapsed && (
             <>
               {/* X11 (X Server) Display Workbench quick-launch button */}
           <button
             type="button"
             onClick={handleOpenX11Workbench}
-            className={`h-6 flex items-center gap-1.5 px-2.5 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
+            className={`h-6 flex items-center gap-1.5 px-2 rounded-md text-[11px] leading-none whitespace-nowrap shrink-0 border border-transparent transition-colors cursor-pointer ${
               activeSessions.some((s) => s.type === 'x11' && s.id === activeSessionId)
-                ? industrial
-                  ? theme.isLight
-                    ? 'bg-[#e8f1fb] text-[#0969da] border-[#9ec5f8] font-medium'
-                    : 'bg-blue-500/15 text-blue-300 border-blue-500/45 font-medium'
-                  : 'bg-sky-600/25 text-sky-200 border-sky-500/55 font-medium shadow-xs'
-                : industrial
                 ? theme.isLight
-                  ? 'bg-white text-slate-700 border-[#d0d7de] hover:bg-[#f3f4f6] hover:text-slate-900'
-                  : 'bg-[#1e1e22] text-zinc-300 border-[#2e2e34] hover:bg-[#27272c] hover:text-zinc-100'
-                : 'bg-[#0b0f19] text-sky-300 border-slate-700/80 hover:border-sky-500/50 hover:bg-sky-500/10 hover:text-white shadow-xs'
+                  ? 'bg-[#e8f1fb] text-[#0969da] font-medium'
+                  : 'bg-sky-500/18 text-sky-200 font-medium'
+                : theme.isLight
+                ? 'bg-transparent text-slate-600 hover:bg-slate-200/75 hover:text-slate-900'
+                : 'bg-transparent text-slate-300 hover:bg-white/[0.08] hover:text-white'
             }`}
             title={t('x11_topbar_tip')}
           >
             <AppWindow
-              className={`w-3 h-3 shrink-0 ${
-                industrial ? 'text-current opacity-80' : 'text-sky-400'
+              className={`w-3.5 h-3.5 shrink-0 ${
+                industrial ? 'text-current opacity-80' : theme.isLight ? 'text-sky-600' : 'text-sky-400'
               }`}
             />
             <span className="font-medium">{t('x11_topbar_btn')}</span>
           </button>
 
-          {/* Unified Ops Snippets split button + Pinned quick-bar toggle */}
-          <div
-            className={`h-6 inline-flex items-stretch rounded border overflow-hidden transition-all shrink-0 ${
-              industrial
-                ? theme.isLight
-                  ? 'bg-white border-[#d0d7de]'
-                  : 'bg-[#1e1e22] border-[#2e2e34]'
-                : 'bg-indigo-950/40 border-indigo-700/50 shadow-xs'
-            }`}
-          >
+          {/* Unified Ops Snippets flat split button + Pinned quick-bar toggle */}
+          <div className="h-6 inline-flex items-center rounded-md overflow-hidden shrink-0">
             <button
               type="button"
               onClick={() => setIsSnippetsOpen(true)}
-              className={`flex items-center gap-1.5 px-2.5 text-[11px] leading-none transition-colors cursor-pointer ${
-                industrial
-                  ? theme.isLight
-                    ? 'text-slate-700 hover:bg-[#f3f4f6] hover:text-slate-900'
-                    : 'text-zinc-300 hover:bg-[#27272c] hover:text-zinc-100'
-                  : 'text-indigo-300 hover:bg-indigo-900/60 hover:text-white'
+              className={`h-full flex items-center gap-1.5 px-2 rounded-md text-[11px] leading-none transition-colors cursor-pointer ${
+                theme.isLight
+                  ? 'bg-transparent text-slate-600 hover:bg-slate-200/75 hover:text-slate-900'
+                  : 'bg-transparent text-slate-300 hover:bg-white/[0.08] hover:text-white'
               }`}
               title={t('snippets')}
             >
               <FileCode
-                className={`w-3 h-3 shrink-0 ${
-                  industrial ? 'text-current opacity-80' : 'text-indigo-400'
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  industrial ? 'text-current opacity-80' : theme.isLight ? 'text-indigo-600' : 'text-indigo-400'
                 }`}
               />
               <span className="font-medium whitespace-nowrap">{t('snippets')}</span>
@@ -2880,23 +2747,19 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setPinnedBarCollapsed(!pinnedBarCollapsed)}
-                className={`flex items-center gap-1 px-1.5 text-[11px] leading-none border-l transition-colors cursor-pointer ${
-                  industrial
-                    ? theme.isLight
-                      ? !pinnedBarCollapsed
-                        ? 'border-[#d0d7de] bg-[#eef2f6] text-slate-800 hover:bg-[#e2e8f0]'
-                        : 'border-[#d0d7de] text-slate-500 hover:bg-[#f3f4f6] hover:text-slate-800'
-                      : !pinnedBarCollapsed
-                      ? 'border-[#2e2e34] bg-[#2a2a30] text-zinc-200 hover:bg-[#323239]'
-                      : 'border-[#2e2e34] text-zinc-500 hover:bg-[#27272c] hover:text-zinc-300'
+                className={`h-5 ml-0.5 flex items-center gap-0.5 px-1.5 rounded text-[10px] leading-none transition-colors cursor-pointer ${
+                  theme.isLight
+                    ? !pinnedBarCollapsed
+                      ? 'bg-slate-200/85 text-slate-800 hover:bg-slate-300/75'
+                      : 'bg-transparent text-slate-500 hover:bg-slate-200/75 hover:text-slate-800'
                     : !pinnedBarCollapsed
-                    ? 'border-indigo-700/50 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30'
-                    : 'border-indigo-700/50 text-indigo-400/60 hover:bg-indigo-900/60 hover:text-indigo-200'
+                    ? 'bg-indigo-500/18 text-indigo-200 hover:bg-indigo-500/28'
+                    : 'bg-transparent text-slate-400 hover:bg-white/[0.08] hover:text-slate-200'
                 }`}
                 title={t('pinned_bar_toggle_tip').replace('{count}', String(pinnedSnippets.length))}
               >
                 <Pin className="w-2.5 h-2.5 shrink-0" />
-                <span className="font-mono text-[10px] leading-none">{pinnedSnippets.length}</span>
+                <span className="font-mono leading-none">{pinnedSnippets.length}</span>
               </button>
             )}
           </div>
@@ -2904,31 +2767,29 @@ export function App() {
           <button
             type="button"
             onClick={() => setIsToolboxOpen(true)}
-            className={`h-6 flex items-center gap-1.5 px-2 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
+            className={`h-6 flex items-center gap-1.5 px-2 rounded-md text-[11px] leading-none whitespace-nowrap shrink-0 border border-transparent transition-colors cursor-pointer ${
               isToolboxOpen || toolboxActiveCount > 0
-                ? industrial
-                  ? theme.isLight
-                    ? 'bg-[#e8f1fb] text-[#0969da] border-[#9ec5f8] font-medium'
-                    : 'bg-blue-500/15 text-blue-300 border-blue-500/45 font-medium'
-                  : 'bg-emerald-600/20 text-emerald-300 border-emerald-500/50 font-medium shadow-xs'
-                : industrial
                 ? theme.isLight
-                  ? 'bg-white text-slate-700 border-[#d0d7de] hover:bg-[#f3f4f6] hover:text-slate-900'
-                  : 'bg-[#1e1e22] text-zinc-300 border-[#2e2e34] hover:bg-[#27272c] hover:text-zinc-100'
-                : 'bg-[#0b0f19] text-cyan-300 border-cyan-500/35 hover:bg-cyan-500/15'
+                  ? 'bg-[#e8f1fb] text-[#0969da] font-medium'
+                  : 'bg-emerald-500/16 text-emerald-300 font-medium'
+                : theme.isLight
+                ? 'bg-transparent text-slate-600 hover:bg-slate-200/75 hover:text-slate-900'
+                : 'bg-transparent text-slate-300 hover:bg-white/[0.08] hover:text-white'
             }`}
             title={t('toolbox_btn_tip')}
           >
-            <Wrench className={`w-3 h-3 shrink-0 ${industrial ? 'opacity-80' : ''}`} />
-            <span>{t('toolbox_btn')}</span>
+            <Wrench
+              className={`w-3.5 h-3.5 shrink-0 ${
+                industrial ? 'opacity-80' : theme.isLight ? 'text-cyan-600' : 'text-cyan-400'
+              }`}
+            />
+            <span className="font-medium">{t('toolbox_btn')}</span>
             {toolboxActiveCount > 0 && (
               <span
                 className={`inline-flex items-center gap-1 px-1 rounded-full font-mono text-[10px] ${
-                  industrial
-                    ? theme.isLight
-                      ? 'bg-emerald-100 text-emerald-700'
-                      : 'bg-emerald-500/20 text-emerald-400'
-                    : 'bg-emerald-500/25 text-emerald-300'
+                  theme.isLight
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : 'bg-emerald-500/20 text-emerald-300'
                 }`}
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
@@ -2938,46 +2799,43 @@ export function App() {
           </button>
 
           <span
-            className={`w-px h-3.5 mx-0.5 shrink-0 ${
-              theme.isLight ? 'bg-slate-200' : 'bg-slate-800'
+            className={`w-px h-3.5 mx-1 shrink-0 ${
+              theme.isLight ? 'bg-slate-300/80' : 'bg-white/10'
             }`}
           />
 
-          {/* Split layout dropdown */}
+          {/* Split layout dropdown (supports unlimited recursive directional splits) */}
           <div className="relative" ref={splitDropdownRef}>
             <button
               type="button"
               onClick={() => setIsSplitDropdownOpen((prev) => !prev)}
-              className={`h-6 flex items-center gap-1.5 px-2.5 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
-                splitLayout !== 'single'
-                  ? industrial
-                    ? theme.isLight
-                      ? 'bg-[#e8f1fb] text-[#0969da] border-[#9ec5f8] font-medium'
-                      : 'bg-blue-500/15 text-blue-300 border-blue-500/45 font-medium'
-                    : 'bg-indigo-500/14 text-indigo-200 border-indigo-400/35 hover:bg-indigo-500/20 shadow-xs'
-                  : industrial
+              className={`h-6 flex items-center gap-1.5 px-2 rounded-md text-[11px] leading-none whitespace-nowrap shrink-0 border border-transparent transition-colors cursor-pointer ${
+                isSplitMode || isSplitDropdownOpen
                   ? theme.isLight
-                    ? 'bg-white text-slate-700 border-[#d0d7de] hover:bg-[#f3f4f6] hover:text-slate-900'
-                    : 'bg-[#1e1e22] text-zinc-300 border-[#2e2e34] hover:bg-[#27272c] hover:text-zinc-100'
-                  : 'bg-[#0b0f19] text-slate-300 border-slate-800 hover:text-white hover:bg-slate-800/70'
+                    ? 'bg-[#e8f1fb] text-[#0969da] font-medium'
+                    : 'bg-indigo-500/18 text-indigo-200 font-medium'
+                  : theme.isLight
+                  ? 'bg-transparent text-slate-600 hover:bg-slate-200/75 hover:text-slate-900'
+                  : 'bg-transparent text-slate-300 hover:bg-white/[0.08] hover:text-white'
               }`}
               title={t('split_screen')}
             >
-              {splitLayout === 'single' && <Square className="w-3 h-3 text-slate-400" />}
-              {splitLayout === 'split-h' && <Columns className={`w-3 h-3 ${industrial ? 'text-current' : 'text-indigo-400'}`} />}
-              {splitLayout === 'split-v' && <Rows className={`w-3 h-3 ${industrial ? 'text-current' : 'text-indigo-400'}`} />}
-              {(splitLayout === 'grid-4' || splitLayout.startsWith('split-3-')) && (
-                <LayoutGrid className={`w-3 h-3 ${industrial ? 'text-current' : 'text-indigo-400'}`} />
+              {splitLayoutSummary.kind === 'single' && <Square className="w-3 h-3 opacity-75" />}
+              {splitLayoutSummary.kind === 'split-h' && <Columns className={`w-3.5 h-3.5 ${industrial ? 'text-current' : 'text-indigo-400'}`} />}
+              {splitLayoutSummary.kind === 'split-v' && <Rows className={`w-3.5 h-3.5 ${industrial ? 'text-current' : 'text-indigo-400'}`} />}
+              {(splitLayoutSummary.kind === 'grid-4' || splitLayoutSummary.kind === 'multi') && (
+                <LayoutGrid className={`w-3.5 h-3.5 ${industrial ? 'text-current' : 'text-indigo-400'}`} />
               )}
               <span className="font-medium">
-                {splitLayout === 'single' && t('single_screen')}
-                {splitLayout === 'split-h' && t('split_h')}
-                {splitLayout === 'split-v' && t('split_v')}
-                {splitLayout.startsWith('split-3-') && `${t('split_screen')} (3)`}
-                {splitLayout === 'grid-4' && t('grid_4')}
+                {splitLayoutSummary.kind === 'single' && t('single_screen')}
+                {splitLayoutSummary.kind === 'split-h' && t('split_h')}
+                {splitLayoutSummary.kind === 'split-v' && t('split_v')}
+                {splitLayoutSummary.kind === 'grid-4' && t('grid_4')}
+                {splitLayoutSummary.kind === 'multi' &&
+                  t('split_panes_count').replace('{count}', String(splitLayoutSummary.paneCount))}
               </span>
               <ChevronDown
-                className={`w-3 h-3 text-slate-400 transition-transform duration-200 ${
+                className={`w-3 h-3 opacity-70 transition-transform duration-200 ${
                   isSplitDropdownOpen ? 'rotate-180' : ''
                 }`}
               />
@@ -2988,12 +2846,75 @@ export function App() {
                 data-industrial-menu="true"
                 onClick={(e) => e.stopPropagation()}
                 onMouseDown={(e) => e.stopPropagation()}
-                className="absolute right-0 top-full mt-1.5 w-36 bg-[#0f1523] border border-slate-700/80 rounded-lg shadow-2xl py-1 z-50 animate-in fade-in-50 zoom-in-95 backdrop-blur-md"
+                className="absolute right-0 top-full mt-1.5 w-52 bg-[#0f1523] border border-slate-700/80 rounded-lg shadow-2xl py-1.5 z-50 animate-in fade-in-50 zoom-in-95 backdrop-blur-md"
                 style={{
                   backgroundColor: theme.ui.cardBg,
                   borderColor: theme.ui.borderColor,
                 }}
               >
+                <div className="px-3 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                  {t('split_current_pane_section')}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleDirectionalSplit(activeSessionId, 'right');
+                    setIsSplitDropdownOpen(false);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between text-left text-xs text-slate-200 hover:bg-indigo-600/90 hover:text-white transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <Columns className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>{t('terminal_split_right')}</span>
+                  </div>
+                  <span className="text-[10px] opacity-60 font-mono">Alt+Shift++</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleDirectionalSplit(activeSessionId, 'down');
+                    setIsSplitDropdownOpen(false);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between text-left text-xs text-slate-200 hover:bg-indigo-600/90 hover:text-white transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <Rows className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>{t('terminal_split_down')}</span>
+                  </div>
+                  <span className="text-[10px] opacity-60 font-mono">Alt+Shift+-</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleDirectionalSplit(activeSessionId, 'left');
+                    setIsSplitDropdownOpen(false);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between text-left text-xs text-slate-300 hover:bg-indigo-600/90 hover:text-white transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <ArrowLeft className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>{t('terminal_split_left')}</span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleDirectionalSplit(activeSessionId, 'up');
+                    setIsSplitDropdownOpen(false);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between text-left text-xs text-slate-300 hover:bg-indigo-600/90 hover:text-white transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <ArrowUp className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>{t('terminal_split_up')}</span>
+                  </div>
+                </button>
+
+                <div className="h-px bg-slate-700/60 my-1.5" />
+
+                <div className="px-3 py-0.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                  {t('split_presets_section')}
+                </div>
                 <button
                   type="button"
                   onClick={() => {
@@ -3001,7 +2922,7 @@ export function App() {
                     setIsSplitDropdownOpen(false);
                   }}
                   className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
-                    splitLayout === 'single'
+                    splitLayoutSummary.kind === 'single'
                       ? 'bg-indigo-600 text-white font-medium'
                       : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
                   }`}
@@ -3010,43 +2931,7 @@ export function App() {
                     <Square className="w-3.5 h-3.5" />
                     <span>{t('single_screen')}</span>
                   </div>
-                  {splitLayout === 'single' && <Check className="w-3.5 h-3.5" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleChangeSplitLayout('split-h');
-                    setIsSplitDropdownOpen(false);
-                  }}
-                  className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
-                    splitLayout === 'split-h'
-                      ? 'bg-indigo-600 text-white font-medium'
-                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <Columns className="w-3.5 h-3.5" />
-                    <span>{t('split_h')}</span>
-                  </div>
-                  {splitLayout === 'split-h' && <Check className="w-3.5 h-3.5" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleChangeSplitLayout('split-v');
-                    setIsSplitDropdownOpen(false);
-                  }}
-                  className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
-                    splitLayout === 'split-v'
-                      ? 'bg-indigo-600 text-white font-medium'
-                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <Rows className="w-3.5 h-3.5" />
-                    <span>{t('split_v')}</span>
-                  </div>
-                  {splitLayout === 'split-v' && <Check className="w-3.5 h-3.5" />}
+                  {splitLayoutSummary.kind === 'single' && <Check className="w-3.5 h-3.5" />}
                 </button>
                 <button
                   type="button"
@@ -3055,7 +2940,7 @@ export function App() {
                     setIsSplitDropdownOpen(false);
                   }}
                   className={`w-full px-3 py-1.5 flex items-center justify-between text-left text-xs transition-colors cursor-pointer ${
-                    splitLayout === 'grid-4'
+                    splitLayoutSummary.kind === 'grid-4'
                       ? 'bg-indigo-600 text-white font-medium'
                       : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
                   }`}
@@ -3064,8 +2949,39 @@ export function App() {
                     <LayoutGrid className="w-3.5 h-3.5" />
                     <span>{t('grid_4')}</span>
                   </div>
-                  {splitLayout === 'grid-4' && <Check className="w-3.5 h-3.5" />}
+                  {splitLayoutSummary.kind === 'grid-4' && <Check className="w-3.5 h-3.5" />}
                 </button>
+
+                {isSplitMode && (
+                  <>
+                    <div className="h-px bg-slate-700/60 my-1.5" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleEqualizeSplitPanes();
+                        setIsSplitDropdownOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-xs text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 text-sky-400" />
+                      <span>{t('split_equalize')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleCloseSplitPane(activeSessionId);
+                        setIsSplitDropdownOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center justify-between text-left text-xs text-rose-300 hover:bg-rose-600/80 hover:text-white transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2">
+                        <X className="w-3.5 h-3.5 text-rose-400" />
+                        <span>{t('terminal_close_split_pane')}</span>
+                      </div>
+                      <span className="text-[10px] opacity-60 font-mono">Ctrl+Shift+W</span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -3073,51 +2989,65 @@ export function App() {
           <button
             type="button"
             onClick={() => setIsUnifiedCommandOpen((prev) => !prev)}
-            className={`h-6 flex items-center gap-1.5 px-2 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
+            className={`h-6 flex items-center gap-1.5 px-2 rounded-md text-[11px] leading-none whitespace-nowrap shrink-0 border border-transparent transition-colors cursor-pointer ${
               isUnifiedCommandOpen
-                ? industrial
-                  ? theme.isLight
-                    ? 'bg-[#0969da] text-white border-[#0969da] font-medium'
-                    : 'bg-[#2563eb] text-white border-[#3b82f6] font-medium'
-                  : 'bg-indigo-600 text-white border-indigo-500 font-medium shadow-xs'
-                : industrial
                 ? theme.isLight
-                  ? 'bg-white text-slate-700 border-[#d0d7de] hover:bg-[#f3f4f6] hover:text-slate-900'
-                  : 'bg-[#1e1e22] text-zinc-300 border-[#2e2e34] hover:bg-[#27272c] hover:text-zinc-100'
-                : 'bg-[#0b0f19] text-indigo-300 border-indigo-500/40 hover:bg-indigo-500/15'
+                  ? 'bg-[#0969da] text-white font-medium'
+                  : 'bg-indigo-600 text-white font-medium'
+                : theme.isLight
+                ? 'bg-transparent text-slate-600 hover:bg-slate-200/75 hover:text-slate-900'
+                : 'bg-transparent text-slate-300 hover:bg-white/[0.08] hover:text-white'
             }`}
             title={t('unified_bar')}
           >
-            <Layers className={`w-3 h-3 shrink-0 ${industrial ? 'opacity-80' : ''}`} />
-            <span>{t('unified_bar')}</span>
+            <Layers
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isUnifiedCommandOpen
+                  ? 'text-current'
+                  : industrial
+                  ? 'opacity-80'
+                  : theme.isLight
+                  ? 'text-indigo-600'
+                  : 'text-indigo-400'
+              }`}
+            />
+            <span className="font-medium">{t('unified_bar')}</span>
           </button>
 
           <span
-            className={`w-px h-3.5 mx-0.5 shrink-0 ${
-              theme.isLight ? 'bg-slate-200' : 'bg-slate-800'
+            className={`w-px h-3.5 mx-1 shrink-0 ${
+              theme.isLight ? 'bg-slate-300/80' : 'bg-white/10'
             }`}
           />
 
           <button
             type="button"
             onClick={() => setIsCopilotOpen((prev) => !prev)}
-            className={`h-6 flex items-center gap-1.5 px-2.5 rounded text-[11px] leading-none whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
+            className={`h-6 flex items-center gap-1.5 px-2 rounded-md text-[11px] leading-none whitespace-nowrap shrink-0 border border-transparent transition-colors cursor-pointer ${
               isCopilotOpen
                 ? industrial
                   ? theme.isLight
-                    ? 'bg-[#0969da] text-white border-[#0969da] font-medium'
-                    : 'bg-[#2563eb] text-white border-[#3b82f6] font-medium'
-                  : 'bg-gradient-to-r from-indigo-600 to-sky-600 text-white border-indigo-400 font-medium shadow-xs'
-                : industrial
-                ? theme.isLight
-                  ? 'bg-white text-slate-700 border-[#d0d7de] hover:bg-[#f3f4f6] hover:text-slate-900'
-                  : 'bg-[#1e1e22] text-zinc-300 border-[#2e2e34] hover:bg-[#27272c] hover:text-zinc-100'
-                : 'bg-[#0b0f19] text-sky-300 border-sky-500/40 hover:bg-sky-500/15'
+                    ? 'bg-[#0969da] text-white font-medium'
+                    : 'bg-[#2563eb] text-white font-medium'
+                  : 'bg-gradient-to-r from-indigo-600 to-sky-600 text-white font-medium'
+                : theme.isLight
+                ? 'bg-transparent text-slate-600 hover:bg-slate-200/75 hover:text-slate-900'
+                : 'bg-transparent text-slate-300 hover:bg-white/[0.08] hover:text-white'
             }`}
             title={t('copilot_toggle_tip')}
           >
-            <Bot className={`w-3.5 h-3.5 shrink-0 ${industrial ? 'opacity-85' : ''}`} />
-            <span>{t('copilot_toggle_btn')}</span>
+            <Bot
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isCopilotOpen
+                  ? 'text-current'
+                  : industrial
+                  ? 'opacity-85'
+                  : theme.isLight
+                  ? 'text-sky-600'
+                  : 'text-sky-400'
+              }`}
+            />
+            <span className="font-medium">{t('copilot_toggle_btn')}</span>
           </button>
             </>
           )}
@@ -3130,12 +3060,10 @@ export function App() {
             aria-label={topbarActionsCollapsed ? t('topbar_actions_expand_tip') : t('topbar_actions_collapse_tip')}
             aria-expanded={!topbarActionsCollapsed}
             title={topbarActionsCollapsed ? t('topbar_actions_expand_tip') : t('topbar_actions_collapse_tip')}
-            className={`relative h-6 w-6 flex items-center justify-center rounded border shrink-0 transition-all cursor-pointer ${
-              industrial
-                ? theme.isLight
-                  ? 'bg-white text-slate-600 border-[#d0d7de] hover:bg-[#f3f4f6] hover:text-slate-900'
-                  : 'bg-[#1e1e22] text-zinc-400 border-[#2e2e34] hover:bg-[#27272c] hover:text-zinc-100'
-                : 'bg-[#0b0f19] text-slate-400 border-slate-800 hover:border-indigo-500/50 hover:text-slate-100 hover:bg-slate-800/70'
+            className={`relative h-6 w-6 flex items-center justify-center rounded-md border border-transparent shrink-0 transition-colors cursor-pointer ${
+              theme.isLight
+                ? 'bg-transparent text-slate-500 hover:bg-slate-200/75 hover:text-slate-900'
+                : 'bg-transparent text-slate-400 hover:bg-white/[0.08] hover:text-white'
             }`}
           >
             {topbarActionsCollapsed ? (
@@ -3143,7 +3071,7 @@ export function App() {
             ) : (
               <ChevronsRight className="w-3.5 h-3.5 shrink-0" />
             )}
-            {topbarActionsCollapsed && (toolboxActiveCount > 0 || isCopilotOpen || splitLayout !== 'single' || isUnifiedCommandOpen) && (
+            {topbarActionsCollapsed && (toolboxActiveCount > 0 || isCopilotOpen || isSplitMode || isUnifiedCommandOpen) && (
               <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-indigo-400" />
             )}
           </button>
@@ -3268,7 +3196,7 @@ export function App() {
             {activeSessions.map((session) => {
               const isActive = session.id === activeSessionId;
               const isTracked = trackedTabId === session.id;
-              const isInSplit = splitLayout !== 'single' && visibleSessionIds.includes(session.id);
+              const isInSplit = isSplitMode && visibleSessionIds.includes(session.id);
               const isEditing = editingTabId === session.id;
 
               // Dynamic tab width styling
@@ -3526,7 +3454,7 @@ export function App() {
                       })
                       .map((sess) => {
                         const isCur = sess.id === activeSessionId;
-                        const isSplitPane = splitLayout !== 'single' && visibleSessionIds.includes(sess.id);
+                        const isSplitPane = isSplitMode && visibleSessionIds.includes(sess.id);
                         const subtitle =
                           sess.type === 'local'
                             ? t('local_console')
@@ -3612,38 +3540,45 @@ export function App() {
             activeSessionId={activeSessionId}
           />
 
-          {/* Terminal viewport: all active sessions remain mounted in DOM with independent per-pane resizers */}
+          {/* Terminal viewport: all active sessions remain mounted in DOM with recursive BSP split resizers */}
           <div
             ref={splitContainerRef}
             className={`flex-1 relative overflow-hidden ${
-              isTabFullscreen || splitLayout === 'single' ? '' : 'bg-slate-950'
+              isTabFullscreen || !isSplitMode
+                ? ''
+                : theme.isLight
+                ? 'bg-slate-200/80'
+                : 'bg-slate-950'
             }`}
           >
             {activeSessions.map((sess) => {
-              const effectiveSingle = isTabFullscreen || splitLayout === 'single';
+              const effectiveSingle = isTabFullscreen || !isSplitMode;
               const paneIndex = isTabFullscreen
                 ? sess.id === fullscreenTabSessionId
                   ? 0
                   : -1
-                : splitLayout === 'single'
+                : !isSplitMode
                 ? sess.id === activeSessionId
                   ? 0
                   : -1
-                : visibleSessionIds.indexOf(sess.id);
+                : (splitLayoutInfo?.paneIndexBySessionId.get(sess.id) ?? -1);
+              const paneId = splitLayoutInfo?.paneIdBySessionId.get(sess.id);
               const isVisible = paneIndex >= 0;
               const isFocused = isTabFullscreen
                 ? sess.id === fullscreenTabSessionId
                 : sess.id === activeSessionId;
               const rect =
-                isVisible && !effectiveSingle ? computeSplitPaneRect(paneIndex) : null;
+                isVisible && !effectiveSingle
+                  ? splitLayoutInfo?.paneRectBySessionId.get(sess.id) ?? null
+                  : null;
 
               const panePositionStyle: React.CSSProperties | undefined = rect
                 ? {
                     position: 'absolute',
-                    left: `calc(${rect.x}% + 3px)`,
-                    top: `calc(${rect.y}% + 3px)`,
-                    width: `calc(${rect.w}% - 6px)`,
-                    height: `calc(${rect.h}% - 6px)`,
+                    left: `calc(${rect.x}% + 2px)`,
+                    top: `calc(${rect.y}% + 2px)`,
+                    width: `calc(${rect.w}% - 4px)`,
+                    height: `calc(${rect.h}% - 4px)`,
                   }
                 : undefined;
 
@@ -3663,20 +3598,28 @@ export function App() {
                       ? 'w-full h-full flex flex-col overflow-hidden'
                       : `min-w-0 min-h-0 flex flex-col overflow-hidden rounded-md border transition-colors ${
                           isFocused
-                            ? 'border-indigo-400/65 shadow-[0_0_0_1px_rgba(96,165,250,0.24)]'
+                            ? theme.isLight
+                              ? 'border-blue-500/80 shadow-[0_0_0_1px_rgba(59,130,246,0.22)]'
+                              : 'border-indigo-400/65 shadow-[0_0_0_1px_rgba(96,165,250,0.24)]'
+                            : theme.isLight
+                            ? 'border-slate-300/90'
                             : 'border-slate-800/90'
                         }`
                   }
                 >
-                  {/* Fast switch control bar atop each split pane */}
-                  {!effectiveSingle && isVisible && (
+                  {/* Fast switch & directional split control bar atop each split pane */}
+                  {!effectiveSingle && isVisible && paneId && (
                     <div
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
                       }}
-                      className={`h-7 px-2.5 flex items-center justify-between text-[11px] border-b select-none flex-shrink-0 ${
-                        isFocused
+                      className={`h-7 px-2 flex items-center justify-between gap-1 text-[11px] border-b select-none flex-shrink-0 ${
+                        theme.isLight
+                          ? isFocused
+                            ? 'bg-[#e8f1fb] border-blue-300/80 text-slate-800'
+                            : 'bg-slate-100 border-slate-200 text-slate-600'
+                          : isFocused
                           ? 'bg-indigo-950/40 border-indigo-500/30 text-indigo-200'
                           : 'bg-[#0b0f19] border-slate-800/80 text-slate-400'
                       }`}
@@ -3684,7 +3627,13 @@ export function App() {
                       <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
                         <span
                           className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-semibold whitespace-nowrap shrink-0 ${
-                            isFocused ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400'
+                            isFocused
+                              ? theme.isLight
+                                ? 'bg-[#0969da] text-white'
+                                : 'bg-indigo-600 text-white'
+                              : theme.isLight
+                              ? 'bg-slate-200 text-slate-600'
+                              : 'bg-slate-800 text-slate-400'
                           }`}
                           title={`${t('split_screen')} #${paneIndex + 1}`}
                         >
@@ -3693,8 +3642,12 @@ export function App() {
                         <span className="shrink-0">{getSessionIcon(sess.type)}</span>
                         <select
                           value={sess.id}
-                          onChange={(e) => handleSwitchPaneSession(paneIndex, e.target.value)}
-                          className="bg-[#090d16] border border-slate-700/80 rounded px-1.5 py-0.5 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-500 min-w-0 flex-1 max-w-[200px] truncate cursor-pointer"
+                          onChange={(e) => handleSwitchPaneSession(paneId, e.target.value)}
+                          className={`border rounded px-1.5 py-0.5 text-[11px] focus:outline-none focus:border-indigo-500 min-w-0 flex-1 max-w-[200px] truncate cursor-pointer ${
+                            theme.isLight
+                              ? 'bg-white border-slate-300 text-slate-800'
+                              : 'bg-[#090d16] border-slate-700/80 text-slate-200'
+                          }`}
                           title={t('pane_switch_tip')}
                         >
                           <optgroup label={t('active_sessions')}>
@@ -3719,11 +3672,50 @@ export function App() {
                         </select>
                       </div>
 
-                      <div className="flex items-center gap-1 shrink-0 ml-1">
+                      <div className="flex items-center gap-0.5 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleCreateLocalSession(paneIndex)}
-                          className="p-1 rounded bg-slate-800/80 hover:bg-slate-700 text-emerald-400 transition-colors cursor-pointer"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDirectionalSplit(sess.id, 'right');
+                          }}
+                          className={`p-1 rounded transition-colors cursor-pointer ${
+                            theme.isLight
+                              ? 'hover:bg-slate-200/80 text-slate-500 hover:text-blue-600'
+                              : 'hover:bg-slate-800 text-slate-400 hover:text-indigo-300'
+                          }`}
+                          title={t('terminal_split_right')}
+                          aria-label={t('terminal_split_right')}
+                        >
+                          <Columns className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDirectionalSplit(sess.id, 'down');
+                          }}
+                          className={`p-1 rounded transition-colors cursor-pointer ${
+                            theme.isLight
+                              ? 'hover:bg-slate-200/80 text-slate-500 hover:text-blue-600'
+                              : 'hover:bg-slate-800 text-slate-400 hover:text-indigo-300'
+                          }`}
+                          title={t('terminal_split_down')}
+                          aria-label={t('terminal_split_down')}
+                        >
+                          <Rows className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCreateLocalSession(paneId);
+                          }}
+                          className={`p-1 rounded transition-colors cursor-pointer ${
+                            theme.isLight
+                              ? 'hover:bg-slate-200/80 text-emerald-600'
+                              : 'hover:bg-slate-800 text-emerald-400'
+                          }`}
                           title={t('pane_new_local_tip')}
                           aria-label={t('pane_new_local_tip')}
                         >
@@ -3731,14 +3723,35 @@ export function App() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            setActiveSessionId(sess.id);
-                            setSplitLayout('single');
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRestoreSinglePane(sess.id);
                           }}
-                          className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+                          className={`p-1 rounded transition-colors cursor-pointer ${
+                            theme.isLight
+                              ? 'hover:bg-slate-200/80 text-slate-500 hover:text-slate-900'
+                              : 'hover:bg-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
                           title={t('terminal_restore_single')}
+                          aria-label={t('terminal_restore_single')}
                         >
                           <Maximize2 className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCloseSplitPane(sess.id);
+                          }}
+                          className={`p-1 rounded transition-colors cursor-pointer ${
+                            theme.isLight
+                              ? 'hover:bg-rose-100 text-slate-500 hover:text-rose-600'
+                              : 'hover:bg-rose-500/20 text-slate-400 hover:text-rose-300'
+                          }`}
+                          title={t('terminal_close_split_pane')}
+                          aria-label={t('terminal_close_split_pane')}
+                        >
+                          <X className="w-3 h-3" />
                         </button>
                       </div>
                     </div>
@@ -3755,6 +3768,7 @@ export function App() {
                       onToggleTabFullscreen={() => handleToggleTabFullscreen(sess.id)}
                       onSplitScreen={(dir) => handleDirectionalSplit(sess.id, dir)}
                       onCloseSplit={() => handleCloseSplitPane(sess.id)}
+                      onRestoreSingle={() => handleRestoreSinglePane(sess.id)}
                       onCloseSession={() => handleCloseActiveSession(sess.id)}
                       onOpenSettings={() => setIsSettingsOpen(true)}
                       onUpdateSessionStatus={(status) => handleUpdateSessionStatus(sess.id, status)}
@@ -3786,245 +3800,54 @@ export function App() {
               );
             })}
 
-            {/* Independent Per-Pane Split Resizer Handles */}
+            {/* Dynamic Recursive Split Divider Handles (1 independent drag bar per BSP branch) */}
             {!isTabFullscreen &&
-              (splitLayout === 'split-h' ||
-                splitLayout === 'split-3-l' ||
-                splitLayout === 'split-3-r') && (
-              <div
-                style={{
-                  position: 'absolute',
-                  left: `calc(${splitColRatio}% - 4px)`,
-                  top: 0,
-                  bottom: 0,
-                  width: '8px',
-                }}
-                onMouseDown={(e) => e.stopPropagation()}
-                onPointerDown={(e) => handleSplitResizePointerDown('mainCol', e)}
-                onDoubleClick={() => handleResetSplitRatio('mainCol')}
-                title={t('split_pane_resize_tip')}
-                className="z-20 cursor-col-resize flex items-center justify-center group select-none"
-              >
-                <div className="w-[2px] h-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-              </div>
-            )}
-
-            {!isTabFullscreen &&
-              (splitLayout === 'split-v' ||
-                splitLayout === 'split-3-t' ||
-                splitLayout === 'split-3-b') && (
-              <div
-                style={{
-                  position: 'absolute',
-                  top: `calc(${splitRowRatio}% - 4px)`,
-                  left: 0,
-                  right: 0,
-                  height: '8px',
-                }}
-                onMouseDown={(e) => e.stopPropagation()}
-                onPointerDown={(e) => handleSplitResizePointerDown('mainRow', e)}
-                onDoubleClick={() => handleResetSplitRatio('mainRow')}
-                title={t('split_pane_resize_tip')}
-                className="z-20 cursor-row-resize flex items-center justify-center group select-none"
-              >
-                <div className="h-[2px] w-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-              </div>
-            )}
-
-            {/* 3-Pane Secondary Independent Resizers */}
-            {!isTabFullscreen && splitLayout === 'split-3-l' && (
-              <div
-                style={{
-                  position: 'absolute',
-                  left: `${splitColRatio}%`,
-                  right: 0,
-                  top: `calc(${rightRowRatio}% - 4px)`,
-                  height: '8px',
-                }}
-                onMouseDown={(e) => e.stopPropagation()}
-                onPointerDown={(e) => handleSplitResizePointerDown('rightRow', e)}
-                onDoubleClick={() => handleResetSplitRatio('rightRow')}
-                title={t('split_pane_resize_tip')}
-                className="z-20 cursor-row-resize flex items-center justify-center group select-none"
-              >
-                <div className="h-[2px] w-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-              </div>
-            )}
-
-            {!isTabFullscreen && splitLayout === 'split-3-r' && (
-              <div
-                style={{
-                  position: 'absolute',
-                  left: 0,
-                  width: `${splitColRatio}%`,
-                  top: `calc(${leftRowRatio}% - 4px)`,
-                  height: '8px',
-                }}
-                onMouseDown={(e) => e.stopPropagation()}
-                onPointerDown={(e) => handleSplitResizePointerDown('leftRow', e)}
-                onDoubleClick={() => handleResetSplitRatio('leftRow')}
-                title={t('split_pane_resize_tip')}
-                className="z-20 cursor-row-resize flex items-center justify-center group select-none"
-              >
-                <div className="h-[2px] w-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-              </div>
-            )}
-
-            {!isTabFullscreen && splitLayout === 'split-3-t' && (
-              <div
-                style={{
-                  position: 'absolute',
-                  top: `${splitRowRatio}%`,
-                  bottom: 0,
-                  left: `calc(${bottomColRatio}% - 4px)`,
-                  width: '8px',
-                }}
-                onMouseDown={(e) => e.stopPropagation()}
-                onPointerDown={(e) => handleSplitResizePointerDown('bottomCol', e)}
-                onDoubleClick={() => handleResetSplitRatio('bottomCol')}
-                title={t('split_pane_resize_tip')}
-                className="z-20 cursor-col-resize flex items-center justify-center group select-none"
-              >
-                <div className="w-[2px] h-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-              </div>
-            )}
-
-            {!isTabFullscreen && splitLayout === 'split-3-b' && (
-              <div
-                style={{
-                  position: 'absolute',
-                  top: 0,
-                  height: `${splitRowRatio}%`,
-                  left: `calc(${topColRatio}% - 4px)`,
-                  width: '8px',
-                }}
-                onMouseDown={(e) => e.stopPropagation()}
-                onPointerDown={(e) => handleSplitResizePointerDown('topCol', e)}
-                onDoubleClick={() => handleResetSplitRatio('topCol')}
-                title={t('split_pane_resize_tip')}
-                className="z-20 cursor-col-resize flex items-center justify-center group select-none"
-              >
-                <div className="w-[2px] h-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-              </div>
-            )}
-
-            {/* 4-Quadrant Independent Segment Resizers (#1|#2, #3|#4, #1/#3, #2/#4 + Center) */}
-            {!isTabFullscreen && splitLayout === 'grid-4' && (
-              <>
-                {/* Top Vertical Bar: independently resizes Pane #1 vs Pane #2 */}
-                <div
-                  style={{
-                    position: 'absolute',
-                    left: `calc(${topColRatio}% - 4px)`,
-                    top: 0,
-                    height: `${
-                      gridPrimaryAxis === 'row'
-                        ? leftRowRatio
-                        : Math.min(leftRowRatio, rightRowRatio)
-                    }%`,
-                    width: '8px',
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => handleSplitResizePointerDown('topCol', e)}
-                  onDoubleClick={() => handleResetSplitRatio('topCol')}
-                  title={t('split_pane_resize_tip')}
-                  className="z-20 cursor-col-resize flex items-center justify-center group select-none"
-                >
-                  <div className="w-[2px] h-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-                </div>
-
-                {/* Bottom Vertical Bar: independently resizes Pane #3 vs Pane #4 */}
-                <div
-                  style={{
-                    position: 'absolute',
-                    left: `calc(${
-                      gridPrimaryAxis === 'row' ? bottomColRatio : topColRatio
-                    }% - 4px)`,
-                    top: `${
-                      gridPrimaryAxis === 'row'
-                        ? leftRowRatio
-                        : Math.max(leftRowRatio, rightRowRatio)
-                    }%`,
-                    bottom: 0,
-                    width: '8px',
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => handleSplitResizePointerDown('bottomCol', e)}
-                  onDoubleClick={() => handleResetSplitRatio('bottomCol')}
-                  title={t('split_pane_resize_tip')}
-                  className="z-20 cursor-col-resize flex items-center justify-center group select-none"
-                >
-                  <div className="w-[2px] h-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-                </div>
-
-                {/* Left Horizontal Bar: independently resizes Pane #1 vs Pane #3 */}
-                <div
-                  style={{
-                    position: 'absolute',
-                    top: `calc(${leftRowRatio}% - 4px)`,
-                    left: 0,
-                    width: `${
-                      gridPrimaryAxis === 'col'
-                        ? topColRatio
-                        : Math.min(topColRatio, bottomColRatio)
-                    }%`,
-                    height: '8px',
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => handleSplitResizePointerDown('leftRow', e)}
-                  onDoubleClick={() => handleResetSplitRatio('leftRow')}
-                  title={t('split_pane_resize_tip')}
-                  className="z-20 cursor-row-resize flex items-center justify-center group select-none"
-                >
-                  <div className="h-[2px] w-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-                </div>
-
-                {/* Right Horizontal Bar: independently resizes Pane #2 vs Pane #4 */}
-                <div
-                  style={{
-                    position: 'absolute',
-                    top: `calc(${
-                      gridPrimaryAxis === 'col' ? rightRowRatio : leftRowRatio
-                    }% - 4px)`,
-                    left: `${
-                      gridPrimaryAxis === 'col'
-                        ? topColRatio
-                        : Math.max(topColRatio, bottomColRatio)
-                    }%`,
-                    right: 0,
-                    height: '8px',
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => handleSplitResizePointerDown('rightRow', e)}
-                  onDoubleClick={() => handleResetSplitRatio('rightRow')}
-                  title={t('split_pane_resize_tip')}
-                  className="z-20 cursor-row-resize flex items-center justify-center group select-none"
-                >
-                  <div className="h-[2px] w-full rounded-full bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400 transition-colors" />
-                </div>
-
-                {/* Center 2D Crosshair Handle (shown when seams intersect) */}
-                {Math.abs(topColRatio - bottomColRatio) < 1 &&
-                  Math.abs(leftRowRatio - rightRowRatio) < 1 && (
+              isSplitMode &&
+              splitLayoutInfo?.dividers.map((divider) => {
+                const isHorizontal = divider.axis === 'horizontal';
+                const dividerStyle: React.CSSProperties = isHorizontal
+                  ? {
+                      position: 'absolute',
+                      left: `calc(${divider.x}% - 4px)`,
+                      top: `${divider.y}%`,
+                      height: `${divider.h}%`,
+                      width: '8px',
+                    }
+                  : {
+                      position: 'absolute',
+                      top: `calc(${divider.y}% - 4px)`,
+                      left: `${divider.x}%`,
+                      width: `${divider.w}%`,
+                      height: '8px',
+                    };
+                return (
+                  <div
+                    key={divider.branchId}
+                    style={dividerStyle}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => handleSplitDividerPointerDown(divider, e)}
+                    onDoubleClick={() => handleResetBranchRatio(divider.branchId)}
+                    title={t('split_pane_resize_tip')}
+                    className={`z-20 flex items-center justify-center group select-none ${
+                      isHorizontal ? 'cursor-col-resize' : 'cursor-row-resize'
+                    }`}
+                  >
                     <div
-                      style={{
-                        position: 'absolute',
-                        left: `calc(${topColRatio}% - 7px)`,
-                        top: `calc(${leftRowRatio}% - 7px)`,
-                      }}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onPointerDown={(e) => handleSplitResizePointerDown('center', e)}
-                      onDoubleClick={() => handleResetSplitRatio('center')}
-                      title={t('split_resize_tip')}
-                      className="z-30 w-3.5 h-3.5 rounded-full bg-slate-800 border border-slate-600 hover:bg-indigo-500 hover:border-indigo-300 cursor-move shadow-md transition-colors"
+                      className={`${
+                        isHorizontal ? 'w-[2px] h-full' : 'h-[2px] w-full'
+                      } rounded-full transition-colors ${
+                        theme.isLight
+                          ? 'bg-slate-300/90 group-hover:bg-blue-500/85 group-active:bg-blue-600'
+                          : 'bg-slate-800/90 group-hover:bg-indigo-500/85 group-active:bg-indigo-400'
+                      }`}
                     />
-                  )}
-              </>
-            )}
+                  </div>
+                );
+              })}
           </div>
 
           {/* Split-screen mode global single-row pinned snippets quick-command bar */}
-          {!isTabFullscreen && splitLayout !== 'single' && (
+          {!isTabFullscreen && isSplitMode && (
             <PinnedSnippetsBar
               targetSessionId={activeSessionId}
               snippets={pinnedSnippets}
@@ -4249,15 +4072,110 @@ export function App() {
       <ErrorBoundary scope="modal" scopeLabel="Update" onRecover={() => setIsUpdateOpen(false)}>
       <UpdateModal
         isOpen={isUpdateOpen}
-        onClose={() => setIsUpdateOpen(false)}
+        onClose={() => {
+          setIsUpdateOpen(false);
+          setIsUpdateMinimized(false);
+          void getUpdateDownloadState().then(setBgUpdateDownload);
+        }}
+        onMinimize={() => {
+          setIsUpdateOpen(false);
+          setIsUpdateMinimized(true);
+          setBgUpdatePillDismissed(false);
+          void getUpdateDownloadState().then(setBgUpdateDownload);
+        }}
         initialUpdateInfo={availableUpdate}
         onUpdateResult={syncUpdateCheckResult}
       />
       </ErrorBoundary>
       )}
 
-      {/* Non-blocking bottom-right new version card (hidden while any modal is open) */}
-      {showUpdateToast && availableUpdate && !anyOverlayModalOpen && (
+      {/* Minimized Update Modal / Background Update Download Floating Pill */}
+      {!isUpdateOpen &&
+        !bgUpdatePillDismissed &&
+        (isUpdateMinimized ||
+          bgUpdateDownload.status === 'downloading' ||
+          bgUpdateDownload.status === 'completed') && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="update-minimized-pill"
+            className={`fixed bottom-10 right-4 z-40 flex items-center gap-2.5 pl-3 pr-2 py-2 rounded-xl border shadow-2xl backdrop-blur-md animate-in fade-in-50 slide-in-from-bottom-2 duration-200 ${
+              theme.isLight
+                ? 'bg-white/95 border-indigo-300/90 text-slate-800'
+                : 'bg-slate-900/95 border-indigo-500/45 text-slate-100'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setIsUpdateMinimized(false);
+                setIsUpdateOpen(true);
+              }}
+              title={t('update_minimized_restore_tip')}
+              className="flex items-center gap-2.5 text-left cursor-pointer"
+            >
+              <div
+                className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
+                  bgUpdateDownload.status === 'completed'
+                    ? 'bg-emerald-500/20 text-emerald-400'
+                    : 'bg-indigo-500/20 text-indigo-400'
+                }`}
+              >
+                {bgUpdateDownload.status === 'completed' ? (
+                  <Check className="w-3.5 h-3.5" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium whitespace-nowrap">
+                  {bgUpdateDownload.status === 'completed'
+                    ? t('update_minimized_ready')
+                    : bgUpdateDownload.status === 'downloading'
+                    ? availableUpdate?.latestVersion
+                      ? t('update_minimized_downloading')
+                          .replace('{version}', availableUpdate.latestVersion)
+                          .replace('{percent}', String(bgUpdateDownload.percent))
+                      : t('update_minimized_downloading_generic').replace(
+                          '{percent}',
+                          String(bgUpdateDownload.percent)
+                        )
+                    : t('update_title')}
+                </div>
+                {bgUpdateDownload.status === 'downloading' && (
+                  <div className="w-40 h-1 mt-1 rounded-full bg-slate-700/60 overflow-hidden">
+                    <div
+                      className="h-full bg-indigo-500 transition-all duration-150"
+                      style={{ width: `${Math.max(bgUpdateDownload.percent, 6)}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsUpdateMinimized(false);
+                setBgUpdatePillDismissed(true);
+              }}
+              aria-label={t('close')}
+              className={`p-1 rounded-md transition-colors cursor-pointer ${
+                theme.isLight
+                  ? 'text-slate-400 hover:text-slate-700 hover:bg-slate-100'
+                  : 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
+              }`}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+      {/* Non-blocking bottom-right new version card (hidden while any modal or minimized pill is open) */}
+      {showUpdateToast &&
+        availableUpdate &&
+        !anyOverlayModalOpen &&
+        !isUpdateMinimized &&
+        bgUpdateDownload.status !== 'downloading' && (
         <div
           role="status"
           aria-live="polite"

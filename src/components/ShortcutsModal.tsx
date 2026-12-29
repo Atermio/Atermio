@@ -147,6 +147,26 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
     // Panes & Window Management
     {
       category: 'panes',
+      keys: ['Alt', 'Shift', '+'],
+      desc: t('desc_split_right'),
+    },
+    {
+      category: 'panes',
+      keys: ['Alt', 'Shift', '-'],
+      desc: t('desc_split_down'),
+    },
+    {
+      category: 'panes',
+      keys: ['Alt', 'Shift', 'D'],
+      desc: t('desc_split_auto'),
+    },
+    {
+      category: 'panes',
+      keys: ['Ctrl', 'Shift', 'W'],
+      desc: t('desc_close_split_pane'),
+    },
+    {
+      category: 'panes',
       keys: ['Alt', 'I'],
       desc: t('desc_toggle_ai_panel'),
     },

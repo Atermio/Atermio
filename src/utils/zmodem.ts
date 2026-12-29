@@ -23,7 +23,37 @@ export interface ZmodemTransferState {
   percentage: number;
   speed: string;
   status: 'transferring' | 'completed' | 'aborted' | 'error';
+  savedPath?: string;
   error?: string;
+  conptyCorrupted?: boolean;
+}
+
+export interface ZmodemTransferSummary {
+  type: 'upload' | 'download';
+  fileName: string;
+  fileSize: number;
+  savedPath?: string;
+}
+
+export function base64ToUint8Array(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function formatZmodemSpeed(bytes: number, elapsedSec: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0 || !Number.isFinite(elapsedSec) || elapsedSec <= 0) {
+    return '0 KB/s';
+  }
+  const bps = bytes / Math.max(elapsedSec, 0.05);
+  if (bps >= 1024 * 1024) {
+    return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  return `${(bps / 1024).toFixed(1)} KB/s`;
 }
 
 export class ZmodemHandler {
@@ -32,18 +62,23 @@ export class ZmodemHandler {
   private activeZSession: ZmodemSession | null = null;
   private onTerminalData: (data: Uint8Array) => void;
   private onStateChange: (state: ZmodemTransferState | null) => void;
+  private onTransferComplete?: (summary: ZmodemTransferSummary) => void;
   private isAborted = false;
+  private transferStartTime = 0;
   private lastBytes = 0;
   private lastTime = 0;
+  private lastSpeed = '0 KB/s';
 
   constructor(
     ptyId: string,
     onTerminalData: (data: Uint8Array) => void,
-    onStateChange: (state: ZmodemTransferState | null) => void
+    onStateChange: (state: ZmodemTransferState | null) => void,
+    onTransferComplete?: (summary: ZmodemTransferSummary) => void
   ) {
     this.ptyId = ptyId;
     this.onTerminalData = onTerminalData;
     this.onStateChange = onStateChange;
+    this.onTransferComplete = onTransferComplete;
 
     try {
       this.sentry = new Zmodem.Sentry({
@@ -63,6 +98,7 @@ export class ZmodemHandler {
         },
         on_retract: () => {
           this.activeZSession = null;
+          this.releaseRawMode();
           this.onStateChange(null);
         },
       });
@@ -71,10 +107,41 @@ export class ZmodemHandler {
     }
   }
 
+  private releaseRawMode() {
+    invoke('set_pty_raw_mode', { id: this.ptyId, enabled: false }).catch(ignoreNonFatal('zmodem'));
+  }
+
   public consume(data: string | Uint8Array) {
     if (!this.sentry) return;
     try {
       if (typeof data === 'string') {
+        // Detect Windows ConPTY UTF-16 corruption of 8-bit ZMODEM frames (U+FFFD inside frame)
+        // when running inside Native Terminal so we fail fast with a clear guidance message
+        // instead of hanging at 0% or dumping corrupted binary garbage.
+        const hasReplacementChar = data.includes('\uFFFD');
+        const looksLikeCorruptedZmodemFrame =
+          hasReplacementChar &&
+          (this.activeZSession !== null ||
+            /\*(?:\x18)?[A-C].*\uFFFD/.test(data) ||
+            /\*{2}(?:\x18)?B0[0-9a-fA-F]{12}/.test(data));
+        if (looksLikeCorruptedZmodemFrame) {
+          this.abort();
+          this.onStateChange({
+            type: this.activeZSession?.type === 'send' ? 'upload' : 'download',
+            fileName: 'ZMODEM',
+            fileSize: 0,
+            transferredBytes: 0,
+            percentage: 0,
+            speed: '0 KB/s',
+            status: 'error',
+            conptyCorrupted: true,
+          });
+          setTimeout(() => {
+            this.onStateChange(null);
+          }, 6000);
+          return;
+        }
+
         // Fast regex fallback: if incoming text contains ZMODEM header (e.g. **B01... or **B00...)
         // where trailing 0x8a may have been replaced or corrupted by UTF-8 decoding
         const m = data.match(/\*{2}(?:\x18)?B0([01])([0-9a-fA-F]{12})/);
@@ -114,6 +181,7 @@ export class ZmodemHandler {
       id: this.ptyId,
       data: canBytes,
     }).catch(ignoreNonFatal('zmodem'));
+    this.releaseRawMode();
     this.onStateChange(null);
   }
 
@@ -145,8 +213,10 @@ export class ZmodemHandler {
           const fileBytes = await invoke<number[]>('read_local_file_bytes', { path: localPath });
           const uint8 = new Uint8Array(fileBytes);
 
+          this.transferStartTime = Date.now();
           this.lastBytes = 0;
-          this.lastTime = Date.now();
+          this.lastTime = this.transferStartTime;
+          this.lastSpeed = '0 KB/s';
 
           this.onStateChange({
             type: 'upload',
@@ -178,13 +248,14 @@ export class ZmodemHandler {
 
               const now = Date.now();
               const elapsedSec = (now - this.lastTime) / 1000;
-              let speed = '0 KB/s';
-              if (elapsedSec >= 0.5) {
+              if (elapsedSec >= 0.25) {
                 const bytesDiff = offset - this.lastBytes;
-                const kbps = (bytesDiff / elapsedSec / 1024).toFixed(1);
-                speed = `${kbps} KB/s`;
+                this.lastSpeed = formatZmodemSpeed(bytesDiff, elapsedSec);
                 this.lastBytes = offset;
                 this.lastTime = now;
+              } else {
+                const totalElapsed = (now - this.transferStartTime) / 1000;
+                this.lastSpeed = formatZmodemSpeed(offset, totalElapsed);
               }
 
               const pct = uint8.length > 0 ? Math.min(100, Math.round((offset / uint8.length) * 100)) : 100;
@@ -194,7 +265,7 @@ export class ZmodemHandler {
                 fileSize: uint8.length,
                 transferredBytes: offset,
                 percentage: pct,
-                speed,
+                speed: this.lastSpeed,
                 status: 'transferring',
               });
             }
@@ -202,22 +273,32 @@ export class ZmodemHandler {
           }
 
           if (!this.isAborted) {
+            const avgSpeed = formatZmodemSpeed(
+              uint8.length,
+              (Date.now() - this.transferStartTime) / 1000
+            );
+            await zsession.close();
+            this.releaseRawMode();
+            this.onTransferComplete?.({
+              type: 'upload',
+              fileName,
+              fileSize: uint8.length,
+            });
             this.onStateChange({
               type: 'upload',
               fileName,
               fileSize: uint8.length,
               transferredBytes: uint8.length,
               percentage: 100,
-              speed: '0 KB/s',
+              speed: avgSpeed,
               status: 'completed',
             });
-            await zsession.close();
           }
 
           setTimeout(() => {
             this.activeZSession = null;
             this.onStateChange(null);
-          }, 1500);
+          }, 2000);
         } catch (uploadErr) {
           console.error('[ZMODEM] Upload error:', uploadErr);
           this.abort();
@@ -239,8 +320,14 @@ export class ZmodemHandler {
       })();
     } else {
       // 2. Remote host ran `sz <file>` / `zc <file>`: Server is sending files to us (download)
+      this.transferStartTime = Date.now();
       this.lastBytes = 0;
-      this.lastTime = Date.now();
+      this.lastTime = this.transferStartTime;
+      this.lastSpeed = '0 KB/s';
+
+      zsession.on('session_end', () => {
+        this.releaseRawMode();
+      });
 
       zsession.on('offer', async (xfer: ZmodemReceiveOffer) => {
         const details = xfer.get_details();
@@ -248,6 +335,7 @@ export class ZmodemHandler {
         const fileName = details.name || 'downloaded_file';
 
         // Prompt user for save destination via native dialog
+        let chosenFullPath: string | null = null;
         let customSaveDir: string | undefined = undefined;
         try {
           const chosenSavePath = await invoke<string | null>('pick_local_save_path', {
@@ -263,6 +351,7 @@ export class ZmodemHandler {
             return;
           }
           if (chosenSavePath) {
+            chosenFullPath = chosenSavePath;
             const sepIdx = Math.max(chosenSavePath.lastIndexOf('/'), chosenSavePath.lastIndexOf('\\'));
             if (sepIdx !== -1) {
               customSaveDir = chosenSavePath.substring(0, sepIdx);
@@ -271,6 +360,11 @@ export class ZmodemHandler {
         } catch (e) {
           console.warn('[ZMODEM] pick_local_save_path failed, using default directory:', e);
         }
+
+        this.transferStartTime = Date.now();
+        this.lastBytes = 0;
+        this.lastTime = this.transferStartTime;
+        this.lastSpeed = '0 KB/s';
 
         this.onStateChange({
           type: 'download',
@@ -291,13 +385,14 @@ export class ZmodemHandler {
 
           const now = Date.now();
           const elapsedSec = (now - this.lastTime) / 1000;
-          let speed = '0 KB/s';
-          if (elapsedSec >= 0.5) {
+          if (elapsedSec >= 0.25) {
             const bytesDiff = transferred - this.lastBytes;
-            const kbps = (bytesDiff / elapsedSec / 1024).toFixed(1);
-            speed = `${kbps} KB/s`;
+            this.lastSpeed = formatZmodemSpeed(bytesDiff, elapsedSec);
             this.lastBytes = transferred;
             this.lastTime = now;
+          } else {
+            const totalElapsed = (now - this.transferStartTime) / 1000;
+            this.lastSpeed = formatZmodemSpeed(transferred, totalElapsed);
           }
 
           this.onStateChange({
@@ -306,7 +401,7 @@ export class ZmodemHandler {
             fileSize: totalSize,
             transferredBytes: transferred,
             percentage: pct,
-            speed,
+            speed: this.lastSpeed,
             status: 'transferring',
           });
         });
@@ -326,16 +421,28 @@ export class ZmodemHandler {
               filename: fileName,
               data: Array.from(merged),
               targetDir: customSaveDir || null,
+              fullPath: chosenFullPath,
             });
-            console.log('[ZMODEM] File saved to:', savedPath);
+            const finalSize = totalSize || merged.length;
+            const avgSpeed = formatZmodemSpeed(
+              finalSize,
+              (Date.now() - this.transferStartTime) / 1000
+            );
+            this.onTransferComplete?.({
+              type: 'download',
+              fileName,
+              fileSize: finalSize,
+              savedPath,
+            });
             this.onStateChange({
               type: 'download',
               fileName,
-              fileSize: totalSize,
-              transferredBytes: totalSize,
+              fileSize: finalSize,
+              transferredBytes: finalSize,
               percentage: 100,
-              speed: '0 KB/s',
+              speed: avgSpeed,
               status: 'completed',
+              savedPath,
             });
           } catch (saveErr) {
             console.error('[ZMODEM] Failed to save downloaded file:', saveErr);
@@ -353,6 +460,7 @@ export class ZmodemHandler {
 
           setTimeout(() => {
             this.activeZSession = null;
+            this.releaseRawMode();
             this.onStateChange(null);
           }, 2500);
         });

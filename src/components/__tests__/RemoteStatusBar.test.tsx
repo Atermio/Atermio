@@ -61,10 +61,13 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
     setLanguage('en-US');
     const { container } = render(<RemoteStatusBar session={SSH_SESSION} />);
 
-    // Wait for metrics hydration
-    await waitFor(() => {
-      expect(screen.getByText('24.5%')).toBeTruthy();
-    });
+    // Wait for metrics hydration (accounts for 1000ms post-connect SSH stagger)
+    await waitFor(
+      () => {
+        expect(screen.getByText('24.5%')).toBeTruthy();
+      },
+      { timeout: 2500 }
+    );
     expect(screen.getByText('[8 Cores]')).toBeTruthy();
 
     // Open OS details popover and verify pure English labels
@@ -112,9 +115,12 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
     const { container } = render(
       <RemoteStatusBar session={SSH_SESSION} onSessionDisconnected={onDisconnected} />
     );
-    await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledTimes(1);
-    });
+    await waitFor(
+      () => {
+        expect(invokeMock).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 2500 }
+    );
     await waitFor(() => {
       expect(container.firstChild).toBeNull();
     });
@@ -156,9 +162,12 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
     setLanguage('en-US');
     const { container } = render(<RemoteStatusBar session={SSH_SESSION} />);
 
-    await waitFor(() => {
-      expect(screen.getByText('12 KB/s')).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText('12 KB/s')).toBeTruthy();
+      },
+      { timeout: 2500 }
+    );
 
     const uploadEl = container.querySelector('[data-metric="net-upload"]');
     const downloadEl = container.querySelector('[data-metric="net-download"]');
@@ -190,9 +199,12 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
     const { container, unmount } = render(<RemoteStatusBar session={SSH_SESSION} />);
 
     // Status bar stays compact: no inline IP text, displays matched speed for default primary IP (eth0)
-    await waitFor(() => {
-      expect(container.querySelector('[data-metric="net-upload"]')?.textContent).toBe('18.5 KB/s');
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelector('[data-metric="net-upload"]')?.textContent).toBe('18.5 KB/s');
+      },
+      { timeout: 2500 }
+    );
     expect(container.querySelector('[data-metric="net-download"]')?.textContent).toBe('142.0 KB/s');
     expect(container.querySelector('[data-metric="net-primary-ip"]')).toBeNull();
     expect(screen.queryByText('10.0.2.200')).toBeNull();
@@ -217,9 +229,12 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
     // Verify persisted IP selection & matched traffic survive remount
     unmount();
     const remounted = render(<RemoteStatusBar session={SSH_SESSION} />);
-    await waitFor(() => {
-      expect(remounted.container.querySelector('[data-metric="net-upload"]')?.textContent).toBe('2.4 MB/s');
-    });
+    await waitFor(
+      () => {
+        expect(remounted.container.querySelector('[data-metric="net-upload"]')?.textContent).toBe('2.4 MB/s');
+      },
+      { timeout: 2500 }
+    );
     expect(remounted.container.querySelector('[data-metric="net-download"]')?.textContent).toBe('9.8 MB/s');
   });
 });

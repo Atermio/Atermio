@@ -103,11 +103,13 @@ fn get_local_windows_commands() -> Vec<String> {
             if let Ok(entries) = std::fs::read_dir(trimmed) {
                 for entry in entries.flatten() {
                     if let Ok(name) = entry.file_name().into_string() {
-                        let lower = name.to_lowercase();
+                        let lower = name.to_ascii_lowercase();
                         for ext in &[".exe", ".cmd", ".bat", ".ps1", ".msc"] {
                             if lower.ends_with(ext) && name.len() > ext.len() {
-                                let stem = &name[..name.len() - ext.len()];
-                                cmds.push(stem.to_string());
+                                let stem_len = name.len() - ext.len();
+                                if name.is_char_boundary(stem_len) {
+                                    cmds.push(name[..stem_len].to_string());
+                                }
                                 break;
                             }
                         }
@@ -132,6 +134,33 @@ pub struct TabCompletionResult {
     pub replace_start: usize,
     pub replace_end: usize,
     pub candidates: Vec<String>,
+}
+
+/// Converts a JavaScript UTF-16 code-unit offset (e.g. `HTMLInputElement.selectionStart`)
+/// into a guaranteed valid UTF-8 byte index in `s`.
+pub fn utf16_offset_to_utf8_byte_index(s: &str, utf16_offset: usize) -> usize {
+    let mut utf16_acc = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if utf16_acc >= utf16_offset {
+            return byte_idx;
+        }
+        utf16_acc += ch.len_utf16();
+    }
+    s.len()
+}
+
+/// Converts a Rust UTF-8 byte index in `s` into a JavaScript UTF-16 code-unit offset
+/// suitable for `String.prototype.slice` and `HTMLInputElement.setSelectionRange`.
+pub fn utf8_byte_index_to_utf16_offset(s: &str, byte_idx: usize) -> usize {
+    let clamped = byte_idx.min(s.len());
+    let mut utf16_acc = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        utf16_acc += ch.len_utf16();
+    }
+    utf16_acc
 }
 
 /// Base64 encoding helper for safe argument passing across processes
@@ -358,16 +387,18 @@ struct PsCompletionOutput {
 }
 
 /// Windows: uses native PowerShell CommandCompletion engine
-/// Dynamically computes native cmdlets, parameters, files, and env variables
+/// Dynamically computes native cmdlets, parameters, files, and env variables.
+/// `cursor_utf16` is in .NET / JS UTF-16 code units; returned `replace_start`/`replace_end`
+/// are normalized to UTF-8 byte indices for consistency with `complete_input_utf8`.
 #[cfg(target_os = "windows")]
-fn get_powershell_native_completions(input: &str, cursor_pos: usize, cwd: &Path) -> Option<TabCompletionResult> {
+fn get_powershell_native_completions(input: &str, cursor_utf16: usize, cwd: &Path) -> Option<TabCompletionResult> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     let b64 = to_base64(input.as_bytes());
     let script = format!(
         "$b=[System.Convert]::FromBase64String('{}');$inp=[System.Text.Encoding]::UTF8.GetString($b);$c=[System.Management.Automation.CommandCompletion]::CompleteInput($inp, {}, [hashtable]@{{}});[PSCustomObject]@{{ ReplacementIndex=$c.ReplacementIndex; ReplacementLength=$c.ReplacementLength; Matches=@($c.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) }} | ConvertTo-Json -Compress",
-        b64, cursor_pos
+        b64, cursor_utf16
     );
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -394,8 +425,10 @@ fn get_powershell_native_completions(input: &str, cursor_pos: usize, cwd: &Path)
 
     let rep_idx = parsed.replacement_index.unwrap_or(0);
     let rep_len = parsed.replacement_length.unwrap_or(0);
-    let start = if rep_idx >= 0 { rep_idx as usize } else { 0 };
-    let end = (start + rep_len).min(input.len());
+    let start_utf16 = if rep_idx >= 0 { rep_idx as usize } else { 0 };
+    let end_utf16 = start_utf16.saturating_add(rep_len);
+    let start = utf16_offset_to_utf8_byte_index(input, start_utf16);
+    let end = utf16_offset_to_utf8_byte_index(input, end_utf16).max(start);
     let token = if start <= end && end <= input.len() {
         input[start..end].to_string()
     } else {
@@ -478,7 +511,7 @@ const LINUX_COMMON_COMMANDS: &[&str] = &[
     "su", "sudo", "visudo", "chsh", "chfn", "crontab", "at", "batch",
     "ip", "ifconfig", "netstat", "ss", "route", "ping", "ping6", "traceroute", "tracepath",
     "mtr", "nslookup", "dig", "host", "arp", "ethtool", "tcpdump", "iptables", "ip6tables",
-    "nft", "ufw", "firewall-cmd", "ssh", "scp", "sftp", "rsync", "wget", "curl", "nc", "ncat",
+    "nft", "ufw", "firewall-cmd", "ssh", "scp", "sftp", "rsync", "rz", "sz", "rc", "zc", "lrz", "lsz", "wget", "curl", "nc", "ncat",
     "netcat", "socat", "telnet", "ftp", "lsof", "fuser",
     "mount", "umount", "fdisk", "gdisk", "parted", "lsblk", "blkid", "mkfs", "fsck", "tune2fs",
     "dd", "sync", "swapon", "swapoff", "mdadm", "pvcreate", "vgcreate", "lvcreate", "lvs", "vgs", "pvs",
@@ -1520,7 +1553,20 @@ pub fn complete_input(
     cwd_opt: Option<String>,
     session_opt: Option<&crate::remote::RemoteSessionConfig>,
 ) -> TabCompletionResult {
-    let cursor = cursor_pos.min(input_line.len());
+    let cursor_utf8 = utf16_offset_to_utf8_byte_index(input_line, cursor_pos);
+    let mut result = complete_input_utf8(input_line, cursor_utf8, cursor_pos, cwd_opt, session_opt);
+    result.replace_start = utf8_byte_index_to_utf16_offset(input_line, result.replace_start);
+    result.replace_end = utf8_byte_index_to_utf16_offset(input_line, result.replace_end);
+    result
+}
+
+fn complete_input_utf8(
+    input_line: &str,
+    cursor: usize,
+    #[allow(unused_variables)] cursor_utf16: usize,
+    cwd_opt: Option<String>,
+    session_opt: Option<&crate::remote::RemoteSessionConfig>,
+) -> TabCompletionResult {
     let before_cursor = &input_line[..cursor];
 
     let remote_cwd_str = cwd_opt.clone().unwrap_or_default();
@@ -1879,7 +1925,9 @@ pub fn complete_input(
                             format!("'{}'", display_dir_prefix.replace('\'', "'\\''"))
                         };
 
-                        let probe_cmd = format!("ls -1 -a -p {} 2>/dev/null", resolved_shell_dir);
+                        // Pipe through `cat` and invoke `command ls` to bypass user aliases, ANSI colors,
+                        // and GNU `ls` TTY shell-quoting / `?` masking on UTF-8 CJK filenames.
+                        let probe_cmd = format!("command ls -1 -a -p {} 2>/dev/null | cat", resolved_shell_dir);
                         if let Ok(stdout) =
                             crate::remote::run_ssh_quick_probe(sess, &probe_cmd, Some(&remote_cwd_str))
                         {
@@ -1955,10 +2003,11 @@ pub fn complete_input(
                             };
                         }
 
-                        // 1.4 Universal fallback for unlisted CLI tools: if completing the 1st argument with a non-path prefix
+                        // 1.4 Universal fallback for unlisted CLI tools: if completing the 1st argument with an ASCII non-path prefix
                         // and no file matched in $PWD, dynamically parse subcommands from `<base_cmd> --help` (cached 600s)!
                         if prior_sub_words.is_empty()
                             && !clean_token.is_empty()
+                            && clean_token.is_ascii()
                             && !clean_token.contains('/')
                             && !clean_token.starts_with('.')
                         {
@@ -2142,7 +2191,7 @@ pub fn complete_input(
                 replace_end: cursor,
                 candidates: path_matches,
             };
-        } else if let Some(res) = get_powershell_native_completions(input_line, cursor, &cwd) {
+        } else if let Some(res) = get_powershell_native_completions(input_line, cursor_utf16, &cwd) {
             if !res.candidates.is_empty() {
                 return res;
             }
@@ -2319,5 +2368,88 @@ mod tests {
 
         let (git_wt, _) = get_cli_subcommand_completions("git", &["worktree"], "pr", None).unwrap();
         assert_eq!(git_wt, vec!["prune".to_string()]);
+    }
+
+    #[test]
+    fn test_utf16_utf8_cursor_conversion_and_cjk_tab_completion() {
+        use super::{
+            complete_input, get_common_prefix, utf16_offset_to_utf8_byte_index,
+            utf8_byte_index_to_utf16_offset,
+        };
+
+        // "sz 思" is 4 UTF-16 code units, 6 UTF-8 bytes ('思' spans bytes 3..6)
+        assert_eq!(utf16_offset_to_utf8_byte_index("sz 思", 3), 3);
+        assert_eq!(utf16_offset_to_utf8_byte_index("sz 思", 4), 6);
+        assert_eq!(utf16_offset_to_utf8_byte_index("sz 思", 99), 6);
+        assert_eq!(utf8_byte_index_to_utf16_offset("sz 思", 3), 3);
+        assert_eq!(utf8_byte_index_to_utf16_offset("sz 思", 6), 4);
+
+        // Surrogate pair emoji: "echo 🔥a" -> "echo " (5) + '🔥' (2 UTF-16 / 4 UTF-8) + 'a' (1)
+        assert_eq!(utf16_offset_to_utf8_byte_index("echo 🔥a", 7), 9);
+        assert_eq!(utf8_byte_index_to_utf16_offset("echo 🔥a", 9), 7);
+
+        // Common prefix with CJK filenames sharing leading UTF-8 bytes must stay char-safe
+        assert_eq!(
+            get_common_prefix(&[
+                "思科服务器维修报告.pdf".to_string(),
+                "思科交换机日志.txt".to_string(),
+            ]),
+            "思科"
+        );
+        assert_eq!(
+            get_common_prefix(&["思科.pdf".to_string(), "思念.pdf".to_string()]),
+            "思"
+        );
+
+        // Real filesystem CJK filename completion with JS UTF-16 cursor positions
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "atermio_cjk_tab_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("思科服务器维修报告.pdf"), b"pdf").unwrap();
+        std::fs::write(tmp_dir.join("思科交换机日志.txt"), b"log").unwrap();
+        std::fs::write(tmp_dir.join("test.txt"), b"txt").unwrap();
+        let cwd = Some(tmp_dir.to_string_lossy().to_string());
+
+        // 1. Single CJK char prefix at end of line: "sz 思" (JS cursorPos = 4)
+        let res1 = complete_input("sz 思", 4, cwd.clone(), None);
+        assert_eq!(res1.token, "思");
+        assert_eq!(res1.replace_start, 3);
+        assert_eq!(res1.replace_end, 4);
+        assert_eq!(
+            res1.candidates,
+            vec![
+                "思科交换机日志.txt".to_string(),
+                "思科服务器维修报告.pdf".to_string(),
+            ]
+        );
+
+        // 2. Unique CJK match: "sz 思科服" (JS cursorPos = 6)
+        let res2 = complete_input("sz 思科服", 6, cwd.clone(), None);
+        assert_eq!(res2.token, "思科服");
+        assert_eq!(res2.replace_start, 3);
+        assert_eq!(res2.replace_end, 6);
+        assert_eq!(res2.candidates, vec!["思科服务器维修报告.pdf".to_string()]);
+
+        // 3. Prior CJK argument before current token: "cp 报告.pdf 思" (JS cursorPos = 11)
+        // UTF-8 byte offsets would be 14..17, which must be returned as JS UTF-16 10..11
+        let res3 = complete_input("cp 报告.pdf 思", 11, cwd.clone(), None);
+        assert_eq!(res3.token, "思");
+        assert_eq!(res3.replace_start, 10);
+        assert_eq!(res3.replace_end, 11);
+        assert_eq!(res3.candidates.len(), 2);
+
+        // 4. Cursor in middle of line after CJK token: "sz 思 test.txt" (JS cursorPos = 4)
+        let res4 = complete_input("sz 思 test.txt", 4, cwd, None);
+        assert_eq!(res4.token, "思");
+        assert_eq!(res4.replace_start, 3);
+        assert_eq!(res4.replace_end, 4);
+        assert_eq!(res4.candidates.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -35,6 +35,7 @@ interface TerminalViewProps {
   onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
   isSplitMode?: boolean;
   onCloseSplit?: () => void;
+  onRestoreSingle?: () => void;
   onCloseSession?: () => void;
   isFileManagerOpen?: boolean;
   showLocalFiles?: boolean;
@@ -62,6 +63,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   onSplitScreen,
   isSplitMode,
   onCloseSplit,
+  onRestoreSingle,
   onCloseSession,
   isFileManagerOpen = false,
   showLocalFiles = false,
@@ -246,6 +248,21 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   handleModeChangeRef.current = handleModeChange;
   const activeModeRef = useRef(activeMode);
   activeModeRef.current = activeMode;
+
+  // Sync live workbench mode when the user edits an already-open session's `defaultMode`
+  // (e.g. changing a local or SSH session's Default Terminal Mode in the Edit Session modal)
+  // without interfering with manual in-tab toolbar switches.
+  const prevDefaultModeRef = useRef<{ id: string; mode: Session['defaultMode'] }>({
+    id: session.id,
+    mode: session.defaultMode,
+  });
+  useEffect(() => {
+    const prev = prevDefaultModeRef.current;
+    prevDefaultModeRef.current = { id: session.id, mode: session.defaultMode };
+    if (prev.id === session.id && session.defaultMode && session.defaultMode !== prev.mode) {
+      void handleModeChangeRef.current(session.defaultMode);
+    }
+  }, [session.id, session.defaultMode]);
   useEffect(() => {
     if (!isActive || isGraphicalSession || isSftpOnlySession) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -532,6 +549,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   onSplitScreen={onSplitScreen}
                   isSplitMode={isSplitMode}
                   onCloseSplit={onCloseSplit}
+                  onRestoreSingle={onRestoreSingle}
                 />
               </Suspense>
             </div>
@@ -556,6 +574,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                 onSplitScreen={onSplitScreen}
                 isSplitMode={isSplitMode}
                 onCloseSplit={onCloseSplit}
+                onRestoreSingle={onRestoreSingle}
                 onCloseSession={onCloseSession}
                 onCwdChange={handleStreamCwdChange}
               />
