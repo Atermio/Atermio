@@ -68,7 +68,7 @@ function createFixtureRepo(initialVersion: string) {
     'utf8'
   );
   fs.writeFileSync(
-    path.join(dir, 'src-tauri', 'linux', 'Atermio.appdata.xml'),
+    path.join(dir, 'src-tauri', 'linux', 'com.atermio.app.appdata.xml'),
     `<?xml version="1.0" encoding="UTF-8"?>\n<component type="desktop-application">\n  <releases>\n    <release version="${initialVersion}" date="2026-12-29" />\n  </releases>\n</component>\n`,
     'utf8'
   );

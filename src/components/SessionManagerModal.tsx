@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Z_LAYER } from '../utils/zIndex';
 import { formatLocalizedSessionName } from '../utils/localShell';
+import { scoreSessionSearch } from '../utils/sessionSearch';
 import {
   AppWindow,
   Check,
@@ -399,6 +400,7 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
         ? getDescendantGroupIds(selectedScope)
         : null;
 
+    const scoreById = new Map<string, number>();
     const list = savedSessions.filter((s) => {
       if (selectedScope === 'connected' && !findMatchingActive(s)) {
         return false;
@@ -411,39 +413,50 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
         return false;
       }
       if (q) {
-        const groupPath = getGroupFullPath(s.groupId || 'default', groups).toLowerCase();
-        const hay = [
-          s.name,
-          s.host,
-          s.user,
-          s.port ? String(s.port) : '',
-          s.serialPort,
-          s.jumpHost,
-          s.type,
-          groupPath,
-          ...(s.tags || []),
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
+        const groupPath = getGroupFullPath(s.groupId || 'default', groups);
+        const score = scoreSessionSearch(
+          {
+            name: s.name,
+            host: s.host,
+            user: s.user,
+            port: s.port,
+            serialPort: s.serialPort,
+            jumpHost: s.jumpHost,
+            type: s.type,
+            groupPath,
+            tags: s.tags,
+          },
+          q
+        );
+        if (score <= 0) return false;
+        scoreById.set(s.id, score);
       }
       return true;
     });
 
     const sorted = [...list];
     sorted.sort((a, b) => {
+      if (q) {
+        const diff = (scoreById.get(b.id) || 0) - (scoreById.get(a.id) || 0);
+        if (diff !== 0) return diff;
+      }
       if (sortBy === 'type') {
         const tc = a.type.localeCompare(b.type);
         if (tc !== 0) return tc;
       } else if (sortBy === 'host') {
-        const hc = getSessionEndpoint(a).localeCompare(getSessionEndpoint(b));
+        const hc = getSessionEndpoint(a).localeCompare(getSessionEndpoint(b), undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
         if (hc !== 0) return hc;
       } else if (sortBy === 'recent') {
         const rc = (b.savedAt || 0) - (a.savedAt || 0);
         if (rc !== 0) return rc;
       }
-      return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
+      return (a.name || '').localeCompare(b.name || '', undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      });
     });
     return sorted;
     // eslint-disable-next-line react-hooks/exhaustive-deps

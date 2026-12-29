@@ -12,6 +12,7 @@ export const Z_INDEX = {
   contextMenu: 70,
   toast: 80,
   criticalModal: 90,
+  tooltip: 95,
 } as const;
 
 /**
@@ -25,4 +26,5 @@ export const Z_LAYER = {
   MODAL: 'z-50',
   POPOVER: 'z-[70]',
   TOAST: 'z-[90]',
+  TOOLTIP: 'z-[95]',
 } as const;

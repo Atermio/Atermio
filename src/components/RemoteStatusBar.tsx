@@ -718,6 +718,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
         {/* 5. Real-time network upload & download (hover to inspect/switch IP & interface traffic) */}
         <div
           data-trigger="net"
+          data-no-custom-tooltip="true"
           className="flex items-center gap-1.5 flex-shrink-0 tabular-nums cursor-pointer group py-0.5"
           onMouseEnter={openNetPopup}
           onMouseLeave={closeNetPopupDelayed}

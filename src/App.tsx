@@ -9,10 +9,12 @@ import { TerminalView } from './components/TerminalView';
 import { UnifiedCommandBar } from './components/UnifiedCommandBar';
 import { PinnedSnippetsBar } from './components/PinnedSnippetsBar';
 import { AppGlobalOverlays } from './components/AppGlobalOverlays';
+import { GlobalTooltipProvider } from './components/GlobalTooltipProvider';
 import type { PaneContextSnapshot } from './components/AiCopilotDrawer';
 import { ignoreNonFatal, reportNonFatalError } from './utils/errorHandling';
 import { Z_LAYER } from './utils/zIndex';
 import { buildJumpHostAuthPayload, buildSshProxyPayload } from './utils/sshProxy';
+import { compareSessionNaturalTieBreak, scoreSessionSearch } from './utils/sessionSearch';
 import {
   lockBrowserKeyboardShortcuts,
   unlockBrowserKeyboardShortcuts,
@@ -3444,14 +3446,31 @@ export function App() {
                   )}
 
                   <div className="max-h-[340px] overflow-y-auto p-1.5 space-y-0.5 custom-scrollbar">
-                    {activeSessions
-                      .filter((s) => {
-                        const q = tabListFilter.trim().toLowerCase();
-                        if (!q) return true;
-                        const label = getSessionDisplayName(s.name, s.type).toLowerCase();
-                        const target = `${s.user || ''}@${s.host || ''}:${s.port || ''}`.toLowerCase();
-                        return label.includes(q) || target.includes(q) || s.type.toLowerCase().includes(q);
-                      })
+                    {(() => {
+                      const q = tabListFilter.trim();
+                      if (!q) return activeSessions;
+                      return activeSessions
+                        .map((s) => ({
+                          s,
+                          score: scoreSessionSearch(
+                            {
+                              name: getSessionDisplayName(s.name, s.type),
+                              host: s.host,
+                              user: s.user,
+                              port: s.port,
+                              serialPort: s.serialPort,
+                              type: s.type,
+                            },
+                            q
+                          ),
+                        }))
+                        .filter((item) => item.score > 0)
+                        .sort(
+                          (a, b) =>
+                            b.score - a.score || compareSessionNaturalTieBreak(a.s, b.s)
+                        )
+                        .map((item) => item.s);
+                    })()
                       .map((sess) => {
                         const isCur = sess.id === activeSessionId;
                         const isSplitPane = isSplitMode && visibleSessionIds.includes(sess.id);
@@ -3882,7 +3901,8 @@ export function App() {
         {/* Right-side Collapsible AI Ops Copilot Drawer (mounted on first open and kept alive for chat continuity) */}
         {(isCopilotOpen || hasOpenedCopilot) && (
           <ErrorBoundary scope="pane" scopeLabel="AI Copilot" onRecover={() => setIsCopilotOpen(false)}>
-          <Suspense fallback={null}>
+          <GlobalTooltipProvider />
+      <Suspense fallback={null}>
             <AiCopilotDrawer
               isOpen={isCopilotOpen}
               onClose={() => setIsCopilotOpen(false)}
@@ -3925,6 +3945,7 @@ export function App() {
         )}
       </div>
 
+      <GlobalTooltipProvider />
       <Suspense fallback={null}>
       {/* Modal: Fullscreen Session Manager (layered below NewSession / Import / CloudSync / Logs) */}
       {isSessionManagerFullscreen && (
@@ -4377,6 +4398,7 @@ export function App() {
           setMcpInboundApprovals((prev) => prev.filter((item) => item.request_id !== requestId))
         }
       />
+      <GlobalTooltipProvider />
       <Suspense fallback={null}>
       {/* Built-in NetOps & DevOps Toolbox Modal */}
       {isToolboxOpen && (

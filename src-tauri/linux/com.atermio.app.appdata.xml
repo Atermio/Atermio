@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>Atermio.desktop</id>
+  <id>com.atermio.app</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0</project_license>
   <name>Atermio</name>
@@ -36,15 +36,15 @@
   <screenshots>
     <screenshot type="default">
       <caption>Atermio dark operations workspace with AI-assisted terminal</caption>
-      <image>https://atermio.com/media/en/theme-dark.png</image>
+      <image type="source">https://atermio.com/media/en/theme-dark.png</image>
     </screenshot>
     <screenshot>
       <caption>Atermio light theme with clean engineering contrast</caption>
-      <image>https://atermio.com/media/en/theme-light.png</image>
+      <image type="source">https://atermio.com/media/en/theme-light.png</image>
     </screenshot>
     <screenshot>
       <caption>Interactive smart tables for structured system outputs</caption>
-      <image>https://atermio.com/media/en/smart-table.png</image>
+      <image type="source">https://atermio.com/media/en/smart-table.png</image>
     </screenshot>
   </screenshots>
 

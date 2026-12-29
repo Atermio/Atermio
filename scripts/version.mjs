@@ -258,7 +258,7 @@ function getTargetSpecs(repoRoot) {
     replaykitCargoToml: path.join(repoRoot, 'replaykit', 'Cargo.toml'),
     tauriCargoLock: path.join(repoRoot, 'src-tauri', 'Cargo.lock'),
     replaykitCargoLock: path.join(repoRoot, 'replaykit', 'Cargo.lock'),
-    linuxAppData: path.join(repoRoot, 'src-tauri', 'linux', 'Atermio.appdata.xml'),
+    linuxAppData: path.join(repoRoot, 'src-tauri', 'linux', 'com.atermio.app.appdata.xml'),
   };
 }
 
@@ -293,7 +293,7 @@ export function checkVersions(repoRoot = DEFAULT_ROOT, expectedTag = null) {
   const appDataVer = readAppDataReleaseVersion(targets.linuxAppData);
   if (appDataVer !== null) {
     records.push({
-      label: 'src-tauri/linux/Atermio.appdata.xml',
+      label: 'src-tauri/linux/com.atermio.app.appdata.xml',
       actual: appDataVer,
     });
   }
@@ -341,7 +341,7 @@ export function syncVersions(repoRoot = DEFAULT_ROOT, targetVersionArg = null, o
     updatedFiles.push('replaykit/Cargo.lock');
   }
   if (writeAppDataReleaseVersion(targets.linuxAppData, nextVersion, dryRun)) {
-    updatedFiles.push('src-tauri/linux/Atermio.appdata.xml');
+    updatedFiles.push('src-tauri/linux/com.atermio.app.appdata.xml');
   }
 
   if (!dryRun) {
