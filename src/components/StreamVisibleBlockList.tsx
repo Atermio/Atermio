@@ -13,6 +13,9 @@ import type { StreamSearchHighlight } from '../hooks/useStreamBlockSearch';
 import { stripTrailingDuplicatePromptLine } from '../utils/streamHelpers';
 import { isCommandNotFoundOutput } from '../utils/streamExecutionHelpers';
 import { useI18n } from '../utils/i18n';
+import { useTheme } from '../utils/theme';
+import { usePromptStyle } from '../utils/promptStyle';
+import { TerminalPromptBadge } from './TerminalPromptBadge';
 import { AiApprovalBlock } from './AiApprovalBlock';
 import { AiReviewBlock } from './AiReviewBlock';
 import { RunningCommandBadge } from './RunningCommandBadge';
@@ -131,6 +134,8 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
   searchHighlight = null,
 }) => {
   const { t } = useI18n();
+  const { theme } = useTheme();
+  const { promptStyle } = usePromptStyle();
   const { lastReviewIndex, lastApprovalIndex, lastPromptIndex } = lastBlockIndices;
   const searchPromptRegex = React.useMemo(() => {
     if (!searchHighlight?.query) return null;
@@ -224,7 +229,6 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
           }
 
           const prefixText = (block.data.promptPrefix || getFormattedPrompt()).trim();
-          const displayPrefix = prefixText ? `${prefixText} ` : '';
           const hasBlockMatch = Boolean(searchHighlight?.blockMatchCounts[block.id]);
           const isActiveSearchBlock = searchHighlight?.activeBlockId === block.id;
           const basePromptNode = block.data.isAiIntent
@@ -250,13 +254,24 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
               key={block.id}
               data-search-block-id={block.id}
               ref={bindHeightRef}
-              className={`relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-4 whitespace-pre-wrap break-all ${
+              className={`relative pt-0.5 pb-0.5 font-mono text-xs select-text leading-5 whitespace-pre-wrap break-all ${
                 block.data.replStatement ? 'ml-3 pl-3 border-l-2 border-indigo-500/35' : ''
               } ${
                 isActiveSearchBlock ? 'ring-1 ring-amber-400/50 bg-amber-500/[0.05] rounded-md px-1 -mx-1' : ''
               }`}
             >
-              <span className="text-emerald-400 font-semibold">{displayPrefix}</span>
+              {prefixText && (
+                <TerminalPromptBadge
+                  promptText={prefixText}
+                  styleMode={promptStyle}
+                  themeId={theme.id}
+                  isSwitch={isSwitch}
+                  isRemote={session.type === 'ssh'}
+                  isRepl={Boolean(block.data.replStatement)}
+                  isHistory
+                  trailingSpace
+                />
+              )}
               <span className="text-slate-100 font-medium">{promptNode}</span>
               {block.data.replOrigin && block.data.replOrigin !== 'user' && (
                 <span className="ml-2 inline-flex items-center gap-1 px-1.5 py-0 rounded border border-indigo-500/40 bg-indigo-950/50 text-indigo-300 text-[10px] font-sans align-middle select-none">

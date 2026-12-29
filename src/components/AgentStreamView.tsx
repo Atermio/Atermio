@@ -74,6 +74,10 @@ import { StreamCompletionPopovers } from './StreamCompletionPopovers';
 import { StreamStatusFooter } from './StreamStatusFooter';
 import { StreamPreInputBanners } from './StreamPromptHelperBanners';
 import { StreamCommandInputBar } from './StreamCommandInputBar';
+import {
+  getNormalizedPromptSelectionText,
+  normalizePromptCopyEvent,
+} from './TerminalPromptBadge';
 import { StreamCanvasOverlay } from './StreamCanvasOverlay';
 import { StreamVisibleBlockList } from './StreamVisibleBlockList';
 import { setDetectedLocalShellLabel } from '../utils/localShell';
@@ -6444,6 +6448,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   const renderCommandLineInput = () => (
     <StreamCommandInputBar
       session={session}
+      isSwitch={isSwitch}
       isLightTheme={theme.isLight}
       localGitStatus={localGitStatus}
       input={input}
@@ -6667,7 +6672,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           activeInteractiveSession || unifiedAltScreen.active ? 'hidden' : ''
         }`}
       >
-        <div ref={scrollContentRef} className="space-y-1.5 min-w-0">
+        <div
+          ref={scrollContentRef}
+          onCopy={normalizePromptCopyEvent}
+          className="space-y-1.5 min-w-0"
+        >
         <StreamVisibleBlockList
           blocks={blocks}
           scrollContainerRef={scrollContainerRef}
@@ -6940,7 +6949,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           onCollapseAllOutputs={handleCollapseAllOutputs}
           onExpandAllOutputs={handleExpandAllOutputs}
           onCopy={() => {
-            const sel = window.getSelection()?.toString() || '';
+            const selection = window.getSelection();
+            const sel =
+              getNormalizedPromptSelectionText(selection) ?? (selection?.toString() || '');
             if (sel) {
               navigator.clipboard.writeText(sel);
             }

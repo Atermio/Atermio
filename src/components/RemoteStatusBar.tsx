@@ -87,7 +87,7 @@ function readPreferredPrimaryIp(prefKey: string): string | null {
 function writePreferredPrimaryIp(prefKey: string, ip: string): void {
   try {
     if (typeof localStorage === 'undefined') return;
-    let map: Record<string, string> = {};
+    const map: Record<string, string> = {};
     const raw = localStorage.getItem(PRIMARY_IP_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -368,16 +368,18 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     onDisconnectedRef.current = onSessionDisconnected;
   }, [session, runtimeUser, runtimePassword, onUpdateSessionStatus, onHostnameDetected, onSessionDisconnected]);
 
+  const sessionIpPrefKey = getSessionIpPrefKey(session);
+
   // Reset metrics, sparkline history, and preferred primary IP on session switch
   useEffect(() => {
     setMetrics(null);
     setCpuHistory([]);
     setFetchError(null);
     setShowNetTooltip(false);
-    setPreferredIp(readPreferredPrimaryIp(getSessionIpPrefKey(session)));
+    setPreferredIp(readPreferredPrimaryIp(sessionIpPrefKey));
     hadConnectedOnceRef.current = false;
     setMetricsDisabledFor2fa(Boolean(session.totpEntryId));
-  }, [session.id, session.savedId, session.host, session.type, session.connectNonce, session.totpEntryId]);
+  }, [session.id, sessionIpPrefKey, session.connectNonce, session.totpEntryId]);
 
   const fetchMetrics = useCallback(async () => {
     const curSession = sessionRef.current;

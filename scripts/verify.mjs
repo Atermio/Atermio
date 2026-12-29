@@ -31,6 +31,7 @@ const strictRustEnv = {
 };
 
 const steps = [
+  { name: 'GATE-00: Version Consistency Check', cmd: process.execPath, argv: ['scripts/version.mjs', '--check'] },
   { name: 'GATE-06: ESLint', cmd: npmCmd, argv: ['run', 'lint'] },
   { name: 'GATE-01: TypeScript + Vite Build', cmd: npmCmd, argv: ['run', 'build'] },
   { name: 'GATE-02: Vitest + RTL Suites', cmd: npmCmd, argv: ['test'] },

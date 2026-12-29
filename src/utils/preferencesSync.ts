@@ -3,6 +3,12 @@ import { AiProviderProfile, getSavedProviderProfiles, saveAllProviderProfiles } 
 import { decryptSecret, encryptSecret } from './sessionStorage';
 import { setLanguage, type LanguagePreference } from './i18n';
 import { normalizeThemeId, setTheme, type ThemePreference } from './theme';
+import {
+  PROMPT_STYLE_STORAGE_KEY,
+  normalizePromptStyle,
+  setPromptStyle,
+  type PromptStyle,
+} from './promptStyle';
 import { STRUCTURED_CARD_PREFS_EVENT, STRUCTURED_CARD_PREFS_KEY } from './structuredOutput';
 import { TERMINAL_PREFS_UPDATED_EVENT } from './terminalProgressBar';
 import { UI_TIMINGS } from './timings';
@@ -23,6 +29,7 @@ export const AI_CONFIG_UPDATED_EVENT = 'atermio_ai_config_updated';
 export interface PortablePreferences {
   version: number;
   themeId?: string;
+  promptStyle?: PromptStyle;
   language?: string;
   sshHostKeyPolicy?: SshHostKeyPolicy;
   rightClickAction?: 'smart' | 'paste' | 'menu';
@@ -182,6 +189,9 @@ export function collectPortablePreferences(): PortablePreferences {
         ? 'system'
         : normalizeThemeId(rawTheme)
       : undefined,
+    promptStyle: readRawString(PROMPT_STYLE_STORAGE_KEY)
+      ? normalizePromptStyle(readRawString(PROMPT_STYLE_STORAGE_KEY))
+      : undefined,
     language: readRawString('atermio_language'),
     sshHostKeyPolicy: getSshHostKeyPolicy(),
     rightClickAction,
@@ -323,6 +333,9 @@ export function applyPortablePreferences(
         ? 'system'
         : normalizeThemeId(prefs.themeId);
     setTheme(targetTheme);
+  }
+  if (prefs.promptStyle === 'ribbon' || prefs.promptStyle === 'pills' || prefs.promptStyle === 'classic') {
+    setPromptStyle(prefs.promptStyle);
   }
   if (prefs.language === 'zh-CN' || prefs.language === 'en-US' || prefs.language === 'system') {
     setLanguage(prefs.language as LanguagePreference);

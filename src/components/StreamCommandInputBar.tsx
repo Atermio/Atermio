@@ -5,11 +5,13 @@ import type { Session } from '../types';
 import type { GhostCandidate, InlineTypoHint } from '../utils/commandCorrector';
 import {
   formatGitProviderLabel,
-  splitPromptSigil,
   type LocalGitStatus,
 } from '../utils/streamPromptFormatter';
 import { replDialectLabel } from '../utils/unifiedPty';
 import { useI18n } from '../utils/i18n';
+import { useTheme } from '../utils/theme';
+import { usePromptStyle } from '../utils/promptStyle';
+import { TerminalPromptBadge } from './TerminalPromptBadge';
 import { StreamPromptHelperBanners } from './StreamPromptHelperBanners';
 import { ignoreNonFatal } from '../utils/errorHandling';
 import { extractClipboardFiles } from '../utils/aiAttachmentLoader';
@@ -30,6 +32,7 @@ interface InteractivePromptInfo {
 
 interface StreamCommandInputBarProps {
   session: Session;
+  isSwitch?: boolean;
   isLightTheme?: boolean;
   localGitStatus?: LocalGitStatus | null;
   input: string;
@@ -86,6 +89,7 @@ interface StreamCommandInputBarProps {
  */
 export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
   session,
+  isSwitch = false,
   isLightTheme,
   localGitStatus,
   input,
@@ -135,6 +139,8 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
   onCycleIntentRoute,
 }) => {
   const { t } = useI18n();
+  const { theme } = useTheme();
+  const { promptStyle } = usePromptStyle();
 
   const isPasswordMode =
     loginPromptStage === 'need_password' ||
@@ -230,10 +236,40 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
     return parts.join(' | ');
   }, [localGitStatus, t]);
 
-  const splitPrompt = React.useMemo(
-    () => (showInlineGitPrompt ? splitPromptSigil(promptLabel) : { body: promptLabel, sigil: '' }),
-    [showInlineGitPrompt, promptLabel]
+  const isPlainInteractivePrompt = Boolean(
+    isSubshellPasswordPrompt ||
+      subshellConfirmPrompt ||
+      isUnifiedStdinPassthrough ||
+      interactivePromptInfo ||
+      isPasswordMode ||
+      loginPromptStage !== 'idle' ||
+      (isRemoteNotConnected && !isLoginPrompt)
   );
+
+  const effectivePromptText = isSubshellPasswordPrompt
+    ? subshellPasswordPromptLabel || t('interactive_pwd_prompt')
+    : subshellConfirmPrompt
+    ? subshellConfirmPrompt
+    : isUnifiedStdinPassthrough
+    ? '›'
+    : interactivePromptInfo
+    ? interactivePromptInfo.prompt
+      ? interactivePromptInfo.prompt.trim()
+      : interactivePromptInfo.type === 'confirm'
+      ? '[Y/N] >'
+      : interactivePromptInfo.type === 'password'
+      ? t('interactive_pwd_prompt')
+      : interactivePromptInfo.type === 'username'
+      ? t('interactive_user_prompt')
+      : '>'
+    : promptLabel;
+
+  const promptToneOverride: 'default' | 'muted' | 'cyan' =
+    isRemoteNotConnected && !isLoginPrompt
+      ? 'muted'
+      : isUnifiedStdinPassthrough
+      ? 'cyan'
+      : 'default';
 
   return (
     <div
@@ -242,7 +278,9 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
       }`}
       onClick={(e) => {
         e.stopPropagation();
-        if (!isInputDisabled) {
+        const selectionText =
+          typeof window !== 'undefined' ? window.getSelection()?.toString() || '' : '';
+        if (!selectionText && !isInputDisabled) {
           inputRef.current?.focus({ preventScroll: true });
           onFocusInput();
         }
@@ -305,82 +343,19 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
       )}
 
       <div className="flex flex-wrap items-start gap-x-1.5 gap-y-0.5 min-w-0">
-        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 max-w-full min-h-5 leading-5 font-mono text-xs select-none">
-          <span
-            className={`${
-              isRemoteNotConnected && !isLoginPrompt
-                ? 'text-slate-400'
-                : isUnifiedStdinPassthrough
-                ? 'text-cyan-400'
-                : 'text-emerald-400'
-            } font-semibold whitespace-pre-wrap break-words`}
-          >
-            {isSubshellPasswordPrompt
-              ? subshellPasswordPromptLabel || t('interactive_pwd_prompt')
-              : subshellConfirmPrompt
-              ? subshellConfirmPrompt
-              : isUnifiedStdinPassthrough
-              ? '› '
-              : interactivePromptInfo
-              ? interactivePromptInfo.prompt
-                ? `${interactivePromptInfo.prompt.trim()} `
-                : interactivePromptInfo.type === 'confirm'
-                ? '[Y/N] > '
-                : interactivePromptInfo.type === 'password'
-                ? t('interactive_pwd_prompt')
-                : interactivePromptInfo.type === 'username'
-                ? t('interactive_user_prompt')
-                : '> '
-              : showInlineGitPrompt
-              ? splitPrompt.body
-              : promptLabel}
-          </span>
-          {showInlineGitPrompt && localGitStatus && (
-            <>
-              <span
-                title={gitTooltip}
-                className="inline-flex items-baseline font-mono text-xs leading-none"
-              >
-                <span className={isLightTheme ? 'text-slate-400' : 'text-slate-500'}>(</span>
-                <span
-                  className={`font-semibold ${
-                    isLightTheme ? 'text-blue-600' : 'text-sky-400'
-                  }`}
-                >
-                  {localGitStatus.branch}
-                </span>
-                {localGitStatus.dirty && (
-                  <span
-                    className={`font-bold ${
-                      isLightTheme ? 'text-amber-600' : 'text-amber-400'
-                    }`}
-                  >
-                    *
-                  </span>
-                )}
-                {localGitStatus.ahead > 0 && (
-                  <span
-                    className={`ml-1 ${
-                      isLightTheme ? 'text-emerald-700' : 'text-emerald-400'
-                    }`}
-                  >
-                    ↑{localGitStatus.ahead}
-                  </span>
-                )}
-                {localGitStatus.behind > 0 && (
-                  <span
-                    className={`ml-1 ${isLightTheme ? 'text-rose-600' : 'text-rose-400'}`}
-                  >
-                    ↓{localGitStatus.behind}
-                  </span>
-                )}
-                <span className={isLightTheme ? 'text-slate-400' : 'text-slate-500'}>)</span>
-              </span>
-              {splitPrompt.sigil && (
-                <span className="text-emerald-400 font-semibold">{splitPrompt.sigil}</span>
-              )}
-            </>
-          )}
+        <div className="inline-block max-w-full min-h-5 leading-5 font-mono text-xs select-text">
+          <TerminalPromptBadge
+            promptText={effectivePromptText}
+            styleMode={promptStyle}
+            themeId={theme.id}
+            gitStatus={showInlineGitPrompt ? localGitStatus : null}
+            gitTooltip={gitTooltip}
+            isSwitch={isSwitch}
+            isRemote={session.type === 'ssh'}
+            isRepl={Boolean(replSession)}
+            isPlainInteractive={isPlainInteractivePrompt}
+            toneOverride={promptToneOverride}
+          />
           {isPasswordMode && (
             <span className="w-1.5 h-3.5 bg-emerald-400 inline-block animate-pulse ml-0.5 flex-shrink-0" />
           )}

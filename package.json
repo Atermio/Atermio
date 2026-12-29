@@ -1,7 +1,7 @@
 {
   "name": "atermio",
   "private": true,
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Atermio — AI-Native Cross-Platform Terminal & Ops Workspace",
   "license": "Apache-2.0",
   "author": "Atermio <atermio@outlook.com>",
@@ -19,6 +19,9 @@
     "test:shells": "node tests/shell-matrix/verify-shells.mjs",
     "verify": "node scripts/verify.mjs",
     "verify:release": "node scripts/verify.mjs --release",
+    "version:check": "node scripts/version.mjs --check",
+    "version:sync": "node scripts/version.mjs --sync",
+    "version:bump": "node scripts/version.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },
