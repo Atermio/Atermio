@@ -35,8 +35,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-version:
+    name: Verify Version Consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Verify all version manifests match package.json (and tag on release)
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            node scripts/version.mjs --check --tag "${{ github.ref_name }}"
+          else
+            node scripts/version.mjs --check
+          fi
+
   build-linux:
     name: Build Linux (x86_64)
+    needs: [verify-version]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.build_linux == true
     runs-on: ubuntu-22.04
     steps:
@@ -149,6 +165,7 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS (Apple Silicon arm64)
+    needs: [verify-version]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.build_macos_arm64 == true
     runs-on: macos-26-intel
     timeout-minutes: 45
@@ -200,6 +217,7 @@ jobs:
 
   build-macos-x64:
     name: Build macOS (Intel x86_64)
+    needs: [verify-version]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.build_macos_x64 == true
     runs-on: macos-26-intel
     timeout-minutes: 45
@@ -251,6 +269,7 @@ jobs:
 
   build-windows:
     name: Build Windows (x86_64)
+    needs: [verify-version]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.build_windows == true
     runs-on: windows-latest
     steps:
@@ -289,7 +308,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Include *.exe,*.msi | Copy-Item -Destination release-artifacts/
-          $ver = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $ver = (Get-Content -Raw package.json | ConvertFrom-Json).version
           if (Test-Path src-tauri/target/release/atermio.exe) {
             Copy-Item src-tauri/target/release/atermio.exe "release-artifacts/Atermio_${ver}_x64_portable.exe"
           }
@@ -304,6 +323,7 @@ jobs:
 
   build-windows-x86:
     name: Build Windows (x86 32-bit)
+    needs: [verify-version]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.build_windows_x86 == true
     runs-on: windows-latest
     steps:
@@ -344,7 +364,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           Get-ChildItem -Path src-tauri/target/i686-pc-windows-msvc/release/bundle -Recurse -Include *.exe,*.msi | Copy-Item -Destination release-artifacts/
-          $ver = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $ver = (Get-Content -Raw package.json | ConvertFrom-Json).version
           if (Test-Path src-tauri/target/i686-pc-windows-msvc/release/atermio.exe) {
             Copy-Item src-tauri/target/i686-pc-windows-msvc/release/atermio.exe "release-artifacts/Atermio_${ver}_x86_portable.exe"
           }
@@ -359,8 +379,8 @@ jobs:
 
   publish-draft-release:
     name: Publish Draft GitHub Release (Tag only)
-    needs: [build-linux, build-macos-arm64, build-macos-x64, build-windows, build-windows-x86]
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [verify-version, build-linux, build-macos-arm64, build-macos-x64, build-windows, build-windows-x86]
+    if: ${{ always() && needs.verify-version.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all built artifacts
