@@ -16,7 +16,9 @@ import { Z_LAYER } from './utils/zIndex';
 import { buildJumpHostAuthPayload, buildSshProxyPayload } from './utils/sshProxy';
 import { compareSessionNaturalTieBreak, scoreSessionSearch } from './utils/sessionSearch';
 import {
+  matchMcpCloseSessionTarget,
   matchMcpOpenSessionTarget,
+  type McpCloseSessionRequestPayload,
   type McpOpenSessionRequestPayload,
 } from './utils/mcpSessionMatcher';
 import {
@@ -756,6 +758,47 @@ export function App() {
           port: s.port || null,
           already_open: false,
           focused: shouldFocus,
+        },
+        error: null,
+      }).catch(ignoreNonFatal('App'));
+    },
+    { scope: 'App' }
+  );
+
+  // Handle Inbound MCP `close_terminal_session` requests to close an open tab and release backend resources
+  useTauriEvent<McpCloseSessionRequestPayload>(
+    'mcp-inbound-close-session-req',
+    (req) => {
+      if (!req || !req.request_id) return;
+      const { active } = openAndSavedSessionsRef.current;
+      const matched = matchMcpCloseSessionTarget({
+        activeSessions: active,
+        target: req.target,
+        user: req.user,
+        port: req.port,
+      });
+
+      if (matched.kind === 'error') {
+        invoke('resolve_mcp_close_session', {
+          requestId: req.request_id,
+          response: null,
+          error: matched.message,
+        }).catch(ignoreNonFatal('App'));
+        return;
+      }
+
+      const targetSession = matched.session;
+      closeActiveSessionRef.current(targetSession.id);
+      invoke('resolve_mcp_close_session', {
+        requestId: req.request_id,
+        response: {
+          session_id: targetSession.id,
+          saved_id: targetSession.savedId || null,
+          name: targetSession.name,
+          session_type: targetSession.type,
+          host: targetSession.host || null,
+          port: targetSession.port || null,
+          closed: true,
         },
         error: null,
       }).catch(ignoreNonFatal('App'));
@@ -1559,6 +1602,8 @@ export function App() {
       scheduleViewportResize();
     }
   };
+  const closeActiveSessionRef = useRef(handleCloseActiveSession);
+  closeActiveSessionRef.current = handleCloseActiveSession;
 
   // Close other tabs except active
   const handleCloseOtherSessions = (keepId: string) => {
