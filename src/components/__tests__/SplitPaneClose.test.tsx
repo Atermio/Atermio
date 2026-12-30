@@ -8,8 +8,9 @@ afterEach(() => {
 });
 
 describe('TerminalContextMenu split pane actions', () => {
-  it('separates closing the split pane (+ tab cleanup) from restoring single pane maximize', () => {
+  it('separates unsplit pane (keep tab), close pane (+ tab cleanup), and restore single pane maximize', () => {
     const onSplitScreen = vi.fn();
+    const onUnsplitPane = vi.fn();
     const onCloseSplit = vi.fn();
     const onRestoreSingle = vi.fn();
     const onClose = vi.fn();
@@ -21,6 +22,7 @@ describe('TerminalContextMenu split pane actions', () => {
         hasSelection={false}
         isSplitMode={true}
         onSplitScreen={onSplitScreen}
+        onUnsplitPane={onUnsplitPane}
         onCloseSplit={onCloseSplit}
         onRestoreSingle={onRestoreSingle}
         onCopy={() => {}}
@@ -34,6 +36,9 @@ describe('TerminalContextMenu split pane actions', () => {
     );
 
     const buttons = getAllByRole('button');
+    const unsplitPaneBtn = buttons.find((b) =>
+      /取消分屏|Unsplit Pane/i.test(b.textContent || '')
+    );
     const closePaneBtn = buttons.find((b) =>
       /关闭此分屏|Close This Pane/i.test(b.textContent || '')
     );
@@ -44,9 +49,15 @@ describe('TerminalContextMenu split pane actions', () => {
       /向右分屏|Split Right/i.test(b.textContent || '')
     );
 
+    expect(unsplitPaneBtn).toBeTruthy();
     expect(closePaneBtn).toBeTruthy();
     expect(restoreSingleBtn).toBeTruthy();
     expect(splitRightBtn).toBeTruthy();
+
+    fireEvent.click(unsplitPaneBtn!);
+    expect(onUnsplitPane).toHaveBeenCalledTimes(1);
+    expect(onCloseSplit).not.toHaveBeenCalled();
+    expect(onRestoreSingle).not.toHaveBeenCalled();
 
     fireEvent.click(closePaneBtn!);
     expect(onCloseSplit).toHaveBeenCalledTimes(1);

@@ -10,6 +10,7 @@ import {
   ArrowLeft,
   ArrowUp,
   Maximize2,
+  Ungroup,
   X,
   Eye,
   EyeOff,
@@ -30,6 +31,7 @@ interface TerminalContextMenuProps {
   onOpenLink?: (url: string) => void;
   isSplitMode?: boolean;
   onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
+  onUnsplitPane?: () => void;
   onCloseSplit?: () => void;
   onRestoreSingle?: () => void;
   onCopy: () => void;
@@ -56,6 +58,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
   onOpenLink,
   isSplitMode = false,
   onSplitScreen,
+  onUnsplitPane,
   onCloseSplit,
   onRestoreSingle,
   onCopy,
@@ -98,7 +101,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
 
   // Adjust position so it doesn't overflow screen bounds
   const adjustedX = Math.min(x, window.innerWidth - 210);
-  const adjustedY = Math.min(y, window.innerHeight - 380);
+  const adjustedY = Math.min(y, window.innerHeight - 410);
 
   return (
     <div
@@ -302,6 +305,23 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
             </div>
           </button>
 
+          {isSplitMode && onUnsplitPane && (
+            <button
+              type="button"
+              onClick={() => {
+                onUnsplitPane();
+                onClose();
+              }}
+              title={t('terminal_unsplit_pane_tip')}
+              className="w-full px-3 py-1.5 flex items-center justify-between gap-3 text-left hover:bg-indigo-600 hover:text-white transition-colors cursor-pointer text-sky-300 hover:text-white"
+            >
+              <div className="flex items-center gap-2">
+                <Ungroup className="w-3.5 h-3.5 text-sky-400" />
+                <span>{t('terminal_unsplit_pane')}</span>
+              </div>
+            </button>
+          )}
+
           {isSplitMode && onCloseSplit && (
             <button
               type="button"
@@ -309,6 +329,7 @@ export const TerminalContextMenu: React.FC<TerminalContextMenuProps> = ({
                 onCloseSplit();
                 onClose();
               }}
+              title={t('terminal_close_split_pane_tip')}
               className="w-full px-3 py-1.5 flex items-center justify-between gap-3 text-left hover:bg-indigo-600 hover:text-white transition-colors cursor-pointer text-rose-300 hover:text-white"
             >
               <div className="flex items-center gap-2">

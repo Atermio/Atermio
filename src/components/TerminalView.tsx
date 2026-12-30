@@ -35,6 +35,7 @@ interface TerminalViewProps {
   onOpenJumpSession?: (target: { host: string; port?: number; user?: string; jumpHost?: string; name?: string }) => void;
   onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
   isSplitMode?: boolean;
+  onUnsplitPane?: () => void;
   onCloseSplit?: () => void;
   onRestoreSingle?: () => void;
   onCloseSession?: () => void;
@@ -63,6 +64,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   onOpenJumpSession: _onOpenJumpSession,
   onSplitScreen,
   isSplitMode,
+  onUnsplitPane,
   onCloseSplit,
   onRestoreSingle,
   onCloseSession,
@@ -551,6 +553,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   onOpenSettings={onOpenSettings}
                   onSplitScreen={onSplitScreen}
                   isSplitMode={isSplitMode}
+                  onUnsplitPane={onUnsplitPane}
                   onCloseSplit={onCloseSplit}
                   onRestoreSingle={onRestoreSingle}
                 />
@@ -576,6 +579,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                 onUpdateSessionCredentials={onUpdateSessionCredentials}
                 onSplitScreen={onSplitScreen}
                 isSplitMode={isSplitMode}
+                onUnsplitPane={onUnsplitPane}
                 onCloseSplit={onCloseSplit}
                 onRestoreSingle={onRestoreSingle}
                 onCloseSession={onCloseSession}

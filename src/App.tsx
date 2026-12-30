@@ -16,6 +16,10 @@ import { Z_LAYER } from './utils/zIndex';
 import { buildJumpHostAuthPayload, buildSshProxyPayload } from './utils/sshProxy';
 import { compareSessionNaturalTieBreak, scoreSessionSearch } from './utils/sessionSearch';
 import {
+  matchMcpOpenSessionTarget,
+  type McpOpenSessionRequestPayload,
+} from './utils/mcpSessionMatcher';
+import {
   lockBrowserKeyboardShortcuts,
   unlockBrowserKeyboardShortcuts,
 } from './utils/remoteKeyboard';
@@ -26,6 +30,7 @@ import {
   type SplitPresetLayout,
   assignSessionToLeaf,
   clampSplitRatio,
+  computePaneUnsplitTransition,
   computeSessionCloseTransition,
   computeSplitLayout,
   createPresetSplitTree,
@@ -142,6 +147,7 @@ import {
   RotateCcw,
   ChevronsLeft,
   ChevronsRight,
+  Ungroup,
 } from 'lucide-react';
 import { useBackgroundUpdater } from './hooks/useBackgroundUpdater';
 import {
@@ -654,6 +660,109 @@ export function App() {
     { scope: 'App' }
   );
 
+  // Handle Inbound MCP `open_terminal_session` requests to open/focus a saved CLI host or local shell tab
+  useTauriEvent<McpOpenSessionRequestPayload>(
+    'mcp-inbound-open-session-req',
+    (req) => {
+      if (!req || !req.request_id) return;
+      const { active, saved } = openAndSavedSessionsRef.current;
+      const shouldFocus = req.focus !== false;
+      const matched = matchMcpOpenSessionTarget({
+        activeSessions: active,
+        savedSessions: saved,
+        target: req.target,
+        user: req.user,
+        port: req.port,
+        forceNewTab: Boolean(req.force_new_tab),
+      });
+
+      if (matched.kind === 'error') {
+        invoke('resolve_mcp_open_session', {
+          requestId: req.request_id,
+          response: null,
+          error: matched.message,
+        }).catch(ignoreNonFatal('App'));
+        return;
+      }
+
+      if (matched.kind === 'reuse_open') {
+        if (shouldFocus) {
+          focusOrAssignSessionRef.current(matched.session.id);
+        }
+        invoke('resolve_mcp_open_session', {
+          requestId: req.request_id,
+          response: {
+            session_id: matched.session.id,
+            saved_id: matched.session.savedId || null,
+            name: matched.session.name,
+            session_type: matched.session.type,
+            host: matched.session.host || null,
+            port: matched.session.port || null,
+            already_open: true,
+            focused: shouldFocus,
+          },
+          error: null,
+        }).catch(ignoreNonFatal('App'));
+        return;
+      }
+
+      if (matched.kind === 'create_local') {
+        const localCount = active.filter((s) => s.type === 'local').length + 1;
+        const newId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+        const newLocal = buildLocalTabSession(newId, `Local Terminal #${localCount}`);
+        setActiveSessions((prev) => [...prev, newLocal]);
+        if (shouldFocus) {
+          focusOrAssignSessionRef.current(newId);
+        }
+        invoke('resolve_mcp_open_session', {
+          requestId: req.request_id,
+          response: {
+            session_id: newId,
+            saved_id: null,
+            name: newLocal.name,
+            session_type: 'local',
+            host: null,
+            port: null,
+            already_open: false,
+            focused: shouldFocus,
+          },
+          error: null,
+        }).catch(ignoreNonFatal('App'));
+        return;
+      }
+
+      const s = matched.saved;
+      const newActiveId = `active-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newActiveSession: Session = {
+        ...s,
+        savedId: s.id,
+        id: newActiveId,
+        active: true,
+        connectionStatus: s.type === 'local' ? 'connected' : 'connecting',
+        connectNonce: Date.now(),
+      };
+      setActiveSessions((prev) => [...prev, newActiveSession]);
+      if (shouldFocus) {
+        focusOrAssignSessionRef.current(newActiveId);
+      }
+      invoke('resolve_mcp_open_session', {
+        requestId: req.request_id,
+        response: {
+          session_id: newActiveId,
+          saved_id: s.id,
+          name: s.name || s.host || s.id,
+          session_type: s.type,
+          host: s.host || null,
+          port: s.port || null,
+          already_open: false,
+          focused: shouldFocus,
+        },
+        error: null,
+      }).catch(ignoreNonFatal('App'));
+    },
+    { scope: 'App' }
+  );
+
   // Ensure MCP / Copilot executions targeting an unopened saved session still write to its session log
   // and surface a non-intrusive on-screen activity toast for operator transparency.
   // Open tabs mirror and log inside their mounted `AgentStreamView` listener (avoiding duplicates).
@@ -1049,6 +1158,14 @@ export function App() {
       rect?.height || window.innerHeight
     );
     handleDirectionalSplit(activeSessionId, direction);
+  };
+
+  // Remove this pane from the split layout WITHOUT closing its underlying session tab
+  const handleUnsplitPane = (sessionId: string) => {
+    const transition = computePaneUnsplitTransition(splitTree, activeSessionId, sessionId);
+    setSplitTree(transition.nextSplitTree);
+    setActiveSessionId(transition.nextActiveSessionId);
+    scheduleViewportResize();
   };
 
   // Close a split pane together with its session tab and full backend resource teardown
@@ -2320,25 +2437,40 @@ export function App() {
                   })}
                 </div>
                 {isSplitMode && (
-                  <div className="grid grid-cols-2 gap-1 px-2.5 pb-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleEqualizeSplitPanes();
-                        setOpenMenu(null);
-                      }}
-                      className="flex items-center justify-center gap-1 py-1 px-2 rounded border text-[10px] bg-slate-900 border-slate-800 text-slate-300 hover:text-white transition-colors cursor-pointer"
-                    >
-                      <RotateCcw className="w-3 h-3 text-sky-400 shrink-0" />
-                      <span className="truncate">{t('split_equalize')}</span>
-                    </button>
+                  <div className="space-y-1 px-2.5 pb-1">
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleEqualizeSplitPanes();
+                          setOpenMenu(null);
+                        }}
+                        className="flex items-center justify-center gap-1 py-1 px-2 rounded border text-[10px] bg-slate-900 border-slate-800 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3 text-sky-400 shrink-0" />
+                        <span className="truncate">{t('split_equalize')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleUnsplitPane(activeSessionId);
+                          setOpenMenu(null);
+                        }}
+                        title={t('terminal_unsplit_pane_tip')}
+                        className="flex items-center justify-center gap-1 py-1 px-2 rounded border text-[10px] bg-slate-900 border-slate-800 text-sky-300 hover:text-white transition-colors cursor-pointer"
+                      >
+                        <Ungroup className="w-3 h-3 text-sky-400 shrink-0" />
+                        <span className="truncate">{t('terminal_unsplit_pane')}</span>
+                      </button>
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
                         handleCloseSplitPane(activeSessionId);
                         setOpenMenu(null);
                       }}
-                      className="flex items-center justify-center gap-1 py-1 px-2 rounded border text-[10px] bg-slate-900 border-slate-800 text-rose-300 hover:text-white transition-colors cursor-pointer"
+                      title={t('terminal_close_split_pane_tip')}
+                      className="w-full flex items-center justify-center gap-1 py-1 px-2 rounded border text-[10px] bg-slate-900 border-slate-800 text-rose-300 hover:text-white transition-colors cursor-pointer"
                     >
                       <X className="w-3 h-3 text-rose-400 shrink-0" />
                       <span className="truncate">{t('terminal_close_split_pane')}</span>
@@ -2971,9 +3103,22 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => {
+                        handleUnsplitPane(activeSessionId);
+                        setIsSplitDropdownOpen(false);
+                      }}
+                      title={t('terminal_unsplit_pane_tip')}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-xs text-sky-300 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                    >
+                      <Ungroup className="w-3.5 h-3.5 text-sky-400" />
+                      <span>{t('terminal_unsplit_pane')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
                         handleCloseSplitPane(activeSessionId);
                         setIsSplitDropdownOpen(false);
                       }}
+                      title={t('terminal_close_split_pane_tip')}
                       className="w-full px-3 py-1.5 flex items-center justify-between text-left text-xs text-rose-300 hover:bg-rose-600/80 hover:text-white transition-colors cursor-pointer"
                     >
                       <div className="flex items-center gap-2">
@@ -3760,6 +3905,22 @@ export function App() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
+                            handleUnsplitPane(sess.id);
+                          }}
+                          className={`p-1 rounded transition-colors cursor-pointer ${
+                            theme.isLight
+                              ? 'hover:bg-sky-100 text-slate-500 hover:text-sky-700'
+                              : 'hover:bg-sky-500/20 text-slate-400 hover:text-sky-300'
+                          }`}
+                          title={t('terminal_unsplit_pane_tip')}
+                          aria-label={t('terminal_unsplit_pane')}
+                        >
+                          <Ungroup className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
                             handleCloseSplitPane(sess.id);
                           }}
                           className={`p-1 rounded transition-colors cursor-pointer ${
@@ -3767,7 +3928,7 @@ export function App() {
                               ? 'hover:bg-rose-100 text-slate-500 hover:text-rose-600'
                               : 'hover:bg-rose-500/20 text-slate-400 hover:text-rose-300'
                           }`}
-                          title={t('terminal_close_split_pane')}
+                          title={t('terminal_close_split_pane_tip')}
                           aria-label={t('terminal_close_split_pane')}
                         >
                           <X className="w-3 h-3" />
@@ -3786,6 +3947,7 @@ export function App() {
                       isTabFullscreen={isTabFullscreen && fullscreenTabSessionId === sess.id}
                       onToggleTabFullscreen={() => handleToggleTabFullscreen(sess.id)}
                       onSplitScreen={(dir) => handleDirectionalSplit(sess.id, dir)}
+                      onUnsplitPane={() => handleUnsplitPane(sess.id)}
                       onCloseSplit={() => handleCloseSplitPane(sess.id)}
                       onRestoreSingle={() => handleRestoreSinglePane(sess.id)}
                       onCloseSession={() => handleCloseActiveSession(sess.id)}

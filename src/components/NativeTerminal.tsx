@@ -35,6 +35,7 @@ interface NativeTerminalProps {
   onOpenSettings?: () => void;
   onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
   isSplitMode?: boolean;
+  onUnsplitPane?: () => void;
   onCloseSplit?: () => void;
   onRestoreSingle?: () => void;
 }
@@ -47,6 +48,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
   onUpdateSessionCredentials,
   onSplitScreen,
   isSplitMode = false,
+  onUnsplitPane,
   onCloseSplit,
   onRestoreSingle,
 }) => {
@@ -937,6 +939,7 @@ export const NativeTerminal: React.FC<NativeTerminalProps> = ({
           hasSelection={contextMenu.hasSelection}
           isSplitMode={isSplitMode}
           onSplitScreen={onSplitScreen}
+          onUnsplitPane={onUnsplitPane}
           onCloseSplit={onCloseSplit}
           onRestoreSingle={onRestoreSingle}
           showAiProcess={false}
